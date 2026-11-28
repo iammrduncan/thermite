@@ -67,7 +67,7 @@ export function ShareBar({
             <span
               key={p.tone}
               style={{ flexGrow: p.count }}
-              className={cn("min-w-0.5 basis-0 rounded-full", toneBar[p.tone])}
+              className={cn("min-w-0.5 basis-0 rounded-sm", toneBar[p.tone])}
             />
           ))}
       </span>

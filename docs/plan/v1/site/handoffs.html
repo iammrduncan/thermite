@@ -10,7 +10,7 @@
   <style>
     /* =========================================================================
        Thermite v1 Goal Handoffs Hub — @iammrduncan/magnesium Clean White & Black
-       (fxbot.sh neutrals) + Thermite Flame Accent · Flat hairlines · Zero CDN
+       (fxbot.sh neutrals) + Thermite Flame Accent · Tight 4px/6px/8px geometry · Zero CDN
        ========================================================================= */
     :root {
       color-scheme: light;
@@ -46,8 +46,9 @@
       --shadow-btn: 0 1px 0 rgb(0 0 0 / 0.08);
 
       --r-sm: 4px;
-      --r-ctrl: 8px;
-      --r-chip: 999px;
+      --r-ctrl: 6px;
+      --r-card: 6px;
+      --r-chip: 4px;
 
       --font-sans: "Geist Variable", "Geist", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -431,25 +432,37 @@
       color: var(--soft);
     }
 
-    /* Semantic Chips: real states ONLY (milestone status, live health, shim status) */
+    /* Clean Typographic Status Readouts: real states ONLY (circular 6px dot + semantic text, zero pastel pill soup) */
     .chip {
       display: inline-flex;
       align-items: center;
-      padding: 2px 8px;
-      border-radius: var(--r-chip);
+      gap: 6px;
+      padding: 0;
+      border-radius: 0;
+      font-family: var(--font-mono);
       font-size: 11.5px;
       font-weight: 600;
       line-height: 1.45;
       white-space: nowrap;
       max-width: 100%;
-      border: 1px solid transparent;
+      background: transparent;
+      border: 0;
     }
-    .chip-good { color: var(--good); background: var(--good-tint); }
-    .chip-working { color: var(--working); background: var(--working-tint); }
-    .chip-needs { color: var(--needs); background: var(--needs-tint); border-color: var(--needs-edge); }
-    .chip-wrong { color: var(--wrong); background: var(--wrong-tint); border-color: var(--wrong-edge); }
-    .chip-idle { color: var(--idle); background: var(--idle-tint); }
-    .chip-flame { color: var(--flame); background: var(--flame-tint); }
+    .chip::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex: none;
+    }
+    .chip-good { color: var(--good); }
+    .chip-working { color: var(--working); }
+    .chip-needs { color: var(--needs); }
+    .chip-wrong { color: var(--wrong); }
+    .chip-idle { color: var(--quiet); }
+    .chip-flame { color: var(--flame); }
 
     /* Prevent grid blowout at 390px */
     .hero-grid > *,

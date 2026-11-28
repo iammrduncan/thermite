@@ -15,7 +15,7 @@ export interface SettingsNavItem {
 }
 
 /**
- * Responsive settings layout: horizontally scrollable pill strip on mobile (`< lg`) with
+ * Responsive settings layout: horizontally scrollable tab strip on mobile (`< lg`) with
  * auto-scroll to the active tab, transitioning to a 192 px (`w-48`) vertical rail on desktop.
  */
 export function SettingsShell({
@@ -61,7 +61,7 @@ export function SettingsShell({
               variant: "ghost",
               size: "sm",
               className:
-                "shrink-0 justify-start rounded-full text-muted-foreground aria-[current=page]:bg-brand-accent-tint aria-[current=page]:font-semibold aria-[current=page]:text-brand-accent lg:rounded-md",
+                "shrink-0 justify-start rounded-md text-muted-foreground aria-[current=page]:bg-brand-accent-tint aria-[current=page]:font-semibold aria-[current=page]:text-brand-accent",
             });
             const body = (
               <>

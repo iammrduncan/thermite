@@ -2,8 +2,9 @@ import { BellIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 /**
- * Something that waits for the owner, as a card in amber, so the eye finds it first: who asks,
- * the question, one quiet line, and its buttons with the primary one last.
+ * Something that waits for the owner, as a crisp flat hairline panel with a 2 px amber state
+ * edge so the eye finds it first without a bubble wash: who asks, the question, one quiet line,
+ * and its buttons with the primary one last.
  */
 export function NeedCard({
   who,
@@ -18,8 +19,8 @@ export function NeedCard({
   children: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-4 rounded-xl border border-needs-edge bg-needs-card p-4">
-      <span className="inline-flex size-9 flex-none items-center justify-center rounded-full bg-needs-tint text-needs">
+    <div className="flex flex-wrap items-center gap-4 rounded-lg border border-border border-l-2 border-l-needs bg-background p-4">
+      <span className="inline-flex size-8 flex-none items-center justify-center rounded-sm border border-needs-edge bg-transparent text-needs">
         <BellIcon className="size-4" />
       </span>
       <span className="flex min-w-0 flex-[1_1_320px] flex-col gap-1">

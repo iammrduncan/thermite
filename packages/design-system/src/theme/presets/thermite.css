@@ -2,8 +2,9 @@
 
 /*
  * Thermite preset for Magnesium: clean white & black OKLCH neutral surfaces (fxbot.sh),
- * restrained flame accent, 2 font weights (400 & 600), 3-step radii, 36 px controls,
- * Geist Mono, neutral shadows, and 1.75 Lucide stroke width.
+ * restrained flame accent, tight refined 4px / 6px / 8px corners (zero 16px bubbles or
+ * 999px pill soup), 2 font weights (400 & 600), 36 px controls, Geist Mono, neutral shadows,
+ * and 1.75 Lucide stroke width.
  */
 :root {
   --mono-font: "Geist Mono Variable", ui-monospace, monospace;
@@ -65,14 +66,14 @@
   --toast: oklch(0.145 0 0);
   --toast-foreground: oklch(0.985 0 0);
 
-  --radius: 0.5rem;
+  --radius: 0.375rem;
   --r-sm: 4px;
-  --r-md: 8px;
-  --r-lg: 8px;
-  --r-xl: 16px;
-  --r-2xl: 16px;
-  --r-3xl: 16px;
-  --r-4xl: 999px;
+  --r-md: 6px;
+  --r-lg: 6px;
+  --r-xl: 8px;
+  --r-2xl: 8px;
+  --r-3xl: 8px;
+  --r-4xl: 4px;
 
   --elev-button: 0 1px 0 rgb(0 0 0 / 0.06);
   --elev-md: 0 8px 24px rgb(0 0 0 / 0.08);
@@ -142,14 +143,14 @@
     --toast: oklch(0.985 0 0);
     --toast-foreground: oklch(0.145 0 0);
 
-    --radius: 0.5rem;
+    --radius: 0.375rem;
     --r-sm: 4px;
-    --r-md: 8px;
-    --r-lg: 8px;
-    --r-xl: 16px;
-    --r-2xl: 16px;
-    --r-3xl: 16px;
-    --r-4xl: 999px;
+    --r-md: 6px;
+    --r-lg: 6px;
+    --r-xl: 8px;
+    --r-2xl: 8px;
+    --r-3xl: 8px;
+    --r-4xl: 4px;
 
     --elev-button: 0 1px 0 rgb(0 0 0 / 0.24);
     --elev-md: 0 8px 24px rgb(0 0 0 / 0.32);

@@ -21,14 +21,17 @@ export default function SpaceAndCorners() {
         ))}
       </ul>
       <div className="flex flex-wrap items-end gap-4 text-xs text-quiet">
+        <span className="flex h-6 items-center rounded-sm border border-border px-2">
+          rounded-sm: chip / count
+        </span>
         <span className="flex h-(--control-h) items-center rounded-md border border-edge px-4">
           rounded-md: control / row
         </span>
-        <span className="flex h-16 items-center rounded-xl border px-4">
-          rounded-xl: card / dialog
+        <span className="flex h-12 items-center rounded-lg border border-border px-4">
+          rounded-lg: panel / card
         </span>
-        <span className="flex h-6 items-center rounded-full bg-chosen px-2">
-          rounded-full: chip
+        <span className="flex h-16 items-center rounded-xl border border-border px-4">
+          rounded-xl: dialog / modal
         </span>
       </div>
     </div>

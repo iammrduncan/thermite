@@ -11,7 +11,7 @@
     /* =========================================================================
        Thermite v1 Visual Explainer — Feature Process & Anti-Slop Governance
        @iammrduncan/magnesium Clean White & Black (fxbot.sh neutrals) + Thermite Flame Accent
-       Zero CDN · Offline-ready · Matches docs/plan/v1/site/index.html 1:1
+       Tight 4px/6px/8px geometry · Zero CDN · Matches docs/plan/v1/site/index.html 1:1
        ========================================================================= */
     :root {
       color-scheme: light;
@@ -55,9 +55,9 @@
       --shadow-lift: 0 8px 24px rgb(0 0 0 / 0.08);
 
       --r-sm: 4px;
-      --r-ctrl: 8px;
-      --r-card: 16px;
-      --r-chip: 999px;
+      --r-ctrl: 6px;
+      --r-card: 6px;
+      --r-chip: 4px;
 
       --font-sans: "Geist Variable", "Geist", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -442,31 +442,51 @@
       color: var(--soft);
     }
 
-    /* Semantic Chips (real state / track / category only) */
+    /* Clean Typographic Status Readouts (real state only; circular 6px dot + semantic text, zero pastel pill soup) */
     .chip {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 2px 9px;
-      border-radius: var(--r-chip);
-      font-size: 12px;
+      gap: 6px;
+      padding: 0;
+      border-radius: 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
       font-weight: 600;
-      line-height: 1.5;
+      line-height: 1.45;
       white-space: nowrap;
-      border: 1px solid transparent;
+      background: transparent;
+      border: 0;
     }
-    .chip-good { color: var(--good); background: var(--good-tint); }
-    .chip-working { color: var(--working); background: var(--working-tint); }
-    .chip-needs { color: var(--needs); background: var(--needs-tint); border-color: var(--needs-edge); }
-    .chip-wrong { color: var(--wrong); background: var(--wrong-tint); border-color: var(--wrong-edge); }
-    .chip-idle { color: var(--idle); background: var(--idle-tint); }
-    .chip-flame { color: var(--flame); background: var(--flame-tint); }
+    .chip::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex: none;
+    }
+    .chip:has(.state-dot)::before { content: none; }
+    .chip-good { color: var(--good); }
+    .chip-working { color: var(--working); }
+    .chip-needs { color: var(--needs); }
+    .chip-wrong { color: var(--wrong); }
+    .chip-idle { color: var(--quiet); }
+    .chip-flame { color: var(--flame); }
+
+    /* Quiet typographic metadata (for dates, wave labels, categories, and counts — zero status dot, zero pill) */
+    .meta-tag {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--quiet);
+    }
 
     .state-dot {
       display: inline-block;
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
       background: currentColor;
       flex: none;
     }
@@ -508,7 +528,7 @@
     .segmented {
       display: inline-flex;
       background: var(--surface-muted);
-      padding: 3px;
+      padding: 2px;
       border-radius: var(--r-ctrl);
       border: 1px solid var(--line);
       gap: 2px;
@@ -519,7 +539,7 @@
       min-height: 30px;
       padding: 4px 12px;
       border: 0;
-      border-radius: 6px;
+      border-radius: var(--r-sm);
       background: transparent;
       color: var(--soft);
       font-family: inherit;
@@ -1642,7 +1662,7 @@
           <aside class="hero-summary-box" aria-label="Governance contract summary">
             <div class="hero-summary-title">
               <span>Active Governance Contract</span>
-              <span class="chip chip-good"><span class="state-dot" aria-hidden="true"></span>2026-11-28</span>
+              <span class="meta-tag">Locked 2026-11-28</span>
             </div>
             <ul class="hero-summary-list">
               <li><span class="k">Proportional Tracks</span><span class="v">4 tracks · 5 auto-promotion rules</span></li>
@@ -1803,7 +1823,7 @@
             <div class="promo-box">
               <div class="promo-box-head">
                 <h3 style="font-size:14px;margin:0;">Automatic Promotion Triggers</h3>
-                <span class="chip chip-needs">Fix / Change → Feature</span>
+                <span class="meta-tag">Fix / Change → Feature</span>
               </div>
               <p style="font-size:12.5px;margin-bottom:8px;">
                 A <code>Fix</code> or <code>Change</code> promotes immediately to <strong>Feature / Plugin</strong> (requiring a phase doc and Gate 5 owner sign-off) if it adds any of these five items:
@@ -1860,12 +1880,12 @@
               <path class="svg-edge" data-gate-edge="5-6" d="M 355 344 L 405 344" marker-end="url(#arrow-muted)"></path>
 
               <!-- HARD STOP-LINE BARRIER -->
-              <rect class="svg-stop-bar" x="18" y="254" width="724" height="26" rx="6"></rect>
+              <rect class="svg-stop-bar" x="18" y="254" width="724" height="26" rx="4"></rect>
               <text class="svg-stop-text" x="380" y="271" text-anchor="middle">HARD STOP-LINE · ZERO PRODUCTION CODE BEFORE GATE 5 OWNER SIGN-OFF</text>
 
               <!-- Gate 1 -->
               <g class="gate-node" data-gate="1" tabindex="0" role="button" aria-label="Gate 1: Intake and Evidence">
-                <rect class="node-box" x="20" y="20" width="335" height="76" rx="12"></rect>
+                <rect class="node-box" x="20" y="20" width="335" height="76" rx="6"></rect>
                 <text class="svg-num" x="36" y="42">GATE 1 · INTAKE</text>
                 <text class="svg-title" x="36" y="61">Intake &amp; Evidence (REQ-NNN)</text>
                 <text class="svg-sub" x="36" y="80">GitHub issue + observed friction · zero speculation</text>
@@ -1873,7 +1893,7 @@
 
               <!-- Gate 2 -->
               <g class="gate-node" data-gate="2" tabindex="0" role="button" aria-label="Gate 2: Research and Prior Art">
-                <rect class="node-box" x="405" y="20" width="335" height="76" rx="12"></rect>
+                <rect class="node-box" x="405" y="20" width="335" height="76" rx="6"></rect>
                 <text class="svg-num" x="421" y="42">GATE 2 · RESEARCH DIRECTIVE</text>
                 <text class="svg-title" x="421" y="61">Research, Prior Art &amp; LOC Bound</text>
                 <text class="svg-sub" x="421" y="80">Inspect code · benchmark unknowns · declare cut order</text>
@@ -1881,7 +1901,7 @@
 
               <!-- Gate 3 -->
               <g class="gate-node" data-gate="3" tabindex="0" role="button" aria-label="Gate 3: Core-or-Plugin and Surface Parity">
-                <rect class="node-box" x="20" y="140" width="335" height="76" rx="12"></rect>
+                <rect class="node-box" x="20" y="140" width="335" height="76" rx="6"></rect>
                 <text class="svg-num" x="36" y="162">GATE 3 · BOUNDARY &amp; PARITY</text>
                 <text class="svg-title" x="36" y="181">Core-or-Plugin &amp; Surface Parity</text>
                 <text class="svg-sub" x="36" y="200">Plugin default · 1 ActionDef · PolicyGrant · Wall/Judge</text>
@@ -1889,7 +1909,7 @@
 
               <!-- Gate 4 -->
               <g class="gate-node" data-gate="4" tabindex="0" role="button" aria-label="Gate 4: UX Discovery, 5-Slot IA and Mockup">
-                <rect class="node-box" x="405" y="140" width="335" height="76" rx="12"></rect>
+                <rect class="node-box" x="405" y="140" width="335" height="76" rx="6"></rect>
                 <text class="svg-num" x="421" y="162">GATE 4 · ANTI-"UI SHOVED INTO UI"</text>
                 <text class="svg-title" x="421" y="181">UX Discovery, 5-Slot IA &amp; Mockup</text>
                 <text class="svg-sub" x="421" y="200">4 IA questions · subtraction · 1440/390 light/dark HTML</text>
@@ -1897,7 +1917,7 @@
 
               <!-- Gate 5 (HARD STOP) -->
               <g class="gate-node is-stop" data-gate="5" tabindex="0" role="button" aria-label="Gate 5: Owner Review and /grill-me Hard Stop-Line">
-                <rect class="node-box" x="20" y="296" width="335" height="94" rx="12"></rect>
+                <rect class="node-box" x="20" y="296" width="335" height="94" rx="6"></rect>
                 <text class="svg-num" x="36" y="319">GATE 5 · HARD STOP-LINE</text>
                 <text class="svg-title" x="36" y="340">Owner Review &amp; /grill-me Sign-Off</text>
                 <text class="svg-sub" x="36" y="360">Phase doc + mockup + open calls w/ defaults</text>
@@ -1906,7 +1926,7 @@
 
               <!-- Gate 6 -->
               <g class="gate-node" data-gate="6" tabindex="0" role="button" aria-label="Gate 6: Lean Build, under 2 minute checks and Honest Close-Out">
-                <rect class="node-box" x="405" y="296" width="335" height="94" rx="12"></rect>
+                <rect class="node-box" x="405" y="296" width="335" height="94" rx="6"></rect>
                 <text class="svg-num" x="421" y="319">GATE 6 · BUILD &amp; CLOSE-OUT</text>
                 <text class="svg-title" x="421" y="340">Lean Build, &lt; 2m Checks &amp; Close-Out</text>
                 <text class="svg-sub" x="421" y="360">Plain TS · real browser look · honest build deltas</text>
@@ -1934,7 +1954,7 @@
               <h3 style="margin-bottom:2px;">Gate 6 Verification Matrix &amp; Schema Rules</h3>
               <p style="font-size:13px;margin:0;">Fast local loops stay under 2 minutes; heavy real-service checks live in CI and release gates. Never report a check green unless it actually ran.</p>
             </div>
-            <span class="chip chip-good">Target: &lt; 2 min local</span>
+            <span class="meta-tag" style="color:var(--good);font-weight:600;">Target: &lt; 2 min local</span>
           </div>
 
           <div class="table-wrap">
@@ -2009,7 +2029,7 @@
           <div class="wireframe-shell" aria-label="Interactive Thermite v1 navigation and plugin slot map">
             <div class="wireframe-bar">
               <span><strong>Thermite v1 App Shell</strong> · Solid = 5 locked core nav slots · Dashed = 6 bounded plugin slots</span>
-              <span class="chip chip-idle">0 KB uninstalled</span>
+              <span class="meta-tag">0 KB uninstalled</span>
             </div>
 
             <div class="wireframe-grid">
@@ -2118,8 +2138,8 @@
         <!-- Mandatory Subtraction Rule & 4 IA Questions -->
         <div class="subtraction-card">
           <div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-              <span class="chip chip-needs">Gate 4 · Mandatory Rule</span>
+            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span class="meta-tag" style="color:var(--needs);font-weight:600;">GATE 4 · MANDATORY RULE</span>
               <h3 style="margin:0;">The Subtraction Rule</h3>
             </div>
             <p style="color:var(--ink);font-size:13.5px;margin:0;">
@@ -2271,25 +2291,25 @@
                   </thead>
                   <tbody>
                     <tr>
-                      <td><span class="chip chip-flame">v1.0 MVP</span></td>
+                      <td class="mono"><strong style="color:var(--flame);">v1.0 MVP</strong></td>
                       <td class="mono">Goals 1–8</td>
                       <td class="mono"><strong>35</strong></td>
                       <td>Core workspace, Sans-I/O, Control/Runner, <code>harness-libfx</code>, walls, modes, <code>git-sync</code>, PG 18 KB, CLI/UI, <code>setup.sh</code></td>
                     </tr>
                     <tr>
-                      <td><span class="chip chip-working">v1.1 Plugins</span></td>
+                      <td class="mono"><strong>v1.1 Plugins</strong></td>
                       <td class="mono">Goals 9–10</td>
                       <td class="mono"><strong>4</strong></td>
                       <td>External CLI harnesses (<code>REQ-020</code>–<code>021</code>), extra devices/cloud (<code>REQ-026</code>), GitLab/Gitea PRs (<code>REQ-037</code>)</td>
                     </tr>
                     <tr>
-                      <td><span class="chip chip-good">v1.2 Plugins</span></td>
+                      <td class="mono"><strong>v1.2 Plugins</strong></td>
                       <td class="mono">Goals 11–13</td>
                       <td class="mono"><strong>5</strong></td>
                       <td><code>web-pairing</code> &amp; PWA (<code>REQ-041</code>), <code>live-publish</code> (<code>REQ-045</code>), <code>distill-jsonl</code> (<code>REQ-038</code>), semantic/ext KB (<code>REQ-029</code>–<code>030</code>)</td>
                     </tr>
                     <tr>
-                      <td><span class="chip chip-needs">v1.3 Plugins</span></td>
+                      <td class="mono"><strong>v1.3 Plugins</strong></td>
                       <td class="mono">Goal 14</td>
                       <td class="mono"><strong>2</strong></td>
                       <td><code>thermy</code> copilot &amp; <code>sql-explorer</code> (<code>REQ-042</code>), optional community/notebook packs (<code>REQ-046</code>, <code>Proposed</code>)</td>
@@ -2384,9 +2404,9 @@
         <div class="template-shell">
           <div class="template-head">
             <div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
                 <strong class="mono" style="color:var(--ink);">docs/plan/v1/phases/_template.md</strong>
-                <span class="chip chip-idle">89 lines · canonical template</span>
+                <span class="meta-tag">89 lines · canonical template</span>
               </div>
               <div style="font-size:12.5px;color:var(--quiet);margin-top:2px;">
                 Copy this single file for every <code>Feature / Plugin</code> or <code>Phase / Architecture</code> item before writing production code.
@@ -2847,9 +2867,8 @@
         gateInspectorEl.innerHTML = `
           <div class="inspector-kicker">${esc(g.kicker)}</div>
           <h3>${esc(g.title)}</h3>
-          <div class="inspector-meta">
-            <span class="chip ${g.chipCls}">${g.isStop ? '<span class="state-dot" aria-hidden="true"></span>' : ""}${esc(g.chip)}</span>
-            <span class="chip chip-idle mono">Gate ${g.n} of 6</span>
+          <div class="inspector-meta meta-tag">
+            <span class="chip ${g.chipCls}">${esc(g.chip)}</span> &middot; <span>Gate ${g.n} of 6</span>
           </div>
           <p style="font-size:13px;">${esc(g.summary)}</p>
 
@@ -3092,9 +3111,8 @@
           iaInspectorEl.innerHTML = `
             <div class="inspector-kicker">PLUGIN PLACEMENT LENS</div>
             <h3>${esc(lens.title)}</h3>
-            <div class="inspector-meta">
-              <span class="chip chip-flame">${esc(lens.wave)}</span>
-              <span class="chip chip-working mono">${lens.slots.length} slot${lens.slots.length > 1 ? "s" : ""} highlighted</span>
+            <div class="inspector-meta meta-tag">
+              <span style="color:var(--flame);font-weight:600;">${esc(lens.wave)}</span> &middot; <span>${lens.slots.length} slot${lens.slots.length > 1 ? "s" : ""} highlighted</span>
             </div>
             <p style="font-size:13px;">${esc(lens.summary)}</p>
             <div class="inspector-section">
@@ -3112,8 +3130,8 @@
         iaInspectorEl.innerHTML = `
           <div class="inspector-kicker">${esc(s.kind)}</div>
           <h3>${esc(s.title)}</h3>
-          <div class="inspector-meta">
-            <span class="chip ${s.chipCls}">${esc(s.location)}</span>
+          <div class="inspector-meta meta-tag">
+            <span>${esc(s.location)}</span>
           </div>
           <div class="inspector-section" style="border-top:0;padding-top:0;margin-top:4px;">
             <h4>Owns</h4>
@@ -3235,12 +3253,6 @@
       const rlResetBtn = document.getElementById("rl-reset");
       const rlCatBtns = Array.from(document.querySelectorAll("[data-rl-cat]"));
 
-      function catChipCls(cat) {
-        if (cat === "ux") return "chip-flame";
-        if (cat === "arch") return "chip-working";
-        return "chip-needs";
-      }
-
       function renderRedLines() {
         const q = rlQuery.trim().toLowerCase();
         const filtered = RED_LINES.filter((r) => {
@@ -3258,7 +3270,7 @@
           <article class="redline-card">
             <div class="redline-top">
               <span class="redline-num">RED LINE #${r.n} · AUTO-REJECT</span>
-              <span class="chip ${catChipCls(r.cat)}">${esc(r.catLabel)}</span>
+              <span class="meta-tag">${esc(r.catLabel)}</span>
             </div>
             <h3 class="redline-title">${esc(r.title)}</h3>
             <div class="redline-trigger">${esc(r.trigger)}</div>

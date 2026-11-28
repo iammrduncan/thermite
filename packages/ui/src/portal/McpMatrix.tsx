@@ -1,4 +1,4 @@
-import { Chip, copyText, Select, TextArea, TextInput } from "@iammrduncan/magnesium/parts";
+import { copyText, Select, TextArea, TextInput } from "@iammrduncan/magnesium/parts";
 import { Button } from "@iammrduncan/magnesium/primitives";
 import {
   CheckIcon,
@@ -258,14 +258,20 @@ export function McpMatrix({
 
           {listResult && (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Chip tone={listResult.ok ? "good" : "wrong"}>
-                  <span className="tabular-nums">
+              <div className="flex items-center gap-2.5">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-sm font-mono text-xs font-semibold tabular-nums ${listResult.ok ? "text-good" : "text-wrong"}`}
+                >
+                  <span
+                    className={`size-1.5 shrink-0 rounded-full ${listResult.ok ? "bg-good" : "bg-wrong"}`}
+                    aria-hidden="true"
+                  />
+                  <span>
                     {listResult.method === "tools/list" && listResult.ok
                       ? `HTTP ${listResult.status} · ${listResult.toolNames.length} tools`
                       : `HTTP ${listResult.status}${listResult.errorCode ? ` · RPC ${listResult.errorCode}` : ""}`}
                   </span>
-                </Chip>
+                </span>
                 <span className="font-mono text-xs text-quiet tabular-nums">
                   {listResult.ms} ms
                 </span>
@@ -303,8 +309,8 @@ export function McpMatrix({
                     onClick={() => onSelectTool(name)}
                     className={
                       name === selectedTool
-                        ? "rounded-md border border-foreground/40 bg-chosen px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        : "rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                        ? "rounded-sm border border-foreground/50 bg-chosen px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        : "rounded-sm border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-soft transition-colors outline-none hover:border-edge hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                     }
                   >
                     {name}
@@ -394,13 +400,19 @@ export function McpMatrix({
 
           {callResult && (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <Chip tone={callResult.ok ? "good" : "wrong"}>
-                  <span className="tabular-nums">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-sm font-mono text-xs font-semibold tabular-nums ${callResult.ok ? "text-good" : "text-wrong"}`}
+                >
+                  <span
+                    className={`size-1.5 shrink-0 rounded-full ${callResult.ok ? "bg-good" : "bg-wrong"}`}
+                    aria-hidden="true"
+                  />
+                  <span>
                     HTTP {callResult.status}
                     {callResult.errorCode ? ` · RPC ${callResult.errorCode}` : " · OK"}
                   </span>
-                </Chip>
+                </span>
                 <span className="font-mono text-xs text-quiet tabular-nums">
                   {callResult.ms} ms
                 </span>

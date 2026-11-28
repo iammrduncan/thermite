@@ -3,8 +3,8 @@ import { type ReactNode, useState } from "react";
 import { cn } from "../lib/utils.ts";
 
 /**
- * Compact centered pill that either unfolds inline content or triggers a side-panel action.
- * Ported from fxbot's `Fold` / `PillEntry` pattern without app-specific store coupling.
+ * Compact centered disclosure trigger that either unfolds inline content or triggers a side-panel
+ * action. Uses tight token-driven corners (`rounded-md`, 6 px on Thermite) instead of capsule pills.
  */
 export function FoldPill({
   label,
@@ -49,7 +49,7 @@ export function FoldPill({
         type="button"
         aria-expanded={external ? undefined : isOpen}
         onClick={toggle}
-        className="mx-auto flex max-w-full items-center gap-1.5 rounded-full border bg-muted py-1 pr-3 pl-2 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        className="mx-auto flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background py-1 pr-2.5 pl-2 text-xs text-muted-foreground outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
       >
         {leading}
         {busy && <LoaderCircleIcon className="size-3 shrink-0 animate-spin" />}

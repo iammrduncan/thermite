@@ -21,9 +21,9 @@ const CRAFT_RULES = [
   },
   {
     number: "02",
-    title: "Flat hairlines over card-in-card & badge soup",
+    title: "Tight refined 4 px / 6 px / 8 px geometry, flat hairlines & zero badge soup",
     summary:
-      "Separate regions with whitespace and single 1 px border hairlines. Avoid nested bordered cards, eyebrow pills above headings, and decorative tags. Reserve Chip for real mutable states or protocol verbs.",
+      "Thermite uses a crisp 4 px / 6 px / 8 px radius scale (zero 16 px bubble cards, zero 999 px pill soup, zero 0 px brutalist harshness; fxbot inherits its proportional scale cleanly). Keep tiny 6 px / 8 px status dots and Switch thumbs naturally circular, separate regions with 1 px hairlines, and reserve restrained Chip readouts for real mutable states only.",
   },
   {
     number: "03",
@@ -57,7 +57,16 @@ const DOSE_CAPS = [
   ["Elevation shadow", "Popovers, dropdown menus, dialogs", "Flat cards by default"],
   ["Stat tiles", "Real metrics with named baselines", "At most 4 in a row"],
   ["Menu items", "Rare actions, destructive item last", "At most 7 lines"],
-  ["Status Dot / Chip", "Real mutable runtime or review state", "0 beside static headings"],
+  [
+    "Corner radius (Thermite)",
+    "Tight 4 px / 6 px / 8 px via --r-* (circular 6 px/8 px status dots & Switch only)",
+    "4 / 6 / 8 px (0 pills)",
+  ],
+  [
+    "Status Dot / Chip",
+    "Real mutable runtime or review state (circular dot + 4 px hairline, no fill)",
+    "0 beside static headings",
+  ],
   ["Animation", "In-flight Loading spinner or active fetch Skeleton", "0 endless idle loops"],
 ] as const;
 
@@ -75,7 +84,11 @@ const COMPONENT_GUIDE = [
   ["1–4 items", "Things, Thing", "Flat hairline rows with inline sparkline and state chip"],
   ["5+ rows", "Grid, Named", "Single-line columns with horizontal scroll on mobile"],
   ["Entity metadata", "Facts, Mono", "Up to 6 key-value pairs without card boxes"],
-  ["Owner decision", "NeedCard", "Amber surface so pending questions stand out first"],
+  [
+    "Owner decision",
+    "NeedCard",
+    "Crisp 6 px hairline panel with 2 px amber state edge (no amber bubble wash)",
+  ],
   [
     "Secrets & tokens",
     "SecretValue, SecretInput",

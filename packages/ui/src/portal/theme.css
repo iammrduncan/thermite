@@ -1,12 +1,32 @@
 /*
  * Manual light/dark theme toggle support layered strictly onto Magnesium's Thermite preset tokens,
- * plus clean structural helpers for sticky chrome synchronization and single-row Magnesium Tabs.
+ * locking refined 4px / 6px / 8px corner radii across system/light/dark modes, plus clean
+ * structural helpers for sticky chrome synchronization and single-row Magnesium Tabs.
  */
+:root {
+  --radius: 0.375rem;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 6px;
+  --r-xl: 8px;
+  --r-2xl: 8px;
+  --r-3xl: 8px;
+  --r-4xl: 4px;
+}
+
 :root.light {
   color-scheme: light;
   --splash-bg: #ffffff;
   --splash-fg: #0a0a0a;
   --splash-muted: #737373;
+  --radius: 0.375rem;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 6px;
+  --r-xl: 8px;
+  --r-2xl: 8px;
+  --r-3xl: 8px;
+  --r-4xl: 4px;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);
@@ -68,6 +88,14 @@
   --splash-bg: #0a0a0a;
   --splash-fg: #fafafa;
   --splash-muted: #a3a3a3;
+  --radius: 0.375rem;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 6px;
+  --r-xl: 8px;
+  --r-2xl: 8px;
+  --r-3xl: 8px;
+  --r-4xl: 4px;
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.205 0 0);

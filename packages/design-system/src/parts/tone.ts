@@ -22,13 +22,13 @@ export const toneText: Record<Tone, string> = {
   none: "text-quiet",
 };
 
-/** A chip: the state's tint behind its colour. */
+/** A chip: minimal hairline border on a transparent surface with semantic state text. */
 export const toneChip: Record<Tone, string> = {
-  good: "bg-good-tint text-good",
-  needs: "bg-needs-tint text-needs",
-  wrong: "bg-wrong-tint text-wrong",
-  working: "bg-working-tint text-working",
-  none: "bg-idle-tint text-idle",
+  good: "border-border text-good",
+  needs: "border-needs-edge text-needs",
+  wrong: "border-wrong-edge text-wrong",
+  working: "border-border text-working",
+  none: "border-border text-idle",
 };
 
 /** The dot inside a chip. */

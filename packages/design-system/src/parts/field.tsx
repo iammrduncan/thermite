@@ -11,7 +11,7 @@ export function Info({ children }: { children: string }) {
       role="img"
       title={children}
       aria-label={children}
-      className="inline-flex size-4 flex-none cursor-help items-center justify-center rounded-full border border-edge text-xs text-quiet"
+      className="inline-flex size-4 flex-none cursor-help items-center justify-center rounded-sm border border-edge text-xs text-quiet"
     >
       i
     </span>

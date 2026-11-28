@@ -58,7 +58,7 @@ export const PAGES: Page[] = [
       {
         file: "space",
         title: "Space and corners",
-        rule: "Consistent spacing rhythm and preset-driven corner radii (3-step on Thermite, proportional 0.625 rem scale on fxbot).",
+        rule: "Consistent spacing rhythm and token-driven corner radii (tight refined 4 px / 6 px / 8 px on Thermite — zero 16 px bubbles, zero 999 px pill soup, zero 0 px harshness; proportional 0.625 rem scale on fxbot).",
       },
       {
         file: "icons",
@@ -77,7 +77,7 @@ export const PAGES: Page[] = [
       {
         file: "guidelines",
         title: "Design guidelines & secret masking",
-        rule: "Practical standards from DESIGN.md: clean white & black OKLCH neutral surfaces (60/30/10), restrained brand accent, flat hairlines, left-aligned hierarchy, honest states, and copy-once SecretValue / SecretInput hygiene.",
+        rule: "Practical standards from DESIGN.md: clean white & black OKLCH neutral surfaces (60/30/10), restrained brand accent, tight refined 4 px / 6 px / 8 px geometry, flat hairlines, zero badge/pill soup, honest states, and copy-once SecretValue / SecretInput hygiene.",
       },
     ],
   },
@@ -91,7 +91,7 @@ export const PAGES: Page[] = [
       {
         file: "anti-slop",
         title: "Avoid (AI slop) vs. Use (Magnesium)",
-        rule: "Every anti-pattern stays isolated inside its Avoid box: nested cards, gradient-square icon logos, decorative badges, plaintext tokens, invented KPI deltas, and muddy warm-paper/brown tints.",
+        rule: "Every anti-pattern stays isolated inside its Avoid box: rounded bubble cards and pastel pill soup, gradient-square icon logos, decorative eyebrows, plaintext tokens, invented KPI deltas, and muddy warm-paper/brown tints.",
       },
     ],
   },
@@ -118,7 +118,7 @@ export const PAGES: Page[] = [
       {
         file: "layout-panes",
         title: "BesidePanel, ResizeGutter, SettingsShell, ResponsiveDialog, FoldPill",
-        rule: "Drag the pane gutter (or use keyboard arrows), switch responsive settings sections, open an adaptive dialog, or expand a fold pill.",
+        rule: "Drag the pane gutter (or use keyboard arrows), switch responsive settings sections, open an adaptive dialog, or expand a compact FoldPill disclosure.",
       },
     ],
   },
@@ -170,7 +170,7 @@ export const PAGES: Page[] = [
       {
         file: "chips",
         title: "Chip, Dot, Count, Legend",
-        rule: "A chip carries a status dot and label on a subtle tint. Dots stand alone in tight spaces; counts call out pending owner decisions.",
+        rule: "A chip pairs a natural circular status dot and semantic label inside a minimal 4 px hairline border (zero pastel bubble fills). Circular dots stand alone in tight spaces; quiet tabular counts call out pending owner decisions.",
       },
       {
         file: "changes",
@@ -219,12 +219,13 @@ export const PAGES: Page[] = [
     id: "asks",
     icon: BellIcon,
     title: "What asks, and what is empty",
-    sentence: "Owner decisions surface in an amber card so the eye finds them first.",
+    sentence:
+      "Owner decisions surface in a crisp flat hairline panel with an amber state edge so the eye finds them first.",
     examples: [
       {
         file: "need-card",
         title: "NeedCard",
-        rule: "Who is asking, the question, one concise note, and the available actions with the primary choice last.",
+        rule: "Crisp 6 px hairline panel with a 2 px amber state edge (no amber bubble wash): who is asking, the question, one concise note, and the available actions with the primary choice last.",
       },
       {
         file: "empty",

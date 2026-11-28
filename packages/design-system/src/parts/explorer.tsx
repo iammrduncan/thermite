@@ -79,10 +79,10 @@ export function Fields({
                     className="grid h-6 grid-cols-[minmax(0,1fr)_32px_24px] items-center gap-2 text-xs"
                   >
                     <span className="truncate">{v.value}</span>
-                    <span className="h-1.5 rounded-full bg-chosen">
+                    <span className="h-1.5 rounded-sm bg-chosen">
                       <span
                         style={{ width: `${Math.round((v.count / most) * 100)}%` }}
-                        className="block h-1.5 rounded-full bg-idle-mark"
+                        className="block h-1.5 rounded-sm bg-idle-mark"
                       />
                     </span>
                     <span className="text-right text-quiet tabular-nums">{v.count}</span>

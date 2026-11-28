@@ -9,17 +9,17 @@
 <title>Thermite v1 — Interactive UI Mockups (Magnesium)</title>
 <style>
 /* ==========================================================================
-   @iammrduncan/magnesium — Clean White & Black (fxbot.sh Neutrals) + Thermite Flame Accent
-   Zero external fonts/CDNs; works offline via file:// and HTTP.
+   @iammrduncan/magnesium — Refined Tight 4px/6px/8px Precision (fxbot.sh + Thermite Flame)
+   Zero 16px bubble cards, zero 999px badge soup, zero external fonts/CDNs.
    ========================================================================== */
 :root {
   --font-sans: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --radius-sm: 4px;
-  --radius-md: 8px;
-  --radius-xl: 14px;
-  --radius-pill: 999px;
+  --radius-md: 6px;
+  --radius-xl: 8px;
+  --radius-pill: 4px;
 
   /* Review chrome backdrop (outside simulated app frame) */
   --stage-bg: #f0f0f0;
@@ -56,8 +56,7 @@
   --working-edge: #bfdbfe;
   --needs: #b45309;
   --needs-tint: #fdf3e2;
-  --needs-card: #fffaf0;
-  --needs-edge: #f1dcae;
+  --needs-edge: #e5e5e5;
   --wrong: #b91c1c;
   --wrong-tint: #fdecec;
   --wrong-edge: #f3caca;
@@ -75,9 +74,9 @@
 
   --toast-bg: #0a0a0a;
   --toast-fg: #ffffff;
-  --shadow-button: 0 1px 0 rgb(0 0 0 / 0.08);
-  --shadow-dialog: 0 16px 40px rgb(0 0 0 / 0.14);
-  --shadow-frame: 0 8px 32px rgb(0 0 0 / 0.08);
+  --shadow-button: none;
+  --shadow-dialog: 0 12px 28px rgb(0 0 0 / 0.14);
+  --shadow-frame: 0 4px 20px rgb(0 0 0 / 0.07);
   --scrim: rgb(0 0 0 / 0.36);
 }
 
@@ -106,8 +105,7 @@ html[data-theme="dark"] {
   --working-edge: #243b6b;
   --needs: #fbbf24;
   --needs-tint: #2e2110;
-  --needs-card: #2a1f0e;
-  --needs-edge: #4d3c18;
+  --needs-edge: #262626;
   --wrong: #f87171;
   --wrong-tint: #2f1717;
   --wrong-edge: #5c2626;
@@ -125,9 +123,9 @@ html[data-theme="dark"] {
 
   --toast-bg: #fafafa;
   --toast-fg: #0a0a0a;
-  --shadow-button: 0 1px 0 rgb(0 0 0 / 0.3);
-  --shadow-dialog: 0 20px 48px rgb(0 0 0 / 0.55);
-  --shadow-frame: 0 10px 36px rgb(0 0 0 / 0.45);
+  --shadow-button: none;
+  --shadow-dialog: 0 16px 36px rgb(0 0 0 / 0.55);
+  --shadow-frame: 0 6px 24px rgb(0 0 0 / 0.45);
   --scrim: rgb(0 0 0 / 0.56);
 }
 
@@ -150,7 +148,7 @@ a { color: inherit; text-decoration: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 
 /* ==========================================================================
-   Prototype Review Chrome (Top Bar)
+   Prototype Review Chrome (Top Bar — Clean Tight Controls)
    ========================================================================== */
 .review-bar {
   position: sticky;
@@ -158,9 +156,9 @@ a { color: inherit; text-decoration: none; }
   z-index: 60;
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 46px;
-  padding: 6px 10px;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 10px;
   background: var(--chrome-bg);
   border-bottom: 1px solid var(--chrome-border);
   color: var(--chrome-text);
@@ -175,46 +173,46 @@ a { color: inherit; text-decoration: none; }
   letter-spacing: -0.01em;
   white-space: nowrap;
   flex-shrink: 0;
+  padding: 6px 0;
 }
 .review-sub {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 400;
   color: var(--chrome-quiet);
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: var(--chrome-surface);
-  border: 1px solid var(--chrome-border);
+  padding: 0;
+  background: transparent;
+  border: 0;
 }
 .review-screens {
   display: flex;
-  align-items: center;
-  gap: 2px;
+  align-items: stretch;
+  gap: 0;
   overflow-x: auto;
   scrollbar-width: none;
   flex: 1 1 auto;
   min-width: 0;
+  align-self: stretch;
 }
 .review-screens::-webkit-scrollbar { display: none; }
 .review-tab {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 6px;
-  border: 1px solid transparent;
-  border-radius: 6px;
+  gap: 5px;
+  min-height: 44px;
+  padding: 0 9px;
+  border: 0;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--chrome-quiet);
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 .review-tab:hover { background: var(--chrome-surface); color: var(--chrome-text); }
 .review-tab[aria-selected="true"] {
   background: var(--chrome-surface);
-  border-color: #404040;
+  border-bottom-color: var(--chrome-flame);
   color: var(--chrome-text);
   font-weight: 600;
 }
@@ -232,32 +230,31 @@ a { color: inherit; text-decoration: none; }
   flex-shrink: 0;
   flex-wrap: nowrap;
   max-width: 100%;
+  padding: 5px 0;
 }
-.review-ks-sub {
-  align-items: center;
-}
+.review-ks-sub { align-items: center; }
 .review-ks-sub:not(.visible) { display: none !important; }
 @media (max-width: 1400px) {
   .review-sub,
   .review-brand-suffix { display: none; }
-  .review-bar { gap: 4px; padding: 5px 8px; }
-  .review-tab { padding: 0 5px; font-size: 11.5px; gap: 3px; }
+  .review-bar { gap: 4px; padding: 0 8px; }
+  .review-tab { padding: 0 6px; font-size: 11.5px; gap: 3px; }
   .chrome-btn { padding: 0 7px; font-size: 11px; }
-  .seg-dark button { padding: 0 5px; font-size: 10.5px; }
+  .seg-dark button { padding: 0 6px; font-size: 10.5px; }
 }
 .seg-dark {
   display: inline-flex;
   background: var(--chrome-surface);
   border: 1px solid var(--chrome-border);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   padding: 2px;
   gap: 2px;
 }
 .seg-dark button {
   height: 24px;
-  padding: 0 6px;
+  padding: 0 7px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--chrome-quiet);
   font-size: 11px;
@@ -277,7 +274,7 @@ a { color: inherit; text-decoration: none; }
   gap: 4px;
   height: 28px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--chrome-border);
   background: var(--chrome-surface);
   color: var(--chrome-text);
@@ -288,20 +285,20 @@ a { color: inherit; text-decoration: none; }
 }
 .chrome-btn:hover { border-color: #525252; background: #262626; }
 .chrome-link {
-  color: var(--chrome-flame);
-  border-color: #5c2d16;
-  background: #2a180d;
+  color: var(--chrome-text);
+  border-color: var(--chrome-border);
+  background: var(--chrome-surface);
 }
-.chrome-link:hover { background: #3b2011; border-color: #7c2d12; }
+.chrome-link:hover { background: #262626; border-color: var(--chrome-flame); color: var(--chrome-flame); }
 
 /* ==========================================================================
-   Preview Stage & Responsive Device Frame
+   Preview Stage & Responsive Device Frame (Crisp 8px Container)
    ========================================================================== */
 .preview-stage {
   display: flex;
   justify-content: center;
-  padding: 12px;
-  min-height: calc(100dvh - 48px);
+  padding: 10px;
+  min-height: calc(100dvh - 46px);
 }
 .device-frame {
   position: relative;
@@ -309,32 +306,33 @@ a { color: inherit; text-decoration: none; }
   flex-direction: column;
   width: 100%;
   max-width: 1440px;
-  min-height: calc(100dvh - 70px);
+  min-height: calc(100dvh - 66px);
   background: var(--background);
   color: var(--foreground);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--shadow-frame);
   overflow: hidden;
   transition: width 180ms ease;
 }
 @media (min-width: 961px) {
   .device-frame.viewport-desktop {
-    height: calc(100dvh - 70px);
+    height: calc(100dvh - 66px);
   }
 }
 .device-frame.viewport-tablet {
   width: 820px;
   max-width: 100%;
+  border-radius: var(--radius-xl);
 }
 .device-frame.viewport-mobile {
   width: 390px;
   max-width: 100%;
   height: 820px;
   min-height: 680px;
-  max-height: calc(100dvh - 72px);
-  border-radius: 22px;
-  border-width: 2px;
+  max-height: calc(100dvh - 68px);
+  border-radius: var(--radius-xl);
+  border-width: 1px;
 }
 
 /* ==========================================================================
@@ -361,7 +359,7 @@ a { color: inherit; text-decoration: none; }
 .icon-sm { width: 14px; height: 14px; }
 
 /* ==========================================================================
-   App Frame (Sidebar + Inset)
+   App Frame (Sidebar + Inset — Tight 4px Items & Zero Capsule Counts)
    ========================================================================== */
 .app-shell {
   display: flex;
@@ -371,8 +369,8 @@ a { color: inherit; text-decoration: none; }
   overflow: hidden;
 }
 .app-sidebar {
-  width: 236px;
-  flex: 0 0 236px;
+  width: 232px;
+  flex: 0 0 232px;
   display: flex;
   flex-direction: column;
   background: var(--sidebar);
@@ -384,7 +382,8 @@ a { color: inherit; text-decoration: none; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 12px 10px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--border);
 }
 .sidebar-brand {
   display: inline-flex;
@@ -393,19 +392,19 @@ a { color: inherit; text-decoration: none; }
   font-weight: 600;
   font-size: 15px;
   letter-spacing: -0.015em;
-  padding: 4px 6px;
-  border-radius: var(--radius-md);
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
 }
 .sidebar-nav {
   flex: 1 1 auto;
   overflow-y: auto;
-  padding: 4px 8px 12px;
+  padding: 8px 8px 12px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .sidebar-foot {
-  padding: 8px 8px 12px;
+  padding: 8px;
   border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -420,24 +419,24 @@ a { color: inherit; text-decoration: none; }
   display: flex;
   align-items: center;
   gap: 9px;
-  height: 36px;
+  height: 34px;
   padding: 0 9px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   border: 0;
   background: transparent;
   width: 100%;
   text-align: left;
-  font-size: 14px;
-  color: var(--foreground);
+  font-size: 13.5px;
+  color: var(--soft);
   cursor: pointer;
   min-width: 0;
-  transition: background 110ms ease;
+  transition: background 100ms ease, color 100ms ease;
 }
-.nav-line:hover { background: var(--muted); }
+.nav-line:hover { background: var(--muted); color: var(--foreground); }
 .nav-line .icon { color: var(--quiet); }
 .nav-line.active {
-  background: var(--flame-tint);
-  color: var(--flame);
+  background: var(--muted);
+  color: var(--foreground);
   font-weight: 600;
 }
 .nav-line.active .icon { color: var(--flame); }
@@ -447,7 +446,7 @@ a { color: inherit; text-decoration: none; }
   justify-content: center;
   width: 32px;
   height: 32px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   border: 0;
   background: transparent;
   color: var(--quiet);
@@ -458,11 +457,11 @@ a { color: inherit; text-decoration: none; }
 .nav-group-sep {
   height: 1px;
   background: var(--border);
-  margin: 8px 6px;
+  margin: 8px 4px;
 }
 .nav-list {
   list-style: none;
-  margin: 2px 0 0 16px;
+  margin: 2px 0 0 14px;
   padding: 0 0 0 8px;
   border-left: 1px solid var(--border);
   display: flex;
@@ -473,25 +472,51 @@ a { color: inherit; text-decoration: none; }
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 34px;
+  height: 32px;
   padding: 0 8px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   border: 0;
   background: transparent;
   width: 100%;
   text-align: left;
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--soft);
   cursor: pointer;
   min-width: 0;
 }
 .nav-item:hover { background: var(--muted); color: var(--foreground); }
-.nav-item.active { background: var(--flame-tint); color: var(--flame); font-weight: 600; }
+.nav-item.active {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
 .nav-delta {
   margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.nav-count {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 12px;
   font-weight: 600;
-  font-variant-numeric: tabular-nums;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  flex-shrink: 0;
+}
+.nav-plugin-label {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--quiet);
+  background: transparent;
+  border: 0;
+  padding: 0;
   flex-shrink: 0;
 }
 .avatar-badge {
@@ -503,6 +528,7 @@ a { color: inherit; text-decoration: none; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
   flex-shrink: 0;
@@ -511,7 +537,7 @@ a { color: inherit; text-decoration: none; }
 /* Mobile / Tablet Topbar + Drawer behavior */
 .mobile-bar {
   display: none;
-  height: 46px;
+  height: 44px;
   flex-shrink: 0;
   align-items: center;
   gap: 8px;
@@ -574,83 +600,98 @@ a { color: inherit; text-decoration: none; }
 }
 
 /* ==========================================================================
-   Shared Magnesium Components (Buttons, Chips, Cards, Inputs, Tabs)
+   Shared Magnesium Components (Tight 4px/6px/8px Controls, Typographic Status)
    ========================================================================== */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 36px;
-  padding: 0 13px;
+  height: 34px;
+  padding: 0 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--input);
   background: var(--background);
   color: var(--foreground);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
 }
-.btn:hover { background: var(--muted); }
+.btn:hover { background: var(--muted); border-color: var(--soft); }
 .btn:focus-visible, .nav-line:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: 2px solid var(--flame);
   outline-offset: 1px;
 }
-.btn-sm { height: 30px; padding: 0 10px; font-size: 12.5px; gap: 5px; }
-.btn-xs { height: 26px; padding: 0 8px; font-size: 12px; gap: 4px; }
-.btn-icon { width: 34px; height: 34px; padding: 0; }
+.btn-sm { height: 28px; padding: 0 10px; font-size: 12.5px; gap: 5px; }
+.btn-xs { height: 24px; padding: 0 8px; font-size: 12px; gap: 4px; border-radius: var(--radius-sm); }
+.btn-icon { width: 32px; height: 32px; padding: 0; }
 .btn-main {
   background: var(--primary);
   border-color: var(--primary);
   color: var(--primary-foreground);
-  box-shadow: var(--shadow-button);
 }
 .btn-main:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+.btn-strong {
+  background: var(--foreground);
+  border-color: var(--foreground);
+  color: var(--background);
+}
+.btn-strong:hover { opacity: 0.88; background: var(--foreground); border-color: var(--foreground); }
 .btn-ghost { border-color: transparent; background: transparent; color: var(--soft); }
-.btn-ghost:hover { background: var(--muted); color: var(--foreground); }
+.btn-ghost:hover { background: var(--muted); border-color: transparent; color: var(--foreground); }
 .btn-danger {
   border-color: var(--wrong-edge);
   color: var(--wrong);
   background: var(--background);
 }
 .btn-danger:hover { background: var(--wrong-tint); }
-.btn-link {
+.btn-link,
+.text-action {
   border: 0;
   background: transparent;
   padding: 0;
   height: auto;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--quiet);
+  cursor: pointer;
+}
+.text-action:hover { color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; }
+.btn-link {
   color: var(--flame);
   font-weight: 600;
   text-decoration: underline;
   text-underline-offset: 3px;
-  text-decoration-color: color-mix(in srgb, var(--flame) 40%, transparent);
 }
-.btn-link:hover { text-decoration-color: var(--flame); background: transparent; }
 
+/* Typographic inline status (natural circular 6px dot + semantic ink on transparent bg — ZERO pastel pills) */
+.status,
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 23px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  font-size: 12px;
-  font-weight: 600;
+  padding: 0;
+  height: auto;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
 }
-.chip-good { background: var(--good-tint); color: var(--good); }
-.chip-working { background: var(--working-tint); color: var(--working); }
-.chip-needs { background: var(--needs-tint); color: var(--needs); }
-.chip-wrong { background: var(--wrong-tint); color: var(--wrong); }
-.chip-idle { background: var(--idle-tint); color: var(--idle); }
-.chip-flame { background: var(--flame-tint); color: var(--flame); }
+.status-good, .chip-good { color: var(--good); }
+.status-working, .chip-working { color: var(--working); }
+.status-needs, .chip-needs { color: var(--needs); }
+.status-wrong, .chip-wrong { color: var(--wrong); }
+.status-idle, .chip-idle { color: var(--quiet); }
+.status-flame, .chip-flame { color: var(--flame); }
 
 .dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   flex-shrink: 0;
   display: inline-block;
@@ -661,33 +702,47 @@ a { color: inherit; text-decoration: none; }
 .dot-wrong { background: var(--wrong); }
 .dot-idle { background: var(--idle-mark); }
 
-.count-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--needs-tint);
-  color: var(--needs);
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  margin-left: auto;
-}
-
 .card {
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-md);
 }
 .card-pad { padding: 16px; }
-.needs-card {
-  background: var(--needs-card);
-  border: 1px solid var(--needs-edge);
-  border-radius: var(--radius-xl);
-  padding: 14px 16px;
+
+.hairline-list {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-left: 0;
+  border-right: 0;
+  background: transparent;
+}
+
+.needs-list {
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--needs);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  overflow: hidden;
+}
+.need-item {
+  padding: 13px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--background);
+}
+.need-item:first-child { border-top: 0; }
+
+.callout-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--good);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+  font-size: 12.5px;
 }
 
 .field-label {
@@ -708,15 +763,15 @@ a { color: inherit; text-decoration: none; }
   border-radius: var(--radius-md);
   background: var(--background);
   color: var(--foreground);
-  padding: 0 11px;
-  height: 36px;
-  font-size: 14px;
-  transition: border-color 110ms ease;
+  padding: 0 10px;
+  height: 34px;
+  font-size: 13.5px;
+  transition: border-color 100ms ease;
 }
 .select {
   appearance: none;
   -webkit-appearance: none;
-  padding-right: 32px;
+  padding-right: 30px;
   text-overflow: ellipsis;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23737373' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
@@ -731,12 +786,10 @@ html[data-theme="dark"] .select {
   display: flex;
   align-items: center;
 }
-.secret-input-wrap .input {
-  padding-right: 38px;
-}
+.secret-input-wrap .input { padding-right: 36px; }
 .secret-eye-btn {
   position: absolute;
-  right: 4px;
+  right: 3px;
   top: 50%;
   transform: translateY(-50%);
   display: inline-flex;
@@ -745,7 +798,7 @@ html[data-theme="dark"] .select {
   width: 28px;
   height: 28px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--quiet);
   cursor: pointer;
@@ -756,9 +809,10 @@ html[data-theme="dark"] .select {
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--good-edge);
-  background: var(--good-tint);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--good);
+  background: var(--sidebar);
   font-size: 12.5px;
 }
 .secret-value-row {
@@ -770,11 +824,11 @@ html[data-theme="dark"] .select {
   padding: 7px 10px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
-  background: var(--background);
+  background: var(--sidebar);
 }
 .textarea {
   height: auto;
-  padding: 9px 11px;
+  padding: 8px 10px;
   resize: vertical;
   line-height: 1.45;
 }
@@ -794,14 +848,14 @@ html[data-theme="dark"] .select {
   flex-wrap: wrap;
 }
 .seg button {
-  height: 28px;
+  height: 26px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--quiet);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -813,9 +867,11 @@ html[data-theme="dark"] .select {
 .seg button[aria-pressed="true"] {
   background: var(--background);
   color: var(--foreground);
+  font-weight: 600;
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
 }
 
+/* Natural circular Switch toggle inside crisp 6px button */
 .switch-btn {
   display: inline-flex;
   align-items: center;
@@ -823,9 +879,9 @@ html[data-theme="dark"] .select {
   border: 1px solid var(--input);
   background: var(--background);
   border-radius: var(--radius-md);
-  height: 32px;
-  padding: 0 10px;
-  font-size: 12.5px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--soft);
   cursor: pointer;
@@ -838,7 +894,7 @@ html[data-theme="dark"] .select {
   border-radius: 999px;
   background: var(--input);
   position: relative;
-  transition: background 120ms ease;
+  transition: background 110ms ease;
   flex-shrink: 0;
 }
 .switch-thumb {
@@ -849,13 +905,16 @@ html[data-theme="dark"] .select {
   position: absolute;
   top: 2px;
   left: 2px;
-  transition: transform 120ms ease;
+  transition: transform 110ms ease;
 }
 .switch-btn[aria-checked="true"] .switch-track { background: var(--good); }
 .switch-btn[aria-checked="true"] .switch-thumb { transform: translateX(12px); }
 .switch-btn[aria-checked="true"] { color: var(--foreground); }
 
-.tabs-bar {
+/* Flat underline tabs & flat underline filter strips (ZERO floating pill capsules) */
+.tabs-bar,
+.filter-tabs,
+.pill-filters {
   display: flex;
   align-items: center;
   gap: 18px;
@@ -863,67 +922,59 @@ html[data-theme="dark"] .select {
   overflow-x: auto;
   scrollbar-width: none;
 }
-.tabs-bar::-webkit-scrollbar { display: none; }
-.tab-btn {
-  height: 38px;
+.tabs-bar::-webkit-scrollbar,
+.filter-tabs::-webkit-scrollbar,
+.pill-filters::-webkit-scrollbar { display: none; }
+.tab-btn,
+.filter-tab,
+.pill-btn {
+  height: 36px;
   border: 0;
   border-bottom: 2px solid transparent;
+  border-radius: 0;
   background: transparent;
   color: var(--quiet);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
   padding: 0 2px;
   cursor: pointer;
   white-space: nowrap;
   margin-bottom: -1px;
 }
-.tab-btn:hover { color: var(--foreground); }
-.tab-btn[aria-selected="true"] {
+.filter-tab,
+.pill-btn {
+  height: 32px;
+  font-size: 12.5px;
+}
+.tab-btn:hover,
+.filter-tab:hover,
+.pill-btn:hover { color: var(--foreground); background: transparent; }
+.tab-btn[aria-selected="true"],
+.filter-tab[aria-pressed="true"],
+.filter-tab[aria-selected="true"],
+.pill-btn[aria-pressed="true"] {
   color: var(--foreground);
   font-weight: 600;
   border-bottom-color: var(--flame);
-}
-
-.pill-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
-.pill-btn {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--background);
-  color: var(--soft);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.pill-btn:hover { background: var(--muted); color: var(--foreground); }
-.pill-btn[aria-pressed="true"] {
-  background: var(--flame-tint);
-  border-color: color-mix(in srgb, var(--flame) 45%, transparent);
-  color: var(--flame);
-  font-weight: 600;
+  background: transparent;
 }
 
 .section-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 12px;
+  flex-wrap: wrap;
   margin-bottom: 10px;
 }
 .section-title {
   margin: 0;
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  white-space: nowrap;
 }
-.section-meta { font-size: 12.5px; color: var(--quiet); }
+.section-meta { font-size: 12px; color: var(--quiet); }
 
 .text-good { color: var(--good); }
 .text-working { color: var(--working); }
@@ -934,7 +985,7 @@ html[data-theme="dark"] .select {
 .text-flame { color: var(--flame); }
 
 /* ==========================================================================
-   Screen 1: Onboarding (Lone Frame)
+   Screen 1: Onboarding (Lone Frame — Refined 8px Card & Flat Step Bar)
    ========================================================================== */
 .onboarding-wrap {
   flex: 1 1 auto;
@@ -951,41 +1002,40 @@ html[data-theme="dark"] .select {
   max-width: 640px;
   background: var(--background);
   border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 26px 28px;
+  border-radius: var(--radius-xl);
+  padding: 24px 26px;
 }
-.viewport-mobile .onboard-card { padding: 18px 16px; border-radius: 14px; }
+.viewport-mobile .onboard-card { padding: 18px 14px; border-radius: var(--radius-xl); }
 .stepper {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 20px;
   margin-bottom: 22px;
+  border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
-.step-pill {
+.step-tab {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--background);
+  height: 34px;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
   color: var(--quiet);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
+  margin-bottom: -1px;
 }
-.step-pill.active {
-  border-color: var(--flame);
-  background: var(--flame-tint);
-  color: var(--flame);
+.step-tab:hover { color: var(--foreground); }
+.step-tab.active {
+  border-bottom-color: var(--flame);
+  color: var(--foreground);
+  font-weight: 600;
 }
-.step-pill.done {
-  border-color: var(--good-edge);
-  background: var(--good-tint);
-  color: var(--good);
-}
+.step-tab.done { color: var(--good); }
 .provider-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
@@ -999,19 +1049,19 @@ html[data-theme="dark"] .select {
   align-items: flex-start;
   gap: 3px;
   padding: 10px 11px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--background);
   text-align: left;
   cursor: pointer;
-  transition: border-color 110ms ease, background 110ms ease;
+  transition: border-color 100ms ease, background 100ms ease;
 }
 .provider-tile:hover { background: var(--muted); }
 .provider-tile.selected {
   border-color: var(--flame);
-  background: var(--flame-tint);
+  background: var(--sidebar);
 }
-.provider-tile-name { font-size: 13.5px; font-weight: 600; color: var(--foreground); }
+.provider-tile-name { font-size: 13px; font-weight: 600; color: var(--foreground); }
 .provider-tile-sub { font-size: 11.5px; color: var(--quiet); }
 .launch-cards {
   display: grid;
@@ -1022,7 +1072,7 @@ html[data-theme="dark"] .select {
 .viewport-mobile .launch-cards { grid-template-columns: 1fr; }
 .launch-card {
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -1031,11 +1081,10 @@ html[data-theme="dark"] .select {
 }
 .launch-card.featured {
   border-color: color-mix(in srgb, var(--flame) 45%, var(--border));
-  background: color-mix(in srgb, var(--flame-tint) 35%, var(--background));
 }
 
 /* ==========================================================================
-   Screen 2: Home (Command Center)
+   Screen 2: Home (Command Center — Flat Hairlines, Zero Bubble Cards)
    ========================================================================== */
 .page-pad {
   max-width: 1040px;
@@ -1064,25 +1113,29 @@ html[data-theme="dark"] .select {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 10px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  padding: 9px 12px;
+  border-radius: 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-left: 0;
+  border-right: 0;
   background: var(--sidebar);
   font-size: 13px;
 }
-.readiness-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--background);
-  font-size: 12.5px;
+.readiness-link {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 13px;
   font-weight: 500;
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--input);
   cursor: pointer;
 }
-.readiness-item:hover { border-color: var(--flame); color: var(--flame); }
+.readiness-link:hover { color: var(--flame); text-decoration-color: var(--flame); }
 
 .need-row {
   display: flex;
@@ -1091,14 +1144,14 @@ html[data-theme="dark"] .select {
   gap: 14px;
   flex-wrap: wrap;
 }
-.need-body { flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.need-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.need-body { flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.need-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; align-self: center; }
 
 .run-row-card {
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 14px 16px;
+  padding: 13px 8px;
   border-top: 1px solid var(--border);
   cursor: pointer;
   transition: background 100ms ease;
@@ -1107,15 +1160,15 @@ html[data-theme="dark"] .select {
 .run-row-card:hover { background: var(--muted); }
 .viewport-mobile .run-row-card { flex-direction: column; align-items: stretch; gap: 10px; }
 .run-row-main { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.run-row-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--quiet); }
+.run-row-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--quiet); }
 .run-row-viz { display: flex; align-items: center; gap: 14px; flex-shrink: 0; }
 .viewport-mobile .run-row-viz { justify-content: space-between; }
 
 /* ==========================================================================
-   Screen 3: Run Workspace (Direction A Split Workbench & Direction B Stream)
+   Screen 3: Run Workspace (Flat Tabs, 4-Cell Hairline Strip, Sharp Workbench)
    ========================================================================== */
 .run-topbar {
-  padding: 10px 18px 10px;
+  padding: 10px 18px;
   border-bottom: 1px solid var(--border);
   background: var(--background);
   display: flex;
@@ -1144,15 +1197,37 @@ html[data-theme="dark"] .select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding: 6px 18px;
+  padding: 0 18px;
+  min-height: 38px;
   background: var(--sidebar);
   border-bottom: 1px solid var(--border);
   font-size: 12.5px;
   flex-shrink: 0;
 }
-.viewport-mobile .dir-bar { padding: 5px 12px; gap: 6px; }
+.viewport-mobile .dir-bar { padding: 4px 12px; gap: 6px; }
+.run-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+  flex-shrink: 0;
+}
+.run-kpi {
+  padding: 8px 18px;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+}
+.run-kpi:first-child { border-left: 0; }
+.viewport-tablet .run-kpi-strip,
+.viewport-mobile .run-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.viewport-tablet .run-kpi:nth-child(odd),
+.viewport-mobile .run-kpi:nth-child(odd) { border-left: 0; }
+.viewport-tablet .run-kpi:nth-child(n+3),
+.viewport-mobile .run-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
+.viewport-mobile .run-kpi { padding: 7px 12px; }
+
 .hint-mobile { display: none; }
 .viewport-tablet .hint-desktop,
 .viewport-mobile .hint-desktop { display: none; }
@@ -1175,7 +1250,7 @@ html[data-theme="dark"] .select {
   flex: 1 1 auto;
   min-width: 0;
   overflow-y: auto;
-  padding: 16px 20px 28px;
+  padding: 16px 18px 28px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -1202,7 +1277,7 @@ html[data-theme="dark"] .select {
 }
 .resize-gutter:hover::before,
 .resize-gutter.dragging::before {
-  width: 3px;
+  width: 2px;
   background: var(--flame);
 }
 .beside-pane {
@@ -1277,20 +1352,22 @@ html[data-theme="dark"] .select {
 }
 .data-table tbody tr { cursor: pointer; transition: background 90ms ease; }
 .data-table tbody tr:hover { background: var(--muted); }
-.data-table tbody tr.selected { background: var(--flame-tint); }
+.data-table tbody tr.selected {
+  background: var(--muted);
+  box-shadow: inset 2px 0 0 var(--flame);
+}
 .attempts-table { table-layout: fixed; width: 100%; }
 .attempts-table th, .attempts-table td { padding: 7px 8px; }
 .attempts-table .col-id { width: 44px; }
 .attempts-table .col-sum { width: auto; }
-.attempts-table .col-out { width: 104px; }
+.attempts-table .col-out { width: 100px; }
 .attempts-table .col-del { width: 84px; text-align: right; }
 .attempts-table .col-lane { width: 64px; text-align: right; }
 .viewport-mobile .attempts-table th,
 .viewport-mobile .attempts-table td { padding: 7px 5px; font-size: 12px; }
 .viewport-mobile .attempts-table .col-id { width: 34px; }
-.viewport-mobile .attempts-table .col-out { width: 92px; }
+.viewport-mobile .attempts-table .col-out { width: 86px; }
 .viewport-mobile .attempts-table .col-del { width: 68px; }
-.viewport-mobile .attempts-table .chip { height: 20px; padding: 0 6px; font-size: 11px; }
 .viewport-mobile .col-hide-sm { display: none; }
 .col-nowrap { white-space: nowrap; }
 @media (min-width: 961px) and (max-width: 1380px) {
@@ -1299,19 +1376,24 @@ html[data-theme="dark"] .select {
   .beside-head .tabs-bar { gap: 11px !important; }
   .beside-head .tab-btn { font-size: 12.5px; }
   .attempts-table th, .attempts-table td { padding: 7px 6px; }
-  .attempts-table .col-out { width: 100px; }
+  .attempts-table .col-out { width: 96px; }
   .attempts-table .col-del { width: 78px; }
   .attempts-table .col-lane { width: 58px; }
 }
 
-/* Trace Steps (fxbot style) */
-.trace-list { display: flex; flex-direction: column; gap: 6px; }
-.trace-item {
+/* Trace Steps (fxbot style — tight 6px hairline list) */
+.trace-list {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--background);
   overflow: hidden;
 }
+.trace-item {
+  border-top: 1px solid var(--border);
+  background: var(--background);
+  overflow: hidden;
+}
+.trace-item:first-child { border-top: 0; }
 .trace-summary {
   display: flex;
   align-items: center;
@@ -1338,7 +1420,7 @@ html[data-theme="dark"] .select {
 /* Unified diff block */
 .diff-box {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   background: var(--code-bg);
   font-family: var(--font-mono);
@@ -1377,9 +1459,9 @@ html[data-theme="dark"] .select {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 9px 12px;
-  border-radius: 10px;
+  padding: 8px 12px;
   border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   background: var(--sidebar);
   font-size: 12px;
   color: var(--soft);
@@ -1412,14 +1494,14 @@ html[data-theme="dark"] .select {
   align-items: center;
   gap: 14px;
   flex-wrap: wrap;
-  padding: 12px 14px;
-  border-radius: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--sidebar);
 }
 .feed-card {
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   background: var(--background);
   padding: 13px 15px;
   display: flex;
@@ -1427,18 +1509,18 @@ html[data-theme="dark"] .select {
   gap: 10px;
 }
 .feed-card.needs-highlight {
-  border-color: var(--needs-edge);
-  background: var(--needs-card);
+  border-left: 2px solid var(--needs);
+  background: var(--background);
 }
 .gain-bar-track {
   width: 88px;
   height: 6px;
-  border-radius: 999px;
+  border-radius: 2px;
   background: var(--muted);
   overflow: hidden;
   flex-shrink: 0;
 }
-.gain-bar-fill { height: 100%; border-radius: 999px; }
+.gain-bar-fill { height: 100%; border-radius: 2px; }
 .steer-rail {
   flex-shrink: 0;
   border-top: 1px solid var(--border);
@@ -1470,6 +1552,7 @@ html[data-theme="dark"] .select {
   height: 100%;
   background: var(--background);
   border-left: 1px solid var(--border);
+  border-radius: 0;
   box-shadow: var(--shadow-dialog);
   display: flex;
   flex-direction: column;
@@ -1503,6 +1586,7 @@ html[data-theme="dark"] .select {
   padding: 12px 14px;
   background: var(--code-bg);
   border-top: 1px solid var(--border);
+  border-radius: 0;
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.55;
@@ -1525,7 +1609,7 @@ html[data-theme="dark"] .select {
 .viewport-mobile .radio-cards { grid-template-columns: repeat(2, 1fr); }
 .radio-card {
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--background);
   text-align: left;
@@ -1537,7 +1621,7 @@ html[data-theme="dark"] .select {
 .radio-card:hover { background: var(--muted); }
 .radio-card.selected {
   border-color: var(--flame);
-  background: var(--flame-tint);
+  background: var(--sidebar);
 }
 .preflight-list {
   list-style: none;
@@ -1555,12 +1639,12 @@ html[data-theme="dark"] .select {
    ========================================================================== */
 .machine-card {
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-md);
   background: var(--background);
   overflow: hidden;
 }
 .machine-head {
-  padding: 14px 16px;
+  padding: 12px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1570,7 +1654,7 @@ html[data-theme="dark"] .select {
   border-bottom: 1px solid var(--border);
 }
 .device-row {
-  padding: 12px 16px;
+  padding: 11px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1579,27 +1663,19 @@ html[data-theme="dark"] .select {
   border-top: 1px solid var(--border);
 }
 .device-row:first-child { border-top: 0; }
-.wall-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--background);
+.meta-mono {
   font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--soft);
+  font-size: 12px;
+  color: var(--quiet);
 }
 .util-track {
   width: 68px;
   height: 6px;
-  border-radius: 999px;
+  border-radius: 2px;
   background: var(--muted);
   overflow: hidden;
 }
-.util-fill { height: 100%; background: var(--working); border-radius: 999px; }
+.util-fill { height: 100%; background: var(--working); border-radius: 2px; }
 
 /* Modal inside device-frame */
 .modal-scrim {
@@ -1620,7 +1696,7 @@ html[data-theme="dark"] .select {
   overflow-y: auto;
   background: var(--background);
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: var(--radius-xl);
   box-shadow: var(--shadow-dialog);
   padding: 20px 22px;
   display: flex;
@@ -1631,12 +1707,15 @@ html[data-theme="dark"] .select {
 .viewport-mobile .modal-box {
   max-width: 100%;
   max-height: 92%;
-  border-radius: 16px 16px 0 0;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
   padding: 18px 16px;
 }
 .cmd-box {
   padding: 10px 12px;
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--code-bg);
   font-family: var(--font-mono);
@@ -1662,9 +1741,9 @@ html[data-theme="dark"] .select {
 .viewport-mobile .kb-grid { grid-template-columns: 1fr; }
 .tree-box {
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   background: var(--sidebar);
-  padding: 8px;
+  padding: 6px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1675,7 +1754,7 @@ html[data-theme="dark"] .select {
   gap: 7px;
   height: 30px;
   padding-right: 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 0;
   background: transparent;
   text-align: left;
@@ -1685,10 +1764,14 @@ html[data-theme="dark"] .select {
   width: 100%;
 }
 .tree-row:hover { background: var(--muted); color: var(--foreground); }
-.tree-row.active { background: var(--flame-tint); color: var(--flame); font-weight: 600; }
+.tree-row.active {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
 .tree-l1 { padding-left: 8px; font-weight: 600; color: var(--foreground); }
-.tree-l2 { padding-left: 22px; }
-.tree-l3 { padding-left: 36px; }
+.tree-l2 { padding-left: 20px; }
+.tree-l3 { padding-left: 34px; }
 
 .settings-shell {
   display: grid;
@@ -1701,21 +1784,53 @@ html[data-theme="dark"] .select {
 .settings-rail {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 .viewport-mobile .settings-rail,
 .viewport-tablet .settings-rail {
   flex-direction: row;
   flex-wrap: wrap;
-  gap: 4px;
-  padding-bottom: 2px;
+  gap: 16px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0;
+}
+.settings-rail button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: left;
+}
+.settings-rail button:hover { background: var(--muted); color: var(--foreground); }
+.settings-rail button[aria-selected="true"] {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
 }
 .viewport-mobile .settings-rail button,
 .viewport-tablet .settings-rail button {
-  height: 32px;
-  padding: 0 9px;
+  height: 34px;
+  padding: 0 2px;
+  margin-bottom: -1px;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
   font-size: 12.5px;
   gap: 6px;
+}
+.viewport-mobile .settings-rail button[aria-selected="true"],
+.viewport-tablet .settings-rail button[aria-selected="true"] {
+  background: transparent;
+  border-bottom-color: var(--flame);
 }
 .mobile-scroll-cue {
   display: none;
@@ -1727,28 +1842,6 @@ html[data-theme="dark"] .select {
 }
 .viewport-mobile .mobile-scroll-cue { display: block; }
 .settings-rail::-webkit-scrollbar { display: none; }
-.settings-rail button {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 36px;
-  padding: 0 11px;
-  border-radius: var(--radius-md);
-  border: 0;
-  background: transparent;
-  color: var(--soft);
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  text-align: left;
-}
-.settings-rail button:hover { background: var(--muted); color: var(--foreground); }
-.settings-rail button[aria-selected="true"] {
-  background: var(--flame-tint);
-  color: var(--flame);
-  font-weight: 600;
-}
 
 .policy-matrix {
   width: 100%;
@@ -1766,11 +1859,11 @@ html[data-theme="dark"] .select {
 .popover-wrap { position: relative; display: inline-flex; }
 .popover-card {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 4px);
   right: 0;
   width: 280px;
   padding: 12px;
-  border-radius: 12px;
+  border-radius: var(--radius-xl);
   border: 1px solid var(--border);
   background: var(--background);
   box-shadow: var(--shadow-dialog);
@@ -1792,8 +1885,9 @@ html[data-theme="dark"] .select {
   display: none;
   align-items: center;
   gap: 12px;
-  padding: 10px 14px;
-  border-radius: 10px;
+  padding: 9px 14px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border);
   background: var(--toast-bg);
   color: var(--toast-fg);
   font-size: 13px;
@@ -1803,6 +1897,7 @@ html[data-theme="dark"] .select {
 .toast.show { display: flex; }
 .toast button {
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--chrome-flame);
   font-weight: 600;
@@ -1815,16 +1910,20 @@ html[data-theme="dark"] .select {
 .chart-node { cursor: pointer; transition: r 100ms ease; }
 .chart-node:hover { r: 6; }
 
-/* Native viewport media queries (mirror simulated 820px / 390px modes when opened directly on tablet/mobile) */
+/* Native viewport media queries (mirror simulated 820px / 390px modes) */
 @media (max-width: 960px) {
-  .review-bar { flex-wrap: wrap; padding: 6px 8px; gap: 5px; }
+  .review-bar { flex-wrap: wrap; padding: 0 8px; gap: 5px; }
   .review-vp-group { display: none; }
   .review-controls { margin-left: auto; }
-  .review-screens { order: 3; flex: 1 0 100%; padding-top: 2px; border-top: 1px solid var(--chrome-border); }
+  .review-screens { order: 3; flex: 1 0 100%; border-top: 1px solid var(--chrome-border); }
+  .review-tab { min-height: 36px; }
   .preview-stage { padding: 8px; }
   .resize-gutter { display: none; }
   .hint-desktop { display: none; }
   .hint-mobile { display: inline; }
+  .run-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .run-kpi:nth-child(odd) { border-left: 0; }
+  .run-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
   .beside-pane {
     position: absolute;
     inset: 0;
@@ -1841,27 +1940,38 @@ html[data-theme="dark"] .select {
   .settings-rail {
     flex-direction: row;
     flex-wrap: wrap;
-    gap: 4px;
-    padding-bottom: 2px;
+    gap: 16px;
+    border-left: 0;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0;
   }
   .settings-rail button {
-    height: 32px;
-    padding: 0 9px;
+    height: 34px;
+    padding: 0 2px;
+    margin-bottom: -1px;
+    border-radius: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
     font-size: 12.5px;
     gap: 6px;
+  }
+  .settings-rail button[aria-selected="true"] {
+    background: transparent;
+    border-bottom-color: var(--flame);
   }
 }
 
 @media (max-width: 600px) {
-  .preview-stage { padding: 4px; }
-  .review-bar { padding: 5px 8px; gap: 5px; }
+  .preview-stage { padding: 0; }
+  .device-frame { border-left: 0; border-right: 0; border-radius: 0; }
+  .review-bar { padding: 0 8px; gap: 5px; }
   .review-brand > span:not(.mark) { display: none; }
   .review-controls { gap: 4px; }
   .seg-dark button { padding: 0 6px; font-size: 11px; }
   .chrome-btn { padding: 0 7px; font-size: 11px; height: 26px; }
   .page-pad { padding: 14px 12px 30px; gap: 16px; }
   .onboarding-wrap { padding: 16px 12px 28px; }
-  .onboard-card { padding: 18px 14px; border-radius: 14px; }
+  .onboard-card { padding: 18px 14px; border-radius: var(--radius-xl); }
   .provider-grid { grid-template-columns: 1fr 1fr; }
   .launch-cards, .form-row-2 { grid-template-columns: 1fr; }
   .radio-cards { grid-template-columns: repeat(2, 1fr); }
@@ -1874,13 +1984,13 @@ html[data-theme="dark"] .select {
   .run-actions-cluster .switch-btn { height: 26px; padding: 0 8px; font-size: 12px; gap: 6px; }
   .lbl-long { display: none; }
   .lbl-short { display: inline; }
-  .dir-bar { padding: 5px 12px; gap: 6px; }
+  .dir-bar { padding: 4px 12px; gap: 6px; }
+  .run-kpi { padding: 7px 12px; }
   .workbench-canvas, .stream-scroll { padding: 12px; }
   .attempts-table th, .attempts-table td { padding: 7px 5px; font-size: 12px; }
   .attempts-table .col-id { width: 34px; }
-  .attempts-table .col-out { width: 92px; }
+  .attempts-table .col-out { width: 86px; }
   .attempts-table .col-del { width: 68px; }
-  .attempts-table .chip { height: 20px; padding: 0 6px; font-size: 11px; }
   .col-hide-sm { display: none; }
   .mobile-scroll-cue { display: block; }
   .steer-rail-inner { flex-wrap: wrap; }
@@ -1889,33 +1999,15 @@ html[data-theme="dark"] .select {
   .beside-head .tabs-bar { gap: 11px; }
   .beside-head .tab-btn { font-size: 12.5px; }
   .modal-scrim { position: fixed; inset: 0; padding: 0; align-items: flex-end; z-index: 80; }
-  .modal-box { max-width: 100%; max-height: 90dvh; border-radius: 16px 16px 0 0; padding: 18px 16px; }
+  .modal-box { max-width: 100%; max-height: 90dvh; border-radius: var(--radius-xl) var(--radius-xl) 0 0; padding: 18px 16px; }
   .drawer-scrim { position: fixed; inset: 0; z-index: 78; }
-  .toast { position: fixed; bottom: 12px; right: 12px; left: 12px; max-width: none; z-index: 90; }
+  .toast { position: fixed; bottom: 12px; right: 12px; left: 12px; max-width: none; border-radius: var(--radius-xl); z-index: 90; }
   .input, .select, .textarea { font-size: 16px; }
 }
 
 /* ==========================================================================
-   Screen 7: Observability Explorer (Grafana / Datadog / Logs Workbench)
+   Screen 7: Observability Explorer (Sharp 0px Logs & SQL Workbench — Zero Badge Soup)
    ========================================================================== */
-.nav-plugin-tag {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--background);
-  color: var(--quiet);
-  flex-shrink: 0;
-}
-.nav-line.active .nav-plugin-tag {
-  border-color: color-mix(in srgb, var(--flame) 35%, transparent);
-  background: var(--background);
-  color: var(--flame);
-}
-
 .exp-shell {
   display: flex;
   flex-direction: column;
@@ -1958,7 +2050,7 @@ html[data-theme="dark"] .select {
 .exp-index-tabs {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 16px;
   overflow-x: auto;
   scrollbar-width: none;
   margin-top: 2px;
@@ -1966,12 +2058,13 @@ html[data-theme="dark"] .select {
 .exp-index-tabs::-webkit-scrollbar { display: none; }
 .exp-idx-btn {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  align-items: baseline;
+  gap: 5px;
   height: 34px;
   padding: 0 2px;
   border: 0;
   border-bottom: 2px solid transparent;
+  border-radius: 0;
   background: transparent;
   color: var(--quiet);
   font-size: 13px;
@@ -1988,15 +2081,15 @@ html[data-theme="dark"] .select {
 .exp-idx-cnt {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: var(--muted);
+  font-size: 11.5px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--quiet);
 }
 .exp-idx-btn[aria-selected="true"] .exp-idx-cnt {
-  background: var(--flame-tint);
-  color: var(--flame);
+  background: transparent;
+  color: var(--soft);
 }
 
 /* Query / Filter Bar */
@@ -2006,7 +2099,7 @@ html[data-theme="dark"] .select {
   background: var(--sidebar);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 .exp-search-box {
@@ -2014,8 +2107,8 @@ html[data-theme="dark"] .select {
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
-  min-height: 36px;
-  padding: 4px 8px;
+  min-height: 34px;
+  padding: 3px 8px;
   border-radius: var(--radius-md);
   border: 1px solid var(--input);
   background: var(--background);
@@ -2030,7 +2123,7 @@ html[data-theme="dark"] .select {
   border: 0;
   background: transparent;
   outline: none !important;
-  font-size: 13px;
+  font-size: 12.5px;
   height: 26px;
   padding: 0 4px;
 }
@@ -2038,25 +2131,25 @@ html[data-theme="dark"] .select {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 5px 0 7px;
-  border-radius: 5px;
+  height: 22px;
+  padding: 0 4px 0 6px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: var(--muted);
+  background: var(--sidebar);
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--foreground);
   max-width: 100%;
 }
 .exp-chip.exclude {
-  border-color: var(--wrong-edge);
-  background: var(--wrong-tint);
+  border-color: var(--wrong);
   color: var(--wrong);
+  background: var(--background);
 }
 .exp-chip.slice {
-  border-color: color-mix(in srgb, var(--flame) 45%, transparent);
-  background: var(--flame-tint);
+  border-color: var(--flame);
   color: var(--flame);
+  background: var(--background);
 }
 .exp-chip-toggle {
   border: 0;
@@ -2086,7 +2179,7 @@ html[data-theme="dark"] .select {
   cursor: pointer;
   padding: 0;
 }
-.exp-chip-x:hover { background: var(--border); color: var(--foreground); }
+.exp-chip-x:hover { background: var(--muted); color: var(--foreground); }
 .exp-quick-hints {
   display: flex;
   align-items: center;
@@ -2095,28 +2188,29 @@ html[data-theme="dark"] .select {
   font-size: 11.5px;
   color: var(--quiet);
 }
-.exp-hint-pill {
-  border: 1px solid var(--border);
-  background: var(--background);
+.exp-hint-link {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--soft);
-  border-radius: 5px;
-  padding: 1px 7px;
+  padding: 0;
   font-family: var(--font-mono);
   font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--input);
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
 }
-.exp-hint-pill:hover { border-color: var(--flame); color: var(--flame); }
+.exp-hint-link:hover { color: var(--flame); text-decoration-color: var(--flame); }
 
 /* Filtered Telemetry Ribbon (4-Stat Flat Hairline Strip) + Stacked Timeline Histogram */
 .exp-viz-band {
-  padding: 8px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--background);
   display: flex;
   flex-direction: column;
-  gap: 7px;
   flex-shrink: 0;
 }
 .exp-viz-mobile-toggle {
@@ -2125,9 +2219,10 @@ html[data-theme="dark"] .select {
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 6px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
+  padding: 7px 10px;
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
   background: var(--sidebar);
   font-size: 12px;
   font-weight: 600;
@@ -2137,18 +2232,16 @@ html[data-theme="dark"] .select {
 .exp-viz-collapsible {
   display: flex;
   flex-direction: column;
-  gap: 7px;
 }
 .exp-kpi-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--sidebar);
-  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--background);
 }
 .exp-kpi {
-  padding: 6px 10px;
+  padding: 7px 14px;
   min-width: 0;
   border-left: 1px solid var(--border);
 }
@@ -2181,10 +2274,9 @@ html[data-theme="dark"] .select {
 }
 .exp-hist-wrap {
   position: relative;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 0;
   background: var(--card);
-  padding: 6px 10px 5px;
+  padding: 6px 14px 5px;
 }
 .exp-hist-head {
   display: flex;
@@ -2205,18 +2297,18 @@ html[data-theme="dark"] .select {
 .exp-leg-item {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   font-size: 11px;
   color: var(--soft);
 }
 .exp-leg-sq {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 2px;
   display: inline-block;
   flex-shrink: 0;
 }
-.exp-hist-svg { display: block; width: 100%; height: 54px; }
+.exp-hist-svg { display: block; width: 100%; height: 52px; }
 .exp-hist-axes {
   display: flex;
   justify-content: space-between;
@@ -2231,11 +2323,11 @@ html[data-theme="dark"] .select {
 .exp-hist-tooltip {
   position: absolute;
   top: 6px;
-  right: 10px;
+  right: 14px;
   z-index: 15;
   pointer-events: none;
   padding: 6px 9px;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--background);
   box-shadow: var(--shadow-dialog);
@@ -2294,6 +2386,7 @@ html[data-theme="dark"] .select {
   justify-content: space-between;
   width: 100%;
   border: 0;
+  border-radius: 0;
   background: transparent;
   padding: 3px 2px 5px;
   font-size: 11.5px;
@@ -2307,7 +2400,7 @@ html[data-theme="dark"] .select {
   flex-direction: column;
   gap: 2px;
   padding: 3px 4px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .exp-facet-opt:hover { background: var(--muted); }
@@ -2340,13 +2433,14 @@ html[data-theme="dark"] .select {
 }
 .exp-facet-bar {
   height: 2px;
-  border-radius: 99px;
+  border-radius: 2px;
   background: var(--border);
   margin-left: 19px;
   overflow: hidden;
 }
 .exp-facet-bar-fill {
   height: 100%;
+  border-radius: 2px;
   background: var(--flame);
   opacity: 0.65;
 }
@@ -2358,7 +2452,7 @@ html[data-theme="dark"] .select {
   z-index: 16;
 }
 
-/* Center Event Stream */
+/* Center Event Stream (Zero Pastel Badges — Pure Typographic Log Rows) */
 .exp-stream-pane {
   flex: 1 1 auto;
   min-width: 0;
@@ -2395,21 +2489,21 @@ html[data-theme="dark"] .select {
 }
 .exp-row:hover { background: var(--muted); }
 .exp-row.selected {
-  background: var(--flame-tint);
+  background: var(--muted);
   box-shadow: inset 2px 0 0 var(--flame);
 }
 .exp-row-inner {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 7px 11px;
+  padding: 7px 12px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 .exp-row-top {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 .exp-row-main {
@@ -2425,19 +2519,20 @@ html[data-theme="dark"] .select {
   color: var(--quiet);
   flex-shrink: 0;
 }
-.exp-kind-badge {
+.exp-kind-text {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 4px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   flex-shrink: 0;
   white-space: nowrap;
 }
 .exp-run-tag {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--soft);
+  color: var(--quiet);
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -2453,17 +2548,17 @@ html[data-theme="dark"] .select {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.exp-metric-pill {
+.exp-metric-text {
   margin-left: auto;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   flex-shrink: 0;
   white-space: nowrap;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--muted);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
 }
 .exp-meta-tags {
   display: flex;
@@ -2495,17 +2590,11 @@ html[data-theme="dark"] .select {
   min-height: 0;
   overflow-y: auto;
 }
-.exp-saved-views {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
 .exp-sql-editor {
   width: 100%;
-  min-height: 124px;
+  min-height: 120px;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--input);
   background: var(--code-bg);
   color: var(--foreground);
@@ -2532,7 +2621,7 @@ html[data-theme="dark"] .select {
 .hairline-stats-2 .hairline-stat:nth-child(n+3) { border-top: 1px solid var(--border); }
 .exp-sql-table-wrap {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   background: var(--card);
 }
@@ -2550,12 +2639,12 @@ html[data-theme="dark"] .select {
 .exp-inline-bar {
   width: 56px;
   height: 6px;
-  border-radius: 99px;
+  border-radius: 2px;
   background: var(--muted);
   overflow: hidden;
   flex-shrink: 0;
 }
-.exp-inline-bar-fill { height: 100%; border-radius: 99px; }
+.exp-inline-bar-fill { height: 100%; border-radius: 2px; }
 
 /* Inspector Fields & Context */
 .exp-insp-meta {
@@ -2606,7 +2695,7 @@ html[data-theme="dark"] .select {
   justify-content: center;
   width: 22px;
   height: 22px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--background);
   color: var(--soft);
@@ -2615,12 +2704,12 @@ html[data-theme="dark"] .select {
   font-weight: 600;
   cursor: pointer;
 }
-.exp-f-btn:hover { border-color: var(--flame); color: var(--flame); background: var(--flame-tint); }
-.exp-f-btn.excl:hover { border-color: var(--wrong); color: var(--wrong); background: var(--wrong-tint); }
+.exp-f-btn:hover { border-color: var(--flame); color: var(--flame); background: var(--muted); }
+.exp-f-btn.excl:hover { border-color: var(--wrong); color: var(--wrong); background: var(--muted); }
 .exp-json-pre {
   margin: 0;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--code-bg);
   font-family: var(--font-mono);
@@ -2635,7 +2724,7 @@ html[data-theme="dark"] .select {
   align-items: center;
   gap: 7px;
   padding: 7px 9px;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--background);
   cursor: pointer;
@@ -2644,8 +2733,8 @@ html[data-theme="dark"] .select {
 }
 .exp-ctx-row:hover { background: var(--muted); }
 .exp-ctx-row.current {
-  border-color: color-mix(in srgb, var(--flame) 55%, transparent);
-  background: var(--flame-tint);
+  border-color: var(--flame);
+  background: var(--sidebar);
 }
 
 /* Explorer Responsive (Tablet 820px & Mobile 390px — Simulated + Native) */
@@ -2656,22 +2745,20 @@ html[data-theme="dark"] .select {
   flex: 1 1 auto;
 }
 .viewport-tablet .exp-workbench,
-.viewport-mobile .exp-workbench {
-  position: static;
-}
+.viewport-mobile .exp-workbench { position: static; }
 .viewport-tablet .exp-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .viewport-tablet .exp-kpi:nth-child(odd) { border-left: 0; }
 .viewport-tablet .exp-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
 .viewport-mobile .exp-viz-mobile-toggle { display: flex; }
 .viewport-mobile .exp-viz-collapsible.mobile-collapsed { display: none; }
 .viewport-mobile .exp-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.viewport-mobile .exp-kpi { padding: 5px 8px; }
+.viewport-mobile .exp-kpi { padding: 6px 10px; }
 .viewport-mobile .exp-kpi:nth-child(odd) { border-left: 0; }
 .viewport-mobile .exp-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
 .viewport-mobile .exp-kpi-val { font-size: 13.5px; }
 .viewport-mobile .exp-topbar { padding: 8px 10px 0; gap: 6px; }
-.viewport-mobile .exp-query-band,
-.viewport-mobile .exp-viz-band { padding: 6px 10px; gap: 6px; }
+.viewport-mobile .exp-query-band { padding: 6px 10px; gap: 5px; }
+.viewport-mobile .exp-hist-wrap { padding: 6px 10px 5px; }
 .viewport-mobile .exp-quick-hints { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
 .viewport-mobile .exp-quick-hints::-webkit-scrollbar { display: none; }
 .viewport-mobile .exp-controls-cluster { margin-left: 0; width: 100%; }
@@ -2734,10 +2821,11 @@ html[data-theme="dark"] .select {
   .exp-viz-mobile-toggle { display: flex; }
   .exp-viz-collapsible.mobile-collapsed { display: none; }
   .exp-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .exp-kpi { padding: 5px 8px; }
+  .exp-kpi { padding: 6px 10px; }
   .exp-kpi-val { font-size: 13.5px; }
   .exp-topbar { padding: 8px 10px 0; gap: 6px; }
-  .exp-query-band, .exp-viz-band { padding: 6px 10px; gap: 6px; }
+  .exp-query-band { padding: 6px 10px; gap: 5px; }
+  .exp-hist-wrap { padding: 6px 10px 5px; }
   .exp-quick-hints { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .exp-quick-hints > span { white-space: nowrap; flex-shrink: 0; }
   .exp-quick-hints::-webkit-scrollbar { display: none; }
@@ -2775,7 +2863,7 @@ html[data-theme="dark"] .select {
       </svg>
     </span>
     <span>Thermite v1<span class="review-brand-suffix"> Mockups</span></span>
-    <span class="review-sub">Magnesium</span>
+    <span class="review-sub">· Magnesium</span>
   </div>
 
   <nav class="review-screens" role="tablist" aria-label="Screens">
@@ -2890,6 +2978,7 @@ html[data-theme="dark"] .select {
     eyeOff: '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>'
   };
   const ico = (name, cls = 'icon') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+  const statusHtml = (tone, label) => `<span class="status status-${tone}"><span class="dot dot-${tone}"></span><span>${label}</span></span>`;
   const markHtml = () => `<span class="mark" aria-hidden="true"><svg viewBox="0 0 64 64" width="24" height="24"><path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="#111315" stroke-width="3" stroke-linejoin="round"/><path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/><path d="M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z" fill="#fff6da"/><ellipse cx="20.4" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/><ellipse cx="43.6" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/><ellipse cx="25" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/><circle cx="23.63" cy="39.26" r="1.05" fill="#fdfdfd"/><ellipse cx="39" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/><circle cx="37.63" cy="39.26" r="1.05" fill="#fdfdfd"/><path d="M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z" fill="#642d24" stroke="#111315" stroke-width="1.4" stroke-linejoin="round"/><path d="M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z" fill="#df482e"/></svg></span>`;
 
   /* ========================================================================
@@ -3003,6 +3092,7 @@ html[data-theme="dark"] .select {
     ],
 
     // Screen 3: Run Workspace
+    runViewTab: 'summary', // 'summary' | 'trace' | 'attempts' | 'results'
     runDir: 'A', // 'A' Split Workbench | 'B' Focused Stream
     runPaused: false,
     runLive: false,
@@ -3156,7 +3246,7 @@ html[data-theme="dark"] .select {
     {
       id: 43, champion: null, lane: 'lane-2', at: 'Now', duration: '18s',
       title: 'Double-buffer K/V tiles into shared memory with cp.async.cg',
-      outcome: 'measuring', outcomeLabel: 'Measuring', tone: 'working',
+      outcome: 'measuring', outcomeLabel: 'Running', tone: 'working',
       toks: null, delta: 'Block 3/6', deltaNum: 0,
       file: 'src/kernels/prefill_mma.cu',
       judge: 'Interleaved A/B + B/A running on linux-gpu-01 > RTX 4090 (GPU-drain verified).',
@@ -3171,7 +3261,7 @@ html[data-theme="dark"] .select {
     {
       id: 42, champion: null, lane: 'lane-1', at: '4m ago', duration: '44s',
       title: 'Swizzle shared-memory layout (XOR bank map) + warp-level softmax reduce',
-      outcome: 'needs', outcomeLabel: 'Needs review', tone: 'needs',
+      outcome: 'needs', outcomeLabel: 'Held', tone: 'needs',
       toks: 1621, delta: '+9.4%', deltaNum: 9.4,
       file: 'src/kernels/prefill_mma.cu',
       judge: 'Public seq=1024: 1,621 tok/s (+9.4% vs champ #6). Held-out seq=4096: +7.9% with +/-2.1% jitter -> non-blocking auditor hold.',
@@ -3186,10 +3276,10 @@ html[data-theme="dark"] .select {
     {
       id: 39, champion: 6, lane: 'lane-1', at: '19m ago', duration: '41s',
       title: 'Fuse QK^T scale into MMA accumulator epilogue and drop temp buffer',
-      outcome: 'champion', outcomeLabel: 'Champion #6', tone: 'good',
+      outcome: 'champion', outcomeLabel: 'Promoted', tone: 'good',
       toks: 1482, delta: '+18.4%', deltaNum: 18.4,
       file: 'src/kernels/prefill_mma.cu',
-      judge: 'Promoted & synced via git-sync (push -> thermite/llama-prefill-cuda @ 9d4e2a1). 6/6 A/B+B/A wins; held-out +17.9%.',
+      judge: 'Promoted Champion #6 & synced via git-sync (push -> thermite/llama-prefill-cuda @ 9d4e2a1). 6/6 A/B+B/A wins; held-out +17.9%.',
       diff: [
         { t: 'ctx', ln: 204, s: '  // Accumulate FP32 MMA fragments before softmax' },
         { t: 'del', ln: 205, s: '- store_scores_temp(tmp_buf, frag_c);' },
@@ -3215,7 +3305,7 @@ html[data-theme="dark"] .select {
     {
       id: 31, champion: 5, lane: 'lane-2', at: '48m ago', duration: '43s',
       title: 'Vectorize global Q loads to 128-bit float4 aligned reads',
-      outcome: 'champion', outcomeLabel: 'Champion #5', tone: 'good',
+      outcome: 'champion', outcomeLabel: 'Promoted', tone: 'good',
       toks: 1408, delta: '+12.5%', deltaNum: 12.5,
       file: 'src/kernels/prefill_load.cuh',
       judge: 'Promoted Champion #5 (6/6 A/B+B/A blocks, p < 0.001).',
@@ -3227,7 +3317,7 @@ html[data-theme="dark"] .select {
     {
       id: 26, champion: null, lane: 'lane-1', at: '1h ago', duration: '9s',
       title: 'Try asynchronous TMA descriptor path on SM89 target',
-      outcome: 'invalid', outcomeLabel: 'Build failed', tone: 'wrong',
+      outcome: 'invalid', outcomeLabel: 'Invalid', tone: 'wrong',
       toks: null, delta: 'Invalid (1/5)', deltaNum: 0,
       file: 'src/kernels/prefill_mma.cu',
       judge: 'nvcc error: __cuda_tma_load requires sm_90+. Circuit breaker count 1/5 (auto-pauses at 5 identical build errors).',
@@ -4464,7 +4554,7 @@ LIMIT 50;`
   }
 
   /* ========================================================================
-     Sidebar Shell Wrapper (Used by Screens 2, 3, 4, 5, 6)
+     Sidebar Shell Wrapper (Used by Screens 2, 3, 4, 5, 6, 7)
      ======================================================================== */
   function wrapShell(activeNav, mobileTitle, mainHtml) {
     const needsCount = state.needs.length;
@@ -4480,18 +4570,18 @@ LIMIT 50;`
         <nav class="sidebar-nav">
           <button type="button" class="nav-line ${activeNav === 'home' ? 'active' : ''}" data-go-screen="home">
             ${ico('home')} <span class="truncate">Home</span>
-            ${needsCount > 0 ? `<span class="count-badge">${needsCount}</span>` : ''}
+            ${needsCount > 0 ? `<span class="nav-count text-needs">${needsCount}</span>` : ''}
           </button>
           <button type="button" class="nav-line ${activeNav === 'compute' ? 'active' : ''}" data-go-screen="compute">
             ${ico('cpu')} <span class="truncate">Compute</span>
-            <span class="nav-delta text-quiet" style="font-weight:500;">${state.machines.length}</span>
+            <span class="nav-count text-quiet" style="font-weight:500;">${state.machines.length}</span>
           </button>
           <button type="button" class="nav-line ${activeNav === 'knowledge' ? 'active' : ''}" data-go-ks="knowledge">
             ${ico('book')} <span class="truncate">Knowledge</span>
           </button>
           <button type="button" class="nav-line ${activeNav === 'explorer' ? 'active' : ''}" data-go-screen="explorer" title="sql-explorer plugin (nav.item slot)">
             ${ico('activity')} <span class="truncate">Explorer</span>
-            <span class="nav-plugin-tag">plugin</span>
+            <span class="nav-plugin-label">plugin</span>
           </button>
 
           <div class="nav-group-sep"></div>
@@ -4535,7 +4625,7 @@ LIMIT 50;`
           <button type="button" class="nav-line" data-go-screen="onboarding" title="Preview first-run onboarding">
             <span class="avatar-badge">O</span>
             <span class="truncate">owner</span>
-            <span class="text-quiet" style="margin-left:auto;font-size:11.5px;">v1.0</span>
+            <span class="text-quiet mono" style="margin-left:auto;font-size:11px;">v1.0</span>
           </button>
         </div>
       </aside>
@@ -4549,7 +4639,7 @@ LIMIT 50;`
           </button>
           ${markHtml()}
           <strong class="truncate" style="font-size:14.5px;letter-spacing:-0.015em;">Thermite</strong>
-          ${needsCount > 0 ? `<button type="button" class="count-badge" style="border:0;cursor:pointer;" data-go-screen="home" title="${needsCount} items need review">${needsCount}</button>` : ''}
+          ${needsCount > 0 ? `<button type="button" class="text-action text-needs mono tabular" style="margin-left:auto;font-weight:600;" data-go-screen="home" title="${needsCount} items need review">Needs (${needsCount})</button>` : ''}
         </div>
         ${mainHtml}
       </div>
@@ -4557,7 +4647,7 @@ LIMIT 50;`
   }
 
   /* ========================================================================
-     SCREEN 1: Onboarding (3-Step Zero-Friction Wizard)
+     SCREEN 1: Onboarding (3-Step Zero-Friction Wizard — Sharp 0px Geometry)
      ======================================================================== */
   function renderOnboarding() {
     const s = state.onboardStep;
@@ -4606,7 +4696,7 @@ LIMIT 50;`
 
         <div style="position:relative;margin-bottom:14px;">
           <input id="obProvSearch" class="input" style="padding-left:34px;" placeholder="Search providers (vLLM, Anthropic, Ollama, OpenRouter...)" value="${escHtml(state.providerSearch)}" />
-          <span style="position:absolute;left:10px;top:10px;color:var(--quiet);">${ico('search')}</span>
+          <span style="position:absolute;left:10px;top:9px;color:var(--quiet);">${ico('search')}</span>
         </div>
 
         ${groups.map(g => {
@@ -4629,7 +4719,7 @@ LIMIT 50;`
         <div style="border-top:1px solid var(--border);padding-top:16px;margin-top:14px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
             <strong>${activeProv.name}</strong>
-            <span class="${state.providerTested ? 'chip chip-good' : 'text-quiet'}" style="${state.providerTested ? '' : 'font-size:12px;'}">${state.providerTested ? 'Connected · 142 ms TTFT' : activeProv.group}</span>
+            ${state.providerTested ? statusHtml('good', 'Connected · 142 ms TTFT') : `<span class="text-quiet" style="font-size:12px;">${activeProv.group}</span>`}
           </div>
           ${activeProv.kind === 'lan' ? `
             <div class="form-row-2" style="margin-bottom:10px;">
@@ -4657,12 +4747,14 @@ LIMIT 50;`
           `}
 
           ${state.providerTested ? `
-            <div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;border:1px solid var(--good-edge);background:var(--good-tint);">
-              <div style="font-size:12.5px;font-weight:600;color:var(--good);margin-bottom:6px;">Live check passed — 1 cheap completion + model list verified</div>
-              <label class="field-label" for="obModel" style="margin-bottom:4px;">Default worker model</label>
-              <select id="obModel" class="select">
-                ${activeProv.models.map(m => `<option value="${m}" ${m === state.selectedModel ? 'selected' : ''}>${m} (128K ctx · tools)</option>`).join('')}
-              </select>
+            <div class="callout-strip" style="flex-direction:column;align-items:stretch;margin-bottom:12px;">
+              <div style="font-size:12.5px;font-weight:600;color:var(--good);">Live check passed — 1 completion + model list verified</div>
+              <div>
+                <label class="field-label" for="obModel" style="margin-bottom:4px;">Default worker model</label>
+                <select id="obModel" class="select">
+                  ${activeProv.models.map(m => `<option value="${m}" ${m === state.selectedModel ? 'selected' : ''}>${m} (128K ctx · tools)</option>`).join('')}
+                </select>
+              </div>
             </div>
           ` : ''}
 
@@ -4679,16 +4771,16 @@ LIMIT 50;`
         </div>
         <p class="text-soft" style="margin:0 0 14px;">Local runner <span class="mono">local-workstation &gt; 16-core CPU</span> enrolled automatically during install and passed <span class="mono">wall-tools</span> isolation self-test.</p>
 
-        <div style="display:flex;align-items:flex-start;gap:8px;flex-wrap:nowrap;padding:9px 12px;border-radius:10px;border:1px solid var(--good-edge);background:var(--good-tint);font-size:12.5px;color:var(--good);font-weight:600;">
-          <span style="display:inline-flex;margin-top:2px;flex-shrink:0;">${ico('check', 'icon icon-sm')}</span>
-          <span style="min-width:0;">Ready: Owner account · ${activeProv.name} (${state.selectedModel}) · local-workstation (wall-tools verified)</span>
+        <div class="callout-strip" style="justify-content:flex-start;gap:8px;">
+          <span class="dot dot-good"></span>
+          <span style="min-width:0;"><strong>Ready:</strong> Owner account · ${activeProv.name} (<span class="mono">${state.selectedModel}</span>) · <span class="mono">local-workstation</span> (<span class="mono">wall-tools</span> verified)</span>
         </div>
 
         <div class="launch-cards">
           <div class="launch-card featured">
             <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
               <strong style="font-size:15px;">60-second sample: matmul-cpu</strong>
-              <span class="text-flame" style="font-size:12px;font-weight:600;flex-shrink:0;">Bundled</span>
+              <span class="mono text-flame" style="font-size:11.5px;font-weight:600;flex-shrink:0;">bundled</span>
             </div>
             <p class="text-soft" style="margin:0;font-size:13px;">Zero repo clone or tarball upload. Baselines a C matrix multiply kernel on your local CPU, runs 1 libfx worker lane, and streams live results.</p>
             <div style="margin-top:auto;padding-top:6px;">
@@ -4714,13 +4806,13 @@ LIMIT 50;`
         <div style="display:flex;align-items:center;gap:9px;margin-bottom:18px;">
           ${markHtml()}
           <strong style="font-size:16px;letter-spacing:-0.015em;">Thermite</strong>
-          <span class="text-quiet" style="font-size:12.5px;">First-run setup</span>
+          <span class="text-quiet" style="font-size:12.5px;">· First-run setup</span>
         </div>
         <div class="onboard-card">
           <div class="stepper" role="tablist" aria-label="Onboarding steps">
-            <button type="button" class="step-pill ${s === 1 ? 'active' : 'done'}" data-ob-step="1">1. Account</button>
-            <button type="button" class="step-pill ${s === 2 ? 'active' : (s > 2 ? 'done' : '')}" data-ob-step="2">2. Provider</button>
-            <button type="button" class="step-pill ${s === 3 ? 'active' : ''}" data-ob-step="3">3. First run</button>
+            <button type="button" class="step-tab ${s === 1 ? 'active' : 'done'}" data-ob-step="1"><span class="mono">01</span> Account</button>
+            <button type="button" class="step-tab ${s === 2 ? 'active' : (s > 2 ? 'done' : '')}" data-ob-step="2"><span class="mono">02</span> Provider</button>
+            <button type="button" class="step-tab ${s === 3 ? 'active' : ''}" data-ob-step="3"><span class="mono">03</span> First run</button>
           </div>
           ${body}
         </div>
@@ -4728,7 +4820,7 @@ LIMIT 50;`
   }
 
   /* ========================================================================
-     SCREEN 2: Home (Command Center — Zero 4-Tile Clutter)
+     SCREEN 2: Home (Command Center — Flat Hairlines, Zero Badge/Bubble Soup)
      ======================================================================== */
   function renderHome() {
     const main = `
@@ -4747,50 +4839,43 @@ LIMIT 50;`
 
           ${state.showReadiness ? `
             <div class="readiness-strip">
-              <strong style="font-size:12.5px;">Finish setup</strong>
-              <button type="button" class="readiness-item" data-go-ks="setup">
-                <span class="dot dot-needs"></span> Connect Git token for auto-PR
-              </button>
-              <button type="button" class="readiness-item" id="homeOpenJoin">
-                <span class="dot dot-idle"></span> Join another GPU machine
-              </button>
-              <button type="button" class="btn btn-ghost btn-xs" id="dismissReadiness" style="margin-left:auto;">Dismiss</button>
+              <strong style="font-size:12.5px;color:var(--soft);">Finish setup</strong>
+              <span class="text-quiet">·</span>
+              <button type="button" class="readiness-link" data-go-ks="setup">Connect Git token for auto-PR</button>
+              <span class="text-quiet">·</span>
+              <button type="button" class="readiness-link" id="homeOpenJoin">Join another GPU machine</button>
+              <button type="button" class="text-action" id="dismissReadiness" style="margin-left:auto;">Dismiss</button>
             </div>
           ` : ''}
 
-          <!-- Non-blocking Needs You Queue -->
+          <!-- Non-blocking Needs You Architectural Queue -->
           <section aria-label="Needs you">
             <div class="section-head">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <h2 class="section-title">Needs you</h2>
-                <span class="chip ${state.needs.length ? 'chip-needs' : 'chip-good'}">${state.needs.length ? `${state.needs.length} open` : 'All clear'}</span>
-              </div>
+              <h2 class="section-title tabular">Needs you (${state.needs.length})</h2>
               <span class="section-meta">Non-blocking · other worker lanes keep running</span>
             </div>
 
             ${state.needs.length === 0 ? `
-              <div class="card card-pad" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+              <div class="hairline-list" style="padding:13px 8px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <span class="text-soft">Nothing waits for you. Active runs continue autonomously under circuit breakers.</span>
                 <button type="button" class="btn btn-sm" id="restoreNeedsBtn">Reset sample queue</button>
               </div>
             ` : `
-              <div style="display:flex;flex-direction:column;gap:10px;">
+              <div class="needs-list">
                 ${state.needs.map(n => `
-                  <article class="needs-card">
+                  <article class="need-item">
                     <div class="need-row">
                       <div class="need-body">
-                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                          <span class="chip chip-needs">${n.kind}</span>
-                          <span class="mono text-quiet" style="font-size:12px;">${n.campaign} / ${n.run}</span>
-                          <span class="text-quiet" style="font-size:12px;">waiting ${n.waiting}</span>
+                        <div class="mono text-quiet" style="font-size:12px;">
+                          <span style="color:var(--needs);font-weight:600;">${n.kind}</span> · ${n.campaign} / ${n.run} · ${n.waiting} ago
                         </div>
-                        <div style="font-weight:600;font-size:14.5px;margin-top:2px;">${n.headline}</div>
+                        <div style="font-weight:600;font-size:14px;color:var(--foreground);">${n.headline}</div>
                         <div class="text-soft" style="font-size:13px;">${n.why}</div>
                       </div>
                       <div class="need-actions">
-                        <button type="button" class="btn btn-ghost btn-sm" data-inspect-need="${n.id}">Inspect</button>
-                        <button type="button" class="btn btn-ghost btn-sm" data-resolve-need="${n.id}" data-act="reject">${n.secondaryLabel}</button>
-                        <button type="button" class="btn btn-sm" data-resolve-need="${n.id}" data-act="approve">${n.primaryLabel}</button>
+                        <button type="button" class="btn btn-sm" data-inspect-need="${n.id}">Inspect</button>
+                        <button type="button" class="btn btn-sm" data-resolve-need="${n.id}" data-act="reject">${n.secondaryLabel}</button>
+                        <button type="button" class="btn btn-strong btn-sm" data-resolve-need="${n.id}" data-act="approve">${n.primaryLabel}</button>
                       </div>
                     </div>
                   </article>
@@ -4799,19 +4884,19 @@ LIMIT 50;`
             `}
           </section>
 
-          <!-- Active Runs -->
+          <!-- Active Runs (Flat 0px Hairline List — Zero Outer Bubble Card, Zero Pastel Pills) -->
           <section aria-label="Active runs">
             <div class="section-head">
               <h2 class="section-title">Active runs</h2>
               <span class="section-meta">Click any run to open the Run Workspace</span>
             </div>
-            <div class="card" style="overflow:hidden;">
+            <div class="hairline-list">
               <div class="run-row-card" data-pick-campaign="llama-prefill-cuda">
                 <div class="run-row-main">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong style="font-size:14.5px;">llama-prefill-cuda</strong>
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <strong style="font-size:14px;">llama-prefill-cuda</strong>
                     <span class="mono text-quiet" style="font-size:12px;">run-04 · Hill climb</span>
-                    <span class="chip ${state.runPaused ? 'chip-idle' : 'chip-working'}"><span class="dot ${state.runPaused ? 'dot-idle' : 'dot-working'}"></span>${state.runPaused ? 'Paused' : 'Running'}</span>
+                    ${statusHtml(state.runPaused ? 'idle' : 'working', state.runPaused ? 'Paused' : 'Running')}
                   </div>
                   <div class="run-row-meta">
                     <span>Workers: 2 active · Judge: measuring #43</span>
@@ -4824,7 +4909,7 @@ LIMIT 50;`
                 <div class="run-row-viz">
                   ${renderSparkline([1252, 1289, 1326, 1354, 1381, 1408, 1482], 'var(--good)')}
                   <div style="text-align:right;min-width:96px;">
-                    <div class="tabular" style="font-size:16px;font-weight:600;color:var(--good);">+18.4%</div>
+                    <div class="tabular" style="font-size:15.5px;font-weight:600;color:var(--good);">+18.4%</div>
                     <div class="tabular text-quiet" style="font-size:12px;">1,482 tok/s</div>
                   </div>
                 </div>
@@ -4832,10 +4917,10 @@ LIMIT 50;`
 
               <div class="run-row-card" data-pick-campaign="mlx-quant-bench">
                 <div class="run-row-main">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong style="font-size:14.5px;">mlx-quant-bench</strong>
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <strong style="font-size:14px;">mlx-quant-bench</strong>
                     <span class="mono text-quiet" style="font-size:12px;">run-02 · Goal</span>
-                    <span class="chip chip-working"><span class="dot dot-working"></span>Running</span>
+                    ${statusHtml('working', 'Running')}
                   </div>
                   <div class="run-row-meta">
                     <span>Workers: 1 active · Judge: idle</span>
@@ -4847,14 +4932,14 @@ LIMIT 50;`
                 </div>
                 <div class="run-row-viz">
                   <div style="display:flex;gap:3px;" aria-label="4 of 5 goals met">
-                    <span style="width:14px;height:8px;border-radius:2px;background:var(--good);"></span>
-                    <span style="width:14px;height:8px;border-radius:2px;background:var(--good);"></span>
-                    <span style="width:14px;height:8px;border-radius:2px;background:var(--good);"></span>
-                    <span style="width:14px;height:8px;border-radius:2px;background:var(--good);"></span>
-                    <span style="width:14px;height:8px;border-radius:2px;background:var(--needs);"></span>
+                    <span style="width:14px;height:6px;border-radius:2px;background:var(--good);"></span>
+                    <span style="width:14px;height:6px;border-radius:2px;background:var(--good);"></span>
+                    <span style="width:14px;height:6px;border-radius:2px;background:var(--good);"></span>
+                    <span style="width:14px;height:6px;border-radius:2px;background:var(--good);"></span>
+                    <span style="width:14px;height:6px;border-radius:2px;background:var(--needs);"></span>
                   </div>
                   <div style="text-align:right;min-width:96px;">
-                    <div class="tabular" style="font-size:16px;font-weight:600;">4 / 5</div>
+                    <div class="tabular" style="font-size:15.5px;font-weight:600;">4 / 5</div>
                     <div class="text-quiet" style="font-size:12px;">goals met</div>
                   </div>
                 </div>
@@ -4862,10 +4947,10 @@ LIMIT 50;`
 
               <div class="run-row-card" data-pick-campaign="matmul-cpu">
                 <div class="run-row-main">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong style="font-size:14.5px;">matmul-cpu</strong>
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <strong style="font-size:14px;">matmul-cpu</strong>
                     <span class="mono text-quiet" style="font-size:12px;">run-01 · Hill climb</span>
-                    <span class="chip chip-good"><span class="dot dot-good"></span>Sample active</span>
+                    ${statusHtml('good', 'Sample')}
                   </div>
                   <div class="run-row-meta">
                     <span>Workers: 1 active · Judge: measuring</span>
@@ -4876,7 +4961,7 @@ LIMIT 50;`
                 <div class="run-row-viz">
                   ${renderSparkline([18.4, 21.0, 23.8, 25.9], 'var(--good)')}
                   <div style="text-align:right;min-width:96px;">
-                    <div class="tabular" style="font-size:16px;font-weight:600;color:var(--good);">+41.2%</div>
+                    <div class="tabular" style="font-size:15.5px;font-weight:600;color:var(--good);">+41.2%</div>
                     <div class="tabular text-quiet" style="font-size:12px;">25.9 GFLOP/s</div>
                   </div>
                 </div>
@@ -4884,21 +4969,21 @@ LIMIT 50;`
             </div>
           </section>
 
-          <!-- Recent Promotions & Events -->
+          <!-- Recent Promotions & Events (Flat 0px Hairline List) -->
           <section aria-label="Recent events">
             <div class="section-head">
               <h2 class="section-title">Recent events</h2>
               <span class="section-meta">From NATS EVENTS stream</span>
             </div>
-            <div class="card" style="overflow:hidden;">
+            <div class="hairline-list">
               ${[
                 ['4m ago', 'dot-needs', 'llama-prefill-cuda: Attempt #42 placed on non-blocking auditor hold (+9.4% public, held-out jitter +/-2.1%).'],
                 ['19m ago', 'dot-good', 'llama-prefill-cuda: Champion #6 promoted (1,482 tok/s) and pushed to thermite/llama-prefill-cuda (9d4e2a1).'],
                 ['31m ago', 'dot-idle', 'llama-prefill-cuda: Attempt #35 rejected (-3.6% register spill); finding indexed in PG 18 Knowledge.'],
                 ['44m ago', 'dot-good', 'mac-studio-m4 > Apple M4 Max passed wall-os (Seatbelt) self-test over wss://control/nats.']
               ].map(([t, dot, txt], idx) => `
-                <div style="display:flex;align-items:baseline;gap:10px;padding:10px 14px;${idx ? 'border-top:1px solid var(--border);' : ''}font-size:13px;">
-                  <span class="tabular text-quiet" style="width:58px;flex-shrink:0;font-size:12px;">${t}</span>
+                <div style="display:flex;align-items:baseline;gap:10px;padding:10px 8px;${idx ? 'border-top:1px solid var(--border);' : ''}font-size:13px;">
+                  <span class="mono tabular text-quiet" style="width:58px;flex-shrink:0;font-size:11.5px;">${t}</span>
                   <span class="dot ${dot}" style="transform:translateY(-1px);"></span>
                   <span style="min-width:0;">${txt}</span>
                 </div>
@@ -4911,41 +4996,45 @@ LIMIT 50;`
   }
 
   /* ========================================================================
-     SCREEN 3: Run Workspace (Direction A Split Workbench vs Direction B Stream)
+     SCREEN 3: Run Workspace (Flat Tabs, 4-Cell Hairline Strip, Sharp Workbench)
      ======================================================================== */
-  function renderInspectorContent(att) {
-    if (state.inspectorTab === 'trace') {
-      const traceRows = [
-        {
-          id: 't1', who: 'lane-1', kind: 'Thinking', status: 'done', dur: '2.4s',
-          title: 'Thought: check shared-memory bank conflicts in prefill_mma.cu',
-          body: 'Profile from attempt #39 shows 31% of stall cycles on shared-memory replay during half-precision tile transpose. Switching to XOR swizzling (row * 8) ^ (col >> 3) and replacing block reduction with warp shuffle should stay under 64 regs/thread.'
-        },
-        {
-          id: 't2', who: 'lane-1', kind: 'wall-tools', status: 'done', dur: '0.1s',
-          title: 'virtual-bash: rg -n "block_reduce_max" src/kernels/',
-          body: 'src/kernels/prefill_mma.cu:89:  float row_max = block_reduce_max(val);\n(Executed inside shell-free wall-tools virtual-bash; zero host shell)'
-        },
-        {
-          id: 't3', who: 'lane-2', kind: 'NATS JOBS', status: 'running', dur: '18s',
-          title: 'run_experiment #43 -> linux-gpu-01 > RTX 4090',
-          body: 'Commit fetched via Control Git-HTTP (240 ms)\nBuild: cmake --build build --target bench_prefill (3.9s, exit 0)\nJudge: GPU-drain passed · running interleaved block 3 of 6 (A/B + B/A)...'
-        },
-        {
-          id: 't4', who: 'judge', kind: 'Judge', status: 'done', dur: '44s',
-          title: 'Attempt #42 verdict: public +9.4%, held-out jitter hold',
-          body: 'Public seq=1024: 1,621 tok/s vs 1,482 tok/s (+9.4%, 6/6 blocks).\nHeld-out seq=4096: +7.9% but stddev +/-2.1% exceeds 1.5% threshold -> emitted need.opened without pausing lane-2.'
-        }
-      ].filter(r => state.traceFilter === 'all' || r.who === state.traceFilter);
+  function getRunTraceRows() {
+    return [
+      {
+        id: 't1', who: 'lane-1', kind: 'Thinking', status: 'done', dur: '2.4s',
+        title: 'Thought: check shared-memory bank conflicts in prefill_mma.cu',
+        body: 'Profile from attempt #39 shows 31% of stall cycles on shared-memory replay during half-precision tile transpose. Switching to XOR swizzling (row * 8) ^ (col >> 3) and replacing block reduction with warp shuffle should stay under 64 regs/thread.'
+      },
+      {
+        id: 't2', who: 'lane-1', kind: 'wall-tools', status: 'done', dur: '0.1s',
+        title: 'virtual-bash: rg -n "block_reduce_max" src/kernels/',
+        body: 'src/kernels/prefill_mma.cu:89:  float row_max = block_reduce_max(val);\n(Executed inside shell-free wall-tools virtual-bash; zero host shell)'
+      },
+      {
+        id: 't3', who: 'lane-2', kind: 'NATS JOBS', status: 'running', dur: '18s',
+        title: 'run_experiment #43 -> linux-gpu-01 > RTX 4090',
+        body: 'Commit fetched via Control Git-HTTP (240 ms)\nBuild: cmake --build build --target bench_prefill (3.9s, exit 0)\nJudge: GPU-drain passed · running interleaved block 3 of 6 (A/B + B/A)...'
+      },
+      {
+        id: 't4', who: 'judge', kind: 'Judge', status: 'done', dur: '44s',
+        title: 'Attempt #42 verdict: public +9.4%, held-out jitter hold',
+        body: 'Public seq=1024: 1,621 tok/s vs 1,482 tok/s (+9.4%, 6/6 blocks).\nHeld-out seq=4096: +7.9% but stddev +/-2.1% exceeds 1.5% threshold -> emitted need.opened without pausing lane-2.'
+      }
+    ].filter(r => state.traceFilter === 'all' || r.who === state.traceFilter);
+  }
 
+  function renderInspectorContent(att, tabOverride) {
+    const activeTab = tabOverride || state.inspectorTab;
+    if (activeTab === 'trace') {
+      const traceRows = getRunTraceRows();
       return `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <div class="pill-filters">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--border);">
+          <div class="filter-tabs" style="border-bottom:0;">
             ${['all', 'lane-1', 'lane-2', 'judge'].map(f => `
-              <button type="button" class="pill-btn" data-trace-filter="${f}" aria-pressed="${state.traceFilter === f}">${f === 'all' ? 'All' : f}</button>
+              <button type="button" class="filter-tab" data-trace-filter="${f}" aria-pressed="${state.traceFilter === f}">${f === 'all' ? 'All' : f}</button>
             `).join('')}
           </div>
-          <span class="mono text-quiet" style="font-size:11.5px;">NATS LIVE</span>
+          <span class="mono text-quiet" style="font-size:11px;">NATS LIVE</span>
         </div>
 
         <div class="trace-list">
@@ -4966,20 +5055,20 @@ LIMIT 50;`
         </div>`;
     }
 
-    if (state.inspectorTab === 'diff') {
+    if (activeTab === 'diff') {
       return `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div>
-            <div style="display:flex;align-items:center;gap:7px;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <strong class="mono">#${att.id}</strong>
-              <span class="chip chip-${att.tone}">${att.outcomeLabel}</span>
+              ${statusHtml(att.tone, att.outcomeLabel)}
               <span class="tabular" style="font-weight:600;color:${att.deltaNum > 0 ? 'var(--good)' : (att.deltaNum < 0 ? 'var(--wrong)' : 'var(--soft)')};">${att.delta}</span>
             </div>
             <div style="font-size:13px;font-weight:600;margin-top:4px;">${att.title}</div>
           </div>
         </div>
 
-        <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--sidebar);font-size:12.5px;color:var(--soft);">
+        <div style="padding:9px 12px;border-radius:var(--radius-md);border:1px solid var(--border);border-left:2px solid var(--input);background:var(--sidebar);font-size:12.5px;color:var(--soft);">
           <strong style="color:var(--foreground);">Judge summary:</strong> ${att.judge}
         </div>
 
@@ -5027,12 +5116,12 @@ LIMIT 50;`
 
       <div>
         <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">Active rules injected into prompts (${state.activeRules.length})</div>
-        <div style="display:flex;flex-direction:column;gap:6px;">
-          ${state.activeRules.map(r => `
-            <div style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--sidebar);font-size:12.5px;">
+        <div class="hairline-list">
+          ${state.activeRules.map((r, idx) => `
+            <div style="display:flex;align-items:flex-start;gap:8px;padding:8px 6px;${idx ? 'border-top:1px solid var(--border);' : ''}font-size:12.5px;">
               <div style="flex:1;min-width:0;">
-                <span class="chip chip-idle" style="height:19px;font-size:11px;margin-bottom:4px;">${r.scope}</span>
-                <div>${r.text}</div>
+                <span class="mono text-quiet" style="font-size:11px;">[${r.scope}]</span>
+                <div style="margin-top:2px;">${r.text}</div>
               </div>
               <button type="button" class="btn btn-ghost btn-xs" data-remove-rule="${r.id}" aria-label="Remove rule">${ico('x', 'icon icon-sm')}</button>
             </div>
@@ -5042,10 +5131,10 @@ LIMIT 50;`
 
       <div>
         <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">Recent steer log</div>
-        <div style="display:flex;flex-direction:column;gap:6px;">
-          ${state.steerLog.map(m => `
-            <div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);font-size:12.5px;">
-              <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--quiet);margin-bottom:3px;">
+        <div class="hairline-list">
+          ${state.steerLog.map((m, idx) => `
+            <div style="padding:8px 6px;${idx ? 'border-top:1px solid var(--border);' : ''}font-size:12.5px;">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--quiet);margin-bottom:2px;">
                 <strong>${m.who}</strong><span>${m.at}</span>
               </div>
               <div class="text-soft">${m.text}</div>
@@ -5067,20 +5156,17 @@ LIMIT 50;`
       return true;
     });
 
-    const headerSteerPrimary = state.runDir === 'A' && state.inspectorTab === 'trace';
+    const headerSteerPrimary = state.runViewTab === 'summary' && state.runDir === 'A' && state.inspectorTab === 'trace';
 
     const headerHtml = `
       <div class="run-topbar">
         <div class="run-head-line">
-          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
             <span class="text-quiet run-crumb" style="font-size:13px;">Campaigns /</span>
             <strong style="font-size:15.5px;letter-spacing:-0.015em;">${camp.id}</strong>
             <span class="mono text-quiet" style="font-size:12.5px;">${camp.run}</span>
-            <span class="chip ${state.runPaused ? 'chip-idle' : 'chip-working'}">
-              <span class="dot ${state.runPaused ? 'dot-idle' : 'dot-working'}"></span>
-              ${state.runPaused ? 'Paused' : 'Running'}
-            </span>
-            <span class="wall-badge">${escHtml(camp.deviceBadge)}</span>
+            ${statusHtml(state.runPaused ? 'idle' : 'working', state.runPaused ? 'Paused' : 'Running')}
+            <span class="meta-mono">· ${escHtml(camp.deviceBadge)}</span>
           </div>
 
           <div class="run-actions-cluster">
@@ -5093,7 +5179,7 @@ LIMIT 50;`
               <div class="popover-card ${state.gitPopoverOpen ? 'open' : ''}">
                 <div style="display:flex;justify-content:space-between;align-items:center;">
                   <strong>Bundled git-sync plugin</strong>
-                  <span class="chip chip-good">Synced</span>
+                  ${statusHtml('good', 'Synced')}
                 </div>
                 <div class="text-soft">Mode: <strong class="mono">${camp.gitMode}</strong> (also supports <span class="mono">pr | tag | none</span>)</div>
                 <div class="text-quiet mono" style="font-size:11.5px;">Branch: ${camp.branch}<br/>Last commit: ${camp.lastCommit}</div>
@@ -5130,46 +5216,178 @@ LIMIT 50;`
         </div>
 
         ${state.runLive ? `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 10px;border-radius:8px;background:var(--good-tint);border:1px solid var(--good-edge);font-size:12px;color:var(--good);">
-            <span style="display:flex;align-items:center;gap:6px;font-weight:600;min-width:0;flex-wrap:wrap;">${ico('radio', 'icon icon-sm')} <span>Broadcasting sanitized stream on <span class="mono">t.live.${camp.run}.&gt;</span></span></span>
-            <button type="button" class="btn btn-xs" id="copyLiveUrl" style="border-color:var(--good-edge);">Copy public live URL</button>
+          <div class="callout-strip">
+            <span style="display:flex;align-items:center;gap:6px;font-weight:600;color:var(--good);min-width:0;flex-wrap:wrap;">${ico('radio', 'icon icon-sm')} <span>Broadcasting sanitized stream on <span class="mono">t.live.${camp.run}.&gt;</span></span></span>
+            <button type="button" class="btn btn-xs" id="copyLiveUrl">Copy public live URL</button>
           </div>
         ` : ''}
       </div>
 
-      <!-- Layout Direction A / B Interactive Switcher -->
+      <!-- Flat Underline Workspace Tabs + Layout Direction Switcher -->
       <div class="dir-bar">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
-          <strong class="lbl-long" style="font-size:12px;color:var(--soft);">Run layout:</strong>
-          <div class="seg" role="group" aria-label="Run workspace layout direction">
-            <button type="button" data-run-dir="A" aria-pressed="${state.runDir === 'A'}"><span class="lbl-long">Dir A · Split Workbench</span><span class="lbl-short">Dir A · Split</span></button>
-            <button type="button" data-run-dir="B" aria-pressed="${state.runDir === 'B'}"><span class="lbl-long">Dir B · Focused Stream</span><span class="lbl-short">Dir B · Stream</span></button>
-          </div>
+        <div class="tabs-bar" style="border-bottom:0;" role="tablist" aria-label="Run workspace views">
+          ${[
+            ['summary', 'Summary'],
+            ['trace', 'Live trace'],
+            ['attempts', 'Attempts'],
+            ['results', 'Results']
+          ].map(([id, lbl]) => `
+            <button type="button" class="tab-btn" role="tab" data-run-view="${id}" aria-selected="${state.runViewTab === id}">${lbl}</button>
+          `).join('')}
         </div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="text-quiet" style="font-size:12px;">
-            ${state.runDir === 'A'
-              ? '<span class="hint-desktop">Drag center divider to resize inspector</span><span class="hint-mobile">Tap Inspector or any row for diff</span>'
-              : 'Click any card to open slide-over inspector'}
-          </span>
-          ${state.runDir === 'A' ? `<button type="button" class="btn btn-xs mobile-inspector-btn" id="openMobileInspector">${ico('panelRight', 'icon icon-sm')} Inspector</button>` : ''}
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${state.runViewTab === 'summary' ? `
+            <div class="seg" role="group" aria-label="Run workspace layout direction">
+              <button type="button" data-run-dir="A" aria-pressed="${state.runDir === 'A'}"><span class="lbl-long">Dir A · Split</span><span class="lbl-short">Split</span></button>
+              <button type="button" data-run-dir="B" aria-pressed="${state.runDir === 'B'}"><span class="lbl-long">Dir B · Stream</span><span class="lbl-short">Stream</span></button>
+            </div>
+            ${state.runDir === 'A' ? `<button type="button" class="btn btn-xs mobile-inspector-btn" id="openMobileInspector">${ico('panelRight', 'icon icon-sm')} Inspector</button>` : ''}
+          ` : `<span class="meta-mono">${camp.branch}</span>`}
+        </div>
+      </div>
+
+      <!-- Sharp 0px 4-Cell Flat Hairline Metric Strip (Zero Boxed Rounded Tiles) -->
+      <div class="run-kpi-strip" aria-label="Run summary metrics">
+        <div class="run-kpi">
+          <div class="exp-kpi-lbl">Champion</div>
+          <div class="exp-kpi-val">${camp.headlineMetric} <span class="text-good" style="font-size:12px;">${camp.shortDelta}</span></div>
+          <div class="exp-kpi-sub">${camp.headlineSub}</div>
+        </div>
+        <div class="run-kpi">
+          <div class="exp-kpi-lbl">Verdicts</div>
+          <div class="exp-kpi-val">6 promoted <span class="text-needs" style="font-size:12px;">· 1 held</span></div>
+          <div class="exp-kpi-sub">43 total · 1 invalid</div>
+        </div>
+        <div class="run-kpi">
+          <div class="exp-kpi-lbl">Active Lanes</div>
+          <div class="exp-kpi-val">${state.runPaused ? 'Paused' : '2 workers'}</div>
+          <div class="exp-kpi-sub">Judge measuring #43 (block 3/6)</div>
+        </div>
+        <div class="run-kpi">
+          <div class="exp-kpi-lbl">Noise &amp; Breakers</div>
+          <div class="exp-kpi-val">±0.8% A/A</div>
+          <div class="exp-kpi-sub">0/3 infra · 1/5 invalid</div>
         </div>
       </div>`;
 
     let bodyHtml = '';
-    if (state.runDir === 'A') {
+    if (state.runViewTab === 'trace') {
+      const traceRows = getRunTraceRows();
+      bodyHtml = `
+        <div class="app-scroll">
+          <div class="page-pad" style="max-width:1040px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--border);">
+              <div class="filter-tabs" style="border-bottom:0;">
+                ${['all', 'lane-1', 'lane-2', 'judge'].map(f => `
+                  <button type="button" class="filter-tab" data-trace-filter="${f}" aria-pressed="${state.traceFilter === f}">${f === 'all' ? 'All lanes' : f}</button>
+                `).join('')}
+              </div>
+              <span class="meta-mono">t.run.r-402.&gt; · wall-microsandbox</span>
+            </div>
+
+            <div class="trace-list">
+              ${traceRows.map(r => {
+                const open = !!state.expandedTraces[r.id];
+                return `
+                  <div class="trace-item">
+                    <button type="button" class="trace-summary" data-toggle-trace="${r.id}" aria-expanded="${open}">
+                      ${ico(open ? 'chevronDown' : 'chevronRight', 'icon icon-sm')}
+                      <span class="dot ${r.status === 'running' ? 'dot-working' : 'dot-good'}"></span>
+                      <span class="mono text-quiet" style="font-size:11.5px;">${r.who}</span>
+                      <span class="truncate" style="flex:1;font-weight:500;">${r.title}</span>
+                      <span class="tabular text-quiet" style="font-size:11.5px;">${r.dur}</span>
+                    </button>
+                    ${open ? `<div class="trace-detail mono">${r.body}</div>` : ''}
+                  </div>`;
+              }).join('')}
+            </div>
+
+            <div class="diff-box">
+              <div class="diff-header"><span>runner stdout · linux-gpu-01 &gt; RTX 4090</span><span>Attempt #43 · live</span></div>
+              <div class="yaml-pre" style="border-top:0;">[02:59:41] git fetch control-mirror refs/attempts/43 -> 7c19e04 (240 ms)
+[02:59:45] cmake --build build --target bench_prefill (exit 0, 3.9s, 58 regs/thread)
+[02:59:46] gpu_drain: clocks locked 2520 MHz, temp 63 C, VRAM clean
+[02:59:52] block 1/6 (A/B): base=1481.4 tok/s  cand=1576.2 tok/s  (+6.4%)
+[02:59:58] block 2/6 (B/A): base=1483.1 tok/s  cand=1578.0 tok/s  (+6.4%)
+[03:00:00] block 3/6 (A/B): running seq=1024 warmup...</div>
+            </div>
+          </div>
+        </div>`;
+    } else if (state.runViewTab === 'attempts') {
+      bodyHtml = `
+        <div class="app-scroll">
+          <div class="page-pad" style="max-width:1040px;">
+            <section class="card" style="overflow:hidden;" aria-label="All attempts">
+              <table class="data-table attempts-table">
+                <thead>
+                  <tr>
+                    <th class="col-id">#</th>
+                    <th class="col-sum">Change summary</th>
+                    <th class="col-out">Status</th>
+                    <th class="col-del">Delta</th>
+                    <th class="col-lane col-hide-sm">Lane</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${ATTEMPTS.map(a => `
+                    <tr class="${a.id === state.selectedAttemptId ? 'selected' : ''}" data-select-attempt="${a.id}">
+                      <td class="col-id mono tabular text-quiet">#${a.id}</td>
+                      <td class="col-sum truncate" style="font-weight:500;" title="${escHtml(a.title)}">${a.title}</td>
+                      <td class="col-out">${statusHtml(a.tone, a.outcomeLabel)}</td>
+                      <td class="col-del tabular" style="white-space:nowrap;font-weight:600;color:${a.deltaNum > 0 ? 'var(--good)' : (a.deltaNum < 0 ? 'var(--wrong)' : 'var(--quiet)')};">${a.delta}</td>
+                      <td class="col-lane col-hide-sm mono text-quiet" style="font-size:12px;">${a.lane}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </section>
+
+            <section class="card card-pad" style="display:flex;flex-direction:column;gap:12px;" aria-label="Selected attempt diff">
+              ${renderInspectorContent(selAtt, 'diff')}
+            </section>
+          </div>
+        </div>`;
+    } else if (state.runViewTab === 'results') {
+      bodyHtml = `
+        <div class="app-scroll">
+          <div class="page-pad" style="max-width:1040px;">
+            <section class="card card-pad">
+              <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                <strong style="font-size:14px;">${camp.metricTitle}</strong>
+                <span class="meta-mono">Champion #6 · ${camp.lastCommit}</span>
+              </div>
+              ${renderRunStepChart(false)}
+            </section>
+
+            <section class="card" style="overflow:hidden;" aria-label="Verification matrix">
+              <div style="padding:10px 14px;border-bottom:1px solid var(--border);background:var(--sidebar);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:13.5px;">Interleaved A/B + B/A &amp; held-out verification (Champion #6 vs. Baseline)</strong>
+                ${statusHtml('good', '6/6 blocks · p < 0.001')}
+              </div>
+              <table class="data-table">
+                <thead><tr><th>Evaluation Suite</th><th>Baseline</th><th>Champion #6 (#39)</th><th>Held #42</th><th style="text-align:right;">Gate</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">seq=1024 (public)</td><td class="tabular">1,252 tok/s</td><td class="tabular text-good" style="font-weight:600;">1,482 tok/s (+18.4%)</td><td class="tabular">1,621 tok/s (+9.4%)</td><td style="text-align:right;">${statusHtml('good', 'Pass')}</td></tr>
+                  <tr><td class="mono">seq=4096 (held-out)</td><td class="tabular">354 tok/s</td><td class="tabular text-good" style="font-weight:600;">418 tok/s (+17.9%)</td><td class="tabular">451 tok/s (±2.1%)</td><td style="text-align:right;">${statusHtml('needs', 'Hold #42')}</td></tr>
+                  <tr><td class="mono">FP16 numerical max-abs</td><td class="tabular">0.00e+0</td><td class="tabular">1.19e-4</td><td class="tabular">1.24e-4</td><td style="text-align:right;">${statusHtml('good', '<= 1e-3')}</td></tr>
+                </tbody>
+              </table>
+            </section>
+          </div>
+        </div>`;
+    } else if (state.runDir === 'A') {
       bodyHtml = `
         <div class="workbench-split" id="workbenchSplit">
           <div class="workbench-canvas">
-            <!-- Performance Chart Card -->
+            <!-- Performance Chart Panel -->
             <section class="card card-pad" aria-label="Performance chart">
               <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
                 <div>
                   <div style="font-size:12.5px;color:var(--quiet);font-weight:500;">${camp.metricTitle}</div>
                   <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:2px;">
-                    <span class="tabular" style="font-size:22px;font-weight:600;letter-spacing:-0.02em;">${camp.headlineMetric}</span>
-                    <span class="tabular text-good" style="font-size:14px;font-weight:600;">${camp.headlineDelta}</span>
-                    <span class="text-quiet" style="font-size:12.5px;">${camp.headlineSub}</span>
+                    <span class="tabular" style="font-size:21px;font-weight:600;letter-spacing:-0.02em;">${camp.headlineMetric}</span>
+                    <span class="tabular text-good" style="font-size:13.5px;font-weight:600;">${camp.headlineDelta}</span>
                   </div>
                 </div>
                 <span class="text-quiet" style="font-size:12px;">Click a point to load diff</span>
@@ -5179,8 +5397,8 @@ LIMIT 50;`
 
             <!-- Champion Lineage & Recent Attempts -->
             <section class="card" style="overflow:hidden;" aria-label="Champion lineage and attempts">
-              <div style="padding:11px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                <strong style="font-size:14px;">Champion lineage &amp; recent attempts</strong>
+              <div style="padding:10px 14px;border-bottom:1px solid var(--border);background:var(--sidebar);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:13.5px;">Champion lineage &amp; recent attempts</strong>
                 <span class="text-quiet" style="font-size:12px;">Select row to inspect diff &amp; verdict</span>
               </div>
               <div>
@@ -5189,7 +5407,7 @@ LIMIT 50;`
                     <tr>
                       <th class="col-id">#</th>
                       <th class="col-sum">Change summary</th>
-                      <th class="col-out">Outcome</th>
+                      <th class="col-out">Status</th>
                       <th class="col-del">Delta</th>
                       <th class="col-lane col-hide-sm">Lane</th>
                     </tr>
@@ -5199,7 +5417,7 @@ LIMIT 50;`
                       <tr class="${a.id === state.selectedAttemptId ? 'selected' : ''}" data-select-attempt="${a.id}">
                         <td class="col-id mono tabular text-quiet">#${a.id}</td>
                         <td class="col-sum truncate" style="font-weight:500;" title="${escHtml(a.title)}">${a.title}</td>
-                        <td class="col-out"><span class="chip chip-${a.tone}">${a.outcomeLabel}</span></td>
+                        <td class="col-out">${statusHtml(a.tone, a.outcomeLabel)}</td>
                         <td class="col-del tabular" style="white-space:nowrap;font-weight:600;color:${a.deltaNum > 0 ? 'var(--good)' : (a.deltaNum < 0 ? 'var(--wrong)' : 'var(--quiet)')};">${a.delta}</td>
                         <td class="col-lane col-hide-sm mono text-quiet" style="font-size:12px;">${a.lane}</td>
                       </tr>
@@ -5209,14 +5427,8 @@ LIMIT 50;`
               </div>
             </section>
 
-            <!-- Reliability & Breakers Strip -->
+            <!-- Active Advisor Rule Strip -->
             <div class="breaker-strip">
-              <span><strong>A/A noise:</strong> +/-0.8%</span>
-              <span>·</span>
-              <span><strong>Infra crashes:</strong> <span class="tabular text-good">0/3</span></span>
-              <span>·</span>
-              <span><strong>Identical invalid builds:</strong> <span class="tabular">1/5</span></span>
-              <span>·</span>
               <span class="truncate"><strong>Advisor rule:</strong> ${state.activeRules[0]?.text || 'None'}</span>
             </div>
           </div>
@@ -5228,9 +5440,9 @@ LIMIT 50;`
           <aside class="beside-pane ${state.runInspUserResized ? 'user-resized' : ''} ${state.mobileInspectorOpen ? 'mobile-open' : ''}" id="runBeside" style="width:${state.inspectorWidth}px;" aria-label="Run inspector">
             <div class="beside-head">
               <div class="tabs-bar" style="border-bottom:0;" role="tablist">
-                <button type="button" class="tab-btn" role="tab" data-insp-tab="trace" aria-selected="${state.inspectorTab === 'trace'}">Live Trace</button>
-                <button type="button" class="tab-btn" role="tab" data-insp-tab="diff" aria-selected="${state.inspectorTab === 'diff'}">Attempt #${selAtt.id} Diff</button>
-                <button type="button" class="tab-btn" role="tab" data-insp-tab="steer" aria-selected="${state.inspectorTab === 'steer'}">Steer &amp; Rules</button>
+                <button type="button" class="tab-btn" role="tab" data-insp-tab="trace" aria-selected="${state.inspectorTab === 'trace'}">Live trace</button>
+                <button type="button" class="tab-btn" role="tab" data-insp-tab="diff" aria-selected="${state.inspectorTab === 'diff'}">Attempt #${selAtt.id} diff</button>
+                <button type="button" class="tab-btn" role="tab" data-insp-tab="steer" aria-selected="${state.inspectorTab === 'steer'}">Steer &amp; rules</button>
               </div>
               <button type="button" class="btn btn-ghost btn-icon mobile-inspector-btn" id="closeMobileInspector" aria-label="Close inspector">
                 ${ico('x')}
@@ -5249,15 +5461,12 @@ LIMIT 50;`
             <div class="stream-col">
               <!-- Compact Top Telemetry Ribbon -->
               <div class="telemetry-ribbon">
-                <div style="display:flex;align-items:baseline;gap:8px;">
-                  <span class="tabular" style="font-size:19px;font-weight:600;">${camp.headlineMetric}</span>
-                  <span class="tabular text-good" style="font-weight:600;font-size:13.5px;">${camp.shortDelta}</span>
-                  <span class="text-quiet" style="font-size:12px;">${camp.headlineSub.split(' · ')[0]}</span>
-                </div>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;">
-                  <span class="chip chip-working"><span class="dot dot-working"></span>lane-1 editing</span>
-                  <span class="chip chip-working"><span class="dot dot-working"></span>judge #43 (3/6)</span>
-                  <span class="text-quiet mono" style="font-size:11.5px;">Breakers 0/3 · 1/5</span>
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12.5px;">
+                  ${statusHtml('working', 'lane-1 editing')}
+                  <span class="text-quiet">·</span>
+                  ${statusHtml('working', 'judge #43 (3/6)')}
+                  <span class="text-quiet">·</span>
+                  <span class="meta-mono">Breakers 0/3 · 1/5</span>
                 </div>
                 <button type="button" class="btn btn-xs" id="toggleStreamChart" style="margin-left:auto;">
                   ${state.streamChartOpen ? 'Hide chart' : 'Show chart'}
@@ -5274,20 +5483,20 @@ LIMIT 50;`
                 </div>
               ` : ''}
 
-              <!-- Feed Filters -->
-              <div class="pill-filters">
+              <!-- Flat Underline Feed Filters -->
+              <div class="filter-tabs">
                 ${[
                   ['all', `All (${ATTEMPTS.length})`],
-                  ['champions', 'Champions (2)'],
-                  ['needs', 'Needs review (1)'],
-                  ['active', 'In flight (1)'],
-                  ['failed', 'Rejected / Invalid (2)']
+                  ['champions', 'Promoted (2)'],
+                  ['needs', 'Held (1)'],
+                  ['active', 'Running (1)'],
+                  ['failed', 'Regressed / Invalid (2)']
                 ].map(([k, lbl]) => `
-                  <button type="button" class="pill-btn" data-stream-filter="${k}" aria-pressed="${state.streamFilter === k}">${lbl}</button>
+                  <button type="button" class="filter-tab" data-stream-filter="${k}" aria-pressed="${state.streamFilter === k}">${lbl}</button>
                 `).join('')}
               </div>
 
-              <!-- Chronological Collapsible Experiment Cards -->
+              <!-- Chronological Collapsible Experiment Panels -->
               ${filteredFeed.map(a => {
                 const open = !!state.expandedFeed[a.id];
                 const pct = Math.min(100, Math.max(8, Math.abs(a.deltaNum) * 4.5));
@@ -5296,10 +5505,10 @@ LIMIT 50;`
                   <article class="feed-card ${a.outcome === 'needs' ? 'needs-highlight' : ''}">
                     <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                       <div style="flex:1 1 280px;min-width:0;">
-                        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:4px;">
+                        <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:4px;">
                           <span class="mono text-quiet" style="font-size:12px;">#${a.id}</span>
-                          <span class="chip chip-${a.tone}">${a.outcomeLabel}</span>
-                          <span class="mono text-quiet" style="font-size:12px;">${a.lane} · ${a.at}</span>
+                          ${statusHtml(a.tone, a.outcomeLabel)}
+                          <span class="mono text-quiet" style="font-size:12px;">· ${a.lane} · ${a.at}</span>
                         </div>
                         <button type="button" data-toggle-feed="${a.id}" style="border:0;background:transparent;padding:0;text-align:left;cursor:pointer;font-weight:600;font-size:14px;color:var(--foreground);">
                           ${a.title}
@@ -5545,9 +5754,7 @@ live: ${state.campLive}`;
               <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px;">
                 <div style="display:flex;align-items:center;justify-content:space-between;">
                   <strong style="font-size:14px;">Preflight Dry Run</strong>
-                  <span class="chip ${state.dryRunState === 'done' ? 'chip-good' : (state.dryRunState === 'running' ? 'chip-working' : 'chip-idle')}">
-                    ${state.dryRunState === 'done' ? 'Verified' : (state.dryRunState === 'running' ? 'Checking...' : 'Not run')}
-                  </span>
+                  ${statusHtml(state.dryRunState === 'done' ? 'good' : (state.dryRunState === 'running' ? 'working' : 'idle'), state.dryRunState === 'done' ? 'Verified' : (state.dryRunState === 'running' ? 'Checking...' : 'Not run'))}
                 </div>
                 <p class="text-quiet" style="margin:0;font-size:12.5px;">Validates repository mirror, runner claim, build, and baseline A/A noise before starting agents.</p>
 
@@ -5573,7 +5780,7 @@ live: ${state.campLive}`;
   }
 
   /* ========================================================================
-     SCREEN 5: Compute (machine > device Pool)
+     SCREEN 5: Compute (Flat Underline Filter Tabs + Sharp Architectural Tables)
      ======================================================================== */
   function renderCompute() {
     const filtered = state.machines.filter(m => {
@@ -5596,20 +5803,20 @@ live: ${state.campLive}`;
             <button type="button" class="btn btn-main" id="openAddMachine">${ico('plus', 'icon icon-sm')} Add machine</button>
           </div>
 
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-            <div class="pill-filters">
+          <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--border);">
+            <div class="filter-tabs" style="border-bottom:0;">
               ${[
                 ['all', `All (${state.machines.length})`],
                 ['cuda', 'Linux CUDA'],
                 ['metal', 'macOS Apple Silicon MLX'],
                 ['cpu', 'Local CPU']
               ].map(([k, lbl]) => `
-                <button type="button" class="pill-btn" data-compute-filter="${k}" aria-pressed="${state.computeFilter === k}">${lbl}</button>
+                <button type="button" class="filter-tab" data-compute-filter="${k}" aria-pressed="${state.computeFilter === k}">${lbl}</button>
               `).join('')}
             </div>
-            <div style="position:relative;width:240px;max-width:100%;">
-              <input id="computeSearch" class="input" style="height:32px;padding-left:30px;font-size:13px;" placeholder="Filter machines or devices..." value="${state.computeSearch}" />
-              <span style="position:absolute;left:9px;top:8px;color:var(--quiet);">${ico('search', 'icon icon-sm')}</span>
+            <div style="position:relative;width:240px;max-width:100%;padding-bottom:6px;">
+              <input id="computeSearch" class="input" style="height:30px;padding-left:28px;font-size:12.5px;" placeholder="Filter machines or devices..." value="${state.computeSearch}" />
+              <span style="position:absolute;left:8px;top:8px;color:var(--quiet);">${ico('search', 'icon icon-sm')}</span>
             </div>
           </div>
 
@@ -5617,18 +5824,13 @@ live: ${state.campLive}`;
             ${filtered.map(m => `
               <section class="machine-card" aria-label="${m.name}">
                 <div class="machine-head">
-                  <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                      <strong class="mono" style="font-size:14.5px;">${m.name}</strong>
-                      <span class="chip ${m.drained ? 'chip-needs' : 'chip-good'}">
-                        <span class="dot ${m.drained ? 'dot-needs' : 'dot-good'}"></span>
-                        ${m.drained ? 'Draining' : m.status}
-                      </span>
-                      <span class="text-quiet" style="font-size:12px;">${m.os} · ${m.transport} · hb ${m.hb}</span>
+                  <div style="display:flex;flex-direction:column;gap:3px;min-width:0;">
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                      <strong class="mono" style="font-size:14px;">${m.name}</strong>
+                      ${statusHtml(m.drained ? 'needs' : 'good', m.drained ? 'Draining' : m.status)}
+                      <span class="text-quiet" style="font-size:12px;">· ${m.os} · ${m.transport} · hb ${m.hb}</span>
                     </div>
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                      ${m.walls.map(w => `<span class="wall-badge">${ico('shield', 'icon icon-sm')} ${w}</span>`).join('')}
-                    </div>
+                    <div class="meta-mono">${m.walls.join(' · ')} · self-test passed</div>
                   </div>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
                     <button type="button" class="btn btn-xs" data-selftest-machine="${m.id}">Wall self-test</button>
@@ -5643,7 +5845,7 @@ live: ${state.campLive}`;
                         <div style="font-weight:600;font-size:13.5px;">
                           <span class="mono text-quiet" style="font-weight:400;">${m.name} &gt;</span> ${d.name}
                         </div>
-                        <div class="text-quiet" style="font-size:12.5px;margin-top:2px;">${d.run}</div>
+                        <div class="text-quiet" style="font-size:12px;margin-top:2px;">${d.run}</div>
                       </div>
                       <div style="display:flex;align-items:center;gap:12px;flex-shrink:0;">
                         <div style="display:flex;align-items:center;gap:7px;">
@@ -5700,9 +5902,9 @@ live: ${state.campLive}`;
       ` : ''}
 
       <div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px;gap:8px;flex-wrap:wrap;">
           <span class="field-label" style="margin:0;">One-time join token (copy-only, never shown in plain text)</span>
-          <span class="chip chip-needs">Token TTL 14:52</span>
+          <span class="mono tabular text-quiet" style="font-size:12px;">Expires in 14:52</span>
         </div>
         <div class="secret-value-row" style="margin-bottom:10px;">
           <span class="mono tabular" style="font-size:12.5px;color:var(--foreground);">thm_join_••••••••••••</span>
@@ -5828,15 +6030,15 @@ live: ${state.campLive}`;
             <span class="mono">${state.kbSemantic ? 'Hybrid PG 18 FTS + pgvector HNSW (RRF) · 18.4 ms' : 'Core PG 18 FTS + pg_trgm · 3.8 ms (<1 ms empty-scope)'}</span>
           </div>
 
-          <div class="card" style="overflow:hidden;">
+          <div class="hairline-list">
             ${results.length === 0 ? `
-              <div style="padding:18px;font-size:13px;color:var(--soft);">No items match this scope. Try enabling <span class="mono">knowledge-semantic</span> for conceptual matches or clearing the query.</div>
+              <div style="padding:18px 8px;font-size:13px;color:var(--soft);">No items match this scope. Try enabling <span class="mono">knowledge-semantic</span> for conceptual matches or clearing the query.</div>
             ` : results.map((item, idx) => `
-              <div data-kb-item="${item.id}" style="padding:11px 14px;${idx ? 'border-top:1px solid var(--border);' : ''}cursor:pointer;background:${item.id === activeItem.id ? 'var(--muted)' : 'transparent'};">
+              <div data-kb-item="${item.id}" style="padding:11px 12px;${idx ? 'border-top:1px solid var(--border);' : ''}cursor:pointer;background:${item.id === activeItem.id ? 'var(--muted)' : 'transparent'};${item.id === activeItem.id ? 'box-shadow:inset 2px 0 0 var(--flame);' : ''}">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                   <strong style="font-size:13.5px;">${item.title}</strong>
                   <div style="display:flex;gap:6px;align-items:center;">
-                    ${item.semanticOnly ? `<span class="chip chip-working">pgvector ${item.scoreVec}</span>` : `<span class="mono text-quiet" style="font-size:11.5px;">FTS ${item.scoreFts}</span>`}
+                    ${item.semanticOnly ? `<span class="mono text-working" style="font-size:11.5px;font-weight:600;">pgvector ${item.scoreVec}</span>` : `<span class="mono text-quiet" style="font-size:11.5px;">FTS ${item.scoreFts}</span>`}
                     <span class="text-quiet" style="font-size:11.5px;">· ${item.at}</span>
                   </div>
                 </div>
@@ -5877,16 +6079,16 @@ live: ${state.campLive}`;
             ['vLLM (LAN HTTP)', 'http://198.51.100.24:8000/v1 · Keyless local inference', 'qwen3-coder-32b', 'Connected · 142ms'],
             ['OpenRouter', 'OAuth PKCE · 200+ models', 'openai/gpt-5.2', 'Connected']
           ].map(([name, sub, model, status], idx) => `
-            <div style="padding:13px 15px;${idx ? 'border-top:1px solid var(--border);' : ''}display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div style="padding:12px 15px;${idx ? 'border-top:1px solid var(--border);' : ''}display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
               <div>
-                <div style="display:flex;align-items:center;gap:8px;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                   <strong>${name}</strong>
-                  <span class="chip chip-good">${status}</span>
+                  ${statusHtml('good', status)}
                 </div>
                 <div class="text-quiet" style="font-size:12.5px;margin-top:2px;">${sub}</div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;">
-                <span class="wall-badge">${model}</span>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span class="mono text-soft" style="font-size:12px;">${model}</span>
                 <button type="button" class="btn btn-xs" data-test-connected="${name}">Test</button>
               </div>
             </div>
@@ -5920,8 +6122,8 @@ live: ${state.campLive}`;
                   <td><span class="text-good">Full</span></td>
                   <td>External to worker</td>
                 </tr>
-                <tr style="background:var(--flame-tint);">
-                  <td><strong class="text-flame">autonomous_delegate</strong></td>
+                <tr style="box-shadow:inset 2px 0 0 var(--flame);background:var(--sidebar);">
+                  <td><strong class="mono text-flame">autonomous_delegate</strong></td>
                   <td><span class="text-good">100% Full</span></td>
                   <td><span class="text-good">100% Full + terminal</span></td>
                   <td><span class="text-quiet">Opt-in via custom grant</span></td>
@@ -5960,12 +6162,12 @@ live: ${state.campLive}`;
           </div>
 
           ${state.mintedToken ? `
-            <div style="padding:12px 15px;border-bottom:1px solid var(--border);background:var(--good-tint);">
+            <div style="padding:12px 15px;border-bottom:1px solid var(--border);border-left:2px solid var(--good);background:var(--sidebar);">
               <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:8px;">
                 <span style="font-size:12.5px;font-weight:600;color:var(--good);min-width:0;">One-time token minted for <span class="mono">${escHtml(state.mintedToken.name)}</span> (${escHtml(state.mintedToken.profile)}) — copy now, it will not be shown again.</span>
-                <button type="button" class="btn btn-ghost btn-xs" id="dismissMintedToken" style="flex-shrink:0;" aria-label="Dismiss minted token banner">${ico('x', 'icon icon-sm')} Dismiss</button>
+                <button type="button" class="text-action" id="dismissMintedToken" style="flex-shrink:0;" aria-label="Dismiss minted token banner">Dismiss</button>
               </div>
-              <div class="secret-value-row">
+              <div class="secret-value-row" style="background:var(--background);">
                 <span class="mono tabular" style="font-size:12.5px;color:var(--foreground);">${escHtml(state.mintedToken.masked)}</span>
                 <button type="button" class="btn btn-xs" id="copyMintedToken">${ico('copy', 'icon icon-sm')} Copy token</button>
               </div>
@@ -5983,20 +6185,20 @@ live: ${state.campLive}`;
                 </div>
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                   <span class="text-quiet">Created ${escHtml(t.created)} · used ${escHtml(t.lastUsed)}</span>
-                  <button type="button" class="btn btn-ghost btn-xs text-wrong" data-revoke-token="${escHtml(t.name)}">Revoke</button>
+                  <button type="button" class="text-action text-wrong" data-revoke-token="${escHtml(t.name)}">Revoke</button>
                 </div>
               </div>
             `).join('')}
           </div>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;padding:12px 15px;border-top:1px solid var(--border);background:var(--sidebar);">
-            <input id="newTokName" class="input" style="flex:1 1 180px;height:34px;" placeholder="Token label (e.g., nightly-agent)" value="${escHtml(state.newTokenName)}" />
-            <select id="newTokProf" class="select" style="width:auto;min-width:220px;height:34px;">
+            <input id="newTokName" class="input" style="flex:1 1 180px;height:32px;" placeholder="Token label (e.g., nightly-agent)" value="${escHtml(state.newTokenName)}" />
+            <select id="newTokProf" class="select" style="width:auto;min-width:220px;height:32px;">
               <option value="autonomous_delegate" ${state.newTokenProfile === 'autonomous_delegate' ? 'selected' : ''}>autonomous_delegate</option>
               <option value="operator" ${state.newTokenProfile === 'operator' ? 'selected' : ''}>operator</option>
               <option value="viewer" ${state.newTokenProfile === 'viewer' ? 'selected' : ''}>viewer</option>
             </select>
-            <button type="button" class="btn btn-main btn-sm" id="mintTokenBtn">Mint token</button>
+            <button type="button" class="btn btn-main btn-sm" id="mintTokenBtn" style="height:32px;">Mint token</button>
           </div>
         </div>`;
     } else {
@@ -6010,12 +6212,11 @@ live: ${state.campLive}`;
           ${state.plugins.map((p, idx) => `
             <div style="padding:12px 15px;${idx ? 'border-top:1px solid var(--border);' : ''}display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
               <div style="flex:1 1 280px;min-width:0;">
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
                   <strong class="mono" style="font-size:13.5px;">${p.name}</strong>
-                  <span class="text-quiet" style="font-size:12px;">${p.tier}</span>
-                  <span class="wall-badge">slot: ${p.slot}</span>
+                  <span class="meta-mono">· ${p.tier} · slot: ${p.slot}</span>
                 </div>
-                <div class="text-soft" style="font-size:12.5px;margin-top:4px;">${p.desc}</div>
+                <div class="text-soft" style="font-size:12.5px;margin-top:3px;">${p.desc}</div>
               </div>
               <button type="button" class="switch-btn" data-toggle-plugin="${p.id}" role="switch" aria-checked="${p.enabled}" ${p.locked ? 'disabled style="opacity:0.65;cursor:default;"' : ''}>
                 <span class="switch-track"><span class="switch-thumb"></span></span>
@@ -6107,13 +6308,13 @@ live: ${state.campLive}`;
         if (!cnt) return;
         const h = Math.max(3, (cnt / maxTotal) * plotH);
         curY -= h;
-        segs.push(`<rect x="${x.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1.2" fill="${fill}" opacity="${dim}"></rect>`);
+        segs.push(`<rect x="${x.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${fill}" opacity="${dim}"></rect>`);
       });
       const sliceLabel = `${fmtClockHM(b.startMs)}–${fmtClockHM(b.endMs)}`;
       return `
         <g class="exp-bucket-hit" data-exp-bucket="${b.idx}" data-b-start="${Math.round(b.startMs)}" data-b-end="${Math.round(b.endMs)}" data-b-label="${sliceLabel}" data-b-good="${b.good}" data-b-working="${b.working}" data-b-needs="${b.needs}" data-b-wrong="${b.wrong}" data-b-idle="${b.idle}" data-b-total="${b.total}">
           <rect class="exp-bucket-bg" x="${(padL + b.idx * colW).toFixed(1)}" y="${padT}" width="${colW.toFixed(1)}" height="${plotH}" fill="${isSlice ? 'var(--flame-tint)' : 'transparent'}"></rect>
-          ${isSlice ? `<rect x="${(padL + b.idx * colW + 0.5).toFixed(1)}" y="${padT}" width="${(colW - 1).toFixed(1)}" height="${plotH}" fill="none" stroke="var(--flame)" stroke-width="1.5" rx="2"></rect>` : ''}
+          ${isSlice ? `<rect x="${(padL + b.idx * colW + 0.5).toFixed(1)}" y="${padT}" width="${(colW - 1).toFixed(1)}" height="${plotH}" fill="none" stroke="var(--flame)" stroke-width="1.5"></rect>` : ''}
           ${segs.join('')}
         </g>`;
     }).join('');
@@ -6187,7 +6388,7 @@ live: ${state.campLive}`;
     let tabBody = '';
     if (state.expInspTab === 'fields') {
       tabBody = `
-        <div style="font-size:12px;color:var(--soft);padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--sidebar);">
+        <div style="font-size:12px;color:var(--soft);padding:8px 10px;border-radius:var(--radius-md);border:1px solid var(--border);border-left:2px solid var(--input);background:var(--sidebar);">
           ${escHtml(ev.summary)}
           ${ev.notes ? `<div class="text-quiet" style="margin-top:4px;">${escHtml(ev.notes)}</div>` : ''}
         </div>
@@ -6219,7 +6420,7 @@ live: ${state.campLive}`;
           <div style="display:flex;flex-direction:column;gap:8px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <strong style="font-size:13px;">Judge measurement &amp; verification</strong>
-              ${ev.heldOut ? `<span class="chip ${ev.heldOut.startsWith('Pass') ? 'chip-good' : (ev.heldOut.startsWith('Hold') ? 'chip-needs' : 'chip-idle')}">${escHtml(ev.heldOut)}</span>` : ''}
+              ${ev.heldOut ? statusHtml(ev.heldOut.startsWith('Pass') ? 'good' : (ev.heldOut.startsWith('Hold') ? 'needs' : 'idle'), escHtml(ev.heldOut)) : ''}
             </div>
             <div class="hairline-stats-3">
               <div class="hairline-stat">
@@ -6237,7 +6438,7 @@ live: ${state.campLive}`;
             </div>
             ${ev.ci ? `<div class="text-soft" style="font-size:12px;"><strong>95% CI:</strong> <span class="mono">${escHtml(ev.ci)}</span></div>` : ''}
             ${ev.blocks ? `
-              <div style="overflow-x:auto;border:1px solid var(--border);border-radius:8px;">
+              <div style="overflow-x:auto;border:1px solid var(--border);border-radius:var(--radius-md);">
                 <table class="data-table" style="font-size:12px;">
                   <thead><tr><th>Block</th><th>Baseline</th><th>Candidate</th><th style="text-align:right;">Delta</th></tr></thead>
                   <tbody>
@@ -6357,10 +6558,10 @@ live: ${state.campLive}`;
     return `
       <div class="exp-insp-meta">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
-            <span class="chip chip-${ev.sev}" style="height:20px;font-size:11px;">${escHtml(ev.verdict)}</span>
-            <span class="mono text-quiet" style="font-size:11.5px;">seq #${ev.seq}</span>
-            <span class="mono tabular text-quiet" style="font-size:11.5px;">${ev.tsShort}</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+            ${statusHtml(ev.sev, escHtml(ev.verdict))}
+            <span class="mono text-quiet" style="font-size:11.5px;">· seq #${ev.seq}</span>
+            <span class="mono tabular text-quiet" style="font-size:11.5px;">· ${ev.tsShort}</span>
             ${ev.durationMs != null ? `<span class="mono tabular text-quiet" style="font-size:11.5px;">· ${fmtDur(ev.durationMs)}</span>` : ''}
           </div>
           <button type="button" class="btn btn-ghost btn-icon mobile-inspector-btn" id="closeExpMobileInsp" aria-label="Close inspector">${ico('x')}</button>
@@ -6418,7 +6619,7 @@ live: ${state.campLive}`;
         </div>
         <button type="button" class="btn btn-ghost btn-icon" id="closeJsonlModal" aria-label="Close export modal">${ico('x')}</button>
       </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:8px;border:1px solid var(--good-edge);background:var(--good-tint);font-size:12px;color:var(--good);">
+      <div class="callout-strip" style="justify-content:flex-start;gap:8px;color:var(--good);">
         ${ico('shield', 'icon icon-sm')}
         <span>Redaction active: API keys, host paths, private IPs, and session cookies stripped before export.</span>
       </div>
@@ -6525,8 +6726,8 @@ live: ${state.campLive}`;
           <div class="exp-top-row">
             <div class="exp-title-group">
               <strong style="font-size:16px;letter-spacing:-0.015em;">Explorer</strong>
-              <span class="wall-badge">sql-explorer · PG 18 + NATS</span>
-              ${state.expLiveTail ? `<span class="chip chip-good"><span class="dot dot-good"></span>Tailing${state.expLiveCount ? ` (+${state.expLiveCount})` : ''}</span>` : ''}
+              <span class="meta-mono">· sql-explorer · PG 18 + NATS</span>
+              ${state.expLiveTail ? statusHtml('good', `Tailing${state.expLiveCount ? ` (+${state.expLiveCount})` : ''}`) : ''}
             </div>
 
             <div class="exp-controls-cluster">
@@ -6598,8 +6799,9 @@ live: ${state.campLive}`;
                 ['model', 'opus-5-5', false],
                 ['verdict', 'neutral', true],
                 ['verdict', 'crash_infra', false]
-              ].map(([k, v, ex]) => `
-                <button type="button" class="exp-hint-pill" data-exp-quick-k="${k}" data-exp-quick-v="${v}" data-exp-quick-ex="${ex ? '1' : ''}">${ex ? '-' : ''}${k}:${v}</button>
+              ].map(([k, v, ex], i) => `
+                ${i ? '<span class="text-quiet">·</span>' : ''}
+                <button type="button" class="exp-hint-link" data-exp-quick-k="${k}" data-exp-quick-v="${v}" data-exp-quick-ex="${ex ? '1' : ''}">${ex ? '-' : ''}${k}:${v}</button>
               `).join('')}
             </div>
           </div>
@@ -6694,7 +6896,6 @@ live: ${state.campLive}`;
                   </div>
                 ` : filtered.map(ev => {
                   const sel = selEv && selEv.id === ev.id;
-                  const kindBg = ev.sev === 'idle' ? 'var(--idle-tint)' : `var(--${ev.sev}-tint)`;
                   const kindInk = ev.sev === 'idle' ? 'var(--soft)' : `var(--${ev.sev})`;
                   const metricInk = ev.metricTone === 'idle' ? 'var(--soft)' : `var(--${ev.metricTone})`;
                   return `
@@ -6703,9 +6904,9 @@ live: ${state.campLive}`;
                         <div class="exp-row-top">
                           <span class="dot dot-${ev.sev}"></span>
                           <span class="exp-ts">${ev.tsShort}</span>
-                          <span class="exp-kind-badge" style="background:${kindBg};color:${kindInk};">${escHtml(ev.kind)}</span>
-                          <span class="exp-run-tag" title="${escHtml(ev.run)}${ev.attempt != null ? ` #${ev.attempt}` : ''}">${escHtml(ev.run)}${ev.attempt != null ? ` #${ev.attempt}` : ''}</span>
-                          ${ev.metricLabel ? `<span class="exp-metric-pill" style="color:${metricInk};">${escHtml(ev.metricLabel)}</span>` : ''}
+                          <span class="exp-kind-text" style="color:${kindInk};">${escHtml(ev.kind)}</span>
+                          <span class="exp-run-tag" title="${escHtml(ev.run)}${ev.attempt != null ? ` #${ev.attempt}` : ''}">· ${escHtml(ev.run)}${ev.attempt != null ? ` #${ev.attempt}` : ''}</span>
+                          ${ev.metricLabel ? `<span class="exp-metric-text" style="color:${metricInk};">${escHtml(ev.metricLabel)}</span>` : ''}
                         </div>
                         <div class="exp-row-main">
                           <span class="exp-summary" title="${escHtml(ev.summary)}">${escHtml(ev.summary)}</span>
@@ -6741,13 +6942,10 @@ live: ${state.campLive}`;
               </div>
 
               <div class="exp-sql-panel">
-                <div>
-                  <div style="font-size:11.5px;font-weight:600;color:var(--quiet);margin-bottom:5px;">Saved Views (click to load &amp; execute live)</div>
-                  <div class="exp-saved-views">
-                    ${SQL_SAVED_VIEWS.map(sv => `
-                      <button type="button" class="pill-btn" data-exp-sql-preset="${sv.id}" aria-pressed="${state.expSqlPreset === sv.id}" title="${escHtml(sv.desc)}">${escHtml(sv.label)}</button>
-                    `).join('')}
-                  </div>
+                <div class="filter-tabs">
+                  ${SQL_SAVED_VIEWS.map(sv => `
+                    <button type="button" class="filter-tab" data-exp-sql-preset="${sv.id}" aria-pressed="${state.expSqlPreset === sv.id}" title="${escHtml(sv.desc)}">${escHtml(sv.label)}</button>
+                  `).join('')}
                 </div>
 
                 <div>
@@ -6784,7 +6982,7 @@ live: ${state.campLive}`;
                                 </td>`;
                               }
                               if (c.badge) {
-                                return `<td><span class="chip chip-${row._tone || 'idle'}" style="height:20px;font-size:11px;">${escHtml(txt)}</span></td>`;
+                                return `<td>${statusHtml(row._tone || 'idle', escHtml(txt))}</td>`;
                               }
                               const nowrap = (c.k === 'run' || c.k === 'model' || c.k === 'machine' || c.k === 'kind' || c.k === 'ts') ? 'col-nowrap' : '';
                               return `<td class="${c.mono ? 'mono' : ''} ${c.num ? 'tabular' : ''} ${nowrap} ${c.k === 'summary' ? 'truncate' : ''}" style="${c.num ? 'text-align:right;' : ''}${c.k === 'summary' ? 'max-width:260px;' : ''}">${escHtml(txt)}</td>`;
@@ -6973,8 +7171,8 @@ live: ${state.campLive}`;
         if (!n) return;
         openDrawer(`Decision · ${n.campaign}`, `
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="chip chip-needs">${n.kind}</span>
-            <span class="mono text-quiet" style="font-size:12px;">${n.campaign} / ${n.run}</span>
+            ${statusHtml('needs', n.kind)}
+            <span class="mono text-quiet" style="font-size:12px;">· ${n.campaign} / ${n.run}</span>
           </div>
           <strong style="font-size:15px;">${n.headline}</strong>
           <p class="text-soft" style="margin:0;font-size:13px;">${n.why}</p>
@@ -6986,7 +7184,7 @@ live: ${state.campLive}`;
               </tbody>
             </table>
           </div>
-          <div style="padding:10px 12px;border-radius:10px;background:var(--sidebar);border:1px solid var(--border);font-size:12.5px;display:flex;flex-direction:column;gap:5px;">
+          <div style="padding:10px 12px;border-radius:var(--radius-md);background:var(--sidebar);border:1px solid var(--border);border-left:2px solid var(--needs);font-size:12.5px;display:flex;flex-direction:column;gap:5px;">
             <div><strong>${n.primaryLabel}:</strong> Promotes candidate, updates champion lineage, triggers <span class="mono">git-sync</span>.</div>
             <div><strong>${n.secondaryLabel}:</strong> Discards candidate and records judge note to Knowledge.</div>
           </div>
@@ -7007,6 +7205,9 @@ live: ${state.campLive}`;
     });
 
     // Screen 3: Run Workspace
+    document.querySelectorAll('[data-run-view]').forEach(b => {
+      b.onclick = () => { state.runViewTab = b.dataset.runView; render(); };
+    });
     document.querySelectorAll('[data-run-dir]').forEach(b => {
       b.onclick = () => { state.runDir = b.dataset.runDir; render(); };
     });
@@ -7624,12 +7825,12 @@ live: ${state.campLive}`;
     const a = ATTEMPTS.find(x => x.id === id) || ATTEMPTS[0];
     openDrawer(`Attempt #${a.id} · ${a.outcomeLabel}`, `
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="chip chip-${a.tone}">${a.outcomeLabel}</span>
-        <span class="mono text-quiet" style="font-size:12px;">${a.lane} · ${a.duration}</span>
+        ${statusHtml(a.tone, a.outcomeLabel)}
+        <span class="mono text-quiet" style="font-size:12px;">· ${a.lane} · ${a.duration}</span>
         <span class="tabular" style="font-weight:600;margin-left:auto;color:${a.deltaNum > 0 ? 'var(--good)' : (a.deltaNum < 0 ? 'var(--wrong)' : 'var(--soft)')};">${a.delta}</span>
       </div>
       <strong style="font-size:15px;">${a.title}</strong>
-      <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--sidebar);font-size:12.5px;color:var(--soft);">
+      <div style="padding:9px 12px;border-radius:var(--radius-md);border:1px solid var(--border);border-left:2px solid var(--input);background:var(--sidebar);font-size:12.5px;color:var(--soft);">
         <strong style="color:var(--foreground);">Judge verdict:</strong> ${a.judge}
       </div>
       <div class="diff-box">

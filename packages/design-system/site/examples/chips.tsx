@@ -11,14 +11,17 @@ export default function Chips() {
         <Chip state={{ word: "Paused", tone: "none" }} />
       </div>
       <div className="flex flex-wrap items-center gap-6">
-        <span className="flex gap-2">
+        <span className="flex items-center gap-2">
           <Dot tone="working" label="At work" />
           <Dot tone="good" label="Kept" />
           <Dot tone="needs" label="Needs you" />
           <Dot tone="wrong" label="Failed" />
           <Dot tone="none" label="Paused" />
         </span>
-        <Count>2</Count>
+        <span className="inline-flex items-center gap-2 text-xs text-soft">
+          <span>Pending decisions</span>
+          <Count>2</Count>
+        </span>
       </div>
       <Legend
         items={[

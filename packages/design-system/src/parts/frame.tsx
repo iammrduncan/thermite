@@ -217,7 +217,7 @@ export function NavAccount({ name, onSignOut }: { name: string; onSignOut: () =>
   return (
     <button type="button" onClick={onSignOut} title="Sign out" className={LINE}>
       <span className="inline-flex w-5 flex-none justify-center">
-        <span className="inline-flex size-5 items-center justify-center rounded-full bg-foreground text-xs font-semibold text-background">
+        <span className="inline-flex size-5 items-center justify-center rounded-sm bg-foreground text-xs font-semibold text-background">
           {name.slice(0, 1).toUpperCase()}
         </span>
       </span>

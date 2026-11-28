@@ -140,7 +140,7 @@ export function SecretValue({
             }, 2000);
           });
         }}
-        className="inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 font-sans text-xs font-medium text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sm px-1.5 font-sans text-xs font-medium text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
       >
         {copied ? (
           <>
@@ -162,7 +162,7 @@ export function SecretValue({
           aria-label={revealed ? `Hide ${label}` : `Reveal ${label}`}
           aria-pressed={revealed}
           onClick={() => setRevealed((open) => !open)}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded text-quiet transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-quiet transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
         >
           {revealed ? (
             <EyeOffIcon className="size-3.5" aria-hidden="true" />
@@ -220,7 +220,7 @@ export function SecretInput({
           aria-label={revealed ? `Hide ${label}` : `Show ${label}`}
           aria-pressed={revealed}
           onClick={() => setRevealed((open) => !open)}
-          className="-mr-1 inline-flex size-7 shrink-0 items-center justify-center rounded text-quiet transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+          className="-mr-1 inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-quiet transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
         >
           {revealed ? (
             <EyeOffIcon className="size-3.5" aria-hidden="true" />

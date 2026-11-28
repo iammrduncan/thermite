@@ -1,6 +1,5 @@
 import {
   Act,
-  Chip,
   copyText,
   Select,
   type Tab,
@@ -158,12 +157,12 @@ export function TryItPanel({
 
   const statusTone =
     response && response.status >= 200 && response.status < 300
-      ? "good"
+      ? { dot: "bg-good", text: "text-good" }
       : response && response.status >= 400
-        ? "wrong"
+        ? { dot: "bg-wrong", text: "text-wrong" }
         : response
-          ? "needs"
-          : "none";
+          ? { dot: "bg-needs", text: "text-needs" }
+          : { dot: "bg-idle-dot", text: "text-quiet" };
 
   return (
     <aside
@@ -375,12 +374,18 @@ export function TryItPanel({
             ) : (
               <div className="flex flex-col gap-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Chip tone={statusTone}>
-                      <span className="tabular-nums">
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-sm font-mono text-xs font-semibold tabular-nums ${statusTone.text}`}
+                    >
+                      <span
+                        className={`size-1.5 shrink-0 rounded-full ${statusTone.dot}`}
+                        aria-hidden="true"
+                      />
+                      <span>
                         {response.status} {response.statusText}
                       </span>
-                    </Chip>
+                    </span>
                     <span className="font-mono text-xs text-quiet tabular-nums">
                       {response.ms} ms
                     </span>

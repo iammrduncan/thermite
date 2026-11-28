@@ -1,4 +1,4 @@
-import { Act, Chip, SecretInput, Segmented, Select, TextInput } from "@iammrduncan/magnesium/parts";
+import { Act, SecretInput, Segmented, Select, TextInput } from "@iammrduncan/magnesium/parts";
 import {
   Button,
   Popover,
@@ -116,12 +116,16 @@ export function AuthBar({
 
   const identityTone =
     identity.state === "ok"
-      ? "good"
+      ? { dot: "bg-good", text: "text-good" }
       : identity.state === "checking"
-        ? "working"
+        ? { dot: "bg-working", text: "text-working" }
         : identity.state === "error"
-          ? "wrong"
-          : "none";
+          ? { dot: "bg-wrong", text: "text-wrong" }
+          : { dot: "bg-idle-dot", text: "text-quiet" };
+
+  const identityLabel = identity.label
+    ? `${identity.label} · ${identity.summary}`
+    : identity.summary;
 
   const loginPopover = (
     <Popover open={loginOpen} onOpenChange={setLoginOpen}>
@@ -132,7 +136,7 @@ export function AuthBar({
           <span className="hidden sm:inline">Owner Login</span>
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-80 border border-border p-4">
+      <PopoverContent align="end" className="w-80 rounded-md border border-border p-4">
         <PopoverHeader>
           <PopoverTitle>Owner Session Login</PopoverTitle>
           <PopoverDescription className="text-xs">
@@ -311,11 +315,16 @@ export function AuthBar({
         )}
 
         <div className="flex items-center justify-between gap-2">
-          <Chip tone={identityTone} className="max-w-full">
-            <span className="truncate text-xs font-medium">
-              {identity.label ? `${identity.label} · ${identity.summary}` : identity.summary}
-            </span>
-          </Chip>
+          <span
+            role="status"
+            className={`inline-flex max-w-full items-center gap-1.5 rounded-sm px-0.5 text-xs font-medium ${identityTone.text}`}
+          >
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${identityTone.dot}`}
+              aria-hidden="true"
+            />
+            <span className="truncate">{identityLabel}</span>
+          </span>
           {!hasDev && customToken && (
             <Button type="button" variant="ghost" size="sm" onClick={() => onChangeCustomToken("")}>
               <XIcon className="size-3.5" aria-hidden="true" />
@@ -340,7 +349,12 @@ export function AuthBar({
             />
           ) : (
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              {authMode === "cookie" && <Chip tone="good">Owner Cookie</Chip>}
+              {authMode === "cookie" && (
+                <span className="inline-flex items-center gap-1.5 rounded-sm px-1 text-xs font-semibold text-good">
+                  <span className="size-1.5 shrink-0 rounded-full bg-good" aria-hidden="true" />
+                  <span>Owner Cookie</span>
+                </span>
+              )}
               <div className="w-60 max-w-full">
                 <SecretInput
                   value={customToken}
@@ -400,12 +414,17 @@ export function AuthBar({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Chip tone={identityTone} className="max-w-full">
-            <span className="truncate text-xs font-medium">
-              {identity.label ? `${identity.label} · ${identity.summary}` : identity.summary}
-            </span>
-          </Chip>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span
+            role="status"
+            className={`inline-flex max-w-full items-center gap-1.5 rounded-sm px-1 text-xs font-medium ${identityTone.text}`}
+          >
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${identityTone.dot}`}
+              aria-hidden="true"
+            />
+            <span className="truncate">{identityLabel}</span>
+          </span>
 
           <Button type="button" variant="outline" size="sm" onClick={onVerifyIdentity}>
             <RefreshCwIcon className="size-3.5" aria-hidden="true" />

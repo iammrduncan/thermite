@@ -34,13 +34,18 @@ Keep surfaces neutral so data, status, and the single primary action read immedi
 
 ---
 
-## 2. Flat Structure Over Card-in-Card & Badge Soup
+## 2. Tight Refined Geometry (4px / 6px / 8px), Flat Structure & Zero Badge Soup
 
-Hierarchy comes from whitespace, type weight, and single `1px` hairlines — not layers of boxes.
+Hierarchy comes from whitespace, type weight, and single `1px` hairlines — never layers of bubbly `16px` cards, clusters of `999px` pastel pills, or harsh `0px` brutalist boxes.
 
-- **No card-in-card nesting.** Never wrap bordered rounded cards inside bordered rounded cards (`rounded-xl` inside `rounded-2xl`), and never wrap every list item, metric, or help paragraph in its own card. Separate sibling regions with `border-border` hairlines and spacing (`gap-4`, `gap-6`, `md:gap-10`).
-- **Deliberate radius scale:** Use the preset radius tokens (`rounded-md` for controls and rows, `rounded-xl` for dialogs and standalone containers, `rounded-full` for status chips and dots). Never make inputs, buttons, cards, and modals all pill-shaped.
-- **No badge soup:** Reserve `Chip` and `Badge` for real mutable states (`At work`, `Kept`, `Needs you`, `Failed`, `Paused`) or structured protocol tokens (HTTP verbs `GET`, `POST`, `DELETE`).
+- **Tight refined `4px / 6px / 8px` geometry on Thermite (token-driven across presets):** Every Magnesium part binds its corners strictly to Magnesium's radius tokens (`rounded-sm`, `rounded-md`, `rounded-lg`, `rounded-xl`, `rounded-4xl`) — never hardcoded `rounded-full` capsules or bubbly `>= 12px` corners.
+  - On **Thermite (`thermite.css`)**, the radius tokens form a crisp, restrained Linear / Vercel / `fxbot.sh` scale: `--radius: 0.375rem` (`6px`), `--r-sm: 4px` (compact chips, counts, inline controls, checkboxes), `--r-md` / `--r-lg: 6px` (buttons, inputs, selects, nav items, panels, tables, flat cards), `--r-xl`..`--r-3xl: 8px` (modals, dialogs, large containers — never bubbly `16px`), and `--r-4xl: 4px` (badges/tags stay crisp `4px`, never `999px` capsule pills).
+  - **Tasteful natural circles only where circles belong:** keep tiny `6px`/`8px` status `Dot` indicators (`Dot` and the `size-1.5` dot inside `Chip`) and functional `Switch` thumbs naturally circular (`rounded-full`). Never make chips, badges, buttons, filter pills, inputs, or cards pill-shaped.
+  - On **`fxbot` (`fxbot.css`)**, the exact same parts inherit the proportional `0.625rem` radius scale automatically.
+- **No card-in-card nesting or bubble washes:** Never wrap bordered rounded cards inside bordered rounded cards, never wrap every list item, metric, or help paragraph in its own card, and never wash whole panels in pastel amber or tinted bubbles. Separate sibling regions with `border-border` hairlines and spacing (`gap-4`, `gap-6`, `md:gap-10`). `NeedCard` uses a crisp flat hairline panel (`rounded-lg`, `border border-border border-l-2 border-l-needs bg-background`) with a `rounded-sm` hairline icon frame — zero giant rounded amber bubble.
+- **Zero badge & pastel pill soup:** Reserve `Chip` and `Badge` strictly for real mutable states (`At work`, `Kept`, `Needs you`, `Failed`, `Paused`) or structured protocol tokens (HTTP verbs `GET`, `POST`, `DELETE`).
+  - `Chip` renders as a restrained status readout (`rounded-sm` `4px`, transparent surface, `1px` hairline border, natural circular `6px` status dot, high-contrast semantic text — zero pastel capsule fill).
+  - `Dot` is a natural circular `8px` status indicator; `Count` renders as a quiet tabular monospace counter (`rounded-sm` `4px`, `1px` hairline border, no bright capsule fill); `FoldPill` renders as a flat `rounded-md` (`6px`) disclosure trigger.
   - Never put a decorative category eyebrow pill directly above an `<h1>` repeating what the heading already says.
   - Never ship decorative `"AI Powered"`, `"Beta"`, `"New"`, or `"Pro"` capsule pills.
   - Never place a coloured dot beside a static heading or nav label unless it encodes a live state.
@@ -73,7 +78,7 @@ Every mark, border, shadow, and animation must carry information.
 - **Zero generic AI icons:** Never use `SparklesIcon`, stars, magic wands, glowing orbs, diamonds, robots, or lightning bolts as feature filler.
 - **Zero emoji decoration:** Never place emoji (`🚀`, `✨`, `🔥`, `✅`, `📈`) in headings, buttons, navigation, badges, or UI bullets.
 - **Zero decorative arrows on buttons:** Do not append `→` or `↗` to buttons as decoration. Reserve `ArrowUpRightIcon` strictly for external navigation (`NavLine out`).
-- **Zero decorative coloured left stripes:** Never add a thin coloured vertical bar to the left edge of cards, list items, or headers purely for style. A border accent must represent a real state or be removed.
+- **Zero decorative coloured left stripes:** Never add a thin coloured vertical bar to the left edge of cards, list items, or headers purely for style. A border accent must represent a real state (such as `NeedCard`'s `border-l-2 border-l-needs` for an active pending owner decision) or be removed.
 - **Flat elevation by default:** Most elements sit flat on `bg-background` or `bg-sidebar` with a `1px` border. Reserve `--elev-md` and `--elev-dialog` shadows strictly for lifted popovers, dropdown menus, and dialogs.
 - **Purposeful motion only:** Zero endless `animate-pulse`, `animate-bounce`, or floating loops on static UI. Spinners (`LoaderCircleIcon` inside `Loading` or `FoldPill busy`) and `Skeleton` placeholders appear only while a real operation is in flight.
 
@@ -87,7 +92,8 @@ Every mark, border, shadow, and animation must carry information.
 | Elevation shadow | Popovers, menus, dialogs, primary button lip | Lifted surfaces only |
 | `Stat` tiles | Real metrics tied to the screen's decision | At most 4 in a row |
 | `Menu` lines | Rare secondary actions, destructive last | At most 7 items |
-| Status `Dot` / `Chip` | Real mutable runtime or review state | Never beside static headings |
+| Corner radius (Thermite) | Tight token-driven `--r-*` scale (`4px` / `6px` / `8px`; circular `6px`/`8px` status dots & `Switch` only) | `<= 8px` (zero `16px` bubbles, zero `999px` pills, zero `0px` brutalism) |
+| Status `Dot` / `Chip` | Real mutable runtime or review state (circular dot + hairline `4px` readout, zero pastel fill) | Never beside static headings |
 | Endless CSS animations | Active in-flight spinner / fetch skeleton only | 0 on idle content |
 
 ---
@@ -131,13 +137,13 @@ Import composed parts from `@iammrduncan/magnesium/parts` and stock primitives f
 | `Facts`, `Mono` | `/parts` | 2–6 key-value metadata pairs for one entity (`dl` layout) | Multi-row collections (use `Things` or `Grid`) |
 | `Things` / `Thing` vs. `Grid` / `Named` | `/parts` | Use `Things` for 1–4 items with inline sparkline/chip; switch to `Grid` (table) at 5+ rows or multi-column scanning | Wrapping each row in its own bordered card |
 | `Stat`, `Stats`, `Sparkline`, `ShareBar`, `Change` | `/parts` | Up to 4 real metrics with unit, baseline note, and history (`tone="good"` for objective, `"none"` for guard) | Invented KPIs, missing baselines, or >4 tiles in a row |
-| `NeedCard` | `/parts` | Pending owner decisions that require explicit attention; amber `needs` surface with primary action last | Routine notices or completed items |
+| `NeedCard` | `/parts` | Pending owner decisions that require explicit attention; crisp `6px` hairline panel (`border-l-2 border-l-needs` on `bg-background`, no amber bubble wash) with primary action last | Routine notices or completed items |
 | `SecretValue`, `SecretInput`, `maskSecret` | `/parts` | One-time copy of a freshly minted token (`SecretValue`, copy-only) or password/token form entry (`SecretInput`) | Active/stored tokens in headers or auth bars (never display them); public IDs (use `CopyId`) |
 | `CopyId`, `copyText` | `/parts` | Public copyable IDs (`run-0007`, commit SHAs) with HTTP-safe clipboard fallback | Secrets or tokens (use `SecretValue`) |
-| `Chip`, `Dot`, `Count`, `Legend` | `/parts` | Real runtime/review states (`Chip`), tight-space state (`Dot`), pending decision count (`Count`), chart key (`Legend`) | Decorative eyebrows, marketing tags, static headings |
+| `Chip`, `Dot`, `Count`, `Legend` | `/parts` | Restrained `rounded-sm` (`4px`) hairline status readout with circular dot (`Chip`), circular status dot (`Dot`), quiet tabular count (`Count`), chart key (`Legend`) — zero pastel capsule pills | Decorative eyebrows, marketing tags, static headings |
 | `Act`, `IconAct`, `TextLink` | `/parts` | `look="main"` (1 per view, last), `plain` (default), `red` (destructive), `text` (inline Undo); `IconAct` for labelled icon buttons | Adding decorative arrows or multiple `main` buttons in one row |
 | `Field`, `Info`, `TextInput`, `TextArea`, `Select`, `Segmented` | `/parts` | Structured forms with `"i"` help tooltips and `--control-h` controls; `Segmented` for 2–4 visible mutually exclusive choices | Passwords or API tokens (use `SecretInput`); >4 options in `Segmented` (use `Select`) |
-| `Fold`, `Group`, `FoldPill` | `/parts` | `Fold` hides optional/advanced form fields or raw code; `Group` clusters related settings; `FoldPill` folds inline trace notes or triggers a side panel | Hiding required inputs or primary error messages |
+| `Fold`, `Group`, `FoldPill` | `/parts` | `Fold` hides optional/advanced form fields or raw code; `Group` clusters related settings; `FoldPill` renders a compact `6px` hairline disclosure trigger for inline trace notes or a side panel | Hiding required inputs or primary error messages |
 | `Menu`, `Confirm`, `Undo` | `/parts` | `Menu` for ≤7 rare actions (red last); `Confirm` only when irreversible work is lost (safe option first); `Undo` banner when reversible | Asking confirmation for reversible actions |
 | `ResponsiveDialog` | `/parts` | Centered desktop dialog (`sm:max-w-2xl`) that expands to a full-height `dvh` sheet on phones | Destructive yes/no confirmation (use `Confirm`) |
 | `SettingsShell` | `/parts` | Settings pages: horizontal scrollable strip on mobile (`< lg`), `w-48` vertical rail on desktop | Primary app navigation (use `Frame`) |
@@ -173,7 +179,7 @@ Always import `theme/base.css` first, followed by one preset:
 | Brand accent (`--brand-accent`) | Restrained Thermite flame (`#c2410c` light, `#fb923c` dark) | Neutral foreground ink (`var(--foreground)`) |
 | Body size (`--body-size`) | `0.875rem` (`14px`) | `1rem` (`16px`) |
 | Control height (`--control-h`) | `2.25rem` (`36px`) | `2rem` (`32px`) |
-| Radius scale | Fixed 3-step (`4px` / `8px` / `16px` / `999px`) | Proportional `0.625rem` (`--radius * 0.6..2.6`) |
+| Radius scale | Tight refined `4px / 6px / 8px` (`--radius: 0.375rem`, `--r-sm`/`--r-4xl: 4px`, `--r-md`/`--r-lg: 6px`, `--r-xl`..`--r-3xl: 8px`) | Proportional `0.625rem` (`--radius * 0.6..2.6`) |
 | Monospace font (`--mono-font`) | `Geist Mono Variable` | System monospace stack |
 | Medium weight (`--weight-medium`) | `600` (2-weight system: `400` & `600`) | `500` (`400`, `500`, `600`) |
 | Lucide stroke (`--icon-stroke`) | `1.75` | `2` |
@@ -186,7 +192,8 @@ Before shipping any screen or part:
 
 - [ ] Palette uses clean white & black `fxbot.sh` OKLCH neutral surfaces with zero muddy warm-paper, beige, or brown tints; restrained brand accent appears at the key focal action, active state, and links — not everywhere.
 - [ ] Zero slop icon-in-gradient-square logos; host apps pass their real bespoke mark via `brand` / `art`.
-- [ ] Flat hairline structure with no card-in-card nesting, no eyebrow pills above `<h1>`, no decorative badges, and no coloured left stripes.
+- [ ] Tight refined `4px / 6px / 8px` geometry on Thermite (`rounded-sm` `4px`, `rounded-md`/`rounded-lg` `6px`, `rounded-xl` `8px`) with natural circular `6px`/`8px` status dots & `Switch` thumbs — zero bubbly `>= 12px` cards/modals, zero `999px` capsule pill soup, and zero harsh `0px` brutalism.
+- [ ] Flat hairline structure with no card-in-card nesting, no eyebrow pills above `<h1>`, no pastel badge soup, and no decorative coloured left stripes.
 - [ ] Zero generic AI icons (`SparklesIcon`, stars, robots, orbs), zero decorative emoji, zero decorative arrows on buttons, and zero endless pulse/bounce loops.
 - [ ] Every number, delta, and table row is real (or clearly labelled in gallery examples); empty, loading, and error states state cause and next action.
 - [ ] Zero active or stored tokens shown anywhere in the UI (no raw tokens, no `token:<grantId>`, no persistent token preview widgets); one-time minted secrets use copy-only `SecretValue`, secret form inputs use `SecretInput`, and code snippets stay on `$VAR`.

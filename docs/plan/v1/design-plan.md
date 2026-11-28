@@ -23,23 +23,25 @@ Claude's v0.3.0 refresh got three things right initially—keeping the **restrai
 
 ## 2. Elevated Magnesium (`@iammrduncan/magnesium`) Design Direction
 
-Thermite v1 pairs **clean white & black `fxbot.sh` OKLCH neutral surfaces** (`#ffffff`/`#fafafa` light, `#0a0a0a`/`#171717` dark — explicitly retiring the warm-paper/warm-stone palette per the owner's 2026-11-28 direction) with **restrained Thermite flame accents** (`#c2410c` / `#fb923c`) and the **calm, tactile, high-density engineering ergonomics** of `fxbot` (`v0.12.0`).
+Thermite v1 pairs **clean white & black `fxbot.sh` OKLCH neutral surfaces** (`#ffffff`/`#fafafa` light, `#0a0a0a`/`#171717` dark — explicitly retiring the warm-paper/warm-stone palette per the owner's 2026-11-28 direction) with **restrained Thermite flame accents** (`#c2410c` / `#fb923c`), **tight, refined `4px / 6px / 8px` corner geometry** (Linear / Vercel / `fxbot.sh` precision), **zero `16px` bubble cards or `999px` badge/pill soup**, and the **calm, tactile, high-density engineering ergonomics** of `fxbot` (`v0.12.0`).
 
 ### Token & Theme Architecture (Light + Dark)
 
-- **Two-layer CSS:** `@iammrduncan/magnesium/theme/base.css` owns Tailwind 4, semantic state tokens (`--good`, `--working`, `--needs`, `--wrong`, `--idle` + tints/edges), and structural rules (`.gutter`, `[data-resizing]`, `[data-beside]` print, `.plugin-icon`). Thin presets (`presets/thermite.css` ~70 LOC; `presets/fxbot.css` ~45 LOC) override brand neutrals, accents, radii, and per-preset control scale (Decision #14: Thermite keeps `--font-weight-medium: 600` and `36px`/`h-9` hit targets; `fxbot` keeps `500` and `32px`/`h-8`).
-- **Clean white & black `fxbot.sh` OKLCH neutrals (explicitly retiring warm-paper/warm-stone, 2026-11-28):** Light surfaces step `#ffffff` (canvas & cards) → `#fafafa` (sidebar / secondary surface) → `#f5f5f5` (muted / hover) with `#e5e5e5` hairlines and `#0a0a0a` ink. Dark surfaces step `#0a0a0a` (canvas) → `#171717` (sidebar & elevated cards) → `#262626` (muted / hover) with `#262626` / `rgba(255, 255, 255, 0.1)` hairlines and `#fafafa` ink — zero muddy brown/beige tints.
+- **Two-layer CSS:** `@iammrduncan/magnesium/theme/base.css` owns Tailwind 4, semantic state tokens (`--good`, `--working`, `--needs`, `--wrong`, `--idle` + tints/edges), and structural rules (`.gutter`, `[data-resizing]`, `[data-beside]` print, `.plugin-icon`). Thin presets (`presets/thermite.css` ~70 LOC; `presets/fxbot.css` ~45 LOC) override brand neutrals, accents, radii, and per-preset control scale (Decision #14: Thermite locks tight `4px / 6px / 8px` radii, `--font-weight-medium: 600`, and `36px`/`h-9` hit targets; `fxbot` keeps its proportional radius scale, `500`, and `32px`/`h-8`).
+- **Clean white & black `fxbot.sh` OKLCH neutrals (explicitly retiring warm-paper/warm-stone, 2026-11-28):** Light surfaces step `#ffffff` (canvas & panels) → `#fafafa` (sidebar / secondary surface) → `#f5f5f5` (muted / hover) with `#e5e5e5` hairlines and `#0a0a0a` ink. Dark surfaces step `#0a0a0a` (canvas) → `#171717` (sidebar & elevated panels) → `#262626` (muted / hover) with `#262626` / `rgba(255, 255, 255, 0.1)` hairlines and `#fafafa` ink — zero muddy brown/beige tints.
+- **Tight `4px / 6px / 8px` geometry & zero badge/pill soup (owner direction, 2026-11-28):** `presets/thermite.css` uses a crisp three-step radius scale (`--radius: 0.375rem`; `--r-sm: 4px` on compact tags/chips/checkboxes; `--r-md` & `--r-lg: 6px` on buttons, inputs, selects, code blocks, panels, and tables; `--r-xl`..`--r-3xl: 8px` on modals and dialogs; `--r-4xl: 4px` so badges stay crisp rectangles rather than `999px` capsules). Bubbly `16px` cards and pastel `999px` capsule pill soup are banned, while harsh `0px` brutalism is avoided: natural circles (`rounded-full`) remain strictly where circles belong (tiny `6px` status dots, `Switch` thumbs, and avatars), status readouts pair a solid `6px` circular dot with semantic text on a transparent/subtle surface, filter bars use flat underline tabs, and sections divide with flat `1px` hairlines (`border-border`).
 - **Restrained flame accent:** `#c2410c` (light primary + text; dark primary fill) and `#fb923c` (dark text/ring, passing 4.5:1 AA contrast) appear **only** at high-signal moments: the single primary CTA per screen, active nav/tab indicator, links, and brand mark. Zero blue-purple gradients, zero glassmorphism, zero ambient glows, zero decorative emoji, and zero looping status pulses.
-- **Semantic color carries real state only:** Green = promoted/healthy, Blue = active/measuring, Amber = needs human decision / hold, Red = broken/invalid/destructive, Neutral grey = idle/archived. Every status badge pairs color with a crisp label (and a solid non-pulsing dot only when marking real state).
+- **Semantic color carries real state only:** Green = promoted/healthy, Blue = active/measuring, Amber = needs human decision / hold, Red = broken/invalid/destructive, Neutral grey = idle/archived. Every status readout pairs color with a crisp label (and a solid non-pulsing `6px` circular dot only when marking real state).
 
 ### Magnesium Token Contract (`presets/thermite.css`)
 
 | Role | CSS Token | Light Value | Dark Value | Usage Boundary |
 | --- | --- | --- | --- | --- |
 | **Canvas** | `--background` | `#ffffff` | `#0a0a0a` | Primary workspace canvas |
-| **Sidebar / Card** | `--sidebar` / `--card` | `#fafafa` / `#ffffff` | `#171717` / `#171717` | Left navigation rail, nested tree & flat bordered cards |
-| **Surface / Hover** | `--muted` / `--secondary` / `--accent` | `#f5f5f5` | `#262626` | Hover rows, active neutral pills, subtle callouts |
+| **Sidebar / Panel** | `--sidebar` / `--card` | `#fafafa` / `#ffffff` | `#171717` / `#171717` | Left navigation rail, nested tree & flat `6px` hairline panels |
+| **Surface / Hover** | `--muted` / `--secondary` / `--accent` | `#f5f5f5` | `#262626` | Hover rows, active neutral segments, subtle callouts |
 | **Hairline / Control** | `--border` / `--input` | `#e5e5e5` / `#d4d4d4` | `#262626` / `#404040` | 1px flat structural borders (borders over shadows) |
+| **Corner Geometry** | `--radius` / `--r-sm`..`--r-4xl` | `4px / 6px / 8px` | `4px / 6px / 8px` | Tight refined radii (`4px` tags, `6px` controls/panels, `8px` modals; zero `16px`/`999px`) |
 | **Ink Hierarchy** | `--foreground` / `--soft` / `--quiet` | `#0a0a0a` / `#404040` / `#737373` | `#fafafa` / `#d4d4d4` / `#a3a3a3` | Names/numbers, secondary prose, timestamps/labels |
 | **Flame Accent** | `--primary` / `--flame` / `--flame-tint` | `#c2410c` / `#c2410c` / `#fff7ed` | `#c2410c` / `#fb923c` / `#2a180d` | Primary CTA, active nav/tab, links only |
 | **Semantic Good** | `--good` / `--good-tint` | `#15803d` / `#eefaf2` | `#4ade80` / `#12281a` | Promoted champions, passing checks, ready devices |
@@ -130,7 +132,7 @@ The Explorer extends Magnesium's split-pane grammar into a 3-pane observability 
 
 Before any v1 screen ships in Goal 7, it must clear these concrete visual and UX gates:
 
-- **Zero template decoration:** No blue-purple gradients, no page-wide glassmorphism, no ambient glows, no background dot grids, no eyebrow pills repeating H1s, no decorative emoji, and no infinite pulsing dots.
+- **Zero template decoration & zero badge/rounded soup:** Tight `4px / 6px / 8px` corner radii, flat `1px` hairlines, and typographic inline status (circular `6px` dot + semantic text, zero `999px` pastel capsule pills or `16px` bubble cards). No blue-purple gradients, no page-wide glassmorphism, no ambient glows, no background dot grids, no eyebrow pills repeating H1s, no decorative emoji, and no infinite pulsing dots.
 - **Zero invented filler:** Every figure, axis, and diff represents real domain data (or clearly labelled sample data in prototypes); empty states name the cause and single next action; empty inputs use honest placeholders.
 - **Direct manipulation & keyboard parity:** Every tab, filter, disclosure, splitter (`ResizeGutter`), modal, and drawer operates via keyboard (`Tab`, `Enter`, `Escape`, splitter arrow keys) and collapses cleanly at `820px` and `390px` with zero horizontal overflow.
 
@@ -190,7 +192,7 @@ Because the **Run Workspace** is where operators spend 80% of their daily loop�
 Open [`mockups/index.html`](mockups/index.html) (works directly via `file://` or local HTTP) to re-verify these checks during Goal 7 UI reviews:
 
 - [ ] **Run Workspace Direction:** Lock **Direction A (Split Workbench)** vs. **Direction B (Focused Stream)** (or collapsible A hybrid) before Goal 7 builds the Run Workspace.
-- [x] **Magnesium Palette & Contrast:** Locked (2026-11-28) — clean white & black `fxbot.sh` OKLCH neutral surfaces (`#ffffff`/`#fafafa` light, `#0a0a0a`/`#171717` dark; warm-paper/warm-stone explicitly retired), restrained Thermite flame accents (`#c2410c` / `#fb923c`), and semantic state readability across Light / Dark.
+- [x] **Magnesium Palette, Tight `4px / 6px / 8px` Geometry & Contrast:** Locked (2026-11-28) — clean white & black `fxbot.sh` OKLCH neutral surfaces (`#ffffff`/`#fafafa` light, `#0a0a0a`/`#171717` dark; warm-paper/warm-stone explicitly retired), tight refined `4px / 6px / 8px` radii (zero `16px` bubble cards, zero `999px` pill/badge soup), restrained Thermite flame accents (`#c2410c` / `#fb923c`), and semantic state readability across Light / Dark.
 - [x] **Onboarding Flow (Screen 1):** Baseline approved (2026-11-28) — 3-step resumable flow with Local/LAN HTTP provider test and `matmul-cpu` launch.
 - [x] **Home & Non-Blocking `Needs You` (Screen 2):** Baseline approved (2026-11-28) — Readiness Strip, non-blocking `Needs You` with `BesidePanel` + Undo toast, and Active Runs.
 - [x] **New Campaign DX (Screen 4):** Baseline approved (2026-11-28) — mode selector, `git.onChampion` modes, 10-line live `thermite.yaml`, and Dry Run Preflight.

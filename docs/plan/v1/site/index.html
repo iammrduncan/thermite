@@ -10,7 +10,7 @@
   <style>
     /* =========================================================================
        Thermite v1 Visual Explainer — @iammrduncan/magnesium Clean White & Black
-       (fxbot.sh neutrals) + Thermite Flame Accent · Zero CDN · Offline-ready
+       (fxbot.sh neutrals) + Thermite Flame Accent · Tight 4px/6px/8px geometry · Zero CDN
        Matches packages/design-system/src/theme/presets/thermite.css
        ========================================================================= */
     :root {
@@ -55,9 +55,9 @@
       --shadow-lift: 0 8px 24px rgb(0 0 0 / 0.08);
 
       --r-sm: 4px;
-      --r-ctrl: 8px;
-      --r-card: 16px;
-      --r-chip: 999px;
+      --r-ctrl: 6px;
+      --r-card: 6px;
+      --r-chip: 4px;
 
       --font-sans: "Geist Variable", "Geist", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -445,37 +445,57 @@
       color: var(--soft);
     }
 
-    /* Semantic Chips (only for real state / wave / role labels) */
+    /* Clean Typographic Status Readouts (real state only; circular 6px dot + semantic text, zero pastel pill soup) */
     .chip {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 2px 9px;
-      border-radius: var(--r-chip);
-      font-size: 12px;
+      gap: 6px;
+      padding: 0;
+      border-radius: 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
       font-weight: 600;
-      line-height: 1.5;
+      line-height: 1.45;
       white-space: nowrap;
-      border: 1px solid transparent;
+      background: transparent;
+      border: 0;
     }
+    .chip::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex: none;
+    }
+    .chip:has(.state-dot)::before { content: none; }
     .chip.mono,
     .inspector-meta .chip {
       white-space: normal;
       max-width: 100%;
       overflow-wrap: anywhere;
     }
-    .chip-good { color: var(--good); background: var(--good-tint); }
-    .chip-working { color: var(--working); background: var(--working-tint); }
-    .chip-needs { color: var(--needs); background: var(--needs-tint); border-color: var(--needs-edge); }
-    .chip-wrong { color: var(--wrong); background: var(--wrong-tint); border-color: var(--wrong-edge); }
-    .chip-idle { color: var(--idle); background: var(--idle-tint); }
-    .chip-flame { color: var(--flame); background: var(--flame-tint); }
+    .chip-good { color: var(--good); }
+    .chip-working { color: var(--working); }
+    .chip-needs { color: var(--needs); }
+    .chip-wrong { color: var(--wrong); }
+    .chip-idle { color: var(--quiet); }
+    .chip-flame { color: var(--flame); }
+
+    /* Quiet typographic metadata (for wave, LOC, category, and stream labels — zero status dot, zero pill) */
+    .meta-tag {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--quiet);
+    }
 
     .state-dot {
       display: inline-block;
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
       background: currentColor;
       flex: none;
     }
@@ -799,7 +819,7 @@
     .segmented {
       display: inline-flex;
       background: var(--surface-muted);
-      padding: 3px;
+      padding: 2px;
       border-radius: var(--r-ctrl);
       border: 1px solid var(--line);
       gap: 2px;
@@ -810,7 +830,7 @@
       min-height: 30px;
       padding: 4px 12px;
       border: 0;
-      border-radius: 6px;
+      border-radius: var(--r-sm);
       background: transparent;
       color: var(--soft);
       font-family: inherit;
@@ -899,7 +919,7 @@
     }
     .plugin-item {
       padding: 5px 9px;
-      border-radius: 6px;
+      border-radius: var(--r-sm);
       background: var(--bg);
       border: 1px solid var(--line);
       font-size: 12px;
@@ -1148,7 +1168,7 @@
     .seq-num {
       width: 24px;
       height: 24px;
-      border-radius: 6px;
+      border-radius: var(--r-sm);
       background: var(--surface-muted);
       border: 1px solid var(--line);
       color: var(--ink);
@@ -1186,7 +1206,7 @@
     }
     .metric-bar-fill {
       height: 100%;
-      border-radius: 3px;
+      border-radius: 2px;
     }
 
     /* Policy Matrix Highlights */
@@ -1224,7 +1244,7 @@
     }
     .loc-scale-fill {
       height: 100%;
-      border-radius: 3px;
+      border-radius: 2px;
     }
     .roadmap-controls {
       display: flex;
@@ -1714,7 +1734,7 @@
           <div class="diagram-frame">
             <div class="diagram-toolbar">
               <span class="diagram-hint">Click any component below (or use the quick-select buttons) to inspect contracts.</span>
-              <span class="chip chip-idle">Zero rig subjects or tables</span>
+              <span class="meta-tag">Zero rig subjects or tables</span>
             </div>
 
             <svg class="arch-svg" viewBox="0 0 920 570" role="img" aria-label="Thermite v1 interactive system architecture diagram">
@@ -1728,7 +1748,7 @@
               </defs>
 
               <!-- Control Plane Group Box -->
-              <rect class="svg-group-box" x="18" y="106" width="884" height="236" rx="14"></rect>
+              <rect class="svg-group-box" x="18" y="106" width="884" height="236" rx="6"></rect>
               <text class="svg-group-label" x="34" y="125">CONTROL PLANE (packages/control + packages/core — zero container engine required)</text>
 
               <!-- Data Flow Connectors -->
@@ -1744,7 +1764,7 @@
 
               <!-- Node 1: Surfaces -->
               <g class="arch-node" data-node="surfaces" tabindex="0" role="button" aria-label="Inspect Unified Surfaces">
-                <rect class="node-box" x="90" y="16" width="740" height="62" rx="12"></rect>
+                <rect class="node-box" x="90" y="16" width="740" height="62" rx="6"></rect>
                 <text class="svg-title" x="110" y="40">Unified Surfaces (One core/api Registry — Zero Surface Drift)</text>
                 <text class="svg-sub" x="110" y="60">React 19 UI (@iammrduncan/magnesium) · Auto-generated CLI · Policy-filtered MCP · REST · Delegated Agents</text>
                 <text class="svg-mono" x="720" y="40">packages/ui, cli</text>
@@ -1752,7 +1772,7 @@
 
               <!-- Node 2: Door & PolicyGate -->
               <g class="arch-node" data-node="door" tabindex="0" role="button" aria-label="Inspect Control Door and PolicyGate">
-                <rect class="node-box" x="34" y="138" width="256" height="82" rx="10"></rect>
+                <rect class="node-box" x="34" y="138" width="256" height="82" rx="6"></rect>
                 <text class="svg-title" x="48" y="162">Door &amp; PolicyGate</text>
                 <text class="svg-sub" x="48" y="181">REST / MCP / SSE · PolicyGrant</text>
                 <text class="svg-sub" x="48" y="198">Git-HTTP mirror · wss://.../nats :8800</text>
@@ -1761,7 +1781,7 @@
 
               <!-- Node 3: Sans-I/O Reducer -->
               <g class="arch-node is-selected" data-node="reducer" tabindex="0" role="button" aria-label="Inspect Pure Sans-I/O Core">
-                <rect class="node-box" x="328" y="138" width="264" height="82" rx="10"></rect>
+                <rect class="node-box" x="328" y="138" width="264" height="82" rx="6"></rect>
                 <text class="svg-title" x="342" y="162">Pure Sans-I/O Core</text>
                 <text class="svg-mono" x="342" y="180">reduce(state, event, now) =&gt; effects</text>
                 <text class="svg-sub" x="342" y="198">21 DomainEvents · 8 Effects · 7 Breakers</text>
@@ -1770,7 +1790,7 @@
 
               <!-- Node 4: Record & PG 18 KB -->
               <g class="arch-node" data-node="record" tabindex="0" role="button" aria-label="Inspect Record and PostgreSQL 18 Knowledge">
-                <rect class="node-box" x="630" y="138" width="256" height="82" rx="10"></rect>
+                <rect class="node-box" x="630" y="138" width="256" height="82" rx="6"></rect>
                 <text class="svg-title" x="644" y="162">Record &amp; PG 18 Knowledge</text>
                 <text class="svg-sub" x="644" y="181">Single writer EVENTS -&gt; postgres.js</text>
                 <text class="svg-sub" x="644" y="198">PG 18 FTS + pg_trgm · pgvector-ready</text>
@@ -1779,7 +1799,7 @@
 
               <!-- Node 5: Agents & 3-Tier Walls -->
               <g class="arch-node" data-node="agents" tabindex="0" role="button" aria-label="Inspect Agent Loop and 3-Tier Control-Plane Walls">
-                <rect class="node-box" x="196" y="248" width="388" height="80" rx="10"></rect>
+                <rect class="node-box" x="196" y="248" width="388" height="80" rx="6"></rect>
                 <text class="svg-title" x="210" y="271">Agents (harness-libfx) &amp; 3-Tier WallPlugin</text>
                 <text class="svg-sub" x="210" y="290">createFxEngine({ persistence }) · Anthropic cache shim · LAN HTTP</text>
                 <text class="svg-sub" x="210" y="307">Tier 1 wall-tools (+vbash) · Tier 2 wall-os · Tier 3 wall-microsandbox</text>
@@ -1788,7 +1808,7 @@
 
               <!-- Node 6: Scheduler & Judge -->
               <g class="arch-node" data-node="scheduler" tabindex="0" role="button" aria-label="Inspect Scheduler and Statistical Judge">
-                <rect class="node-box" x="606" y="248" width="280" height="80" rx="10"></rect>
+                <rect class="node-box" x="606" y="248" width="280" height="80" rx="6"></rect>
                 <text class="svg-title" x="620" y="271">Scheduler &amp; Statistical Judge</text>
                 <text class="svg-sub" x="620" y="290">Shared machine &rsaquo; device pool</text>
                 <text class="svg-sub" x="620" y="307">A/B + B/A · Auto A/A · GPU drain checks</text>
@@ -1797,7 +1817,7 @@
 
               <!-- Node 7: NATS JetStream Backbone -->
               <g class="arch-node" data-node="nats" tabindex="0" role="button" aria-label="Inspect NATS JetStream Backbone">
-                <rect class="node-box" x="18" y="364" width="884" height="78" rx="12"></rect>
+                <rect class="node-box" x="18" y="364" width="884" height="78" rx="6"></rect>
                 <text class="svg-title" x="36" y="388">NATS JetStream Backbone (packages/core/src/bus — TLS :4222 + wss://&lt;control&gt;/nats)</text>
                 <text class="svg-mono" x="36" y="408">Streams: EVENTS (O(runs), s2) · JOBS (workqueue, &lt;1 MiB, 7d dedup) · LIVE (1h/256 MiB, t.live.&lt;run&gt;.&gt;)</text>
                 <text class="svg-sub" x="36" y="427">Core NATS: t.machine.&lt;m&gt;.hb (5s) &amp; .cancel (-pgid) · Accounts: THERMITE + SYS · Ed25519 NKeys</text>
@@ -1805,7 +1825,7 @@
 
               <!-- Node 8: Thin Machine Runners -->
               <g class="arch-node" data-node="runners" tabindex="0" role="button" aria-label="Inspect Thin Machine Runners">
-                <rect class="node-box" x="18" y="472" width="884" height="82" rx="12"></rect>
+                <rect class="node-box" x="18" y="472" width="884" height="82" rx="6"></rect>
                 <text class="svg-title" x="36" y="496">Thin Machine Runners (packages/runner — hardware-only; no supervisor, ledger, or model keys)</text>
                 <text class="svg-sub" x="36" y="516">Linux systemd: device-cpu, device-cuda, wall-container · macOS launchd: device-metal / Apple Silicon MLX (day one)</text>
                 <text class="svg-mono" x="36" y="535">thermite join -&gt; Git-HTTP commit fetch -&gt; build/measure -&gt; -pgid timeout kills -&gt; wall.selfTest()</text>
@@ -1856,28 +1876,28 @@
                 </thead>
                 <tbody>
                   <tr>
-                    <td><strong><code>EVENTS</code></strong><br><span class="chip chip-flame">JetStream</span></td>
+                    <td><strong><code>EVENTS</code></strong><br><span class="meta-tag">JetStream</span></td>
                     <td class="mono">limits, file, s2<br>discard: new<br>max_age: 0</td>
                     <td class="mono">t.run.&lt;run&gt;.ev.&lt;kind&gt;<br>t.run.&lt;run&gt;.attempt.&lt;stage&gt;<br>t.run.&lt;run&gt;.need.&lt;state&gt;<br>t.machine.&lt;m&gt;.ev.&lt;kind&gt;</td>
                     <td><code>control</code> &rarr; <code>record</code>, plugins, backup</td>
                     <td>Immutable domain record. IDs ride in payload + headers (<code>Thermite-Attempt</code>, <code>Thermite-Job</code>, <code>Thermite-Need</code>) keeping subject cardinality <strong>O(runs)</strong>.</td>
                   </tr>
                   <tr>
-                    <td><strong><code>JOBS</code></strong><br><span class="chip chip-working">JetStream</span></td>
+                    <td><strong><code>JOBS</code></strong><br><span class="meta-tag">JetStream</span></td>
                     <td class="mono">workqueue, file<br>max_age: 7d<br>256 msgs/subj<br>dedup: 7d</td>
                     <td class="mono">t.machine.&lt;m&gt;.job.dispatch<br>t.machine.&lt;m&gt;.job.result</td>
                     <td><code>control</code> &harr; <code>runner:&lt;m&gt;</code></td>
                     <td>Payloads stay <code>&lt; 1 MiB</code> (metadata + commit SHA); runners fetch commits via authenticated Git-HTTP. <code>Nats-Msg-Id</code> namespaces phase: <code>&lt;m&gt;:&lt;jobId&gt;:dispatch|result</code>.</td>
                   </tr>
                   <tr>
-                    <td><strong><code>LIVE</code></strong><br><span class="chip chip-good">JetStream</span></td>
+                    <td><strong><code>LIVE</code></strong><br><span class="meta-tag">JetStream</span></td>
                     <td class="mono">limits, file<br>max_age: 1h<br>256 MiB rolling<br>1000 msgs/subj</td>
                     <td class="mono">t.run.&lt;run&gt;.live.&lt;source&gt;<br>t.machine.&lt;m&gt;.job.&lt;j&gt;.live<br>t.need.&lt;need&gt;.live<br><strong>t.live.&lt;run&gt;.&lt;channel&gt;</strong></td>
                     <td><code>control</code> / <code>runner</code> &rarr; Door, <code>live-publish</code></td>
                     <td>Rolling terminal, trace, and metric stream. Sanitized <code>t.live.&lt;run&gt;.&gt;</code> is populated <strong>only</strong> when <code>run.live === true</code>; private runs never touch it.</td>
                   </tr>
                   <tr>
-                    <td><strong>Core NATS</strong><br><span class="chip chip-idle">Ephemeral</span></td>
+                    <td><strong>Core NATS</strong><br><span class="meta-tag">Ephemeral</span></td>
                     <td class="mono">Zero disk<br>Fire-and-forget</td>
                     <td class="mono">t.machine.&lt;m&gt;.hb<br>t.machine.&lt;m&gt;.cancel</td>
                     <td><code>runner:&lt;m&gt;</code> &rarr; <code>control</code> (5s)<br><code>control</code> &rarr; <code>runner:&lt;m&gt;</code></td>
@@ -2051,7 +2071,7 @@
             <article class="journey-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
                 <h3>Control Install (<code>setup.sh</code>)</h3>
-                <span class="chip chip-good">&lt; 2 min</span>
+                <span class="meta-tag" style="color:var(--good);font-weight:600;">&lt; 2 min</span>
               </div>
               <p>Mirrors <code>fxbot</code>'s host command &amp; systemd update watcher. Zero manual secret init, zero 7-file Compose override chains, zero cloning the repo.</p>
               <pre><code>curl -fsSL https://usethermite.com/setup.sh | sudo bash</code></pre>
@@ -2066,7 +2086,7 @@
             <article class="journey-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
                 <h3>Remote Machine Join (<code>herdr</code>/<code>rex</code> style)</h3>
-                <span class="chip chip-working">~30 sec</span>
+                <span class="meta-tag" style="color:var(--working);font-weight:600;">~30 sec</span>
               </div>
               <p>Works identically on Linux bare metal/VMs (<code>systemd</code>) and macOS Apple Silicon (<code>launchd</code> + <code>device-metal</code> / MLX on day one).</p>
               <pre><code># With CLI installed:
@@ -2107,7 +2127,7 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
             <article class="journey-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
                 <h3>Bundled <code>git-sync</code> Plugin (All 4 Modes in v1.0)</h3>
-                <span class="chip chip-flame">Decision #9</span>
+                <span class="meta-tag">Decision #9</span>
               </div>
               <p>Control holds one bare Git mirror and sealed push credentials (runners never hold push tokens). On every <code>attempt.promoted</code> event, the bundled default-on <code>git-sync</code> plugin executes the campaign policy and emits <code>git.sync_finished</code>.</p>
               <div class="table-wrap" style="margin-top:12px;">
@@ -2122,22 +2142,22 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
                   <tbody>
                     <tr>
                       <td class="mono"><strong>push</strong></td>
-                      <td><span class="chip chip-good">Day One</span></td>
+                      <td class="cap-yes mono">Day One</td>
                       <td>Fast-forward pushes real commit <code>Champion #&lt;n&gt;: &lt;summary&gt; (&lt;delta&gt;)</code> to target branch. Never force-pushes.</td>
                     </tr>
                     <tr>
                       <td class="mono"><strong>pr</strong></td>
-                      <td><span class="chip chip-good">Day One (GitHub)</span></td>
+                      <td class="cap-yes mono">Day One (GitHub)</td>
                       <td>Pushes branch and creates/updates one PR with benchmark delta table &amp; attempt summary (GitLab/Gitea adapters in <code>v1.1</code>).</td>
                     </tr>
                     <tr>
                       <td class="mono"><strong>tag</strong></td>
-                      <td><span class="chip chip-good">Day One</span></td>
+                      <td class="cap-yes mono">Day One</td>
                       <td>Pushes champion commit plus annotated tag <code>thermite/&lt;campaign&gt;/champ-&lt;n&gt;</code>.</td>
                     </tr>
                     <tr>
                       <td class="mono"><strong>none</strong></td>
-                      <td><span class="chip chip-good">Day One</span></td>
+                      <td class="cap-yes mono">Day One</td>
                       <td>Keeps commit in Control's bare mirror; fetch anytime via fast incremental <code>thermite pull &lt;run&gt;</code> (no giant tarballs or manual <code>.patch</code> shuffling).</td>
                     </tr>
                   </tbody>
@@ -2236,21 +2256,21 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
               <div class="reducer-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                   <strong>Tier 1: <code>wall-tools</code></strong>
-                  <span class="chip chip-good">Default</span>
+                  <span class="meta-tag" style="color:var(--good);font-weight:600;">Default</span>
                 </div>
                 <p style="font-size:12.5px;">Path-jailed <code>git worktree</code> (<code>O_NOFOLLOW</code> + <code>realpath</code>), structured file tools, SSRF-blocking <code>fetch</code>, plus in-process <strong>virtual bash</strong> (<code>bashkit-wasm</code> / <code>just-bash</code>) for piped <code>grep|awk|sed|jq</code> with zero OS process spawn.</p>
               </div>
               <div class="reducer-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                   <strong>Tier 2: <code>wall-os</code></strong>
-                  <span class="chip chip-working">&lt; 10ms</span>
+                  <span class="meta-tag">&lt; 10ms</span>
                 </div>
                 <p style="font-size:12.5px;">Linux <code>bubblewrap</code> + Landlock + seccomp + <code>--unshare-net</code> host proxy; macOS <code>Seatbelt</code> + host proxy; <code>wall-container</code> fallback. Enables local <code>python3</code>/<code>rg</code> and external CLIs (<code>claude</code>, <code>agy</code>).</p>
               </div>
               <div class="reducer-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                   <strong>Tier 3: <code>wall-microsandbox</code></strong>
-                  <span class="chip chip-flame">v1.0 Day One</span>
+                  <span class="meta-tag">v1.0 Day One</span>
                 </div>
                 <p style="font-size:12.5px;"><code>libkrun</code> hardware-virtualized microVMs (&lt; 100ms boot, dedicated guest kernel) on KVM Linux &amp; Apple Silicon HVF, falling back cleanly to <code>wall-container</code> where <code>/dev/kvm</code> is absent.</p>
               </div>
@@ -2324,7 +2344,7 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
             <article class="journey-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
                 <h3><code>live-publish</code> (<code>thermite live</code>)</h3>
-                <span class="chip chip-good">Wave 3 · v1.2</span>
+                <span class="meta-tag">Wave 3 · v1.2</span>
               </div>
               <p>Replaces v0.2's brittle multi-agent folder-sync deployment with a per-run boolean toggle backed directly by NATS.</p>
               <ul class="inspector-list" style="margin-top:10px;">
@@ -2337,7 +2357,7 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
             <article class="journey-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
                 <h3><code>web-pairing</code> &amp; PWA</h3>
-                <span class="chip chip-good">Wave 3 · v1.2</span>
+                <span class="meta-tag">Wave 3 · v1.2</span>
               </div>
               <p>Ported directly from <code>fxbot/plugins/web-pairing</code> for mobile &amp; remote browser control at <code>web.usethermite.com</code> with zero VPN or port forwarding.</p>
               <ul class="inspector-list" style="margin-top:10px;">
@@ -2350,7 +2370,7 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
             <article class="journey-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
                 <h3><code>distill-jsonl</code></h3>
-                <span class="chip chip-good">Wave 3 · v1.2</span>
+                <span class="meta-tag">Wave 3 · v1.2</span>
               </div>
               <p>First-class fine-tuning dataset distillation pipeline over durable run traces, prompts, diffs, verdicts, tool calls, and learnings.</p>
               <ul class="inspector-list" style="margin-top:10px;">
@@ -2699,9 +2719,8 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
           <div class="inspector-head">
             <h3>${esc(data.title)}</h3>
           </div>
-          <div class="inspector-meta">
-            <span class="chip chip-flame">${esc(data.wave)}</span>
-            <span class="chip chip-idle mono">${esc(data.loc)}</span>
+          <div class="inspector-meta meta-tag">
+            <span style="color:var(--flame);font-weight:600;">${esc(data.wave)}</span> &middot; <span>${esc(data.loc)}</span>
           </div>
           <p style="font-size:13px;">${esc(data.summary)}</p>
           <div class="inspector-section">
@@ -2787,9 +2806,9 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
         const item = PLUGIN_ITEMS.find((p) => p.id === selectedPluginId) || PLUGIN_ITEMS[0];
         pluginDetailEl.innerHTML = `
           <div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
               <strong class="mono" style="font-size:14px;color:var(--ink);">${esc(item.name)}</strong>
-              <span class="chip ${item.tier === "v1" ? "chip-flame" : item.tier === "post" ? "chip-working" : "chip-idle"}">${esc(item.wave)}</span>
+              <span class="meta-tag">${esc(item.wave)}</span>
             </div>
             <p style="font-size:13px;margin:0;">${esc(item.desc)}</p>
           </div>
@@ -2816,7 +2835,7 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
             <div class="plugin-tier">
               <div class="plugin-tier-head">
                 <strong>${tier.title}</strong>
-                <span class="chip ${tier.chip}">${tier.badge}</span>
+                <span class="meta-tag">${tier.badge}</span>
               </div>
               <div class="plugin-list">
                 ${items.map((p) => `
@@ -3072,9 +3091,9 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
 
         stepDetailEl.innerHTML = `
           <div class="reducer-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:8px;">
               <h3>0${step.n}. ${esc(step.title)}</h3>
-              <span class="chip chip-flame mono">${esc(step.short)}</span>
+              <span class="meta-tag" style="color:var(--flame);font-weight:600;">${esc(step.short)}</span>
             </div>
             <p style="font-size:13.5px;margin-bottom:12px;">${esc(step.state)}</p>
             <div class="io-row">
@@ -3418,13 +3437,6 @@ live: true`
       const subtotalEl = document.getElementById("roadmap-subtotal");
       const toggleAllBtn = document.getElementById("toggle-all-goals");
 
-      function waveChipClass(wave) {
-        if (wave === "v1.0") return "chip-flame";
-        if (wave === "v1.1") return "chip-working";
-        if (wave === "v1.2") return "chip-good";
-        return "chip-needs";
-      }
-
       const WAVE_TOTALS = {
         all: "14 goals · ~12.0k–16.2k core + ~5.8k–8.8k plugins",
         "v1.0": "8 goals · ~12.0k–16.2k LOC",
@@ -3450,7 +3462,7 @@ live: true`
                 <div>
                   <div class="goal-title-line">
                     <span class="goal-num">Goal ${g.id}</span>
-                    <span class="chip ${waveChipClass(g.wave)}">${esc(g.waveLabel)}</span>
+                    <span class="meta-tag">${esc(g.waveLabel)}</span>
                     <span class="goal-name">${esc(g.title)}</span>
                   </div>
                   <div class="goal-deps">Depends on: ${esc(g.deps.join(", "))}</div>
@@ -3557,7 +3569,7 @@ live: true`
           <article class="decision-card">
             <div class="decision-top">
               <span class="decision-id">Decision #${d.id}</span>
-              <span class="chip chip-idle">${esc(d.catLabel)}</span>
+              <span class="meta-tag">${esc(d.catLabel)}</span>
             </div>
             <h3 class="decision-title">${esc(d.title)}</h3>
             <div class="decision-verdict">${esc(d.verdict)}</div>
