@@ -104,11 +104,11 @@ export default function ProvidersShowcase() {
   const [expiresAt] = useState(() => Date.now() + 9 * 60 * 1000);
 
   return (
-    <div className="grid gap-6">
-      <div className="grid gap-3 rounded-xl border bg-card p-4">
+    <div className="flex flex-col gap-6">
+      <div className="grid gap-3">
         <div className="flex flex-wrap items-center gap-3">
           {SAMPLE_PROVIDERS.slice(0, 6).map((entry) => (
-            <div key={entry.id} className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
+            <div key={entry.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5">
               <ProviderMark entry={entry} size={24} />
               <span className="text-xs font-medium">{entry.name}</span>
             </div>
@@ -125,7 +125,7 @@ export default function ProvidersShowcase() {
         </div>
       </div>
 
-      <div className="rounded-xl border bg-card p-4">
+      <div className="border-t pt-6">
         <DeviceCodePanel
           providerName="Example Cloud"
           appName="Magnesium"
@@ -139,7 +139,7 @@ export default function ProvidersShowcase() {
         />
       </div>
 
-      <div className="rounded-xl border bg-card p-4">
+      <div className="border-t pt-6">
         {lastAdded && (
           <p className="mb-3 rounded-md bg-good-tint px-3 py-2 text-xs font-semibold text-good">
             Connected: {lastAdded}

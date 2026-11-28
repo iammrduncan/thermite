@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import * as P from "@thermite/core/policy";
@@ -445,8 +447,104 @@ export function buildOpenApiSpec(
   };
 }
 
-let cachedHtml: S | null = null;
-export function renderApiPortalHtml(): S {
-  cachedHtml ??= readFileSync(new URL("./portal.html", import.meta.url), "utf8");
-  return cachedHtml;
+export type PortalResponse = Readonly<{
+  status: number;
+  contentType: S;
+  cacheControl: S;
+  body: Buffer | S;
+}>;
+
+export const DEFAULT_PORTAL_DIST_DIR = fileURLToPath(new URL("../../../ui/dist", import.meta.url));
+
+const SAFE_ASSET_RE = /^[A-Za-z0-9._-]+$/;
+const ASSET_MIMES: Readonly<Record<S, S>> = {
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
+const MISSING_PORTAL_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Thermite API &amp; MCP Portal — Build Required</title>
+  </head>
+  <body style="margin:0;padding:32px;font-family:ui-sans-serif,system-ui,sans-serif;background:#ffffff;color:#1c1917;">
+    <main style="max-width:560px;margin:40px auto;">
+      <h1 style="font-size:18px;margin:0 0 8px;">Thermite API &amp; MCP Portal is not built yet</h1>
+      <p style="margin:0 0 12px;color:#44403c;line-height:1.5;">
+        The Magnesium-built portal bundle (<code>packages/ui/dist/docs.html</code>) was not found.
+        Build the UI workspace and reload this page:
+      </p>
+      <pre style="margin:0;padding:12px 14px;border:1px solid #e7e5e4;border-radius:8px;background:#faf9f7;font-family:ui-monospace,monospace;font-size:13px;">npm run build:ui</pre>
+    </main>
+  </body>
+</html>`;
+
+export function renderApiPortalPage(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse {
+  const target = join(distDir, "docs.html");
+  if (!existsSync(target)) {
+    return {
+      status: 503,
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store",
+      body: MISSING_PORTAL_HTML,
+    };
+  }
+  return {
+    status: 200,
+    contentType: "text/html; charset=utf-8",
+    cacheControl: "no-cache",
+    body: readFileSync(target, "utf8"),
+  };
+}
+
+export function renderApiPortalHtml(distDir: S = DEFAULT_PORTAL_DIST_DIR): S {
+  return String(renderApiPortalPage(distDir).body);
+}
+
+export function readPortalAsset(
+  rawName: S,
+  distDir: S = DEFAULT_PORTAL_DIST_DIR,
+): PortalResponse | null {
+  if (!rawName || /[/\\]|%2f|%5c|%00|\.\./i.test(rawName)) return null;
+  let decoded: S;
+  try {
+    decoded = decodeURIComponent(rawName);
+  } catch {
+    return null;
+  }
+  if (!SAFE_ASSET_RE.test(decoded) || decoded.startsWith(".") || decoded.includes("..")) {
+    return null;
+  }
+  const contentType = ASSET_MIMES[extname(decoded).toLowerCase()];
+  if (!contentType) return null;
+  const assetsRoot = resolve(distDir, "assets");
+  const target = resolve(assetsRoot, decoded);
+  if (!target.startsWith(`${assetsRoot}${sep}`)) return null;
+  if (!existsSync(target) || !statSync(target).isFile()) return null;
+  return {
+    status: 200,
+    contentType,
+    cacheControl: "public, max-age=31536000, immutable",
+    body: readFileSync(target),
+  };
+}
+
+export function readPortalFavicon(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse | null {
+  const target = join(distDir, "favicon.svg");
+  if (!existsSync(target) || !statSync(target).isFile()) return null;
+  return {
+    status: 200,
+    contentType: "image/svg+xml",
+    cacheControl: "public, max-age=3600",
+    body: readFileSync(target),
+  };
 }

@@ -1,0 +1,254 @@
+import {
+  Act,
+  Change,
+  Chip,
+  Empty,
+  SecretValue,
+  Stat,
+  Thing,
+  Things,
+} from "@iammrduncan/magnesium/parts";
+import { CheckIcon, PlayIcon, SparklesIcon, XIcon } from "lucide-react";
+import type { ReactNode } from "react";
+import { GalleryArt, GalleryMark } from "../demo-brand.tsx";
+
+const SAFE_MASKED_TOKEN = "thm_tok_antislop_masked_preview";
+
+function Comparison({
+  number,
+  title,
+  why,
+  avoid,
+  use,
+}: {
+  number: string;
+  title: string;
+  why: string;
+  avoid: ReactNode;
+  use: ReactNode;
+}) {
+  return (
+    <section className="flex flex-col gap-4 border-t pt-6 first:border-t-0 first:pt-0">
+      <div className="flex flex-col gap-1">
+        <div className="flex items-baseline gap-2">
+          <span className="font-mono text-xs text-quiet tabular-nums">{number}</span>
+          <h3 className="text-base font-semibold text-foreground">{title}</h3>
+        </div>
+        <p className="max-w-[720px] text-soft">{why}</p>
+      </div>
+
+      <div className="grid gap-4 @2xl:grid-cols-2">
+        <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-wrong-edge bg-background">
+          <div className="flex items-center gap-1.5 border-b border-wrong-edge bg-wrong-tint px-3 py-2 text-xs font-semibold text-wrong">
+            <XIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>Avoid (AI slop)</span>
+          </div>
+          <div className="min-w-0 flex-1 p-4">{avoid}</div>
+        </div>
+
+        <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background">
+          <div className="flex items-center gap-1.5 border-b border-border bg-good-tint px-3 py-2 text-xs font-semibold text-good">
+            <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>Use (Magnesium)</span>
+          </div>
+          <div className="min-w-0 flex-1 p-4">{use}</div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export default function AntiSlopComparisons() {
+  return (
+    <div className="flex flex-col gap-8">
+      <Comparison
+        number="01"
+        title="Card-in-card & badge soup → Flat hairline rows + single real-state Chip"
+        why="Nested rounded cards and decorative pill clusters hide the deciding state. Use flat 1 px hairlines (Things / Thing) and keep one Chip for the real runtime state."
+        avoid={
+          <div className="rounded-2xl border bg-sidebar p-3 shadow-lg">
+            <div className="flex flex-col gap-2.5">
+              <div className="rounded-xl border bg-card p-3 shadow-md">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">pn-prefill-2</span>
+                  <div className="flex flex-wrap gap-1">
+                    <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300">
+                      AI Powered
+                    </span>
+                    <span className="rounded-full bg-fuchsia-500/15 px-2 py-0.5 text-[11px] font-medium text-fuchsia-600 dark:text-fuchsia-300">
+                      Fast
+                    </span>
+                    <span className="rounded-full border px-2 py-0.5 text-[11px] text-quiet">
+                      v2
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-1 text-xs text-quiet">Hill climb · 9 days</p>
+              </div>
+              <div className="rounded-xl border bg-card p-3 shadow-md">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">pn-quality-2</span>
+                  <div className="flex flex-wrap gap-1">
+                    <span className="rounded-full bg-cyan-500/15 px-2 py-0.5 text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
+                      Pro
+                    </span>
+                    <span className="rounded-full border px-2 py-0.5 text-[11px] text-quiet">
+                      Synced
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-1 text-xs text-quiet">Goal · paused</p>
+              </div>
+            </div>
+          </div>
+        }
+        use={
+          <Things>
+            <Thing
+              name="pn-prefill-2"
+              sub="day 9 · hill climb"
+              end={
+                <Change direction="up" better>
+                  57% faster
+                </Change>
+              }
+            >
+              <Chip state={{ word: "At work", tone: "working" }} />
+            </Thing>
+            <Thing name="pn-quality-2" sub="day 2 · goal">
+              <Chip state={{ word: "Paused", tone: "none" }} />
+            </Thing>
+          </Things>
+        }
+      />
+
+      <Comparison
+        number="02"
+        title="Gradient-square icon logo, eyebrow pill, left stripe & pulsing dot → Bespoke mark & clean heading"
+        why="A stock outline icon inside a gradient box is not a logo, and decorative eyebrows, coloured left stripes, emojis, pulsing dots, and button arrows add noise without facts."
+        avoid={
+          <div className="flex flex-col gap-3 rounded-xl border border-l-4 border-l-violet-500 p-4">
+            <div className="flex items-center gap-2.5">
+              <span
+                aria-hidden="true"
+                className="inline-flex size-7 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 via-purple-500 to-pink-500 text-white shadow-md"
+              >
+                <SparklesIcon className="size-4" />
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-0.5 text-[11px] font-semibold tracking-wider text-violet-600 uppercase dark:text-violet-300">
+                <span className="size-1.5 animate-pulse rounded-full bg-violet-500" />
+                NEXT-GEN PLATFORM
+              </span>
+            </div>
+            <p className="font-mono text-lg font-semibold">✨ Autonomous Engine 🚀</p>
+            <div className="flex flex-wrap gap-2">
+              <span className="inline-flex h-8 items-center rounded-full bg-gradient-to-r from-indigo-500 to-purple-600 px-3.5 text-xs font-semibold text-white">
+                Get Started →
+              </span>
+              <span className="inline-flex h-8 items-center rounded-full border px-3.5 text-xs font-medium text-soft">
+                Learn More ↗
+              </span>
+            </div>
+          </div>
+        }
+        use={
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <GalleryMark />
+              <h4 className="text-base font-semibold text-foreground">Campaign control</h4>
+              <Chip state={{ word: "At work", tone: "working" }} />
+            </div>
+            <p className="text-soft">
+              Assign candidates, inspect judge verdicts, and steer active runs from one control
+              plane.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Act>Inspect runs</Act>
+              <Act look="main" icon={PlayIcon}>
+                Start a run
+              </Act>
+            </div>
+          </div>
+        }
+      />
+
+      <Comparison
+        number="03"
+        title="Plaintext token visible in DOM & snippet → Masked SecretValue + $THERMITE_TOKEN"
+        why="Rendering raw tokens in the DOM or code blocks leaks credentials during screen shares and screenshots. Mask with SecretValue and keep visible commands on $THERMITE_TOKEN."
+        avoid={
+          <div className="flex flex-col gap-3">
+            <div className="rounded-md border bg-sidebar px-3 py-2 font-mono text-xs break-all text-foreground">
+              Bearer thm_tok_example_plaintext_leak
+            </div>
+            <pre className="overflow-x-auto rounded-md border bg-sidebar p-3 font-mono text-xs text-foreground">
+              {`curl -H "Authorization: Bearer thm_tok_example_plaintext_leak" \\
+  https://control.example/v1/runs`}
+            </pre>
+          </div>
+        }
+        use={
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <SecretValue value={SAFE_MASKED_TOKEN} label="Bearer token" allowReveal />
+            </div>
+            <pre className="overflow-x-auto rounded-md border bg-sidebar p-3 font-mono text-xs text-foreground">
+              {`curl -H "Authorization: Bearer $THERMITE_TOKEN" \\
+  https://control.example/v1/runs`}
+            </pre>
+          </div>
+        }
+      />
+
+      <Comparison
+        number="04"
+        title="Invented +12% stat cards & bare No data → Honest baseline metric + actionable Empty"
+        why="Unbacked trend deltas deceive readers, and bare 'No data' leaves them stranded. Pair real metrics with named baselines, and tell the user why a view is empty and what to do next."
+        avoid={
+          <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="rounded-xl border bg-card p-3 shadow-sm">
+                <span className="text-xs text-quiet">Total Activity</span>
+                <p className="mt-1 text-lg font-semibold">12,483</p>
+                <span className="text-xs font-medium text-good">+12% this week</span>
+              </div>
+              <div className="rounded-xl border bg-card p-3 shadow-sm">
+                <span className="text-xs text-quiet">Efficiency</span>
+                <p className="mt-1 text-lg font-semibold">99.9%</p>
+                <span className="text-xs font-medium text-good">+4.2% this week</span>
+              </div>
+            </div>
+            <div className="rounded-xl border border-dashed p-5 text-center text-xs text-quiet">
+              No data available.
+            </div>
+          </div>
+        }
+        use={
+          <div className="flex flex-col gap-3">
+            <Stat
+              label="Prompt speed · the score"
+              number="189"
+              unit="tok/s"
+              aside={
+                <Change direction="up" better>
+                  57% faster
+                </Change>
+              }
+              note="120 tok/s at start (298 candidates measured)"
+            />
+            <Empty
+              art={<GalleryArt size="small" />}
+              action={
+                <Act look="main" icon={PlayIcon}>
+                  Start first run
+                </Act>
+              }
+            >
+              No active runs yet. Start a run to measure candidate changes.
+            </Empty>
+          </div>
+        }
+      />
+    </div>
+  );
+}

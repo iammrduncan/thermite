@@ -5,7 +5,14 @@ import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import * as A from "../auth/index.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
-import { buildApiCatalog, buildOpenApiSpec, renderApiPortalHtml } from "./portal.ts";
+import {
+  buildApiCatalog,
+  buildOpenApiSpec,
+  type PortalResponse,
+  readPortalAsset,
+  readPortalFavicon,
+  renderApiPortalPage,
+} from "./portal.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
 const MCP_ERR: Record<string, number> = {
@@ -23,6 +30,7 @@ type O2 = {
   noAuthLoopback?: boolean;
   now?: () => number;
   devDemoTokens?: () => Obj;
+  portalDistDir?: S;
 };
 export type RestHandlerOptions = Readonly<O1 & O2>;
 const str = String;
@@ -98,14 +106,32 @@ export function createRestHandler(opts: RestHandlerOptions) {
       res.end(body === null ? "" : JSON.stringify(body));
       return true;
     };
+    const sendPortal = (r: PortalResponse): true => {
+      res.writeHead(r.status, {
+        "content-type": r.contentType,
+        "cache-control": r.cacheControl,
+        "x-content-type-options": "nosniff",
+      });
+      res.end(r.body);
+      return true;
+    };
     try {
-      if (key === "GET /docs" || key === "GET /docs/") {
-        res.writeHead(200, {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-cache",
-        });
-        res.end(renderApiPortalHtml());
-        return true;
+      if (key === "GET /docs" || key === "GET /docs/")
+        return sendPortal(renderApiPortalPage(opts.portalDistDir));
+      if (key === "GET /docs/favicon.svg" || key === "GET /favicon.svg") {
+        const fav = readPortalFavicon(opts.portalDistDir);
+        if (fav) return sendPortal(fav);
+      }
+      if (method === "GET" && (p.startsWith("/docs/assets/") || p.startsWith("/assets/"))) {
+        const rawName = p.slice(
+          p.startsWith("/docs/assets/") ? "/docs/assets/".length : "/assets/".length,
+        );
+        const asset = readPortalAsset(rawName, opts.portalDistDir);
+        if (!asset)
+          return send(404, {
+            error: { code: "NOT_FOUND", message: "Asset not found.", status: 404 },
+          });
+        return sendPortal(asset);
       }
       if (key === "GET /v1/openapi.json") return send(200, buildOpenApiSpec(door.listActions()));
       if (key === "GET /v1/catalog.json") return send(200, buildApiCatalog(door.listActions()));

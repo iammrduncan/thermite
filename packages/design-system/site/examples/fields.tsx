@@ -1,4 +1,12 @@
-import { Field, Info, Segmented, Select, TextArea, TextInput } from "@iammrduncan/magnesium/parts";
+import {
+  Field,
+  Info,
+  SecretInput,
+  Segmented,
+  Select,
+  TextArea,
+  TextInput,
+} from "@iammrduncan/magnesium/parts";
 import { useState } from "react";
 
 const MODES = [
@@ -36,6 +44,13 @@ export default function Fields() {
       <p className="flex items-center gap-2 text-soft">
         Help is behind an "i", wherever a word needs it <Info>It shows under a pointer.</Info>
       </p>
+      <Field
+        label="API token"
+        htmlFor="ex-token"
+        help="Masked by default with an inline Show/Hide toggle."
+      >
+        <SecretInput id="ex-token" label="API token" placeholder="Paste bearer token" />
+      </Field>
       <Field
         label="A field that is wrong"
         htmlFor="ex-wrong"

@@ -16,6 +16,7 @@ export * from "./resize.tsx";
 export * from "./responsive-dialog.tsx";
 export * from "./screen.tsx";
 export * from "./screen-header.tsx";
+export * from "./secret-value.tsx";
 export * from "./settings-shell.tsx";
 export * from "./stat.tsx";
 export * from "./states.tsx";

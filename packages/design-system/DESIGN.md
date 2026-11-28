@@ -1,0 +1,192 @@
+# Magnesium Design Guidelines & Anti-Slop Craft Guide
+
+`@iammrduncan/magnesium` is the shared design system for Thermite and `fxbot`. It ships product-neutral primitives (`@iammrduncan/magnesium/primitives`), composed parts (`@iammrduncan/magnesium/parts`), optional feature modules (`/providers`, `/chat`, `/editor`), and semantic CSS tokens with thin brand presets (`theme/base.css` + `theme/thermite.css` or `theme/fxbot.css`).
+
+This guide states the visual, structural, editorial, and security rules that govern every screen built on Magnesium. Every rule is verifiable in code review and in browser inspection across light mode, dark mode, desktop, and mobile viewports.
+
+---
+
+## 1. Brand & Palette Restraint (60 / 30 / 10)
+
+Keep surfaces neutral so data, status, and the single primary action read immediately.
+
+- **60% primary canvas:** `bg-background` (`#ffffff` / `#211d1a` on Thermite; OKLCH neutral on `fxbot`).
+- **30% recessed structure:** `bg-sidebar` for navigation rails, code blocks, and recessed trays; `bg-chosen` for neutral hover and selected rows; `border-border` (`border-line`) and `border-edge` for single `1px` hairlines.
+- **10% deliberate signal:**
+  - **One brand accent:** `--primary` / `--brand-accent` / `--brand-accent-tint` (flame `#c2410c` / `#fb923c` on Thermite; neutral ink on `fxbot`). Use it at the key focal moment only: the screen's single primary button (`Act look="main"`), active sidebar item, active tab bottom rule, and inline text links (`TextLink`).
+  - **Five semantic state tones:** `good`, `working`, `needs`, `wrong`, `idle` (`none`). Each pairs a foreground colour with a subtle tint (`*-tint`) and is always paired with a word or shape so colour never carries meaning alone.
+- **Light and dark parity:** Every custom property mapped in `@theme inline` (`src/theme/base.css`) must define both light and dark values, and every preset override must define both light and dark pairs. `npm run check:design` enforces this automatically.
+
+### Brand marks and logos
+
+- **No slop icon-in-gradient-square logos.** Never place a stock outline icon (flame, sparkle, bolt, cube, star) inside a rounded gradient square and call it a brand logo.
+- Host products own their real bespoke marks and illustrations and inject them through the `brand` prop (`Frame`, `Lone`) and `art` prop (`Empty`, `Lone`).
+- `@iammrduncan/magnesium` itself stays completely product-neutral (`npm run check:design` enforces zero imports from host packages). Its own gallery uses a minimal geometric `Mg` emblem strictly as a neutral placeholder.
+
+### Explicit palette bans
+
+- Generic blue-to-purple, blue-to-cyan, purple-to-pink, or rainbow gradients as primary surfaces or hero treatments.
+- Neon glows, blurred radial background orbs, or tinted box shadows on cards, buttons, and badges.
+- Page-wide glassmorphism (`backdrop-blur`) on navbars, sidebars, cards, or tables. Backdrop blur belongs strictly to lifted modal and sheet scrims (dose cap: active overlay only).
+- Scattered palettes with 5–7 arbitrary accent colours on one screen.
+- Forcing dark mode with no brand justification or breaking system `prefers-color-scheme` support.
+
+---
+
+## 2. Flat Structure Over Card-in-Card & Badge Soup
+
+Hierarchy comes from whitespace, type weight, and single `1px` hairlines — not layers of boxes.
+
+- **No card-in-card nesting.** Never wrap bordered rounded cards inside bordered rounded cards (`rounded-xl` inside `rounded-2xl`), and never wrap every list item, metric, or help paragraph in its own card. Separate sibling regions with `border-border` hairlines and spacing (`gap-4`, `gap-6`, `md:gap-10`).
+- **Deliberate radius scale:** Use the preset radius tokens (`rounded-md` for controls and rows, `rounded-xl` for dialogs and standalone containers, `rounded-full` for status chips and dots). Never make inputs, buttons, cards, and modals all pill-shaped.
+- **No badge soup:** Reserve `Chip` and `Badge` for real mutable states (`At work`, `Kept`, `Needs you`, `Failed`, `Paused`) or structured protocol tokens (HTTP verbs `GET`, `POST`, `DELETE`).
+  - Never put a decorative category eyebrow pill directly above an `<h1>` repeating what the heading already says.
+  - Never ship decorative `"AI Powered"`, `"Beta"`, `"New"`, or `"Pro"` capsule pills.
+  - Never place a coloured dot beside a static heading or nav label unless it encodes a live state.
+- **No default dashboard shell:** Do not assemble left sidebar + top bar + four equal stat cards + decorative chart + generic `Name / Status / Date / Actions` table by habit. Name the single decision the user makes on the screen and build the hierarchy around that decision.
+
+---
+
+## 3. Typography & Editorial Hierarchy
+
+- **UI typeface:** `Geist Variable` (`--sans-font`) for all navigation, headings, body copy, labels, and buttons.
+- **Monospace typeface:** `--mono-font` (`Geist Mono Variable` on Thermite) with `tabular-nums` strictly for copyable IDs, code, commands, metrics, timestamps, and masked secrets. Never use large monospace headings as a decorative "technical" aesthetic, and never use wide-tracked ALL-CAPS labels (`HOW IT WORKS`) as section chrome.
+- **Left-aligned content:** Keep headings, paragraphs, forms, and tables left-aligned so the eye tracks a single left edge. Center alignment is reserved for standalone shells (`Lone`, `Alone`) and `Empty` boxes.
+- **Three-step ink contrast:**
+  1. `text-foreground` — primary deciding value, names, headings, numbers.
+  2. `text-soft` — body descriptions, secondary explanations, active reading copy.
+  3. `text-quiet` — metadata, timestamps, units, table column heads, secondary labels.
+- **Type scale:**
+  - `text-sentence` (`1.375rem`, `600`, tight leading) — a screen's single status sentence (≤ 20 words) and primary `Stat` figures.
+  - `text-base font-semibold` — `Section` headings.
+  - `text-sm` / `--body-size` (`14px` on Thermite, `16px` on `fxbot`) — default body and control text.
+  - `text-xs` — metadata, chips, table heads, `Mono`, `CopyId`, `SecretValue`.
+
+---
+
+## 4. Icons, Motion & Decoration Dose Caps
+
+Every mark, border, shadow, and animation must carry information.
+
+- **Concrete Lucide icons only:** Pick icons that directly match the domain concept. Stroke width follows `--icon-stroke` (`1.75` on Thermite, `2` on `fxbot`). When no icon clarifies the label, omit the icon.
+- **Zero generic AI icons:** Never use `SparklesIcon`, stars, magic wands, glowing orbs, diamonds, robots, or lightning bolts as feature filler.
+- **Zero emoji decoration:** Never place emoji (`🚀`, `✨`, `🔥`, `✅`, `📈`) in headings, buttons, navigation, badges, or UI bullets.
+- **Zero decorative arrows on buttons:** Do not append `→` or `↗` to buttons as decoration. Reserve `ArrowUpRightIcon` strictly for external navigation (`NavLine out`).
+- **Zero decorative coloured left stripes:** Never add a thin coloured vertical bar to the left edge of cards, list items, or headers purely for style. A border accent must represent a real state or be removed.
+- **Flat elevation by default:** Most elements sit flat on `bg-background` or `bg-sidebar` with a `1px` border. Reserve `--elev-md` and `--elev-dialog` shadows strictly for lifted popovers, dropdown menus, and dialogs.
+- **Purposeful motion only:** Zero endless `animate-pulse`, `animate-bounce`, or floating loops on static UI. Spinners (`LoaderCircleIcon` inside `Loading` or `FoldPill busy`) and `Skeleton` placeholders appear only while a real operation is in flight.
+
+### Dose caps
+
+| Element | Allowed use | Hard cap |
+| --- | --- | --- |
+| Brand accent (`bg-primary`) | Screen's primary action (`Act look="main"`) | 1 primary CTA per screen / modal |
+| Glass / `backdrop-blur` | Active `Dialog` / `Sheet` overlay scrim | Overlay scrim only (0 on cards/nav/bars) |
+| Glow / tinted shadow | None by default | 0 on static chrome |
+| Elevation shadow | Popovers, menus, dialogs, primary button lip | Lifted surfaces only |
+| `Stat` tiles | Real metrics tied to the screen's decision | At most 4 in a row |
+| `Menu` lines | Rare secondary actions, destructive last | At most 7 items |
+| Status `Dot` / `Chip` | Real mutable runtime or review state | Never beside static headings |
+| Endless CSS animations | Active in-flight spinner / fetch skeleton only | 0 on idle content |
+
+---
+
+## 5. Honest Data, Actionable States & Secret Hygiene
+
+### Honest data and real controls
+
+- **Zero invented numbers or deltas:** Never ship fabricated KPI cards (`12,483`, `$48.2K`, `+12% this week`) without a real backing series and a named baseline period.
+- **Zero fake people or filler feeds:** Never populate feeds, tables, or forms with invented people (`John Doe`, `Sarah Chen`, `johndoe@example.com`) or buzzword filler (`"Let's build something"`). Leave empty cells empty and use clear format hints (`Your name`, `name@example.com`).
+- **Every chart answers a written question:** Put the question in the section or tile title. If one sentence answers it better than a chart, write the sentence.
+- **Every control works:** No dead links, no silent no-op buttons, no disabled controls without explanation.
+
+### Actionable empty, loading, and error states
+
+Never ship a bare `"No data available"` message or an unlabelled spinner.
+
+- **Empty (`Empty` / `Nothing`):** State why it is empty (first run vs. filtered to zero vs. permission) and provide the single next action when the user can fill it.
+- **Loading (`Loading`):** Single-line status naming what is loading (`Loading campaigns`) to prevent layout shift.
+- **Error (`Wrong` / `Failure`):** State plainly what failed and offer a direct recovery button (`Try again`, link to the failing resource).
+
+### Secrets & Tokens Rule (Non-Negotiable)
+
+Raw credentials must never leak to screen shares, screenshots, shoulder surfers, or copied DOM text.
+
+1. **Never render raw secrets visibly in DOM text.** Bearer tokens (`thm_tok_...`), join tokens (`thm_join_...`), API keys (`sk-...`, `ghp_...`), and passwords must NEVER appear unmasked in visible text, `aria-label`, `title`, or `data-*` attributes by default.
+2. **Always display secrets with `SecretValue`.** `SecretValue` formats through `maskSecret()` (`thm_tok_••••••••` for recognized non-secret prefixes, `••••••••••••` otherwise). Its 1-click **Copy** button copies the real secret via `copyText()` without unmasking on screen. Optional `allowReveal` renders a Show/Hide toggle that starts hidden (`false`) and automatically re-masks whenever `value` changes.
+3. **Always accept secret input with `SecretInput`.** `SecretInput` wraps stock `Input` with `type="password"` by default, `autoComplete="off"`, `spellCheck={false}`, and an inline Show/Hide toggle.
+4. **Never interpolate raw tokens into displayed code snippets.** Visible `<pre>` blocks (`curl`, TypeScript, JavaScript, JSON-RPC) must always show `$THERMITE_TOKEN` or `process.env.THERMITE_TOKEN`. When an active session token exists, offer an explicit **"Copy with active token"** button that writes the runnable command straight to the clipboard without ever rendering the raw token in the DOM.
+
+---
+
+## 6. Magnesium Component Selection & Usage
+
+Import composed parts from `@iammrduncan/magnesium/parts` and stock primitives from `@iammrduncan/magnesium/primitives`.
+
+| Part | Import | When to use | Avoid when |
+| --- | --- | --- | --- |
+| `Frame`, `NavLine`, `NavList`, `NavItem`, `NavAccount` | `/parts` | Primary app shell with desktop sidebar and mobile drawer; pass host mark via `brand` | Standalone sign-in or fatal fault screens (use `Lone` or `Alone`) |
+| `Screen`, `Section` | `/parts` | Standard view layout: breadcrumbs, `<h1>`, state `Chip`, actions (main last), `Tabs`, ≤20-word `sentence`, and stacked sections | Split-pane inspectors or settings rails (use `BesideHost` / `SettingsShell`) |
+| `Facts`, `Mono` | `/parts` | 2–6 key-value metadata pairs for one entity (`dl` layout) | Multi-row collections (use `Things` or `Grid`) |
+| `Things` / `Thing` vs. `Grid` / `Named` | `/parts` | Use `Things` for 1–4 items with inline sparkline/chip; switch to `Grid` (table) at 5+ rows or multi-column scanning | Wrapping each row in its own bordered card |
+| `Stat`, `Stats`, `Sparkline`, `ShareBar`, `Change` | `/parts` | Up to 4 real metrics with unit, baseline note, and history (`tone="good"` for objective, `"none"` for guard) | Invented KPIs, missing baselines, or >4 tiles in a row |
+| `NeedCard` | `/parts` | Pending owner decisions that require explicit attention; amber `needs` surface with primary action last | Routine notices or completed items |
+| `SecretValue`, `SecretInput`, `maskSecret` | `/parts` | Every displayed or editable bearer token, join token, API key, or password | Public non-secret identifiers (use `CopyId`) |
+| `CopyId`, `copyText` | `/parts` | Public copyable IDs (`run-0007`, commit SHAs) with HTTP-safe clipboard fallback | Secrets or tokens (use `SecretValue`) |
+| `Chip`, `Dot`, `Count`, `Legend` | `/parts` | Real runtime/review states (`Chip`), tight-space state (`Dot`), pending decision count (`Count`), chart key (`Legend`) | Decorative eyebrows, marketing tags, static headings |
+| `Act`, `IconAct`, `TextLink` | `/parts` | `look="main"` (1 per view, last), `plain` (default), `red` (destructive), `text` (inline Undo); `IconAct` for labelled icon buttons | Adding decorative arrows or multiple `main` buttons in one row |
+| `Field`, `Info`, `TextInput`, `TextArea`, `Select`, `Segmented` | `/parts` | Structured forms with `"i"` help tooltips and `--control-h` controls; `Segmented` for 2–4 visible mutually exclusive choices | Passwords or API tokens (use `SecretInput`); >4 options in `Segmented` (use `Select`) |
+| `Fold`, `Group`, `FoldPill` | `/parts` | `Fold` hides optional/advanced form fields or raw code; `Group` clusters related settings; `FoldPill` folds inline trace notes or triggers a side panel | Hiding required inputs or primary error messages |
+| `Menu`, `Confirm`, `Undo` | `/parts` | `Menu` for ≤7 rare actions (red last); `Confirm` only when irreversible work is lost (safe option first); `Undo` banner when reversible | Asking confirmation for reversible actions |
+| `ResponsiveDialog` | `/parts` | Centered desktop dialog (`sm:max-w-2xl`) that expands to a full-height `dvh` sheet on phones | Destructive yes/no confirmation (use `Confirm`) |
+| `SettingsShell` | `/parts` | Settings pages: horizontal scrollable strip on mobile (`< lg`), `w-48` vertical rail on desktop | Primary app navigation (use `Frame`) |
+| `BesideHost`, `BesidePanel`, `ScreenHeader` | `/parts` | Secondary detail/inspector pane beside a live workspace on desktop, collapsing to a right `Sheet` on mobile | Simple modal forms (use `ResponsiveDialog`) |
+| `ResizeGutter`, `PaneGutter`, `SidebarGutter` | `/parts` | Accessible WAI-ARIA splitter between resizable panes (pointer drag, 8 px snap, double-click reset, keyboard arrows) | Fixed-width layouts |
+| `Tree`, `Split` | `/parts` | Hierarchical folders/files beside a detail pane; stacks cleanly on narrow viewports | Flat navigation lists |
+| `Views`, `Fields`, `Band` | `/parts` | Faceted log/candidate explorer with selectable time histogram and dense `Grid` | Simple lists without filtering or time ranges |
+| `Empty`, `Nothing`, `Loading` | `/parts` | `Empty` (cause + next CTA + optional host `art`), `Nothing` (quiet single-line zero state), `Loading` (single-line in-flight status) | Bare `"No data"` messages or layout-shifting spinners |
+| `Wrong`, `Failure` | `/parts` | Plain-language error banner (`role="alert"`) with direct recovery control (`Try again`) | Form field validation (use `aria-invalid` + `FormError`) |
+| `Lone`, `Alone` | `/parts` | `Lone` for centered sign-in/onboarding (`brand` + `art` props); `Alone` for fatal faults before the shell mounts | Normal signed-in views |
+| `PluginIcon` | `/parts` | Deterministic procedural emblems keyed by plugin ID (`com.example/name`) | Product logos (pass host mark via `brand`) |
+
+Optional isolated subpaths (zero bundle cost unless imported):
+
+- `@iammrduncan/magnesium/providers` — `ProviderCatalog`, `ProviderConnectCard`, `ModelCombobox`, `DeviceCodePanel`, lazy `ProviderMark`.
+- `@iammrduncan/magnesium/chat` — `TraceSteps`, `Markdown`, `Message`, `Bubble`, `MessageScroller`.
+- `@iammrduncan/magnesium/editor` — ProseMirror `Editor`, `FormatBar`, and formatting helpers.
+
+---
+
+## 7. Presets: Thermite vs. `fxbot`
+
+Always import `theme/base.css` first, followed by one preset:
+
+```css
+@import "@iammrduncan/magnesium/theme/base.css";
+@import "@iammrduncan/magnesium/theme/thermite.css"; /* or fxbot.css */
+```
+
+| Token / property | Thermite (`thermite.css`) | `fxbot` (`fxbot.css`) |
+| --- | --- | --- |
+| Surface palette | Warm stone greys (`#ffffff` / `#faf9f7` light, `#211d1a` / `#171412` dark) | OKLCH pure neutrals (`oklch(1 0 0)` light, `oklch(0.145 0 0)` dark) |
+| Brand accent (`--brand-accent`) | Flame (`#c2410c` light, `#fb923c` dark) | Neutral foreground ink (`var(--foreground)`) |
+| Body size (`--body-size`) | `0.875rem` (`14px`) | `1rem` (`16px`) |
+| Control height (`--control-h`) | `2.25rem` (`36px`) | `2rem` (`32px`) |
+| Radius scale | Fixed 3-step (`4px` / `8px` / `16px` / `999px`) | Proportional `0.625rem` (`--radius * 0.6..2.6`) |
+| Monospace font (`--mono-font`) | `Geist Mono Variable` | System monospace stack |
+| Medium weight (`--weight-medium`) | `600` (2-weight system: `400` & `600`) | `500` (`400`, `500`, `600`) |
+| Lucide stroke (`--icon-stroke`) | `1.75` | `2` |
+
+---
+
+## 8. Pre-Ship Craft Checklist
+
+Before shipping any screen or part:
+
+- [ ] Palette uses Magnesium semantic tokens only; brand accent appears at the key focal action, active state, and links — not everywhere.
+- [ ] Zero slop icon-in-gradient-square logos; host apps pass their real bespoke mark via `brand` / `art`.
+- [ ] Flat hairline structure with no card-in-card nesting, no eyebrow pills above `<h1>`, no decorative badges, and no coloured left stripes.
+- [ ] Zero generic AI icons (`SparklesIcon`, stars, robots, orbs), zero decorative emoji, zero decorative arrows on buttons, and zero endless pulse/bounce loops.
+- [ ] Every number, delta, and table row is real (or clearly labelled in gallery examples); empty, loading, and error states state cause and next action.
+- [ ] Every displayed secret uses `SecretValue`, every secret input uses `SecretInput`, and every displayed code snippet uses `$VAR` placeholders rather than raw tokens.
+- [ ] Passes light mode, dark mode, desktop (`1440×900`), mobile (`390×844`, `0px` horizontal overflow), keyboard navigation, and `npm run check:design`.

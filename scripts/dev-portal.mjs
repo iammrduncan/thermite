@@ -4,6 +4,7 @@
 // PGlite, an in-process JetStream broker, real secrets store, real bare Git repo, and pre-seeded
 // demo data so every endpoint in GET /docs works immediately.
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -433,13 +434,19 @@ demoPayload.seedIds = {
   grantId: viewerTok.grant.id,
 };
 
+const portalBuilt = existsSync(new URL("../packages/ui/dist/docs.html", import.meta.url));
+const buildNote = portalBuilt
+  ? "  Portal Bundle      : packages/ui/dist/docs.html (Magnesium UI ready)"
+  : "  Portal Bundle      : NOT BUILT — run `npm run build:ui` before opening /docs";
+
 console.log(`
 Thermite v1 — Dev Portal Playground Ready
   Interactive Portal : ${ctl.url}/docs
+${buildNote}
   OpenAPI 3.1 JSON   : ${ctl.url}/v1/openapi.json
   API/MCP Catalog    : ${ctl.url}/v1/catalog.json
   MCP JSON-RPC 2.0   : ${ctl.url}/mcp
-  Dev Owner Login    : owner / thermite-dev (cookie auth)
+  Dev Owner Login    : owner (cookie auth; dev credentials loaded in /docs Owner Login)
   Seeded Machine     : local-workstation (${enrolled.machineId}) · wall-container passed
   Seeded Campaign    : matmul-cpu-demo (${campaign.campaignId}) · run ${run.runId}
   Seeded Attempt/Need: ${attemptId} · ${needId} (open approval)

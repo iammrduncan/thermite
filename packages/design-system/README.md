@@ -2,7 +2,7 @@
 
 Magnesium is the shared design system for Thermite and `fxbot`: semantic CSS tokens with thin brand presets, 26 stock shadcn/ui `radix-nova` primitives, composed UI parts, and optional subpath entries for providers, chat/trace transcripts, rich Input Markdown editing, and Vite icon optimization.
 
-It imports nothing from Thermite or any host product. Brand assets (`Mark`, `Thermy`, `Blob`) stay in each consumer app and pass in via `brand` / `art` props.
+It imports nothing from Thermite or any host product. Brand assets (`Mark`, `Thermy`, `Blob`) stay in each consumer app and pass in via `brand` / `art` props. Read [DESIGN.md](DESIGN.md) for visual, structural, anti-slop, and secret-masking guidelines.
 
 ## Commands
 
@@ -22,7 +22,7 @@ Pass `?preset=thermite` or `?preset=fxbot` (or use the in-page Preset switcher) 
 | `@iammrduncan/magnesium` | `src/index.ts` | Convenience re-export of core parts, utilities, hooks, and non-colliding primitives |
 | `@iammrduncan/magnesium/primitives` | `src/primitives/index.ts` | 21 core stock `radix-nova` shadcn/ui primitives |
 | `@iammrduncan/magnesium/primitives/*` | `src/primitives/*.tsx` | Any individual primitive (including the 5 chat/trace primitives) |
-| `@iammrduncan/magnesium/parts` | `src/parts/index.ts` | Composed parts (`Frame`, `Screen`, `Act`, `Chip`, `Stat`, `Grid`, `Tree`, `Explorer`, `ResizeGutter`, `BesidePanel`, `SettingsShell`, `ResponsiveDialog`, `FoldPill`, `ScreenHeader`, `PluginIcon`, `CopyId`, …) |
+| `@iammrduncan/magnesium/parts` | `src/parts/index.ts` | Composed parts (`Frame`, `Screen`, `Act`, `Chip`, `Stat`, `Grid`, `Tree`, `Explorer`, `ResizeGutter`, `BesidePanel`, `SettingsShell`, `ResponsiveDialog`, `FoldPill`, `ScreenHeader`, `PluginIcon`, `CopyId`, `SecretValue`, `SecretInput`, …) |
 | `@iammrduncan/magnesium/providers` | `src/providers/index.ts` | API-agnostic `ProviderCatalog`, `ProviderConnectCard`, `ModelCombobox`, `DeviceCodePanel`, `QrCode`, and lazy `ProviderMark` |
 | `@iammrduncan/magnesium/provider-logos` | `src/providers/logos.ts` | Lazy-loaded bundle of 183 MIT-licensed provider SVGs |
 | `@iammrduncan/magnesium/chat` | `src/chat/index.ts` | Optional chat/trace entry (`TraceSteps`, `Markdown`, `Attachment`, `Bubble`, `Message`, `MessageScroller`, `Trace`) |

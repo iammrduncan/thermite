@@ -1,6 +1,7 @@
 import {
   BellIcon,
   BlocksIcon,
+  BookOpenCheckIcon,
   CircleDotIcon,
   FolderTreeIcon,
   GaugeIcon,
@@ -14,8 +15,9 @@ import {
   PanelLeftIcon,
   PanelTopIcon,
   SearchIcon,
-  SparklesIcon,
+  ShieldCheckIcon,
   SquareMenuIcon,
+  StampIcon,
   TextCursorInputIcon,
 } from "lucide-react";
 
@@ -61,6 +63,34 @@ export const PAGES: Page[] = [
         file: "icons",
         title: "Icons",
         rule: "Lucide icons inherit text colour, with stroke width set by preset (1.75 on Thermite, 2 on fxbot).",
+      },
+    ],
+  },
+  {
+    id: "guidelines",
+    icon: BookOpenCheckIcon,
+    title: "Guidelines",
+    sentence:
+      "Six craft rules, decoration dose caps, component selection, and masked-secret hygiene.",
+    examples: [
+      {
+        file: "guidelines",
+        title: "Design guidelines & secret masking",
+        rule: "Practical standards from DESIGN.md: 60/30/10 surface restraint, flat hairlines, left-aligned hierarchy, honest states, and mandatory SecretValue / SecretInput masking.",
+      },
+    ],
+  },
+  {
+    id: "anti-slop",
+    icon: ShieldCheckIcon,
+    title: "Anti-slop",
+    sentence:
+      "Side-by-side patterns showing common AI-generated UI tells replaced with Magnesium craft.",
+    examples: [
+      {
+        file: "anti-slop",
+        title: "Avoid (AI slop) vs. Use (Magnesium)",
+        rule: "Every anti-pattern stays isolated inside its Avoid box: nested cards, gradient-square icon logos, decorative badges, plaintext tokens, and invented KPI deltas.",
       },
     ],
   },
@@ -242,7 +272,7 @@ export const PAGES: Page[] = [
       {
         file: "fields",
         title: "Fields",
-        rule: "TextInput, TextArea, and Select wrap stock Input, Textarea, and NativeSelect primitives scaled by `--control-h`.",
+        rule: "TextInput, SecretInput, TextArea, and Select wrap stock primitives scaled by --control-h.",
       },
       {
         file: "fold",
@@ -317,15 +347,15 @@ export const PAGES: Page[] = [
   },
   {
     id: "brand",
-    icon: SparklesIcon,
-    title: "Brand slots, icons & IDs",
+    icon: StampIcon,
+    title: "Brand slots, icons & secrets",
     sentence:
-      "Product marks stay in each app; Magnesium provides procedural plugin icons and HTTP-safe copy.",
+      "Host marks pass via props; Magnesium provides procedural plugin icons, HTTP-safe copy, and masked secrets.",
     examples: [
       {
         file: "brand",
-        title: "Brand slot, procedural PluginIcon, and CopyId",
-        rule: "Pass host marks via props, draw deterministic plugin emblems with PluginIcon, and copy IDs cleanly even over plain HTTP.",
+        title: "Brand slot, PluginIcon, CopyId, and SecretValue",
+        rule: "Pass real bespoke host marks via props, draw deterministic plugin emblems with PluginIcon, copy public IDs with CopyId, and mask tokens with SecretValue and SecretInput.",
       },
     ],
   },
