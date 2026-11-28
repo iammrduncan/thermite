@@ -20,6 +20,9 @@ export const CONTROL_TABLES = [
   "thermite_campaigns",
   "thermite_settings",
   "thermite_plugins",
+  "thermite_harness_journal",
+  "thermite_harness_checkpoints",
+  "thermite_providers",
 ] as const;
 
 export type ControlTableName = (typeof CONTROL_TABLES)[number];
@@ -60,6 +63,11 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "CREATE TABLE IF NOT EXISTS thermite_campaigns (campaign_id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL, yaml TEXT NOT NULL, repo_url TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
     "CREATE TABLE IF NOT EXISTS thermite_settings (section TEXT PRIMARY KEY, value JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
     "CREATE TABLE IF NOT EXISTS thermite_plugins (name TEXT PRIMARY KEY, version TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, settings JSONB NOT NULL DEFAULT '{}'::jsonb, enabled BOOLEAN NOT NULL DEFAULT TRUE, installed_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+  ]),
+  mig("008_harness_and_providers", "thermite_harness_journal", [
+    "CREATE TABLE IF NOT EXISTS thermite_harness_journal (session_id TEXT NOT NULL, seq BIGINT NOT NULL, cursor TEXT NOT NULL, prev_cursor TEXT NOT NULL, idempotency_key TEXT NOT NULL, barrier BOOLEAN NOT NULL DEFAULT FALSE, data BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (session_id, seq), UNIQUE (session_id, cursor), UNIQUE (session_id, prev_cursor), UNIQUE (session_id, idempotency_key))",
+    "CREATE TABLE IF NOT EXISTS thermite_harness_checkpoints (session_id TEXT PRIMARY KEY, through_cursor TEXT NOT NULL, data BYTEA NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE TABLE IF NOT EXISTS thermite_providers (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, auth_kind TEXT NOT NULL, api_shape TEXT NOT NULL, base_url TEXT, headers JSONB NOT NULL DEFAULT '{}'::jsonb, config JSONB NOT NULL DEFAULT '{}'::jsonb, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
   ]),
 ];
 

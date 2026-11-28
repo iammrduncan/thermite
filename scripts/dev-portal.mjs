@@ -13,7 +13,10 @@ import { createUser } from "@nats-io/nkeys";
 import {
   bootstrapOwner,
   createControlServer,
+  createProviderStore,
+  createWallToolsPlugin,
   encodeJobPayload,
+  loadProviderCatalog,
   renderNatsUsersConfig,
   writeNatsConfigAtomic,
 } from "@thermite/control";
@@ -418,6 +421,40 @@ await ctl.door.execute(
   delAuth,
 );
 
+// 5. Seed Goal 4 demo providers from the 20-provider catalog + run active wall-tools self-test
+if (!ctl.secrets) throw new Error("Dev portal requires sealed SecretsStore.");
+const providerCatalog = loadProviderCatalog();
+const providerStore = createProviderStore(sql, ctl.secrets);
+const ollamaProvider = await providerStore.connectProvider({
+  id: "dev-ollama-local",
+  kind: "ollama",
+  name: "Ollama (Local Demo)",
+  baseUrl: "http://127.0.0.1:11434/v1",
+});
+const llamacppProvider = await providerStore.connectProvider({
+  id: "dev-llamacpp-local",
+  kind: "llamacpp",
+  name: "llama.cpp (Local Demo)",
+  baseUrl: "http://127.0.0.1:8080/v1",
+});
+const seededProviders = await providerStore.listProviders();
+
+const wallProbeDir = join(tempDir, "wall-probe");
+const probeSecretFile = join(wallProbeDir, "secret.txt");
+const probeStateDir = join(wallProbeDir, "state");
+const probeSiblingDir = join(wallProbeDir, "sibling");
+await mkdir(probeStateDir, { recursive: true });
+await mkdir(probeSiblingDir, { recursive: true });
+await writeFile(probeSecretFile, "dev-portal-wall-probe-sentinel\n");
+const wallTools = createWallToolsPlugin();
+const wallSelfTest = await wallTools.selfTest({
+  secretFile: probeSecretFile,
+  stateDir: probeStateDir,
+  siblingDir: probeSiblingDir,
+  blockedTcp: [{ host: "127.0.0.1", port: ctl.port }],
+});
+await rm(wallProbeDir, { recursive: true, force: true });
+
 demoPayload.tokens = {
   owner: ownerTok.token,
   autonomous_delegate: delTok.token,
@@ -432,12 +469,17 @@ demoPayload.seedIds = {
   machineId: enrolled.machineId,
   collectionId: col.collectionId,
   grantId: viewerTok.grant.id,
+  providerIds: [ollamaProvider.id, llamacppProvider.id],
 };
 
 const portalBuilt = existsSync(new URL("../packages/ui/dist/docs.html", import.meta.url));
 const buildNote = portalBuilt
   ? "  Portal Bundle      : packages/ui/dist/docs.html (Magnesium UI ready)"
   : "  Portal Bundle      : NOT BUILT — run `npm run build:ui` before opening /docs";
+const wallProbeCount = Object.keys(wallSelfTest.probes).length;
+const wallNote = wallSelfTest.ok
+  ? `wall-tools self-test passed (${wallProbeCount}/${wallProbeCount} probes blocked)`
+  : `wall-tools self-test FAILED`;
 
 console.log(`
 Thermite v1 — Dev Portal Playground Ready
@@ -450,6 +492,8 @@ ${buildNote}
   Seeded Machine     : local-workstation (${enrolled.machineId}) · wall-container passed
   Seeded Campaign    : matmul-cpu-demo (${campaign.campaignId}) · run ${run.runId}
   Seeded Attempt/Need: ${attemptId} · ${needId} (open approval)
+  Provider Catalog   : ${providerCatalog.length} providers (${seededProviders.length} seeded: ${seededProviders.map((p) => p.kind).join(", ")})
+  Control Wall       : ${wallNote}
 Press Ctrl+C to stop and clean up temporary state.
 `);
 

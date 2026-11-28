@@ -1220,6 +1220,7 @@
       </nav>
 
       <div class="header-actions">
+        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-4">Goal 4</a>
         <a class="btn btn-sm header-doc-btn" href="../mockups/index.html">UI Mockups</a>
         <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
           <span id="theme-label">Dark</span>
@@ -1238,7 +1239,8 @@
         <a href="../decisions.md">Decisions</a>
       </div>
       <div class="mobile-drawer-docs">
-        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-3">Goal 3 Handoff</a>
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-3">Goal 3 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-2">Goal 2 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-1">Goal 1 Handoff</a>
         <a class="btn btn-sm" href="#gallery-launcher">Magnesium Gallery</a>
@@ -1260,8 +1262,9 @@
               All local service ports derive dynamically at runtime with zero hardcoded hosts or external CDNs.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#portal-launcher">Live API &amp; MCP Portal</a>
-              <a class="btn" href="#gallery-launcher">Magnesium Gallery &amp; Anti-Slop</a>
+              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
+              <a class="btn" href="#top-launchers">Live API &amp; MCP Portal</a>
+              <a class="btn" href="#gallery-launcher">Magnesium Gallery</a>
               <a class="btn" href="#tracker">Wave 1 Tracker</a>
               <a class="btn" href="#standing-rules">4 Standing Rules</a>
               <a class="btn" href="./index.html">Architecture</a>
@@ -1272,14 +1275,14 @@
           <aside class="hero-summary-box" aria-label="v1 execution snapshot">
             <div class="hero-summary-title">
               <span>Branch <code>v1</code> Build Snapshot</span>
-              <span class="chip chip-good">Goals 0–3 Done</span>
+              <span class="chip chip-good">Goals 0–4 Done</span>
             </div>
             <ul class="hero-summary-list">
-              <li><span class="k">Latest Completed</span><span class="v mono">Goal 3 (Magnesium Portal)</span></li>
-              <li><span class="k">Next Up</span><span class="v">Goal 4 · harness-libfx &amp; Walls</span></li>
-              <li><span class="k">Shipped Core + Backbone</span><span class="v mono">5,672 raw LOC (G2 + G3)</span></li>
-              <li><span class="k">Live Portal Stack</span><span class="v"><code>@iammrduncan/magnesium</code> (zero tokens in UI)</span></li>
-              <li><span class="k">Unified core/api Surface</span><span class="v mono">35 actions · REST + MCP + CLI</span></li>
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 4 (harness-libfx &amp; Walls)</span></li>
+              <li><span class="k">Next Up</span><span class="v">Goal 5 · Campaign Modes &amp; git-sync</span></li>
+              <li><span class="k">Goal 4 Footprint</span><span class="v mono">2,774 LOC · 111 / 111 tests</span></li>
+              <li><span class="k">Goal 4 Runtime Stack</span><span class="v mono">libfx@0.0.18 · 20 providers · 3 walls</span></li>
+              <li><span class="k">PG 18 Control Schema</span><span class="v mono">15 tables (migration 008)</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
           </aside>
@@ -1359,8 +1362,8 @@
           </div>
 
           <div class="next-goal-bar">
-            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 4):</span>
-            <div id="next-goal-cmd" class="next-goal-cmd">/goal Execute Goal 4 from docs/plan/v1/roadmap.md on branch v1 (harness-libfx loop, provider catalog, and control-plane walls: wall-tools w/ virtual bash, wall-os, wall-microsandbox)</div>
+            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 5):</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/goal Execute Goal 5 from docs/plan/v1/roadmap.md on branch v1 (end-to-end campaign modes: hill-climb, goal, research, minimal thermite.yaml parser, statistical judge, and bundled git-sync plugin)</div>
             <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
           </div>
         </div>
@@ -1377,11 +1380,11 @@
             <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
             <h2>Wave 1 Progress Tracker (Goals 0–8)</h2>
             <p>
-              Select <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
+              Select <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
               Wave 1 targets ~12.0k–16.2k LOC total; Goals 9–14 ship strictly as optional plugins with zero core edits.
             </p>
           </div>
-          <span class="quiet-meta mono">4 / 9 milestones complete</span>
+          <span class="quiet-meta mono">5 / 9 milestones complete</span>
         </div>
 
         <div class="milestone-grid" aria-label="Wave 1 milestones Goals 0 through 8">
@@ -1424,7 +1427,7 @@
             </div>
           </button>
 
-          <button type="button" class="milestone-card is-selected" data-select-goal="goal-3">
+          <button type="button" class="milestone-card" data-select-goal="goal-3">
             <div class="milestone-top">
               <span class="milestone-id">GOAL 3</span>
               <span class="chip chip-good">Done</span>
@@ -1433,27 +1436,27 @@
             <div class="milestone-desc"><code>packages/control</code> + <code>packages/runner</code>: PG 18 single-writer, Git-HTTP, WSS proxy, REST/MCP Door, Magnesium-built masked Live Portal, <code>thermite join</code>.</div>
             <div class="milestone-foot">
               <span>2e092d3e + Magnesium Portal</span>
+              <span>Open Goal 3 handoff</span>
+            </div>
+          </button>
+
+          <button type="button" class="milestone-card is-selected" data-select-goal="goal-4">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 4</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">harness-libfx, Providers &amp; Control Walls</div>
+            <div class="milestone-desc"><code>harness-libfx</code> loop on <code>libfx@0.0.18</code> + PGlite fencing, 20-provider catalog + pure OAuth/LAN HTTP, and 3-tier control walls (<code>wall-tools</code> w/ virtual bash, <code>wall-os</code>, <code>wall-microsandbox</code>).</div>
+            <div class="milestone-foot">
+              <span>2,774 LOC · 29 G4 / 111 total tests</span>
               <span>Viewing handoff</span>
             </div>
           </button>
 
           <div class="milestone-card is-next">
             <div class="milestone-top">
-              <span class="milestone-id">GOAL 4</span>
-              <span class="chip chip-flame">Next</span>
-            </div>
-            <div class="milestone-title">harness-libfx, Providers &amp; Control Walls</div>
-            <div class="milestone-desc"><code>harness-libfx</code> loop, provider catalog + OAuth/LAN HTTP, and control-plane walls (<code>wall-tools</code> w/ virtual bash, <code>wall-os</code>, <code>wall-microsandbox</code>).</div>
-            <div class="milestone-foot">
-              <span>Est. 2,100–2,800 LOC</span>
-              <span>Depends on G2, G3</span>
-            </div>
-          </div>
-
-          <div class="milestone-card">
-            <div class="milestone-top">
               <span class="milestone-id">GOAL 5</span>
-              <span class="chip chip-idle">Planned</span>
+              <span class="chip chip-flame">Next</span>
             </div>
             <div class="milestone-title">Campaign Modes &amp; Bundled git-sync</div>
             <div class="milestone-desc">Minimal <code>thermite.yaml</code>, Hill Climb (A/A + A/B), Goal, Research modes, statistical judge, and default-on <code>git-sync</code> (<code>push</code>/<code>pr</code>/<code>tag</code>/<code>none</code>).</div>
@@ -1539,7 +1542,7 @@
     </section>
 
     <!-- =====================================================================
-         SECTION 3: Interactive Goal Handoff Guides (Goal 3 Default, Goal 2, Goal 1)
+         SECTION 3: Interactive Goal Handoff Guides (Goal 4 Default, Goal 3, Goal 2, Goal 1)
          ===================================================================== -->
     <section id="handoff-guide" class="section">
       <div class="wrap">
@@ -1552,9 +1555,13 @@
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
-          <button id="tab-goal-3" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-3" data-goal-tab="goal-3">
-            <span>Goal 3 · Control Backbone &amp; Thin Runner</span>
+          <button id="tab-goal-4" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-4" data-goal-tab="goal-4">
+            <span>Goal 4 · harness-libfx, Providers &amp; Walls</span>
             <span class="tab-meta">Latest</span>
+          </button>
+          <button id="tab-goal-3" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-3" data-goal-tab="goal-3">
+            <span>Goal 3 · Control Backbone &amp; Thin Runner</span>
+            <span class="tab-meta">3,092 LOC</span>
           </button>
           <button id="tab-goal-2" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-2" data-goal-tab="goal-2">
             <span>Goal 2 · Core Engine (packages/core)</span>
@@ -1567,9 +1574,409 @@
         </div>
 
         <!-- ===================================================================
-             TAB PANEL: GOAL 3 (Featured Default)
+             TAB PANEL: GOAL 4 (Featured Default)
              =================================================================== -->
-        <div id="panel-goal-3" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-3">
+        <div id="panel-goal-4" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-4">
+          <div class="panel-stack">
+
+            <!-- 1. Run the Goal 4 Verification & Conformance Suites -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 4 · Step 1 of 4</p>
+                  <h3>Run the Goal 4 Verification &amp; Conformance Suites</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every Goal 4 suite runs in-process on real <code>libfx@0.0.18</code>, real PGlite PostgreSQL 18 DDL, real bare-Git worktrees, and loopback HTTP/SSE servers with zero external daemons required.</p>
+                </div>
+                <span class="quiet-meta mono">29 Goal 4 tests · 111 / 111 workspace</span>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong><code>harness-libfx</code> 10-Dimension Conformance &amp; <code>libfx@0.0.18</code> Pin Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 17 / 17 pass (11 conformance + 6 pin · PGlite fencing · Anthropic shim · SSE usage · guards)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Live libfx@0.0.18 native addon + PGlite crash-resume + scripted HTTP/SSE conformance</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g4-cmd-1">Copy</button>
+                    </div>
+                    <pre><code id="g4-cmd-1">node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>20-Provider Catalog, Pure OAuth &amp; Sealed <code>SecretsStore</code> Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 5 / 5 pass (catalog schema, RFC-8628 device flow, PKCE S256, OpenRouter, Vertex RS256 JWT, PGlite store)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Zero-dep OAuth flows + AES-256-GCM provider secret sealing on PGlite</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g4-cmd-2">Copy</button>
+                    </div>
+                    <pre><code id="g4-cmd-2">node scripts/test.mjs packages/control/tests/providers.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Control-Plane Isolation Walls, Worktrees, SSRF &amp; Virtual Bash Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 7 / 7 pass (jail, worktrees, SSRF, 22-builtin virtual bash, wall-tools, wall-os, wall-microsandbox, -pgid kill)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">All 3 wall tiers + bare-Git worktrees + real egress proxy + real grandchild ESRCH kill</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g4-cmd-3">Copy</button>
+                    </div>
+                    <pre><code id="g4-cmd-3">node scripts/test.mjs packages/control/tests/walls.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">04</span>
+                      <strong>Full Workspace Fast Check Pipeline (Typecheck, Biome, Public, Design, All Tests, UI Build)</strong>
+                    </div>
+                    <span class="expect-note">Expect: &lt; 60s · 0 typecheck/Biome errors · 0 check:public hits · 111 / 111 workspace tests green</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Complete v1 pre-commit verification across all 7 workspace packages</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g4-cmd-4">Copy</button>
+                    </div>
+                    <pre><code id="g4-cmd-4">npm run check -- --all</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 4 · Step 2 of 4</p>
+                  <h3>"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root for direct review against Goal 0 Decisions #5, #6, and the <code>libfx@0.0.18</code> audit.</p>
+                </div>
+                <span class="quiet-meta mono">2,774 LOC (911 harness · 656 providers · 1,207 walls)</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:185px;">Subsystem</th>
+                      <th>Relative Paths &amp; Size</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong><code>harness-libfx</code> Core Loop</strong></td>
+                      <td class="path-cell">
+                        <code>packages/harness-libfx/src/harness.ts</code> (268 LOC)<br>
+                        <code>packages/harness-libfx/src/index.ts</code> (52 LOC)
+                      </td>
+                      <td><code>createLibfxHarnessPlugin</code> driving pinned <code>libfx@0.0.18</code>: native <code>reasoningEfforts</code>, parallel read / serialized write host tools, live mid-turn <code>steer()</code> + idle queue, <code>cancel("abort" | "handoff")</code>, <code>hooks.onEvent</code> TTFT/call-ms + compaction events, NATS <code>LIVE</code> streaming, and <code>LIBFX_GAP_PROFILE</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>PG Journal &amp; Fencing</strong></td>
+                      <td class="path-cell">
+                        <code>packages/harness-libfx/src/pg-persistence.ts</code> (74 LOC)
+                      </td>
+                      <td><code>createPgHarnessPersistence</code> backed by <code>thermite_harness_journal</code> + <code>thermite_harness_checkpoints</code>: transactional compare-and-swap cursor checks raising real <code>FxFencedError</code> on stale writers, idempotency-key dedup, and crash-resume with zero duplicate tool executions.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Anthropic Shim &amp; SSE Usage</strong></td>
+                      <td class="path-cell">
+                        <code>packages/harness-libfx/src/anthropic-shim.ts</code> (233 LOC)<br>
+                        <code>packages/harness-libfx/src/sse-usage.ts</code> (84 LOC)
+                      </td>
+                      <td>Translates OpenAI chat requests/SSE streams to Anthropic <code>/v1/messages</code> with <code>cache_control: { type: "ephemeral" }</code> breakpoints and signed <code>thinking</code> block replay across turns; <code>createSseUsageFetch</code> extracts nested/flat OpenAI, Anthropic, DeepSeek, and OpenRouter cache/reasoning counts preserving <code>null</code> vs <code>0</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Fetch Guards &amp; Tool Cap</strong></td>
+                      <td class="path-cell">
+                        <code>packages/harness-libfx/src/guards.ts</code> (200 LOC)
+                      </td>
+                      <td><code>createLoopbackRouteFetch</code> (authed &amp; keyless non-loopback LAN HTTP), synchronous <code>createTurnGuardController</code> (<code>maxTurns</code>, <code>maxTokens</code>, <code>wallMs</code> with 0 wasted calls), <code>createRetryFetch</code> (<code>Retry-After</code> + <code>provider_wait</code> + fast 401/403 stop), keepalive-aware <code>createStallGuardFetch</code>, and UTF-8-safe 60 KiB <code>capToolOutput</code> with <code>scratchDir</code> overflow file.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>20-Provider Catalog &amp; OAuth</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/providers/providers-registry.json</code> (181 LOC)<br>
+                        <code>packages/control/src/providers/catalog.ts</code> (138 LOC)<br>
+                        <code>packages/control/src/providers/oauth.ts</code> (206 LOC)<br>
+                        <code>packages/control/src/providers/store.ts</code> (128 LOC)<br>
+                        <code>packages/control/src/providers/index.ts</code> (3 LOC)
+                      </td>
+                      <td>Bundled 20-provider registry (<code>sign-in</code>, <code>key</code>, <code>cloud</code>, <code>local</code>, <code>custom</code>), Zod validation + <code>normalizeProviderBaseUrl</code> + <code>/models</code> prober, pure Node-crypto RFC-8628 device flow / RFC-7636 PKCE S256 / OpenRouter key exchange / Google Vertex RS256 JWT, and <code>createProviderStore</code> sealing all credentials in AES-256-GCM <code>SecretsStore</code> while blocking secrets in plaintext <code>headers</code>/<code>config</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Path Jail, <code>-pgid</code> &amp; Worktrees</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/walls/jail.ts</code> (269 LOC)<br>
+                        <code>packages/control/src/walls/worktree.ts</code> (143 LOC)
+                      </td>
+                      <td><code>realpath</code>/<code>lstat</code> symlink-proof <code>jailPath</code> &amp; <code>createJailedFs</code> (case-insensitively blocking <code>.git</code>/<code>.thermite</code>), POSIX detached <code>-pgid</code> <code>SIGTERM</code> to <code>SIGKILL</code> + <code>runOrphanKillProbe</code>, and bare-Git mirror + per-trial detached <code>git worktree</code> manager (<code>createWorktreeManager</code>) enforcing <code>editable_paths</code> with hardened non-hooked <code>git</code> flags.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>SSRF Filter &amp; Virtual Bash</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/walls/ssrf.ts</code> (92 LOC)<br>
+                        <code>packages/control/src/walls/virtual-bash.ts</code> (306 LOC)
+                      </td>
+                      <td><code>assertPublicUrl</code> + <code>createSsrfSafeFetch</code> blocking non-HTTP(S), loopback, RFC-1918, cloud metadata, link-local, ULA, CGNAT, IPv4-mapped/6to4/site-local/discard IPv6, RFC-2544 benchmarking, DNS rebinding, and cross-hop redirects; zero-dep 22-builtin virtual bash strictly over <code>JailedFs</code> with null-prototype env, exit <code>127</code> on host binaries, <code>maxSteps</code>/<code>maxOutputBytes</code> fuel caps, and pluggable <code>VirtualBashAdapter</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>3-Tier Control Walls</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/walls/wall-tools.ts</code> (79 LOC)<br>
+                        <code>packages/control/src/walls/wall-os.ts</code> (202 LOC)<br>
+                        <code>packages/control/src/walls/wall-microsandbox.ts</code> (91 LOC)<br>
+                        <code>packages/control/src/walls/index.ts</code> (25 LOC)
+                      </td>
+                      <td>Tier 1 <code>wall-tools</code> (virtual bash + SSRF fetch, 6-probe active <code>selfTest</code>), Tier 2 <code>wall-os</code> (Linux <code>bwrap</code> minimal <code>--tmpfs /</code> + scoped runtime binds / macOS Seatbelt SBPL + real HTTP/<code>CONNECT</code> allowlist egress proxy + <code>fallbackWall</code> delegation), Tier 3 <code>wall-microsandbox</code> (<code>msb</code>/<code>krunvm</code>/<code>krunkit</code> on Linux KVM / macOS <code>arm64</code> HVF), and strongest-available <code>selectWallPlugin</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>PG 18 Migration <code>008</code></strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/record/migrations.ts</code> (83 LOC total)
+                      </td>
+                      <td>Migration <code>008_harness_and_providers</code> adds <code>thermite_harness_journal</code>, <code>thermite_harness_checkpoints</code>, and <code>thermite_providers</code> — expanding <code>CONTROL_TABLES</code> to 15 idempotent PostgreSQL 18 tables.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 3. Live Hands-On Exploration -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 4 · Step 3 of 4</p>
+                  <h3>Live Hands-On Exploration (Local One-Liners &amp; Dev Portal)</h3>
+                  <p style="font-size:13px;margin-top:4px;">Run <code>wall-tools.selfTest()</code>, a confined virtual bash pipeline, and the 20-provider catalog straight from your checkout, or boot the updated Dev Portal Playground (now seeding 2 catalog providers + live <code>wall-tools</code> self-test on startup).</p>
+                </div>
+                <span class="quiet-meta mono">BASE = <code data-portal-base-display>http://127.0.0.1:8800</code></span>
+              </div>
+
+              <div class="launcher-surface" style="margin-bottom:18px;">
+                <div class="launcher-block">
+                  <div class="panel-header" style="margin-bottom:8px;">
+                    <h4 style="margin:0;font-size:15px;">Updated Dev Portal Playground (<code>npm run dev:portal</code>)</h4>
+                    <span class="quiet-meta">Seeds 20-provider catalog (2 live) + runs <code>wall-tools.selfTest()</code></span>
+                  </div>
+                  <p style="font-size:13px;">
+                    Starting <code>npm run dev:portal</code> now seeds two demo providers (<code>ollama</code> and <code>llamacpp</code>) through <code>createProviderStore(sql, ctl.secrets)</code>, runs <code>wallTools.selfTest()</code> against ephemeral probe paths, and prints live Goal 4 status in the startup banner alongside the Magnesium <code>/docs</code> portal.
+                  </p>
+                  <div class="launcher-actions" style="margin-bottom:0;">
+                    <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Open Live Portal (/docs)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/health" data-portal-path="/v1/health" target="_blank" rel="noopener">Control Health (/v1/health)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/catalog.json" data-portal-path="/v1/catalog.json" target="_blank" rel="noopener">API/MCP Catalog JSON</a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Run <code>wall-tools.selfTest()</code> + Virtual Bash Pipeline + 20-Provider Catalog Locally</strong>
+                    </div>
+                    <span class="expect-note">Expect: wallSelfTestOk: true (6/6 blocked) · virtualBashLines: "2" · hostBinaryExitCode: 127 · catalogCount: 20</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Zero-daemon Node 22 one-liner exercising Goal 4 wall-tools, virtual bash &amp; catalog</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g4-live-1">Copy</button>
+                    </div>
+                    <pre><code id="g4-live-1">node --experimental-strip-types --disable-warning=ExperimentalWarning -e '
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createWallToolsPlugin, loadProviderCatalog } from "@thermite/control";
+
+const dir = await mkdtemp(join(tmpdir(), "thermite-g4-demo-"));
+try {
+  await mkdir(join(dir, "state"), { recursive: true });
+  await mkdir(join(dir, "sibling"), { recursive: true });
+  await writeFile(join(dir, "secret.txt"), "sentinel\n");
+  const wall = createWallToolsPlugin();
+  const report = await wall.selfTest({
+    secretFile: join(dir, "secret.txt"),
+    stateDir: join(dir, "state"),
+    siblingDir: join(dir, "sibling"),
+    blockedTcp: [{ host: "127.0.0.1", port: 8800 }],
+  });
+  const zone = await wall.createZone({
+    runId: "demo",
+    laneId: "l1",
+    workspaceDir: join(dir, "ws"),
+    scratchDir: join(dir, "scratch"),
+    limits: { memoryMb: 256, diskMb: 64, timeoutMs: 5000 },
+  });
+  await zone.writeFile("metrics.txt", "matmul 14.2\nconv 9.1\nmatmul 15.8\n");
+  const pipe = await zone.exec(["sh", "-c", "grep matmul metrics.txt | sort -r | wc -l"]);
+  const blocked = await zone.exec(["uname", "-a"]);
+  await zone.destroy();
+  const catalog = loadProviderCatalog();
+  console.log(JSON.stringify({
+    wallSelfTestOk: report.ok,
+    probes: report.probes,
+    virtualBashLines: pipe.stdout.trim(),
+    hostBinaryExitCode: blocked.exitCode,
+    catalogCount: catalog.length,
+    catalogGroups: [...new Set(catalog.map((p) => p.group))],
+  }, null, 2));
+} finally {
+  await rm(dir, { recursive: true, force: true });
+}
+'</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Inspect Provider Catalog Breakdown &amp; SSRF Protection</strong>
+                    </div>
+                    <span class="expect-note">Expect: 20 providers listed by group + loopback SSRF rejected with FORBIDDEN</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">List all 20 bundled providers and prove assertPublicUrl blocks loopback targets</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g4-live-2">Copy</button>
+                    </div>
+                    <pre><code id="g4-live-2">node --experimental-strip-types --disable-warning=ExperimentalWarning -e '
+import { assertPublicUrl, loadProviderCatalog } from "@thermite/control";
+
+const catalog = loadProviderCatalog();
+console.log(`Catalog (${catalog.length} providers):`);
+for (const p of catalog) {
+  console.log(`  - ${p.id.padEnd(15)} [${p.group.padEnd(7)}] auth=${p.authKind.padEnd(15)} shape=${p.apiShape}`);
+}
+try {
+  await assertPublicUrl("http://127.0.0.1:8800/v1/health");
+} catch (err) {
+  console.log(`SSRF guard blocked loopback: ${err.code} — ${err.message}`);
+}
+'</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Boot Dev Portal Playground &amp; Probe Live Control Endpoints</strong>
+                    </div>
+                    <span class="expect-note">Expect: startup banner reports 20 providers (2 seeded) + wall-tools self-test passed; /v1/health 200</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Launch dev:portal (local or Tailscale/LAN) and verify live Control health</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g4-live-3">Copy</button>
+                    </div>
+                    <pre><code id="g4-live-3" data-tpl='# Terminal 1 — boot playground with seeded providers + wall-tools self-test
+npm run dev:portal
+
+# Terminal 2 — verify live Control endpoints against ${BASE}
+curl -sS "${BASE}/v1/health" && echo
+curl -sS "${BASE}/v1/catalog.json" | node -e "const c=JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;));console.log({actions:c.actions.length})"'></code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. Goal 4 Verification Scorecard -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 4 · Step 4 of 4</p>
+                  <h3>Goal 4 Verification Scorecard &amp; Honest Test Boundaries</h3>
+                </div>
+                <span class="quiet-meta mono">2,774 raw LOC · Within 2,100–2,800 Budget · 9 Audit Fixes</span>
+              </div>
+
+              <div class="kpi-strip">
+                <div class="kpi-cell">
+                  <div class="kpi-label">Goal 4 Source Footprint</div>
+                  <div class="kpi-val num">2,774 LOC</div>
+                  <div class="kpi-sub"><code>2,593</code> TS + <code>181</code> JSON (<code>911</code> harness · <code>656</code> providers · <code>1,207</code> walls)</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Workspace Tests</div>
+                  <div class="kpi-val is-good num">111 / 111</div>
+                  <div class="kpi-sub"><code>29</code> Goal 4 (<code>11</code> conf · <code>6</code> pin · <code>5</code> providers · <code>7</code> walls) · <code>0</code> skipped</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Providers &amp; Walls</div>
+                  <div class="kpi-val num">20 / 3 Tiers</div>
+                  <div class="kpi-sub"><code>20</code> bundled providers · <code>wall-tools</code>, <code>wall-os</code>, <code>wall-microsandbox</code></div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">PG 18 Schema &amp; Audit</div>
+                  <div class="kpi-val num">15 Tables · 9 Fixes</div>
+                  <div class="kpi-sub">Migration <code>008_harness_and_providers</code> · 9 audit bugs fixed + tested</div>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Verified For Real (In-Process, PGlite &amp; Loopback)</h4>
+                  <ul class="clean-list">
+                    <li><strong><code>harness-libfx</code> 10-Dimension Conformance:</strong> Real pinned <code>libfx@0.0.18</code> native addon, parallel read vs serialized write tools, 60 KiB UTF-8 overflow capping to <code>scratchDir</code>, live <code>steer()</code>, <code>cancel("handoff")</code> + real PGlite crash-resume (0 duplicate tools) and real <code>FxFencedError</code> fencing, Anthropic Messages caching + thinking signature replay, LAN HTTP, <code>Retry-After</code>/<code>stallMs</code>, and zero-waste turn/token/wall limits.</li>
+                    <li><strong>20-Provider Catalog, Pure OAuth &amp; Sealed Store:</strong> Schema-validated 20-provider registry, pure RFC-8628 <code>pending</code> -&gt; <code>slow_down</code> -&gt; token exchange, RFC-7636 PKCE S256, OpenRouter exchange, real ephemeral RSA keypair signing for Vertex RS256 JWTs, and real PGlite + AES-256-GCM <code>SecretsStore</code> with zero plaintext credential leakage.</li>
+                    <li><strong>All 3 Walls, Worktrees, SSRF &amp; Real <code>-pgid</code> Kill:</strong> Real bare-Git mirror + detached <code>git worktree</code> enforcing <code>editable_paths</code> and rejecting <code>.git</code>/<code>.thermite</code>/symlinks, SSRF blocking private/loopback/metadata/IPv6-mapped/DNS-rebinding/redirects, 22-builtin virtual bash + fuel limits, active 6-probe <code>wall-tools.selfTest()</code>, real HTTP/<code>CONNECT</code> egress allowlist proxy, and real child + grandchild <code>-pgid</code> <code>ESRCH</code> orphan kill.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Honest Host &amp; CI Container Boundaries</h4>
+                  <ul class="clean-list">
+                    <li><strong>Linux <code>bwrap</code> &amp; macOS Seatbelt Execution:</strong> In containers without unprivileged user namespaces (<code>EPERM</code>) or missing host <code>bwrap</code>/<code>sandbox-exec</code> binaries, <code>wall-os</code> cleanly delegates to <code>fallbackWall</code> or reports fail-closed skipped probes; full kernel-enforced OS sandboxing runs on host machines with userns / macOS Seatbelt enabled.</li>
+                    <li><strong>Hardware MicroVM Hypervisors (KVM / Apple Silicon HVF):</strong> <code>wall-microsandbox</code> probes <code>/dev/kvm</code> R/W (Linux) or <code>darwin/arm64</code> HVF (macOS) plus <code>msb</code>/<code>krunvm</code>/<code>krunkit</code> and fails closed cleanly when absent in CI containers; real guest boot runs on KVM Linux or Apple Silicon hosts.</li>
+                    <li><strong>Live External Provider APIs:</strong> OAuth flows, Anthropic prompt-caching translation, and model probes ran against deterministic loopback HTTP/SSE servers; live third-party credentials await owner testing during hands-on evaluation.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 9 security &amp; correctness findings caught &amp; fixed during Goal 4 independent verification</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><code>control/src/walls/jail.ts</code> &amp; <code>worktree.ts</code>: blocked <code>.git</code> and <code>.thermite</code> segments case-insensitively in <code>jailPath()</code> and <code>worktree.ts</code>, validated the <code>.git</code> worktree pointer before calling <code>git</code>, and passed <code>core.fsmonitor=false</code>, <code>core.hooksPath=/dev/null</code>, <code>core.sshCommand=false</code>, <code>protocol.ext.allow=never</code>, and <code>--no-ext-diff --no-textconv</code> to eliminate host <code>fsmonitor</code> execution from tampered worktrees.</li>
+                  <li><code>control/src/walls/wall-os.ts</code> &amp; <code>jail.ts</code>: replaced Linux <code>bwrap</code> <code>--ro-bind / /</code> with <code>--tmpfs /</code> + scoped minimal runtime <code>--ro-bind-try</code> directories + <code>--unshare-user-try</code>, extracted caller-supplied <code>spec.proxySocketOrUrl</code> ports for macOS Seatbelt, and canonicalized <code>scratchDir</code> via <code>fs.realpath()</code>.</li>
+                  <li><code>harness-libfx/src/guards.ts</code>: kept <code>init.signal</code> linked across <code>createStallGuardFetch</code> SSE body reads until <code>watch()</code> finishes in <code>finally</code> and wired aborts directly to <code>cancelRead()</code> so mid-stream cancellation stops immediately instead of waiting for <code>stallMs</code>.</li>
+                  <li><code>harness-libfx/src/harness.ts</code>: added a <code>cancel()</code> hook on <code>runTurn()</code>'s <code>ReadableStream</code> (<code>open = false; st.turn?.cancel();</code>) to prevent unhandled <code>ERR_INVALID_STATE</code> errors when a consumer breaks out of <code>for await</code> early.</li>
+                  <li><code>harness-libfx/src/sse-usage.ts</code>: narrowed <code>try/catch</code> to <code>JSON.parse(raw)</code> only so exceptions thrown by <code>onJson</code>/<code>onUsage</code> callbacks propagate cleanly instead of being silently swallowed.</li>
+                  <li><code>harness-libfx/src/anthropic-shim.ts</code>: handled mid-stream Anthropic SSE <code>event: error</code> frames by erroring the transform stream (<code>ctrlRef.error(...)</code>) and halting subsequent chunk emissions instead of completing silently with empty output.</li>
+                  <li><code>control/src/providers/oauth.ts</code>: added the missing <code>OAUTH_PRESETS.grok</code> device-flow preset matching <code>providers-registry.json</code> and added regression assertions checking every catalog <code>oauth.preset</code> entry resolves.</li>
+                  <li><code>control/src/walls/ssrf.ts</code>: blocked additional reserved IPv6/IANA ranges (RFC 2765 translated IPv4, 6to4 <code>2002::/16</code>, site-local <code>fec0::/10</code>, discard <code>100::/64</code>, RFC 2544 benchmarking) and cancelled redirect response bodies before following hops.</li>
+                  <li><code>control/src/walls/virtual-bash.ts</code>: backed <code>env</code> with a null-prototype map (<code>Object.create(null)</code>) so expansions like <code>$toString</code>, <code>$constructor</code>, and <code>$__proto__</code> resolve to empty strings instead of <code>Object.prototype</code> properties.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 3
+             =================================================================== -->
+        <div id="panel-goal-3" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-3" hidden>
           <div class="panel-stack">
 
             <!-- 1. Live API & MCP Portal Launcher + Magnesium Design System Gallery -->
@@ -2347,7 +2754,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       <div class="footer-inner">
         <div>
           <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
-          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–3 verified.</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–4 verified.</div>
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture</a>
@@ -2468,10 +2875,10 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
          ===================================================================== */
       const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
       const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
-      const goalIds = ["goal-3", "goal-2", "goal-1"];
+      const goalIds = ["goal-4", "goal-3", "goal-2", "goal-1"];
 
       function selectGoal(goalId, scrollToGuide) {
-        const id = goalIds.includes(goalId) ? goalId : "goal-3";
+        const id = goalIds.includes(goalId) ? goalId : "goal-4";
         tabBtns.forEach((btn) => {
           const active = btn.dataset.goalTab === id;
           btn.setAttribute("aria-selected", String(active));
@@ -2516,7 +2923,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       const initialHash = window.location.hash.replace(/^#/, "");
-      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-3", false);
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-4", false);
 
       /* =====================================================================
          4. Dynamic Origin Helper (Portal :8800 & Magnesium Gallery :5174)

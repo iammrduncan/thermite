@@ -1,0 +1,143 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { ThermiteError } from "@thermite/core/errors";
+import { isInsideRoot } from "./jail.ts";
+
+const execFileP = promisify(execFile);
+const ID_RE = /^[a-zA-Z0-9._-]+$/;
+type R<T> = Readonly<T>;
+type C1 = { editablePaths: readonly string[]; message: string };
+export type WorktreeManagerOptions = R<{ mirrorsDir: string; worktreesDir: string }>;
+export type TrialWorktreeRequest = R<{ repoId: string; trialId: string; ref?: string }>;
+export type WorktreeDiffResult = R<{ changedFiles: string[]; patch: string; commitRef?: string }>;
+export type CommitTrialOptions = R<C1 & { author?: R<{ name: string; email: string }> }>;
+export type WorktreeManager = ReturnType<typeof createWorktreeManager>;
+export type TrialWorktree = Awaited<ReturnType<WorktreeManager["createTrialWorktree"]>>;
+const valE = (m: string, d?: unknown) => new ThermiteError("VALIDATION_ERROR", m, d);
+const checkId = (v: string, l: string) => {
+  if (!ID_RE.test(v) || v.includes("..") || v === ".") throw valE(`Invalid ${l}: ${v}`);
+};
+const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand=false"];
+const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
+const git = async (args: readonly string[], cwd?: string, env?: R<Record<string, string>>) => {
+  const e = { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env };
+  const o = { cwd, timeout: 60_000, maxBuffer: 32 * 1024 * 1024, env: e };
+  const onE = (err: unknown) => {
+    const se = err instanceof Error && "stderr" in err ? String(err.stderr) : "";
+    throw new ThermiteError("INTERNAL", `git ${args[0] ?? ""} failed: ${se.trim() || String(err)}`);
+  };
+  return (await execFileP("git", [...GSAFE, ...args], o).catch(onE)).stdout;
+};
+const normP = (p: string) => p.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+const BAD_SEG = new Set(["", ".", "..", ".git", ".thermite"]);
+export function matchesEditablePaths(relPath: string, editablePaths: readonly string[]): boolean {
+  const n = relPath && !relPath.includes("\0") ? normP(relPath) : "";
+  if (!n || n.startsWith("/") || n.split("/").some((s) => BAD_SEG.has(s.toLowerCase())))
+    return false;
+  return editablePaths.some((pat) => {
+    const p = normP(pat);
+    if (!p) return false;
+    const a = p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\//g, "\0D");
+    const b = a.replace(/\*\*/g, "\0A").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]");
+    const rx = b.replaceAll("\0D", "(?:.*/)?").replaceAll("\0A", ".*");
+    return new RegExp(/[*?]/.test(p) ? `^${rx}$` : `^${rx}(?:/.*)?$`).test(n);
+  });
+}
+export async function validateAndDiffWorktree(wtDir: string, editable: readonly string[]) {
+  const root = await fs.realpath(wtDir);
+  const gp = path.join(root, ".git");
+  const gst = await fs.lstat(gp).catch(() => null);
+  if (!gst?.isFile()) throw valE("Tampered or missing worktree .git pointer");
+  const gm = /^gitdir: ([^\r\n\0]+)$/.exec((await fs.readFile(gp, "utf8")).trim());
+  const gd = gm?.[1] && path.isAbsolute(gm[1]) ? await fs.realpath(gm[1]).catch(() => "") : "";
+  const cd = gd ? await fs.stat(path.join(gd, "commondir")).catch(() => null) : null;
+  if (!gd || isInsideRoot(root, gd) || !cd?.isFile()) throw valE("Tampered worktree .git pointer");
+  const es = (await git(["status", "--porcelain=v1", "-z", "-uall"], root)).split("\0");
+  const files = new Set<string>();
+  for (let i = 0; i < es.length; i += 1) {
+    const e = es[i] ?? "";
+    if (e.length < 4) continue;
+    files.add(e.slice(3).replace(/\/+$/, ""));
+    if (/[RC]/.test(e.slice(0, 2))) files.add((es[++i] ?? "").replace(/\/+$/, ""));
+  }
+  const changedFiles = [...files].filter(Boolean).sort();
+  const bad = changedFiles.filter((rel) => !matchesEditablePaths(rel, editable));
+  for (const rel of changedFiles) {
+    let cur = root;
+    for (const seg of rel.split("/").filter(Boolean)) {
+      cur = path.join(cur, seg);
+      const st = await fs.lstat(cur).catch(() => null);
+      if (!st) break;
+      if (!st.isSymbolicLink()) continue;
+      const raw = await fs.readlink(cur);
+      cur = await fs.realpath(cur).catch(() => path.resolve(path.dirname(cur), raw));
+      if (!isInsideRoot(root, cur)) throw valE(`Symlink escapes worktree: ${rel}`);
+      const tRel = path.relative(root, cur).replaceAll(path.sep, "/");
+      if (tRel && !matchesEditablePaths(tRel, editable))
+        throw valE(`Symlink targets disallowed path: ${rel}`);
+    }
+  }
+  if (bad.length) throw valE(`Disallowed editable path(s): ${bad.join(", ")}`, { violations: bad });
+  if (!changedFiles.length) return { changedFiles: [], patch: "" };
+  const idx = path.join(os.tmpdir(), `thermite-idx-${randomBytes(6).toString("hex")}`);
+  try {
+    const env = { GIT_INDEX_FILE: idx };
+    await git(["read-tree", "HEAD"], root, env);
+    await git(["add", "-A", "--", ...changedFiles], root, env);
+    const dArgs = ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "HEAD"];
+    return { changedFiles, patch: await git(dArgs, root, env) };
+  } finally {
+    await fs.rm(idx, { force: true });
+  }
+}
+export async function commitTrialChanges(wtDir: string, opts: CommitTrialOptions) {
+  const diff = await validateAndDiffWorktree(wtDir, opts.editablePaths);
+  if (!diff.changedFiles.length) throw valE("No changes to commit");
+  const root = await fs.realpath(wtDir);
+  await git(["add", "-A", "--", ...diff.changedFiles], root);
+  const [n, m] = [opts.author?.name ?? "Thermite", opts.author?.email ?? "thermite@local"];
+  const a = { GIT_AUTHOR_NAME: n, GIT_AUTHOR_EMAIL: m };
+  const c = { GIT_COMMITTER_NAME: n, GIT_COMMITTER_EMAIL: m };
+  await git(["commit", "-m", opts.message], root, { ...a, ...c });
+  return { commitRef: (await git(["rev-parse", "HEAD"], root)).trim(), ...diff };
+}
+export function createWorktreeManager(opts: WorktreeManagerOptions) {
+  const [mDir, wDir] = [path.resolve(opts.mirrorsDir), path.resolve(opts.worktreesDir)];
+  const gDir = (m: string, ...a: string[]) => git(["--git-dir", m, ...a]);
+  const refs = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
+  return {
+    async ensureBareMirror(repoId: string, src: string) {
+      checkId(repoId, "repoId");
+      if (!src || src.startsWith("-")) throw valE("Invalid git source");
+      await fs.mkdir(mDir, { recursive: true });
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      if ((await fs.stat(path.join(mirrorDir, "HEAD")).catch(() => null))?.isFile()) {
+        await gDir(mirrorDir, "remote", "set-url", "origin", "--", src);
+        await gDir(mirrorDir, "fetch", "--prune", "origin", ...refs);
+      } else await git(["clone", "--bare", "--", src, mirrorDir]);
+      return { repoId, mirrorDir };
+    },
+    async createTrialWorktree(req: TrialWorktreeRequest) {
+      checkId(req.repoId, "repoId");
+      checkId(req.trialId, "trialId");
+      const ref = req.ref ?? "HEAD";
+      if (!ref || ref.startsWith("-") || ref.includes("\0")) throw valE(`Invalid git ref: ${ref}`);
+      await fs.mkdir(wDir, { recursive: true });
+      const [m, wt] = [path.resolve(mDir, `${req.repoId}.git`), path.resolve(wDir, req.trialId)];
+      if (!isInsideRoot(wDir, wt)) throw valE("Worktree escapes worktreesDir");
+      await gDir(m, "worktree", "add", "--detach", wt, ref);
+      const baseCommit = (await git(["rev-parse", "HEAD"], wt)).trim();
+      const destroy = async () => {
+        await gDir(m, "worktree", "remove", "--force", wt).catch(() => undefined);
+        await gDir(m, "worktree", "prune").catch(() => undefined);
+        await fs.rm(wt, { recursive: true, force: true });
+      };
+      return { worktreeDir: wt, baseCommit, destroy };
+    },
+  };
+}

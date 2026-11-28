@@ -1,0 +1,84 @@
+import type { FxFetch } from "libfx";
+
+type N = number | null;
+type Obj = Record<string, unknown>;
+type U1 = { tokensIn: N; tokensOut: N; cachedIn: N };
+export type ScannedSseUsage = Readonly<U1 & { cacheWriteIn: N; reasoning: N }>;
+type OnUsage = (u: ScannedSseUsage) => void;
+const obj = (v: unknown): Obj | null =>
+  v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null;
+const num = (v: unknown): N => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const pick = (...vs: unknown[]): N => vs.find((v): v is number => num(v) !== null) ?? null;
+export function feedSseLines(onJson: (parsed: Obj) => void) {
+  const dec = new TextDecoder();
+  let buf = "";
+  const parse = (line: string) => {
+    const raw = line.startsWith("data:") ? line.slice(5).trim() : "";
+    if (!raw || raw === "[DONE]") return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return; // Skip malformed/non-JSON SSE data frames.
+    }
+    const p = obj(parsed);
+    if (p) onJson(p);
+  };
+  return {
+    push(chunk: Uint8Array) {
+      const lines = (buf + dec.decode(chunk, { stream: true })).split(/\r?\n/);
+      buf = lines.pop() ?? "";
+      for (const l of lines) parse(l);
+    },
+    flush: () => parse(buf + dec.decode()),
+  };
+}
+
+export function extractUsageObject(u: Obj): ScannedSseUsage {
+  const [pd, cd] = [obj(u.prompt_tokens_details), obj(u.completion_tokens_details)];
+  const [id, od] = [obj(u.input_tokens_details), obj(u.output_tokens_details)];
+  const [hit, miss] = [num(u.prompt_cache_hit_tokens), num(u.prompt_cache_miss_tokens)];
+  const [aR, aW] = [num(u.cache_read_input_tokens), num(u.cache_creation_input_tokens)];
+  const [inp, ds] = [num(u.input_tokens), hit !== null && miss !== null ? hit + miss : null];
+  const cachedIn = pick(pd?.cached_tokens, id?.cached_tokens, hit, aR, u.cache_read_tokens);
+  const w1 = pick(pd?.cache_write_tokens, pd?.cache_creation_tokens, id?.cache_write_tokens);
+  const w2 = pick(id?.cache_creation_tokens, aW, u.cache_write_tokens, u.cache_creation_tokens);
+  const tokensIn = num(u.prompt_tokens) ?? (inp !== null ? inp + (aR ?? 0) + (aW ?? 0) : ds);
+  const tokensOut = pick(u.completion_tokens, u.output_tokens);
+  const reasoning = pick(cd?.reasoning_tokens, od?.reasoning_tokens, u.reasoning_tokens);
+  const c = { cachedIn: cachedIn ?? num(u.cached_tokens), cacheWriteIn: w1 ?? w2, reasoning };
+  return { tokensIn, tokensOut, ...c };
+}
+
+function mergeUsage(c: ScannedSseUsage | null, n: ScannedSseUsage): ScannedSseUsage {
+  if (!c) return n;
+  const a = { tokensIn: n.tokensIn ?? c.tokensIn, tokensOut: n.tokensOut ?? c.tokensOut };
+  const b = { cachedIn: n.cachedIn ?? c.cachedIn, cacheWriteIn: n.cacheWriteIn ?? c.cacheWriteIn };
+  return { ...a, ...b, reasoning: n.reasoning ?? c.reasoning };
+}
+
+export function createSseUsageFetch(inner: FxFetch, onUsage: OnUsage): FxFetch {
+  return async (input, init) => {
+    const res = await inner(input, init);
+    const ct = res.headers.get("content-type") ?? "";
+    if (!res.ok || !res.body || !/text\/event-stream/i.test(ct)) return res;
+    let cur: ScannedSseUsage | null = null;
+    const sse = feedSseLines((p) => {
+      const u = obj(p.usage) ?? obj(obj(p.message)?.usage);
+      if (!u) return;
+      cur = mergeUsage(cur, extractUsageObject(u));
+      onUsage(cur);
+    });
+    const tee = new TransformStream<Uint8Array, Uint8Array>({
+      transform: (c, ctrl) => {
+        ctrl.enqueue(c);
+        sse.push(c);
+      },
+      flush: () => {
+        sse.flush();
+        if (cur) onUsage(cur);
+      },
+    });
+    return new Response(res.body.pipeThrough(tee), { status: res.status, headers: res.headers });
+  };
+}

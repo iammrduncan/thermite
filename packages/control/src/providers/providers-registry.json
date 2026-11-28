@@ -1,0 +1,181 @@
+{
+  "version": 1,
+  "providers": [
+    {
+      "id": "vercel",
+      "name": "Vercel AI Gateway",
+      "about": "Unified gateway across frontier models with caching and metering",
+      "group": "sign-in",
+      "authKind": "gateway",
+      "apiShape": "gateway",
+      "baseUrl": "https://ai-gateway.vercel.sh/v1",
+      "defaultModels": ["anthropic/claude-sonnet-4-5", "openai/gpt-5"],
+      "oauth": { "flow": "device", "preset": "vercel" }
+    },
+    {
+      "id": "openai-chatgpt",
+      "name": "ChatGPT Plan",
+      "about": "ChatGPT subscription sign-in via device code",
+      "group": "sign-in",
+      "authKind": "chatgpt_plan",
+      "apiShape": "plan",
+      "baseUrl": "https://chatgpt.com/backend-api/codex",
+      "defaultModels": ["gpt-5-codex", "o3"],
+      "oauth": { "flow": "device", "preset": "openai-chatgpt" }
+    },
+    {
+      "id": "grok",
+      "name": "Grok Plan",
+      "about": "Grok subscription sign-in via device code",
+      "group": "sign-in",
+      "authKind": "grok_plan",
+      "apiShape": "plan",
+      "baseUrl": "https://cli-chat-proxy.grok.com/v1",
+      "defaultModels": ["grok-3"],
+      "oauth": { "flow": "device", "preset": "grok" }
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "about": "Multi-provider router with API key or PKCE sign-in",
+      "group": "key",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "defaultModels": ["anthropic/claude-sonnet-4-5", "openai/gpt-5"],
+      "oauth": { "flow": "openrouter_pkce", "preset": "openrouter" }
+    },
+    {
+      "id": "huggingface",
+      "name": "Hugging Face",
+      "about": "Inference Providers router with token or PKCE sign-in",
+      "group": "key",
+      "baseUrl": "https://router.huggingface.co/v1",
+      "defaultModels": ["Qwen/Qwen3-Coder-480B-A35B-Instruct"],
+      "oauth": { "flow": "pkce", "preset": "huggingface" }
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "about": "Direct Claude Messages API with prompt caching",
+      "group": "key",
+      "apiShape": "anthropic_messages",
+      "baseUrl": "https://api.anthropic.com",
+      "defaultModels": ["claude-sonnet-4-5", "claude-opus-4-1"]
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "about": "Direct OpenAI API for GPT and reasoning models",
+      "group": "key",
+      "baseUrl": "https://api.openai.com/v1",
+      "defaultModels": ["gpt-5", "o3"]
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "about": "DeepSeek Chat and Reasoner API",
+      "group": "key",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "defaultModels": ["deepseek-chat", "deepseek-reasoner"]
+    },
+    {
+      "id": "google",
+      "name": "Google Gemini",
+      "about": "Gemini OpenAI-compatible API",
+      "group": "key",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "defaultModels": ["gemini-2.5-pro", "gemini-2.5-flash"]
+    },
+    {
+      "id": "xai",
+      "name": "xAI",
+      "about": "Grok API key endpoint",
+      "group": "key",
+      "baseUrl": "https://api.x.ai/v1",
+      "defaultModels": ["grok-3", "grok-3-mini"]
+    },
+    {
+      "id": "mistral",
+      "name": "Mistral",
+      "about": "Mistral Large and Codestral API",
+      "group": "key",
+      "baseUrl": "https://api.mistral.ai/v1",
+      "defaultModels": ["mistral-large-latest", "codestral-latest"]
+    },
+    {
+      "id": "groq",
+      "name": "Groq",
+      "about": "Fast open-weights inference API",
+      "group": "key",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "defaultModels": ["llama-3.3-70b-versatile"]
+    },
+    {
+      "id": "fireworks",
+      "name": "Fireworks AI",
+      "about": "Serverless and dedicated open-weights inference",
+      "group": "key",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "defaultModels": ["accounts/fireworks/models/deepseek-r1"]
+    },
+    {
+      "id": "together",
+      "name": "Together AI",
+      "about": "Open-weights inference endpoints",
+      "group": "key",
+      "baseUrl": "https://api.together.xyz/v1",
+      "defaultModels": ["meta-llama/Llama-3.3-70B-Instruct-Turbo"]
+    },
+    {
+      "id": "vertex",
+      "name": "Google Vertex AI",
+      "about": "GCP Vertex AI authenticated with a service account JSON key",
+      "group": "cloud",
+      "models": "typed",
+      "fields": [
+        { "name": "projectId", "label": "Project ID" },
+        { "name": "location", "label": "Location", "default": "us-central1" }
+      ],
+      "defaultModels": ["google/gemini-2.5-pro"]
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama",
+      "about": "Local or LAN Ollama OpenAI-compatible server",
+      "group": "local",
+      "keyless": true,
+      "baseUrl": "http://127.0.0.1:11434/v1"
+    },
+    {
+      "id": "lmstudio",
+      "name": "LM Studio",
+      "about": "Local or LAN LM Studio server",
+      "group": "local",
+      "keyless": true,
+      "baseUrl": "http://127.0.0.1:1234/v1"
+    },
+    {
+      "id": "vllm",
+      "name": "vLLM",
+      "about": "Local or LAN vLLM inference server",
+      "group": "local",
+      "keyless": true,
+      "baseUrl": "http://127.0.0.1:8000/v1"
+    },
+    {
+      "id": "llamacpp",
+      "name": "llama.cpp",
+      "about": "Local or LAN llama-server OpenAI-compatible endpoint",
+      "group": "local",
+      "keyless": true,
+      "baseUrl": "http://127.0.0.1:8080/v1"
+    },
+    {
+      "id": "local-openai",
+      "name": "Custom OpenAI-compatible",
+      "about": "Any HTTPS or LAN HTTP OpenAI-compatible inference server",
+      "group": "custom",
+      "keyless": true,
+      "hint": "Example: http://192.0.2.10:8080/v1 or https://llm.example.com/v1"
+    }
+  ]
+}
