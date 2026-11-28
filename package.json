@@ -22,6 +22,7 @@
     "design:build": "npm --workspace=@iammrduncan/magnesium run build",
     "ui:dev": "npm --workspace=@thermite/ui run dev",
     "build:ui": "npm --workspace=@thermite/ui run build",
+    "dev:portal": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/dev-portal.mjs",
     "check": "node scripts/check.mjs"
   },
   "devDependencies": {

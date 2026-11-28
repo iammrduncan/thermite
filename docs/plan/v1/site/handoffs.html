@@ -1,0 +1,2393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#171412" media="(prefers-color-scheme: dark)">
+  <title>Thermite v1 — Goal Handoffs Hub</title>
+  <style>
+    /* =========================================================================
+       Thermite v1 Goal Handoffs Hub — @iammrduncan/magnesium Warm-Grey + Flame
+       Zero CDN, offline-ready, matches docs/plan/v1/site/index.html 1:1
+       ========================================================================= */
+    :root {
+      color-scheme: light;
+      --bg: #ffffff;
+      --bg-paper: #faf9f7;
+      --surface-muted: #f3f1ee;
+      --ink: #1c1917;
+      --soft: #44403c;
+      --quiet: #6f6862;
+      --line: #e7e5e4;
+      --edge: #d6d3d1;
+      --grid: #efedea;
+
+      --primary: #c2410c;
+      --primary-fg: #ffffff;
+      --flame: #c2410c;
+      --flame-tint: #fff3ec;
+      --ember: #f2542d;
+      --ember-light: #ff8a3d;
+      --ring: #c2410c;
+
+      --good: #15803d;
+      --good-tint: #eefaf2;
+      --working: #1d4ed8;
+      --working-tint: #e8effe;
+      --needs: #b45309;
+      --needs-tint: #fdf3e2;
+      --needs-card: #fffaf0;
+      --needs-edge: #f1dcae;
+      --wrong: #b91c1c;
+      --wrong-tint: #fdecec;
+      --wrong-edge: #f3caca;
+      --idle: #57534e;
+      --idle-tint: #f1efec;
+      --idle-bar: #c9c4bf;
+
+      --toast: #1c1917;
+      --toast-fg: #ffffff;
+
+      --shadow-btn: 0 1px 0 rgb(0 0 0 / 0.08);
+      --shadow-lift: 0 8px 24px rgb(28 25 23 / 0.08);
+
+      --r-sm: 4px;
+      --r-ctrl: 8px;
+      --r-card: 16px;
+      --r-chip: 999px;
+
+      --font-sans: "Geist Variable", "Geist", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --max-w: 1240px;
+      --header-h: 60px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --bg: #211d1a;
+        --bg-paper: #171412;
+        --surface-muted: #2e2925;
+        --ink: #fafaf9;
+        --soft: #d6d3d1;
+        --quiet: #a8a29e;
+        --line: #34302c;
+        --edge: #4a4541;
+        --grid: #34302c;
+
+        --primary: #c2410c;
+        --primary-fg: #ffffff;
+        --flame: #fb923c;
+        --flame-tint: #3a1d10;
+        --ring: #fb923c;
+
+        --good: #4ade80;
+        --good-tint: #12281a;
+        --working: #60a5fa;
+        --working-tint: #16223b;
+        --needs: #fbbf24;
+        --needs-tint: #2e2110;
+        --needs-card: #2a1f0e;
+        --needs-edge: #4d3c18;
+        --wrong: #f87171;
+        --wrong-tint: #2f1717;
+        --wrong-edge: #4d2424;
+        --idle: #a8a29e;
+        --idle-tint: #2e2925;
+        --idle-bar: #57534e;
+
+        --toast: #fafaf9;
+        --toast-fg: #1c1917;
+        --shadow-btn: 0 1px 0 rgb(0 0 0 / 0.35);
+        --shadow-lift: 0 12px 32px rgb(0 0 0 / 0.32);
+      }
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #211d1a;
+      --bg-paper: #171412;
+      --surface-muted: #2e2925;
+      --ink: #fafaf9;
+      --soft: #d6d3d1;
+      --quiet: #a8a29e;
+      --line: #34302c;
+      --edge: #4a4541;
+      --grid: #34302c;
+
+      --primary: #c2410c;
+      --primary-fg: #ffffff;
+      --flame: #fb923c;
+      --flame-tint: #3a1d10;
+      --ring: #fb923c;
+
+      --good: #4ade80;
+      --good-tint: #12281a;
+      --working: #60a5fa;
+      --working-tint: #16223b;
+      --needs: #fbbf24;
+      --needs-tint: #2e2110;
+      --needs-card: #2a1f0e;
+      --needs-edge: #4d3c18;
+      --wrong: #f87171;
+      --wrong-tint: #2f1717;
+      --wrong-edge: #4d2424;
+      --idle: #a8a29e;
+      --idle-tint: #2e2925;
+      --idle-bar: #57534e;
+
+      --toast: #fafaf9;
+      --toast-fg: #1c1917;
+      --shadow-btn: 0 1px 0 rgb(0 0 0 / 0.35);
+      --shadow-lift: 0 12px 32px rgb(0 0 0 / 0.32);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      scroll-behavior: smooth;
+      scroll-padding-top: calc(var(--header-h) + 20px);
+      -webkit-text-size-adjust: 100%;
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      overflow-x: clip;
+    }
+
+    a {
+      color: var(--flame);
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+    :focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    code {
+      font-size: 0.9em;
+      background: var(--surface-muted);
+      color: var(--ink);
+      padding: 1px 5px;
+      border-radius: var(--r-sm);
+      border: 1px solid var(--line);
+      overflow-wrap: anywhere;
+    }
+    pre {
+      margin: 0;
+      padding: 13px 15px;
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      font-size: 12.25px;
+      line-height: 1.55;
+      color: var(--ink);
+      max-width: 100%;
+    }
+    pre code {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font-size: inherit;
+      overflow-wrap: normal;
+      white-space: pre;
+    }
+    .num { font-variant-numeric: tabular-nums; }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 8px;
+      z-index: 200;
+      background: var(--primary);
+      color: var(--primary-fg);
+      padding: 8px 14px;
+      border-radius: var(--r-ctrl);
+      font-weight: 600;
+    }
+    .skip-link:focus { left: 16px; }
+
+    /* =========================================================================
+       Shared Sticky Header & Mobile Drawer
+       ========================================================================= */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: var(--bg-paper);
+      border-bottom: 1px solid var(--line);
+    }
+    .header-inner {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+      min-height: var(--header-h);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--ink);
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: linear-gradient(160deg, var(--ember-light), var(--ember));
+      color: #ffffff;
+      flex: none;
+    }
+    .brand-sub {
+      color: var(--quiet);
+      font-weight: 400;
+      font-size: 13px;
+      border-left: 1px solid var(--edge);
+      padding-left: 10px;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .nav-links a {
+      color: var(--soft);
+      padding: 6px 10px;
+      border-radius: var(--r-ctrl);
+      font-size: 13.5px;
+      font-weight: 400;
+      white-space: nowrap;
+    }
+    .nav-links a:hover,
+    .nav-links a.active {
+      color: var(--ink);
+      background: var(--surface-muted);
+      text-decoration: none;
+    }
+    .nav-links a.active { font-weight: 600; }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 36px;
+      padding: 0 13px;
+      border-radius: var(--r-ctrl);
+      border: 1px solid var(--edge);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: var(--shadow-btn);
+    }
+    .btn:hover {
+      background: var(--surface-muted);
+      text-decoration: none;
+    }
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-fg);
+    }
+    .btn-primary:hover {
+      background: #a9370a;
+      border-color: #a9370a;
+      color: var(--primary-fg);
+    }
+    .btn-sm {
+      min-height: 32px;
+      padding: 0 10px;
+      font-size: 12.5px;
+    }
+    .btn-xs {
+      min-height: 28px;
+      padding: 0 9px;
+      font-size: 12px;
+    }
+    .menu-toggle { display: none; }
+
+    .mobile-drawer {
+      display: none;
+      border-top: 1px solid var(--line);
+      background: var(--bg-paper);
+      padding: 12px 16px 16px;
+    }
+    .mobile-drawer.open { display: block; }
+    .mobile-drawer-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .mobile-drawer-grid a {
+      display: flex;
+      align-items: center;
+      min-height: 36px;
+      padding: 0 10px;
+      border-radius: var(--r-ctrl);
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--line);
+      font-size: 13px;
+    }
+    .mobile-drawer-grid a.active {
+      background: var(--flame-tint);
+      border-color: var(--flame);
+      color: var(--flame);
+      font-weight: 600;
+    }
+    .mobile-drawer-docs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding-top: 10px;
+      border-top: 1px solid var(--line);
+    }
+
+    /* =========================================================================
+       Layout Rhythm, Typography & Semantic Chips
+       ========================================================================= */
+    .wrap {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+    .section {
+      padding: 48px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .section-paper { background: var(--bg-paper); }
+    .section-head {
+      max-width: 780px;
+      margin-bottom: 24px;
+    }
+    .section-head-split {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+    .section-head-split .section-head { margin-bottom: 0; }
+    .section-kicker {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--quiet);
+      margin: 0 0 6px;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: clamp(28px, 3.4vw, 38px);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    h2 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      line-height: 1.3;
+      letter-spacing: -0.015em;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    h3 {
+      margin: 0 0 6px;
+      font-size: 15.5px;
+      line-height: 1.35;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    p { margin: 0 0 12px; color: var(--soft); }
+    p:last-child { margin-bottom: 0; }
+    .lead {
+      font-size: 15.5px;
+      line-height: 1.55;
+      color: var(--soft);
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: var(--r-chip);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.45;
+      white-space: nowrap;
+      max-width: 100%;
+      border: 1px solid transparent;
+    }
+    .playbook-head .chip,
+    .panel-header .chip,
+    .standing-head .chip,
+    .section-head-split .chip {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      border-radius: var(--r-ctrl);
+    }
+    .chip-good { color: var(--good); background: var(--good-tint); }
+    .chip-working { color: var(--working); background: var(--working-tint); }
+    .chip-needs { color: var(--needs); background: var(--needs-tint); border-color: var(--needs-edge); }
+    .chip-wrong { color: var(--wrong); background: var(--wrong-tint); border-color: var(--wrong-edge); }
+    .chip-idle { color: var(--idle); background: var(--idle-tint); }
+    .chip-flame { color: var(--flame); background: var(--flame-tint); }
+    .state-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: currentColor;
+      flex: none;
+    }
+
+    /* Prevent grid blowout at 390px */
+    .hero-grid > *,
+    .rules-grid > *,
+    .milestone-grid > *,
+    .post-mvp-grid > *,
+    .kpi-grid > *,
+    .two-col > *,
+    .three-col > *,
+    .start-grid > *,
+    .panel-stack > *,
+    .playbook-list > *,
+    .playbook-card > *,
+    .launcher-grid > *,
+    .playbook-card,
+    .panel-box,
+    .honest-box {
+      min-width: 0;
+    }
+
+    /* =========================================================================
+       Hero & Standing End-of-Goal Rules Banner
+       ========================================================================= */
+    .hero-section {
+      padding: 40px 0 44px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 28px;
+      align-items: start;
+      margin-bottom: 24px;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+    .hero-summary-box {
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-radius: var(--r-card);
+      padding: 18px 20px;
+    }
+    .hero-summary-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .hero-summary-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 9px;
+    }
+    .hero-summary-list li {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+      padding-top: 9px;
+      border-top: 1px solid var(--line);
+    }
+    .hero-summary-list li:first-child { padding-top: 0; border-top: 0; }
+    .hero-summary-list .k { color: var(--quiet); }
+    .hero-summary-list .v { color: var(--ink); font-weight: 600; text-align: right; }
+
+    /* Standing End-of-Goal Checklist Banner */
+    .standing-banner {
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-left: 3px solid var(--flame);
+      border-radius: var(--r-card);
+      padding: 18px 20px;
+    }
+    .standing-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .rules-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .rule-item {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .rule-top {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--ink);
+    }
+    .rule-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--flame);
+      background: var(--flame-tint);
+      padding: 1px 6px;
+      border-radius: var(--r-sm);
+      flex: none;
+    }
+    .rule-item p {
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--soft);
+    }
+    .next-goal-bar {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .next-goal-cmd {
+      flex: 1 1 360px;
+      min-width: 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      padding: 8px 12px;
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    /* =========================================================================
+       Wave 1 Progress Tracker (Goals 0 -> 8 + Post-MVP Goals 9-14)
+       ========================================================================= */
+    .milestone-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .milestone-card {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-card);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      text-align: left;
+      font-family: inherit;
+      color: var(--ink);
+      width: 100%;
+    }
+    button.milestone-card {
+      cursor: pointer;
+    }
+    button.milestone-card:hover {
+      border-color: var(--edge);
+      background: var(--surface-muted);
+    }
+    .milestone-card.is-selected {
+      border-color: var(--flame);
+      background: var(--flame-tint);
+    }
+    .milestone-card.is-next {
+      border-color: var(--needs-edge);
+      background: var(--needs-card);
+    }
+    .milestone-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .milestone-id {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--quiet);
+    }
+    .milestone-card.is-selected .milestone-id { color: var(--flame); }
+    .milestone-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+      line-height: 1.3;
+    }
+    .milestone-desc {
+      font-size: 12.5px;
+      color: var(--soft);
+      line-height: 1.45;
+    }
+    .milestone-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--quiet);
+      font-family: var(--font-mono);
+    }
+
+    .post-mvp-wrap {
+      margin-top: 18px;
+      padding: 16px 18px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-card);
+    }
+    .post-mvp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .post-mvp-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .post-mvp-item {
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      padding: 10px 12px;
+      font-size: 12.5px;
+      color: var(--soft);
+    }
+    .post-mvp-item strong {
+      display: block;
+      color: var(--ink);
+      font-size: 13px;
+      margin-bottom: 3px;
+    }
+
+    /* =========================================================================
+       Goal Handoff Tabs & Panels
+       ========================================================================= */
+    .tabs-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 14px;
+      margin-bottom: 24px;
+    }
+    .tab-btn {
+      min-height: 38px;
+      padding: 0 14px;
+      border-radius: var(--r-ctrl);
+      border: 1px solid var(--line);
+      background: var(--bg-paper);
+      color: var(--soft);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .tab-btn:hover {
+      background: var(--surface-muted);
+      color: var(--ink);
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--flame-tint);
+      border-color: var(--flame);
+      color: var(--flame);
+    }
+    .tab-panel[hidden] { display: none; }
+
+    .panel-stack {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 24px;
+    }
+    .panel-box {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-card);
+      padding: 20px 22px;
+      max-width: 100%;
+    }
+    .panel-box-paper {
+      background: var(--bg-paper);
+    }
+    .panel-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    /* Portal Launcher Card */
+    .launcher-card {
+      background: var(--bg-paper);
+      border: 1px solid var(--edge);
+      border-radius: var(--r-card);
+      padding: 20px 22px;
+    }
+    .launcher-input-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: stretch;
+      margin: 12px 0 14px;
+    }
+    .url-input {
+      flex: 1 1 280px;
+      min-width: 0;
+      min-height: 38px;
+      padding: 0 12px;
+      border-radius: var(--r-ctrl);
+      border: 1px solid var(--edge);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 13px;
+    }
+    .launcher-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .health-bar {
+      padding: 11px 14px;
+      border-radius: var(--r-ctrl);
+      border: 1px solid var(--line);
+      background: var(--bg);
+      font-size: 13px;
+      color: var(--soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .health-bar.is-ok {
+      border-color: var(--good);
+      background: var(--good-tint);
+      color: var(--ink);
+    }
+    .health-bar.is-warn {
+      border-color: var(--needs-edge);
+      background: var(--needs-card);
+      color: var(--ink);
+    }
+    .start-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+      gap: 12px;
+    }
+
+    /* Code Blocks with Copy Header */
+    .code-card {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      overflow: hidden;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .code-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--bg-paper);
+      border-bottom: 1px solid var(--line);
+      font-size: 12px;
+      color: var(--quiet);
+    }
+    .code-card-title {
+      font-weight: 600;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .code-card pre {
+      border: 0;
+      border-radius: 0;
+      background: var(--bg);
+    }
+
+    /* Playbook Steps */
+    .playbook-list {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 14px;
+    }
+    .playbook-card {
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      padding: 14px 16px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 10px;
+      max-width: 100%;
+    }
+    .playbook-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .playbook-title {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+    }
+    .step-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: var(--flame-tint);
+      color: var(--flame);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      flex: none;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      max-width: 100%;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      text-align: left;
+      background: var(--bg);
+    }
+    th {
+      background: var(--bg-paper);
+      color: var(--quiet);
+      font-weight: 600;
+      font-size: 12px;
+      line-height: 1.3;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+    td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+      color: var(--soft);
+    }
+    tbody tr:last-child td { border-bottom: 0; }
+    td strong { color: var(--ink); font-weight: 600; }
+    td.path-cell {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      min-width: 220px;
+    }
+
+    /* Verification Scorecards & Grids */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi-card {
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      padding: 13px 15px;
+    }
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--quiet);
+      margin-bottom: 4px;
+    }
+    .kpi-val {
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+    }
+    .kpi-val.is-flame { color: var(--flame); }
+    .kpi-val.is-good { color: var(--good); }
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--soft);
+      margin-top: 3px;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      align-items: start;
+    }
+    .honest-box {
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      padding: 14px 16px;
+    }
+    .honest-box.is-warn {
+      background: var(--needs-card);
+      border-color: var(--needs-edge);
+    }
+    .clean-list {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      display: grid;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .clean-list strong { color: var(--ink); }
+
+    details.audit-details {
+      margin-top: 14px;
+      background: var(--bg-paper);
+      border: 1px solid var(--line);
+      border-radius: var(--r-ctrl);
+      padding: 12px 14px;
+    }
+    details.audit-details summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--ink);
+    }
+
+    /* Footer Colophon */
+    .site-footer {
+      background: var(--bg-paper);
+      padding: 32px 0 44px;
+      font-size: 13px;
+      color: var(--quiet);
+    }
+    .footer-inner {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+    }
+
+    .honest-box,
+    .playbook-card,
+    .launcher-card,
+    .milestone-card,
+    .rule-item,
+    .kpi-card,
+    .post-mvp-item,
+    details.audit-details {
+      overflow-wrap: anywhere;
+    }
+
+    /* Responsive Breakpoints: 1080px / 860px / 540px */
+    @media (max-width: 1080px) {
+      .nav-links { display: none; }
+      .menu-toggle { display: inline-flex; }
+      .rules-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .milestone-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .post-mvp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .start-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+
+    @media (max-width: 860px) {
+      .hero-grid { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+      .two-col { grid-template-columns: minmax(0, 1fr); }
+    }
+
+    @media (max-width: 540px) {
+      .wrap, .header-inner { padding-left: 16px; padding-right: 16px; }
+      .section { padding: 34px 0; }
+      .hero-section { padding: 26px 0 32px; }
+      .brand-sub { display: none; }
+      .header-doc-btn { display: none; }
+      .rules-grid,
+      .milestone-grid,
+      .post-mvp-grid,
+      .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+      .panel-box, .launcher-card, .standing-banner { padding: 15px; }
+      .playbook-card { padding: 12px; }
+      .tab-btn { width: 100%; justify-content: space-between; white-space: normal; text-align: left; }
+      .url-input, .next-goal-cmd { flex-basis: 100%; max-width: 100%; }
+      .launcher-actions .btn { white-space: normal; text-align: center; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- =======================================================================
+       Shared Sticky Navigation
+       ======================================================================= -->
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="./index.html">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3q1 4 4 6.5t3 5.5a1 1 0 0 1-14 0 5 5 0 0 1 1-3 1 1 0 0 0 5 0c0-2-1.5-3-1.5-5q0-2 2.5-4" />
+          </svg>
+        </span>
+        <span>Thermite v1</span>
+        <span class="brand-sub">Goal Handoffs</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Site navigation">
+        <a href="./index.html">Architecture</a>
+        <a href="./process.html">Process</a>
+        <a href="./handoffs.html" class="active" aria-current="page">Handoffs</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="btn btn-sm header-doc-btn" href="../mockups/index.html">UI Mockups</a>
+        <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
+          <span id="theme-label">Dark</span>
+        </button>
+        <button id="menu-toggle" class="btn btn-sm menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-drawer">Menu</button>
+      </div>
+    </div>
+
+    <div id="mobile-drawer" class="mobile-drawer" aria-label="Mobile navigation">
+      <div class="mobile-drawer-grid">
+        <a href="./index.html">Architecture</a>
+        <a href="./process.html">Process</a>
+        <a href="./handoffs.html" class="active" aria-current="page">Handoffs</a>
+        <a href="../mockups/index.html">UI Mockups</a>
+        <a href="../roadmap.md">Roadmap</a>
+        <a href="../decisions.md">Decisions</a>
+      </div>
+      <div class="mobile-drawer-docs">
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-3">Goal 3 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-2">Goal 2 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-1">Goal 1 Handoff</a>
+        <a class="btn btn-sm" href="#standing-rules">4 Standing Rules</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- =====================================================================
+         SECTION 1: Hero & Standing End-of-Goal Checklist Banner
+         ===================================================================== -->
+    <section class="hero-section">
+      <div class="wrap">
+        <div class="hero-grid">
+          <div>
+            <h1>Goal Handoffs Hub</h1>
+            <p class="lead">
+              Hands-on verification guides, live API &amp; MCP portal launchers, relative-path code walkthroughs, and honest scorecards for every completed goal on branch <code>v1</code>.
+              Built for fast owner review on both <code>127.0.0.1</code> and Tailscale with zero hardcoded hosts or external CDNs.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="#portal-launcher">Launch Live API &amp; MCP Portal</a>
+              <a class="btn" href="#tracker">Wave 1 Tracker</a>
+              <a class="btn" href="#standing-rules">4 Standing Rules</a>
+              <a class="btn" href="./index.html">Architecture</a>
+              <a class="btn" href="../mockups/index.html">UI Mockups</a>
+            </div>
+          </div>
+
+          <aside class="hero-summary-box" aria-label="v1 execution snapshot">
+            <div class="hero-summary-title">
+              <span>Branch <code>v1</code> Build Snapshot</span>
+              <span class="chip chip-good"><span class="state-dot" aria-hidden="true"></span>Goals 0–3 Done</span>
+            </div>
+            <ul class="hero-summary-list">
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 3 (2e092d3e + Portal)</span></li>
+              <li><span class="k">Next Up</span><span class="v">Goal 4 · harness-libfx &amp; Walls</span></li>
+              <li><span class="k">Shipped Core + Backbone</span><span class="v mono">5,672 raw LOC (G2 + G3)</span></li>
+              <li><span class="k">Workspace Test Suite</span><span class="v mono">85 / 85 pass · 10.55s check</span></li>
+              <li><span class="k">Unified core/api Surface</span><span class="v mono">35 actions · REST + MCP + CLI</span></li>
+              <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 legacy concepts</span></li>
+            </ul>
+          </aside>
+        </div>
+
+        <!-- Standing End-of-Goal Checklist Banner -->
+        <div id="standing-rules" class="standing-banner" aria-label="Owner standing end-of-goal handoff rules">
+          <div class="standing-head">
+            <div>
+              <h2 style="font-size:17px;margin-bottom:2px;">Owner Standing End-of-Goal Rules (Every Goal 3 → 14)</h2>
+              <p style="font-size:13px;">Codified in <a href="../process.md"><code>docs/plan/v1/process.md</code></a> under Gate 6 so every future goal closes out identically.</p>
+            </div>
+            <span class="chip chip-flame">4 Standing Close-Out Rules</span>
+          </div>
+
+          <div class="rules-grid">
+            <div class="rule-item">
+              <div class="rule-top"><span class="rule-num">01</span><span>Next Goal Command</span></div>
+              <p>Provide the exact, copyable <code>/goal</code> command to start the next roadmap goal with its scope and dependencies.</p>
+            </div>
+            <div class="rule-item">
+              <div class="rule-top"><span class="rule-num">02</span><span>Handoff Added &amp; Served</span></div>
+              <p>Add the finished goal's walkthrough, commands, code tour, and scorecard here in <code>site/handoffs.html</code>, served live over Tailscale or localhost.</p>
+            </div>
+            <div class="rule-item">
+              <div class="rule-top"><span class="rule-num">03</span><span>Live Portal Auto-Updated</span></div>
+              <p>Every new or edited <code>core/api</code> action automatically updates Control's live <code>/docs</code>, <code>/v1/openapi.json</code>, and <code>/v1/catalog.json</code>.</p>
+            </div>
+            <div class="rule-item">
+              <div class="rule-top"><span class="rule-num">04</span><span>Verified &amp; Pushed to <code>v1</code></span></div>
+              <p>Run <code>npm run check -- --all</code> and <code>check:public</code> (<code>0</code> hits) on the exact staged tree, commit cleanly, and push to <code>origin/v1</code>.</p>
+            </div>
+          </div>
+
+          <div class="next-goal-bar">
+            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 4):</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/goal Execute Goal 4 from docs/plan/v1/roadmap.md on branch v1 (harness-libfx loop, provider catalog, and control-plane walls: wall-tools w/ virtual bash, wall-os, wall-microsandbox)</div>
+            <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =====================================================================
+         SECTION 2: Wave 1 Progress Tracker (Goals 0 -> 8 + Post-MVP 9-14)
+         ===================================================================== -->
+    <section id="tracker" class="section section-paper">
+      <div class="wrap">
+        <div class="section-head-split">
+          <div class="section-head">
+            <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
+            <h2>Wave 1 Progress Tracker (Goals 0 → 8)</h2>
+            <p>
+              Click <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to jump directly to its interactive handoff guide.
+              Wave 1 targets ~12.0k–16.2k LOC total; Goals 9–14 ship strictly as optional plugins with zero core edits.
+            </p>
+          </div>
+          <span class="chip chip-good"><span class="state-dot" aria-hidden="true"></span>4 of 9 Wave 1 Milestones Complete</span>
+        </div>
+
+        <div class="milestone-grid" aria-label="Wave 1 milestones Goals 0 through 8">
+          <div class="milestone-card">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 0</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">Architecture, Spikes &amp; 16 Decisions</div>
+            <div class="milestone-desc">16 locked owner decisions, 6 empirical spikes, visual architecture site, anti-slop process, and 7-screen Magnesium mockups.</div>
+            <div class="milestone-foot">
+              <span>f8736f7b / 4610d981</span>
+              <span><a href="./index.html">Site</a> · <a href="../mockups/index.html">Mockups</a></span>
+            </div>
+          </div>
+
+          <button type="button" class="milestone-card" data-select-goal="goal-1">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 1</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">Workspace, Checks, libfx &amp; Magnesium</div>
+            <div class="milestone-desc">Cleanroom npm workspace, &lt; 60s check loop, <code>libfx@0.0.18</code> live pin, and <code>@iammrduncan/magnesium</code> dual-preset sync.</div>
+            <div class="milestone-foot">
+              <span>2f9407f4</span>
+              <span>Open Goal 1 handoff →</span>
+            </div>
+          </button>
+
+          <button type="button" class="milestone-card" data-select-goal="goal-2">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 2</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">Sans-I/O Core, NATS Bus &amp; core/api</div>
+            <div class="milestone-desc"><code>packages/core</code> pure reducer (7 breakers), 2-account NATS contract, 35-action unified <code>core/api</code>, <code>PolicyGrant</code>, and plugin host.</div>
+            <div class="milestone-foot">
+              <span>e0a4fdbf · 2,580 LOC · 46 tests</span>
+              <span>Open Goal 2 handoff →</span>
+            </div>
+          </button>
+
+          <button type="button" class="milestone-card is-selected" data-select-goal="goal-3">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 3</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">Control Backbone &amp; Thin Runner</div>
+            <div class="milestone-desc"><code>packages/control</code> + <code>packages/runner</code>: PG 18 single-writer, Git-HTTP, WSS proxy, REST/MCP Door + Live API Portal, <code>thermite join</code>.</div>
+            <div class="milestone-foot">
+              <span>2e092d3e + Portal · 3,092 LOC · 85 tests</span>
+              <span>Viewing handoff</span>
+            </div>
+          </button>
+
+          <div class="milestone-card is-next">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 4</span>
+              <span class="chip chip-flame">Next</span>
+            </div>
+            <div class="milestone-title">harness-libfx, Providers &amp; Control Walls</div>
+            <div class="milestone-desc"><code>harness-libfx</code> loop, provider catalog + OAuth/LAN HTTP, and control-plane walls (<code>wall-tools</code> w/ virtual bash, <code>wall-os</code>, <code>wall-microsandbox</code>).</div>
+            <div class="milestone-foot">
+              <span>Est. 2,100–2,800 LOC</span>
+              <span>Depends on G2, G3</span>
+            </div>
+          </div>
+
+          <div class="milestone-card">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 5</span>
+              <span class="chip chip-idle">Planned</span>
+            </div>
+            <div class="milestone-title">Campaign Modes &amp; Bundled git-sync</div>
+            <div class="milestone-desc">Minimal <code>thermite.yaml</code>, Hill Climb (A/A + A/B), Goal, Research modes, statistical judge, and default-on <code>git-sync</code> (<code>push</code>/<code>pr</code>/<code>tag</code>/<code>none</code>).</div>
+            <div class="milestone-foot">
+              <span>Est. 1,600–2,200 LOC</span>
+              <span>Depends on G3, G4</span>
+            </div>
+          </div>
+
+          <div class="milestone-card">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 6</span>
+              <span class="chip chip-idle">Planned</span>
+            </div>
+            <div class="milestone-title">Core Knowledge Engine (PG 18 FTS)</div>
+            <div class="milestone-desc">1-day 60-needle benchmark first, then normalized PG 18 FTS + <code>pg_trgm</code> tables, campaign &amp; shared collections, and <code>KbPluginHooks</code>.</div>
+            <div class="milestone-foot">
+              <span>Est. 900–1,100 LOC</span>
+              <span>Depends on G3</span>
+            </div>
+          </div>
+
+          <div class="milestone-card">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 7</span>
+              <span class="chip chip-idle">Planned</span>
+            </div>
+            <div class="milestone-title">Unified CLI &amp; Core Web UI</div>
+            <div class="milestone-desc">Auto-derived <code>packages/cli</code> plus thin <code>packages/ui</code> on <code>@iammrduncan/magnesium</code> (5 core nav slots + 6 bounded plugin slots).</div>
+            <div class="milestone-foot">
+              <span>Est. 1,700–2,300 LOC</span>
+              <span>Depends on G1, G5, G6</span>
+            </div>
+          </div>
+
+          <div class="milestone-card">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 8</span>
+              <span class="chip chip-idle">Planned</span>
+            </div>
+            <div class="milestone-title">setup.sh, Docs &amp; v1.0.0 Cutover</div>
+            <div class="milestone-desc">One-command <code>setup.sh</code>/<code>join.sh</code>, 3-service compose, auto-generated docs, <code>release/v0.2</code> archive, and <code>v1.0.0</code> tag.</div>
+            <div class="milestone-foot">
+              <span>Est. 500–700 LOC</span>
+              <span>Depends on G7</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="post-mvp-wrap" aria-label="Post-MVP plugin goals 9 through 14">
+          <div class="post-mvp-head">
+            <h3 style="margin:0;">Post-MVP Plugins (Goals 9–14 · Zero Core LOC)</h3>
+            <span class="chip chip-working">Post-MVP Plugins</span>
+          </div>
+          <div class="post-mvp-grid">
+            <div class="post-mvp-item">
+              <strong>Goal 9 · v1.1 External Harnesses</strong>
+              <code>harness-claude</code>, <code>harness-agy</code>, optional <code>harness-codex</code>/<code>pi</code> via <code>HarnessPlugin</code>.
+            </div>
+            <div class="post-mvp-item">
+              <strong>Goal 10 · v1.1 Devices, Cloud &amp; Forges</strong>
+              <code>device-vulkan</code>/<code>rocm</code>, <code>compute-ssh</code>/<code>k8s</code>/<code>runpod</code>, GitLab &amp; Gitea PR adapters.
+            </div>
+            <div class="post-mvp-item">
+              <strong>Goal 11 · v1.2 Remote Pairing &amp; PWA</strong>
+              <code>web-pairing</code> (<code>web.usethermite.com</code>) Noise+Ed25519 QR/SAS WebRTC bridge &amp; <code>VitePWA</code>.
+            </div>
+            <div class="post-mvp-item">
+              <strong>Goal 12 · v1.2 Live &amp; Distillation</strong>
+              <code>live-publish</code> (<code>thermite live</code>) on <code>live-reader</code> NKey &amp; streaming <code>distill-jsonl</code> exporter.
+            </div>
+            <div class="post-mvp-item">
+              <strong>Goal 13 · v1.2 Semantic Knowledge</strong>
+              <code>knowledge-semantic</code> (<code>pgvector</code> partial <code>halfvec</code> HNSW), optional <code>bm25</code> &amp; <code>ingest-pdf</code>.
+            </div>
+            <div class="post-mvp-item">
+              <strong>Goal 14 · v1.3 Copilot &amp; SQL Explorer</strong>
+              <code>thermy</code> operator copilot, read-only <code>sql-explorer</code>, <code>⌘K</code> search, and custom judge packs.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =====================================================================
+         SECTION 3: Interactive Goal Handoff Guides (Goal 3 Default, Goal 2, Goal 1)
+         ===================================================================== -->
+    <section id="handoff-guide" class="section">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="section-kicker">Interactive Hands-On Guides</p>
+          <h2>Goal Handoff Walkthroughs</h2>
+          <p>
+            Select a completed goal below to launch live tools, copy verified CLI &amp; <code>curl</code> checks, walk directly through the shipped source files, and review exact LOC and test evidence.
+          </p>
+        </div>
+
+        <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
+          <button id="tab-goal-3" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-3" data-goal-tab="goal-3">
+            <span>Goal 3 · Control Backbone &amp; Thin Runner</span>
+            <span class="chip chip-good">Latest</span>
+          </button>
+          <button id="tab-goal-2" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-2" data-goal-tab="goal-2">
+            <span>Goal 2 · Core Engine (packages/core)</span>
+            <span class="chip chip-idle">2,580 LOC</span>
+          </button>
+          <button id="tab-goal-1" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-1" data-goal-tab="goal-1">
+            <span>Goal 1 · Workspace, libfx &amp; Magnesium</span>
+            <span class="chip chip-idle">2f9407f4</span>
+          </button>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 3 (Featured Default)
+             =================================================================== -->
+        <div id="panel-goal-3" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-3">
+          <div class="panel-stack">
+
+            <!-- 1. Live API & MCP Portal Launcher Card -->
+            <div id="portal-launcher" class="launcher-card">
+              <div class="panel-header" style="margin-bottom:8px;">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 3 · Step 1 of 4</p>
+                  <h3 style="font-size:18px;margin:0;">Live API &amp; MCP Portal Launcher</h3>
+                </div>
+                <span class="chip chip-flame">Auto-Derived From 35 core/api Actions</span>
+              </div>
+              <p style="font-size:13.5px;">
+                The URL below is derived at runtime from <code>window.location.hostname</code> on port <code>8800</code> (falling back to <code>http://127.0.0.1:8800</code> over <code>file://</code>).
+                Edit it to target any Control instance — every launcher link and <code>curl</code> snippet below updates live.
+              </p>
+
+              <div class="launcher-input-row">
+                <label class="skip-link" for="portal-url">Live Control Portal URL</label>
+                <input id="portal-url" class="url-input" type="url" spellcheck="false" autocomplete="off" aria-label="Live Control Portal URL" placeholder="http://127.0.0.1:8800">
+                <button id="check-portal-btn" type="button" class="btn">Check Portal Health</button>
+                <button id="reset-portal-btn" type="button" class="btn btn-sm">Auto-Detect</button>
+              </div>
+
+              <div class="launcher-actions">
+                <a id="link-portal-docs" class="btn btn-primary" href="http://127.0.0.1:8800/docs" target="_blank" rel="noopener">Open Live API &amp; MCP Portal →</a>
+                <a id="link-portal-openapi" class="btn" href="http://127.0.0.1:8800/v1/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1 JSON</a>
+                <a id="link-portal-catalog" class="btn" href="http://127.0.0.1:8800/v1/catalog.json" target="_blank" rel="noopener">API &amp; MCP Catalog JSON</a>
+              </div>
+
+              <div id="portal-health-bar" class="health-bar" role="status" aria-live="polite">
+                <span id="portal-health-text">Click <strong>Check Portal Health</strong> to ping <code id="portal-health-target">http://127.0.0.1:8800/v1/health</code> from this browser.</span>
+                <span id="portal-health-chip" class="chip chip-idle">Not checked</span>
+              </div>
+
+              <div class="start-grid">
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span class="code-card-title">Start the zero-setup Dev Portal Playground</span>
+                    <button type="button" class="btn btn-xs" data-copy-target="cmd-dev-portal">Copy</button>
+                  </div>
+                  <pre><code id="cmd-dev-portal"># Localhost only (default 127.0.0.1:8800, in-process PGlite + sample data)
+npm run dev:portal
+
+# Reachable over Tailscale / LAN interfaces on port 8800
+THERMITE_HOST=0.0.0.0 npm run dev:portal</code></pre>
+                </div>
+
+                <div class="honest-box" style="margin:0;">
+                  <h3 style="font-size:13.5px;margin-bottom:6px;">Dev Playground Seeded State</h3>
+                  <ul class="clean-list" style="margin-top:4px;font-size:12.5px;">
+                    <li><strong>Owner Login:</strong> <code>owner</code> / <code>thermite-dev</code> (plus 4 pre-minted demo profile tokens via <code>GET /v1/dev/demo-tokens</code> — fail-closed 404 in production).</li>
+                    <li><strong>Seeded Data:</strong> Enrolled <code>local-workstation</code> (<code>device-cpu</code> + <code>wall-container</code> passed), sample campaign <code>matmul-cpu-demo</code>, live run, submitted attempt, and open approval need.</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. Hands-On CLI & curl Verification Playbook -->
+            <div class="panel-box">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 3 · Step 2 of 4</p>
+                  <h3 style="font-size:18px;margin:0;">Hands-On CLI &amp; <code>curl</code> Verification Playbook</h3>
+                  <p style="font-size:13px;margin-top:4px;">Run these 7 checks in one shell session against your running Control playground. Every command syncs automatically to the URL above.</p>
+                </div>
+                <span class="chip chip-working mono">BASE = <span id="playbook-base-preview">http://127.0.0.1:8800</span></span>
+              </div>
+
+              <div class="playbook-list">
+                <!-- Playbook 1 -->
+                <div class="playbook-card">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-badge">1</span>
+                      <strong>Health Check (<code>GET /v1/health</code>)</strong>
+                    </div>
+                    <span class="chip chip-good">Expect: 200 ok + version + natsUrl + wsFallbackUrl</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span>Public liveness &amp; transport discovery</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="pb-1">Copy</button>
+                    </div>
+                    <pre><code id="pb-1" data-tpl='export BASE="${BASE}"
+curl -sS "$BASE/v1/health" | node -e "console.log(JSON.stringify(JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;)),null,2))"'></code></pre>
+                  </div>
+                </div>
+
+                <!-- Playbook 2 -->
+                <div class="playbook-card">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-badge">2</span>
+                      <strong>Owner Login Cookie (<code>POST /v1/auth/login</code>) &amp; Identity Check (<code>GET /v1/auth/me</code>)</strong>
+                    </div>
+                    <span class="chip chip-good">Expect: thermite_session cookie + principalKind "owner_session"</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span>Sign in with dev playground credentials and inspect active grant</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="pb-2">Copy</button>
+                    </div>
+                    <pre><code id="pb-2" data-tpl='curl -sS -c /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"username":"owner","password":"thermite-dev"}&apos; \
+  "${BASE}/v1/auth/login" && echo
+
+curl -sS -b /tmp/thermite.cookies "${BASE}/v1/auth/me" && echo'></code></pre>
+                  </div>
+                </div>
+
+                <!-- Playbook 3 -->
+                <div class="playbook-card">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-badge">3</span>
+                      <strong>Mint <code>viewer</code> vs <code>autonomous_delegate</code> <code>PolicyGrant</code> Tokens (<code>POST /v1/tokens</code>)</strong>
+                    </div>
+                    <span class="chip chip-good">Expect: thm_tok_* tokens + SHA-256 hash stored in PG</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span>Create scoped tokens using the owner session cookie</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="pb-3">Copy</button>
+                    </div>
+                    <pre><code id="pb-3" data-tpl='VIEWER_JSON=$(curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"label":"handoff-viewer","principalKind":"operator_token","profile":"viewer"}&apos; \
+  "${BASE}/v1/tokens")
+export VIEWER_TOK=$(printf "%s" "$VIEWER_JSON" | node -e "const d=JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;));console.log(d.token)")
+export VIEWER_ID=$(printf "%s" "$VIEWER_JSON" | node -e "const d=JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;));console.log(d.grant.id)")
+
+DELEGATE_JSON=$(curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"label":"handoff-delegate","principalKind":"delegated_agent","profile":"autonomous_delegate"}&apos; \
+  "${BASE}/v1/tokens")
+export DELEGATE_TOK=$(printf "%s" "$DELEGATE_JSON" | node -e "const d=JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;));console.log(d.token)")
+
+echo "viewer=$VIEWER_ID (${VIEWER_TOK:0:16}...)  delegate=(${DELEGATE_TOK:0:16}...)"'></code></pre>
+                  </div>
+                </div>
+
+                <!-- Playbook 4 -->
+                <div class="playbook-card">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-badge">4</span>
+                      <strong>Live MCP <code>tools/list</code> Policy-Filtering Comparison (<code>POST /mcp</code>)</strong>
+                    </div>
+                    <span class="chip chip-flame">viewer=12 · autonomous_delegate=30 · owner=35 · run_worker=403</span>
+                  </div>
+                  <p style="font-size:12.5px;">
+                    Proves <code>compileMcpTools()</code> filters <code>tools/list</code> live from the caller's <code>PolicyGrant</code>:
+                    <strong>viewer</strong> sees <code>12</code> read-only tools, <strong>operator</strong> sees <code>24</code>, <strong>autonomous_delegate</strong> sees <code>30</code> (all campaign/run/attempt/promotion/needs/compute/KB/settings/terminal ops; only 5 <code>tokens:manage</code> &amp; <code>plugins:manage</code> tools denied), <strong>owner</strong> sees all <code>35</code>, and internal <code>run_worker</code> is structurally blocked with HTTP <code>403 FORBIDDEN</code>.
+                  </p>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span>Compare live JSON-RPC tools/list counts across 3 profiles + internal worker block</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="pb-4">Copy</button>
+                    </div>
+                    <pre><code id="pb-4" data-tpl='MCP_REQ=&apos;{"jsonrpc":"2.0","id":1,"method":"tools/list"}&apos;
+
+echo -n "viewer tools:   "
+curl -sS -H "authorization: Bearer $VIEWER_TOK" -H "content-type: application/json" -d "$MCP_REQ" "${BASE}/mcp" \
+  | node -e "console.log(JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;)).result.tools.length)"
+
+echo -n "delegate tools: "
+curl -sS -H "authorization: Bearer $DELEGATE_TOK" -H "content-type: application/json" -d "$MCP_REQ" "${BASE}/mcp" \
+  | node -e "console.log(JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;)).result.tools.length)"
+
+echo -n "owner tools:    "
+curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" -d "$MCP_REQ" "${BASE}/mcp" \
+  | node -e "console.log(JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;)).result.tools.length)"
+
+echo -n "run_worker HTTP: "
+curl -sS -o /dev/null -w "%{http_code}\n" -b /tmp/thermite.cookies \
+  -H "x-thermite-internal-role: run_worker" -H "content-type: application/json" \
+  -d "$MCP_REQ" "${BASE}/mcp"'></code></pre>
+                  </div>
+                </div>
+
+                <!-- Playbook 5 -->
+                <div class="playbook-card">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-badge">5</span>
+                      <strong>Single-Use Join Token, Non-Destructive Preflight &amp; Enrolled Machines</strong>
+                    </div>
+                    <span class="chip chip-good">Expect: preflight succeeds twice (0 burn) + seeded machine listed</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span>Mint join token, verify preflight never consumes it, then list machines</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="pb-5">Copy</button>
+                    </div>
+                    <pre><code id="pb-5" data-tpl='JOIN_TOK=$(curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"label":"gpu-box-check","ttlSeconds":300}&apos; \
+  "${BASE}/v1/machines/tokens" \
+  | node -e "console.log(JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;)).token)")
+
+# Call preflight TWICE — both return {"valid":true,...} proving zero token burn
+curl -sS -H "content-type: application/json" -d "{\"token\":\"$JOIN_TOK\"}" "${BASE}/v1/machines/preflight" && echo
+curl -sS -H "content-type: application/json" -d "{\"token\":\"$JOIN_TOK\"}" "${BASE}/v1/machines/preflight" && echo
+
+# Inspect enrolled machines & wall proofs
+curl -sS -b /tmp/thermite.cookies "${BASE}/v1/machines" && echo'></code></pre>
+                  </div>
+                </div>
+
+                <!-- Playbook 6 -->
+                <div class="playbook-card">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-badge">6</span>
+                      <strong>Immediate Token Revocation (<code>DELETE /v1/tokens/:grantId</code>)</strong>
+                    </div>
+                    <span class="chip chip-wrong">Expect: next request with revoked token returns 401 immediately</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span>Revoke viewer grant and prove instant 401 rejection</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="pb-6">Copy</button>
+                    </div>
+                    <pre><code id="pb-6" data-tpl='curl -sS -X DELETE -b /tmp/thermite.cookies "${BASE}/v1/tokens/${VIEWER_ID}" && echo
+
+echo -n "revoked token HTTP: "
+curl -sS -w " (HTTP %{http_code})\n" -H "authorization: Bearer $VIEWER_TOK" "${BASE}/v1/auth/me"'></code></pre>
+                  </div>
+                </div>
+
+                <!-- Playbook 7 -->
+                <div class="playbook-card">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-badge">7</span>
+                      <strong>Run Full Control ↔ Runner End-to-End Integration Test Locally</strong>
+                    </div>
+                    <span class="chip chip-good">Expect: PASS in ~3s (enrollment, Git-HTTP, LIVE, -pgid ESRCH, restart dedup)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span>Real createControlServer + PGlite + bare Git repo + WS proxy + Runner worker</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="pb-7">Copy</button>
+                    </div>
+                    <pre><code id="pb-7" data-tpl='node scripts/test.mjs packages/runner/tests/e2e-runner.test.ts'></code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 3. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-box">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 3 · Step 3 of 4</p>
+                  <h3 style="font-size:18px;margin:0;">"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root with exact line ranges to inspect against your Goal 0 decisions.</p>
+                </div>
+                <span class="chip chip-idle mono">30 src files · 3,092 LOC</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:170px;">Subsystem</th>
+                      <th>Relative Path &amp; Line Highlights</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>PG 18 Single-Writer Record</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/record/pg.ts</code> (:33–83)<br>
+                        <code>packages/control/src/record/migrations.ts</code> (:10–75)<br>
+                        <code>packages/control/src/record/writer.ts</code> (:39–129)
+                      </td>
+                      <td>Real <code>postgres.js</code> adapter, <code>plugin_&lt;name&gt;</code> schema isolation via <code>SET LOCAL search_path</code>, 12 idempotent PG 18 tables, serialized single-writer <code>dispatch()</code> with <code>ON CONFLICT (seq) DO NOTHING</code> replay, and strict <code>publishPublic</code> privacy boundary for <code>LIVE</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>NATS 2-Account Bus &amp; Reload</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/bus/nats-config.ts</code> (:51–89)<br>
+                        <code>packages/control/src/bus/control-bus.ts</code> (:79–271)
+                      </td>
+                      <td>Renders <code>THERMITE</code> + <code>SYS</code> accounts and all 5 least-privilege Ed25519 NKey principals straight from <code>@thermite/core/bus</code>; enforces <code>&lt; 1 MiB</code> job payloads, durable pull consumers <code>runner-&lt;m&gt;</code>, atomic <code>0o600</code> users config writes, and <code>$SYS.REQ.SERVER.PING.RELOAD</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Git-HTTP Mirror &amp; WSS Proxy</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/git-http.ts</code> (:38–183)<br>
+                        <code>packages/control/src/ws-proxy.ts</code> (:23–92)
+                      </td>
+                      <td>Read-only Smart HTTP <code>git upload-pack --stateless-rpc</code> with scoped short-lived job tokens (403 on <code>git-receive-pack</code>, strict <code>repoId</code> traversal guard) and bidirectional <code>wss://&lt;control&gt;/nats</code> proxy sharing port <code>:8800</code> (Decision #7).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Unified Door, MCP &amp; Live Portal</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/door/handlers.ts</code> (:56–280)<br>
+                        <code>packages/control/src/door/rest.ts</code> (:76–173)<br>
+                        <code>packages/control/src/door/mcp.ts</code> (:20–51)<br>
+                        <code>packages/control/src/door/portal.ts</code>
+                      </td>
+                      <td>All 35 <code>CORE_ACTIONS</code> wired to one <code>DoorExecutor</code> with audit logging; REST routes auto-derived from <code>door.listActions()</code>; JSON-RPC 2.0 <code>POST /mcp</code> filtered live via <code>compileMcpTools()</code>; OpenAPI 3.1 + <code>/docs</code> portal derived from the exact same registry.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Sealed Secrets &amp; Auth</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/secrets.ts</code> (:22–79)<br>
+                        <code>packages/control/src/auth/index.ts</code> (:51–164)
+                      </td>
+                      <td><code>0o600</code> <code>secret.key</code> AES-256-GCM sealing with <code>scope:key</code> AAD tamper rejection (zero plaintext in PG); scrypt owner session cookie, SHA-256 <code>PolicyGrant</code> CRUD, non-destructive <code>peekJoinToken</code> vs atomic <code>consumeJoinToken</code>, loopback-only <code>THERMITE_NO_AUTH_LOOPBACK=1</code>, and hard <code>run_worker</code>/<code>run_advisor</code> block.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Thin Runner, Join &amp; Services</strong></td>
+                      <td class="path-cell">
+                        <code>packages/runner/src/join.ts</code> (:39–106)<br>
+                        <code>packages/runner/src/worker.ts</code> (:36–277)<br>
+                        <code>packages/runner/src/pgid.ts</code> (:41–98)<br>
+                        <code>packages/runner/src/service.ts</code> (:37–75)
+                      </td>
+                      <td>Zero <code>@thermite/control</code> imports in <code>runner/src/</code>; non-destructive preflight + <code>wall.selfTest()</code> before token burn; <code>0o600</code> local Ed25519 NKey seed never leaves disk; TLS <code>:4222</code> → WSS fallback; restart dedup; Linux <code>systemd</code> (<code>KillMode=control-group</code>) + macOS <code>launchd</code> plist; <code>-pgid</code> <code>SIGTERM</code>→<code>SIGKILL</code> grandchild kills.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Devices &amp; Container Wall</strong></td>
+                      <td class="path-cell">
+                        <code>packages/runner/src/devices/device-cpu.ts</code> (:79–108)<br>
+                        <code>packages/runner/src/devices/device-cuda.ts</code> (:26–82)<br>
+                        <code>packages/runner/src/devices/device-metal.ts</code> (:23–62)<br>
+                        <code>packages/runner/src/wall/container.ts</code> (:36–240)
+                      </td>
+                      <td>CPU, CUDA (<code>nvidia-smi</code> drain check), and day-one Apple Silicon Metal/MLX (<code>sysctl</code> + <code>system_profiler</code> + MLX probe, Decision #8); rootless hardened flags (<code>--network=none --read-only --cap-drop=ALL</code>), traversal/symlink-proof path jail, and fail-closed 5-probe <code>selfTest()</code>.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 4. Verification Scorecard -->
+            <div class="panel-box">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 3 · Step 4 of 4</p>
+                  <h3 style="font-size:18px;margin:0;">Verification Scorecard &amp; Honest Test Boundaries</h3>
+                </div>
+                <span class="chip chip-good">Commit 2e092d3e · Within LOC Budget</span>
+              </div>
+
+              <div class="kpi-grid">
+                <div class="kpi-card">
+                  <div class="kpi-label">Combined Source Size</div>
+                  <div class="kpi-val is-flame num">3,092 LOC</div>
+                  <div class="kpi-sub"><code>2,979</code> SLOC vs <code>2,500–3,200</code> budget (<code>1,818</code> control + <code>1,274</code> runner)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Workspace Tests</div>
+                  <div class="kpi-val is-good num">85 / 85</div>
+                  <div class="kpi-sub"><code>16</code> control · <code>16</code> runner · <code>53</code> core/cli/harness (<code>0</code> skipped)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Full Fast Check</div>
+                  <div class="kpi-val num">10.55s</div>
+                  <div class="kpi-sub"><code>npm run check -- --all</code> (target <code>&lt; 60s</code> · 0 errors · 0 public hits)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Audit Bugs Fixed</div>
+                  <div class="kpi-val num">7 Fixed</div>
+                  <div class="kpi-sub">Caught in independent pass 1 before commit + regression-tested</div>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="honest-box">
+                  <h3 style="font-size:14px;">Verified For Real (In-Process &amp; Loopback)</h3>
+                  <ul class="clean-list">
+                    <li><strong>Real PostgreSQL SQL:</strong> PGlite executed all 12 core tables, <code>ON CONFLICT (seq) DO NOTHING</code>, and <code>plugin_&lt;name&gt;</code> <code>SET LOCAL search_path</code> isolation + rollback.</li>
+                    <li><strong>Real HTTP, Git &amp; WebSocket:</strong> Loopback <code>createControlServer</code>, real <code>git clone</code> / <code>git fetch --depth=1</code> by SHA, real bidirectional <code>ws</code> proxy, and AES-256-GCM <code>secret.key</code> tamper tests.</li>
+                    <li><strong>Real OS <code>-pgid</code> Kills:</strong> Spawned real child + background grandchild sleepers and verified grandchild death (<code>ESRCH</code>) on both timeout and <code>AbortSignal</code> cancel.</li>
+                    <li><strong>Restart Dedup:</strong> Crash-before-ack redelivery and duplicate <code>Nats-Msg-Id</code> dispatch verified command execution count <code>=== 1</code>.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h3 style="font-size:14px;">Not Yet Run on Live External Daemons (Honest Gap)</h3>
+                  <ul class="clean-list">
+                    <li><strong>External PG 18 &amp; <code>nats-server</code> binaries:</strong> Bus/reload used the in-memory JetStream harness; real PG 18 container + live <code>nats-server</code> <code>$SYS</code> reload run under compose CI (Goal 8).</li>
+                    <li><strong>Rootless Container Image <code>selfTest()</code>:</strong> Hardened <code>podman</code>/<code>docker</code> flags, path jail, and fail-closed probe logic were tested with the host test wall + injectable runner, not a pulled container image.</li>
+                    <li><strong>Physical macOS Apple Silicon Host:</strong> <code>device-metal</code> and XML-escaped <code>launchd</code> plist generation were unit-tested via mocked <code>sysctl</code>/<code>system_profiler</code>/MLX outputs on Linux; physical Mac run awaits owner host check.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 7 edge-case bugs caught &amp; fixed during Goal 3 independent verification</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><code>control/src/bus/control-bus.ts</code> (<code>trackSub</code>): wrapped <code>onMsg</code> inside inner <code>try/catch</code> so one malformed heartbeat/live frame cannot kill the subscription loop.</li>
+                  <li><code>control/src/git-http.ts</code> (<code>runUploadPack</code>): switched unread child <code>stderr</code> pipe to <code>"ignore"</code> to eliminate 64 KiB pipe-full deadlocks.</li>
+                  <li><code>control/src/door/rest.ts</code> (<code>POST /mcp</code>): mapped malformed JSON to <code>400 / -32700</code> and unexpected non-<code>ThermiteError</code> DB failures to <code>500 / -32603</code> instead of <code>401 / -32001</code>.</li>
+                  <li><code>runner/src/worker.ts</code> (<code>executeJob</code>): grouped non-streaming stdout+stderr fallback under one <code>if (seq === 0)</code> check so non-empty stdout no longer drops stderr.</li>
+                  <li><code>runner/src/worker.ts</code> (<code>allocDevices</code>): added reverse-order release rollback on partial multi-device allocation failures.</li>
+                  <li><code>runner/src/worker.ts</code> (<code>saveDedup</code>): ensured <code>mkdir(dirname(path), { recursive: true })</code> for fresh dedup state directories.</li>
+                  <li><code>runner/src/worker.ts</code> (<code>runLoop</code>): added <code>await pulled?.nak?.()</code> when <code>running</code> flips false mid-pull so jobs release immediately instead of waiting for <code>ack_wait</code>.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 2 (packages/core)
+             =================================================================== -->
+        <div id="panel-goal-2" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-2" hidden>
+          <div class="panel-stack">
+            <div class="panel-box">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 2 · Commit e0a4fdbf</p>
+                  <h3 style="font-size:18px;margin:0;">Run Pure Core &amp; Breaker Suites (&lt; 1s)</h3>
+                  <p style="font-size:13px;margin-top:4px;"><code>packages/core</code> has zero <code>node:*</code>, database, or NATS runtime imports — every reducer transition, reliability breaker, policy check, and plugin contract runs in milliseconds.</p>
+                </div>
+                <span class="chip chip-good">46 / 46 Core Tests · &lt; 100ms Reducer</span>
+              </div>
+
+              <div class="two-col">
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span class="code-card-title">Pure Sans-I/O reducer &amp; all 7 breakers (&lt; 100 ms)</span>
+                    <button type="button" class="btn btn-xs" data-copy-target="g2-cmd-1">Copy</button>
+                  </div>
+                  <pre><code id="g2-cmd-1">node scripts/test.mjs packages/core/tests/machine.test.ts</code></pre>
+                </div>
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span class="code-card-title">All 6 core suites (machine, policy, api, bus, plugin, core)</span>
+                    <button type="button" class="btn btn-xs" data-copy-target="g2-cmd-2">Copy</button>
+                  </div>
+                  <pre><code id="g2-cmd-2">node scripts/test.mjs packages/core/tests/*.test.ts</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 2 · Code Walkthrough</p>
+                  <h3 style="font-size:18px;margin:0;">"Go Look Here in the Code" — <code>packages/core</code></h3>
+                </div>
+                <span class="chip chip-idle mono">32 files · 2,580 raw LOC</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:170px;">Module</th>
+                      <th>Relative Path &amp; Line Highlights</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>35 Unified Actions</strong></td>
+                      <td class="path-cell">
+                        <code>packages/core/src/api/actions.ts</code> (:147–188, 203 LOC)<br>
+                        <code>packages/core/src/api/door.ts</code> (126 LOC)<br>
+                        <code>packages/core/src/client.ts</code> (113 LOC)
+                      </td>
+                      <td>Single source of truth for all 35 <code>CORE_ACTIONS</code> (Zod input/output, HTTP path/method, MCP flags, CLI hints, capability). Compiles to JSON Schema, policy-filtered MCP tools, and browser-safe <code>ThermiteClient</code> with zero surface splits.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>4 Delegation Profiles</strong></td>
+                      <td class="path-cell">
+                        <code>packages/core/src/policy/profiles.ts</code> (:3–39, 39 LOC)<br>
+                        <code>packages/core/src/policy/evaluate.ts</code> (76 LOC)
+                      </td>
+                      <td>Composable <code>PolicyGrant</code> profiles (<code>viewer</code>, <code>operator</code>, <code>autonomous_delegate</code>, <code>owner</code>), scoped campaign/run bounds, and structural <code>run_worker</code>/<code>run_advisor</code> Door refusal — zero hardcoded <code>OWNER_ONLY_KINDS</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>7 Reliability Breakers</strong></td>
+                      <td class="path-cell">
+                        <code>packages/core/src/machine/breakers.ts</code> (:54–289, 289 LOC)<br>
+                        <code>packages/core/src/machine/reduce.ts</code> (337 LOC)
+                      </td>
+                      <td>Pure Sans-I/O reducer (21 <code>DomainEvent</code>s, 8 <code>Effect</code>s, 0 clock/random/Zod/IO imports) enforcing 3x infra crash pause, 5x identical invalid build hold, first-class <code>rejudge</code>, 2x planner failover, 3-round research oscillation freeze, non-blocking auditor timeout, and cooldown advisors.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>NATS Bus Principals</strong></td>
+                      <td class="path-cell">
+                        <code>packages/core/src/bus/principals.ts</code> (:28–141, 141 LOC)<br>
+                        <code>packages/core/src/bus/streams.ts</code> (67 LOC)<br>
+                        <code>packages/core/src/bus/subjects.ts</code> (74 LOC)
+                      </td>
+                      <td>Two accounts (<code>THERMITE</code>, <code>SYS</code>), three JetStream streams (<code>EVENTS</code>, <code>JOBS</code>, <code>LIVE</code>), and all 5 least-privilege NKey templates (<code>control</code>, <code>runner:&lt;m&gt;</code>, <code>live-reader</code>, <code>backup</code>, <code>system</code>) with subject matcher verification.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>fxbot-Aligned Plugin Host</strong></td>
+                      <td class="path-cell">
+                        <code>packages/core/src/plugin/host.ts</code> (:89–244, 244 LOC)<br>
+                        <code>packages/core/src/plugin/fit.ts</code> (53 LOC)<br>
+                        <code>packages/core/src/plugin/manifest.ts</code> (43 LOC)
+                      </td>
+                      <td><code>"com.usethermite"</code> manifest schema, <code>provide</code>/<code>need</code> topological load, <code>plugin-breaks.json</code> <code>unfit()</code> checks, fail-closed <code>callAction</code> grant verification, and zero core coupling.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-header">
+                <h3 style="font-size:18px;margin:0;">Goal 2 Verification Scorecard</h3>
+                <span class="chip chip-good">Commit e0a4fdbf · 6.18s Check</span>
+              </div>
+              <div class="kpi-grid" style="margin-bottom:0;">
+                <div class="kpi-card">
+                  <div class="kpi-label">packages/core/src</div>
+                  <div class="kpi-val is-flame num">2,580 LOC</div>
+                  <div class="kpi-sub"><code>2,457</code> SLOC across 32 files (budget <code>2,000–2,600</code>)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Core Tests</div>
+                  <div class="kpi-val is-good num">46 / 46</div>
+                  <div class="kpi-sub"><code>machine</code> 11 · <code>policy</code> 10 · <code>api</code> 8 · <code>bus</code> 8 · <code>plugin</code> 8 · <code>core</code> 1</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Reducer Speed</div>
+                  <div class="kpi-val num">&lt; 100 ms</div>
+                  <div class="kpi-sub">Deterministic replay &lt; 10 ms · zero I/O or wall-clock calls</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Boundary Purity</div>
+                  <div class="kpi-val is-good num">0 Leaks</div>
+                  <div class="kpi-sub">0 <code>node:*</code>/PG/NATS imports · 8 subpath exports verified</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 1 (Workspace, libfx@0.0.18 & Magnesium)
+             =================================================================== -->
+        <div id="panel-goal-1" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-1" hidden>
+          <div class="panel-stack">
+            <div class="panel-box">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 1 · Commit 2f9407f4</p>
+                  <h3 style="font-size:18px;margin:0;">Explore Live Magnesium Gallery, Checks &amp; Mockups</h3>
+                  <p style="font-size:13px;margin-top:4px;">Cleanroom npm workspaces, <code>&lt; 60s</code> pre-commit loop without <code>--lower</code> ratchets, and dual-preset <code>@iammrduncan/magnesium</code> synced with <code>fxbot</code>.</p>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                  <a class="btn btn-primary btn-sm" href="../mockups/index.html">Open 7-Screen UI Mockups →</a>
+                  <a class="btn btn-sm" href="./index.html">Architecture Explainer</a>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span class="code-card-title">Launch dev-only Magnesium gallery (http://127.0.0.1:5174)</span>
+                    <button type="button" class="btn btn-xs" data-copy-target="g1-cmd-1">Copy</button>
+                  </div>
+                  <pre><code id="g1-cmd-1"># Dev-only design system gallery (never shipped in production Control)
+npm run design:dev
+
+# Verify both presets (thermite.css 36px/600 &amp; fxbot.css 32px/500),
+# Light &amp; Dark themes, and 1440px desktop + 390px mobile viewports.</code></pre>
+                </div>
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span class="code-card-title">Run fast workspace checks &amp; libfx@0.0.18 probes</span>
+                    <button type="button" class="btn btn-xs" data-copy-target="g1-cmd-2">Copy</button>
+                  </div>
+                  <pre><code id="g1-cmd-2"># Full workspace check pipeline (&lt; 60s)
+npm run check -- --all
+
+# Live in-process libfx@0.0.18 contract probes
+node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">packages/harness-libfx/EVALUATION.md</p>
+                  <h3 style="font-size:18px;margin:0;"><code>libfx@0.0.18</code> Evaluation &amp; Goal 4 Shim Scorecard</h3>
+                  <p style="font-size:13px;margin-top:4px;">Pinned exact <code>"libfx": "0.0.18"</code> after 8-dimension live probe comparison vs <code>0.0.16</code> (<code>libfx.node</code> <code>-3.26%</code> smaller, zero Node 22 / N-API regressions).</p>
+                </div>
+                <span class="chip chip-flame">Feeds Directly Into Goal 4</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:185px;">Goal 4 Shim / Surface</th>
+                      <th style="width:130px;">Status on 0.0.18</th>
+                      <th>Measured Behavior &amp; Goal 4 Plan</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>OpenAI <code>reasoning_effort</code> injection</strong></td>
+                      <td><span class="chip chip-good">Retired</span></td>
+                      <td>Handled natively via <code>provider.models[id].reasoningEfforts</code> (gotcha: model <code>id</code> must be listed in <code>provider.models</code>, even as <code>{}</code>).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Synthetic-loopback LAN HTTP rewriter</strong></td>
+                      <td><span class="chip chip-good">Shipped (G1)</span></td>
+                      <td>Already built and tested as <code>createLoopbackRouteFetch</code> in <code>packages/harness-libfx/src/index.ts</code>; supports authed and keyless LAN servers.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Anthropic Messages translator (~250 LOC)</strong></td>
+                      <td><span class="chip chip-needs">Needed (G4)</span></td>
+                      <td><code>custom-provider.js:124</code> still hardcodes <code>openai-chat-completions</code>; keep translator for direct API-key <code>cache_control: ephemeral</code> and <code>thinking</code> blocks.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>SSE usage scanner (~60 LOC)</strong></td>
+                      <td><span class="chip chip-needs">Needed (G4)</span></td>
+                      <td><code>0.0.18</code> now parses OpenAI nested <code>cached_tokens</code> &amp; <code>reasoning_tokens</code>, but <code>cacheWriteTokens</code> and flat/DeepSeek/OpenRouter fields still emit <code>null</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>60 KiB UTF-8 host tool cap</strong></td>
+                      <td><span class="chip chip-needs">Needed (G4)</span></td>
+                      <td><code>libfx</code> hard-fails at <code>65,537 B</code>; cap tool returns at <code>61,440 B</code> with overflow file pointer (JSON-text arg coercion is now native).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Turn/token/wall gates &amp; <code>stallGuard</code></strong></td>
+                      <td><span class="chip chip-needs">Needed (G4)</span></td>
+                      <td>Synchronous <code>options.fetch</code> gates stop with 0 wasted calls; guard indefinite <code>429</code>/<code>500</code> retries (<code>0.0.18</code> now honors integer <code>Retry-After</code>).</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-header">
+                <h3 style="font-size:18px;margin:0;">Goal 1 Highlights</h3>
+                <span class="chip chip-good">Commit 2f9407f4</span>
+              </div>
+              <div class="kpi-grid" style="margin-bottom:0;">
+                <div class="kpi-card">
+                  <div class="kpi-label">Workspaces</div>
+                  <div class="kpi-val num">7 Packages</div>
+                  <div class="kpi-sub"><code>core</code>, <code>control</code>, <code>runner</code>, <code>cli</code>, <code>ui</code>, <code>design-system</code>, <code>harness-libfx</code></div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Magnesium Presets</div>
+                  <div class="kpi-val is-flame num">2 Presets</div>
+                  <div class="kpi-sub"><code>thermite.css</code> (36px / 600) &amp; <code>fxbot.css</code> (32px / 500)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Provider Logos</div>
+                  <div class="kpi-val num">183 SVGs</div>
+                  <div class="kpi-sub">Lazy <code>./provider-logos</code> entry (MIT, 0 cost until opened)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Check Ratchets</div>
+                  <div class="kpi-val is-good num">0 Traps</div>
+                  <div class="kpi-sub">Deleted <code>--lower</code> baselines &amp; regex CSS-ban churn</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- =======================================================================
+       Compact Footer Colophon
+       ======================================================================= -->
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-inner">
+        <div>
+          <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–3 verified.</div>
+        </div>
+        <div class="footer-links" aria-label="Plan documents">
+          <a href="./index.html">Architecture</a>
+          <a href="./process.html">Feature Process</a>
+          <a href="./handoffs.html">Goal Handoffs</a>
+          <a href="../mockups/index.html">Interactive UI Mockups</a>
+          <a href="../roadmap.md">Roadmap (G1–G14)</a>
+          <a href="../decisions.md">Decisions (16)</a>
+          <a href="../requirements.md">Requirements</a>
+          <a href="../process.md">process.md</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      "use strict";
+
+      function esc(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      /* =====================================================================
+         1. Shared Theme Toggle (matches site/index.html & site/process.html)
+         ===================================================================== */
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("theme-toggle");
+      const themeLabel = document.getElementById("theme-label");
+      const storageKey = "thermite-v1-explainer-theme";
+
+      function readStoredTheme() {
+        try { return localStorage.getItem(storageKey); } catch { return null; }
+      }
+      function writeStoredTheme(val) {
+        try { localStorage.setItem(storageKey, val); } catch { /* ignore file:// restrictions */ }
+      }
+      function effectiveTheme() {
+        if (root.dataset.theme === "dark" || root.dataset.theme === "light") return root.dataset.theme;
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      function syncThemeButton() {
+        const isDark = effectiveTheme() === "dark";
+        themeLabel.textContent = isDark ? "Light" : "Dark";
+        themeBtn.setAttribute("aria-pressed", String(isDark));
+        themeBtn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
+      }
+
+      const savedTheme = readStoredTheme();
+      if (savedTheme === "dark" || savedTheme === "light") root.dataset.theme = savedTheme;
+      syncThemeButton();
+
+      themeBtn.addEventListener("click", () => {
+        const next = effectiveTheme() === "dark" ? "light" : "dark";
+        root.dataset.theme = next;
+        writeStoredTheme(next);
+        syncThemeButton();
+      });
+
+      /* Mobile Navigation Drawer */
+      const menuBtn = document.getElementById("menu-toggle");
+      const drawer = document.getElementById("mobile-drawer");
+      menuBtn.addEventListener("click", () => {
+        const open = drawer.classList.toggle("open");
+        menuBtn.setAttribute("aria-expanded", String(open));
+      });
+      drawer.querySelectorAll("a").forEach((a) => {
+        a.addEventListener("click", () => {
+          drawer.classList.remove("open");
+          menuBtn.setAttribute("aria-expanded", "false");
+        });
+      });
+
+      /* =====================================================================
+         2. Clipboard Copy Helper (Secure Context + file:// fallback)
+         ===================================================================== */
+      async function copyText(text) {
+        if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch {
+            // Fall back below when clipboard API is blocked
+          }
+        }
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch { ok = false; }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      document.querySelectorAll("[data-copy-target]").forEach((btn) => {
+        const origLabel = btn.textContent;
+        let timer = 0;
+        btn.addEventListener("click", async () => {
+          const target = document.getElementById(btn.dataset.copyTarget);
+          if (!target) return;
+          const ok = await copyText(target.textContent || "");
+          btn.textContent = ok ? "Copied" : "Copy failed";
+          clearTimeout(timer);
+          timer = setTimeout(() => { btn.textContent = origLabel; }, 2000);
+        });
+      });
+
+      /* =====================================================================
+         3. Goal Handoff Tabs + Wave 1 Milestone Sync
+         ===================================================================== */
+      const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
+      const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
+      const goalIds = ["goal-3", "goal-2", "goal-1"];
+
+      function selectGoal(goalId, scrollToGuide) {
+        const id = goalIds.includes(goalId) ? goalId : "goal-3";
+        tabBtns.forEach((btn) => {
+          const active = btn.dataset.goalTab === id;
+          btn.setAttribute("aria-selected", String(active));
+          const panel = document.getElementById(btn.getAttribute("aria-controls"));
+          if (panel) panel.hidden = !active;
+        });
+        milestoneBtns.forEach((card) => {
+          const active = card.dataset.selectGoal === id;
+          card.classList.toggle("is-selected", active);
+          const footerLabel = card.querySelector(".milestone-foot span:last-child");
+          if (footerLabel) {
+            const num = card.dataset.selectGoal.replace("goal-", "");
+            footerLabel.textContent = active ? "Viewing handoff" : `Open Goal ${num} handoff →`;
+          }
+        });
+        if (scrollToGuide) {
+          const guide = document.getElementById("handoff-guide");
+          if (guide) guide.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+
+      tabBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.dataset.goalTab;
+          selectGoal(id, false);
+          try { history.replaceState(null, "", `#${id}`); } catch { /* ignore file:// history restriction */ }
+        });
+      });
+
+      milestoneBtns.forEach((card) => {
+        card.addEventListener("click", () => {
+          const id = card.dataset.selectGoal;
+          selectGoal(id, true);
+          try { history.replaceState(null, "", `#${id}`); } catch { /* ignore file:// history restriction */ }
+        });
+      });
+
+      document.querySelectorAll("[data-jump-goal]").forEach((a) => {
+        a.addEventListener("click", () => {
+          selectGoal(a.dataset.jumpGoal, false);
+        });
+      });
+
+      const initialHash = window.location.hash.replace(/^#/, "");
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-3", false);
+
+      /* =====================================================================
+         4. Runtime Live Portal URL Derivation + Playbook Sync + Health Check
+         ===================================================================== */
+      const portalInput = document.getElementById("portal-url");
+      const resetPortalBtn = document.getElementById("reset-portal-btn");
+      const checkPortalBtn = document.getElementById("check-portal-btn");
+      const docsLink = document.getElementById("link-portal-docs");
+      const openApiLink = document.getElementById("link-portal-openapi");
+      const catalogLink = document.getElementById("link-portal-catalog");
+      const healthBar = document.getElementById("portal-health-bar");
+      const healthText = document.getElementById("portal-health-text");
+      const healthChip = document.getElementById("portal-health-chip");
+      const playbookPreview = document.getElementById("playbook-base-preview");
+      const tplNodes = Array.from(document.querySelectorAll("code[data-tpl]"));
+
+      function deriveDefaultPortalUrl() {
+        const proto = window.location.protocol;
+        const host = window.location.hostname;
+        if ((proto === "http:" || proto === "https:") && host) {
+          return `${proto}//${host}:8800`;
+        }
+        return "http://127.0.0.1:8800";
+      }
+
+      function normalizeBase(raw) {
+        const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+        return trimmed || deriveDefaultPortalUrl();
+      }
+
+      function syncPortalUrl() {
+        const base = normalizeBase(portalInput.value);
+        docsLink.href = `${base}/docs`;
+        openApiLink.href = `${base}/v1/openapi.json`;
+        catalogLink.href = `${base}/v1/catalog.json`;
+        playbookPreview.textContent = base;
+        tplNodes.forEach((node) => {
+          node.textContent = (node.dataset.tpl || "").replaceAll("${BASE}", base);
+        });
+        const healthTarget = document.getElementById("portal-health-target");
+        if (healthTarget) healthTarget.textContent = `${base}/v1/health`;
+      }
+
+      portalInput.value = deriveDefaultPortalUrl();
+      syncPortalUrl();
+
+      portalInput.addEventListener("input", syncPortalUrl);
+      resetPortalBtn.addEventListener("click", () => {
+        portalInput.value = deriveDefaultPortalUrl();
+        syncPortalUrl();
+      });
+
+      checkPortalBtn.addEventListener("click", async () => {
+        const base = normalizeBase(portalInput.value);
+        const url = `${base}/v1/health`;
+        const started = performance.now();
+        healthBar.classList.remove("is-ok", "is-warn");
+        healthChip.className = "chip chip-working";
+        healthChip.textContent = "Checking...";
+        healthText.textContent = `Fetching ${url} ...`;
+
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4000);
+        try {
+          const res = await fetch(url, { mode: "cors", signal: controller.signal });
+          const ms = Math.round(performance.now() - started);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          healthBar.classList.add("is-ok");
+          healthChip.className = "chip chip-good";
+          healthChip.textContent = `Online · ${ms} ms`;
+          healthText.innerHTML = `<strong>Control reachable:</strong> v${esc(data.version || "1.0")} · NATS <code>${esc(data.natsUrl || "configured")}</code> · Ready to launch <code>/docs</code>.`;
+        } catch (err) {
+          healthBar.classList.add("is-warn");
+          healthChip.className = "chip chip-needs";
+          healthChip.textContent = "Offline / CORS";
+          const detail = err && err.name === "AbortError" ? "timed out after 4s" : "unreachable or blocked by cross-origin CORS";
+          healthText.innerHTML = `<strong>Could not read <code>${esc(url)}</code> (${esc(detail)}).</strong> Start the playground with <code>npm run dev:portal</code> (or <code>THERMITE_HOST=0.0.0.0 npm run dev:portal</code> for Tailscale), or click <strong>Open Live API &amp; MCP Portal →</strong> directly in a new tab.`;
+        } finally {
+          clearTimeout(timeout);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

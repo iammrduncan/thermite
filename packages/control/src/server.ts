@@ -20,7 +20,12 @@ type O2 = { secretKeyPath?: S; pluginHost?: PluginHost; host?: S; port?: number;
 type O3 = { wsFallbackUrl?: S; busCaPem?: S; natsWsUpstreamUrl?: S; natsWsPath?: S; reposDir?: S };
 type Fx = (e: Effect) => void | Promise<void>;
 type O4 = { natsUsersConfig?: NUC; jobTokens?: JobTokenStore; noAuthLoopback?: boolean };
-type O5 = { skipMigrate?: boolean; now?: () => number; onEffect?: Fx };
+type O5 = {
+  skipMigrate?: boolean;
+  now?: () => number;
+  onEffect?: Fx;
+  devDemoTokens?: () => Record<string, unknown>;
+};
 export type ControlServerOptions = Readonly<O1 & O2 & O3 & O4 & O5>;
 type S1 = { server: Server; url: S; port: number; natsUrl: S; wsFallbackUrl: S };
 type S2 = { door: DoorExecutor; record: ControlRecord; sql: PluginSql; bus?: B.ControlBus };
@@ -115,7 +120,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const wsFallbackUrl = opts.wsFallbackUrl ?? `ws://${host}:${port}${wsPath}`;
   const noAuthLoopback = opts.noAuthLoopback ?? process.env.THERMITE_NO_AUTH_LOOPBACK === "1";
   const r1 = { door, sql, pluginHost, natsUrl, wsFallbackUrl, busCaPem };
-  rest = createRestHandler({ ...r1, noAuthLoopback, now });
+  rest = createRestHandler({ ...r1, noAuthLoopback, now, devDemoTokens: opts.devDemoTokens });
   const c1 = { server, url, port, natsUrl, wsFallbackUrl, door, record };
   const c2 = { sql, bus, secrets, jobTokens, pluginHost };
   const close = async () => {

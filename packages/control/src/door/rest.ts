@@ -5,6 +5,7 @@ import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import * as A from "../auth/index.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
+import { buildApiCatalog, buildOpenApiSpec, renderApiPortalHtml } from "./portal.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
 const MCP_ERR: Record<string, number> = {
@@ -16,7 +17,13 @@ type S = string;
 type Obj = Record<S, unknown>;
 type StrMap = Record<S, S>;
 type O1 = { door: Api.DoorExecutor; sql: PluginSql; pluginHost?: PluginHost; natsUrl: S };
-type O2 = { wsFallbackUrl: S; busCaPem?: S; noAuthLoopback?: boolean; now?: () => number };
+type O2 = {
+  wsFallbackUrl: S;
+  busCaPem?: S;
+  noAuthLoopback?: boolean;
+  now?: () => number;
+  devDemoTokens?: () => Obj;
+};
 export type RestHandlerOptions = Readonly<O1 & O2>;
 const str = String;
 const asObj = (v: unknown): Obj =>
@@ -92,6 +99,18 @@ export function createRestHandler(opts: RestHandlerOptions) {
       return true;
     };
     try {
+      if (key === "GET /docs" || key === "GET /docs/") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-cache",
+        });
+        res.end(renderApiPortalHtml());
+        return true;
+      }
+      if (key === "GET /v1/openapi.json") return send(200, buildOpenApiSpec(door.listActions()));
+      if (key === "GET /v1/catalog.json") return send(200, buildApiCatalog(door.listActions()));
+      if (key === "GET /v1/dev/demo-tokens" && opts.devDemoTokens)
+        return send(200, opts.devDemoTokens(), { "cache-control": "no-store" });
       if (key === "GET /v1/health") return send(200, health);
       if (key === "POST /v1/auth/bootstrap" || key === "POST /v1/auth/login") {
         const b = await readObj(req);

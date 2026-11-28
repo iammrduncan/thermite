@@ -126,6 +126,13 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
   - Once the owner verifies the **Human checks**, move the phase doc in the same commit: `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md` and update any links.
   - Later bug fixes to a completed phase append a dated note under `## What the build changed` rather than spawning a new phase file.
 
+#### End-of-Goal Owner Handoff Contract
+Every completed goal on branch `v1` (Goals 3–14) closes out with four standing owner deliverables so hands-on review takes minutes instead of archaeology:
+1. **Next Goal command:** Provide the exact, ready-to-run `/goal` command to start the next goal from [`roadmap.md`](roadmap.md), naming its scope and target branch (`v1`).
+2. **Handoff added to the Goal Handoffs Hub & served live:** Update [`site/handoffs.html`](site/handoffs.html) in the same close-out with the completed goal's status + commit SHA on the progress tracker, hands-on CLI/`curl` verification commands, relative-path "Go look here in the code" walkthrough, and honest verification scorecard — deriving live portal URLs from `window.location.hostname` at runtime (zero hardcoded private hosts or IPs) so the hub works immediately over both `127.0.0.1` and Tailscale.
+3. **Live API & MCP portal kept in sync automatically:** Because Control's `GET /docs`, `GET /v1/openapi.json`, and `GET /v1/catalog.json` derive dynamically from `core/api` (`door.listActions()`) and `evaluatePolicy()`, every new or changed action updates the interactive portal automatically without hand-maintained doc copies (verified via `npm run dev:portal` and `packages/control/tests/portal.test.ts`).
+4. **Verified & pushed cleanly to `v1`:** Pass `npm run check -- --all` (`< 60s`) and `node scripts/checks/public.mjs --untracked` (`0` hits in tracked/new files) on the exact staged tree, commit with a strictly public-safe message, and push to `origin/v1`.
+
 ---
 
 ## 4. Hard Anti-Slop Red Lines (Automatic Reject)
