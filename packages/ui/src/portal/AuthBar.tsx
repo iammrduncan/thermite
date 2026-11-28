@@ -236,10 +236,8 @@ export function AuthBar({
 
         <div className="flex flex-wrap items-center gap-2">
           <Chip tone={identityTone} className="max-w-full">
-            <span className="truncate font-mono text-[11px] font-medium">
-              {identity.principalId
-                ? `${identity.principalId} · ${identity.summary}`
-                : identity.summary}
+            <span className="truncate text-xs font-medium">
+              {identity.label ? `${identity.label} · ${identity.summary}` : identity.summary}
             </span>
           </Chip>
 

@@ -103,7 +103,7 @@ export interface TryResponse {
 
 export interface IdentityState {
   readonly state: "idle" | "checking" | "ok" | "error";
-  readonly principalId?: string;
+  readonly label?: string;
   readonly summary: string;
 }
 

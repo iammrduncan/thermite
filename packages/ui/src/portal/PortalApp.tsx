@@ -129,16 +129,18 @@ export function PortalApp() {
           headers: buildAuthHeaders(mode, token, role),
         });
         const data = (await res.json().catch(() => ({}))) as {
-          principalId?: string;
-          grant?: { capabilities?: unknown[] };
+          grant?: { label?: string; principalKind?: string; capabilities?: unknown[] };
           error?: { message?: string };
         };
         if (res.ok && data.grant) {
           const caps = Array.isArray(data.grant.capabilities) ? data.grant.capabilities : [];
-          const capLabel = caps.includes("*") ? "* (all)" : `${caps.length} caps`;
+          const capLabel = caps.includes("*") ? "all capabilities" : `${caps.length} capabilities`;
+          const label =
+            data.grant.label ||
+            (data.grant.principalKind === "owner_session" ? "Owner session" : "Authenticated");
           setIdentity({
             state: "ok",
-            principalId: data.principalId,
+            label,
             summary: capLabel,
           });
         } else {
