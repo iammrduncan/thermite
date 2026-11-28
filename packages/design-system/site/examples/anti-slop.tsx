@@ -174,8 +174,8 @@ export default function AntiSlopComparisons() {
 
       <Comparison
         number="03"
-        title="Plaintext token visible in DOM & snippet → Masked SecretValue + $THERMITE_TOKEN"
-        why="Rendering raw tokens in the DOM or code blocks leaks credentials during screen shares and screenshots. Mask with SecretValue and keep visible commands on $THERMITE_TOKEN."
+        title="Token shown in UI or snippet → No active token in UI + $THERMITE_TOKEN"
+        why="Active tokens never belong in headers, auth bars, or visible snippets — even masked reveal pills invite leaks. Show only the human grant label in persistent UI, keep commands on $THERMITE_TOKEN, and reserve copy-only SecretValue for one-time token creation."
         avoid={
           <div className="flex flex-col gap-3">
             <div className="rounded-md border bg-sidebar px-3 py-2 font-mono text-xs break-all text-foreground">
@@ -190,7 +190,8 @@ export default function AntiSlopComparisons() {
         use={
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-2">
-              <SecretValue value={SAFE_MASKED_TOKEN} label="Bearer token" allowReveal />
+              <Chip state={{ word: "dev-owner · all capabilities", tone: "good" }} />
+              <SecretValue value={SAFE_MASKED_TOKEN} label="Newly minted token" />
             </div>
             <pre className="overflow-x-auto rounded-md border bg-sidebar p-3 font-mono text-xs text-foreground">
               {`curl -H "Authorization: Bearer $THERMITE_TOKEN" \\

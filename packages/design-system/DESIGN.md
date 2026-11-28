@@ -110,12 +110,12 @@ Never ship a bare `"No data available"` message or an unlabelled spinner.
 
 ### Secrets & Tokens Rule (Non-Negotiable)
 
-Raw credentials must never leak to screen shares, screenshots, shoulder surfers, or copied DOM text.
+Raw credentials must never leak to screen shares, screenshots, shoulder surfers, or copied DOM text — and active or stored tokens do not belong on persistent UI screens at all.
 
-1. **Never render raw secrets visibly in DOM text.** Bearer tokens (`thm_tok_...`), join tokens (`thm_join_...`), API keys (`sk-...`, `ghp_...`), and passwords must NEVER appear unmasked in visible text, `aria-label`, `title`, or `data-*` attributes by default.
-2. **Always display secrets with `SecretValue`.** `SecretValue` formats through `maskSecret()` (`thm_tok_••••••••` for recognized non-secret prefixes, `••••••••••••` otherwise). Its 1-click **Copy** button copies the real secret via `copyText()` without unmasking on screen. Optional `allowReveal` renders a Show/Hide toggle that starts hidden (`false`) and automatically re-masks whenever `value` changes.
-3. **Always accept secret input with `SecretInput`.** `SecretInput` wraps stock `Input` with `type="password"` by default, `autoComplete="off"`, `spellCheck={false}`, and an inline Show/Hide toggle.
-4. **Never interpolate raw tokens into displayed code snippets.** Visible `<pre>` blocks (`curl`, TypeScript, JavaScript, JSON-RPC) must always show `$THERMITE_TOKEN` or `process.env.THERMITE_TOKEN`. When an active session token exists, offer an explicit **"Copy with active token"** button that writes the runnable command straight to the clipboard without ever rendering the raw token in the DOM.
+1. **Never display active or stored tokens anywhere in Thermite UI.** Do not put bearer tokens, internal `token:<grantId>` strings, or persistent masked token preview/reveal widgets in headers, auth bars, or entity views. Show the human-readable caller or grant label (`dev-owner · all capabilities`), never the credential.
+2. **One-time minted secret copy only (`SecretValue`, copy-only by default).** Only at the moment a brand-new token is created (e.g. minting a `PolicyGrant` or join token), render `SecretValue` (masked via `maskSecret()`, 1-click **Copy** via `copyText()`, **no reveal eye**). Once dismissed, the token is never displayed again.
+3. **Always accept secret form entry with `SecretInput`.** `SecretInput` wraps stock `Input` with `type="password"` by default, `autoComplete="off"`, and `spellCheck={false}` for passwords or pasted credentials.
+4. **Never interpolate raw tokens into displayed code snippets.** Visible `<pre>` blocks (`curl`, TypeScript, JavaScript, JSON-RPC) must always show `$THERMITE_TOKEN` or `process.env.THERMITE_TOKEN`.
 
 ---
 
@@ -131,7 +131,7 @@ Import composed parts from `@iammrduncan/magnesium/parts` and stock primitives f
 | `Things` / `Thing` vs. `Grid` / `Named` | `/parts` | Use `Things` for 1–4 items with inline sparkline/chip; switch to `Grid` (table) at 5+ rows or multi-column scanning | Wrapping each row in its own bordered card |
 | `Stat`, `Stats`, `Sparkline`, `ShareBar`, `Change` | `/parts` | Up to 4 real metrics with unit, baseline note, and history (`tone="good"` for objective, `"none"` for guard) | Invented KPIs, missing baselines, or >4 tiles in a row |
 | `NeedCard` | `/parts` | Pending owner decisions that require explicit attention; amber `needs` surface with primary action last | Routine notices or completed items |
-| `SecretValue`, `SecretInput`, `maskSecret` | `/parts` | Every displayed or editable bearer token, join token, API key, or password | Public non-secret identifiers (use `CopyId`) |
+| `SecretValue`, `SecretInput`, `maskSecret` | `/parts` | One-time copy of a freshly minted token (`SecretValue`, copy-only) or password/token form entry (`SecretInput`) | Active/stored tokens in headers or auth bars (never display them); public IDs (use `CopyId`) |
 | `CopyId`, `copyText` | `/parts` | Public copyable IDs (`run-0007`, commit SHAs) with HTTP-safe clipboard fallback | Secrets or tokens (use `SecretValue`) |
 | `Chip`, `Dot`, `Count`, `Legend` | `/parts` | Real runtime/review states (`Chip`), tight-space state (`Dot`), pending decision count (`Count`), chart key (`Legend`) | Decorative eyebrows, marketing tags, static headings |
 | `Act`, `IconAct`, `TextLink` | `/parts` | `look="main"` (1 per view, last), `plain` (default), `red` (destructive), `text` (inline Undo); `IconAct` for labelled icon buttons | Adding decorative arrows or multiple `main` buttons in one row |
@@ -188,5 +188,5 @@ Before shipping any screen or part:
 - [ ] Flat hairline structure with no card-in-card nesting, no eyebrow pills above `<h1>`, no decorative badges, and no coloured left stripes.
 - [ ] Zero generic AI icons (`SparklesIcon`, stars, robots, orbs), zero decorative emoji, zero decorative arrows on buttons, and zero endless pulse/bounce loops.
 - [ ] Every number, delta, and table row is real (or clearly labelled in gallery examples); empty, loading, and error states state cause and next action.
-- [ ] Every displayed secret uses `SecretValue`, every secret input uses `SecretInput`, and every displayed code snippet uses `$VAR` placeholders rather than raw tokens.
+- [ ] Zero active or stored tokens shown anywhere in the UI (no raw tokens, no `token:<grantId>`, no persistent token preview widgets); one-time minted secrets use copy-only `SecretValue`, secret form inputs use `SecretInput`, and code snippets stay on `$VAR`.
 - [ ] Passes light mode, dark mode, desktop (`1440×900`), mobile (`390×844`, `0px` horizontal overflow), keyboard navigation, and `npm run check:design`.

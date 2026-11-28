@@ -21,11 +21,11 @@ export default function BrandSlotsAndIds() {
 
       <div className="flex flex-wrap items-center gap-6 border-t pt-6">
         <div className="flex flex-col gap-1.5">
-          <span className="text-xs text-quiet">Masked secret with Copy &amp; optional reveal</span>
-          <SecretValue value={DEMO_BEARER_TOKEN} label="API token" allowReveal />
+          <span className="text-xs text-quiet">One-time minted secret (copy-only, no reveal)</span>
+          <SecretValue value={DEMO_BEARER_TOKEN} label="API token" />
         </div>
         <div className="flex w-full max-w-xs flex-col gap-1.5">
-          <span className="text-xs text-quiet">Masked secret input</span>
+          <span className="text-xs text-quiet">Secret form input</span>
           <SecretInput label="API token" placeholder="Paste bearer token" />
         </div>
       </div>

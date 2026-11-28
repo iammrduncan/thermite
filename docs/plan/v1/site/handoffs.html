@@ -1265,7 +1265,7 @@
               <li><span class="k">Latest Completed</span><span class="v mono">Goal 3 (Magnesium Portal)</span></li>
               <li><span class="k">Next Up</span><span class="v">Goal 4 · harness-libfx &amp; Walls</span></li>
               <li><span class="k">Shipped Core + Backbone</span><span class="v mono">5,672 raw LOC (G2 + G3)</span></li>
-              <li><span class="k">Live Portal Stack</span><span class="v"><code>@iammrduncan/magnesium</code> + <code>SecretValue</code></span></li>
+              <li><span class="k">Live Portal Stack</span><span class="v"><code>@iammrduncan/magnesium</code> (zero tokens in UI)</span></li>
               <li><span class="k">Unified core/api Surface</span><span class="v mono">35 actions · REST + MCP + CLI</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
@@ -1281,7 +1281,7 @@
                 <span class="quiet-meta mono" data-portal-base-display>http://127.0.0.1:8800</span>
               </div>
               <p style="font-size:13px;">
-                Built with real <code>@iammrduncan/magnesium</code> (<code>packages/ui/src/portal/</code>, served by Control at <code>/docs</code>). Masks every active bearer token via <code>SecretValue</code> / <code>SecretInput</code> and uses <code>$THERMITE_TOKEN</code> code placeholders.
+                Built with real <code>@iammrduncan/magnesium</code> (<code>packages/ui/src/portal/</code>, served by Control at <code>/docs</code>). Never renders active tokens in the UI, masks custom credentials via <code>SecretInput</code>, and keeps all code snippets on <code>$THERMITE_TOKEN</code>.
               </p>
               <div class="quick-launch-links">
                 <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Open Portal (/docs)</a>
@@ -1566,7 +1566,7 @@
                   <p class="section-kicker" style="margin-bottom:4px;">Goal 3 · Step 1 of 4</p>
                   <h3>Live API &amp; MCP Portal + Magnesium Gallery Launchers</h3>
                 </div>
-                <span class="quiet-meta mono">35 core/api actions · Magnesium + SecretValue</span>
+                <span class="quiet-meta mono">35 core/api actions · Magnesium</span>
               </div>
 
               <div class="launcher-surface">
@@ -1578,7 +1578,7 @@
                   </div>
                   <p style="font-size:13px;">
                     Control serves the Magnesium-built Live API &amp; MCP Portal at <code>/docs</code> from <code>packages/ui/src/portal/</code> via <code>packages/control/src/door/portal.ts</code> (replacing the old handwritten HTML file).
-                    All active bearer tokens and custom credentials stay masked visually via <code>SecretValue</code> and <code>SecretInput</code>, and displayed code snippets always use <code>$THERMITE_TOKEN</code> placeholders with 1-click copy.
+                    Active bearer tokens are never shown anywhere in the UI (only human-readable caller labels appear), custom credential entry uses password-masked <code>SecretInput</code>, and displayed code snippets stay on <code>$THERMITE_TOKEN</code>.
                     The URL below derives at runtime from <code>window.location.hostname</code> on port <code>8800</code> (fallback <code>http://127.0.0.1:8800</code>).
                   </p>
 
@@ -1622,7 +1622,7 @@ THERMITE_HOST=0.0.0.0 npm run dev:portal</code></pre>
                     <div>
                       <h4 style="margin:0 0 6px;font-size:13.5px;color:var(--ink);">Dev Playground Seeded State &amp; Masking</h4>
                       <ul class="clean-list" style="margin-top:4px;font-size:12.5px;">
-                        <li><strong>Masked Demo Tokens:</strong> Owner login <code>owner</code> / <code>thermite-dev</code> plus 4 pre-minted profile tokens via <code>GET /v1/dev/demo-tokens</code> (fail-closed <code>404</code> in production). Tokens render masked via <code>SecretValue</code> and never print raw on screen or stdout.</li>
+                        <li><strong>Zero Active Tokens in UI:</strong> Owner login <code>owner</code> / <code>thermite-dev</code> plus 4 pre-minted dev profiles via <code>GET /v1/dev/demo-tokens</code> (fail-closed <code>404</code> in production). Active tokens are never displayed in the portal UI or printed to stdout.</li>
                         <li><strong>Seeded Data:</strong> Enrolled <code>local-workstation</code> (<code>device-cpu</code> + <code>wall-container</code> passed), sample campaign <code>matmul-cpu-demo</code>, live run, submitted attempt, and open approval need.</li>
                       </ul>
                     </div>
@@ -1921,7 +1921,7 @@ curl -sS -w " (HTTP %{http_code})\n" -H "authorization: Bearer $VIEWER_TOK" "${B
                         <code>packages/ui/src/portal/</code><br>
                         <code>packages/ui/src/brand/mark.tsx</code>
                       </td>
-                      <td>Built with real <code>@iammrduncan/magnesium</code> primitives, parts, and <code>thermite.css</code> light/dark surfaces plus the hand-drawn Thermy mark (<code>PortalApp</code>, <code>AuthBar</code>, <code>ApiReference</code>, <code>McpMatrix</code>, <code>TryItPanel</code>, <code>snippets</code>). Masks all active tokens via <code>SecretValue</code>, custom bearer &amp; passwords via <code>SecretInput</code>, and displays <code>$THERMITE_TOKEN</code> placeholders in every code snippet.</td>
+                      <td>Built with real <code>@iammrduncan/magnesium</code> primitives, parts, and <code>thermite.css</code> light/dark surfaces plus the hand-drawn Thermy mark (<code>PortalApp</code>, <code>AuthBar</code>, <code>ApiReference</code>, <code>McpMatrix</code>, <code>TryItPanel</code>, <code>snippets</code>). Never renders active tokens anywhere in the UI, masks password/custom inputs via <code>SecretInput</code>, and displays <code>$THERMITE_TOKEN</code> placeholders in every code snippet.</td>
                     </tr>
                     <tr>
                       <td><strong>Magnesium Guidelines &amp; Secret Parts</strong></td>

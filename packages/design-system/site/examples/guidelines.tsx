@@ -117,19 +117,21 @@ export default function GuidelinesReference() {
 
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-1">
-          <h3 className="text-base font-semibold text-foreground">Live secret masking</h3>
+          <h3 className="text-base font-semibold text-foreground">
+            Secret hygiene (copy-once only)
+          </h3>
           <p className="max-w-[720px] text-soft">
-            <Mono>SecretValue</Mono> keeps only a recognized non-secret prefix (or full bullets) in
-            the DOM. Clicking Copy writes the real secret to the clipboard without revealing it; the
-            optional eye toggle starts hidden and resets if the value changes.
+            Never show active or stored tokens in headers, auth bars, or persistent views. Use{" "}
+            <Mono>SecretValue</Mono> (masked, copy-only) strictly for one-time freshly minted tokens
+            at creation, and <Mono>SecretInput</Mono> for password or token entry.
           </p>
         </div>
 
         <div className="grid gap-6 border-t pt-4 md:grid-cols-2">
           <div className="flex min-w-0 flex-col gap-4">
             <div className="flex flex-col gap-1.5">
-              <span className="text-xs text-quiet">Recognized token prefix (allowReveal)</span>
-              <SecretValue value={DEMO_TOKEN} label="Bearer token" allowReveal />
+              <span className="text-xs text-quiet">One-time minted token (copy-only)</span>
+              <SecretValue value={DEMO_TOKEN} label="Bearer token" />
             </div>
             <div className="flex flex-col gap-1.5">
               <span className="text-xs text-quiet">Unprefixed secret (copy-only)</span>
