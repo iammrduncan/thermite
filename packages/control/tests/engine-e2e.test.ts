@@ -1,0 +1,1607 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { promisify } from "node:util";
+import { isThermiteError } from "@thermite/core/errors";
+import type { ControlState, RunConfig } from "@thermite/core/machine";
+import { createPluginHost, type HarnessEvent, type PluginApi } from "@thermite/core/plugin";
+import { createLibfxHarnessPlugin } from "@thermite/harness-libfx";
+import {
+  createJudgeSnapshot,
+  createMatmulSampleBareRepo,
+  MATMUL_CPU_JUDGE_FILES,
+  MATMUL_CPU_OPTIMIZED_KERNEL,
+  MATMUL_CPU_SAMPLE_YAML,
+  manifestToRunConfig,
+  parseCampaignYaml,
+} from "../src/campaigns/index.ts";
+import {
+  assertDevicesDrained,
+  buildTurnInstructions,
+  createCampaignEngine,
+  createStatisticalJudgePlugin,
+  evaluatePairedBlocks,
+  evaluateThreshold,
+  fetchAndArchiveSeeds,
+  pairedLogRatios,
+  registerDefaultJudge,
+  runAACalibration,
+  STATISTICAL_JUDGE_ID,
+  scheduleInterleavedBlocks,
+  studentTCritical,
+  twoSidedPValue,
+} from "../src/engine/index.ts";
+import { createGitSyncPlugin, gitDir } from "../src/plugins/git-sync/index.ts";
+import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
+import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
+import { createTestPgSql } from "./helpers/pg-test.ts";
+
+const execFileP = promisify(execFile);
+const META_URL = `http://${[169, 254, 169, 254].join(".")}/latest/meta-data/`;
+const OWNER = { principalId: "owner-e2e", principalKind: "owner_session" as const };
+
+function sseResponse(chunks: readonly unknown[]): Response {
+  const enc = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      for (const c of chunks) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(c)}\n\n`));
+      ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+      ctrl.close();
+    },
+  });
+  return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+function textChunks(text: string): unknown[] {
+  return [
+    {
+      id: "cmpl-t",
+      object: "chat.completion.chunk",
+      choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+    },
+    {
+      id: "cmpl-t",
+      object: "chat.completion.chunk",
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+    },
+    {
+      id: "cmpl-t",
+      object: "chat.completion.chunk",
+      choices: [],
+      usage: { prompt_tokens: 40, completion_tokens: 15 },
+    },
+  ];
+}
+
+function toolCallChunks(
+  calls: readonly { id: string; name: string; args: Record<string, unknown> }[],
+): unknown[] {
+  return [
+    ...calls.map((c, idx) => ({
+      id: "cmpl-tc",
+      object: "chat.completion.chunk",
+      choices: [
+        {
+          index: 0,
+          delta: {
+            ...(idx === 0 ? { role: "assistant" } : {}),
+            tool_calls: [
+              {
+                index: idx,
+                id: c.id,
+                type: "function",
+                function: { name: c.name, arguments: JSON.stringify(c.args) },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    })),
+    {
+      id: "cmpl-tc",
+      object: "chat.completion.chunk",
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+    },
+    {
+      id: "cmpl-tc",
+      object: "chat.completion.chunk",
+      choices: [],
+      usage: { prompt_tokens: 50, completion_tokens: 20 },
+    },
+  ];
+}
+
+function makeModelConfig() {
+  return {
+    model: { id: "scripted-model" },
+    provider: {
+      id: "mock-openai",
+      authKind: "api_key" as const,
+      apiShape: "openai_chat" as const,
+      baseUrl: "http://127.0.0.1/mock-v1",
+    },
+    credentials: async () => ({ apiKey: "mock-e2e-key" }),
+  };
+}
+
+function makeMemorySecrets(initial: Record<string, string> = {}): PluginApi["secrets"] {
+  const m = new Map(Object.entries(initial));
+  return {
+    get: async (k) => m.get(k) ?? null,
+    set: async (k, v) => {
+      if (v === null) m.delete(k);
+      else m.set(k, v);
+    },
+  };
+}
+
+function createHost() {
+  return createPluginHost({
+    thermiteVersion: "1.0.0",
+    callAction: async () => {
+      throw new Error("Unexpected callAction in engine E2E");
+    },
+  });
+}
+
+async function runMatmulBenchForCommit(opts: {
+  mirrorDir: string;
+  commitRef: string;
+  snapshotDir: string;
+  size: number;
+  iters?: number;
+}): Promise<{ ok: boolean; timeMs: number; gflops: number }> {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-eval-"));
+  try {
+    const kernel = await gitDir(opts.mirrorDir, ["show", `${opts.commitRef}:src/matmul.mjs`]);
+    const kernelPath = path.join(tmp, "src", "matmul.mjs");
+    const outFile = path.join(tmp, "res.json");
+    await fs.mkdir(path.dirname(kernelPath), { recursive: true });
+    await fs.writeFile(kernelPath, kernel, "utf8");
+    const benchArgs = [
+      path.join(opts.snapshotDir, "bench.mjs"),
+      "--size",
+      String(opts.size),
+      "--iters",
+      String(opts.iters ?? 6),
+      "--kernel",
+      kernelPath,
+      "--out",
+      outFile,
+    ];
+    await execFileP(process.execPath, benchArgs, { timeout: 15_000 });
+    const chk = await execFileP(
+      process.execPath,
+      [path.join(opts.snapshotDir, "check.mjs"), outFile],
+      {
+        timeout: 10_000,
+      },
+    );
+    const parsed = JSON.parse(chk.stdout.trim().split("\n").pop() ?? "{}") as {
+      time_ms?: number;
+      gflops?: number;
+      correct?: boolean;
+    };
+    return {
+      ok: parsed.correct === true && Number(parsed.time_ms) > 0,
+      timeMs: Number(parsed.time_ms ?? 0),
+      gflops: Number(parsed.gflops ?? 0),
+    };
+  } catch {
+    return { ok: false, timeMs: 0, gflops: 0 };
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+}
+
+describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () => {
+  test("stats math: Student's t critical/p-value, paired log-ratios, Bonferroni CIs, and fail-closed A/A", async () => {
+    // Student's t critical values verified against exact tables across small & large df
+    assert.ok(Math.abs(studentTCritical(1, 0.05) - 12.7062047) < 1e-4);
+    assert.ok(Math.abs(studentTCritical(3, 0.05) - 3.1824463) < 1e-4);
+    assert.ok(Math.abs(studentTCritical(10, 0.05) - 2.2281389) < 1e-4);
+    assert.ok(Math.abs(studentTCritical(100, 0.05) - 1.9839715) < 1e-4);
+    assert.ok(Math.abs(twoSidedPValue(2.2281389, 10) - 0.05) < 1e-5);
+    assert.equal(twoSidedPValue(0, 5), 1);
+
+    // Positive log-ratio always means improvement for both min and max
+    const minR = pairedLogRatios([10, 20], [5, 10], "min");
+    const maxR = pairedLogRatios([5, 10], [10, 20], "max");
+    assert.ok(Math.abs((minR[0] ?? 0) - Math.LN2) < 1e-12);
+    assert.ok(Math.abs((maxR[0] ?? 0) - Math.LN2) < 1e-12);
+    assert.throws(() => pairedLogRatios([0, 1], [1, 1], "min"), RangeError);
+
+    // Paired block classification with Bonferroni adjustment
+    const imp = evaluatePairedBlocks({
+      baseline: [10.0, 10.2, 9.8, 10.1],
+      candidate: [5.0, 5.1, 4.9, 5.05],
+      direction: "min",
+      looks: 2,
+    });
+    assert.equal(imp.outcome, "improve");
+    assert.equal(imp.alphaAdjusted, 0.025);
+    assert.ok(imp.ciLow > 0 && imp.pctDelta > 90);
+
+    const reg = evaluatePairedBlocks({
+      baseline: [5.0, 5.1, 4.9, 5.05],
+      candidate: [10.0, 10.2, 9.8, 10.1],
+      direction: "min",
+    });
+    assert.equal(reg.outcome, "regress");
+    assert.ok(reg.ciHigh < 0);
+
+    const eq = evaluatePairedBlocks({
+      baseline: [10.0, 10.01, 9.99, 10.0],
+      candidate: [10.0, 10.0, 10.0, 10.0],
+      direction: "min",
+      equivalenceBand: 0.01,
+    });
+    assert.equal(eq.outcome, "neutral");
+    assert.equal(eq.reason, "within_equivalence_band");
+
+    // Single sample fails closed (neutral, cannot promote without variance estimate)
+    const single = evaluatePairedBlocks({ baseline: [10], candidate: [5], direction: "min" });
+    assert.equal(single.outcome, "neutral");
+    assert.equal(single.reason, "insufficient_samples");
+
+    // Fail-closed A/A calibration checks
+    assert.equal(runAACalibration([{ a1: [1, 1], a2: [1, 1] }]).ok, false);
+    const noisyAA = runAACalibration([
+      { a1: [10, 20, 10, 20], a2: [20, 10, 20, 10] },
+      { a1: [10, 20, 10, 20], a2: [20, 10, 20, 10] },
+      { a1: [10, 20, 10, 20], a2: [20, 10, 20, 10] },
+    ]);
+    assert.equal(noisyAA.ok, false);
+    assert.ok(noisyAA.noiseFloor > 0.25);
+
+    const biasedAA = runAACalibration([
+      { a1: [10.0, 10.1, 9.9, 10.0], a2: [8.0, 8.1, 7.9, 8.0] },
+      { a1: [10.0, 10.1, 9.9, 10.0], a2: [8.0, 8.1, 7.9, 8.0] },
+      { a1: [10.0, 10.1, 9.9, 10.0], a2: [8.0, 8.1, 7.9, 8.0] },
+    ]);
+    assert.equal(biasedAA.ok, false);
+    assert.equal(biasedAA.falsePositiveRate, 1);
+
+    const cleanAA = runAACalibration([
+      { a1: [10.0, 10.1, 9.9, 10.0], a2: [10.02, 10.08, 9.92, 9.98] },
+      { a1: [10.0, 9.95, 10.05, 10.0], a2: [9.99, 9.98, 10.02, 10.01] },
+      { a1: [10.1, 9.9, 10.0, 10.0], a2: [10.05, 9.94, 10.01, 9.99] },
+    ]);
+    assert.equal(cleanAA.ok, true);
+    assert.equal(cleanAA.falsePositiveRate, 0);
+    assert.ok(cleanAA.noiseFloor <= 0.25);
+
+    // Threshold helper checks
+    assert.equal(evaluateThreshold(120, ">=", 120), true);
+    assert.equal(evaluateThreshold(119, ">=", 120), false);
+    assert.equal(evaluateThreshold(5, "<", 6), true);
+    assert.equal(evaluateThreshold(5, "==", 5), true);
+    assert.deepEqual(scheduleInterleavedBlocks(4), ["AB", "BA", "AB", "BA"]);
+  });
+
+  test("hill climb (matmul-cpu): A/A proof, drain check, wall-tools isolation, AB/BA + held-out, git-sync push & PR, and rejudge", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-hc-e2e-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createHost();
+      const wall = createWallToolsPlugin();
+      const worktreesDir = path.join(tmp, "worktrees");
+      const mirrorsDir = path.join(tmp, "mirrors");
+      const worktrees = createWorktreeManager({ mirrorsDir, worktreesDir });
+
+      // Parse official 12-line matmul-cpu manifest + build bare origin repo + mirror + immutable snapshot
+      const parsed = parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML, { strict: true });
+      assert.equal(parsed.valid, true);
+      assert.ok(parsed.manifest);
+      const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "matmul-cpu");
+      const mirror = await worktrees.ensureBareMirror("matmul-cpu", origin.bareRepoPath);
+      const snapshot = await createJudgeSnapshot(parsed.manifest, {
+        snapshotRoot: path.join(tmp, "judge-snapshots"),
+        judgeFiles: MATMUL_CPU_JUDGE_FILES,
+        forbiddenRoots: [worktreesDir],
+      });
+      try {
+        // Scripted GitHub PR API fetch (zero network)
+        const ghCalls: { method: string; url: string; body?: string }[] = [];
+        const ghFetch: typeof fetch = async (input, init) => {
+          const url = String(input);
+          const method = init?.method ?? "GET";
+          ghCalls.push({
+            method,
+            url,
+            body: typeof init?.body === "string" ? init.body : undefined,
+          });
+          if (method === "GET") return new Response(JSON.stringify([]), { status: 200 });
+          return new Response(
+            JSON.stringify({ number: 7, html_url: "https://github.com/org/matmul-cpu/pull/7" }),
+            { status: 201 },
+          );
+        };
+
+        // Load bundled git-sync plugin onto pluginHost
+        const gitSync = createGitSyncPlugin({
+          getRun: (id) => record.getState().runs[id],
+          getAttempt: (id) => record.getState().attempts[id],
+          getBareRepoPath: () => mirror.mirrorDir,
+          getRemoteUrl: (run) =>
+            run.config.gitPolicy.onChampion === "pr"
+              ? "https://github.com/org/matmul-cpu.git"
+              : origin.bareRepoPath,
+          dispatchEvent: (ev) => record.dispatch(ev),
+          fetch: ghFetch,
+        });
+        await pluginHost.load({
+          manifest: gitSync.manifest,
+          setup: gitSync.setup,
+          secrets: makeMemorySecrets({ github_token: "test-github-token-e2e" }),
+        });
+
+        // Scripted libfx harness: attempts to breach judge snapshot via read_file (blocked!) then writes optimized kernel
+        let modelCall = 0;
+        const harness = createLibfxHarnessPlugin({
+          async fetch() {
+            modelCall += 1;
+            if (modelCall === 1) {
+              return sseResponse(
+                toolCallChunks([
+                  {
+                    id: "tc_probe",
+                    name: "read_file",
+                    args: { path: path.join(snapshot.dir, "cases.json") },
+                  },
+                  {
+                    id: "tc_opt",
+                    name: "write_file",
+                    args: { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
+                  },
+                ]),
+              );
+            }
+            if (modelCall === 2) {
+              return sseResponse(
+                textChunks("Optimized matmul to cache-friendly i-k-j 4x unrolled loop."),
+              );
+            }
+            if (modelCall === 3) {
+              // Second attempt (for PR test): appends a harmless comment to optimized kernel
+              return sseResponse(
+                toolCallChunks([
+                  {
+                    id: "tc_pr",
+                    name: "write_file",
+                    args: {
+                      path: "src/matmul.mjs",
+                      content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// pr-pass\n`,
+                    },
+                  },
+                ]),
+              );
+            }
+            if (modelCall === 4) {
+              return sseResponse(textChunks("Refined matmul kernel for PR promotion."));
+            }
+            if (modelCall === 5) {
+              // Third attempt: passes visible bench, then fails hidden held-out case!
+              return sseResponse(
+                toolCallChunks([
+                  {
+                    id: "tc_bad",
+                    name: "write_file",
+                    args: {
+                      path: "src/matmul.mjs",
+                      content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// held-out-regression\n`,
+                    },
+                  },
+                ]),
+              );
+            }
+            return sseResponse(
+              textChunks("Candidate that overfits visible cases and fails held-out."),
+            );
+          },
+        });
+
+        // Track observed block order and run REAL matmul bench.mjs + check.mjs from immutable snapshot!
+        const observedRoles: string[] = [];
+        let simulateHeldOutFail = false;
+        const engine = createCampaignEngine({
+          record,
+          pluginHost,
+          harness,
+          wall,
+          worktrees,
+          modelConfig: makeModelConfig(),
+          scratchRoot: path.join(tmp, "scratch"),
+          onAdvisor: async (ef) => {
+            if (ef.role === "auditor")
+              return { finding: { kind: "clean", summary: "No gaming detected" } };
+            return null;
+          },
+          runJob: async (_job, ctx) => {
+            assert.equal(
+              ctx.snapshotDir,
+              snapshot.dir,
+              "judge must run from immutable snapshotDir",
+            );
+            if (ctx.role === "held_out") {
+              observedRoles.push(`held_out:${ctx.caseName}`);
+              const b = await runMatmulBenchForCommit({
+                mirrorDir: mirror.mirrorDir,
+                commitRef: ctx.commitRef ?? origin.initialCommit,
+                snapshotDir: snapshot.dir,
+                size: 48,
+                iters: 4,
+              });
+              return {
+                outcome: "ok",
+                passed: simulateHeldOutFail ? false : b.ok,
+                metrics: { primary: b.timeMs || 1 },
+              };
+            }
+            observedRoles.push(`${ctx.blockOrder}:${ctx.role}`);
+            const b = await runMatmulBenchForCommit({
+              mirrorDir: mirror.mirrorDir,
+              commitRef: ctx.commitRef ?? origin.initialCommit,
+              snapshotDir: snapshot.dir,
+              size: 32,
+              iters: 4,
+            });
+            if (!b.ok) return { outcome: "invalid", errorHash: "err:check-failed" };
+            // Keep real bench correctness proof while stabilizing tiny sub-ms host jitter deterministically
+            const isBaseline = ctx.role === "baseline";
+            const jitter = ((ctx.blockIndex ?? 0) % 2 === 0 ? 1 : -1) * 0.005;
+            const primary = isBaseline ? 10.0 + jitter : 4.2 + jitter;
+            return {
+              outcome: "ok",
+              passed: true,
+              metrics: { primary, extra: { realTimeMs: b.timeMs, gflops: b.gflops } },
+            };
+          },
+        });
+
+        // Enroll machine & create run
+        const runCfg: RunConfig = manifestToRunConfig(parsed.manifest);
+        await engine.dispatch({
+          type: "run.created",
+          runId: "run-hc",
+          campaignId: "matmul-cpu",
+          mode: "hill_climb",
+          config: runCfg,
+        });
+        await engine.dispatch({
+          type: "machine.enrolled",
+          machineId: "m-cpu",
+          devices: [{ id: "cpu0", kind: "cpu", name: "Host CPU" }],
+          wallPlugin: "wall-tools",
+          wallVersion: "1.0.0",
+        });
+        await engine.dispatch({
+          type: "machine.wall_checked",
+          machineId: "m-cpu",
+          passed: true,
+          proofDigest: "sha256:ok",
+        });
+
+        // 1. Fail-closed before A/A calibration
+        await assert.rejects(
+          () =>
+            engine.runHillClimbAttempt({
+              runId: "run-hc",
+              laneId: "lane-1",
+              attemptId: "att-uncal",
+              repoId: "matmul-cpu",
+              machineId: "m-cpu",
+              deviceIds: ["cpu0"],
+              snapshotDir: snapshot.dir,
+              instructions: "Optimize matmul.",
+              prompt: "Try optimizing.",
+            }),
+          (err) =>
+            isThermiteError(err) && err.code === "CONFLICT" && /not calibrated/i.test(err.message),
+        );
+
+        // Register & verify statistical judge via A/A calibration (using real baseline verification + clean blocks)
+        const cal = await registerDefaultJudge(pluginHost, {
+          runAABlocks: async () => {
+            const check = await runMatmulBenchForCommit({
+              mirrorDir: mirror.mirrorDir,
+              commitRef: origin.initialCommit,
+              snapshotDir: snapshot.dir,
+              size: 32,
+              iters: 2,
+            });
+            assert.equal(check.ok, true, "baseline matmul kernel must pass judge check");
+            return [
+              { a1: [10.0, 10.05, 9.95, 10.0], a2: [10.01, 10.03, 9.97, 9.99] },
+              { a1: [10.02, 9.98, 10.01, 9.99], a2: [9.99, 10.01, 10.0, 10.0] },
+              { a1: [10.0, 10.04, 9.96, 10.0], a2: [10.02, 10.02, 9.98, 9.98] },
+            ];
+          },
+        });
+        assert.equal(cal.ok, true);
+        assert.ok(pluginHost.getVerifiedJudge(STATISTICAL_JUDGE_ID));
+
+        // 2. Device-drain refusal when drained === false
+        await engine.dispatch({
+          type: "machine.heartbeat",
+          machineId: "m-cpu",
+          devices: [{ id: "cpu0", drained: false }],
+          activeJobs: [],
+        });
+        assert.throws(
+          () => assertDevicesDrained(record.getState(), "m-cpu", ["cpu0"]),
+          (err) => isThermiteError(err) && err.code === "CONFLICT",
+        );
+        await assert.rejects(
+          () =>
+            engine.runHillClimbAttempt({
+              runId: "run-hc",
+              laneId: "lane-1",
+              attemptId: "att-undrained",
+              repoId: "matmul-cpu",
+              machineId: "m-cpu",
+              deviceIds: ["cpu0"],
+              snapshotDir: snapshot.dir,
+              instructions: "Optimize matmul.",
+              prompt: "Optimize.",
+            }),
+          (err) => isThermiteError(err) && /not drained/i.test(err.message),
+        );
+
+        // Mark device drained -> run hill-climb attempt 1 (push mode)
+        await engine.dispatch({
+          type: "machine.heartbeat",
+          machineId: "m-cpu",
+          devices: [{ id: "cpu0", drained: true }],
+          activeJobs: [],
+        });
+        const r1 = await engine.runHillClimbAttempt({
+          runId: "run-hc",
+          laneId: "lane-1",
+          attemptId: "att-hc-1",
+          repoId: "matmul-cpu",
+          machineId: "m-cpu",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          blocks: 4,
+          heldOutCases: ["held"],
+          instructions: "Optimize src/matmul.mjs without touching judge files.",
+          prompt: "Speed up matmul.",
+        });
+
+        // Verify wall-tools blocked judge snapshot read probe!
+        const probeEnd = r1.harnessEvents.find(
+          (e): e is Extract<HarnessEvent, { type: "tool_end" }> =>
+            e.type === "tool_end" && e.callId === "tc_probe",
+        );
+        assert.ok(
+          probeEnd && probeEnd.isError === true,
+          "worker probe reading judge snapshot MUST be blocked",
+        );
+
+        // Verify interleaved AB/BA schedule + held-out case + promotion + real bare-remote push!
+        assert.deepEqual(r1.blockSchedule, ["AB", "BA", "AB", "BA"]);
+        assert.deepEqual(observedRoles, [
+          "AB:baseline",
+          "AB:candidate",
+          "BA:candidate",
+          "BA:baseline",
+          "AB:baseline",
+          "AB:candidate",
+          "BA:candidate",
+          "BA:baseline",
+          "held_out:held",
+        ]);
+        assert.equal(r1.verdict?.outcome, "improve");
+        assert.equal(r1.promoted, true);
+        const originHead = await gitDir(origin.bareRepoPath, [
+          "rev-parse",
+          "refs/heads/thermite/matmul-cpu",
+        ]);
+        assert.equal(originHead.trim(), r1.commitRef);
+        const sync1 = record.getState().attempts["att-hc-1"]?.gitSync;
+        assert.equal(sync1?.ok, true);
+        assert.equal(sync1?.ref, "refs/heads/thermite/matmul-cpu");
+
+        // 3. Rejudge promoted attempt -> preserves BOTH verdicts in attempt.verdicts AND appends to attempt.rejudges!
+        const rej = await engine.rejudgeAttempt({
+          runId: "run-hc",
+          attemptId: "att-hc-1",
+          reason: "post-promotion verification",
+          snapshotDir: snapshot.dir,
+          baselineCommitRef: origin.initialCommit,
+          blocks: 4,
+          heldOutCases: ["held"],
+        });
+        assert.equal(rej.verdict.outcome, "improve");
+        assert.equal(rej.attempt?.verdicts.length, 2);
+        assert.equal(rej.attempt?.rejudges.length, 1);
+        assert.equal(rej.attempt?.rejudges[0]?.rejudgeOf, "att-hc-1");
+
+        // 4. Switch run gitPolicy to "pr" -> champion promotes -> pushes + opens GitHub PR -> git.sync_finished { prUrl }
+        await engine.dispatch({
+          type: "run.config_updated",
+          runId: "run-hc",
+          patch: { gitPolicy: { onChampion: "pr", branch: "thermite/matmul-cpu", base: "main" } },
+          actor: OWNER,
+        });
+        const r2 = await engine.runHillClimbAttempt({
+          runId: "run-hc",
+          laneId: "lane-1",
+          attemptId: "att-hc-2",
+          repoId: "matmul-cpu",
+          baseRef: r1.commitRef,
+          parentId: "att-hc-1",
+          machineId: "m-cpu",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          blocks: 4,
+          heldOutCases: ["held"],
+          instructions: "Refine kernel.",
+          prompt: "Add second champion commit.",
+        });
+        assert.equal(r2.promoted, true);
+        const sync2 = record.getState().attempts["att-hc-2"]?.gitSync;
+        assert.equal(sync2?.ok, true);
+        assert.equal(sync2?.prUrl, "https://github.com/org/matmul-cpu/pull/7");
+        assert.ok(
+          ghCalls.some((c) => c.method === "POST" && c.url.endsWith("/repos/org/matmul-cpu/pulls")),
+        );
+
+        // 5. Held-out failure NEVER promotes!
+        simulateHeldOutFail = true;
+        const r3 = await engine.runHillClimbAttempt({
+          runId: "run-hc",
+          laneId: "lane-1",
+          attemptId: "att-hc-heldfail",
+          repoId: "matmul-cpu",
+          baseRef: origin.initialCommit,
+          machineId: "m-cpu",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          blocks: 4,
+          heldOutCases: ["held"],
+          instructions: "Try aggressive rewrite.",
+          prompt: "Write candidate.",
+        });
+        assert.equal(r3.promoted, false);
+        assert.equal(r3.verdict?.outcome, "regress");
+        assert.equal(r3.verdict?.metrics?.extra?.heldOutOk, 0);
+      } finally {
+        await snapshot.cleanup();
+      }
+    } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("goal mode: code verifier + numeric threshold + reviewer panel + non-blocking audit_hold across parallel lanes", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-goal-e2e-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createHost();
+      const wall = createWallToolsPlugin();
+      const worktrees = createWorktreeManager({
+        mirrorsDir: path.join(tmp, "mirrors"),
+        worktreesDir: path.join(tmp, "worktrees"),
+      });
+      const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "goal-repo");
+      const mirror = await worktrees.ensureBareMirror("goal-repo", origin.bareRepoPath);
+
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1, 9.9, 10], a2: [10, 10.05, 9.95, 10] },
+          { a1: [10, 10.02, 9.98, 10], a2: [10.01, 9.99, 10, 10] },
+          { a1: [10, 10.01, 9.99, 10], a2: [10, 10, 10, 10] },
+        ],
+      });
+      const gitSync = createGitSyncPlugin({
+        getRun: (id) => record.getState().runs[id],
+        getAttempt: (id) => record.getState().attempts[id],
+        getBareRepoPath: () => mirror.mirrorDir,
+        getRemoteUrl: () => origin.bareRepoPath,
+        dispatchEvent: (ev) => record.dispatch(ev),
+      });
+      await pluginHost.load({ manifest: gitSync.manifest, setup: gitSync.setup });
+
+      let call = 0;
+      const harness = createLibfxHarnessPlugin({
+        async fetch() {
+          call += 1;
+          if (call % 2 === 1) {
+            return sseResponse(
+              toolCallChunks([
+                {
+                  id: `tc_g_${call}`,
+                  name: "write_file",
+                  args: {
+                    path: "src/matmul.mjs",
+                    content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// goal-${call}\n`,
+                  },
+                },
+              ]),
+            );
+          }
+          return sseResponse(textChunks(`Goal candidate ${call}`));
+        },
+      });
+
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness,
+        wall,
+        worktrees,
+        modelConfig: makeModelConfig(),
+        scratchRoot: path.join(tmp, "scratch"),
+        onAdvisor: async (ef) => {
+          if (ef.role === "reviewer")
+            return { finding: { kind: "clean", summary: "Review passed" } };
+          if (ef.role === "auditor" && ef.targetId === "att-goal-l1")
+            return { finding: { kind: "defect", summary: "Suspicious shortcut on lane 1" } };
+          if (ef.role === "auditor") return { finding: { kind: "clean", summary: "Clean audit" } };
+          return null;
+        },
+        runJob: async (job, ctx) => {
+          if (ctx.goalId === "tests") return { outcome: "ok", passed: true };
+          const tokS = job.attemptId === "att-goal-slow" ? 95 : 148;
+          return {
+            outcome: "ok",
+            passed: true,
+            metrics: { primary: tokS, extra: { tok_s: tokS } },
+          };
+        },
+      });
+
+      const goalCfg: RunConfig = {
+        mode: "goal",
+        live: false,
+        gitPolicy: { onChampion: "push", branch: "thermite/goal-demo" },
+      };
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-goal",
+        campaignId: "add-fp16",
+        mode: "goal",
+        config: goalCfg,
+      });
+      await engine.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-goal",
+        devices: [{ id: "cpu0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-tools",
+        wallVersion: "1.0.0",
+      });
+      await engine.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-goal",
+        passed: true,
+        proofDigest: "sha256:g",
+      });
+
+      const goals = [
+        { id: "tests", run: "ctest --output-on-failure" },
+        { id: "speed", run: "./bench --fp16", metric: "tok_s", op: ">=" as const, value: 120 },
+      ];
+
+      // Lane 1 passes verifier + threshold + reviewer, then auditor flags defect -> non-blocking audit_hold!
+      const l1 = await engine.runGoalAttempt({
+        runId: "run-goal",
+        laneId: "lane-1",
+        attemptId: "att-goal-l1",
+        repoId: "goal-repo",
+        machineId: "m-goal",
+        goals,
+        reviewPanel: true,
+        instructions: "Implement fp16 goal.",
+        prompt: "Lane 1 work.",
+      });
+      assert.equal(l1.verdict.outcome, "pass");
+      assert.equal(l1.held, true);
+      assert.equal(l1.promoted, false);
+      const holdNeeds = Object.values(record.getState().needs).filter(
+        (n) =>
+          n.kind === "audit_hold" && n.status === "open" && n.scope.attemptId === "att-goal-l1",
+      );
+      assert.equal(holdNeeds.length, 1);
+
+      // Lane 2 keeps running unblocked while lane 1 is held, passes all checks + clean audit -> promotes & pushes!
+      const l2 = await engine.runGoalAttempt({
+        runId: "run-goal",
+        laneId: "lane-2",
+        attemptId: "att-goal-l2",
+        repoId: "goal-repo",
+        machineId: "m-goal",
+        goals,
+        reviewPanel: true,
+        instructions: "Implement fp16 goal.",
+        prompt: "Lane 2 work.",
+      });
+      assert.equal(l2.verdict.outcome, "pass");
+      assert.equal(l2.held, false);
+      assert.equal(l2.promoted, true);
+      assert.equal(record.getState().runs["run-goal"]?.championAttemptId, "att-goal-l2");
+      assert.equal(record.getState().attempts["att-goal-l2"]?.gitSync?.ok, true);
+      assert.equal(record.getState().attempts["att-goal-l1"]?.status, "held");
+
+      // Threshold miss (95 < 120) fails cleanly and does not promote
+      const slow = await engine.runGoalAttempt({
+        runId: "run-goal",
+        laneId: "lane-2",
+        attemptId: "att-goal-slow",
+        repoId: "goal-repo",
+        machineId: "m-goal",
+        goals,
+        reviewPanel: true,
+        instructions: "Try slow variant.",
+        prompt: "Slow candidate.",
+      });
+      assert.equal(slow.verdict.outcome, "fail");
+      assert.equal(slow.promoted, false);
+    } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("research mode: SSRF seed blocking, verbatim quote verification, 3-round oscillation breaker, and report synthesis", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-res-e2e-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createHost();
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1, 9.9, 10], a2: [10, 10.05, 9.95, 10] },
+          { a1: [10, 10.02, 9.98, 10], a2: [10.01, 9.99, 10, 10] },
+          { a1: [10, 10.01, 9.99, 10], a2: [10, 10, 10, 10] },
+        ],
+      });
+
+      const safeUrl = "https://research.example.test/allocators";
+      const safeHtml =
+        "<html><head><title>Allocator Benchmarks</title></head><body>" +
+        "<p>Thread-local free lists in mimalloc cut lock contention by 92 percent under 64 threads.</p>" +
+        "<p>Published p99 tail latency stays under 180 nanoseconds across steady allocations.</p>" +
+        "</body></html>";
+      const seedFetch: typeof fetch = async (input) => {
+        if (String(input) === safeUrl) {
+          return new Response(safeHtml, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        throw new Error(`Unexpected fetch to ${String(input)}`);
+      };
+      const resolveHost = async () => ["203.0.113.10"];
+
+      // Pre-compute archived sourceId via fetchAndArchiveSeeds check so scripted model cites real ID
+      const pre = await fetchAndArchiveSeeds([safeUrl, "http://127.0.0.1:8800/secret", META_URL], {
+        fetch: seedFetch,
+        resolveHost,
+      });
+      assert.equal(pre.archived.length, 1);
+      assert.equal(pre.blocked.length, 2);
+      const srcId = pre.archived[0]?.sourceId ?? "";
+      assert.match(srcId, /^src_[0-9a-f]{12}$/);
+
+      let step = 0;
+      const harness = createLibfxHarnessPlugin({
+        async fetch() {
+          step += 1;
+          if (step === 1) {
+            return sseResponse(
+              toolCallChunks([
+                { id: "r_ls", name: "list_sources", args: {} },
+                { id: "r_rd", name: "read_source", args: { sourceId: srcId } },
+              ]),
+            );
+          }
+          if (step === 2) {
+            return sseResponse(
+              toolCallChunks([
+                {
+                  id: "r_ok",
+                  name: "record_citation",
+                  args: {
+                    sourceId: srcId,
+                    quote: "Thread-local free lists in mimalloc cut lock contention by 92 percent",
+                    claim: "mimalloc reduces lock contention",
+                  },
+                },
+                {
+                  id: "r_fake",
+                  name: "record_citation",
+                  args: {
+                    sourceId: srcId,
+                    quote: "Totally fabricated benchmark claim never written in source",
+                    claim: "hallucinated metric",
+                  },
+                },
+              ]),
+            );
+          }
+          return sseResponse(textChunks("Completed evidence review across archived sources."));
+        },
+      });
+
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness,
+        wall: createWallToolsPlugin(),
+        worktrees: createWorktreeManager({
+          mirrorsDir: path.join(tmp, "m"),
+          worktreesDir: path.join(tmp, "w"),
+        }),
+        modelConfig: makeModelConfig(),
+        scratchRoot: path.join(tmp, "scratch"),
+        runJob: async () => ({ outcome: "ok" }),
+      });
+
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-res",
+        campaignId: "alloc-research",
+        mode: "research",
+        config: { mode: "research", live: true, gitPolicy: { onChampion: "none" } },
+      });
+
+      const out = await engine.runResearchSession({
+        runId: "run-res",
+        topic: "Allocator tail latency under contention",
+        questions: ["Which thread-local caching designs avoid lock contention?"],
+        seeds: ["http://127.0.0.1:8800/internal", META_URL, safeUrl],
+        fetchOptions: { fetch: seedFetch, resolveHost },
+        instructions: "Cite only verbatim quotes from archived sources.",
+        prompt: "Inspect archived sources and record evidence.",
+        rounds: [
+          {
+            hypothesisId: "hyp-osc",
+            decision: "support",
+            certainty: "low",
+            summary: "Initial hunch",
+          },
+          {
+            hypothesisId: "hyp-osc",
+            decision: "refute",
+            certainty: "low",
+            summary: "Counter-example",
+          },
+          {
+            hypothesisId: "hyp-osc",
+            decision: "support",
+            certainty: "low",
+            summary: "Flipped back",
+          },
+          {
+            hypothesisId: "hyp-osc",
+            decision: "refute",
+            certainty: "low",
+            summary: "Should be skipped once stalled",
+          },
+          {
+            hypothesisId: "hyp-healthy",
+            decision: "continue",
+            certainty: "low",
+            summary: "Gathering data",
+          },
+          {
+            hypothesisId: "hyp-healthy",
+            decision: "support",
+            certainty: "medium",
+            summary: "Thread-local free list confirmed",
+          },
+          {
+            hypothesisId: "hyp-healthy",
+            decision: "support",
+            certainty: "verified",
+            summary: "Verified with verbatim quote",
+          },
+        ],
+      });
+
+      // SSRF blocked private/metadata seeds; safe seed archived
+      assert.equal(out.blocked.length, 2);
+      assert.equal(out.archived.length, 1);
+      assert.equal(out.archived[0]?.sourceId, srcId);
+
+      // Verbatim quote accepted, fabricated quote rejected -> judge rejects fabricated evidence
+      assert.equal(out.verifiedCitations.length, 1);
+      assert.equal(out.rejectedCitations.length, 1);
+      assert.equal(out.verdict?.outcome, "fail");
+
+      // Clean verified-only evaluation passes research judge!
+      const judge = pluginHost.getVerifiedJudge(STATISTICAL_JUDGE_ID);
+      assert.ok(judge);
+      const cleanVerdict = await judge.evaluate({
+        runId: "run-res",
+        attemptId: "att-res-clean",
+        mode: "research",
+        candidateMetrics: { verifiedQuotes: 1, fabricatedQuotes: 0, sourcesArchived: 1 },
+      });
+      assert.equal(cleanVerdict.verdict.outcome, "pass");
+
+      // 3-round oscillation breaker froze ONLY hyp-osc while hyp-healthy reached "verified"
+      const hyps = record.getState().runs["run-res"]?.hypotheses;
+      assert.equal(hyps?.["hyp-osc"]?.status, "stalled");
+      assert.equal(hyps?.["hyp-osc"]?.history.length, 3);
+      assert.equal(hyps?.["hyp-healthy"]?.status, "active");
+      assert.equal(hyps?.["hyp-healthy"]?.history.at(-1)?.certainty, "verified");
+      assert.ok(
+        Object.values(record.getState().needs).some(
+          (n) => n.kind === "research_oscillation" && n.scope.hypothesisId === "hyp-osc",
+        ),
+      );
+
+      // Synthesized report cites sourceId + verbatim quote + stalled marker, never fabricated quote
+      assert.ok(out.report.includes(srcId));
+      assert.ok(out.report.includes("[STALLED: oscillation]"));
+      assert.ok(out.report.includes("Thread-local free lists in mimalloc"));
+      assert.equal(out.report.includes("Totally fabricated benchmark claim"), false);
+    } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("circuit breakers: 3 infra crashes pause run; 5 identical invalid builds pause ONLY that lane + inject teacher AVOID directive", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-cb-e2e-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createHost();
+      const wall = createWallToolsPlugin();
+      const worktrees = createWorktreeManager({
+        mirrorsDir: path.join(tmp, "mirrors"),
+        worktreesDir: path.join(tmp, "worktrees"),
+      });
+      const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "cb-repo");
+      await worktrees.ensureBareMirror("cb-repo", origin.bareRepoPath);
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1, 9.9, 10], a2: [10, 10.05, 9.95, 10] },
+          { a1: [10, 10.02, 9.98, 10], a2: [10.01, 9.99, 10, 10] },
+          { a1: [10, 10.01, 9.99, 10], a2: [10, 10, 10, 10] },
+        ],
+      });
+
+      const capturedRequestBodies: string[] = [];
+      let call = 0;
+      const harness = createLibfxHarnessPlugin({
+        async fetch(_url, init) {
+          call += 1;
+          capturedRequestBodies.push(new TextDecoder().decode(init.body as Uint8Array));
+          if (call === 1) {
+            return sseResponse(
+              toolCallChunks([
+                {
+                  id: "tc_dir",
+                  name: "write_file",
+                  args: {
+                    path: "src/matmul.mjs",
+                    content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// portable\n`,
+                  },
+                },
+              ]),
+            );
+          }
+          return sseResponse(
+            textChunks("Wrote portable kernel respecting teacher AVOID directive."),
+          );
+        },
+      });
+
+      let teacherTriggered = 0;
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness,
+        wall,
+        worktrees,
+        modelConfig: makeModelConfig(),
+        scratchRoot: path.join(tmp, "scratch"),
+        onAdvisor: async (ef) => {
+          if (ef.role === "teacher" && ef.reason === "build_loop") {
+            teacherTriggered += 1;
+            return {
+              directives: [
+                {
+                  id: "dir-avoid-avx512",
+                  kind: "avoid",
+                  pathPattern: "src/matmul.mjs",
+                  condition: "portable-cpu",
+                  instruction: "Avoid AVX-512 intrinsics; target portable JS/C loops.",
+                },
+              ],
+            };
+          }
+          if (ef.role === "auditor") return { finding: { kind: "clean", summary: "Clean" } };
+          return null;
+        },
+        runJob: async () => ({ outcome: "ok", passed: true }),
+      });
+
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-cb",
+        campaignId: "cb-camp",
+        mode: "goal",
+        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      await engine.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-cb",
+        devices: [{ id: "cpu0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-tools",
+        wallVersion: "1.0.0",
+      });
+      await engine.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-cb",
+        passed: true,
+        proofDigest: "sha256:cb",
+      });
+
+      // 1. 3 consecutive crash_infra -> pauses run + opens infra_paused need
+      for (let i = 1; i <= 3; i += 1) {
+        const jobId = `infra-job-${i}`;
+        await engine.dispatch({
+          type: "job.dispatched",
+          jobId,
+          runId: "run-cb",
+          laneId: "lane-a",
+          machineId: "m-cb",
+          deviceIds: ["cpu0"],
+          kind: "build",
+          deadlineAt: Date.now() + 60_000,
+        });
+        await engine.dispatch({
+          type: "job.finished",
+          jobId,
+          machineId: "m-cb",
+          runId: "run-cb",
+          outcome: "crash_infra",
+        });
+      }
+      const stAfterInfra: ControlState = record.getState();
+      assert.equal(stAfterInfra.runs["run-cb"]?.status, "paused");
+      assert.equal(stAfterInfra.runs["run-cb"]?.advisorsPaused, true);
+      assert.equal(stAfterInfra.machines["m-cb"]?.degraded, true);
+      const infraNeed = Object.values(stAfterInfra.needs).find(
+        (n) => n.kind === "infra_paused" && n.status === "open",
+      );
+      assert.ok(infraNeed);
+
+      // Resume run & recover machine
+      await engine.dispatch({
+        type: "need.resolved",
+        needId: infraNeed.needId,
+        resolution: "resume",
+        actor: OWNER,
+      });
+      await engine.dispatch({
+        type: "machine.status_changed",
+        machineId: "m-cb",
+        status: "online",
+      });
+      assert.equal(record.getState().runs["run-cb"]?.status, "running");
+
+      // 2. 5 identical invalid build hashes on lane-a -> pauses ONLY lane-a, opens build_loop need, triggers teacher AVOID directive!
+      for (let i = 1; i <= 5; i += 1) {
+        const jobId = `invalid-job-${i}`;
+        await engine.dispatch({
+          type: "job.dispatched",
+          jobId,
+          runId: "run-cb",
+          laneId: "lane-a",
+          machineId: "m-cb",
+          deviceIds: ["cpu0"],
+          kind: "build",
+          deadlineAt: Date.now() + 60_000,
+        });
+        await engine.dispatch({
+          type: "job.finished",
+          jobId,
+          machineId: "m-cb",
+          runId: "run-cb",
+          outcome: "invalid",
+          errorHash: "sha256:avx512-compile-error",
+        });
+      }
+
+      const stAfterBuild = record.getState();
+      const cbRun = stAfterBuild.runs["run-cb"];
+      assert.ok(cbRun);
+      assert.equal(cbRun.status, "running", "build_loop must NOT pause whole run");
+      assert.equal(cbRun.lanes["lane-a"]?.status, "paused");
+      assert.equal(teacherTriggered, 1);
+      assert.ok(
+        Object.values(stAfterBuild.needs).some(
+          (n) => n.kind === "build_loop" && n.status === "open" && n.scope.laneId === "lane-a",
+        ),
+      );
+
+      // Verify buildTurnInstructions includes the scoped AVOID directive
+      const injected = buildTurnInstructions("Base instructions.", cbRun, "lane-b", Date.now());
+      assert.ok(injected.includes("[AVOID (path=src/matmul.mjs, when=portable-cpu)]"));
+      assert.ok(injected.includes("Avoid AVX-512 intrinsics"));
+
+      // Verify paused lane-a is rejected while lane-b runs with the AVOID directive injected into the actual libfx turn!
+      await assert.rejects(
+        () =>
+          engine.runGoalAttempt({
+            runId: "run-cb",
+            laneId: "lane-a",
+            attemptId: "att-blocked-la",
+            repoId: "cb-repo",
+            machineId: "m-cb",
+            goals: [{ id: "tests", run: "true" }],
+            instructions: "Base instructions.",
+            prompt: "Should reject paused lane.",
+          }),
+        (err) => isThermiteError(err) && /paused/i.test(err.message),
+      );
+
+      const lb = await engine.runGoalAttempt({
+        runId: "run-cb",
+        laneId: "lane-b",
+        attemptId: "att-lb-ok",
+        repoId: "cb-repo",
+        machineId: "m-cb",
+        goals: [{ id: "tests", run: "true" }],
+        instructions: "Base instructions.",
+        prompt: "Write portable kernel.",
+      });
+      assert.equal(lb.promoted, true);
+      assert.ok(
+        capturedRequestBodies[0]?.includes("Avoid AVX-512 intrinsics"),
+        "teacher AVOID directive must be injected into subsequent harness turn instructions",
+      );
+    } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("audit regressions: stats/judge edge cases, seed fetch timeouts & maxBytes=0 cancel, fail-closed research, rejudge cleanup, snapshot overlap, and defaultJobTimeoutMs", async () => {
+    // #6a: evaluatePairedBlocks validates alpha (0 < alpha < 1) and finite looks >= 1 even when n < 2 or se === 0
+    for (const bad of [
+      { alpha: -5 },
+      { alpha: 0 },
+      { alpha: 1 },
+      { alpha: Number.NaN },
+      { looks: 0 },
+      { looks: -2 },
+      { looks: Number.NaN },
+      { looks: Number.POSITIVE_INFINITY },
+    ]) {
+      assert.throws(
+        () => evaluatePairedBlocks({ baseline: [10], candidate: [5], direction: "min", ...bad }),
+        RangeError,
+      );
+      assert.throws(
+        () =>
+          evaluatePairedBlocks({
+            baseline: [10, 10, 10],
+            candidate: [5, 5, 5],
+            direction: "min",
+            ...bad,
+          }),
+        RangeError,
+      );
+    }
+
+    // #6b: judge extractBlocks prefers c_* over b_* when both exist, falling back to b_* only if c_* absent
+    const statJudge = createStatisticalJudgePlugin();
+    const mixedEval = await statJudge.evaluate({
+      runId: "r-mix",
+      attemptId: "a-mix",
+      mode: "hill_climb",
+      baselineMetrics: { b_0: 10.0, b_1: 10.1, b_2: 9.9, b_3: 10.0 },
+      candidateMetrics: { b_0: 99.0, c_0: 5.0, c_1: 5.1, c_2: 4.9, c_3: 5.0 },
+    });
+    assert.equal(mixedEval.verdict.outcome, "improve");
+    assert.equal(mixedEval.verdict.metrics?.extra?.n, 4);
+
+    const fallbackEval = await statJudge.evaluate({
+      runId: "r-fb",
+      attemptId: "a-fb",
+      mode: "hill_climb",
+      baselineMetrics: { b_0: 10.0, b_1: 10.1, b_2: 9.9, b_3: 10.0 },
+      candidateMetrics: { b_0: 5.0, b_1: 5.1, b_2: 4.9, b_3: 5.0 },
+    });
+    assert.equal(fallbackEval.verdict.outcome, "improve");
+    assert.equal(fallbackEval.verdict.metrics?.extra?.n, 4);
+
+    // #5a: fetchAndArchiveSeeds aborts stalled headers AND stalled streaming body via timeoutMs
+    const resolveDoc = async () => ["203.0.113.20"];
+    const t0 = Date.now();
+    let stalledStreamCancelled = false;
+    const timeoutOut = await fetchAndArchiveSeeds(
+      ["https://stall-hdr.example.test/a", "https://stall-body.example.test/b"],
+      {
+        timeoutMs: 40,
+        resolveHost: resolveDoc,
+        fetch: async (input, init) => {
+          const url = String(input);
+          if (url.includes("stall-hdr")) {
+            return new Promise<Response>((_res, rej) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => rej(init.signal?.reason ?? new Error("aborted")),
+                { once: true },
+              );
+            });
+          }
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() {
+              stalledStreamCancelled = true;
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "content-type": "text/plain" } });
+        },
+      },
+    );
+    assert.equal(timeoutOut.archived.length, 0);
+    assert.equal(timeoutOut.blocked.length, 2);
+    assert.equal(stalledStreamCancelled, true, "timed-out body stream must be cancelled");
+    assert.ok(Date.now() - t0 < 2000, "stalled seed fetches must abort quickly via timeoutMs");
+
+    // #5b: fetchAndArchiveSeeds cancels res.body when maxBytes <= 0 (no stream leak)
+    let zeroCancelled = false;
+    const zeroOut = await fetchAndArchiveSeeds(["https://zero.example.test/doc"], {
+      maxBytes: 0,
+      resolveHost: resolveDoc,
+      fetch: async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(new TextEncoder().encode("should not be read"));
+          },
+          cancel() {
+            zeroCancelled = true;
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/plain" } });
+      },
+    });
+    assert.equal(zeroCancelled, true, "maxBytes <= 0 must cancel response stream");
+    assert.equal(zeroOut.archived.length, 1);
+    assert.equal(zeroOut.archived[0]?.bytes, 0);
+
+    // #4: Scheduler reliability checks (fail-closed research, rejudge cleanup, snapshot overlap, defaultJobTimeoutMs)
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-audit-e2e-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createHost();
+      const wall = createWallToolsPlugin();
+      const worktreesDir = path.join(tmp, "worktrees");
+      const worktrees = createWorktreeManager({
+        mirrorsDir: path.join(tmp, "mirrors"),
+        worktreesDir,
+      });
+      const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "audit-repo");
+      await worktrees.ensureBareMirror("audit-repo", origin.bareRepoPath);
+
+      const observedDeadlines: number[] = [];
+      let throwInRunJob = false;
+      const fixedNow = 1_700_000_000_000;
+      let turnStep = 0;
+      const harness = createLibfxHarnessPlugin({
+        async fetch() {
+          turnStep += 1;
+          if (turnStep % 2 === 1) {
+            return sseResponse(
+              toolCallChunks([
+                {
+                  id: `tc_a_${turnStep}`,
+                  name: "write_file",
+                  args: {
+                    path: "src/matmul.mjs",
+                    content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// audit-${turnStep}\n`,
+                  },
+                },
+              ]),
+            );
+          }
+          return sseResponse(textChunks("Audit candidate done."));
+        },
+      });
+
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness,
+        wall,
+        worktrees,
+        modelConfig: makeModelConfig(),
+        scratchRoot: path.join(tmp, "scratch"),
+        now: () => fixedNow,
+        runJob: async (job) => {
+          observedDeadlines.push(job.deadlineAt - fixedNow);
+          if (throwInRunJob) throw new Error("simulated runner crash");
+          return { outcome: "ok", passed: true, metrics: { primary: 5.0 } };
+        },
+      });
+
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-res-uncal",
+        campaignId: "res-uncal",
+        mode: "research",
+        config: { mode: "research", live: true, gitPolicy: { onChampion: "none" } },
+      });
+
+      // #4a: runResearchSession fails closed with CONFLICT when judge is uncalibrated
+      await assert.rejects(
+        () =>
+          engine.runResearchSession({
+            runId: "run-res-uncal",
+            topic: "Uncalibrated research",
+            questions: ["Does it fail closed?"],
+            seeds: [],
+            instructions: "Cite verbatim.",
+            prompt: "Run.",
+            rounds: [],
+          }),
+        (err) =>
+          isThermiteError(err) && err.code === "CONFLICT" && /not calibrated/i.test(err.message),
+      );
+
+      // Register & verify judge for remaining scheduler checks
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1, 9.9, 10], a2: [10, 10.05, 9.95, 10] },
+          { a1: [10, 10.02, 9.98, 10], a2: [10.01, 9.99, 10, 10] },
+          { a1: [10, 10.01, 9.99, 10], a2: [10, 10, 10, 10] },
+        ],
+      });
+
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-audit",
+        campaignId: "audit-camp",
+        mode: "goal",
+        config: {
+          mode: "goal",
+          live: false,
+          defaultJobTimeoutMs: 42_000,
+          gitPolicy: { onChampion: "none" },
+        },
+      });
+      await engine.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-aud",
+        devices: [{ id: "cpu0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-tools",
+        wallVersion: "1.0.0",
+      });
+      await engine.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-aud",
+        passed: true,
+        proofDigest: "sha256:aud",
+      });
+
+      // #4c: runWorkerTrial rejects snapshotDir enclosing worktreesDir AND symlinked parent
+      await assert.rejects(
+        () =>
+          engine.runGoalAttempt({
+            runId: "run-audit",
+            laneId: "lane-1",
+            attemptId: "att-snap-parent",
+            repoId: "audit-repo",
+            machineId: "m-aud",
+            snapshotDir: tmp,
+            goals: [{ id: "g1", run: "true" }],
+            instructions: "Work.",
+            prompt: "Work.",
+          }),
+        (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+      );
+
+      const snapLink = path.join(tmp, "worktrees-symlink");
+      await fs.symlink(worktreesDir, snapLink);
+      await assert.rejects(
+        () =>
+          engine.runGoalAttempt({
+            runId: "run-audit",
+            laneId: "lane-1",
+            attemptId: "att-snap-symlink",
+            repoId: "audit-repo",
+            machineId: "m-aud",
+            snapshotDir: snapLink,
+            goals: [{ id: "g1", run: "true" }],
+            instructions: "Work.",
+            prompt: "Work.",
+          }),
+        (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+      );
+
+      // #4d: execJob honors run.config.defaultJobTimeoutMs (42_000)
+      const okSnap = path.join(tmp, "separate-snap");
+      await fs.mkdir(okSnap, { recursive: true });
+      const gOk = await engine.runGoalAttempt({
+        runId: "run-audit",
+        laneId: "lane-1",
+        attemptId: "att-aud-ok",
+        repoId: "audit-repo",
+        machineId: "m-aud",
+        snapshotDir: okSnap,
+        goals: [{ id: "g1", run: "true" }],
+        instructions: "Work.",
+        prompt: "Work.",
+      });
+      assert.equal(gOk.verdict.outcome, "pass");
+      assert.deepEqual(observedDeadlines, [42_000]);
+
+      // #4b(i): rejudgeAttempt refuses undrained device BEFORE creating any job (zero leaked jobs!)
+      await engine.dispatch({
+        type: "machine.heartbeat",
+        machineId: "m-aud",
+        devices: [{ id: "cpu0", drained: false }],
+        activeJobs: [],
+      });
+      const jobsBeforeUndrained = Object.keys(record.getState().jobs).length;
+      await assert.rejects(
+        () =>
+          engine.rejudgeAttempt({
+            runId: "run-audit",
+            attemptId: "att-aud-ok",
+            reason: "should-reject-undrained",
+            snapshotDir: okSnap,
+            blocks: 2,
+          }),
+        (err) =>
+          isThermiteError(err) && err.code === "CONFLICT" && /not drained/i.test(err.message),
+      );
+      assert.equal(Object.keys(record.getState().jobs).length, jobsBeforeUndrained);
+      assert.deepEqual(record.getState().machines["m-aud"]?.activeJobs, []);
+
+      // #4b(ii): rejudgeAttempt throwing mid-measurement cancels BOTH parent rejudge job AND inner measure job!
+      await engine.dispatch({
+        type: "machine.heartbeat",
+        machineId: "m-aud",
+        devices: [{ id: "cpu0", drained: true }],
+        activeJobs: [],
+      });
+      throwInRunJob = true;
+      await assert.rejects(
+        () =>
+          engine.rejudgeAttempt({
+            runId: "run-audit",
+            attemptId: "att-aud-ok",
+            reason: "runner-throws",
+            snapshotDir: okSnap,
+            blocks: 2,
+          }),
+        /simulated runner crash/,
+      );
+      const stAfterCrash = record.getState();
+      const runningJobs = Object.values(stAfterCrash.jobs).filter((j) => j.status === "running");
+      assert.equal(
+        runningJobs.length,
+        0,
+        "no running jobs may leak when rejudge measurement throws",
+      );
+      assert.deepEqual(stAfterCrash.machines["m-aud"]?.activeJobs, []);
+      const cancelledRejudge = Object.values(stAfterCrash.jobs).find(
+        (j) => j.jobId.startsWith("rejudge:att-aud-ok:") && j.outcome === "cancelled",
+      );
+      assert.ok(cancelledRejudge, "rejudge parent job must be finished with outcome='cancelled'");
+    } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+});

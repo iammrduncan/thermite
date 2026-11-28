@@ -3,7 +3,6 @@
 // Zero-setup Dev Portal Playground: boots a real live Thermite Control server with in-process
 // PGlite, an in-process JetStream broker, real secrets store, real bare Git repo, and pre-seeded
 // demo data so every endpoint in GET /docs works immediately.
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,10 +12,14 @@ import { createUser } from "@nats-io/nkeys";
 import {
   bootstrapOwner,
   createControlServer,
+  createGitSyncPlugin,
+  createMatmulSampleBareRepo,
   createProviderStore,
   createWallToolsPlugin,
   encodeJobPayload,
   loadProviderCatalog,
+  MATMUL_CPU_SAMPLE_YAML,
+  registerDefaultJudge,
   renderNatsUsersConfig,
   writeNatsConfigAtomic,
 } from "@thermite/control";
@@ -27,8 +30,10 @@ import {
   jobMsgId,
   matchesNatsSubject,
 } from "@thermite/core/bus";
+import { createPluginHost } from "@thermite/core/plugin";
 import { createCpuDevicePlugin } from "@thermite/runner";
 
+/** @typedef {import("@thermite/core/api").DoorExecutor} DoorExecutor */
 /** @typedef {import("@thermite/core/plugin").PluginSql} PluginSql */
 /** @typedef {import("@thermite/control").ControlBus} ControlBus */
 /** @typedef {import("@thermite/control").JobResultMessage} JobResultMessage */
@@ -197,45 +202,6 @@ function createInProcessBus() {
   };
 }
 
-/**
- * Creates a real bare sample git repository with an initial commit for `/git/matmul-cpu-demo.git/*`.
- * @param {string} workRoot
- */
-async function createSampleBareRepo(workRoot) {
-  const reposDir = join(workRoot, "repos");
-  const seedWork = join(workRoot, "seed-work");
-  const bareRepo = join(reposDir, "matmul-cpu-demo.git");
-  await mkdir(reposDir, { recursive: true });
-  await mkdir(seedWork, { recursive: true });
-  await writeFile(
-    join(seedWork, "README.md"),
-    "# matmul-cpu-demo\n\nSample Thermite v1 dev playground target repository.\n",
-  );
-  await writeFile(
-    join(seedWork, "campaign.yaml"),
-    "name: matmul-cpu-demo\nmode: hill_climb\ntarget: cpu\n",
-  );
-  const gitEnv = {
-    ...process.env,
-    GIT_AUTHOR_NAME: "Thermite Dev",
-    GIT_AUTHOR_EMAIL: "dev@localhost",
-    GIT_COMMITTER_NAME: "Thermite Dev",
-    GIT_COMMITTER_EMAIL: "dev@localhost",
-  };
-  execFileSync("git", ["init", "-q"], { cwd: seedWork, env: gitEnv });
-  execFileSync("git", ["add", "."], { cwd: seedWork, env: gitEnv });
-  execFileSync("git", ["commit", "-q", "-m", "Initial dev playground commit"], {
-    cwd: seedWork,
-    env: gitEnv,
-  });
-  execFileSync("git", ["clone", "-q", "--bare", seedWork, bareRepo], { env: gitEnv });
-  const commitRef = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
-    cwd: seedWork,
-    encoding: "utf8",
-  }).trim();
-  return { reposDir, commitRef };
-}
-
 const host = process.env.THERMITE_HOST ?? "127.0.0.1";
 const port = Number(process.env.THERMITE_PORT ?? 8800);
 const tempDir = await mkdtemp(join(tmpdir(), "thermite-dev-portal-"));
@@ -243,7 +209,10 @@ const tempDir = await mkdtemp(join(tmpdir(), "thermite-dev-portal-"));
 const sql = await createInProcessPgSql();
 const bus = createInProcessBus();
 await bus.provisionStreams();
-const { reposDir, commitRef } = await createSampleBareRepo(tempDir);
+const reposDir = join(tempDir, "repos");
+const sampleRepo = await createMatmulSampleBareRepo(reposDir, "matmul-cpu-demo");
+const remoteRepo = await createMatmulSampleBareRepo(join(tempDir, "remotes"), "matmul-cpu-demo");
+const commitRef = sampleRepo.initialCommit;
 
 const ctrlPubKey = createUser().getPublicKey();
 const sysPubKey = createUser().getPublicKey();
@@ -255,9 +224,26 @@ const demoPayload = {
   seedIds: {},
 };
 
+/** @type {DoorExecutor | null} */
+let doorRef = null;
+const pluginHost = createPluginHost({
+  thermiteVersion: "1.0.0",
+  callAction: async (name, input, grant) => {
+    if (!doorRef) throw new Error("door not ready");
+    return doorRef.execute(name, input, {
+      principalId: "plugin:dev",
+      grant,
+      nowMs: Date.now(),
+    });
+  },
+  registerPluginActions: (p, bindings) => doorRef?.registerPluginActions(p, bindings),
+  unregisterPluginActions: (p) => doorRef?.unregisterPluginActions(p),
+});
+
 const ctl = await createControlServer({
   sql,
   bus,
+  pluginHost,
   host,
   port,
   reposDir,
@@ -271,6 +257,7 @@ const ctl = await createControlServer({
   noAuthLoopback: false,
   devDemoTokens: () => demoPayload,
 });
+doorRef = ctl.door;
 
 // 1. Bootstrap dev owner account
 await bootstrapOwner(sql, "owner", "thermite-dev");
@@ -360,13 +347,12 @@ await ctl.record.dispatch({
   activeJobs: [],
 });
 
-// 4. Create sample campaign, live run, attempt, open need, KB collection & settings
-const campaignYaml = "name: matmul-cpu-demo\nmode: hill_climb\ntarget: cpu\n";
+// 4. Create sample campaign (real Goal 5 12-line matmul-cpu manifest), live run, attempt, open need, KB & settings
 const campaign = await ctl.door.execute(
   "campaigns.create",
   {
     name: "matmul-cpu-demo",
-    yaml: campaignYaml,
+    yaml: MATMUL_CPU_SAMPLE_YAML,
     repoUrl: `${ctl.url}/git/matmul-cpu-demo.git`,
   },
   delAuth,
@@ -421,8 +407,41 @@ await ctl.door.execute(
   delAuth,
 );
 
-// 5. Seed Goal 4 demo providers from the 20-provider catalog + run active wall-tools self-test
+// 5. Seed Goal 4 demo providers, run active wall-tools self-test, and boot Goal 5 git-sync + statistical judge
 if (!ctl.secrets) throw new Error("Dev portal requires sealed SecretsStore.");
+const bundlesDir = join(tempDir, "bundles");
+await mkdir(bundlesDir, { recursive: true });
+const gitSync = createGitSyncPlugin({
+  getRun: (id) => ctl.record.getState().runs[id],
+  getAttempt: (id) => ctl.record.getState().attempts[id],
+  getBareRepoPath: () => sampleRepo.bareRepoPath,
+  getRemoteUrl: () => remoteRepo.bareRepoPath,
+  dispatchEvent: (ev) => ctl.record.dispatch(ev),
+  bundlesDir,
+});
+await pluginHost.load({
+  manifest: gitSync.manifest,
+  setup: gitSync.setup,
+  secrets: ctl.secrets.forPlugin("git-sync"),
+});
+await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
+  VALUES (${gitSync.manifest.name},${gitSync.manifest.version},${gitSync.manifest.description},${"bundled:git-sync"},${JSON.stringify({ remote: "origin" })}::jsonb,TRUE)
+  ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
+const gitSyncActionNames = Array.from(pluginHost.actions.keys())
+  .filter((name) => name.startsWith("git-sync."))
+  .join(", ");
+
+const judgeCalibration = await registerDefaultJudge(pluginHost, {
+  aaBlocks: [
+    { a1: [10.0, 10.05, 9.95, 10.0], a2: [10.01, 10.03, 9.97, 9.99] },
+    { a1: [10.02, 9.98, 10.01, 9.99], a2: [9.99, 10.01, 10.0, 10.0] },
+    { a1: [10.0, 10.04, 9.96, 10.0], a2: [10.02, 10.02, 9.98, 9.98] },
+  ],
+});
+if (!judgeCalibration.ok) {
+  throw new Error(`Statistical judge A/A calibration failed: ${judgeCalibration.detail}`);
+}
+
 const providerCatalog = loadProviderCatalog();
 const providerStore = createProviderStore(sql, ctl.secrets);
 const ollamaProvider = await providerStore.connectProvider({
@@ -494,6 +513,8 @@ ${buildNote}
   Seeded Attempt/Need: ${attemptId} · ${needId} (open approval)
   Provider Catalog   : ${providerCatalog.length} providers (${seededProviders.length} seeded: ${seededProviders.map((p) => p.kind).join(", ")})
   Control Wall       : ${wallNote}
+  Bundled Plugins    : ${gitSync.manifest.name}@${gitSync.manifest.version} (actions: ${gitSyncActionNames})
+  Statistical Judge  : ${judgeCalibration.judgePlugin}@${judgeCalibration.judgeVersion} (A/A calibrated)
 Press Ctrl+C to stop and clean up temporary state.
 `);
 

@@ -1220,7 +1220,7 @@
       </nav>
 
       <div class="header-actions">
-        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-4">Goal 4</a>
+        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-5">Goal 5</a>
         <a class="btn btn-sm header-doc-btn" href="../mockups/index.html">UI Mockups</a>
         <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
           <span id="theme-label">Dark</span>
@@ -1239,7 +1239,8 @@
         <a href="../decisions.md">Decisions</a>
       </div>
       <div class="mobile-drawer-docs">
-        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-3">Goal 3 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-2">Goal 2 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-1">Goal 1 Handoff</a>
@@ -1262,7 +1263,7 @@
               All local service ports derive dynamically at runtime with zero hardcoded hosts or external CDNs.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
+              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
               <a class="btn" href="#top-launchers">Live API &amp; MCP Portal</a>
               <a class="btn" href="#gallery-launcher">Magnesium Gallery</a>
               <a class="btn" href="#tracker">Wave 1 Tracker</a>
@@ -1275,13 +1276,13 @@
           <aside class="hero-summary-box" aria-label="v1 execution snapshot">
             <div class="hero-summary-title">
               <span>Branch <code>v1</code> Build Snapshot</span>
-              <span class="chip chip-good">Goals 0–4 Done</span>
+              <span class="chip chip-good">Goals 0–5 Done</span>
             </div>
             <ul class="hero-summary-list">
-              <li><span class="k">Latest Completed</span><span class="v mono">Goal 4 (harness-libfx &amp; Walls)</span></li>
-              <li><span class="k">Next Up</span><span class="v">Goal 5 · Campaign Modes &amp; git-sync</span></li>
-              <li><span class="k">Goal 4 Footprint</span><span class="v mono">2,774 LOC · 111 / 111 tests</span></li>
-              <li><span class="k">Goal 4 Runtime Stack</span><span class="v mono">libfx@0.0.18 · 20 providers · 3 walls</span></li>
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 5 (Modes, Judge &amp; git-sync)</span></li>
+              <li><span class="k">Next Up</span><span class="v">Goal 6 · Lean Core PG 18 FTS Knowledge</span></li>
+              <li><span class="k">Goal 5 Footprint</span><span class="v mono">2,033 LOC · 20 G5 / 131 tests</span></li>
+              <li><span class="k">Live Portal Surface</span><span class="v mono">37 actions (35 core + 2 git-sync)</span></li>
               <li><span class="k">PG 18 Control Schema</span><span class="v mono">15 tables (migration 008)</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
@@ -1297,7 +1298,7 @@
                 <span class="quiet-meta mono" data-portal-base-display>http://127.0.0.1:8800</span>
               </div>
               <p style="font-size:13px;">
-                Built with real <code>@iammrduncan/magnesium</code> (<code>packages/ui/src/portal/</code>, served by Control at <code>/docs</code>). Never renders active tokens in the UI, masks custom credentials via <code>SecretInput</code>, and keeps all code snippets on <code>$THERMITE_TOKEN</code>.
+                Built with real <code>@iammrduncan/magnesium</code> (<code>packages/ui/src/portal/</code>, served at <code>/docs</code>). Now boots live <code>git-sync@1.0.0</code> (37 total actions) &amp; A/A-calibrated <code>thermite-stat-judge@1.0.0</code>, masks secrets via <code>SecretInput</code>, and keeps snippets on <code>$THERMITE_TOKEN</code>.
               </p>
               <div class="quick-launch-links">
                 <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Open Portal (/docs)</a>
@@ -1362,8 +1363,8 @@
           </div>
 
           <div class="next-goal-bar">
-            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 5):</span>
-            <div id="next-goal-cmd" class="next-goal-cmd">/goal Execute Goal 5 from docs/plan/v1/roadmap.md on branch v1 (end-to-end campaign modes: hill-climb, goal, research, minimal thermite.yaml parser, statistical judge, and bundled git-sync plugin)</div>
+            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 6):</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 6 from docs/plan/v1/roadmap.md on branch v1 (1-day 60-needle PG 18 FTS benchmark gate + lean core Knowledge engine: normalized kb_* tables, content-addressed blobs, heading-aware chunker, dual tsvector + pg_trgm, pure RRF, policy grants &amp; KbPluginHooks)</div>
             <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
           </div>
         </div>
@@ -1380,11 +1381,11 @@
             <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
             <h2>Wave 1 Progress Tracker (Goals 0–8)</h2>
             <p>
-              Select <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
+              Select <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
               Wave 1 targets ~12.0k–16.2k LOC total; Goals 9–14 ship strictly as optional plugins with zero core edits.
             </p>
           </div>
-          <span class="quiet-meta mono">5 / 9 milestones complete</span>
+          <span class="quiet-meta mono">6 / 9 milestones complete</span>
         </div>
 
         <div class="milestone-grid" aria-label="Wave 1 milestones Goals 0 through 8">
@@ -1440,7 +1441,7 @@
             </div>
           </button>
 
-          <button type="button" class="milestone-card is-selected" data-select-goal="goal-4">
+          <button type="button" class="milestone-card" data-select-goal="goal-4">
             <div class="milestone-top">
               <span class="milestone-id">GOAL 4</span>
               <span class="chip chip-good">Done</span>
@@ -1448,28 +1449,28 @@
             <div class="milestone-title">harness-libfx, Providers &amp; Control Walls</div>
             <div class="milestone-desc"><code>harness-libfx</code> loop on <code>libfx@0.0.18</code> + PGlite fencing, 20-provider catalog + pure OAuth/LAN HTTP, and 3-tier control walls (<code>wall-tools</code> w/ virtual bash, <code>wall-os</code>, <code>wall-microsandbox</code>).</div>
             <div class="milestone-foot">
-              <span>2,774 LOC · 29 G4 / 111 total tests</span>
+              <span>406ac0dc · 2,774 LOC · 29 tests</span>
+              <span>Open Goal 4 handoff</span>
+            </div>
+          </button>
+
+          <button type="button" class="milestone-card is-selected" data-select-goal="goal-5">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 5</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">Campaign Modes, Judge &amp; Bundled git-sync</div>
+            <div class="milestone-desc">Minimal 7–12 line <code>thermite.yaml</code> + immutable snapshots, Hill Climb (A/A + AB/BA), Goal, Research modes, statistical judge, and default-on <code>git-sync</code> (<code>push</code>/<code>pr</code>/<code>tag</code>/<code>none</code> + incremental pull).</div>
+            <div class="milestone-foot">
+              <span>2,033 LOC · 20 G5 / 131 total tests</span>
               <span>Viewing handoff</span>
             </div>
           </button>
 
           <div class="milestone-card is-next">
             <div class="milestone-top">
-              <span class="milestone-id">GOAL 5</span>
-              <span class="chip chip-flame">Next</span>
-            </div>
-            <div class="milestone-title">Campaign Modes &amp; Bundled git-sync</div>
-            <div class="milestone-desc">Minimal <code>thermite.yaml</code>, Hill Climb (A/A + A/B), Goal, Research modes, statistical judge, and default-on <code>git-sync</code> (<code>push</code>/<code>pr</code>/<code>tag</code>/<code>none</code>).</div>
-            <div class="milestone-foot">
-              <span>Est. 1,600–2,200 LOC</span>
-              <span>Depends on G3, G4</span>
-            </div>
-          </div>
-
-          <div class="milestone-card">
-            <div class="milestone-top">
               <span class="milestone-id">GOAL 6</span>
-              <span class="chip chip-idle">Planned</span>
+              <span class="chip chip-flame">Next</span>
             </div>
             <div class="milestone-title">Core Knowledge Engine (PG 18 FTS)</div>
             <div class="milestone-desc">1-day 60-needle benchmark first, then normalized PG 18 FTS + <code>pg_trgm</code> tables, campaign &amp; shared collections, and <code>KbPluginHooks</code>.</div>
@@ -1542,7 +1543,7 @@
     </section>
 
     <!-- =====================================================================
-         SECTION 3: Interactive Goal Handoff Guides (Goal 4 Default, Goal 3, Goal 2, Goal 1)
+         SECTION 3: Interactive Goal Handoff Guides (Goal 5 Default, Goal 4, Goal 3, Goal 2, Goal 1)
          ===================================================================== -->
     <section id="handoff-guide" class="section">
       <div class="wrap">
@@ -1555,9 +1556,13 @@
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
-          <button id="tab-goal-4" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-4" data-goal-tab="goal-4">
-            <span>Goal 4 · harness-libfx, Providers &amp; Walls</span>
+          <button id="tab-goal-5" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-5" data-goal-tab="goal-5">
+            <span>Goal 5 · Campaign Modes, Judge &amp; git-sync</span>
             <span class="tab-meta">Latest</span>
+          </button>
+          <button id="tab-goal-4" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-4" data-goal-tab="goal-4">
+            <span>Goal 4 · harness-libfx, Providers &amp; Walls</span>
+            <span class="tab-meta">2,774 LOC</span>
           </button>
           <button id="tab-goal-3" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-3" data-goal-tab="goal-3">
             <span>Goal 3 · Control Backbone &amp; Thin Runner</span>
@@ -1574,9 +1579,369 @@
         </div>
 
         <!-- ===================================================================
-             TAB PANEL: GOAL 4 (Featured Default)
+             TAB PANEL: GOAL 5 (Featured Default)
              =================================================================== -->
-        <div id="panel-goal-4" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-4">
+        <div id="panel-goal-5" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-5">
+          <div class="panel-stack">
+
+            <!-- 1. Run the Goal 5 Verification & < 30s E2E Suites -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 5 · Step 1 of 4</p>
+                  <h3>Run the Goal 5 Verification &amp; &lt; 30s E2E Suites</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every Goal 5 suite runs locally with zero external daemons or network calls: real minimal YAML parsing, immutable read-only judge snapshots, real <code>matmul-cpu</code> kernel execution, exact Student's t paired-block math, real <code>libfx@0.0.18</code> + PGlite + <code>wall-tools</code>, and real <code>git</code> bare-remote pushes &amp; bundles.</p>
+                </div>
+                <span class="quiet-meta mono">20 Goal 5 tests · 131 / 131 workspace</span>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Minimal <code>thermite.yaml</code> Parser, Immutable Snapshots, <code>matmul-cpu</code> &amp; Door Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 7 / 7 pass (7–12 line manifests · prototype-pollution guard · host limits · 0o444/0o555 snapshot · Door)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Zero-dep YAML parser, judge snapshot isolation, matmul-cpu sample &amp; campaigns.* Door integration</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g5-cmd-1">Copy</button>
+                    </div>
+                    <pre><code id="g5-cmd-1">node scripts/test.mjs packages/control/tests/campaigns.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Bundled <code>git-sync</code> Plugin (<code>push</code> / <code>tag</code> / <code>pr</code> / <code>none</code>) &amp; Incremental Pull Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 7 / 7 pass (fast-forward only · tags · PR create/update · env-scoped auth · bundlesDir confinement)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Real PluginHost git-sync actions, non-force push safety, ref checks &amp; confined read-only bundles</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g5-cmd-2">Copy</button>
+                    </div>
+                    <pre><code id="g5-cmd-2">node scripts/test.mjs packages/control/tests/git-sync.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>&lt; 30s 3-Mode E2E Suite: Statistical Judge, Hill Climb, Goal, Research &amp; Breakers</strong>
+                    </div>
+                    <span class="expect-note">Expect: 6 / 6 pass in ~8.3s (&lt; 30s gate · A/A proof · AB/BA + held-out · rejudge · audit_hold · SSRF + regressions)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Full 3-mode campaign engine E2E on real libfx@0.0.18, PGlite, wall-tools, matmul-cpu &amp; git-sync</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g5-cmd-3">Copy</button>
+                    </div>
+                    <pre><code id="g5-cmd-3">node scripts/test.mjs packages/control/tests/engine-e2e.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">04</span>
+                      <strong>Full Workspace Fast Check Pipeline (Typecheck, Biome, Public, Design, All Tests, UI Build)</strong>
+                    </div>
+                    <span class="expect-note">Expect: &lt; 60s · 0 typecheck/Biome errors · 0 check:public hits · 131 / 131 workspace tests green</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Complete v1 pre-commit verification across all 7 workspace packages</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g5-cmd-4">Copy</button>
+                    </div>
+                    <pre><code id="g5-cmd-4">npm run check -- --all</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 5 · Step 2 of 4</p>
+                  <h3>"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root for direct review against Goal 5, Decision #9 (paired-block judge &amp; A/A gate), and Decision #11 (bundled default-on <code>git-sync</code> plugin).</p>
+                </div>
+                <span class="quiet-meta mono">2,033 raw LOC (518 campaigns · 912 engine · 603 git-sync)</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:190px;">Subsystem</th>
+                      <th>Relative Paths &amp; Size</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Minimal YAML, Limits &amp; <code>matmul-cpu</code></strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/campaigns/yaml.ts</code> (387 LOC)<br>
+                        <code>packages/control/src/campaigns/matmul-sample.ts</code> (129 LOC)<br>
+                        <code>packages/control/src/campaigns/index.ts</code> (2 LOC)<br>
+                        <span class="quiet-meta">518 LOC subtotal</span>
+                      </td>
+                      <td>Zero-dep <code>parseSimpleYaml</code> + Zod <code>CampaignManifestSchema</code> parsing all 3 exact 7–12 line manifests (<code>hill_climb</code>, <code>goal</code>, <code>research</code>) with prototype-pollution key rejection and zero default caps, host-proportional <code>computeHostProportionalLimits</code> (75% RAM, 5× baseline clamped), immutable read-only <code>createJudgeSnapshot</code> (<code>0o444</code>/<code>0o555</code>, hidden-case split, forbidden-root rejection), and bundled <code>MATMUL_CPU_SAMPLE_YAML</code> + <code>createMatmulSampleBareRepo</code> (worker repo excludes judge scripts).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Statistical Math &amp; Default Judge</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/engine/stats.ts</code> (149 LOC)<br>
+                        <code>packages/control/src/engine/judge.ts</code> (134 LOC)
+                      </td>
+                      <td>Zero-dep Lanczos <code>logGamma</code>, Lentz continued-fraction <code>regIncBeta</code>, exact Student's t <code>twoSidedPValue</code> &amp; <code>studentTCritical</code>, paired log-ratios, upfront <code>alpha</code>/Bonferroni <code>looks</code> validation, <code>evaluatePairedBlocks</code>, fail-closed <code>runAACalibration</code>, and <code>createStatisticalJudgePlugin</code> / <code>registerDefaultJudge</code> (<code>thermite-stat-judge@1.0.0</code>, refusing uncalibrated runs and rejecting <code>heldOutOk === 0</code>).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Research Pipeline &amp; 3-Mode Engine</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/engine/research.ts</code> (157 LOC)<br>
+                        <code>packages/control/src/engine/scheduler.ts</code> (468 LOC)<br>
+                        <code>packages/control/src/engine/index.ts</code> (4 LOC)<br>
+                        <span class="quiet-meta">912 LOC total across engine/</span>
+                      </td>
+                      <td><code>fetchAndArchiveSeeds</code> over Goal 4 <code>createSsrfSafeFetch</code> with bounded reads &amp; <code>timeoutMs</code> abort guards, verbatim <code>verifyQuote</code>/<code>verifyCitations</code>, <code>synthesizeResearchReport</code>, and <code>createCampaignEngine</code>: AB/BA <code>scheduleInterleavedBlocks</code>, <code>assertDevicesDrained</code>, bidirectional canonical snapshot overlap checks, <code>ScopedDirective[]</code> prompt injection (<code>buildTurnInstructions</code>), first-class <code>rejudgeAttempt</code> preserving verdict history, Goal verifier + numeric thresholds (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>==</code>) + review panel + non-blocking <code>audit_hold</code>, and circuit breakers (<code>infra_paused</code>, <code>build_loop</code>, <code>research_oscillation</code>).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Bundled <code>git-sync</code> Plugin &amp; Pull</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/plugins/git-sync/plugin.json</code> (28 LOC)<br>
+                        <code>packages/control/src/plugins/git-sync/index.ts</code> (270 LOC)<br>
+                        <code>packages/control/src/plugins/git-sync/github.ts</code> (122 LOC)<br>
+                        <code>packages/control/src/plugins/git-sync/pull.ts</code> (183 LOC)<br>
+                        <span class="quiet-meta">603 LOC subtotal</span>
+                      </td>
+                      <td>Default-on <code>git-sync@1.0.0</code> loaded on <code>PluginHost</code>, subscribing to <code>attempt.promoted</code> for <code>push</code> (fast-forward only, never <code>--force</code>), annotated <code>tag</code>, GitHub <code>pr</code> create/update (<code>syncGitHubPullRequest</code>), and <code>none</code>; exposes <code>git-sync.sync_now</code> (<code>git-sync:write</code>) and <code>bundlesDir</code>-confined, read-only <code>git-sync.pull_bundle</code> (<code>git-sync:read</code>), origin-scoped <code>GIT_CONFIG_*</code> env HTTPS auth with URL/secret scrubbing, hardened non-hooked <code>git</code> flags, and <code>createIncrementalBundle</code> / <code>applyIncrementalPull</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Door Campaign Handlers</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/door/handlers.ts</code> (310 LOC total)<br>
+                        <span class="quiet-meta">2,033 total raw LOC in new G5 modules</span>
+                      </td>
+                      <td>Wired real <code>parseCampaignYaml</code>, <code>computeHostProportionalLimits</code>, and <code>manifestToRunConfig</code> into <code>campaigns.validate</code>, <code>campaigns.dry_run</code>, <code>campaigns.create</code>, and <code>runs.start</code> so REST, MCP, and <code>/docs</code> validate <code>thermite.yaml</code>, match online devices, and propagate <code>gitPolicy</code> &amp; limits cleanly.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 3. Live Hands-On Exploration -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 5 · Step 3 of 4</p>
+                  <h3>Live Hands-On Exploration (Dev Portal &amp; Local One-Liners)</h3>
+                  <p style="font-size:13px;margin-top:4px;">Boot <code>npm run dev:portal</code> to try the 2 live <code>git-sync</code> plugin actions and <code>campaigns.validate</code> / <code>campaigns.dry_run</code> directly in <code>/docs</code>, or exercise the YAML parser and paired-block statistical judge locally in Node 22.</p>
+                </div>
+                <span class="quiet-meta mono">BASE = <code data-portal-base-display>http://127.0.0.1:8800</code></span>
+              </div>
+
+              <div class="launcher-surface" style="margin-bottom:18px;">
+                <div class="launcher-block">
+                  <div class="panel-header" style="margin-bottom:8px;">
+                    <h4 style="margin:0;font-size:15px;">Updated Dev Portal Playground (<code>npm run dev:portal</code>)</h4>
+                    <span class="quiet-meta">37 live actions (35 core + <code>git-sync</code>) · A/A calibrated judge</span>
+                  </div>
+                  <p style="font-size:13px;">
+                    <code>npm run dev:portal</code> now wires a real <code>PluginHost</code> into <code>createControlServer</code>, loads bundled <code>git-sync@1.0.0</code> (automatically exposing <code>git-sync.sync_now</code> and <code>git-sync.pull_bundle</code> in <code>/docs</code>, <code>/v1/openapi.json</code>, <code>/v1/catalog.json</code>, and <code>/mcp</code>), A/A-calibrates <code>thermite-stat-judge@1.0.0</code> on boot, and seeds <code>matmul-cpu-demo</code> with the real 12-line <code>MATMUL_CPU_SAMPLE_YAML</code> &amp; bare repo. Try <code>campaigns.validate</code>, <code>campaigns.dry_run</code>, and <code>git-sync.sync_now</code> right in <code>/docs</code> Try-It!
+                  </p>
+                  <div class="launcher-actions" style="margin-bottom:0;">
+                    <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Open Live Portal (/docs)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/catalog.json" data-portal-path="/v1/catalog.json" target="_blank" rel="noopener">API/MCP Catalog (37 Actions)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/openapi.json" data-portal-path="/v1/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1 JSON</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/health" data-portal-path="/v1/health" target="_blank" rel="noopener">Control Health (/v1/health)</a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Parse the Bundled 12-Line <code>MATMUL_CPU_SAMPLE_YAML</code> &amp; Derive <code>RunConfig</code></strong>
+                    </div>
+                    <span class="expect-note">Expect: valid: true · mode: "hill_climb" · visible: ["small","large"] · hidden: ["held"] · onChampion: "push"</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Zero-daemon Node 22 one-liner exercising parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML)</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g5-live-1">Copy</button>
+                    </div>
+                    <pre><code id="g5-live-1">node --experimental-strip-types --disable-warning=ExperimentalWarning -e '
+import { MATMUL_CPU_SAMPLE_YAML, manifestToRunConfig, parseCampaignYaml } from "@thermite/control";
+
+const parsed = parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML, { strict: true });
+const runConfig = manifestToRunConfig(parsed.manifest);
+console.log(JSON.stringify({
+  valid: parsed.valid,
+  mode: parsed.mode,
+  device: parsed.manifest.device,
+  visibleCases: Object.entries(parsed.manifest.cases).filter(([, c]) => !c.hidden).map(([k]) => k),
+  hiddenCases: Object.entries(parsed.manifest.cases).filter(([, c]) => c.hidden).map(([k]) => k),
+  score: parsed.manifest.score,
+  gitPolicy: runConfig.gitPolicy,
+}, null, 2));
+'</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Run A/A Calibration &amp; Paired-Block Statistical Evaluation (Bonferroni <code>looks: 2</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: aaOk: true (FPR=0.000, noise=0.0037) · abOutcome: "improve" · abPctDelta: 137.99 · abAlphaAdjusted: 0.025</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Zero-daemon Node 22 one-liner exercising runAACalibration &amp; evaluatePairedBlocks</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g5-live-2">Copy</button>
+                    </div>
+                    <pre><code id="g5-live-2">node --experimental-strip-types --disable-warning=ExperimentalWarning -e '
+import { evaluatePairedBlocks, runAACalibration } from "@thermite/control";
+
+const aa = runAACalibration([
+  { a1: [10.0, 10.05, 9.95, 10.0], a2: [10.01, 10.03, 9.97, 9.99] },
+  { a1: [10.02, 9.98, 10.01, 9.99], a2: [9.99, 10.01, 10.0, 10.0] },
+  { a1: [10.0, 10.04, 9.96, 10.0], a2: [10.02, 10.02, 9.98, 9.98] },
+]);
+const ab = evaluatePairedBlocks({
+  baseline: [10.0, 10.2, 9.8, 10.1],
+  candidate: [4.2, 4.3, 4.1, 4.25],
+  direction: "min",
+  looks: 2,
+});
+console.log(JSON.stringify({
+  aaOk: aa.ok,
+  aaFalsePositiveRate: aa.falsePositiveRate,
+  aaDetail: aa.detail,
+  abOutcome: ab.outcome,
+  abReason: ab.reason,
+  abPctDelta: Number(ab.pctDelta.toFixed(2)),
+  abPValue: Number(ab.pValue.toFixed(6)),
+  abAlphaAdjusted: ab.alphaAdjusted,
+}, null, 2));
+'</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Probe Live <code>git-sync</code> Actions &amp; <code>campaigns.dry_run</code> Against Dev Portal</strong>
+                    </div>
+                    <span class="expect-note">Expect: totalActions: 37 (git-sync.sync_now &amp; git-sync.pull_bundle present) · valid: true · 1 matched CPU machine</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Verify live 37-action catalog &amp; run campaigns.dry_run against ${BASE}</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g5-live-3">Copy</button>
+                    </div>
+                    <pre><code id="g5-live-3" data-tpl='# Terminal 1 — boot playground with bundled git-sync@1.0.0 + A/A-calibrated statistical judge
+npm run dev:portal
+
+# Terminal 2 — verify all 37 actions (35 core + 2 git-sync) on ${BASE}
+curl -sS "${BASE}/v1/catalog.json" | node -e "const c=JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;));console.log({total:c.actions.length,owner:c.summary.byProfile.owner,gitSync:c.actions.filter(a=>a.name.startsWith(&apos;git-sync.&apos;)).map(a=>a.name)})"
+
+# Authenticate as dev owner and dry-run a 12-line matmul-cpu manifest
+curl -sS -c /tmp/thermite.cookies -H "content-type: application/json" -d &apos;{"username":"owner","password":"thermite-dev"}&apos; "${BASE}/v1/auth/login" >/dev/null
+curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"yaml":"name: matmul-cpu\nmode: hill_climb\ndevice: cpu\nrun: node bench.mjs --size {size} --out {out}/res.json\nscore: { metric: time_ms, direction: min }\ngit: { onChampion: push, branch: thermite/matmul-cpu }\n"}&apos; \
+  "${BASE}/v1/campaigns/dry-run" && echo'></code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. Goal 5 Verification Scorecard -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 5 · Step 4 of 4</p>
+                  <h3>Goal 5 Verification Scorecard &amp; Honest Test Boundaries</h3>
+                </div>
+                <span class="quiet-meta mono">2,033 raw LOC · Within 1,600–2,200 Budget · 6 Audit Fixes</span>
+              </div>
+
+              <div class="kpi-strip">
+                <div class="kpi-cell">
+                  <div class="kpi-label">Goal 5 Source Footprint</div>
+                  <div class="kpi-val num">2,033 LOC</div>
+                  <div class="kpi-sub"><code>2,005</code> TS + <code>28</code> JSON (<code>518</code> campaigns · <code>912</code> engine · <code>603</code> git-sync · <code>+0</code> deps)</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Workspace Tests</div>
+                  <div class="kpi-val is-good num">131 / 131</div>
+                  <div class="kpi-sub"><code>20</code> Goal 5 (<code>7</code> campaigns · <code>7</code> git-sync · <code>6</code> engine E2E) · <code>0</code> skipped</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">3-Mode E2E Speed</div>
+                  <div class="kpi-val is-good num">~8.3s</div>
+                  <div class="kpi-sub">Target <code>&lt; 30s</code> · real <code>libfx</code>, PGlite, <code>wall-tools</code>, <code>matmul-cpu</code> &amp; git</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Live Portal Surface</div>
+                  <div class="kpi-val num">37 Actions</div>
+                  <div class="kpi-sub"><code>35</code> core + <code>git-sync.sync_now</code> &amp; <code>pull_bundle</code> · A/A calibrated judge</div>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Verified For Real (In-Process, PGlite, Real Git &amp; Real Bench)</h4>
+                  <ul class="clean-list">
+                    <li><strong>Minimal YAML, Immutable Snapshots &amp; <code>matmul-cpu</code>:</strong> All 3 exact 7–12 line manifests, prototype-pollution key rejection, host-proportional limits, read-only <code>0o444</code>/<code>0o555</code> snapshots proved unreadable/unwritable from <code>wall-tools</code>, and real Node execution of <code>bench.mjs</code> + <code>check.mjs</code> across baseline and 4× unrolled i-k-j kernels.</li>
+                    <li><strong>Exact Statistical Judge &amp; All 3 Campaign Modes:</strong> Student's t critical/p-values checked against exact tables, fail-closed A/A calibration across all 3 modes, device-drain refusal, AB/BA interleaving, held-out failure rejection, first-class <code>rejudge</code> keeping verdict history, Goal code verifier + thresholds + reviewer panel + non-blocking <code>audit_hold</code>, Research SSRF blocking + timeout guards + verbatim quotes + 3-round oscillation breaker, and <code>infra_paused</code> / <code>build_loop</code> + teacher <code>AVOID</code> directives.</li>
+                    <li><strong>Bundled <code>git-sync</code> Plugin &amp; Incremental Pull:</strong> Loaded via <code>PluginHost</code> reacting to <code>attempt.promoted</code>, running real <code>git push</code>, annotated <code>git tag</code>, non-fast-forward rejection (zero <code>--force</code>), origin-scoped <code>GIT_CONFIG_*</code> env HTTPS auth with URL/secret scrubbing, hardened git flags, and <code>bundlesDir</code>-confined read-only <code>git bundle create</code>/<code>verify</code> + <code>git fetch</code> incremental pulls.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Honest Test Boundaries (Zero-Network Deterministic CI Harness)</h4>
+                  <ul class="clean-list">
+                    <li><strong>Scripted SSE Model Endpoint:</strong> The <code>&lt; 30s</code> 3-mode E2E suite drove real pinned <code>libfx@0.0.18</code> against a deterministic in-process SSE responder rather than a live paid external model API.</li>
+                    <li><strong>Local Bare Git Remotes &amp; Scripted GitHub PR API:</strong> <code>git-sync</code> push, tag, and ref-safety tests ran real <code>git</code> subprocesses against local bare repositories, while <code>onChampion: pr</code> ran against a scripted HTTP <code>fetch</code> stub of the GitHub Pulls REST API (validating create/update, headers, errors, and token redaction) rather than mutating a live GitHub repo.</li>
+                    <li><strong>Stabilized Sub-ms CI Benchmark Jitter:</strong> The hill-climb E2E test executed real <code>bench.mjs</code> + <code>check.mjs</code> for genuine kernel correctness proof while stabilizing tiny sub-millisecond CI jitter for deterministic paired-block statistics; noisy real-hardware A/A and AB/BA calibration runs on enrolled runners.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 6 security &amp; reliability findings caught &amp; fixed during Goal 5 independent verification</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><code>plugins/git-sync/{index,pull}.ts</code> &amp; <code>plugin.json</code>: confined <code>git-sync.pull_bundle</code> <code>outputPath</code> inside a configured <code>bundlesDir</code> (fail-closed on missing config, <code>..</code>, absolute escapes, and symlinks via canonical <code>lstat</code>/<code>realpath</code>) and made <code>createIncrementalBundle</code> strictly read-only against <code>bareRepoPath</code> via ephemeral alternates when refs differ.</li>
+                  <li><code>campaigns/yaml.ts</code>: blocked prototype-pollution keys (<code>__proto__</code>, <code>constructor</code>, <code>prototype</code>) across block and flow maps (quoted &amp; unquoted) and guarded <code>raw.mode</code> with <code>Object.hasOwn</code>.</li>
+                  <li><code>plugins/git-sync/{index,pull,github}.ts</code>: rejected standalone <code>@</code> and <code>+</code> force-push prefixes in <code>assertSafeRefName</code>, validated remotes before <code>resolveRemotes</code> with <code>--</code> positional delimiters, scrubbed URL userinfo and URL-encoded secrets, and switched HTTPS auth from CLI <code>-c</code> argv to origin-scoped <code>GIT_CONFIG_*</code> env vars.</li>
+                  <li><code>engine/scheduler.ts</code>: made <code>runResearchSession</code> fail closed via <code>requireJudge</code> when uncalibrated, pre-checked machine eligibility &amp; device drain before dispatching <code>rejudgeAttempt</code> with <code>try/catch</code> job cancellation on runner throws, added bidirectional canonical <code>realpath</code> snapshot overlap checks, and honored <code>run.config.defaultJobTimeoutMs</code>.</li>
+                  <li><code>engine/research.ts</code>: enforced <code>timeoutMs</code> (default 15s) and caller <code>AbortSignal</code> across both headers and streaming body reads in <code>fetchAndArchiveSeeds</code>, and immediately cancelled <code>res.body</code> when <code>maxBytes &lt;= 0</code>.</li>
+                  <li><code>campaigns/yaml.ts</code>, <code>engine/judge.ts</code> &amp; <code>engine/stats.ts</code>: fixed nested sequence-item maps/lists &amp; inline flow tabs (keeping leading indentation tabs rejected), prioritized prefix-matched <code>c_*</code> metrics before <code>b_*</code> fallback in <code>extractBlocks</code>, and validated finite <code>0 &lt; alpha &lt; 1</code> &amp; <code>looks &gt;= 1</code> upfront in <code>evaluatePairedBlocks</code>.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 4
+             =================================================================== -->
+        <div id="panel-goal-4" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-4" hidden>
           <div class="panel-stack">
 
             <!-- 1. Run the Goal 4 Verification & Conformance Suites -->
@@ -2754,7 +3119,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       <div class="footer-inner">
         <div>
           <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
-          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–4 verified.</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–5 verified.</div>
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture</a>
@@ -2875,10 +3240,10 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
          ===================================================================== */
       const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
       const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
-      const goalIds = ["goal-4", "goal-3", "goal-2", "goal-1"];
+      const goalIds = ["goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
 
       function selectGoal(goalId, scrollToGuide) {
-        const id = goalIds.includes(goalId) ? goalId : "goal-4";
+        const id = goalIds.includes(goalId) ? goalId : "goal-5";
         tabBtns.forEach((btn) => {
           const active = btn.dataset.goalTab === id;
           btn.setAttribute("aria-selected", String(active));
@@ -2923,7 +3288,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       const initialHash = window.location.hash.replace(/^#/, "");
-      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-4", false);
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-5", false);
 
       /* =====================================================================
          4. Dynamic Origin Helper (Portal :8800 & Magnesium Gallery :5174)

@@ -1,0 +1,468 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { ThermiteError } from "@thermite/core/errors";
+import * as M from "@thermite/core/machine";
+import type * as P from "@thermite/core/plugin";
+import type { ActorRef } from "@thermite/core/policy";
+import type { ControlRecord } from "../record/index.ts";
+import { commitTrialChanges, isInsideRoot, type WorktreeManager } from "../walls/index.ts";
+import { STATISTICAL_JUDGE_ID } from "./judge.ts";
+import * as Res from "./research.ts";
+import type { ScoreDirection } from "./stats.ts";
+
+type R<T> = Readonly<T>;
+type Strs = readonly string[];
+type Obj = Record<string, unknown>;
+export type BlockOrder = "AB" | "BA";
+export type ThresholdOp = "<" | "<=" | ">" | ">=" | "==";
+type Role = "baseline" | "candidate" | "held_out" | "goal_check" | "rejudge";
+type JC1 = { snapshotDir?: string; worktreeDir?: string; commitRef?: string; role?: Role };
+type JC2 = { blockOrder?: BlockOrder; blockIndex?: number; goalId?: string; command?: string };
+export type JobRunContext = R<JC1 & JC2 & { caseName?: string; rejudgeOf?: string }>;
+type JR1 = { outcome: M.JobOutcome; errorHash?: string; metrics?: M.MetricSamples };
+export type JobRunResult = R<JR1 & { artifactsDigest?: string; passed?: boolean }>;
+export type JobRunner = (job: M.JobSpec, ctx: JobRunContext) => Promise<JobRunResult>;
+export type AdvisorEffect = Extract<M.Effect, { readonly kind: "trigger_advisor" }>;
+type AdvOut = { finding?: M.AuditFinding; directives?: readonly M.ScopedDirective[] };
+export type AdvisorOutput = R<AdvOut>;
+type AdvRet = AdvisorOutput | null | undefined;
+export type AdvisorHandler = (ef: AdvisorEffect, s: M.ControlState) => Promise<AdvRet> | AdvRet;
+type MC1 = { model: P.HarnessSessionSpec["model"]; provider: P.HarnessSessionSpec["provider"] };
+type MC2 = { credentials: P.HarnessSessionSpec["credentials"]; limits?: P.TurnLimits };
+export type HarnessModelConfig = R<MC1 & MC2>;
+type D1 = { record: ControlRecord; pluginHost: P.PluginHost; harness: P.HarnessPlugin };
+type D2 = { wall: P.WallPlugin; worktrees: WorktreeManager; runJob: JobRunner };
+type D3 = { modelConfig: HarnessModelConfig; scratchRoot: string; onAdvisor?: AdvisorHandler };
+type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string };
+export type CampaignEngineDeps = R<D1 & D2 & D3 & D4>;
+type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
+type TB2 = { parentId?: string; machineId: string; deviceIds?: Strs; editablePaths?: Strs };
+type TB3 = { instructions: string; prompt: string; commitMessage?: string; judgeId?: string };
+type TrialBase = TB1 & TB2 & TB3;
+type MS1 = { snapshotDir: string; direction?: ScoreDirection; minEffect?: number };
+type MSpec = MS1 & { blocks?: number; heldOutCases?: Strs };
+export type HillClimbAttemptRequest = R<TrialBase & MSpec>;
+type RJ1 = { runId: string; attemptId: string; reason: string; baselineCommitRef?: string };
+export type RejudgeAttemptRequest = R<RJ1 & MSpec & { actor?: ActorRef; judgeId?: string }>;
+type GC1 = { id: string; run: string; metric?: string; op?: ThresholdOp };
+export type GoalCheckSpec = R<GC1 & { value?: number; review?: boolean }>;
+type GA1 = { snapshotDir?: string; goals: readonly GoalCheckSpec[]; reviewPanel?: boolean };
+export type GoalAttemptRequest = R<TrialBase & GA1>;
+type RP1 = { hypothesisId: string; decision: M.ResearchDecision; certainty: M.Certainty };
+type RP2 = { summary: string; citations?: readonly Res.ResearchCitation[] };
+export type ResearchRoundPlan = R<RP1 & RP2>;
+type RS1 = { runId: string; topic: string; questions: Strs; seeds: Strs; instructions: string };
+type RS2 = { prompt: string; rounds: readonly ResearchRoundPlan[] };
+type RS3 = { fetchOptions?: Res.FetchSeedsOptions; attemptId?: string; laneId?: string };
+export type ResearchSessionRequest = R<RS1 & RS2 & RS3 & { judgeId?: string }>;
+type M1 = { runId: string; attemptId: string; laneId: string; machineId: string; deviceIds: Strs };
+type MeasureOpts = M1 & MSpec & { baselineRef: string; candidateRef: string; rejudgeOf?: string };
+type TR1 = { sid: string; role: P.HarnessSessionSpec["role"]; instr: string; prompt: string };
+type TurnReq = TR1 & { tools: readonly P.HarnessTool[]; ws?: string };
+type JobIn = Omit<M.JobSpec, "jobId" | "deadlineAt">;
+type JCtx = P.JudgeEvalContext;
+type DispEf = Extract<M.Effect, { kind: "dispatch_job" }>;
+
+const ENGINE_ACTOR: ActorRef = { principalId: "control-engine", principalKind: "operator_token" };
+const str = (v: unknown) => (typeof v === "string" ? v : "");
+const conflict = (m: string) => new ThermiteError("CONFLICT", m);
+const avg = (xs: number[]) => xs.reduce((s, v) => s + v, 0) / xs.length;
+const of = (v: unknown) => v as Obj;
+async function real(p: string): Promise<string> {
+  const abs = path.resolve(p);
+  try {
+    return await fs.realpath(abs);
+  } catch {
+    const par = path.dirname(abs);
+    return par === abs ? abs : path.join(await real(par), path.basename(abs));
+  }
+}
+const safeSid = (...ps: string[]) =>
+  ps
+    .join("-")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .slice(0, 255);
+
+export function assertDevicesDrained(state: M.ControlState, machineId: string, deviceIds: Strs) {
+  const m = state.machines[machineId];
+  if (!M.isMachineEligible(m)) throw conflict(`Machine "${machineId}" is not eligible`);
+  for (const id of deviceIds.length ? deviceIds : m.telemetry.map((t) => t.id)) {
+    const tel = m.telemetry.find((t) => t.id === id);
+    if (tel && tel.drained === false)
+      throw conflict(`Device "${id}" on "${machineId}" not drained`);
+  }
+}
+export function scheduleInterleavedBlocks(count: number): BlockOrder[] {
+  if (!Number.isInteger(count) || count < 1)
+    throw new ThermiteError("VALIDATION_ERROR", `Block count must be positive: ${count}`);
+  return Array.from({ length: count }, (_, i) => (i % 2 === 0 ? "AB" : "BA"));
+}
+export function buildTurnInstructions(base: string, run: M.RunState, laneId: string, now: number) {
+  const dirs = M.selectActiveDirectives(run, laneId, now);
+  if (!dirs.length) return base;
+  const rows = dirs.map((d) => {
+    const ps = [d.pathPattern && `path=${d.pathPattern}`, d.condition && `when=${d.condition}`];
+    const sc = ps.filter(Boolean).join(", ");
+    return `- [${d.kind.toUpperCase()}${sc ? ` (${sc})` : ""}] ${d.instruction}`;
+  });
+  return `${base.trimEnd()}\n\nActive Directives:\n${rows.join("\n")}`;
+}
+export function evaluateThreshold(actual: number, op: ThresholdOp, expected: number): boolean {
+  if (!Number.isFinite(actual) || !Number.isFinite(expected)) return false;
+  if (op === "<") return actual < expected;
+  if (op === "<=") return actual <= expected;
+  if (op === ">") return actual > expected;
+  return op === ">=" ? actual >= expected : actual === expected;
+}
+type ToolDef = [string, string, Strs, Strs, boolean, P.HarnessTool["execute"]];
+const mkTool = ([name, description, keys, req, writes, execute]: ToolDef): P.HarnessTool => {
+  const properties = Object.fromEntries(keys.map((k) => [k, { type: "string" }]));
+  const inputSchema = { type: "object", properties, ...(req.length ? { required: [...req] } : {}) };
+  return { name, description, inputSchema, idempotent: !writes, writes, execute };
+};
+function buildZoneTools(z: P.Zone): P.HarnessTool[] {
+  const [p, pc, ed] = [["path"], ["path", "content"], ["path", "old_text", "new_text"]];
+  const wr: P.HarnessTool["execute"] = async (i) => {
+    const fp = str(of(i).path);
+    await z.writeFile(fp, str(of(i).content));
+    return `wrote ${fp}`;
+  };
+  const edFn: P.HarnessTool["execute"] = async (i) => {
+    const o = of(i);
+    return { replacements: await z.editFile(str(o.path), str(o.old_text), str(o.new_text)) };
+  };
+  const ls: P.HarnessTool["execute"] = (i) => z.listFiles(str(of(i)?.path) || ".");
+  const defs: ToolDef[] = [
+    ["read_file", "Read worktree file.", p, p, false, (i) => z.readFile(str(of(i).path))],
+    ["write_file", "Write worktree file.", pc, pc, true, wr],
+    ["edit_file", "Edit worktree file.", ed, ed, true, edFn],
+    ["list_files", "List worktree files.", p, [], false, ls],
+  ];
+  if (z.exec) {
+    const ex = z.exec;
+    const sh: P.HarnessTool["execute"] = (i, c) =>
+      ex(["sh", "-c", str(of(i).command)], { signal: c.signal });
+    defs.push(["bash", "Run jailed command.", ["command"], ["command"], true, sh]);
+  }
+  return defs.map(mkTool);
+}
+function buildResearchTools(sources: readonly Res.ArchivedSource[], out: Res.ResearchCitation[]) {
+  const byId = new Map(sources.map((s) => [s.sourceId, s]));
+  const [sid, ck, cr] = [["sourceId"], ["sourceId", "quote", "claim"], ["sourceId", "quote"]];
+  const read: P.HarnessTool["execute"] = async (i) => {
+    const s = byId.get(str(of(i).sourceId));
+    if (!s) throw new ThermiteError("NOT_FOUND", `Unknown sourceId: ${str(of(i).sourceId)}`);
+    return s.text;
+  };
+  const cite: P.HarnessTool["execute"] = async (i) => {
+    const o = of(i);
+    const claim = typeof o.claim === "string" ? o.claim : undefined;
+    const c: Res.ResearchCitation = { sourceId: str(o.sourceId), quote: str(o.quote), claim };
+    out.push(c);
+    const s = byId.get(c.sourceId);
+    return { verified: Boolean(s && Res.verifyQuote(s.text, c.quote)) };
+  };
+  const list = async () => sources.map(({ sourceId, title, url }) => ({ sourceId, title, url }));
+  const defs: ToolDef[] = [
+    ["list_sources", "List archived sources.", [], [], false, list],
+    ["read_source", "Read archived source.", sid, sid, false, read],
+    ["record_citation", "Record verbatim quote.", ck, cr, true, cite],
+  ];
+  return defs.map(mkTool);
+}
+function packMetrics(b: number[], c: number[], heldOutOk: number, o: R<MS1>) {
+  const baselineMetrics: Record<string, number> = { primary: avg(b) };
+  const candidateMetrics: Record<string, number> = { primary: avg(c), heldOutOk };
+  if (o.direction === "max") candidateMetrics.direction_max = 1;
+  if (o.minEffect !== undefined) candidateMetrics.min_effect = o.minEffect;
+  for (let i = 0; i < b.length; i += 1) baselineMetrics[`b_${i}`] = b[i] ?? 0;
+  for (let i = 0; i < c.length; i += 1) candidateMetrics[`c_${i}`] = c[i] ?? 0;
+  return { baselineMetrics, candidateMetrics };
+}
+
+export function createCampaignEngine(deps: CampaignEngineDeps) {
+  const [now, actor] = [deps.now ?? (() => Date.now()), deps.actor ?? ENGINE_ACTOR];
+  const defJudge = deps.judgeId ?? STATISTICAL_JUDGE_ID;
+  const st = () => deps.record.getState();
+  let jobSeq = 0;
+
+  async function dispatch(event: M.DomainEvent, depth = 0): Promise<M.ReduceResult> {
+    const res = await deps.record.dispatch(event);
+    for (const ef of res.effects) {
+      if (ef.kind === "persist_pg")
+        for (const s of ef.events) await deps.pluginHost.emitEvent(s.event);
+      else if (ef.kind === "trigger_advisor" && deps.onAdvisor && depth < 3) {
+        const out = await deps.onAdvisor(ef, st());
+        if (!out) continue;
+        const { runId, role, targetId } = ef;
+        await dispatch({ type: "advisor.completed", runId, role, targetId, ...out }, depth + 1);
+      }
+    }
+    return res;
+  }
+  const requireJudge = (judgeId?: string) => {
+    const id = judgeId ?? defJudge;
+    const j = deps.pluginHost.getVerifiedJudge(id);
+    if (!j) throw conflict(`Judge "${id}" is not calibrated/verified`);
+    return j;
+  };
+  const requireActiveRun = (runId: string, laneId?: string): M.RunState => {
+    const run = st().runs[runId];
+    if (!run) throw new ThermiteError("NOT_FOUND", `Run "${runId}" not found`);
+    if (run.status !== "running") throw conflict(`Run "${runId}" is ${run.status}`);
+    if (laneId && run.lanes[laneId]?.status === "paused") throw conflict(`Lane "${laneId}" paused`);
+    return run;
+  };
+  async function runTurn(t: TurnReq) {
+    const { model, provider, credentials, limits } = deps.modelConfig;
+    const s1 = { sessionId: t.sid, role: t.role, model, provider, credentials };
+    const s2 = { instructions: t.instr, tools: t.tools, workspaceDir: t.ws };
+    const session = await deps.harness.openSession({ ...s1, ...s2 });
+    const events: P.HarnessEvent[] = [];
+    let text = "";
+    try {
+      for await (const ev of session.runTurn(t.prompt, { limits })) {
+        events.push(ev);
+        if (ev.type === "text_delta") text += ev.delta;
+      }
+    } finally {
+      await session.close();
+    }
+    return { events, text };
+  }
+  async function execJob(spec: JobIn, machineId: string, ctx: JobRunContext) {
+    const jobId = `job:${spec.runId}:${++jobSeq}`;
+    const timeoutMs =
+      st().runs[spec.runId]?.config.defaultJobTimeoutMs ??
+      M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+    const deadlineAt = now() + timeoutMs;
+    await dispatch({ type: "job.dispatched", jobId, machineId, ...spec, deadlineAt });
+    const base = { type: "job.finished" as const, jobId, machineId, runId: spec.runId };
+    let res: JobRunResult;
+    try {
+      res = await deps.runJob({ ...spec, jobId, deadlineAt }, ctx);
+    } catch (err) {
+      await dispatch({ ...base, outcome: "cancelled" });
+      throw err;
+    }
+    const { outcome, errorHash, metrics, artifactsDigest } = res;
+    await dispatch({ ...base, outcome, errorHash, metrics, artifactsDigest });
+    return res;
+  }
+  async function runWorkerTrial(req: TrialBase & { snapshotDir?: string }) {
+    const { runId, laneId, attemptId, repoId, baseRef, parentId, editablePaths } = req;
+    const run = requireActiveRun(runId, laneId);
+    const wtReq = { repoId, trialId: attemptId, ref: baseRef };
+    const wt = await deps.worktrees.createTrialWorktree(wtReq);
+    try {
+      if (req.snapshotDir) {
+        const [wtR, snapR] = [await real(wt.worktreeDir), await real(req.snapshotDir)];
+        if (isInsideRoot(wtR, snapR) || isInsideRoot(snapR, wtR))
+          throw new ThermiteError("FORBIDDEN", "Judge snapshot overlaps worker worktree");
+      }
+      const scratchDir = path.join(deps.scratchRoot, `${runId}-${attemptId}`);
+      const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
+      const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
+      const zone = await deps.wall.createZone(zSpec);
+      let turn: { events: P.HarnessEvent[]; text: string };
+      try {
+        const instr = buildTurnInstructions(req.instructions, run, laneId, now());
+        const t1 = { sid: safeSid(runId, attemptId), role: "worker" as const, instr };
+        const t2 = { prompt: req.prompt, tools: buildZoneTools(zone), ws: zone.workspaceDir };
+        turn = await runTurn({ ...t1, ...t2 });
+      } finally {
+        await zone.destroy();
+      }
+      const msg = req.commitMessage ?? `Attempt ${attemptId}`;
+      const cOpts = { editablePaths: editablePaths ?? ["**"], message: msg };
+      const commit = await commitTrialChanges(wt.worktreeDir, cOpts);
+      const summary = turn.text.trim() || `Submitted ${attemptId}`;
+      const sub = { type: "attempt.submitted" as const, runId, laneId, attemptId, parentId };
+      await dispatch({ ...sub, commitRef: commit.commitRef, summary });
+      return { wt, turn, commit };
+    } catch (e) {
+      await wt.destroy();
+      throw e;
+    }
+  }
+  async function judgeAndPromote(j: P.JudgePlugin, ctx: JCtx, ref: string, on?: M.VerdictOutcome) {
+    const { verdict, judgePlugin, judgeVersion } = await j.evaluate(ctx);
+    const { runId, attemptId, rejudgeOf } = ctx;
+    const jEv = { type: "attempt.judged" as const, runId, attemptId, verdict, judgePlugin };
+    await dispatch({ ...jEv, judgeVersion, rejudgeOf });
+    const att = st().attempts[attemptId];
+    const held = att?.status === "held" || att?.pendingNeedId !== undefined;
+    const promoted = !rejudgeOf && Boolean(on && verdict.outcome === on && !held);
+    if (promoted) {
+      const pEv = { type: "attempt.promoted" as const, runId, attemptId, commitRef: ref };
+      await dispatch({ ...pEv, metricDelta: verdict.metricDelta ?? 0, actor });
+    }
+    return { verdict, promoted, held };
+  }
+  async function measureInterleaved(opts: MeasureOpts) {
+    const { runId, attemptId, laneId, machineId, deviceIds, snapshotDir, rejudgeOf } = opts;
+    const schedule = scheduleInterleavedBlocks(opts.blocks ?? 4);
+    const [bVals, cVals]: [number[], number[]] = [[], []];
+    const jBase = { runId, attemptId, laneId, deviceIds, kind: "measure" as const, rejudgeOf };
+    for (let i = 0; i < schedule.length; i += 1) {
+      const blockOrder = schedule[i] ?? "AB";
+      const legs: readonly ("baseline" | "candidate")[] =
+        blockOrder === "AB" ? ["baseline", "candidate"] : ["candidate", "baseline"];
+      for (const role of legs) {
+        assertDevicesDrained(st(), machineId, deviceIds);
+        const commitRef = role === "baseline" ? opts.baselineRef : opts.candidateRef;
+        const c = { snapshotDir, commitRef, blockOrder, blockIndex: i, role, rejudgeOf };
+        const res = await execJob({ ...jBase, commitRef }, machineId, c);
+        if (res.outcome !== "ok" || res.metrics?.primary === undefined)
+          return { ok: false as const, schedule, outcome: res.outcome };
+        (role === "baseline" ? bVals : cVals).push(res.metrics.primary);
+      }
+    }
+    let heldOutOk = 1;
+    for (const caseName of opts.heldOutCases ?? []) {
+      const commitRef = opts.candidateRef;
+      const c = { snapshotDir, commitRef, role: "held_out" as const, caseName, rejudgeOf };
+      const h = await execJob({ ...jBase, commitRef }, machineId, c);
+      if (h.outcome !== "ok" || h.passed === false) heldOutOk = 0;
+    }
+    const packed = packMetrics(bVals, cVals, heldOutOk, opts);
+    return { ok: true as const, schedule, ...packed, heldOutOk };
+  }
+  async function runHillClimbAttempt(req: HillClimbAttemptRequest) {
+    const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
+    assertDevicesDrained(st(), req.machineId, deviceIds);
+    const { wt, turn, commit } = await runWorkerTrial(req);
+    try {
+      const mIn = { ...req, deviceIds, baselineRef: wt.baseCommit, candidateRef: commit.commitRef };
+      const meas = await measureInterleaved(mIn);
+      const { attemptId, runId } = req;
+      const b1 = { attemptId, commitRef: commit.commitRef, blockSchedule: meas.schedule };
+      const tail = { harnessEvents: turn.events, changedFiles: commit.changedFiles };
+      if (!meas.ok) {
+        const f = { verdict: undefined as M.Verdict | undefined, promoted: false, held: false };
+        return { ...b1, ...f, jobOutcome: meas.outcome, ...tail };
+      }
+      const j1 = { runId, attemptId, mode: "hill_climb" as const };
+      const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
+      const res = await judgeAndPromote(judge, { ...j1, ...j2 }, commit.commitRef, "improve");
+      return { ...b1, ...res, ...tail };
+    } finally {
+      await wt.destroy();
+    }
+  }
+  async function rejudgeAttempt(req: RejudgeAttemptRequest) {
+    const [judge, { runId, attemptId, reason }] = [requireJudge(req.judgeId), req];
+    const prev = st().attempts[attemptId];
+    if (!prev || prev.runId !== runId)
+      throw new ThermiteError("NOT_FOUND", `Attempt "${attemptId}" not found`);
+    const targetM = M.selectEligibleMachine(st());
+    if (!targetM) throw conflict("No eligible machine to run rejudge job");
+    assertDevicesDrained(
+      st(),
+      targetM.machineId,
+      targetM.devices.map((d) => d.id),
+    );
+    const rEv = { type: "attempt.rejudge_requested" as const, runId, attemptId, reason };
+    const res = await dispatch({ ...rEv, actor: req.actor ?? actor });
+    const disp = res.effects.find((e): e is DispEf => e.kind === "dispatch_job");
+    if (!disp) throw conflict("No eligible machine to run rejudge job");
+    const { machineId, job } = disp;
+    const fin = { type: "job.finished" as const, jobId: job.jobId, machineId, runId };
+    let meas: Awaited<ReturnType<typeof measureInterleaved>>;
+    try {
+      assertDevicesDrained(st(), machineId, job.deviceIds);
+      const pRef = prev.parentId ? st().attempts[prev.parentId]?.commitRef : undefined;
+      const baselineRef = req.baselineCommitRef ?? pRef ?? prev.commitRef;
+      const m1 = { ...req, laneId: prev.laneId, machineId, deviceIds: job.deviceIds };
+      const m2 = { baselineRef, candidateRef: prev.commitRef, rejudgeOf: attemptId };
+      meas = await measureInterleaved({ ...m1, ...m2 });
+    } catch (err) {
+      await dispatch({ ...fin, outcome: "cancelled" });
+      throw err;
+    }
+    await dispatch({ ...fin, outcome: meas.ok ? "ok" : meas.outcome });
+    if (!meas.ok) throw new ThermiteError("INTERNAL", `Rejudge failed: ${meas.outcome}`);
+    const mode = st().runs[runId]?.mode ?? "hill_climb";
+    const j1 = { runId, attemptId, mode, rejudgeOf: attemptId };
+    const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
+    const { verdict } = await judgeAndPromote(judge, { ...j1, ...j2 }, prev.commitRef);
+    return { jobId: job.jobId, verdict, attempt: st().attempts[attemptId] };
+  }
+  async function runGoalAttempt(req: GoalAttemptRequest) {
+    const judge = requireJudge(req.judgeId);
+    const { runId, attemptId, laneId, machineId, snapshotDir } = req;
+    if (!M.isMachineEligible(st().machines[machineId]))
+      throw conflict(`Machine "${machineId}" ineligible`);
+    const { wt, turn, commit } = await runWorkerTrial(req);
+    try {
+      let [vOk, tOk, primary] = [1, 1, undefined as number | undefined];
+      for (const g of req.goals) {
+        const j1 = { runId, attemptId, laneId, deviceIds: req.deviceIds ?? [] };
+        const j = { ...j1, kind: "experiment" as const, commitRef: commit.commitRef };
+        const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
+        const c2 = { role: "goal_check" as const, goalId: g.id, command: g.run };
+        const res = await execJob(j, machineId, { ...c1, ...c2 });
+        if (res.outcome !== "ok" || res.passed === false) vOk = 0;
+        if (g.metric && g.op && g.value !== undefined) {
+          const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
+          if (Number.isFinite(val)) primary = val;
+          if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+        }
+      }
+      const reviewReq = Boolean(req.reviewPanel || req.goals.some((g) => g.review));
+      const cm: Record<string, number> = { verifiersPassed: vOk, thresholdsPassed: tOk };
+      if (reviewReq) {
+        const dl = now() + M.DEFAULT_BREAKER_CONFIG.auditTimeoutMs;
+        const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
+        const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
+        const out = deps.onAdvisor ? await deps.onAdvisor({ ...ef, ...e2 }, st()) : null;
+        if (out) {
+          const a = { type: "advisor.completed" as const, runId, role: "reviewer" as const };
+          await dispatch({ ...a, targetId: attemptId, ...out });
+        }
+        const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
+        Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
+      }
+      if (primary !== undefined) cm.primary = primary;
+      const jCtx = { runId, attemptId, mode: "goal" as const, candidateMetrics: cm };
+      const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass");
+      const tail = { harnessEvents: turn.events, changedFiles: commit.changedFiles };
+      return { attemptId, commitRef: commit.commitRef, ...res, ...tail };
+    } finally {
+      await wt.destroy();
+    }
+  }
+  async function runResearchSession(req: ResearchSessionRequest) {
+    const judge = requireJudge(req.judgeId);
+    const { runId, topic, questions, seeds, rounds } = req;
+    const run = requireActiveRun(runId);
+    const { archived, blocked } = await Res.fetchAndArchiveSeeds(seeds, req.fetchOptions);
+    const collected: Res.ResearchCitation[] = [];
+    const instr = buildTurnInstructions(req.instructions, run, req.laneId ?? "research", now());
+    const t1 = { sid: safeSid(runId, "research"), role: "research" as const, instr };
+    const t2 = { prompt: req.prompt, tools: buildResearchTools(archived, collected) };
+    const turn = await runTurn({ ...t1, ...t2 });
+    const claims = [...collected, ...rounds.flatMap((r) => r.citations ?? [])];
+    const { verified, rejected } = Res.verifyCitations(archived, claims);
+    for (const r of rounds) {
+      if (st().runs[runId]?.hypotheses[r.hypothesisId]?.status === "stalled") continue;
+      await dispatch({ type: "research.round_recorded", runId, ...r });
+    }
+    const reportRounds = Object.values(st().runs[runId]?.hypotheses ?? {}).map((h) => {
+      const last = h.history[h.history.length - 1];
+      const [decision, certainty] = [last?.decision ?? "inconclusive", last?.certainty ?? "low"];
+      const r1 = { hypothesisId: h.hypothesisId, status: h.status, decision, certainty };
+      return { ...r1, summary: last?.summary ?? "" };
+    });
+    const repIn = { topic, questions, sources: archived, verifiedQuotes: verified };
+    const report = Res.synthesizeResearchReport({ ...repIn, rounds: reportRounds });
+    const [vq, fq, sa] = [verified.length, rejected.length, archived.length];
+    const cm = { verifiedQuotes: vq, fabricatedQuotes: fq, sourcesArchived: sa };
+    const aid = req.attemptId ?? `${runId}:report`;
+    const rCtx = { runId, attemptId: aid, mode: "research" as const, candidateMetrics: cm };
+    const { verdict } = await judge.evaluate(rCtx);
+    const out1 = { archived, blocked, verifiedCitations: verified, rejectedCitations: rejected };
+    return { ...out1, report, verdict, harnessEvents: turn.events };
+  }
+  return { dispatch, runHillClimbAttempt, rejudgeAttempt, runGoalAttempt, runResearchSession };
+}

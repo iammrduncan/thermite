@@ -8,6 +8,11 @@ import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
 import * as A from "../auth/index.ts";
 import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
+import {
+  computeHostProportionalLimits,
+  manifestToRunConfig,
+  parseCampaignYaml,
+} from "../campaigns/index.ts";
 import type { ControlRecord } from "../record/index.ts";
 
 type S = string;
@@ -25,7 +30,6 @@ const rnd = (p: S) => `${p}_${randomBytes(8).toString("hex")}`;
 const iso = (ms: number) => new Date(ms).toISOString();
 const cp = <T>(a?: readonly T[]) => (a ? [...a] : undefined);
 const filt = <V>(m: Readonly<Record<S, V>>, fn: (v: V) => boolean) => Object.values(m).filter(fn);
-const MODES = new Set<M.RunMode>(["hill_climb", "goal", "research"]);
 const jp = <T>(v: unknown): T => (typeof v === "string" ? JSON.parse(v) : v) as T;
 const toG = (g: PolicyGrant) => {
   const s = g.scope;
@@ -39,12 +43,10 @@ const must = <T>(v: T | undefined, m: S): T => v ?? fail("NOT_FOUND", m);
 const check = (ok: unknown, c: ThermiteErrorCode, m: S) => {
   if (!ok) fail(c, m);
 };
-function parseYaml(yaml: S) {
-  const m = (/^\s*mode\s*:\s*([a-z_]+)/m.exec(yaml)?.[1] ?? "hill_climb") as M.RunMode;
-  const e = [...(!yaml.trim() ? ["Empty yaml."] : []), ...(!MODES.has(m) ? ["Bad mode."] : [])];
-  const warnings = /^\s*name\s*:\s*\S/m.test(yaml) ? [] : ["Missing name field."];
-  return { valid: !e.length, mode: MODES.has(m) ? m : "hill_climb", errors: e, warnings };
-}
+const devMatches = (m: M.MachineState, dev: S) =>
+  m.devices.length === 0
+    ? dev === "cpu"
+    : m.devices.some((d) => d.kind === dev || (d.capabilities?.includes(dev) ?? false));
 function assertNKey(pk: S): void {
   check(pk.startsWith("U"), "VALIDATION_ERROR", "Runner NKey must start with 'U'.");
   try {
@@ -113,15 +115,36 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     return { settings: Object.fromEntries(f.map((r) => [str(r.section), jp(r.value)])) };
   };
   const handlers: CoreActionHandlers = {
-    "campaigns.validate": ({ yaml }) => parseYaml(yaml),
+    "campaigns.validate": ({ yaml }) => {
+      const { valid, errors, warnings } = parseCampaignYaml(yaml);
+      return { valid, errors, warnings };
+    },
     "campaigns.dry_run": ({ yaml, machineIds: ids }) => {
-      const p = parseYaml(yaml);
-      const on = filt(st().machines, (m) => m.status === "online").map((m) => m.machineId);
-      const matchedMachines = ids ? on.filter((id) => ids.includes(id)) : on;
-      return { ...p, matchedMachines, planSummary: `${p.mode} (${matchedMachines.length})` };
+      const p = parseCampaignYaml(yaml);
+      const dev = p.manifest?.device ?? "cpu";
+      const on = filt(st().machines, (m) => m.status === "online");
+      const scoped = ids ? on.filter((m) => ids.includes(m.machineId)) : on;
+      const matched = scoped.filter((m) => devMatches(m, dev));
+      const matchedMachines = matched.map((m) => m.machineId);
+      const ram = matched
+        .flatMap((m) => m.devices)
+        .find(
+          (d) => (d.kind === dev || d.capabilities?.includes(dev)) && d.memoryBytes,
+        )?.memoryBytes;
+      const lim = computeHostProportionalLimits({
+        runnerRamBytes: ram,
+        overrides: p.manifest?.limits,
+      });
+      const warnings = [
+        ...p.warnings,
+        ...p.errors,
+        ...(p.valid && !matched.length ? [`No online machines match device "${dev}".`] : []),
+      ];
+      const planSummary = `${p.mode} on ${dev} (${matchedMachines.length} machines; limits: ${lim.memoryMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
+      return { valid: p.valid, mode: p.mode, matchedMachines, planSummary, warnings };
     },
     "campaigns.create": async ({ name, yaml, repoUrl }, { nowMs }) => {
-      const p = parseYaml(yaml);
+      const p = parseCampaignYaml(yaml);
       check(p.valid, "VALIDATION_ERROR", p.errors.join(" "));
       const [campaignId, createdAt] = [rnd("cmp"), iso(nowMs)];
       await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${repoUrl ?? null},${createdAt})`;
@@ -136,13 +159,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { ...toRun(r), config: { ...r.config }, championAttemptId: r.championAttemptId };
     },
     "runs.start": async ({ campaignId, live, configOverrides }, { nowMs }) => {
-      const [cmp] = await q`SELECT mode FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
-      const mode = must(cmp, `Campaign "${campaignId}" not found.`).mode as M.RunMode;
+      const [cmp] =
+        await q`SELECT mode,yaml FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
+      const row = must(cmp, `Campaign "${campaignId}" not found.`);
+      const mode = row.mode as M.RunMode;
+      const parsed = parseCampaignYaml(str(row.yaml ?? ""));
+      const ov = configOverrides as Partial<M.RunConfig> | undefined;
+      const patch: Partial<M.RunConfig> | undefined =
+        live !== undefined || ov ? { ...(live !== undefined ? { live } : {}), ...ov } : undefined;
+      const cfg = parsed.manifest
+        ? manifestToRunConfig(parsed.manifest, patch)
+        : { mode, live: live ?? false, gitPolicy: { onChampion: "none" as const }, ...ov };
       const runId = rnd("run");
-      const base = { mode, live: live ?? false, gitPolicy: { onChampion: "none" as const } };
-      const cfg = { ...base, ...(configOverrides as Partial<M.RunConfig> | undefined) };
       runAt.set(runId, iso(nowMs));
-      await disp({ type: "run.created", runId, campaignId, mode, config: cfg });
+      await disp({ type: "run.created", runId, campaignId, mode: cfg.mode, config: cfg });
       return { runId, campaignId, status: "running" };
     },
     "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),

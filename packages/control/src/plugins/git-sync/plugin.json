@@ -1,0 +1,28 @@
+{
+  "name": "git-sync",
+  "version": "1.0.0",
+  "description": "Bundled Git auto-sync on champions (push, tag, GitHub PR, local) and incremental pull bundles.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./index.ts",
+      "settings": [
+        {
+          "name": "remote",
+          "description": "Target git remote URL or name",
+          "default": "origin"
+        },
+        {
+          "name": "githubApiBase",
+          "description": "GitHub REST API base URL",
+          "default": "https://api.github.com"
+        },
+        {
+          "name": "bundlesDir",
+          "description": "Root directory confining generated pull bundles"
+        }
+      ]
+    }
+  }
+}

@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.1",
+    "@thermite/harness-libfx": "*",
     "@types/ws": "^8.18.2"
   }
 }
