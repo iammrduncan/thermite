@@ -1,6 +1,12 @@
 import { THERMITE_VERSION } from "@thermite/core";
 
-export const PACKAGE = {
-  name: "@thermite/control",
-  version: THERMITE_VERSION,
-} as const;
+export const PACKAGE = { name: "@thermite/control", version: THERMITE_VERSION } as const;
+
+export * from "./auth/index.ts";
+export * from "./bus/index.ts";
+export * from "./door/index.ts";
+export * from "./git-http.ts";
+export * from "./record/index.ts";
+export * from "./secrets.ts";
+export * from "./server.ts";
+export * from "./ws-proxy.ts";

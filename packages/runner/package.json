@@ -15,6 +15,11 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@thermite/core": "*"
+    "@nats-io/jetstream": "^3.5.0",
+    "@nats-io/nats-core": "^3.5.0",
+    "@nats-io/nkeys": "^2.1.0",
+    "@nats-io/transport-node": "^3.5.0",
+    "@thermite/core": "*",
+    "ws": "^8.23.1"
   }
 }

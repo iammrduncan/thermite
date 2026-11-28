@@ -1,0 +1,129 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import type { DoorExecutor } from "@thermite/core/api";
+import type { Effect } from "@thermite/core/machine";
+import type { PluginHost, PluginSql } from "@thermite/core/plugin";
+import { WebSocketServer } from "ws";
+import { assertNotInternalCaller } from "./auth/index.ts";
+import type * as B from "./bus/index.ts";
+import { createControlDoor, createRestHandler, flatHeaders, matchPath } from "./door/index.ts";
+import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
+import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
+import { createSecretsStore, type SecretsStore } from "./secrets.ts";
+import { attachNatsWsProxy } from "./ws-proxy.ts";
+
+type S = string;
+type NUC = Omit<B.SyncUsersConfigOptions, "runners">;
+type O1 = { sql: PluginSql; bus?: B.ControlBus; record?: ControlRecord; secrets?: SecretsStore };
+type O2 = { secretKeyPath?: S; pluginHost?: PluginHost; host?: S; port?: number; natsUrl?: S };
+type O3 = { wsFallbackUrl?: S; busCaPem?: S; natsWsUpstreamUrl?: S; natsWsPath?: S; reposDir?: S };
+type Fx = (e: Effect) => void | Promise<void>;
+type O4 = { natsUsersConfig?: NUC; jobTokens?: JobTokenStore; noAuthLoopback?: boolean };
+type O5 = { skipMigrate?: boolean; now?: () => number; onEffect?: Fx };
+export type ControlServerOptions = Readonly<O1 & O2 & O3 & O4 & O5>;
+type S1 = { server: Server; url: S; port: number; natsUrl: S; wsFallbackUrl: S };
+type S2 = { door: DoorExecutor; record: ControlRecord; sql: PluginSql; bus?: B.ControlBus };
+type S3 = { secrets?: SecretsStore; jobTokens: JobTokenStore; pluginHost?: PluginHost };
+export type ControlServer = Readonly<S1 & S2 & S3 & { close(): Promise<void> }>;
+
+const writeErr = (res: ServerResponse, status: number, code: S, message: S) => {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify({ error: { code, message, status } }));
+};
+const endWs = (s: Duplex, st: S) => void s.end(`HTTP/1.1 ${st}\r\n\r\n`);
+function attachPluginWs(server: Server, host: PluginHost | undefined, wsPath: S, proxied: boolean) {
+  const wss = new WebSocketServer({ noServer: true });
+  const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const p = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (proxied && p === wsPath) return;
+    if (!host || !p.startsWith("/v1/plugins/")) return endWs(socket, "404 Not Found");
+    try {
+      assertNotInternalCaller(req);
+    } catch {
+      return endWs(socket, "403 Forbidden");
+    }
+    const ep = [...host.sockets.values()].find((e) => matchPath(e.fullPath, p));
+    if (!ep) return endWs(socket, "404 Not Found");
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const ac = new AbortController();
+      ws.on("close", () => ac.abort());
+      const sock = {
+        send: (d: S | Uint8Array) => ws.send(d),
+        close: (c?: number, r?: S) => ws.close(c, r),
+        onMessage: (cb: (d: S | Uint8Array) => void) =>
+          ws.on("message", (raw, bin) => cb(bin ? (raw as Buffer) : String(raw))),
+        onClose: (cb: () => void) => ws.on("close", cb),
+      };
+      const out = ep.handler(sock, { path: p, headers: flatHeaders(req), signal: ac.signal });
+      void Promise.resolve(out).catch(() => ws.close(1011));
+    });
+  };
+  server.on("upgrade", onUpgrade);
+  return async () => {
+    server.off("upgrade", onUpgrade);
+    await new Promise<void>((r) => wss.close(() => r()));
+  };
+}
+export async function createControlServer(opts: ControlServerOptions): Promise<ControlServer> {
+  const { sql, bus, pluginHost, busCaPem, reposDir } = opts;
+  const now = opts.now ?? Date.now;
+  if (!opts.skipMigrate) await migrateControlDb(sql);
+  const kp = opts.secretKeyPath;
+  const secrets = opts.secrets ?? (kp ? await createSecretsStore(sql, kp) : undefined);
+  const record =
+    opts.record ?? (await createControlRecord({ sql, bus, now, onEffect: opts.onEffect }));
+  const jobTokens = opts.jobTokens ?? createJobTokenStore({ now });
+  const git = reposDir && createGitHttpHandler({ reposDir, validateToken: jobTokens.validate });
+  const natsUrl = opts.natsUrl ?? "nats://127.0.0.1:4222";
+  const [wsPath, host] = [opts.natsWsPath ?? "/nats", opts.host ?? "127.0.0.1"];
+  const d1 = { record, sql, bus, pluginHost, natsUrl };
+  const door = createControlDoor({ ...d1, natsUsersConfig: opts.natsUsersConfig });
+  let rest: ReturnType<typeof createRestHandler> | null = null;
+  const server = createServer((req, res) => {
+    void (async () => {
+      if ((git && (await git(req, res))) || (rest && (await rest(req, res)))) return;
+      writeErr(res, 404, "NOT_FOUND", "Route not found.");
+    })().catch((e) => {
+      if (!res.headersSent)
+        writeErr(res, 500, "INTERNAL", e instanceof Error ? e.message : "Error");
+    });
+  });
+  const up = opts.natsWsUpstreamUrl;
+  const wOpts = up ? { upstreamUrl: up, path: wsPath, upstreamCaPem: busCaPem } : null;
+  const wsProxy = wOpts ? attachNatsWsProxy(server, wOpts) : null;
+  const closePluginWs = attachPluginWs(server, pluginHost, wsPath, wsProxy !== null);
+  const subs: B.SubscriptionHandle[] = [];
+  if (bus) {
+    const onJob = async ({ exitCode: _e, ...m }: B.JobResultMessage) => {
+      await record.dispatch({ type: "job.finished", ...m });
+    };
+    const onHb = async ({ at: _a, ...m }: B.MachineHeartbeatMessage) => {
+      await record.dispatch({ type: "machine.heartbeat", ...m });
+    };
+    subs.push(await bus.subscribeJobResults(onJob), await bus.subscribeHeartbeats(onHb));
+  }
+  await new Promise<void>((res, rej) => {
+    server.once("error", rej);
+    server.listen(opts.port ?? 8800, host, () => {
+      server.off("error", rej);
+      res();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  const url = `http://${host}:${port}`;
+  const wsFallbackUrl = opts.wsFallbackUrl ?? `ws://${host}:${port}${wsPath}`;
+  const noAuthLoopback = opts.noAuthLoopback ?? process.env.THERMITE_NO_AUTH_LOOPBACK === "1";
+  const r1 = { door, sql, pluginHost, natsUrl, wsFallbackUrl, busCaPem };
+  rest = createRestHandler({ ...r1, noAuthLoopback, now });
+  const c1 = { server, url, port, natsUrl, wsFallbackUrl, door, record };
+  const c2 = { sql, bus, secrets, jobTokens, pluginHost };
+  const close = async () => {
+    for (const s of subs) s.unsubscribe();
+    await wsProxy?.close();
+    await closePluginWs();
+    server.closeAllConnections?.();
+    await new Promise<void>((r) => server.close(() => r()));
+  };
+  return { ...c1, ...c2, close };
+}

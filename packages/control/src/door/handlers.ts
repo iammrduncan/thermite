@@ -1,0 +1,280 @@
+import { randomBytes } from "node:crypto";
+import { fromPublic } from "@nats-io/nkeys";
+import { type CoreActionHandlers, createDoorExecutor, type DoorExecutor } from "@thermite/core/api";
+import { runLiveSubject } from "@thermite/core/bus";
+import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
+import type * as M from "@thermite/core/machine";
+import type { PluginHost, PluginSql } from "@thermite/core/plugin";
+import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
+import * as A from "../auth/index.ts";
+import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
+import type { ControlRecord } from "../record/index.ts";
+
+type S = string;
+type Row = Record<S, unknown>;
+type D1 = { record: ControlRecord; sql: PluginSql; bus?: ControlBus };
+type D2 = { pluginHost?: PluginHost; natsUrl: S; installedPluginPrefixes?: readonly S[] };
+type NUC = Omit<SyncUsersConfigOptions, "runners">;
+export type DoorHandlerDeps = Readonly<D1 & D2 & { natsUsersConfig?: NUC }>;
+type PR = { name: S; version: S; description: S; enabled: boolean };
+type KK = "campaign" | "shared";
+type KC = { collectionId: S; name: S; kind: KK; campaignId?: S; description?: S };
+type KI = { itemId: S; collectionId: S; title: S; snippet: S; raw: S; score: number; kind: S };
+const str = String;
+const rnd = (p: S) => `${p}_${randomBytes(8).toString("hex")}`;
+const iso = (ms: number) => new Date(ms).toISOString();
+const cp = <T>(a?: readonly T[]) => (a ? [...a] : undefined);
+const filt = <V>(m: Readonly<Record<S, V>>, fn: (v: V) => boolean) => Object.values(m).filter(fn);
+const MODES = new Set<M.RunMode>(["hill_climb", "goal", "research"]);
+const jp = <T>(v: unknown): T => (typeof v === "string" ? JSON.parse(v) : v) as T;
+const toG = (g: PolicyGrant) => {
+  const s = g.scope;
+  const scope = s ? { campaignIds: cp(s.campaignIds), runIds: cp(s.runIds) } : undefined;
+  return { ...g, capabilities: [...g.capabilities], scope };
+};
+const fail = (c: ThermiteErrorCode, m: S): never => {
+  throw new ThermiteError(c, m);
+};
+const must = <T>(v: T | undefined, m: S): T => v ?? fail("NOT_FOUND", m);
+const check = (ok: unknown, c: ThermiteErrorCode, m: S) => {
+  if (!ok) fail(c, m);
+};
+function parseYaml(yaml: S) {
+  const m = (/^\s*mode\s*:\s*([a-z_]+)/m.exec(yaml)?.[1] ?? "hill_climb") as M.RunMode;
+  const e = [...(!yaml.trim() ? ["Empty yaml."] : []), ...(!MODES.has(m) ? ["Bad mode."] : [])];
+  const warnings = /^\s*name\s*:\s*\S/m.test(yaml) ? [] : ["Missing name field."];
+  return { valid: !e.length, mode: MODES.has(m) ? m : "hill_climb", errors: e, warnings };
+}
+function assertNKey(pk: S): void {
+  check(pk.startsWith("U"), "VALIDATION_ERROR", "Runner NKey must start with 'U'.");
+  try {
+    fromPublic(pk).getPublicKey();
+  } catch {
+    fail("VALIDATION_ERROR", "Invalid Ed25519 NKey public key.");
+  }
+}
+export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
+  const { record, sql: q, bus, pluginHost, natsUrl } = deps;
+  const st = () => record.getState();
+  const disp = (ev: M.DomainEvent) => record.dispatch(ev);
+  const runAt = new Map<S, S>();
+  const kbCols: KC[] = [];
+  const kbItems: KI[] = [];
+  const syncRunners = async () => {
+    if (!bus) return;
+    if (!deps.natsUsersConfig) return bus.reloadServer();
+    const r = await q`SELECT machine_id,public_key FROM thermite_machines WHERE status<>'retired'`;
+    const runners = r.map((x) => ({ machineId: str(x.machine_id), publicKey: str(x.public_key) }));
+    await bus.syncUsersConfig({ ...deps.natsUsersConfig, runners });
+  };
+  const mapM = (r: Row) => {
+    const [machineId, name] = [str(r.machine_id), str(r.name)];
+    const l = st().machines[machineId];
+    const rawDevs = l?.devices ?? jp<M.DeviceInfo[]>(r.devices);
+    const devices = rawDevs.map((d) => ({ ...d, capabilities: cp(d.capabilities) }));
+    const wallPlugin = l?.wallPlugin ?? str(r.wall_plugin);
+    const wallVersion = l?.wallVersion ?? str(r.wall_version);
+    const status = l?.status ?? (r.status as M.MachineStatus);
+    const wallPassed = l?.wallPassed ?? Boolean(r.wall_passed);
+    return { machineId, name, status, wallPlugin, wallVersion, wallPassed, devices };
+  };
+  const toRun = (r: M.RunState) => {
+    const { runId, campaignId, mode, status } = r;
+    return {
+      runId,
+      campaignId,
+      mode,
+      status,
+      live: r.config.live,
+      createdAt: runAt.get(runId) ?? iso(0),
+    };
+  };
+  const reqRun = (id: S) => must(st().runs[id], `Run "${id}" not found.`);
+  const reqAtt = (rid: S, aid: S) => {
+    const a = must(st().attempts[aid], `Attempt "${aid}" not found.`);
+    return a.runId === rid ? a : fail("NOT_FOUND", `Attempt "${aid}" not found.`);
+  };
+  const setRun = async <K extends M.RunStatus>(id: S, s: K, actor: ActorRef, why?: S) => {
+    reqRun(id);
+    await disp({ type: "run.status_changed", runId: id, status: s, reason: why ?? s, actor });
+    return { runId: id, status: s };
+  };
+  const setMach = async <K extends "draining" | "retired">(machineId: S, status: K) => {
+    const r =
+      await q`UPDATE thermite_machines SET status=${status},updated_at=NOW() WHERE machine_id=${machineId} RETURNING machine_id`;
+    check(r.length, "NOT_FOUND", `Machine "${machineId}" not found.`);
+    await disp({ type: "machine.status_changed", machineId, status });
+    if (status === "retired") await syncRunners();
+    return { machineId, status };
+  };
+  const getSet = async (sec?: S) => {
+    const rows = await q`SELECT section,value FROM thermite_settings ORDER BY section`;
+    const f = sec ? rows.filter((x) => x.section === sec) : rows;
+    return { settings: Object.fromEntries(f.map((r) => [str(r.section), jp(r.value)])) };
+  };
+  const handlers: CoreActionHandlers = {
+    "campaigns.validate": ({ yaml }) => parseYaml(yaml),
+    "campaigns.dry_run": ({ yaml, machineIds: ids }) => {
+      const p = parseYaml(yaml);
+      const on = filt(st().machines, (m) => m.status === "online").map((m) => m.machineId);
+      const matchedMachines = ids ? on.filter((id) => ids.includes(id)) : on;
+      return { ...p, matchedMachines, planSummary: `${p.mode} (${matchedMachines.length})` };
+    },
+    "campaigns.create": async ({ name, yaml, repoUrl }, { nowMs }) => {
+      const p = parseYaml(yaml);
+      check(p.valid, "VALIDATION_ERROR", p.errors.join(" "));
+      const [campaignId, createdAt] = [rnd("cmp"), iso(nowMs)];
+      await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${repoUrl ?? null},${createdAt})`;
+      return { campaignId, name, mode: p.mode, createdAt };
+    },
+    "runs.list": ({ campaignId: c, status: s, limit }) => {
+      const runs = filt(st().runs, (r) => (!c || r.campaignId === c) && (!s || r.status === s));
+      return { runs: runs.slice(0, limit ?? 1e9).map(toRun) };
+    },
+    "runs.get": ({ runId }) => {
+      const r = reqRun(runId);
+      return { ...toRun(r), config: { ...r.config }, championAttemptId: r.championAttemptId };
+    },
+    "runs.start": async ({ campaignId, live, configOverrides }, { nowMs }) => {
+      const [cmp] = await q`SELECT mode FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
+      const mode = must(cmp, `Campaign "${campaignId}" not found.`).mode as M.RunMode;
+      const runId = rnd("run");
+      const base = { mode, live: live ?? false, gitPolicy: { onChampion: "none" as const } };
+      const cfg = { ...base, ...(configOverrides as Partial<M.RunConfig> | undefined) };
+      runAt.set(runId, iso(nowMs));
+      await disp({ type: "run.created", runId, campaignId, mode, config: cfg });
+      return { runId, campaignId, status: "running" };
+    },
+    "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),
+    "runs.resume": (i, c) => setRun(i.runId, "running", c.actor, i.reason),
+    "runs.close": (i, c) => setRun(i.runId, "closed", c.actor, i.reason),
+    "runs.update_config": async ({ runId, patch }, { actor }) => {
+      reqRun(runId);
+      const p = patch as Partial<M.RunConfig>;
+      const res = await disp({ type: "run.config_updated", runId, patch: p, actor });
+      return { runId, config: { ...(res.state.runs[runId]?.config ?? {}) } };
+    },
+    "attempts.list": ({ runId, limit }) => {
+      reqRun(runId);
+      const arr = filt(st().attempts, (a) => a.runId === runId).slice(0, limit ?? 1e9);
+      return { attempts: arr.map((a) => ({ ...a, promoted: a.status === "promoted" })) };
+    },
+    "attempts.rejudge": async ({ runId, attemptId, reason }, { actor }) => {
+      reqAtt(runId, attemptId);
+      const ev = { type: "attempt.rejudge_requested" as const, runId, attemptId, reason, actor };
+      const ef = (await disp(ev)).effects.find((e) => e.kind === "dispatch_job");
+      return { attemptId, runId, jobId: ef ? ef.job.jobId : `queued:${attemptId}` };
+    },
+    "attempts.invalidate": async ({ runId, attemptId, reason }, { actor }) => {
+      reqAtt(runId, attemptId);
+      await disp({ type: "attempt.invalidated", runId, attemptId, reason, actor });
+      return { attemptId, runId, invalidated: true };
+    },
+    "promotions.approve": async ({ runId, attemptId }, { actor }) => {
+      const a = reqAtt(runId, attemptId);
+      const ok = !["held", "invalidated", "declined"].includes(a.status) && !a.pendingNeedId;
+      check(ok, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
+      const ev1 = { type: "attempt.promoted" as const, runId, attemptId, commitRef: a.commitRef };
+      await disp({ ...ev1, metricDelta: a.metricDelta ?? a.verdict?.metricDelta ?? 0, actor });
+      return { attemptId, runId, promoted: true };
+    },
+    "needs.list": ({ runId: r, status: s }) => ({
+      needs: filt(st().needs, (n) => (!r || n.runId === r) && (!s || n.status === s)),
+    }),
+    "needs.resolve": async ({ needId, runId, resolution, note }, { actor, nowMs }) => {
+      const prev = must(st().needs[needId], `Need "${needId}" not found.`);
+      check(prev.status !== "resolved", "CONFLICT", `Need "${needId}" already resolved.`);
+      const rid = runId ?? prev.runId;
+      await disp({ type: "need.resolved", needId, runId: rid, resolution, note, actor });
+      return { needId, resolution, resolvedAt: iso(nowMs) };
+    },
+    "machines.list": async ({ status }) => {
+      const rows = await q`SELECT * FROM thermite_machines ORDER BY enrolled_at ASC`;
+      return { machines: rows.map(mapM).filter((m) => !status || m.status === status) };
+    },
+    "machines.get": async ({ machineId }) => {
+      const [r] = await q`SELECT * FROM thermite_machines WHERE machine_id=${machineId}`;
+      return mapM(must(r, `Machine "${machineId}" not found.`));
+    },
+    "machines.token_create": ({ label, ttlSeconds }, { nowMs, actor }) =>
+      A.createJoinToken(q, label, ttlSeconds ?? 900, nowMs, actor.principalId),
+    "machines.enroll": async (i, { nowMs }) => {
+      assertNKey(i.publicKey);
+      const dup = await q`SELECT machine_id FROM thermite_machines WHERE public_key=${i.publicKey}`;
+      check(!dup.length, "CONFLICT", "Runner NKey already enrolled.");
+      const machineId = rnd("m");
+      await A.consumeJoinToken(q, i.token, machineId, nowMs);
+      await q`INSERT INTO thermite_machines (machine_id,name,public_key,status,wall_plugin,wall_version,wall_passed,devices) VALUES (${machineId},${i.name},${i.publicKey},'online',${i.wallPlugin},${i.wallVersion},FALSE,${JSON.stringify(i.devices)}::jsonb)`;
+      await bus?.ensureRunnerConsumer(machineId);
+      await syncRunners();
+      const { devices, wallPlugin, wallVersion } = i;
+      await disp({ type: "machine.enrolled", machineId, devices, wallPlugin, wallVersion });
+      return { machineId, natsUrl, status: "online" };
+    },
+    "machines.drain": (i) => setMach(i.machineId, "draining"),
+    "machines.retire": (i) => setMach(i.machineId, "retired"),
+    "kb.collections_list": ({ kind: k, campaignId: c }) => ({
+      collections: kbCols.filter((x) => (!k || x.kind === k) && (!c || x.campaignId === c)),
+    }),
+    "kb.collection_create": (i) => {
+      const col: KC = { collectionId: rnd("kbc"), ...i };
+      kbCols.push(col);
+      return col;
+    },
+    "kb.search": ({ query, collectionIds: cs, include_transcripts: inc, limit }) => {
+      const qs = query.toLowerCase();
+      const f = (x: KI) => (!cs || cs.includes(x.collectionId)) && x.raw.includes(qs);
+      const h = kbItems.filter((x) => f(x) && (inc || x.kind !== "transcript"));
+      return { hits: h.slice(0, limit) };
+    },
+    "kb.item_write": ({ collectionId: c, title, content, kind }) => {
+      const ok = kbCols.some((x) => x.collectionId === c);
+      check(ok, "NOT_FOUND", `Collection "${c}" not found.`);
+      const [itemId, snippet] = [rnd("kbi"), content.slice(0, 160)];
+      const raw = `${title}\n${content}`.toLowerCase();
+      kbItems.push({ itemId, collectionId: c, title, snippet, raw, score: 1, kind });
+      return { itemId, versionId: rnd("kbv"), collectionId: c };
+    },
+    "settings.get": (i) => getSet(i.section),
+    "settings.update": async ({ patch }) => {
+      for (const [k, v] of Object.entries(patch))
+        await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(v)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
+      return getSet();
+    },
+    "tokens.list": async (i) => ({ grants: (await A.listGrants(q, i.includeRevoked)).map(toG) }),
+    "tokens.create": async (i, { actor }) => {
+      const { grant, token } = await A.createGrantToken(q, i, actor.principalId);
+      return { grant: toG(grant), token };
+    },
+    "tokens.revoke": (i) => A.revokeGrant(q, i.grantId),
+    "plugins.list": async () => ({
+      plugins:
+        await q<PR>`SELECT name,version,description,enabled FROM thermite_plugins ORDER BY name`,
+    }),
+    "plugins.install": async ({ source, settings }) => {
+      const tail = source.split("/").pop() ?? "";
+      const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");
+      await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+      return { name, version: "1.0.0", installed: true };
+    },
+    "plugins.uninstall": async ({ pluginName }) => {
+      if (pluginHost?.getPlugin(pluginName)) await pluginHost.unload(pluginName);
+      const r = await q`DELETE FROM thermite_plugins WHERE name=${pluginName} RETURNING name`;
+      check(r.length, "NOT_FOUND", `Plugin "${pluginName}" not found.`);
+      return { name: pluginName, uninstalled: true };
+    },
+    "terminal.input": async ({ runId, laneId, data }, { actor }) => {
+      reqRun(runId);
+      const m = { laneId, data, actor: actor.principalId };
+      await bus?.publishLive(runLiveSubject(runId, "terminal"), m);
+      return { runId, accepted: true };
+    },
+  };
+  return createDoorExecutor({
+    handlers,
+    installedPluginPrefixes: deps.installedPluginPrefixes,
+    onAudit: async (e) => {
+      await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok) VALUES (${iso(e.at)},${e.action},${e.capability},${e.principalId},${e.principalKind},${e.grantId},TRUE)`;
+    },
+  });
+}

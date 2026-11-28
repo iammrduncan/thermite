@@ -1,0 +1,106 @@
+import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import { createUser } from "@nats-io/nkeys";
+import type { DeviceInfo } from "@thermite/core/machine";
+import type { DevicePlugin, WallPlugin, WallSelfTestTargets } from "@thermite/core/plugin";
+import { createBuiltinDevicePlugins } from "./devices/index.ts";
+import { type ServiceFileResult, writeServiceFile } from "./service.ts";
+import { createWallContainerPlugin } from "./wall/index.ts";
+import { runActiveWallSelfTest, type WallCheckProof } from "./worker.ts";
+
+type R<T> = Readonly<T>;
+type C1 = { machineId: string; controlUrl: string; natsUrl: string; wsFallbackUrl?: string };
+export type RunnerConfigFile = R<C1 & { wallPlugin: string; wallVersion: string }>;
+type J1 = { controlUrl: string; token: string; configDir: string; name?: string };
+type J2 = { devicePlugins?: readonly DevicePlugin[]; wall?: WallPlugin; fetchImpl?: typeof fetch };
+type J3 = {
+  selfTestTargets?: WallSelfTestTargets;
+  platform?: NodeJS.Platform;
+  serviceDir?: string;
+};
+type J4 = { execStart?: string; programArguments?: readonly string[]; logDir?: string };
+export type JoinOptions = R<J1 & J2 & J3 & J4 & { user?: string; skipService?: boolean }>;
+type JR1 = { machineId: string; publicKey: string; nkeyPath: string; configPath: string };
+type JR2 = { caPath?: string; config: RunnerConfigFile; devices: readonly DeviceInfo[] };
+export type JoinResult = R<JR1 & JR2 & { wallProof: WallCheckProof; service?: ServiceFileResult }>;
+type NetCfg = R<{ natsUrl?: string; wsFallbackUrl?: string; busCaPem?: string }>;
+
+const readJson = async <T>(res: Response, label: string): Promise<T> => {
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${label} failed (${res.status}): ${text.slice(0, 200)}`);
+  return JSON.parse(text) as T;
+};
+const writeSecret = async (path: string, content: string) => {
+  await writeFile(path, content, { encoding: "utf8", mode: 0o600 });
+  await chmod(path, 0o600);
+};
+
+export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const controlUrl = opts.controlUrl.replace(/\/+$/, "");
+  const wall = opts.wall ?? createWallContainerPlugin();
+  const plugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  const post = (p: string, body: unknown) =>
+    fetchFn(`${controlUrl}${p}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  // Step 1: Non-destructive preflight BEFORE burning the join token.
+  const hRes = await fetchFn(`${controlUrl}/v1/health`);
+  const health = await readJson<{ ok?: boolean } & NetCfg>(hRes, "Health");
+  if (!health.ok) throw new Error("Control health check reported not ok");
+  const pRes = await post("/v1/machines/preflight", { token: opts.token });
+  if (!(await readJson<{ valid?: boolean }>(pRes, "Preflight")).valid) {
+    throw new Error("Join preflight rejected token");
+  }
+  const devices = (await Promise.all(plugins.map((p) => p.probe()))).flat();
+  const avail = await wall.probeAvailable();
+  if (!avail.ok) throw new Error(`Wall ${wall.id} unavailable: ${avail.reason ?? "failed"}`);
+  const wallProof = await runActiveWallSelfTest(wall, opts.selfTestTargets);
+  if (!wallProof.passed) throw new Error(`Wall ${wall.id} self-test failed: ${wallProof.detail}`);
+
+  // Step 2: Local Ed25519 NKey generation (private seed never sent over network).
+  const keypair = createUser();
+  const publicKey = keypair.getPublicKey();
+  await mkdir(opts.configDir, { recursive: true, mode: 0o700 });
+  const nkeyPath = join(opts.configDir, "runner.nk");
+  await writeSecret(nkeyPath, `${new TextDecoder().decode(keypair.getSeed())}\n`);
+
+  // Step 3: Cryptographic enrollment (consumes token only after preflight + key write).
+  const [wallPlugin, wallVersion, name] = [wall.id, wall.version, opts.name ?? hostname()];
+  const body = { token: opts.token, publicKey, name, wallPlugin, wallVersion, devices };
+  const en = await readJson<{ machineId?: string } & NetCfg>(
+    await post("/v1/machines/enroll", body),
+    "Enroll",
+  );
+  const { machineId } = en;
+  if (!machineId) throw new Error("Machine enroll returned no machineId");
+
+  // Step 4: Persist config, optional CA bundle, and OS service definition.
+  const ws = en.wsFallbackUrl ?? health.wsFallbackUrl;
+  const caPem = en.busCaPem ?? health.busCaPem;
+  const natsUrl = en.natsUrl ?? health.natsUrl ?? "nats://127.0.0.1:4222";
+  const wsPart = ws ? { wsFallbackUrl: ws } : {};
+  const cfg: RunnerConfigFile = {
+    machineId,
+    controlUrl,
+    natsUrl,
+    ...wsPart,
+    wallPlugin,
+    wallVersion,
+  };
+  const configPath = join(opts.configDir, "runner.json");
+  await writeSecret(configPath, `${JSON.stringify(cfg, null, 2)}\n`);
+  const caPath = caPem ? join(opts.configDir, "bus-ca.pem") : undefined;
+  if (caPath && caPem) await writeSecret(caPath, caPem);
+  const outDir = opts.serviceDir ?? join(opts.configDir, "service");
+  const platform = opts.platform ?? process.platform;
+  const service = opts.skipService
+    ? undefined
+    : await writeServiceFile({ ...opts, platform, outDir });
+  const opt = { ...(caPath ? { caPath } : {}), ...(service ? { service } : {}) };
+  return { machineId, publicKey, nkeyPath, configPath, config: cfg, devices, wallProof, ...opt };
+}
