@@ -1,7 +1,15 @@
 /** Semantic tokens mapped in `src/theme/base.css` and customized per preset. */
 const USES: { name: string; use: string; swatch: string }[] = [
-  { name: "bg-background", use: "Page canvas and default surface", swatch: "bg-background" },
-  { name: "bg-sidebar", use: "Sidebar paper and recessed container", swatch: "bg-sidebar" },
+  {
+    name: "bg-background",
+    use: "Clean white & black neutral page canvas",
+    swatch: "bg-background",
+  },
+  {
+    name: "bg-sidebar",
+    use: "Recessed neutral sidebar and container surface",
+    swatch: "bg-sidebar",
+  },
   { name: "bg-chosen", use: "Selected or hovered neutral row", swatch: "bg-chosen" },
   { name: "border-line", use: "Row dividers and card borders", swatch: "bg-line" },
   { name: "border-edge", use: "Control borders", swatch: "bg-edge" },

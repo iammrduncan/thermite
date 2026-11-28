@@ -5,12 +5,14 @@ import {
   Empty,
   SecretValue,
   Stat,
+  TextLink,
   Thing,
   Things,
 } from "@iammrduncan/magnesium/parts";
 import { CheckIcon, PlayIcon, SparklesIcon, XIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { GalleryArt, GalleryMark } from "../demo-brand.tsx";
+import { follow, to } from "../nav.ts";
 
 const SAFE_MASKED_TOKEN = "thm_tok_antislop_masked_preview";
 
@@ -247,6 +249,44 @@ export default function AntiSlopComparisons() {
             >
               No active runs yet. Start a run to measure candidate changes.
             </Empty>
+          </div>
+        }
+      />
+
+      <Comparison
+        number="05"
+        title="Muddy warm-paper & brown surfaces → Clean white & black OKLCH neutrals + restrained accent"
+        why="Warm-paper, beige, and brown dark surfaces are an AI-slop default that muddies contrast. Keep surfaces pure achromatic white and black (fxbot.sh OKLCH scale) and let one restrained Thermite flame accent carry the focal action and links."
+        avoid={
+          <div className="flex flex-col gap-3 rounded-xl border border-stone-300 bg-amber-50/70 p-4 text-stone-800 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">Control overview</span>
+              <span className="text-xs text-stone-500 dark:text-stone-400">Warm parchment</span>
+            </div>
+            <div className="rounded-lg border border-stone-300/80 bg-stone-200/60 p-3 text-xs text-stone-700 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-300">
+              Beige light surfaces and brown dark surfaces muddy borders, status tones, and code
+              contrast.
+            </div>
+          </div>
+        }
+        use={
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-foreground">Control overview</span>
+              <TextLink href={to("/foundations")} onClick={follow}>
+                Inspect neutral tokens
+              </TextLink>
+            </div>
+            <div className="rounded-md border border-border bg-sidebar p-3 text-xs text-soft">
+              Pure white and black OKLCH neutrals keep 1 px hairlines crisp so status tones and the
+              single primary action stand out cleanly.
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Act>View campaigns</Act>
+              <Act look="main" icon={PlayIcon}>
+                Start run
+              </Act>
+            </div>
           </div>
         }
       />

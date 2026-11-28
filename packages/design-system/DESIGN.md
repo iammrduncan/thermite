@@ -10,10 +10,10 @@ This guide states the visual, structural, editorial, and security rules that gov
 
 Keep surfaces neutral so data, status, and the single primary action read immediately.
 
-- **60% primary canvas:** `bg-background` (`#ffffff` / `#211d1a` on Thermite; OKLCH neutral on `fxbot`).
-- **30% recessed structure:** `bg-sidebar` for navigation rails, code blocks, and recessed trays; `bg-chosen` for neutral hover and selected rows; `border-border` (`border-line`) and `border-edge` for single `1px` hairlines.
+- **60% primary canvas:** `bg-background` — clean white and black `fxbot.sh` OKLCH pure neutrals (`oklch(1 0 0)` light, `oklch(0.145 0 0)` dark) shared across both Thermite and `fxbot`.
+- **30% recessed structure:** `bg-sidebar` (`oklch(0.985 0 0)` light, `oklch(0.205 0 0)` dark) for navigation rails, code blocks, and recessed trays; `bg-chosen` for neutral hover and selected rows; `border-border` (`border-line`) and `border-edge` for single `1px` hairlines.
 - **10% deliberate signal:**
-  - **One brand accent:** `--primary` / `--brand-accent` / `--brand-accent-tint` (flame `#c2410c` / `#fb923c` on Thermite; neutral ink on `fxbot`). Use it at the key focal moment only: the screen's single primary button (`Act look="main"`), active sidebar item, active tab bottom rule, and inline text links (`TextLink`).
+  - **One restrained brand accent:** `--primary` / `--brand-accent` / `--brand-accent-tint` (restrained Thermite flame `#c2410c` / `#fb923c` on Thermite; neutral ink on `fxbot`). Use it at the key focal moment only: the screen's single primary button (`Act look="main"`), active sidebar item, active tab bottom rule, and inline text links (`TextLink`).
   - **Five semantic state tones:** `good`, `working`, `needs`, `wrong`, `idle` (`none`). Each pairs a foreground colour with a subtle tint (`*-tint`) and is always paired with a word or shape so colour never carries meaning alone.
 - **Light and dark parity:** Every custom property mapped in `@theme inline` (`src/theme/base.css`) must define both light and dark values, and every preset override must define both light and dark pairs. `npm run check:design` enforces this automatically.
 
@@ -25,6 +25,7 @@ Keep surfaces neutral so data, status, and the single primary action read immedi
 
 ### Explicit palette bans
 
+- Muddy warm-paper, beige, stone, or tinted brown backgrounds and borders — an overused AI-slop default that dulls contrast and visual clarity. Keep surfaces clean white & black `fxbot.sh` OKLCH pure neutrals and let restrained brand accents carry identity.
 - Generic blue-to-purple, blue-to-cyan, purple-to-pink, or rainbow gradients as primary surfaces or hero treatments.
 - Neon glows, blurred radial background orbs, or tinted box shadows on cards, buttons, and badges.
 - Page-wide glassmorphism (`backdrop-blur`) on navbars, sidebars, cards, or tables. Backdrop blur belongs strictly to lifted modal and sheet scrims (dose cap: active overlay only).
@@ -168,8 +169,8 @@ Always import `theme/base.css` first, followed by one preset:
 
 | Token / property | Thermite (`thermite.css`) | `fxbot` (`fxbot.css`) |
 | --- | --- | --- |
-| Surface palette | Warm stone greys (`#ffffff` / `#faf9f7` light, `#211d1a` / `#171412` dark) | OKLCH pure neutrals (`oklch(1 0 0)` light, `oklch(0.145 0 0)` dark) |
-| Brand accent (`--brand-accent`) | Flame (`#c2410c` light, `#fb923c` dark) | Neutral foreground ink (`var(--foreground)`) |
+| Surface palette | Clean white & black `fxbot.sh` OKLCH pure neutrals (`oklch(1 0 0)` light, `oklch(0.145 0 0)` dark) | Clean white & black OKLCH pure neutrals (`oklch(1 0 0)` light, `oklch(0.145 0 0)` dark) |
+| Brand accent (`--brand-accent`) | Restrained Thermite flame (`#c2410c` light, `#fb923c` dark) | Neutral foreground ink (`var(--foreground)`) |
 | Body size (`--body-size`) | `0.875rem` (`14px`) | `1rem` (`16px`) |
 | Control height (`--control-h`) | `2.25rem` (`36px`) | `2rem` (`32px`) |
 | Radius scale | Fixed 3-step (`4px` / `8px` / `16px` / `999px`) | Proportional `0.625rem` (`--radius * 0.6..2.6`) |
@@ -183,7 +184,7 @@ Always import `theme/base.css` first, followed by one preset:
 
 Before shipping any screen or part:
 
-- [ ] Palette uses Magnesium semantic tokens only; brand accent appears at the key focal action, active state, and links — not everywhere.
+- [ ] Palette uses clean white & black `fxbot.sh` OKLCH neutral surfaces with zero muddy warm-paper, beige, or brown tints; restrained brand accent appears at the key focal action, active state, and links — not everywhere.
 - [ ] Zero slop icon-in-gradient-square logos; host apps pass their real bespoke mark via `brand` / `art`.
 - [ ] Flat hairline structure with no card-in-card nesting, no eyebrow pills above `<h1>`, no decorative badges, and no coloured left stripes.
 - [ ] Zero generic AI icons (`SparklesIcon`, stars, robots, orbs), zero decorative emoji, zero decorative arrows on buttons, and zero endless pulse/bounce loops.

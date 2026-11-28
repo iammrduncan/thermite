@@ -42,12 +42,13 @@ export const PAGES: Page[] = [
     id: "foundations",
     icon: PaletteIcon,
     title: "Foundations",
-    sentence: "Semantic surfaces, one brand accent, and five accessible status tones.",
+    sentence:
+      "Clean white & black OKLCH neutral surfaces, one restrained brand accent, and five status tones.",
     examples: [
       {
         file: "colours",
         title: "Colours, by their use",
-        rule: "Every colour is named for its semantic role and switches automatically between light, dark, and active preset (Thermite or fxbot).",
+        rule: "Clean white & black OKLCH neutral surfaces (fxbot.sh scale) paired with a restrained Thermite flame accent or neutral fxbot ink across light and dark mode.",
       },
       {
         file: "type",
@@ -76,7 +77,7 @@ export const PAGES: Page[] = [
       {
         file: "guidelines",
         title: "Design guidelines & secret masking",
-        rule: "Practical standards from DESIGN.md: 60/30/10 surface restraint, flat hairlines, left-aligned hierarchy, honest states, and mandatory SecretValue / SecretInput masking.",
+        rule: "Practical standards from DESIGN.md: clean white & black OKLCH neutral surfaces (60/30/10), restrained brand accent, flat hairlines, left-aligned hierarchy, honest states, and copy-once SecretValue / SecretInput hygiene.",
       },
     ],
   },
@@ -90,7 +91,7 @@ export const PAGES: Page[] = [
       {
         file: "anti-slop",
         title: "Avoid (AI slop) vs. Use (Magnesium)",
-        rule: "Every anti-pattern stays isolated inside its Avoid box: nested cards, gradient-square icon logos, decorative badges, plaintext tokens, and invented KPI deltas.",
+        rule: "Every anti-pattern stays isolated inside its Avoid box: nested cards, gradient-square icon logos, decorative badges, plaintext tokens, invented KPI deltas, and muddy warm-paper/brown tints.",
       },
     ],
   },

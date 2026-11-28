@@ -15,9 +15,9 @@ const DEMO_PASSPHRASE = "example_local_passphrase_only";
 const CRAFT_RULES = [
   {
     number: "01",
-    title: "60 / 30 / 10 palette & one deliberate accent",
+    title: "Clean white & black neutrals (60 / 30 / 10) + restrained accent",
     summary:
-      "Neutral surfaces (bg-background, bg-sidebar, bg-chosen) carry 90% of the screen. Reserve the brand accent for one primary action, active navigation, active tabs, and links. Never use generic blue-purple gradients, neon glows, or 5–7 arbitrary colours.",
+      "Pure achromatic OKLCH white and black surfaces (fxbot.sh scale: bg-background, bg-sidebar, bg-chosen) carry 90% of the screen. Reserve the restrained Thermite flame accent for one primary action, active navigation, active tabs, and links. Avoid muddy warm-paper/beige/brown backgrounds, generic blue-purple gradients, neon glows, or 5–7 arbitrary colours.",
   },
   {
     number: "02",

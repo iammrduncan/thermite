@@ -29,7 +29,7 @@ Pass `?preset=thermite` or `?preset=fxbot` (or use the in-page Preset switcher) 
 | `@iammrduncan/magnesium/editor` | `src/editor/index.ts` | Optional ProseMirror Input Markdown `Editor`, `FormatBar`, `FormatButton`, and `formatting` helpers |
 | `@iammrduncan/magnesium/vite/lucide-icons` | `src/vite/lucide-icons.ts` | Vite dev plugin rewriting `lucide-react` barrel imports into per-icon imports |
 | `@iammrduncan/magnesium/theme/base.css` | `src/theme/base.css` | Tailwind 4, `tw-animate-css`, `radix-nova` `tailwind.css`, `@source`, semantic tokens, and structural rules |
-| `@iammrduncan/magnesium/theme/thermite.css` | `src/theme/presets/thermite.css` | Thermite brand preset (warm stone greys, flame accent, 2 weights, 3-step radii, 36 px controls, Geist Mono, Lucide 1.75) |
+| `@iammrduncan/magnesium/theme/thermite.css` | `src/theme/presets/thermite.css` | Thermite brand preset (clean white & black `fxbot.sh` OKLCH neutrals, restrained flame accent, 2 weights, 3-step radii, 36 px controls, Geist Mono, Lucide 1.75) |
 | `@iammrduncan/magnesium/theme/fxbot.css` | `src/theme/presets/fxbot.css` | `fxbot` brand preset (OKLCH neutral surfaces, 0.625 rem proportional radii, 500/600 weights, 32 px controls, Lucide 2) |
 | `@iammrduncan/magnesium/theme/chat.css` | `src/theme/chat.css` | Optional Streamdown bubble overrides |
 | `@iammrduncan/magnesium/theme/editor.css` | `src/theme/editor.css` | Optional ProseMirror / `.fx-editor` rules |

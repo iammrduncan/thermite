@@ -4,31 +4,32 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#171412" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z' fill='%23f0712a' stroke='%23111315' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z' fill='%23ffcf94'/%3E%3Cpath d='M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z' fill='%23fff6da'/%3E%3Cellipse cx='20.4' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='43.6' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='25' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='23.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cellipse cx='39' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='37.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cpath d='M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z' fill='%23642d24' stroke='%23111315' stroke-width='1.4' stroke-linejoin='round'/%3E%3Cpath d='M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z' fill='%23df482e'/%3E%3C/svg%3E">
   <title>Thermite v1 — Architecture &amp; Plan Visual Explainer</title>
   <style>
     /* =========================================================================
-       Thermite v1 Visual Explainer — @iammrduncan/magnesium Warm-Grey + Flame
-       Zero CDN, offline-ready, matches packages/design-system/src/theme.css
+       Thermite v1 Visual Explainer — @iammrduncan/magnesium Clean White & Black
+       (fxbot.sh neutrals) + Thermite Flame Accent · Zero CDN · Offline-ready
+       Matches packages/design-system/src/theme/presets/thermite.css
        ========================================================================= */
     :root {
       color-scheme: light;
       --bg: #ffffff;
-      --bg-paper: #faf9f7;
-      --surface-muted: #f3f1ee;
-      --ink: #1c1917;
-      --soft: #44403c;
-      --quiet: #6f6862;
-      --line: #e7e5e4;
-      --edge: #d6d3d1;
-      --grid: #efedea;
+      --bg-paper: #fafafa;
+      --surface-muted: #f5f5f5;
+      --ink: #0a0a0a;
+      --soft: #404040;
+      --quiet: #737373;
+      --line: #e5e5e5;
+      --edge: #d4d4d4;
+      --grid: #f0f0f0;
 
       --primary: #c2410c;
       --primary-fg: #ffffff;
       --flame: #c2410c;
-      --flame-tint: #fff3ec;
-      --ember: #f2542d;
+      --flame-tint: #fff7ed;
+      --ember: #f0712a;
       --ember-light: #ff8a3d;
       --ring: #c2410c;
 
@@ -43,15 +44,15 @@
       --wrong: #b91c1c;
       --wrong-tint: #fdecec;
       --wrong-edge: #f3caca;
-      --idle: #57534e;
-      --idle-tint: #f1efec;
-      --idle-bar: #c9c4bf;
+      --idle: #525252;
+      --idle-tint: #f5f5f5;
+      --idle-bar: #d4d4d4;
 
-      --toast: #1c1917;
+      --toast: #0a0a0a;
       --toast-fg: #ffffff;
 
       --shadow-btn: 0 1px 0 rgb(0 0 0 / 0.08);
-      --shadow-lift: 0 8px 24px rgb(28 25 23 / 0.08);
+      --shadow-lift: 0 8px 24px rgb(0 0 0 / 0.08);
 
       --r-sm: 4px;
       --r-ctrl: 8px;
@@ -68,20 +69,20 @@
     @media (prefers-color-scheme: dark) {
       :root:not([data-theme="light"]) {
         color-scheme: dark;
-        --bg: #211d1a;
-        --bg-paper: #171412;
-        --surface-muted: #2e2925;
-        --ink: #fafaf9;
-        --soft: #d6d3d1;
-        --quiet: #a8a29e;
-        --line: #34302c;
-        --edge: #4a4541;
-        --grid: #34302c;
+        --bg: #0a0a0a;
+        --bg-paper: #171717;
+        --surface-muted: #262626;
+        --ink: #fafafa;
+        --soft: #d4d4d4;
+        --quiet: #a3a3a3;
+        --line: #262626;
+        --edge: #404040;
+        --grid: #262626;
 
         --primary: #c2410c;
         --primary-fg: #ffffff;
         --flame: #fb923c;
-        --flame-tint: #3a1d10;
+        --flame-tint: #2a180d;
         --ring: #fb923c;
 
         --good: #4ade80;
@@ -95,12 +96,12 @@
         --wrong: #f87171;
         --wrong-tint: #2f1717;
         --wrong-edge: #4d2424;
-        --idle: #a8a29e;
-        --idle-tint: #2e2925;
-        --idle-bar: #57534e;
+        --idle: #a3a3a3;
+        --idle-tint: #262626;
+        --idle-bar: #525252;
 
-        --toast: #fafaf9;
-        --toast-fg: #1c1917;
+        --toast: #fafafa;
+        --toast-fg: #0a0a0a;
         --shadow-btn: 0 1px 0 rgb(0 0 0 / 0.35);
         --shadow-lift: 0 12px 32px rgb(0 0 0 / 0.32);
       }
@@ -108,20 +109,20 @@
 
     :root[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #211d1a;
-      --bg-paper: #171412;
-      --surface-muted: #2e2925;
-      --ink: #fafaf9;
-      --soft: #d6d3d1;
-      --quiet: #a8a29e;
-      --line: #34302c;
-      --edge: #4a4541;
-      --grid: #34302c;
+      --bg: #0a0a0a;
+      --bg-paper: #171717;
+      --surface-muted: #262626;
+      --ink: #fafafa;
+      --soft: #d4d4d4;
+      --quiet: #a3a3a3;
+      --line: #262626;
+      --edge: #404040;
+      --grid: #262626;
 
       --primary: #c2410c;
       --primary-fg: #ffffff;
       --flame: #fb923c;
-      --flame-tint: #3a1d10;
+      --flame-tint: #2a180d;
       --ring: #fb923c;
 
       --good: #4ade80;
@@ -135,12 +136,12 @@
       --wrong: #f87171;
       --wrong-tint: #2f1717;
       --wrong-edge: #4d2424;
-      --idle: #a8a29e;
-      --idle-tint: #2e2925;
-      --idle-bar: #57534e;
+      --idle: #a3a3a3;
+      --idle-tint: #262626;
+      --idle-bar: #525252;
 
-      --toast: #fafaf9;
-      --toast-fg: #1c1917;
+      --toast: #fafafa;
+      --toast-fg: #0a0a0a;
       --shadow-btn: 0 1px 0 rgb(0 0 0 / 0.35);
       --shadow-lift: 0 12px 32px rgb(0 0 0 / 0.32);
     }
@@ -2564,7 +2565,7 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
           bullets: [
             "<strong>REST &amp; Policy-Filtered MCP:</strong> routes and tools/list schemas compile automatically from Zod input/output definitions.",
             "<strong>Typed Client (core/client.ts):</strong> browser-safe fetch client shared by both packages/ui and packages/cli.",
-            "<strong>Thin React 19 UI:</strong> built on @iammrduncan/magnesium (warm-grey + flame, 390px mobile, inline splash + safe-area insets; dev-only gallery via npm run design:dev).",
+            "<strong>Thin React 19 UI:</strong> built on @iammrduncan/magnesium (clean white & black (fxbot.sh neutrals) + Thermite flame accent, 390px mobile, inline splash + safe-area insets; dev-only gallery via npm run design:dev).",
             "<strong>Core Navigation:</strong> Home / Needs you, Compute, Knowledge, Campaigns, Setup (Thermy & sql-explorer plug in later)."
           ],
           delta: "v0.2 maintained duplicated REST routes, separate MCP owner/operator lists, bespoke HTML/UI routes, and manual CLI commands that drifted constantly."

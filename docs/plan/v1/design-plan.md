@@ -7,7 +7,7 @@
 
 ## 1. Honest Postmortem: Why Claude's v0.3.0 UI Fell Short
 
-Claude's v0.3.0 refresh got three things right—and the owner explicitly validated them: the **warm-stone + flame palette** (including dark mode's `#211d1a` canvas over `#171412` sidebar), keeping the **Knowledge folder/file tree**, and adding **icons to sidebar items**. Everything around those choices went wrong because process rules replaced visual and interaction craft.
+Claude's v0.3.0 refresh got three things right initially—keeping the **restrained flame accent** (while its warm-paper/warm-stone surfaces were explicitly retired on 2026-11-28 in favor of clean white & black `fxbot.sh` OKLCH neutrals), keeping the **Knowledge folder/file tree**, and adding **icons to sidebar items**. Everything around those choices went wrong because process rules replaced visual and interaction craft.
 
 ### Concrete Failures Observed in v0.3.0 (`web/src/`, `packages/design-system/`, and Canvas Boards)
 
@@ -23,12 +23,12 @@ Claude's v0.3.0 refresh got three things right—and the owner explicitly valida
 
 ## 2. Elevated Magnesium (`@iammrduncan/magnesium`) Design Direction
 
-Thermite v1 fuses the warm-stone + flame identity the owner loved with the **calm, tactile, high-density engineering ergonomics** of `fxbot` (`v0.12.0`).
+Thermite v1 pairs **clean white & black `fxbot.sh` OKLCH neutral surfaces** (`#ffffff`/`#fafafa` light, `#0a0a0a`/`#171717` dark — explicitly retiring the warm-paper/warm-stone palette per the owner's 2026-11-28 direction) with **restrained Thermite flame accents** (`#c2410c` / `#fb923c`) and the **calm, tactile, high-density engineering ergonomics** of `fxbot` (`v0.12.0`).
 
 ### Token & Theme Architecture (Light + Dark)
 
 - **Two-layer CSS:** `@iammrduncan/magnesium/theme/base.css` owns Tailwind 4, semantic state tokens (`--good`, `--working`, `--needs`, `--wrong`, `--idle` + tints/edges), and structural rules (`.gutter`, `[data-resizing]`, `[data-beside]` print, `.plugin-icon`). Thin presets (`presets/thermite.css` ~70 LOC; `presets/fxbot.css` ~45 LOC) override brand neutrals, accents, radii, and per-preset control scale (Decision #14: Thermite keeps `--font-weight-medium: 600` and `36px`/`h-9` hit targets; `fxbot` keeps `500` and `32px`/`h-8`).
-- **Warm-stone neutrals, never cold pure black/white:** Light surfaces step `#faf9f7` (sidebar) → `#ffffff` (canvas) → `#f3f1ee` (chosen/hover) with `#e7e5e4` hairlines. Dark surfaces step `#171412` (sidebar) → `#211d1a` (canvas) → `#2e2925` (elevated/hover) with `#34302c` hairlines.
+- **Clean white & black `fxbot.sh` OKLCH neutrals (explicitly retiring warm-paper/warm-stone, 2026-11-28):** Light surfaces step `#ffffff` (canvas & cards) → `#fafafa` (sidebar / secondary surface) → `#f5f5f5` (muted / hover) with `#e5e5e5` hairlines and `#0a0a0a` ink. Dark surfaces step `#0a0a0a` (canvas) → `#171717` (sidebar & elevated cards) → `#262626` (muted / hover) with `#262626` / `rgba(255, 255, 255, 0.1)` hairlines and `#fafafa` ink — zero muddy brown/beige tints.
 - **Restrained flame accent:** `#c2410c` (light primary + text; dark primary fill) and `#fb923c` (dark text/ring, passing 4.5:1 AA contrast) appear **only** at high-signal moments: the single primary CTA per screen, active nav/tab indicator, links, and brand mark. Zero blue-purple gradients, zero glassmorphism, zero ambient glows, zero decorative emoji, and zero looping status pulses.
 - **Semantic color carries real state only:** Green = promoted/healthy, Blue = active/measuring, Amber = needs human decision / hold, Red = broken/invalid/destructive, Neutral grey = idle/archived. Every status badge pairs color with a crisp label (and a solid non-pulsing dot only when marking real state).
 
@@ -36,12 +36,12 @@ Thermite v1 fuses the warm-stone + flame identity the owner loved with the **cal
 
 | Role | CSS Token | Light Value | Dark Value | Usage Boundary |
 | --- | --- | --- | --- | --- |
-| **Canvas** | `--background` / `--card` | `#ffffff` | `#211d1a` | Primary workspace & flat bordered cards |
-| **Sidebar** | `--sidebar` | `#faf9f7` | `#171412` | Left navigation rail & nested tree background |
-| **Surface / Hover** | `--muted` / `--chosen` | `#f3f1ee` | `#2e2925` | Hover rows, active neutral pills, subtle callouts |
-| **Hairline / Control** | `--border` / `--input` | `#e7e5e4` / `#d6d3d1` | `#34302c` / `#4a4541` | 1px flat structural borders (borders over shadows) |
-| **Ink Hierarchy** | `--foreground` / `--soft` / `--quiet` | `#1c1917` / `#44403c` / `#6f6862` | `#fafaf9` / `#d6d3d1` / `#a8a29e` | Names/numbers, secondary prose, timestamps/labels |
-| **Flame Accent** | `--primary` / `--flame` / `--flame-tint` | `#c2410c` / `#c2410c` / `#fff3ec` | `#c2410c` / `#fb923c` / `#3a1d10` | Primary CTA, active nav/tab, links only |
+| **Canvas** | `--background` | `#ffffff` | `#0a0a0a` | Primary workspace canvas |
+| **Sidebar / Card** | `--sidebar` / `--card` | `#fafafa` / `#ffffff` | `#171717` / `#171717` | Left navigation rail, nested tree & flat bordered cards |
+| **Surface / Hover** | `--muted` / `--secondary` / `--accent` | `#f5f5f5` | `#262626` | Hover rows, active neutral pills, subtle callouts |
+| **Hairline / Control** | `--border` / `--input` | `#e5e5e5` / `#d4d4d4` | `#262626` / `#404040` | 1px flat structural borders (borders over shadows) |
+| **Ink Hierarchy** | `--foreground` / `--soft` / `--quiet` | `#0a0a0a` / `#404040` / `#737373` | `#fafafa` / `#d4d4d4` / `#a3a3a3` | Names/numbers, secondary prose, timestamps/labels |
+| **Flame Accent** | `--primary` / `--flame` / `--flame-tint` | `#c2410c` / `#c2410c` / `#fff7ed` | `#c2410c` / `#fb923c` / `#2a180d` | Primary CTA, active nav/tab, links only |
 | **Semantic Good** | `--good` / `--good-tint` | `#15803d` / `#eefaf2` | `#4ade80` / `#12281a` | Promoted champions, passing checks, ready devices |
 | **Semantic Working** | `--working` / `--working-tint` | `#1d4ed8` / `#e8effe` | `#60a5fa` / `#16223b` | Active trials, judge measuring, running lanes |
 | **Semantic Needs** | `--needs` / `--needs-card` / `--needs-edge` | `#b45309` / `#fffaf0` / `#f1dcae` | `#fbbf24` / `#2a1f0e` / `#4d3c18` | Non-blocking operator holds & warnings |
@@ -85,7 +85,7 @@ Honoring the owner's standing layout order—static operational views at top, ev
 
 | Surface | Desktop (`>= 1100px`, tested at `1440px`) | Tablet (`768px–1099px`, tested at `820px`) | Mobile (`< 768px`, tested at `390px`) |
 | --- | --- | --- | --- |
-| **Navigation Sidebar** | Persistent `236px` warm-stone rail (`SidebarGutter` resizable) | Collapsible slide-over drawer toggled from top bar | Slide-over sheet under `52px` safe-area top bar |
+| **Navigation Sidebar** | Persistent `236px` neutral rail (`#fafafa` light / `#171717` dark, `SidebarGutter` resizable) | Collapsible slide-over drawer toggled from top bar | Slide-over sheet under `52px` safe-area top bar |
 | **Run Workspace (Dir A)** | Main canvas + draggable `ResizeGutter` + `BesidePanel` (`410px`) | Main canvas + toggleable `BesidePanel` sheet | Main canvas; inspector opens as full-height `Sheet` |
 | **Run Workspace (Dir B)** | Centered `880px` command stream + slide-over detail drawer | Full-width stream + slide-over detail drawer | Full-width stream; drawer becomes full-height `Sheet` |
 | **New Campaign** | 2-column sticky split (form left + live `thermite.yaml` right) | Single column (form above live YAML + Dry Run) | Single column; 16px input font prevents iOS zoom |
@@ -190,7 +190,7 @@ Because the **Run Workspace** is where operators spend 80% of their daily loop�
 Open [`mockups/index.html`](mockups/index.html) (works directly via `file://` or local HTTP) to re-verify these checks during Goal 7 UI reviews:
 
 - [ ] **Run Workspace Direction:** Lock **Direction A (Split Workbench)** vs. **Direction B (Focused Stream)** (or collapsible A hybrid) before Goal 7 builds the Run Workspace.
-- [x] **Magnesium Palette & Contrast:** Baseline approved (2026-11-28) — warm-stone surfaces, restrained flame accent, and semantic state readability across Light / Dark.
+- [x] **Magnesium Palette & Contrast:** Locked (2026-11-28) — clean white & black `fxbot.sh` OKLCH neutral surfaces (`#ffffff`/`#fafafa` light, `#0a0a0a`/`#171717` dark; warm-paper/warm-stone explicitly retired), restrained Thermite flame accents (`#c2410c` / `#fb923c`), and semantic state readability across Light / Dark.
 - [x] **Onboarding Flow (Screen 1):** Baseline approved (2026-11-28) — 3-step resumable flow with Local/LAN HTTP provider test and `matmul-cpu` launch.
 - [x] **Home & Non-Blocking `Needs You` (Screen 2):** Baseline approved (2026-11-28) — Readiness Strip, non-blocking `Needs You` with `BesidePanel` + Undo toast, and Active Runs.
 - [x] **New Campaign DX (Screen 4):** Baseline approved (2026-11-28) — mode selector, `git.onChampion` modes, 10-line live `thermite.yaml`, and Dry Run Preflight.
