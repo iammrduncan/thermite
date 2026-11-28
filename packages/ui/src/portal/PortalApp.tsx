@@ -574,7 +574,6 @@ export function PortalApp() {
         devDemo={devDemo}
         authMode={authMode}
         customToken={customToken}
-        activeToken={activeToken}
         identity={identity}
         onSelectAuthMode={handleSelectAuthMode}
         onChangeCustomToken={handleChangeCustomToken}

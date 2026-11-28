@@ -1,4 +1,4 @@
-import { Chip, SecretInput, SecretValue } from "@iammrduncan/magnesium/parts";
+import { Chip, SecretInput } from "@iammrduncan/magnesium/parts";
 import {
   Button,
   Input,
@@ -23,7 +23,6 @@ export interface AuthBarProps {
   readonly devDemo: DevDemoPayload | null;
   readonly authMode: AuthMode;
   readonly customToken: string;
-  readonly activeToken: string;
   readonly identity: IdentityState;
   readonly onSelectAuthMode: (mode: AuthMode) => void;
   readonly onChangeCustomToken: (value: string) => void;
@@ -35,7 +34,6 @@ export function AuthBar({
   devDemo,
   authMode,
   customToken,
-  activeToken,
   identity,
   onSelectAuthMode,
   onChangeCustomToken,
@@ -51,8 +49,6 @@ export function AuthBar({
     tone: "quiet",
     text: "",
   });
-
-  const showBearerValue = Boolean(activeToken) && authMode !== "cookie" && authMode !== "unauth";
 
   async function handleLogin() {
     setLoginBusy(true);
@@ -222,15 +218,6 @@ export function AuthBar({
                 className="h-7 text-xs"
               />
             </div>
-          )}
-
-          {showBearerValue && (
-            <SecretValue
-              value={activeToken}
-              label="Bearer token"
-              allowReveal
-              className="bg-background"
-            />
           )}
         </div>
 
