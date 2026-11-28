@@ -1,7 +1,6 @@
-import { Chip, SecretInput } from "@iammrduncan/magnesium/parts";
+import { Act, Chip, SecretInput, Segmented, Select, TextInput } from "@iammrduncan/magnesium/parts";
 import {
   Button,
-  Input,
   Popover,
   PopoverContent,
   PopoverDescription,
@@ -10,10 +9,11 @@ import {
   PopoverTrigger,
 } from "@iammrduncan/magnesium/primitives";
 import { KeyRoundIcon, RefreshCwIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   type AuthMode,
   apiUrl,
+  type CoverageKey,
   type DevDemoPayload,
   type IdentityState,
   PROFILES,
@@ -21,6 +21,7 @@ import {
 
 export interface AuthBarProps {
   readonly devDemo: DevDemoPayload | null;
+  readonly byProfile?: Readonly<Record<CoverageKey, number>>;
   readonly authMode: AuthMode;
   readonly customToken: string;
   readonly identity: IdentityState;
@@ -32,6 +33,7 @@ export interface AuthBarProps {
 
 export function AuthBar({
   devDemo,
+  byProfile,
   authMode,
   customToken,
   identity,
@@ -49,6 +51,19 @@ export function AuthBar({
     tone: "quiet",
     text: "",
   });
+
+  const segmentOptions = useMemo(() => {
+    const opts: { value: AuthMode; label: string }[] = PROFILES.map((p) => ({
+      value: p.key,
+      label: p.label,
+    }));
+    if (authMode === "cookie") {
+      opts.push({ value: "cookie", label: "Owner Cookie" });
+    }
+    opts.push({ value: "unauth", label: "Unauthenticated" });
+    opts.push({ value: "custom", label: "Custom" });
+    return opts;
+  }, [authMode]);
 
   async function handleLogin() {
     setLoginBusy(true);
@@ -108,84 +123,232 @@ export function AuthBar({
           ? "wrong"
           : "none";
 
+  const loginPopover = (
+    <Popover open={loginOpen} onOpenChange={setLoginOpen}>
+      <PopoverTrigger asChild>
+        <Button type="button" variant="outline" size="sm" aria-label="Owner Login">
+          <KeyRoundIcon className="size-3.5" aria-hidden="true" />
+          <span className="sm:hidden">Login</span>
+          <span className="hidden sm:inline">Owner Login</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-80 border border-border p-4">
+        <PopoverHeader>
+          <PopoverTitle>Owner Session Login</PopoverTitle>
+          <PopoverDescription className="text-xs">
+            Calls <code className="font-mono text-foreground">POST /v1/auth/login</code> and sets an
+            HttpOnly session cookie.
+          </PopoverDescription>
+        </PopoverHeader>
+
+        <div className="mt-3 flex flex-col gap-3">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="portal-login-user" className="text-xs font-semibold text-foreground">
+              Username
+            </label>
+            <TextInput
+              id="portal-login-user"
+              type="text"
+              autoComplete="username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor="portal-login-pass" className="text-xs font-semibold text-foreground">
+              Password
+            </label>
+            <SecretInput
+              id="portal-login-pass"
+              autoComplete="current-password"
+              label="Owner password"
+              placeholder="Password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleLogin();
+              }}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            {devDemo?.ownerLogin && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setUsername(devDemo.ownerLogin?.username ?? "owner");
+                  setPassword(devDemo.ownerLogin?.password ?? "");
+                }}
+              >
+                Fill dev creds
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loginBusy}
+              onClick={() => void handleLogout()}
+            >
+              Sign out
+            </Button>
+            <Act look="main" disabled={loginBusy} onClick={() => void handleLogin()}>
+              Sign in
+            </Act>
+          </div>
+
+          {loginMsg.text && (
+            <p
+              className={
+                loginMsg.tone === "good"
+                  ? "text-xs text-good"
+                  : loginMsg.tone === "wrong"
+                    ? "text-xs text-wrong"
+                    : "text-xs text-quiet"
+              }
+            >
+              {loginMsg.text}
+            </p>
+          )}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+
   return (
     <section
       aria-label="Authentication and caller profile"
       className="border-b border-border bg-sidebar"
     >
-      <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2">
+      {/* Compact mobile Caller bar (< md): Select + actions in 2 tight rows */}
+      <div className="mx-auto flex max-w-[1600px] flex-col gap-1.5 px-3 py-2 md:hidden">
+        <div className="flex items-center gap-1.5">
+          {hasDev ? (
+            <>
+              <span className="shrink-0 text-xs font-semibold text-quiet">Caller</span>
+              <Select
+                aria-label="Auth profile"
+                value={authMode}
+                onChange={(e) => onSelectAuthMode(e.target.value as AuthMode)}
+                className="min-w-0 flex-1 max-w-none [&_select]:h-7 [&_select]:text-xs"
+              >
+                {PROFILES.map((profile) => {
+                  const shortLabel =
+                    profile.key === "autonomous_delegate" ? "Delegate" : profile.label;
+                  const count = byProfile?.[profile.key];
+                  return (
+                    <option key={profile.key} value={profile.key}>
+                      {count !== undefined ? `${shortLabel} · ${count}` : shortLabel}
+                    </option>
+                  );
+                })}
+                {authMode === "cookie" && <option value="cookie">Owner Cookie</option>}
+                <option value="unauth">Unauthenticated</option>
+                <option value="custom">Custom token</option>
+              </Select>
+            </>
+          ) : (
+            <div className="min-w-0 flex-1">
+              <SecretInput
+                value={customToken}
+                onChange={(e) => onChangeCustomToken(e.target.value)}
+                onBlur={onVerifyIdentity}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") onVerifyIdentity();
+                }}
+                placeholder="Bearer token (thm_tok_...)"
+                label="Bearer token"
+                aria-label="Bearer token"
+                className="h-7 text-xs"
+              />
+            </div>
+          )}
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="Verify caller identity"
+            onClick={onVerifyIdentity}
+          >
+            <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+            <span>Verify</span>
+          </Button>
+          {loginPopover}
+        </div>
+
+        {hasDev && authMode === "custom" && (
+          <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1">
+              <SecretInput
+                value={customToken}
+                onChange={(e) => onChangeCustomToken(e.target.value)}
+                onBlur={onVerifyIdentity}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") onVerifyIdentity();
+                }}
+                placeholder="thm_tok_..."
+                label="Custom bearer token"
+                aria-label="Custom bearer token"
+                className="h-7 text-xs"
+              />
+            </div>
+            {customToken && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => onChangeCustomToken("")}
+              >
+                <XIcon className="size-3.5" aria-hidden="true" />
+                Clear
+              </Button>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-2">
+          <Chip tone={identityTone} className="max-w-full">
+            <span className="truncate text-xs font-medium">
+              {identity.label ? `${identity.label} · ${identity.summary}` : identity.summary}
+            </span>
+          </Chip>
+          {!hasDev && customToken && (
+            <Button type="button" variant="ghost" size="sm" onClick={() => onChangeCustomToken("")}>
+              <XIcon className="size-3.5" aria-hidden="true" />
+              Clear
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Desktop Caller bar (>= md): neutral Magnesium Segmented + inline identity */}
+      <div className="mx-auto hidden min-h-11 max-w-[1600px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-1.5 md:flex">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-quiet">Caller</span>
 
           {hasDev ? (
-            <fieldset
-              className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
-              aria-label="Auth profile"
-            >
-              {PROFILES.map((profile) => {
-                const active = authMode === profile.key;
-                return (
-                  <button
-                    key={profile.key}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onSelectAuthMode(profile.key)}
-                    className={
-                      active
-                        ? "inline-flex h-7 items-center rounded-md border border-brand-accent bg-brand-accent-tint px-2.5 text-xs font-semibold text-brand-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        : "inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                    }
-                  >
-                    {profile.label}
-                  </button>
-                );
-              })}
-
-              {authMode === "cookie" && (
-                <button
-                  type="button"
-                  aria-pressed
-                  onClick={() => onSelectAuthMode("cookie")}
-                  className="inline-flex h-7 items-center rounded-md border border-brand-accent bg-brand-accent-tint px-2.5 text-xs font-semibold text-brand-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  Owner Cookie
-                </button>
-              )}
-
-              <button
-                type="button"
-                aria-pressed={authMode === "unauth"}
-                onClick={() => onSelectAuthMode("unauth")}
-                className={
-                  authMode === "unauth"
-                    ? "inline-flex h-7 items-center rounded-md border border-brand-accent bg-brand-accent-tint px-2.5 text-xs font-semibold text-brand-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    : "inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                }
-              >
-                Unauthenticated
-              </button>
-
-              <button
-                type="button"
-                aria-pressed={authMode === "custom"}
-                onClick={() => onSelectAuthMode("custom")}
-                className={
-                  authMode === "custom"
-                    ? "inline-flex h-7 items-center rounded-md border border-brand-accent bg-brand-accent-tint px-2.5 text-xs font-semibold text-brand-accent outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    : "inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                }
-              >
-                Custom
-              </button>
-            </fieldset>
+            <Segmented
+              label="Auth profile"
+              options={segmentOptions}
+              chosen={authMode}
+              onChoose={onSelectAuthMode}
+              small
+            />
           ) : (
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {authMode === "cookie" && <Chip tone="good">Owner Cookie</Chip>}
-              <div className="w-56 max-w-full sm:w-64">
+              <div className="w-60 max-w-full">
                 <SecretInput
                   value={customToken}
                   onChange={(e) => onChangeCustomToken(e.target.value)}
                   onBlur={onVerifyIdentity}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") onVerifyIdentity();
+                  }}
                   placeholder="Bearer token (thm_tok_...)"
                   label="Bearer token"
                   aria-label="Bearer token"
@@ -196,10 +359,10 @@ export function AuthBar({
                 <Button
                   type="button"
                   variant="ghost"
-                  size="xs"
+                  size="sm"
                   onClick={() => onChangeCustomToken("")}
                 >
-                  <XIcon className="size-3" aria-hidden="true" />
+                  <XIcon className="size-3.5" aria-hidden="true" />
                   Clear
                 </Button>
               )}
@@ -207,16 +370,32 @@ export function AuthBar({
           )}
 
           {hasDev && authMode === "custom" && (
-            <div className="w-52 max-w-full sm:w-60">
-              <SecretInput
-                value={customToken}
-                onChange={(e) => onChangeCustomToken(e.target.value)}
-                onBlur={onVerifyIdentity}
-                placeholder="thm_tok_..."
-                label="Custom bearer token"
-                aria-label="Custom bearer token"
-                className="h-7 text-xs"
-              />
+            <div className="flex items-center gap-1.5">
+              <div className="w-52 max-w-full">
+                <SecretInput
+                  value={customToken}
+                  onChange={(e) => onChangeCustomToken(e.target.value)}
+                  onBlur={onVerifyIdentity}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") onVerifyIdentity();
+                  }}
+                  placeholder="thm_tok_..."
+                  label="Custom bearer token"
+                  aria-label="Custom bearer token"
+                  className="h-7 text-xs"
+                />
+              </div>
+              {customToken && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onChangeCustomToken("")}
+                >
+                  <XIcon className="size-3.5" aria-hidden="true" />
+                  Clear
+                </Button>
+              )}
             </div>
           )}
         </div>
@@ -228,113 +407,12 @@ export function AuthBar({
             </span>
           </Chip>
 
-          <Button type="button" variant="outline" size="xs" onClick={onVerifyIdentity}>
-            <RefreshCwIcon className="size-3" aria-hidden="true" />
-            Verify
+          <Button type="button" variant="outline" size="sm" onClick={onVerifyIdentity}>
+            <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+            <span>Verify</span>
           </Button>
 
-          <Popover open={loginOpen} onOpenChange={setLoginOpen}>
-            <PopoverTrigger asChild>
-              <Button type="button" variant="outline" size="xs">
-                <KeyRoundIcon className="size-3" aria-hidden="true" />
-                Owner Login
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-80 border border-border p-4">
-              <PopoverHeader>
-                <PopoverTitle>Owner Session Login</PopoverTitle>
-                <PopoverDescription className="text-xs">
-                  Calls <code className="font-mono text-foreground">POST /v1/auth/login</code> and
-                  sets an HttpOnly session cookie.
-                </PopoverDescription>
-              </PopoverHeader>
-
-              <div className="mt-2 flex flex-col gap-3">
-                <div className="flex flex-col gap-1">
-                  <label
-                    htmlFor="portal-login-user"
-                    className="text-xs font-semibold text-foreground"
-                  >
-                    Username
-                  </label>
-                  <Input
-                    id="portal-login-user"
-                    type="text"
-                    autoComplete="username"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                  />
-                </div>
-
-                <div className="flex flex-col gap-1">
-                  <label
-                    htmlFor="portal-login-pass"
-                    className="text-xs font-semibold text-foreground"
-                  >
-                    Password
-                  </label>
-                  <SecretInput
-                    id="portal-login-pass"
-                    autoComplete="current-password"
-                    label="Owner password"
-                    placeholder="Password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleLogin();
-                    }}
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={loginBusy}
-                    onClick={() => void handleLogin()}
-                  >
-                    Sign in
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={loginBusy}
-                    onClick={() => void handleLogout()}
-                  >
-                    Sign out
-                  </Button>
-                  {devDemo?.ownerLogin && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        setUsername(devDemo.ownerLogin?.username ?? "owner");
-                        setPassword(devDemo.ownerLogin?.password ?? "");
-                      }}
-                    >
-                      Fill dev creds
-                    </Button>
-                  )}
-                </div>
-
-                {loginMsg.text && (
-                  <p
-                    className={
-                      loginMsg.tone === "good"
-                        ? "text-xs text-good"
-                        : loginMsg.tone === "wrong"
-                          ? "text-xs text-wrong"
-                          : "text-xs text-quiet"
-                    }
-                  >
-                    {loginMsg.text}
-                  </p>
-                )}
-              </div>
-            </PopoverContent>
-          </Popover>
+          {loginPopover}
         </div>
       </div>
     </section>

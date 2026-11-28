@@ -1,8 +1,6 @@
 /*
- * Manual light/dark theme toggle support layered strictly onto Magnesium's Thermite preset tokens.
- * Default rendering follows @media (prefers-color-scheme: dark) from thermite.css; toggling
- * html.light or html.dark mirrors those exact clean white & black OKLCH neutral tokens with
- * restrained Thermite flame accents so every Magnesium primitive and part switches cleanly.
+ * Manual light/dark theme toggle support layered strictly onto Magnesium's Thermite preset tokens,
+ * plus clean structural helpers for sticky chrome synchronization and single-row Magnesium Tabs.
  */
 :root.light {
   color-scheme: light;
@@ -124,4 +122,89 @@
   --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.44);
   --elev-lg: 0 16px 48px rgb(0 0 0 / 0.48);
   --elev-page: 0 16px 48px rgb(0 0 0 / 0.36);
+}
+
+/* Keep primitive dark:* overrides aligned when manual html.light / html.dark classes are set. */
+:root.light [data-slot="button"][data-variant="outline"],
+:root.light [data-slot="input"],
+:root.light [data-slot="textarea"],
+:root.light [data-slot="native-select"] {
+  background-color: var(--background);
+  border-color: var(--input);
+}
+
+:root.dark [data-slot="button"][data-variant="outline"] {
+  background-color: color-mix(in oklch, var(--input) 30%, transparent);
+  border-color: var(--input);
+}
+
+/* Suppress transition lag during manual Light/Dark switches so surfaces and buttons flip together. */
+:root[data-theme-switching],
+:root[data-theme-switching] *,
+:root[data-theme-switching] *::before,
+:root[data-theme-switching] *::after {
+  transition-duration: 0ms;
+}
+
+/* Top header & inline pane tab containers over Magnesium's Tabs part. */
+.portal-header-tabs [role="tablist"] {
+  border-bottom: 0;
+  flex-wrap: nowrap;
+  gap: 1.25rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.portal-header-tabs [role="tablist"]::-webkit-scrollbar {
+  display: none;
+}
+
+.portal-header-tabs [role="tab"] {
+  white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .portal-header-tabs [role="tablist"] {
+    gap: 1rem;
+  }
+
+  .portal-header-tabs [role="tab"] {
+    height: 2.125rem;
+    font-size: 0.8125rem;
+  }
+}
+
+.portal-sub-tabs [role="tablist"] {
+  flex-wrap: nowrap;
+  gap: 1rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.portal-sub-tabs [role="tablist"]::-webkit-scrollbar {
+  display: none;
+}
+
+.portal-sub-tabs [role="tab"] {
+  height: 2.125rem;
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+/* Synchronize sticky sidebars with the measured top chrome height so bottom edges never clip. */
+@media (min-width: 1024px) {
+  .portal-sticky-lg {
+    position: sticky;
+    top: var(--portal-chrome-h, 5.75rem);
+    height: calc(100dvh - var(--portal-chrome-h, 5.75rem));
+  }
+}
+
+@media (min-width: 1280px) {
+  .portal-sticky-xl {
+    position: sticky;
+    top: var(--portal-chrome-h, 5.75rem);
+    max-height: calc(100dvh - var(--portal-chrome-h, 5.75rem));
+  }
 }

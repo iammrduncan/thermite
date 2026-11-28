@@ -46,6 +46,13 @@ function mergeActionInput(
   return combined;
 }
 
+function indentLines(text: string, prefix: string): string {
+  return text
+    .split("\n")
+    .map((line, index) => (index === 0 ? line : `${prefix}${line}`))
+    .join("\n");
+}
+
 export function buildCodeSnippet(opts: SnippetOptions): string {
   const { item, tab, spec, paramVals, queryVals, authMode, activeToken, internalRole } = opts;
   const rawMode = opts.includeRawToken === true && Boolean(activeToken);
@@ -63,7 +70,7 @@ export function buildCodeSnippet(opts: SnippetOptions): string {
   const shellToken = rawMode ? activeToken : "$THERMITE_TOKEN";
 
   if (tab === "curl") {
-    const lines = [`curl -X ${spec.method} "${resolvedUrl}"`];
+    const lines = [`curl -X ${spec.method}`, `  "${resolvedUrl}"`];
     if (authMode === "cookie") {
       lines.push('  -b "thermite_session=<session>"');
     } else if (usesBearer) {
@@ -74,30 +81,69 @@ export function buildCodeSnippet(opts: SnippetOptions): string {
     }
     if (!spec.isQuery && spec.method !== "WS") {
       lines.push('  -H "Content-Type: application/json"');
-      lines.push(`  -d '${JSON.stringify(spec.parsedBody)}'`);
+      const hasBodyFields = Object.keys(spec.parsedBody).length > 0;
+      const bodyJson = hasBodyFields
+        ? indentLines(JSON.stringify(spec.parsedBody, null, 2).replaceAll("'", "'\\''"), "  ")
+        : "{}";
+      lines.push(`  -d '${bodyJson}'`);
     }
     return lines.join(" \\\n");
   }
 
   if (tab === "sdk") {
     if (item.kind !== "action") {
+      const initParts: string[] = [`method: "${spec.method}"`];
+      if (authMode === "cookie") initParts.push('credentials: "same-origin"');
+      if (usesBearer || internalRole) {
+        const hdrs: string[] = [];
+        if (usesBearer) {
+          const authExpr = rawMode
+            ? JSON.stringify(`Bearer ${activeToken}`)
+            : `${"`Bearer $"}{process.env.THERMITE_TOKEN}\``;
+          hdrs.push(`Authorization: ${authExpr}`);
+        }
+        if (internalRole) {
+          hdrs.push(`"x-thermite-internal-role": ${JSON.stringify(internalRole)}`);
+        }
+        initParts.push(`headers: { ${hdrs.join(", ")} }`);
+      }
       return [
         `// ${item.path} is a transport/auth route; invoke directly with fetch() or curl.`,
-        `const res = await fetch("${resolvedUrl}", { method: "${spec.method}" });`,
+        `const res = await fetch("${resolvedUrl}", { ${initParts.join(", ")} });`,
         "console.log(res.status, await res.json());",
       ].join("\n");
     }
+
     const combined = mergeActionInput(spec, paramVals, queryVals);
-    const tokenExpr = rawMode ? JSON.stringify(activeToken) : 'process.env.THERMITE_TOKEN ?? ""';
+    const clientConfig: string[] = [`  baseUrl: "${origin}",`];
+    if (usesBearer) {
+      const tokenExpr = rawMode ? JSON.stringify(activeToken) : 'process.env.THERMITE_TOKEN ?? ""';
+      clientConfig.push(`  token: ${tokenExpr},`);
+    } else if (authMode === "cookie") {
+      clientConfig.push('  credentials: "same-origin",');
+    }
+    if (internalRole) {
+      clientConfig.push(
+        `  headers: { "x-thermite-internal-role": ${JSON.stringify(internalRole)} },`,
+      );
+    }
+
+    const formattedArgs =
+      Object.keys(combined).length > 0
+        ? indentLines(JSON.stringify(combined, null, 2), "  ")
+        : "{}";
+
     return [
       'import { createThermiteClient } from "@thermite/core/client";',
       "",
       "const client = createThermiteClient({",
-      `  baseUrl: "${origin}",`,
-      `  token: ${tokenExpr},`,
+      ...clientConfig,
       "});",
       "",
-      `const out = await client.call("${item.data.name}", ${JSON.stringify(combined, null, 2)});`,
+      "const out = await client.call(",
+      `  "${item.data.name}",`,
+      `  ${formattedArgs},`,
+      ");",
       "console.log(out);",
     ].join("\n");
   }
@@ -122,7 +168,8 @@ export function buildCodeSnippet(opts: SnippetOptions): string {
       initLines.push("  headers: {", ...headerEntries, "  },");
     }
     if (!spec.isQuery && spec.method !== "WS") {
-      initLines.push(`  body: JSON.stringify(${JSON.stringify(spec.parsedBody, null, 2)}),`);
+      const bodyStr = indentLines(JSON.stringify(spec.parsedBody, null, 2), "  ");
+      initLines.push(`  body: JSON.stringify(${bodyStr}),`);
     }
     return [
       `const res = await fetch("${resolvedUrl}", {`,
@@ -147,11 +194,16 @@ export function buildCodeSnippet(opts: SnippetOptions): string {
     method: "tools/call",
     params: { name: item.data.mcp.tool, arguments: args },
   };
-  return [
-    `POST ${mcpUrl}`,
-    `Authorization: Bearer ${shellToken}`,
-    "Content-Type: application/json",
-    "",
-    JSON.stringify(rpc, null, 2),
-  ].join("\n");
+  const headerLines = [`POST ${mcpUrl}`];
+  if (authMode === "cookie") {
+    headerLines.push("Cookie: thermite_session=<session>");
+  } else if (usesBearer) {
+    headerLines.push(`Authorization: Bearer ${shellToken}`);
+  }
+  if (internalRole) {
+    headerLines.push(`x-thermite-internal-role: ${internalRole}`);
+  }
+  headerLines.push("Content-Type: application/json", "");
+
+  return [...headerLines, JSON.stringify(rpc, null, 2)].join("\n");
 }

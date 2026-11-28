@@ -40,6 +40,7 @@ function readInitialTheme(): { mode: "system" | "light" | "dark"; isDark: boolea
 
 function applyThemeClasses(mode: "system" | "light" | "dark", isDark: boolean) {
   const root = document.documentElement;
+  root.setAttribute("data-theme-switching", "");
   if (mode === "light") {
     root.classList.remove("dark");
     root.classList.add("light");
@@ -50,6 +51,8 @@ function applyThemeClasses(mode: "system" | "light" | "dark", isDark: boolean) {
     root.classList.remove("light");
     root.classList.toggle("dark", isDark);
   }
+  void root.offsetHeight;
+  root.removeAttribute("data-theme-switching");
 }
 
 export function PortalApp() {
@@ -84,8 +87,24 @@ export function PortalApp() {
   const [mcpListResult, setMcpListResult] = useState<McpListResult | null>(null);
   const [mcpCallResult, setMcpCallResult] = useState<McpCallResult | null>(null);
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  const chromeRef = useRef<HTMLDivElement>(null);
   const liveIdsRef = useRef(liveIds);
   liveIdsRef.current = liveIds;
+
+  // Measure sticky top chrome height dynamically so desktop sidebars never clip or overhang.
+  useEffect(() => {
+    const chromeEl = chromeRef.current;
+    const rootEl = rootRef.current;
+    if (!chromeEl || !rootEl || typeof ResizeObserver === "undefined") return;
+    const syncHeight = () => {
+      rootEl.style.setProperty("--portal-chrome-h", `${chromeEl.offsetHeight}px`);
+    };
+    syncHeight();
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(chromeEl);
+    return () => observer.disconnect();
+  }, []);
 
   // Apply light/dark classes and listen for OS theme changes when in system mode.
   useEffect(() => {
@@ -265,9 +284,16 @@ export function PortalApp() {
 
   function handleChangeCustomToken(value: string) {
     setCustomToken(value);
-    const nextMode: AuthMode = value.trim() ? "custom" : "unauth";
+    const hasDev = Boolean(devDemo?.tokens);
+    const nextMode: AuthMode = hasDev ? "custom" : value.trim() ? "custom" : "unauth";
     setAuthMode(nextMode);
     setMcpListResult(null);
+    if (!value.trim()) {
+      setIdentity({
+        state: "idle",
+        summary: hasDev ? "Enter a Bearer token" : "Unauthenticated",
+      });
+    }
   }
 
   function handleCookieSessionChange(signedIn: boolean) {
@@ -419,15 +445,16 @@ export function PortalApp() {
         error?: { code?: number };
       };
       const ok = res.status === 200 && !data.error;
-      let outputText = JSON.stringify(data, null, 2);
+      const envelopeText = JSON.stringify(data, null, 2);
+      let outputText = envelopeText;
       const textContent = data.result?.content?.[0]?.text;
       if (ok && typeof textContent === "string") {
         try {
           const parsedToolOut = JSON.parse(textContent) as unknown;
           setLiveIds((prev) => harvestIds(parsedToolOut, prev));
-          outputText = JSON.stringify({ toolResult: parsedToolOut, jsonrpc: data }, null, 2);
+          outputText = JSON.stringify(parsedToolOut, null, 2);
         } catch {
-          // Non-JSON tool result text
+          outputText = textContent;
         }
       }
       setMcpCallResult({
@@ -437,6 +464,7 @@ export function PortalApp() {
         toolName: mcpTool,
         errorCode: data.error?.code,
         outputText,
+        envelopeText: ok && outputText !== envelopeText ? envelopeText : undefined,
       });
     } catch (err) {
       setMcpCallResult({
@@ -486,100 +514,105 @@ export function PortalApp() {
   ];
 
   return (
-    <div className="min-h-dvh bg-background text-foreground">
-      {/* Sticky Top Header */}
-      <header className="sticky top-0 z-40 border-b border-border bg-background">
-        <div className="mx-auto flex min-h-14 max-w-[1600px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-1.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            {view === "api" && (
+    <div ref={rootRef} className="min-h-dvh bg-background text-foreground">
+      {/* Unified desktop sticky top chrome; on mobile only the compact header stays sticky */}
+      <div ref={chromeRef} className="bg-background lg:sticky lg:top-0 lg:z-40">
+        <header className="sticky top-0 z-40 border-b border-border bg-background lg:static">
+          <div className="mx-auto flex min-h-11 max-w-[1600px] flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-1 sm:px-4 lg:min-h-12">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {view === "api" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="lg:hidden"
+                  aria-label="Open endpoints menu"
+                  onClick={() => setDrawerOpen(true)}
+                >
+                  <MenuIcon className="size-3.5" aria-hidden="true" />
+                  <span>Endpoints</span>
+                </Button>
+              )}
+
+              <div className="flex items-center gap-2">
+                <Mark className="size-6 sm:size-7" />
+                <span className="text-sm font-semibold tracking-tight text-foreground">
+                  Thermite
+                </span>
+                <span className="hidden border-l border-border pl-2 text-xs text-quiet sm:inline">
+                  API &amp; MCP Portal
+                </span>
+                {catalog && (
+                  <span className="hidden font-mono text-[11px] text-quiet md:inline">
+                    v{catalog.version}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="portal-header-tabs order-3 w-full border-t border-border md:order-2 md:w-auto md:border-t-0">
+              <Tabs
+                label="Portal sections"
+                tabs={viewTabs}
+                chosen={view}
+                onChoose={(id) => setView(id as PortalView)}
+              />
+            </div>
+
+            <div className="order-2 flex items-center gap-1.5 md:order-3">
+              <a
+                href={apiUrl("/v1/openapi.json")}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hidden h-7 items-center gap-1 rounded-md px-2 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground sm:inline-flex"
+              >
+                OpenAPI 3.1
+                <ExternalLinkIcon className="size-3 text-quiet" aria-hidden="true" />
+              </a>
+              <a
+                href={apiUrl("/v1/catalog.json")}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hidden h-7 items-center gap-1 rounded-md px-2 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground sm:inline-flex"
+              >
+                Catalog JSON
+                <ExternalLinkIcon className="size-3 text-quiet" aria-hidden="true" />
+              </a>
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 size="sm"
-                className="lg:hidden"
-                aria-label="Open endpoints menu"
-                onClick={() => setDrawerOpen(true)}
+                aria-label={theme.isDark ? "Switch to light theme" : "Switch to dark theme"}
+                onClick={toggleTheme}
               >
-                <MenuIcon className="size-4" aria-hidden="true" />
-                <span>Endpoints</span>
+                {theme.isDark ? (
+                  <>
+                    <SunIcon className="size-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">Light</span>
+                  </>
+                ) : (
+                  <>
+                    <MoonIcon className="size-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">Dark</span>
+                  </>
+                )}
               </Button>
-            )}
-
-            <div className="flex items-center gap-2">
-              <Mark className="size-7" />
-              <span className="text-sm font-semibold tracking-tight text-foreground">Thermite</span>
-              <span className="hidden border-l border-border pl-2 text-xs text-quiet sm:inline">
-                API &amp; MCP Portal
-              </span>
-              {catalog && (
-                <span className="hidden font-mono text-[11px] text-quiet md:inline">
-                  v{catalog.version}
-                </span>
-              )}
             </div>
           </div>
+        </header>
 
-          <div className="order-3 w-full border-t border-border md:order-2 md:w-auto md:border-t-0 [&>[role=tablist]]:border-b-0 [&>[role=tablist]]:gap-x-4 [&>[role=tablist]]:flex-nowrap [&>[role=tablist]]:overflow-x-auto [&_[role=tab]]:whitespace-nowrap [&_[role=tab]]:text-xs sm:[&_[role=tab]]:text-sm">
-            <Tabs
-              label="Portal sections"
-              tabs={viewTabs}
-              chosen={view}
-              onChoose={(id) => setView(id as PortalView)}
-            />
-          </div>
-
-          <div className="order-2 flex items-center gap-1.5 md:order-3">
-            <a
-              href={apiUrl("/v1/openapi.json")}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="hidden items-center gap-1 rounded-md px-2 py-1 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground sm:inline-flex"
-            >
-              OpenAPI 3.1
-              <ExternalLinkIcon className="size-3 text-quiet" aria-hidden="true" />
-            </a>
-            <a
-              href={apiUrl("/v1/catalog.json")}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="hidden items-center gap-1 rounded-md px-2 py-1 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground sm:inline-flex"
-            >
-              Catalog JSON
-              <ExternalLinkIcon className="size-3 text-quiet" aria-hidden="true" />
-            </a>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-label={theme.isDark ? "Switch to light theme" : "Switch to dark theme"}
-              onClick={toggleTheme}
-            >
-              {theme.isDark ? (
-                <>
-                  <SunIcon className="size-4" aria-hidden="true" />
-                  <span className="hidden sm:inline">Light</span>
-                </>
-              ) : (
-                <>
-                  <MoonIcon className="size-4" aria-hidden="true" />
-                  <span className="hidden sm:inline">Dark</span>
-                </>
-              )}
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      <AuthBar
-        devDemo={devDemo}
-        authMode={authMode}
-        customToken={customToken}
-        identity={identity}
-        onSelectAuthMode={handleSelectAuthMode}
-        onChangeCustomToken={handleChangeCustomToken}
-        onVerifyIdentity={() => void verifyIdentityWith(authMode, activeToken, internalRole)}
-        onCookieSessionChange={handleCookieSessionChange}
-      />
+        <AuthBar
+          devDemo={devDemo}
+          byProfile={catalog?.summary.byProfile}
+          authMode={authMode}
+          customToken={customToken}
+          identity={identity}
+          onSelectAuthMode={handleSelectAuthMode}
+          onChangeCustomToken={handleChangeCustomToken}
+          onVerifyIdentity={() => void verifyIdentityWith(authMode, activeToken, internalRole)}
+          onCookieSessionChange={handleCookieSessionChange}
+        />
+      </div>
 
       <main className="min-w-0">
         {loadError ? (
@@ -646,6 +679,31 @@ export function PortalApp() {
           />
         )}
       </main>
+
+      {/* Mobile spec links footer so OpenAPI 3.1 & Catalog JSON stay reachable on both tabs */}
+      <footer className="flex items-center justify-between border-t border-border bg-sidebar px-4 py-3 text-xs text-quiet sm:hidden">
+        <span>Machine specs</span>
+        <div className="flex items-center gap-3">
+          <a
+            href={apiUrl("/v1/openapi.json")}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-medium text-soft hover:text-foreground"
+          >
+            OpenAPI 3.1
+            <ExternalLinkIcon className="size-3" aria-hidden="true" />
+          </a>
+          <a
+            href={apiUrl("/v1/catalog.json")}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-medium text-soft hover:text-foreground"
+          >
+            Catalog JSON
+            <ExternalLinkIcon className="size-3" aria-hidden="true" />
+          </a>
+        </div>
+      </footer>
     </div>
   );
 }

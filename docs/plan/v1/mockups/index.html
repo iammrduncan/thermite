@@ -164,7 +164,7 @@ a { color: inherit; text-decoration: none; }
   background: var(--chrome-bg);
   border-bottom: 1px solid var(--chrome-border);
   color: var(--chrome-text);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 .review-brand {
   display: inline-flex;
@@ -174,6 +174,7 @@ a { color: inherit; text-decoration: none; }
   font-size: 12.5px;
   letter-spacing: -0.01em;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .review-sub {
   font-size: 10.5px;
@@ -199,12 +200,12 @@ a { color: inherit; text-decoration: none; }
   align-items: center;
   gap: 4px;
   height: 28px;
-  padding: 0 7px;
+  padding: 0 6px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--chrome-quiet);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -229,8 +230,20 @@ a { color: inherit; text-decoration: none; }
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   max-width: 100%;
+}
+.review-ks-sub {
+  align-items: center;
+}
+.review-ks-sub:not(.visible) { display: none !important; }
+@media (max-width: 1400px) {
+  .review-sub,
+  .review-brand-suffix { display: none; }
+  .review-bar { gap: 4px; padding: 5px 8px; }
+  .review-tab { padding: 0 5px; font-size: 11.5px; gap: 3px; }
+  .chrome-btn { padding: 0 7px; font-size: 11px; }
+  .seg-dark button { padding: 0 5px; font-size: 10.5px; }
 }
 .seg-dark {
   display: inline-flex;
@@ -296,7 +309,7 @@ a { color: inherit; text-decoration: none; }
   flex-direction: column;
   width: 100%;
   max-width: 1440px;
-  min-height: calc(100dvh - 72px);
+  min-height: calc(100dvh - 70px);
   background: var(--background);
   color: var(--foreground);
   border: 1px solid var(--border);
@@ -304,6 +317,11 @@ a { color: inherit; text-decoration: none; }
   box-shadow: var(--shadow-frame);
   overflow: hidden;
   transition: width 180ms ease;
+}
+@media (min-width: 961px) {
+  .device-frame.viewport-desktop {
+    height: calc(100dvh - 70px);
+  }
 }
 .device-frame.viewport-tablet {
   width: 820px;
@@ -493,11 +511,11 @@ a { color: inherit; text-decoration: none; }
 /* Mobile / Tablet Topbar + Drawer behavior */
 .mobile-bar {
   display: none;
-  height: 52px;
+  height: 46px;
   flex-shrink: 0;
   align-items: center;
-  gap: 10px;
-  padding: 0 12px;
+  gap: 8px;
+  padding: 0 10px;
   background: var(--sidebar);
   border-bottom: 1px solid var(--border);
 }
@@ -695,6 +713,65 @@ a { color: inherit; text-decoration: none; }
   font-size: 14px;
   transition: border-color 110ms ease;
 }
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23737373' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+}
+html[data-theme="dark"] .select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a3a3a3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+.secret-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.secret-input-wrap .input {
+  padding-right: 38px;
+}
+.secret-eye-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--quiet);
+  cursor: pointer;
+}
+.secret-eye-btn:hover { background: var(--muted); color: var(--foreground); }
+.secret-once-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--good-edge);
+  background: var(--good-tint);
+  font-size: 12.5px;
+}
+.secret-value-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--background);
+}
 .textarea {
   height: auto;
   padding: 9px 11px;
@@ -750,9 +827,11 @@ a { color: inherit; text-decoration: none; }
   padding: 0 10px;
   font-size: 12.5px;
   font-weight: 600;
+  color: var(--soft);
   cursor: pointer;
   white-space: nowrap;
 }
+.switch-btn:hover { background: var(--muted); color: var(--foreground); }
 .switch-track {
   width: 28px;
   height: 16px;
@@ -774,7 +853,7 @@ a { color: inherit; text-decoration: none; }
 }
 .switch-btn[aria-checked="true"] .switch-track { background: var(--good); }
 .switch-btn[aria-checked="true"] .switch-thumb { transform: translateX(12px); }
-.switch-btn[aria-checked="true"] { border-color: var(--good-edge); background: var(--good-tint); color: var(--good); }
+.switch-btn[aria-checked="true"] { color: var(--foreground); }
 
 .tabs-bar {
   display: flex;
@@ -1036,15 +1115,15 @@ a { color: inherit; text-decoration: none; }
    Screen 3: Run Workspace (Direction A Split Workbench & Direction B Stream)
    ========================================================================== */
 .run-topbar {
-  padding: 12px 18px 10px;
+  padding: 10px 18px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--background);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
 }
-.viewport-mobile .run-topbar { padding: 10px 12px; }
+.viewport-mobile .run-topbar { padding: 8px 12px; gap: 6px; }
 .run-head-line {
   display: flex;
   align-items: center;
@@ -1058,12 +1137,14 @@ a { color: inherit; text-decoration: none; }
   gap: 6px;
   flex-wrap: wrap;
 }
-.viewport-mobile .run-actions-cluster { margin-left: 0; width: 100%; }
+.viewport-mobile .run-actions-cluster { margin-left: 0; width: 100%; gap: 5px; }
+.viewport-mobile .run-actions-cluster .btn-sm { height: 26px; padding: 0 8px; font-size: 12px; }
+.viewport-mobile .run-actions-cluster .switch-btn { height: 26px; padding: 0 8px; font-size: 12px; gap: 6px; }
 .dir-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
   padding: 6px 18px;
   background: var(--sidebar);
@@ -1071,7 +1152,16 @@ a { color: inherit; text-decoration: none; }
   font-size: 12.5px;
   flex-shrink: 0;
 }
-.viewport-mobile .dir-bar { padding: 6px 12px; }
+.viewport-mobile .dir-bar { padding: 5px 12px; gap: 6px; }
+.hint-mobile { display: none; }
+.viewport-tablet .hint-desktop,
+.viewport-mobile .hint-desktop { display: none; }
+.viewport-tablet .hint-mobile,
+.viewport-mobile .hint-mobile { display: inline; }
+.lbl-short { display: none; }
+.viewport-mobile .lbl-long { display: none; }
+.viewport-mobile .lbl-short { display: inline; }
+.viewport-mobile .run-crumb { display: none; }
 
 /* Direction A: Split Workbench */
 .workbench-split {
@@ -1188,7 +1278,31 @@ a { color: inherit; text-decoration: none; }
 .data-table tbody tr { cursor: pointer; transition: background 90ms ease; }
 .data-table tbody tr:hover { background: var(--muted); }
 .data-table tbody tr.selected { background: var(--flame-tint); }
+.attempts-table { table-layout: fixed; width: 100%; }
+.attempts-table th, .attempts-table td { padding: 7px 8px; }
+.attempts-table .col-id { width: 44px; }
+.attempts-table .col-sum { width: auto; }
+.attempts-table .col-out { width: 104px; }
+.attempts-table .col-del { width: 84px; text-align: right; }
+.attempts-table .col-lane { width: 64px; text-align: right; }
+.viewport-mobile .attempts-table th,
+.viewport-mobile .attempts-table td { padding: 7px 5px; font-size: 12px; }
+.viewport-mobile .attempts-table .col-id { width: 34px; }
+.viewport-mobile .attempts-table .col-out { width: 92px; }
+.viewport-mobile .attempts-table .col-del { width: 68px; }
+.viewport-mobile .attempts-table .chip { height: 20px; padding: 0 6px; font-size: 11px; }
 .viewport-mobile .col-hide-sm { display: none; }
+.col-nowrap { white-space: nowrap; }
+@media (min-width: 961px) and (max-width: 1380px) {
+  .beside-pane:not(.user-resized) { width: 356px !important; }
+  .beside-head { padding: 0 10px; }
+  .beside-head .tabs-bar { gap: 11px !important; }
+  .beside-head .tab-btn { font-size: 12.5px; }
+  .attempts-table th, .attempts-table td { padding: 7px 6px; }
+  .attempts-table .col-out { width: 100px; }
+  .attempts-table .col-del { width: 78px; }
+  .attempts-table .col-lane { width: 58px; }
+}
 
 /* Trace Steps (fxbot style) */
 .trace-list { display: flex; flex-direction: column; gap: 6px; }
@@ -1527,8 +1641,12 @@ a { color: inherit; text-decoration: none; }
   background: var(--code-bg);
   font-family: var(--font-mono);
   font-size: 12px;
-  word-break: break-all;
-  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: normal;
+  overflow-wrap: break-word;
+  overflow-x: auto;
+  max-width: 100%;
+  line-height: 1.55;
 }
 
 /* ==========================================================================
@@ -1588,10 +1706,26 @@ a { color: inherit; text-decoration: none; }
 .viewport-mobile .settings-rail,
 .viewport-tablet .settings-rail {
   flex-direction: row;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
+  gap: 4px;
   padding-bottom: 2px;
 }
+.viewport-mobile .settings-rail button,
+.viewport-tablet .settings-rail button {
+  height: 32px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  gap: 6px;
+}
+.mobile-scroll-cue {
+  display: none;
+  font-size: 11.5px;
+  color: var(--quiet);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.viewport-mobile .mobile-scroll-cue { display: block; }
 .settings-rail::-webkit-scrollbar { display: none; }
 .settings-rail button {
   display: inline-flex;
@@ -1683,8 +1817,14 @@ a { color: inherit; text-decoration: none; }
 
 /* Native viewport media queries (mirror simulated 820px / 390px modes when opened directly on tablet/mobile) */
 @media (max-width: 960px) {
+  .review-bar { flex-wrap: wrap; padding: 6px 8px; gap: 5px; }
+  .review-vp-group { display: none; }
+  .review-controls { margin-left: auto; }
+  .review-screens { order: 3; flex: 1 0 100%; padding-top: 2px; border-top: 1px solid var(--chrome-border); }
   .preview-stage { padding: 8px; }
   .resize-gutter { display: none; }
+  .hint-desktop { display: none; }
+  .hint-mobile { display: inline; }
   .beside-pane {
     position: absolute;
     inset: 0;
@@ -1700,18 +1840,25 @@ a { color: inherit; text-decoration: none; }
   .sticky-aside { position: static; }
   .settings-rail {
     flex-direction: row;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex-wrap: wrap;
+    gap: 4px;
     padding-bottom: 2px;
+  }
+  .settings-rail button {
+    height: 32px;
+    padding: 0 9px;
+    font-size: 12.5px;
+    gap: 6px;
   }
 }
 
 @media (max-width: 600px) {
   .preview-stage { padding: 4px; }
-  .review-bar { padding: 6px 10px; gap: 6px; }
-  .review-controls { gap: 4px; width: 100%; }
+  .review-bar { padding: 5px 8px; gap: 5px; }
+  .review-brand > span:not(.mark) { display: none; }
+  .review-controls { gap: 4px; }
   .seg-dark button { padding: 0 6px; font-size: 11px; }
-  .chrome-btn { padding: 0 7px; font-size: 11.5px; }
+  .chrome-btn { padding: 0 7px; font-size: 11px; height: 26px; }
   .page-pad { padding: 14px 12px 30px; gap: 16px; }
   .onboarding-wrap { padding: 16px 12px 28px; }
   .onboard-card { padding: 18px 14px; border-radius: 14px; }
@@ -1720,18 +1867,31 @@ a { color: inherit; text-decoration: none; }
   .radio-cards { grid-template-columns: repeat(2, 1fr); }
   .run-row-card { flex-direction: column; align-items: stretch; gap: 10px; }
   .run-row-viz { justify-content: space-between; }
-  .run-topbar { padding: 10px 12px; }
-  .run-actions-cluster { margin-left: 0; width: 100%; }
-  .dir-bar { padding: 6px 12px; }
+  .run-topbar { padding: 8px 12px; gap: 6px; }
+  .run-crumb { display: none; }
+  .run-actions-cluster { margin-left: 0; width: 100%; gap: 5px; }
+  .run-actions-cluster .btn-sm { height: 26px; padding: 0 8px; font-size: 12px; }
+  .run-actions-cluster .switch-btn { height: 26px; padding: 0 8px; font-size: 12px; gap: 6px; }
+  .lbl-long { display: none; }
+  .lbl-short { display: inline; }
+  .dir-bar { padding: 5px 12px; gap: 6px; }
   .workbench-canvas, .stream-scroll { padding: 12px; }
+  .attempts-table th, .attempts-table td { padding: 7px 5px; font-size: 12px; }
+  .attempts-table .col-id { width: 34px; }
+  .attempts-table .col-out { width: 92px; }
+  .attempts-table .col-del { width: 68px; }
+  .attempts-table .chip { height: 20px; padding: 0 6px; font-size: 11px; }
   .col-hide-sm { display: none; }
+  .mobile-scroll-cue { display: block; }
   .steer-rail-inner { flex-wrap: wrap; }
   .seg button { padding: 0 8px; font-size: 11.5px; }
   .beside-head { padding: 0 10px; gap: 6px; }
   .beside-head .tabs-bar { gap: 11px; }
   .beside-head .tab-btn { font-size: 12.5px; }
-  .modal-scrim { padding: 0; align-items: flex-end; }
-  .modal-box { max-width: 100%; max-height: 92%; border-radius: 16px 16px 0 0; padding: 18px 16px; }
+  .modal-scrim { position: fixed; inset: 0; padding: 0; align-items: flex-end; z-index: 80; }
+  .modal-box { max-width: 100%; max-height: 90dvh; border-radius: 16px 16px 0 0; padding: 18px 16px; }
+  .drawer-scrim { position: fixed; inset: 0; z-index: 78; }
+  .toast { position: fixed; bottom: 12px; right: 12px; left: 12px; max-width: none; z-index: 90; }
   .input, .select, .textarea { font-size: 16px; }
 }
 
@@ -1760,19 +1920,18 @@ a { color: inherit; text-decoration: none; }
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
-  height: calc(100dvh - 76px);
-  min-height: 620px;
+  min-height: 0;
   overflow: hidden;
   background: var(--background);
   position: relative;
 }
 .exp-topbar {
-  padding: 10px 16px 0;
+  padding: 8px 14px 0;
   border-bottom: 1px solid var(--border);
   background: var(--background);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 .exp-top-row {
@@ -1842,12 +2001,12 @@ a { color: inherit; text-decoration: none; }
 
 /* Query / Filter Bar */
 .exp-query-band {
-  padding: 8px 16px;
+  padding: 6px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--sidebar);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 .exp-search-box {
@@ -1950,28 +2109,50 @@ a { color: inherit; text-decoration: none; }
 }
 .exp-hint-pill:hover { border-color: var(--flame); color: var(--flame); }
 
-/* Filtered Telemetry Ribbon + Stacked Timeline Histogram */
+/* Filtered Telemetry Ribbon (4-Stat Flat Hairline Strip) + Stacked Timeline Histogram */
 .exp-viz-band {
-  padding: 10px 16px 10px;
+  padding: 8px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--background);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   flex-shrink: 0;
 }
-.exp-kpi-ribbon {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+.exp-viz-mobile-toggle {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-}
-.exp-kpi {
-  padding: 7px 10px;
-  border-radius: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--sidebar);
-  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+  cursor: pointer;
 }
+.exp-viz-collapsible {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.exp-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--sidebar);
+  overflow: hidden;
+}
+.exp-kpi {
+  padding: 6px 10px;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+}
+.exp-kpi:first-child { border-left: 0; }
 .exp-kpi-lbl {
   font-size: 11px;
   color: var(--quiet);
@@ -1981,7 +2162,7 @@ a { color: inherit; text-decoration: none; }
   text-overflow: ellipsis;
 }
 .exp-kpi-val {
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.015em;
@@ -2003,7 +2184,7 @@ a { color: inherit; text-decoration: none; }
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--card);
-  padding: 8px 10px 6px;
+  padding: 6px 10px 5px;
 }
 .exp-hist-head {
   display: flex;
@@ -2035,7 +2216,7 @@ a { color: inherit; text-decoration: none; }
   display: inline-block;
   flex-shrink: 0;
 }
-.exp-hist-svg { display: block; width: 100%; height: 68px; }
+.exp-hist-svg { display: block; width: 100%; height: 54px; }
 .exp-hist-axes {
   display: flex;
   justify-content: space-between;
@@ -2074,8 +2255,8 @@ a { color: inherit; text-decoration: none; }
   position: relative;
 }
 .exp-facet-rail {
-  width: 224px;
-  flex: 0 0 224px;
+  width: 200px;
+  flex: 0 0 200px;
   border-right: 1px solid var(--border);
   background: var(--sidebar);
   display: flex;
@@ -2213,16 +2394,10 @@ a { color: inherit; text-decoration: none; }
   min-width: 0;
 }
 .exp-row:hover { background: var(--muted); }
-.exp-row.selected { background: var(--flame-tint); }
-.exp-sev-bar {
-  width: 3px;
-  flex-shrink: 0;
+.exp-row.selected {
+  background: var(--flame-tint);
+  box-shadow: inset 2px 0 0 var(--flame);
 }
-.exp-sev-good { background: var(--good); }
-.exp-sev-working { background: var(--working); }
-.exp-sev-needs { background: var(--needs); }
-.exp-sev-wrong { background: var(--wrong); }
-.exp-sev-idle { background: var(--idle-bar); }
 .exp-row-inner {
   flex: 1 1 auto;
   min-width: 0;
@@ -2263,7 +2438,10 @@ a { color: inherit; text-decoration: none; }
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--soft);
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .exp-summary {
@@ -2325,7 +2503,7 @@ a { color: inherit; text-decoration: none; }
 }
 .exp-sql-editor {
   width: 100%;
-  min-height: 92px;
+  min-height: 124px;
   padding: 10px 12px;
   border-radius: 8px;
   border: 1px solid var(--input);
@@ -2336,6 +2514,22 @@ a { color: inherit; text-decoration: none; }
   line-height: 1.5;
   resize: vertical;
 }
+.hairline-stats-3,
+.hairline-stats-2 {
+  display: grid;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.hairline-stats-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.hairline-stats-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.hairline-stat {
+  padding: 7px 8px;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+}
+.hairline-stats-3 .hairline-stat:first-child,
+.hairline-stats-2 .hairline-stat:nth-child(odd) { border-left: 0; padding-left: 0; }
+.hairline-stats-2 .hairline-stat:nth-child(n+3) { border-top: 1px solid var(--border); }
 .exp-sql-table-wrap {
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -2465,14 +2659,19 @@ a { color: inherit; text-decoration: none; }
 .viewport-mobile .exp-workbench {
   position: static;
 }
-.viewport-tablet .exp-kpi-ribbon { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.viewport-mobile .exp-kpi-ribbon { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.viewport-tablet .exp-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.viewport-tablet .exp-kpi:nth-child(odd) { border-left: 0; }
+.viewport-tablet .exp-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
+.viewport-mobile .exp-viz-mobile-toggle { display: flex; }
+.viewport-mobile .exp-viz-collapsible.mobile-collapsed { display: none; }
+.viewport-mobile .exp-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .viewport-mobile .exp-kpi { padding: 5px 8px; }
-.viewport-mobile .exp-kpi-val { font-size: 14px; }
-.viewport-mobile .exp-kpi:last-child { grid-column: span 2; }
+.viewport-mobile .exp-kpi:nth-child(odd) { border-left: 0; }
+.viewport-mobile .exp-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
+.viewport-mobile .exp-kpi-val { font-size: 13.5px; }
 .viewport-mobile .exp-topbar { padding: 8px 10px 0; gap: 6px; }
 .viewport-mobile .exp-query-band,
-.viewport-mobile .exp-viz-band { padding: 7px 10px; gap: 6px; }
+.viewport-mobile .exp-viz-band { padding: 6px 10px; gap: 6px; }
 .viewport-mobile .exp-quick-hints { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
 .viewport-mobile .exp-quick-hints::-webkit-scrollbar { display: none; }
 .viewport-mobile .exp-controls-cluster { margin-left: 0; width: 100%; }
@@ -2482,7 +2681,7 @@ a { color: inherit; text-decoration: none; }
 .viewport-mobile .exp-row-detail { padding-left: 0; }
 .viewport-mobile .exp-search-input { font-size: 16px; }
 .viewport-mobile .exp-sql-editor { font-size: 14px; }
-.viewport-mobile .exp-hist-svg { height: 56px; }
+.viewport-mobile .exp-hist-svg { height: 50px; }
 
 .viewport-tablet .exp-facet-rail,
 .viewport-mobile .exp-facet-rail {
@@ -2505,10 +2704,15 @@ a { color: inherit; text-decoration: none; }
 .viewport-tablet #expBeside,
 .viewport-mobile #expBeside { z-index: 33; }
 
+@media (min-width: 961px) and (max-width: 1380px) {
+  #expBeside:not(.user-resized) { width: 356px !important; }
+}
 @media (max-width: 960px) {
   .exp-shell { height: auto; min-height: 0; flex: 1 1 auto; }
   .exp-workbench { position: static; }
-  .exp-kpi-ribbon { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .exp-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .exp-kpi:nth-child(odd) { border-left: 0; }
+  .exp-kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
   .exp-facet-rail {
     display: flex;
     position: absolute;
@@ -2527,12 +2731,13 @@ a { color: inherit; text-decoration: none; }
   #expBeside.mobile-open { position: fixed; inset: 0; z-index: 74; }
 }
 @media (max-width: 600px) {
-  .exp-kpi-ribbon { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+  .exp-viz-mobile-toggle { display: flex; }
+  .exp-viz-collapsible.mobile-collapsed { display: none; }
+  .exp-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .exp-kpi { padding: 5px 8px; }
-  .exp-kpi-val { font-size: 14px; }
-  .exp-kpi:last-child { grid-column: span 2; }
+  .exp-kpi-val { font-size: 13.5px; }
   .exp-topbar { padding: 8px 10px 0; gap: 6px; }
-  .exp-query-band, .exp-viz-band { padding: 7px 10px; gap: 6px; }
+  .exp-query-band, .exp-viz-band { padding: 6px 10px; gap: 6px; }
   .exp-quick-hints { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .exp-quick-hints > span { white-space: nowrap; flex-shrink: 0; }
   .exp-quick-hints::-webkit-scrollbar { display: none; }
@@ -2543,7 +2748,7 @@ a { color: inherit; text-decoration: none; }
   .exp-row-detail { padding-left: 0; }
   .exp-search-input { font-size: 16px; }
   .exp-sql-editor { font-size: 14px; }
-  .exp-hist-svg { height: 56px; }
+  .exp-hist-svg { height: 50px; }
 }
 </style>
 </head>
@@ -2569,7 +2774,7 @@ a { color: inherit; text-decoration: none; }
         <path d="M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z" fill="#df482e"/>
       </svg>
     </span>
-    <span>Thermite v1 Mockups</span>
+    <span>Thermite v1<span class="review-brand-suffix"> Mockups</span></span>
     <span class="review-sub">Magnesium</span>
   </div>
 
@@ -2584,7 +2789,11 @@ a { color: inherit; text-decoration: none; }
   </nav>
 
   <div class="review-controls">
-    <div class="seg-dark" role="group" aria-label="Viewport size">
+    <div id="reviewKsSub" class="seg-dark review-ks-sub" role="group" aria-label="Screen 6 route">
+      <button type="button" data-ks-view="knowledge" aria-pressed="true">Knowledge</button>
+      <button type="button" data-ks-view="setup" aria-pressed="false">Setup</button>
+    </div>
+    <div class="seg-dark review-vp-group" role="group" aria-label="Viewport size">
       <button type="button" data-vp="desktop" aria-pressed="true">1440px</button>
       <button type="button" data-vp="tablet" aria-pressed="false">820px</button>
       <button type="button" data-vp="mobile" aria-pressed="false">390px</button>
@@ -2595,7 +2804,7 @@ a { color: inherit; text-decoration: none; }
     </button>
     <a class="chrome-btn chrome-link" href="../site/index.html">
       <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
-      <span>Visual Explainer</span>
+      <span>Explainer</span>
     </a>
   </div>
 </header>
@@ -2676,7 +2885,9 @@ a { color: inherit; text-decoration: none; }
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
     externalLink: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
     arrowUpDown: '<path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/>',
-    terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>'
+    terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+    eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>'
   };
   const ico = (name, cls = 'icon') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
   const markHtml = () => `<span class="mark" aria-hidden="true"><svg viewBox="0 0 64 64" width="24" height="24"><path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="#111315" stroke-width="3" stroke-linejoin="round"/><path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/><path d="M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z" fill="#fff6da"/><ellipse cx="20.4" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/><ellipse cx="43.6" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/><ellipse cx="25" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/><circle cx="23.63" cy="39.26" r="1.05" fill="#fdfdfd"/><ellipse cx="39" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/><circle cx="37.63" cy="39.26" r="1.05" fill="#fdfdfd"/><path d="M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z" fill="#642d24" stroke="#111315" stroke-width="1.4" stroke-linejoin="round"/><path d="M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z" fill="#df482e"/></svg></span>`;
@@ -2684,18 +2895,68 @@ a { color: inherit; text-decoration: none; }
   /* ========================================================================
      Prototype State (100% Generic Public-Safe Data)
      ======================================================================== */
+  const CAMPAIGNS = {
+    'llama-prefill-cuda': {
+      id: 'llama-prefill-cuda',
+      run: 'run-04',
+      mode: 'Hill climb',
+      deviceBadge: 'linux-gpu-01 > RTX 4090',
+      gitMode: 'push',
+      branch: 'thermite/llama-prefill-cuda',
+      lastCommit: '9d4e2a1 (Champion #6)',
+      headlineMetric: '1,482 tok/s',
+      headlineDelta: '+18.4% over 1,252 baseline',
+      headlineSub: 'Champion #6 · 43 attempts',
+      shortDelta: '+18.4%',
+      metricTitle: 'Prefill throughput vs. baseline (tok/s, higher is better)'
+    },
+    'mlx-quant-bench': {
+      id: 'mlx-quant-bench',
+      run: 'run-02',
+      mode: 'Goal',
+      deviceBadge: 'mac-studio-m4 > Apple M4 Max',
+      gitMode: 'pr',
+      branch: 'thermite/mlx-quant-bench',
+      lastCommit: 'PR #19 (Champion #4)',
+      headlineMetric: '86.8 tok/s',
+      headlineDelta: '+17.0% · 4 / 5 goals met',
+      headlineSub: 'Champion #4 · 20 attempts',
+      shortDelta: '4/5',
+      metricTitle: '4-bit Metal decode throughput vs. baseline (tok/s, higher is better)'
+    },
+    'matmul-cpu': {
+      id: 'matmul-cpu',
+      run: 'run-01',
+      mode: 'Hill climb',
+      deviceBadge: 'local-workstation > 16-core CPU',
+      gitMode: 'push',
+      branch: 'thermite/matmul-cpu',
+      lastCommit: '5e2a81c (Champion #3)',
+      headlineMetric: '25.9 GFLOP/s',
+      headlineDelta: '+41.2% over 18.4 baseline',
+      headlineSub: 'Champion #3 · 12 attempts',
+      shortDelta: '+41.2%',
+      metricTitle: 'CPU matrix multiply throughput vs. baseline (GFLOP/s, higher is better)'
+    }
+  };
+
   const state = {
     screen: 'run',
     viewport: 'desktop',
     theme: 'light',
     drawerOpen: false,
+    activeCampaign: 'llama-prefill-cuda',
 
     // Screen 1: Onboarding
     onboardStep: 1,
     accountUser: '',
+    accountPass: '',
+    accountPassVisible: false,
     providerSearch: '',
     selectedProvider: 'vllm',
     providerUrl: 'http://198.51.100.24:8000/v1',
+    providerApiKey: '',
+    providerKeyVisible: false,
     providerTested: false,
     providerTesting: false,
     selectedModel: 'qwen3-coder-32b',
@@ -2748,6 +3009,7 @@ a { color: inherit; text-decoration: none; }
     gitPopoverOpen: false,
     inspectorTab: 'trace', // 'trace' | 'diff' | 'steer'
     inspectorWidth: 416,
+    runInspUserResized: false,
     mobileInspectorOpen: false,
     traceFilter: 'all',
     selectedAttemptId: 42,
@@ -2775,6 +3037,8 @@ a { color: inherit; text-decoration: none; }
     campDevice: 'cuda',
     campGitMode: 'pr',
     campBranch: 'thermite/llama-prefill-cuda',
+    campEditablePaths: '**',
+    campTopic: 'Keeping p99 latency low under high thread contention: compare jemalloc, mimalloc, and snmalloc thread-local caching.',
     campLive: false,
     campAdvOpen: false,
     dryRunState: 'idle', // 'idle' | 'running' | 'done'
@@ -2837,11 +3101,13 @@ a { color: inherit; text-decoration: none; }
     kbExcludeTranscripts: true,
     kbSelectedTree: 'all',
     kbSelectedItem: 'kb-1',
+    kbFocusMode: 'item', // 'tree' | 'item'
     setupTab: 'providers', // 'providers' | 'policy' | 'plugins'
     policyTokens: [
       { name: 'ci-orchestrator', profile: 'autonomous_delegate', created: '3d ago', lastUsed: '9m ago' },
       { name: 'metrics-readonly', profile: 'viewer', created: '12d ago', lastUsed: '1h ago' }
     ],
+    mintedToken: null, // { name, profile, masked }
     newTokenProfile: 'autonomous_delegate',
     newTokenName: '',
     plugins: [
@@ -2865,7 +3131,9 @@ a { color: inherit; text-decoration: none; }
     expChips: [], // [{ key, value, exclude }]
     expQuery: '',
     expFacetsOpen: true,
+    expFacetsUserSet: false,
     expMobileFacetsOpen: false,
+    expMobileVizOpen: false,
     expFacetCollapsed: {},
     expDensity: 'compact', // 'compact' | 'detailed'
     expSortBy: 'time', // 'time' | 'delta' | 'tokens' | 'duration'
@@ -2873,6 +3141,7 @@ a { color: inherit; text-decoration: none; }
     expSelectedId: 'ev-46',
     expInspTab: 'fields', // 'fields' | 'metrics' | 'json' | 'context'
     expInspWidth: 396,
+    expInspUserResized: false,
     expMobileInspOpen: false,
     expLiveTail: false,
     expLiveCount: 0,
@@ -4058,6 +4327,11 @@ LIMIT 50;`
      ======================================================================== */
   let toastTimer = null;
   let toastUndoCb = null;
+  function clearToast() {
+    clearTimeout(toastTimer);
+    toastUndoCb = null;
+    document.getElementById('toast')?.classList.remove('show');
+  }
   function showToast(msg, undoCb = null) {
     const el = document.getElementById('toast');
     const txt = document.getElementById('toastText');
@@ -4223,7 +4497,7 @@ LIMIT 50;`
           <div class="nav-group-sep"></div>
 
           <div class="nav-row">
-            <button type="button" class="nav-line ${activeNav === 'run' || activeNav === 'new-campaign' ? 'active' : ''}" data-go-screen="run">
+            <button type="button" class="nav-line ${activeNav === 'new-campaign' ? 'active' : ''}" data-go-screen="run">
               ${ico('flask')} <span class="truncate">Campaigns</span>
             </button>
             <button type="button" class="nav-plus" title="New campaign" aria-label="New campaign" data-go-screen="new-campaign">
@@ -4232,21 +4506,21 @@ LIMIT 50;`
           </div>
           <ul class="nav-list">
             <li>
-              <button type="button" class="nav-item ${activeNav === 'run' ? 'active' : ''}" data-go-screen="run">
+              <button type="button" class="nav-item ${activeNav === 'run' && state.activeCampaign === 'llama-prefill-cuda' ? 'active' : ''}" data-pick-campaign="llama-prefill-cuda">
                 <span class="dot ${state.runPaused ? 'dot-idle' : 'dot-working'}"></span>
                 <span class="truncate">llama-prefill-cuda</span>
                 <span class="nav-delta text-good">+18.4%</span>
               </button>
             </li>
             <li>
-              <button type="button" class="nav-item" data-go-screen="run">
+              <button type="button" class="nav-item ${activeNav === 'run' && state.activeCampaign === 'mlx-quant-bench' ? 'active' : ''}" data-pick-campaign="mlx-quant-bench">
                 <span class="dot dot-needs"></span>
                 <span class="truncate">mlx-quant-bench</span>
                 <span class="nav-delta text-needs">4/5</span>
               </button>
             </li>
             <li>
-              <button type="button" class="nav-item" data-go-screen="run">
+              <button type="button" class="nav-item ${activeNav === 'run' && state.activeCampaign === 'matmul-cpu' ? 'active' : ''}" data-pick-campaign="matmul-cpu">
                 <span class="dot dot-good"></span>
                 <span class="truncate">matmul-cpu</span>
                 <span class="nav-delta text-good">+41.2%</span>
@@ -4274,8 +4548,8 @@ LIMIT 50;`
             ${ico('menu')}
           </button>
           ${markHtml()}
-          <strong class="truncate" style="font-size:14.5px;">${mobileTitle}</strong>
-          ${needsCount > 0 ? `<button type="button" class="count-badge" style="border:0;cursor:pointer;" data-go-screen="home">${needsCount}</button>` : ''}
+          <strong class="truncate" style="font-size:14.5px;letter-spacing:-0.015em;">Thermite</strong>
+          ${needsCount > 0 ? `<button type="button" class="count-badge" style="border:0;cursor:pointer;" data-go-screen="home" title="${needsCount} items need review">${needsCount}</button>` : ''}
         </div>
         ${mainHtml}
       </div>
@@ -4304,11 +4578,16 @@ LIMIT 50;`
         <div style="display:flex;flex-direction:column;gap:14px;max-width:420px;">
           <div>
             <label class="field-label" for="obUser">Username</label>
-            <input id="obUser" class="input" type="text" placeholder="Your username" value="${state.accountUser}" />
+            <input id="obUser" class="input" type="text" placeholder="Your username" value="${escHtml(state.accountUser)}" />
           </div>
           <div>
             <label class="field-label" for="obPass">Password</label>
-            <input id="obPass" class="input" type="password" placeholder="At least 12 characters" value="••••••••••••" />
+            <div class="secret-input-wrap">
+              <input id="obPass" class="input" type="${state.accountPassVisible ? 'text' : 'password'}" autocomplete="off" spellcheck="false" placeholder="At least 12 characters" value="${escHtml(state.accountPass)}" />
+              <button type="button" class="secret-eye-btn" id="toggleObPass" aria-label="${state.accountPassVisible ? 'Hide password' : 'Show password'}" title="${state.accountPassVisible ? 'Hide' : 'Show'}">
+                ${ico(state.accountPassVisible ? 'eyeOff' : 'eye', 'icon icon-sm')}
+              </button>
+            </div>
             <div class="field-hint">Local dev installs can bypass auth via <span class="mono">THERMITE_NO_AUTH_LOOPBACK=1</span>.</div>
           </div>
           <div style="display:flex;align-items:center;gap:10px;padding-top:4px;">
@@ -4326,7 +4605,7 @@ LIMIT 50;`
         </div>
 
         <div style="position:relative;margin-bottom:14px;">
-          <input id="obProvSearch" class="input" style="padding-left:34px;" placeholder="Search providers (vLLM, Anthropic, Ollama, OpenRouter...)" value="${state.providerSearch}" />
+          <input id="obProvSearch" class="input" style="padding-left:34px;" placeholder="Search providers (vLLM, Anthropic, Ollama, OpenRouter...)" value="${escHtml(state.providerSearch)}" />
           <span style="position:absolute;left:10px;top:10px;color:var(--quiet);">${ico('search')}</span>
         </div>
 
@@ -4347,28 +4626,33 @@ LIMIT 50;`
             </div>`;
         }).join('')}
 
-        <div class="card card-pad" style="background:var(--sidebar);margin-top:8px;">
+        <div style="border-top:1px solid var(--border);padding-top:16px;margin-top:14px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
             <strong>${activeProv.name}</strong>
-            <span class="chip ${state.providerTested ? 'chip-good' : 'chip-idle'}">${state.providerTested ? 'Connected · 142 ms TTFT' : activeProv.group}</span>
+            <span class="${state.providerTested ? 'chip chip-good' : 'text-quiet'}" style="${state.providerTested ? '' : 'font-size:12px;'}">${state.providerTested ? 'Connected · 142 ms TTFT' : activeProv.group}</span>
           </div>
           ${activeProv.kind === 'lan' ? `
             <div class="form-row-2" style="margin-bottom:10px;">
               <div>
                 <label class="field-label" for="provUrl">Server base URL (LAN HTTP)</label>
-                <input id="provUrl" class="input mono" style="font-size:12.5px;" value="${state.providerUrl}" placeholder="http://198.51.100.24:8000/v1" />
+                <input id="provUrl" class="input mono" style="font-size:12.5px;" value="${escHtml(state.providerUrl)}" placeholder="http://198.51.100.24:8000/v1" />
               </div>
               <div>
                 <label class="field-label" for="provKey">API key (optional)</label>
-                <input id="provKey" class="input" type="password" placeholder="Leave blank if keyless" />
+                <div class="secret-input-wrap">
+                  <input id="provKey" class="input" type="${state.providerKeyVisible ? 'text' : 'password'}" autocomplete="off" spellcheck="false" placeholder="Leave blank if keyless" value="${escHtml(state.providerApiKey)}" />
+                  <button type="button" class="secret-eye-btn" id="toggleProvKey" aria-label="${state.providerKeyVisible ? 'Hide API key' : 'Show API key'}" title="${state.providerKeyVisible ? 'Hide' : 'Show'}">
+                    ${ico(state.providerKeyVisible ? 'eyeOff' : 'eye', 'icon icon-sm')}
+                  </button>
+                </div>
               </div>
             </div>
           ` : `
             <div style="margin-bottom:10px;">
               <label class="field-label" for="provKey">${activeProv.kind === 'oauth' ? 'OAuth PKCE sign-in' : 'API key'}</label>
               ${activeProv.kind === 'oauth'
-                ? `<div style="display:flex;gap:8px;align-items:center;"><button type="button" class="btn btn-sm" id="obTestProv">Sign in with ${activeProv.name}</button><span class="text-quiet" style="font-size:12px;">Returns automatically to Control</span></div>`
-                : `<input id="provKey" class="input" type="password" placeholder="Paste your API key" value="••••••••••••" />`}
+                ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><button type="button" class="btn btn-sm" id="obTestProv">Sign in with ${activeProv.name}</button><span class="text-quiet" style="font-size:12px;">Returns automatically to Control</span></div>`
+                : `<div class="secret-input-wrap"><input id="provKey" class="input" type="${state.providerKeyVisible ? 'text' : 'password'}" autocomplete="off" spellcheck="false" placeholder="Paste your API key" value="${escHtml(state.providerApiKey)}" /><button type="button" class="secret-eye-btn" id="toggleProvKey" aria-label="${state.providerKeyVisible ? 'Hide API key' : 'Show API key'}" title="${state.providerKeyVisible ? 'Hide' : 'Show'}">${ico(state.providerKeyVisible ? 'eyeOff' : 'eye', 'icon icon-sm')}</button></div>`}
             </div>
           `}
 
@@ -4395,16 +4679,16 @@ LIMIT 50;`
         </div>
         <p class="text-soft" style="margin:0 0 14px;">Local runner <span class="mono">local-workstation &gt; 16-core CPU</span> enrolled automatically during install and passed <span class="mono">wall-tools</span> isolation self-test.</p>
 
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;border-radius:10px;border:1px solid var(--good-edge);background:var(--good-tint);font-size:12.5px;color:var(--good);font-weight:600;">
-          ${ico('check', 'icon icon-sm')}
-          <span>Ready: Owner account · ${activeProv.name} (${state.selectedModel}) · local-workstation (wall-tools verified)</span>
+        <div style="display:flex;align-items:flex-start;gap:8px;flex-wrap:nowrap;padding:9px 12px;border-radius:10px;border:1px solid var(--good-edge);background:var(--good-tint);font-size:12.5px;color:var(--good);font-weight:600;">
+          <span style="display:inline-flex;margin-top:2px;flex-shrink:0;">${ico('check', 'icon icon-sm')}</span>
+          <span style="min-width:0;">Ready: Owner account · ${activeProv.name} (${state.selectedModel}) · local-workstation (wall-tools verified)</span>
         </div>
 
         <div class="launch-cards">
           <div class="launch-card featured">
-            <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
               <strong style="font-size:15px;">60-second sample: matmul-cpu</strong>
-              <span class="chip chip-flame">Bundled</span>
+              <span class="text-flame" style="font-size:12px;font-weight:600;flex-shrink:0;">Bundled</span>
             </div>
             <p class="text-soft" style="margin:0;font-size:13px;">Zero repo clone or tarball upload. Baselines a C matrix multiply kernel on your local CPU, runs 1 libfx worker lane, and streams live results.</p>
             <div style="margin-top:auto;padding-top:6px;">
@@ -4413,9 +4697,9 @@ LIMIT 50;`
           </div>
 
           <div class="launch-card">
-            <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
               <strong style="font-size:15px;">Point at your own repo</strong>
-              <span class="chip chip-idle">10-line YAML</span>
+              <span class="text-quiet mono" style="font-size:11.5px;flex-shrink:0;">10-line YAML</span>
             </div>
             <p class="text-soft" style="margin:0;font-size:13px;">Create a Hill climb, Goal, or Research campaign in one sticky screen with live <span class="mono">thermite.yaml</span> preview, Dry Run check, and Git auto-sync.</p>
             <div style="margin-top:auto;padding-top:6px;">
@@ -4504,9 +4788,9 @@ LIMIT 50;`
                         <div class="text-soft" style="font-size:13px;">${n.why}</div>
                       </div>
                       <div class="need-actions">
-                        <button type="button" class="btn btn-sm" data-inspect-need="${n.id}">Inspect</button>
-                        <button type="button" class="btn btn-sm" data-resolve-need="${n.id}" data-act="reject">${n.secondaryLabel}</button>
-                        <button type="button" class="btn btn-main btn-sm" data-resolve-need="${n.id}" data-act="approve">${n.primaryLabel}</button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-inspect-need="${n.id}">Inspect</button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-resolve-need="${n.id}" data-act="reject">${n.secondaryLabel}</button>
+                        <button type="button" class="btn btn-sm" data-resolve-need="${n.id}" data-act="approve">${n.primaryLabel}</button>
                       </div>
                     </div>
                   </article>
@@ -4522,12 +4806,11 @@ LIMIT 50;`
               <span class="section-meta">Click any run to open the Run Workspace</span>
             </div>
             <div class="card" style="overflow:hidden;">
-              <div class="run-row-card" data-go-screen="run">
+              <div class="run-row-card" data-pick-campaign="llama-prefill-cuda">
                 <div class="run-row-main">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong class="text-flame" style="font-size:14.5px;">llama-prefill-cuda</strong>
-                    <span class="mono text-quiet" style="font-size:12px;">run-04</span>
-                    <span class="chip chip-idle">Hill climb</span>
+                    <strong style="font-size:14.5px;">llama-prefill-cuda</strong>
+                    <span class="mono text-quiet" style="font-size:12px;">run-04 · Hill climb</span>
                     <span class="chip ${state.runPaused ? 'chip-idle' : 'chip-working'}"><span class="dot ${state.runPaused ? 'dot-idle' : 'dot-working'}"></span>${state.runPaused ? 'Paused' : 'Running'}</span>
                   </div>
                   <div class="run-row-meta">
@@ -4547,12 +4830,11 @@ LIMIT 50;`
                 </div>
               </div>
 
-              <div class="run-row-card" data-go-screen="run">
+              <div class="run-row-card" data-pick-campaign="mlx-quant-bench">
                 <div class="run-row-main">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong class="text-flame" style="font-size:14.5px;">mlx-quant-bench</strong>
-                    <span class="mono text-quiet" style="font-size:12px;">run-02</span>
-                    <span class="chip chip-idle">Goal</span>
+                    <strong style="font-size:14.5px;">mlx-quant-bench</strong>
+                    <span class="mono text-quiet" style="font-size:12px;">run-02 · Goal</span>
                     <span class="chip chip-working"><span class="dot dot-working"></span>Running</span>
                   </div>
                   <div class="run-row-meta">
@@ -4578,12 +4860,11 @@ LIMIT 50;`
                 </div>
               </div>
 
-              <div class="run-row-card" data-go-screen="run">
+              <div class="run-row-card" data-pick-campaign="matmul-cpu">
                 <div class="run-row-main">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong class="text-flame" style="font-size:14.5px;">matmul-cpu</strong>
-                    <span class="mono text-quiet" style="font-size:12px;">run-01</span>
-                    <span class="chip chip-idle">Hill climb</span>
+                    <strong style="font-size:14.5px;">matmul-cpu</strong>
+                    <span class="mono text-quiet" style="font-size:12px;">run-01 · Hill climb</span>
                     <span class="chip chip-good"><span class="dot dot-good"></span>Sample active</span>
                   </div>
                   <div class="run-row-meta">
@@ -4775,6 +5056,7 @@ LIMIT 50;`
   }
 
   function renderRunWorkspace() {
+    const camp = CAMPAIGNS[state.activeCampaign] || CAMPAIGNS['llama-prefill-cuda'];
     const selAtt = ATTEMPTS.find(a => a.id === state.selectedAttemptId) || ATTEMPTS[1];
     const filteredFeed = ATTEMPTS.filter(a => {
       if (state.streamFilter === 'all') return true;
@@ -4785,25 +5067,27 @@ LIMIT 50;`
       return true;
     });
 
+    const headerSteerPrimary = state.runDir === 'A' && state.inspectorTab === 'trace';
+
     const headerHtml = `
       <div class="run-topbar">
         <div class="run-head-line">
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;">
-            <span class="text-quiet" style="font-size:13px;">Campaigns /</span>
-            <strong style="font-size:15.5px;letter-spacing:-0.015em;">llama-prefill-cuda</strong>
-            <span class="mono text-quiet" style="font-size:12.5px;">run-04</span>
+            <span class="text-quiet run-crumb" style="font-size:13px;">Campaigns /</span>
+            <strong style="font-size:15.5px;letter-spacing:-0.015em;">${camp.id}</strong>
+            <span class="mono text-quiet" style="font-size:12.5px;">${camp.run}</span>
             <span class="chip ${state.runPaused ? 'chip-idle' : 'chip-working'}">
               <span class="dot ${state.runPaused ? 'dot-idle' : 'dot-working'}"></span>
               ${state.runPaused ? 'Paused' : 'Running'}
             </span>
-            <span class="wall-badge">linux-gpu-01 &gt; RTX 4090</span>
+            <span class="wall-badge">${escHtml(camp.deviceBadge)}</span>
           </div>
 
           <div class="run-actions-cluster">
             <div class="popover-wrap">
               <button type="button" class="btn btn-sm" id="gitSyncBtn" aria-expanded="${state.gitPopoverOpen}">
                 ${ico('git', 'icon icon-sm')}
-                <span>git-sync: push</span>
+                <span>git-sync: ${camp.gitMode}</span>
                 <span class="dot dot-good"></span>
               </button>
               <div class="popover-card ${state.gitPopoverOpen ? 'open' : ''}">
@@ -4811,8 +5095,8 @@ LIMIT 50;`
                   <strong>Bundled git-sync plugin</strong>
                   <span class="chip chip-good">Synced</span>
                 </div>
-                <div class="text-soft">Mode: <strong class="mono">push</strong> (also supports <span class="mono">pr | tag | none</span>)</div>
-                <div class="text-quiet mono" style="font-size:11.5px;">Branch: thermite/llama-prefill-cuda<br/>Last commit: 9d4e2a1 (Champion #6)</div>
+                <div class="text-soft">Mode: <strong class="mono">${camp.gitMode}</strong> (also supports <span class="mono">pr | tag | none</span>)</div>
+                <div class="text-quiet mono" style="font-size:11.5px;">Branch: ${camp.branch}<br/>Last commit: ${camp.lastCommit}</div>
                 <div style="display:flex;gap:6px;padding-top:4px;">
                   <button type="button" class="btn btn-sm" id="gitPushNow">Push now</button>
                   <button type="button" class="btn btn-sm" id="gitPullCmd">Copy pull cmd</button>
@@ -4830,23 +5114,24 @@ LIMIT 50;`
               <span>${state.runPaused ? 'Resume' : 'Pause'}</span>
             </button>
 
-            <button type="button" class="btn btn-sm" id="openRunInExplorer" title="Open llama-prefill-cuda telemetry in Explorer">
+            <button type="button" class="btn btn-sm" id="openRunInExplorer" title="Open ${camp.id} telemetry in Explorer">
               ${ico('activity', 'icon icon-sm')}
-              <span>Open in Explorer</span>
+              <span class="lbl-long">Open in Explorer</span>
+              <span class="lbl-short">Explorer</span>
             </button>
 
             <button type="button" class="btn btn-sm" data-rejudge-att="${selAtt.id}">
               ${ico('refresh', 'icon icon-sm')}
-              <span>Rejudge</span>
+              <span>Rejudge #${selAtt.id}</span>
             </button>
 
-            <button type="button" class="btn btn-main btn-sm" id="focusSteerBtn">Steer</button>
+            ${state.runDir === 'A' ? `<button type="button" class="btn ${headerSteerPrimary ? 'btn-main' : ''} btn-sm" id="focusSteerBtn">Steer</button>` : ''}
           </div>
         </div>
 
         ${state.runLive ? `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 10px;border-radius:8px;background:var(--good-tint);border:1px solid var(--good-edge);font-size:12px;color:var(--good);">
-            <span style="display:flex;align-items:center;gap:6px;font-weight:600;min-width:0;flex-wrap:wrap;">${ico('radio', 'icon icon-sm')} <span>Broadcasting sanitized stream on <span class="mono">t.live.run-04.&gt;</span></span></span>
+            <span style="display:flex;align-items:center;gap:6px;font-weight:600;min-width:0;flex-wrap:wrap;">${ico('radio', 'icon icon-sm')} <span>Broadcasting sanitized stream on <span class="mono">t.live.${camp.run}.&gt;</span></span></span>
             <button type="button" class="btn btn-xs" id="copyLiveUrl" style="border-color:var(--good-edge);">Copy public live URL</button>
           </div>
         ` : ''}
@@ -4855,14 +5140,18 @@ LIMIT 50;`
       <!-- Layout Direction A / B Interactive Switcher -->
       <div class="dir-bar">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
-          <strong style="font-size:12px;color:var(--soft);">Run layout:</strong>
+          <strong class="lbl-long" style="font-size:12px;color:var(--soft);">Run layout:</strong>
           <div class="seg" role="group" aria-label="Run workspace layout direction">
-            <button type="button" data-run-dir="A" aria-pressed="${state.runDir === 'A'}">Dir A · Split Workbench</button>
-            <button type="button" data-run-dir="B" aria-pressed="${state.runDir === 'B'}">Dir B · Focused Stream</button>
+            <button type="button" data-run-dir="A" aria-pressed="${state.runDir === 'A'}"><span class="lbl-long">Dir A · Split Workbench</span><span class="lbl-short">Dir A · Split</span></button>
+            <button type="button" data-run-dir="B" aria-pressed="${state.runDir === 'B'}"><span class="lbl-long">Dir B · Focused Stream</span><span class="lbl-short">Dir B · Stream</span></button>
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
-          <span class="text-quiet" style="font-size:12px;">${state.runDir === 'A' ? 'Drag center divider to resize inspector' : 'Click any card to open slide-over inspector'}</span>
+          <span class="text-quiet" style="font-size:12px;">
+            ${state.runDir === 'A'
+              ? '<span class="hint-desktop">Drag center divider to resize inspector</span><span class="hint-mobile">Tap Inspector or any row for diff</span>'
+              : 'Click any card to open slide-over inspector'}
+          </span>
           ${state.runDir === 'A' ? `<button type="button" class="btn btn-xs mobile-inspector-btn" id="openMobileInspector">${ico('panelRight', 'icon icon-sm')} Inspector</button>` : ''}
         </div>
       </div>`;
@@ -4876,11 +5165,11 @@ LIMIT 50;`
             <section class="card card-pad" aria-label="Performance chart">
               <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
                 <div>
-                  <div style="font-size:12.5px;color:var(--quiet);font-weight:500;">Prefill throughput vs. baseline (tok/s, higher is better)</div>
+                  <div style="font-size:12.5px;color:var(--quiet);font-weight:500;">${camp.metricTitle}</div>
                   <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:2px;">
-                    <span class="tabular" style="font-size:22px;font-weight:600;letter-spacing:-0.02em;">1,482 tok/s</span>
-                    <span class="tabular text-good" style="font-size:14px;font-weight:600;">+18.4% over 1,252 baseline</span>
-                    <span class="text-quiet" style="font-size:12.5px;">Champion #6 · 43 attempts</span>
+                    <span class="tabular" style="font-size:22px;font-weight:600;letter-spacing:-0.02em;">${camp.headlineMetric}</span>
+                    <span class="tabular text-good" style="font-size:14px;font-weight:600;">${camp.headlineDelta}</span>
+                    <span class="text-quiet" style="font-size:12.5px;">${camp.headlineSub}</span>
                   </div>
                 </div>
                 <span class="text-quiet" style="font-size:12px;">Click a point to load diff</span>
@@ -4890,29 +5179,29 @@ LIMIT 50;`
 
             <!-- Champion Lineage & Recent Attempts -->
             <section class="card" style="overflow:hidden;" aria-label="Champion lineage and attempts">
-              <div style="padding:11px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div style="padding:11px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                 <strong style="font-size:14px;">Champion lineage &amp; recent attempts</strong>
                 <span class="text-quiet" style="font-size:12px;">Select row to inspect diff &amp; verdict</span>
               </div>
-              <div style="overflow-x:auto;">
-                <table class="data-table">
+              <div>
+                <table class="data-table attempts-table">
                   <thead>
                     <tr>
-                      <th style="width:48px;">#</th>
-                      <th>Change summary</th>
-                      <th style="width:118px;">Outcome</th>
-                      <th style="width:104px;text-align:right;">Delta</th>
-                      <th class="col-hide-sm" style="width:74px;text-align:right;">Lane</th>
+                      <th class="col-id">#</th>
+                      <th class="col-sum">Change summary</th>
+                      <th class="col-out">Outcome</th>
+                      <th class="col-del">Delta</th>
+                      <th class="col-lane col-hide-sm">Lane</th>
                     </tr>
                   </thead>
                   <tbody>
                     ${ATTEMPTS.map(a => `
                       <tr class="${a.id === state.selectedAttemptId ? 'selected' : ''}" data-select-attempt="${a.id}">
-                        <td class="mono tabular text-quiet">#${a.id}</td>
-                        <td style="font-weight:500;max-width:300px;" class="truncate">${a.title}</td>
-                        <td><span class="chip chip-${a.tone}">${a.outcomeLabel}</span></td>
-                        <td class="tabular" style="text-align:right;white-space:nowrap;font-weight:600;color:${a.deltaNum > 0 ? 'var(--good)' : (a.deltaNum < 0 ? 'var(--wrong)' : 'var(--quiet)')};">${a.delta}</td>
-                        <td class="col-hide-sm mono text-quiet" style="text-align:right;font-size:12px;">${a.lane}</td>
+                        <td class="col-id mono tabular text-quiet">#${a.id}</td>
+                        <td class="col-sum truncate" style="font-weight:500;" title="${escHtml(a.title)}">${a.title}</td>
+                        <td class="col-out"><span class="chip chip-${a.tone}">${a.outcomeLabel}</span></td>
+                        <td class="col-del tabular" style="white-space:nowrap;font-weight:600;color:${a.deltaNum > 0 ? 'var(--good)' : (a.deltaNum < 0 ? 'var(--wrong)' : 'var(--quiet)')};">${a.delta}</td>
+                        <td class="col-lane col-hide-sm mono text-quiet" style="font-size:12px;">${a.lane}</td>
                       </tr>
                     `).join('')}
                   </tbody>
@@ -4936,7 +5225,7 @@ LIMIT 50;`
           <div class="resize-gutter" id="runGutter" role="separator" aria-orientation="vertical" aria-label="Resize inspector pane" title="Drag to resize · double-click to reset"></div>
 
           <!-- Persistent Right-Hand BesidePanel -->
-          <aside class="beside-pane ${state.mobileInspectorOpen ? 'mobile-open' : ''}" id="runBeside" style="width:${state.inspectorWidth}px;" aria-label="Run inspector">
+          <aside class="beside-pane ${state.runInspUserResized ? 'user-resized' : ''} ${state.mobileInspectorOpen ? 'mobile-open' : ''}" id="runBeside" style="width:${state.inspectorWidth}px;" aria-label="Run inspector">
             <div class="beside-head">
               <div class="tabs-bar" style="border-bottom:0;" role="tablist">
                 <button type="button" class="tab-btn" role="tab" data-insp-tab="trace" aria-selected="${state.inspectorTab === 'trace'}">Live Trace</button>
@@ -4961,14 +5250,14 @@ LIMIT 50;`
               <!-- Compact Top Telemetry Ribbon -->
               <div class="telemetry-ribbon">
                 <div style="display:flex;align-items:baseline;gap:8px;">
-                  <span class="tabular" style="font-size:19px;font-weight:600;">1,482 tok/s</span>
-                  <span class="tabular text-good" style="font-weight:600;font-size:13.5px;">+18.4%</span>
-                  <span class="text-quiet" style="font-size:12px;">Champ #6</span>
+                  <span class="tabular" style="font-size:19px;font-weight:600;">${camp.headlineMetric}</span>
+                  <span class="tabular text-good" style="font-weight:600;font-size:13.5px;">${camp.shortDelta}</span>
+                  <span class="text-quiet" style="font-size:12px;">${camp.headlineSub.split(' · ')[0]}</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;">
                   <span class="chip chip-working"><span class="dot dot-working"></span>lane-1 editing</span>
                   <span class="chip chip-working"><span class="dot dot-working"></span>judge #43 (3/6)</span>
-                  <span class="chip chip-idle">Breakers 0/3 · 1/5</span>
+                  <span class="text-quiet mono" style="font-size:11.5px;">Breakers 0/3 · 1/5</span>
                 </div>
                 <button type="button" class="btn btn-xs" id="toggleStreamChart" style="margin-left:auto;">
                   ${state.streamChartOpen ? 'Hide chart' : 'Show chart'}
@@ -4978,7 +5267,7 @@ LIMIT 50;`
               ${state.streamChartOpen ? `
                 <div class="card card-pad">
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:12px;color:var(--quiet);">
-                    <span>Prefill throughput vs. baseline (tok/s, higher is better)</span>
+                    <span>${camp.metricTitle}</span>
                     <span>A/A noise +/-0.8%</span>
                   </div>
                   ${renderRunStepChart(true)}
@@ -5040,7 +5329,7 @@ LIMIT 50;`
                       <div style="display:flex;gap:6px;flex-wrap:wrap;">
                         <button type="button" class="btn btn-xs" data-drawer-attempt="${a.id}">Inspect in drawer</button>
                         <button type="button" class="btn btn-xs" data-rejudge-att="${a.id}">Rejudge</button>
-                        ${a.outcome !== 'champion' ? `<button type="button" class="btn btn-main btn-xs" data-promote-att="${a.id}">Promote</button>` : ''}
+                        ${a.outcome !== 'champion' ? `<button type="button" class="btn btn-xs" data-promote-att="${a.id}">Promote</button>` : ''}
                       </div>
                     </div>
                   </article>`;
@@ -5063,17 +5352,21 @@ LIMIT 50;`
         </div>`;
     }
 
-    return wrapShell('run', 'llama-prefill-cuda · run-04', `${headerHtml}${bodyHtml}`);
+    return wrapShell('run', `${camp.id} · ${camp.run}`, `${headerHtml}${bodyHtml}`);
   }
 
   /* ========================================================================
      SCREEN 4: New Campaign (1-Page Sticky Wizard + Live thermite.yaml + Dry Run)
      ======================================================================== */
   function buildYaml() {
+    const editableLine = state.campEditablePaths && state.campEditablePaths.trim() && state.campEditablePaths.trim() !== '**'
+      ? `\neditable_paths: [${state.campEditablePaths.split(',').map(p => `"${p.trim()}"`).filter(Boolean).join(', ')}]`
+      : '';
     if (state.campMode === 'research') {
+      const topicClean = (state.campTopic || 'Keeping p99 latency low under high thread contention').replace(/\s+/g, ' ').trim();
       return `name: ${state.campName || 'allocator-tail-latency'}
 mode: research
-topic: Keeping p99 latency low under high thread contention
+topic: ${topicClean}
 questions:
   - Which thread-local caches avoid lock contention?
   - How do jemalloc, mimalloc, and snmalloc compare on tail latency?
@@ -5088,7 +5381,7 @@ build: ${state.campBuild}
 goals:
   - { id: tests, run: ctest --output-on-failure }
   - { id: speed, run: "${state.campRun}", metric: ${state.campMetric}, op: ">=", value: 1500 }
-device: ${state.campDevice}
+device: ${state.campDevice}${editableLine}
 git: { onChampion: ${state.campGitMode}${state.campGitMode !== 'none' ? `, branch: ${state.campBranch}` : ''} }
 live: ${state.campLive}`;
     }
@@ -5099,7 +5392,7 @@ build: ${state.campBuild}
 run: ${state.campRun}
 check: ${state.campCheck}
 score: { metric: ${state.campMetric}, direction: ${state.campDirection} }
-device: ${state.campDevice}
+device: ${state.campDevice}${editableLine}
 git: { onChampion: ${state.campGitMode}${state.campGitMode !== 'none' ? `, branch: ${state.campBranch}` : ''} }
 live: ${state.campLive}`;
   }
@@ -5132,7 +5425,7 @@ live: ${state.campLive}`;
               <div class="form-row-2">
                 <div>
                   <label class="field-label" for="cName">Campaign name</label>
-                  <input id="cName" class="input" value="${state.campName}" placeholder="my-kernel-speed" />
+                  <input id="cName" class="input" value="${escHtml(state.campName)}" placeholder="my-kernel-speed" />
                 </div>
                 <div>
                   <label class="field-label" for="cDev">Target device pool</label>
@@ -5147,30 +5440,29 @@ live: ${state.campLive}`;
               ${state.campMode !== 'research' ? `
                 <div>
                   <label class="field-label" for="cRepo">Repository URL</label>
-                  <input id="cRepo" class="input mono" style="font-size:12.5px;" value="${state.campRepo}" placeholder="https://github.com/org/repo.git" />
+                  <input id="cRepo" class="input mono" style="font-size:12.5px;" value="${escHtml(state.campRepo)}" placeholder="https://github.com/org/repo.git" />
                   <div class="field-hint">Control snapshots judge commands &amp; hidden cases outside worker workspaces automatically.</div>
                 </div>
 
-                <div class="form-row-2">
-                  <div>
-                    <label class="field-label" for="cBuild">Build command</label>
-                    <input id="cBuild" class="input mono" style="font-size:12.5px;" value="${state.campBuild}" />
-                  </div>
-                  <div>
-                    <label class="field-label" for="cCheck">Check / verifier script</label>
-                    <input id="cCheck" class="input mono" style="font-size:12.5px;" value="${state.campCheck}" />
-                  </div>
+                <div>
+                  <label class="field-label" for="cBuild">Build command</label>
+                  <input id="cBuild" class="input mono" style="font-size:12.5px;" value="${escHtml(state.campBuild)}" />
                 </div>
 
                 <div>
                   <label class="field-label" for="cRun">Measure command</label>
-                  <input id="cRun" class="input mono" style="font-size:12.5px;" value="${state.campRun}" />
+                  <input id="cRun" class="input mono" style="font-size:12.5px;" value="${escHtml(state.campRun)}" />
+                </div>
+
+                <div>
+                  <label class="field-label" for="cCheck">Check / verifier script</label>
+                  <input id="cCheck" class="input mono" style="font-size:12.5px;" value="${escHtml(state.campCheck)}" />
                 </div>
 
                 <div class="form-row-2">
                   <div>
                     <label class="field-label" for="cMetric">Primary metric key</label>
-                    <input id="cMetric" class="input mono" style="font-size:12.5px;" value="${state.campMetric}" />
+                    <input id="cMetric" class="input mono" style="font-size:12.5px;" value="${escHtml(state.campMetric)}" />
                   </div>
                   <div>
                     <label class="field-label" for="cDir">Goal direction</label>
@@ -5201,11 +5493,11 @@ live: ${state.campLive}`;
               ` : `
                 <div>
                   <label class="field-label" for="cTopic">Research topic &amp; questions</label>
-                  <textarea id="cTopic" class="textarea" rows="3">Keeping p99 latency low under high thread contention: compare jemalloc, mimalloc, and snmalloc thread-local caching.</textarea>
+                  <textarea id="cTopic" class="textarea" rows="3">${escHtml(state.campTopic)}</textarea>
                 </div>
               `}
 
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:4px;border-top:1px solid var(--border);">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:12px;border-top:1px solid var(--border);">
                 <div>
                   <div style="font-weight:600;font-size:13px;">Live public stream (<span class="mono">live-publish</span>)</div>
                   <div class="text-quiet" style="font-size:12px;">Emit sanitized events to <span class="mono">t.live.&lt;run&gt;.&gt;</span> when enabled.</div>
@@ -5216,22 +5508,22 @@ live: ${state.campLive}`;
                 </button>
               </div>
 
-              <!-- Collapsible Advanced Defaults -->
+              <!-- Collapsible Advanced Defaults (flat hairline section, zero nested card) -->
               <div style="border-top:1px solid var(--border);padding-top:10px;">
                 <button type="button" class="btn btn-ghost btn-sm" id="toggleCampAdv" style="padding:4px 0;height:auto;white-space:normal;text-align:left;align-items:flex-start;justify-content:flex-start;">
                   ${ico(state.campAdvOpen ? 'chevronDown' : 'chevronRight', 'icon icon-sm')}
-                  <span><strong>Advanced defaults</strong> <span class="text-quiet" style="font-weight:400;">— editable_paths: ["**"], 75% RAM, auto A/A, no hidden caps</span></span>
+                  <span><strong>Advanced defaults</strong> <span class="text-quiet" style="font-weight:400;">— editable_paths: ["${escHtml(state.campEditablePaths)}"], 75% RAM, auto A/A, no hidden caps</span></span>
                 </button>
                 ${state.campAdvOpen ? `
-                  <div style="margin-top:10px;padding:12px;border-radius:10px;background:var(--sidebar);border:1px solid var(--border);display:grid;gap:10px;font-size:12.5px;">
+                  <div style="margin-top:10px;padding-top:12px;border-top:1px solid var(--border);display:grid;gap:10px;font-size:12.5px;">
                     <div class="form-row-2">
                       <div>
-                        <label class="field-label">Editable paths</label>
-                        <input class="input mono" style="font-size:12px;" value="**" />
+                        <label class="field-label" for="cEditablePaths">Editable paths</label>
+                        <input id="cEditablePaths" class="input mono" style="font-size:12px;" value="${escHtml(state.campEditablePaths)}" placeholder="src/**, include/**" />
                       </div>
                       <div>
-                        <label class="field-label">Target branch</label>
-                        <input id="cBranch" class="input mono" style="font-size:12px;" value="${state.campBranch}" />
+                        <label class="field-label" for="cBranch">Target branch</label>
+                        <input id="cBranch" class="input mono" style="font-size:12px;" value="${escHtml(state.campBranch)}" />
                       </div>
                     </div>
                     <div class="text-quiet">Safety circuit breakers active in Sans-I/O core: pause after 3 infra crashes or 5 identical invalid builds; host-proportional limits (75% runner RAM, 5x baseline time); zero default spend/turn caps.</div>
@@ -5281,7 +5573,7 @@ live: ${state.campLive}`;
   }
 
   /* ========================================================================
-     SCREEN 5: Compute (machine > device Pool — ZERO "rigs")
+     SCREEN 5: Compute (machine > device Pool)
      ======================================================================== */
   function renderCompute() {
     const filtered = state.machines.filter(m => {
@@ -5372,11 +5664,11 @@ live: ${state.campLive}`;
   }
 
   function openAddMachineModal() {
-    const cmd = state.joinOs === 'cli'
-      ? `thermite join https://control.example.com --token thm_join_demo_9f4a2e --wall ${state.joinWall}`
+    const displayCmd = state.joinOs === 'cli'
+      ? `thermite join https://control.example.com --token $THERMITE_JOIN_TOKEN --wall ${state.joinWall}`
       : state.joinOs === 'macos'
-        ? `curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token thm_join_demo_9f4a2e --wall wall-os`
-        : `curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token thm_join_demo_9f4a2e --wall ${state.joinWall}`;
+        ? `curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token $THERMITE_JOIN_TOKEN --wall wall-os`
+        : `curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token $THERMITE_JOIN_TOKEN --wall ${state.joinWall}`;
 
     document.getElementById('machineModalBody').innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;">
@@ -5408,12 +5700,17 @@ live: ${state.campLive}`;
       ` : ''}
 
       <div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-          <span class="field-label" style="margin:0;">Paste on the machine (~30s to Ready)</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:8px;flex-wrap:wrap;">
+          <span class="field-label" style="margin:0;">One-time join token (copy-only, never shown in plain text)</span>
           <span class="chip chip-needs">Token TTL 14:52</span>
         </div>
-        <div class="cmd-box">${cmd}</div>
-        <div class="field-hint">Preflight probes hardware (<span class="mono">device-cpu/cuda/metal</span>) and NATS TLS / <span class="mono">wss://</span> reachability before consuming the token.</div>
+        <div class="secret-value-row" style="margin-bottom:10px;">
+          <span class="mono tabular" style="font-size:12.5px;color:var(--foreground);">thm_join_••••••••••••</span>
+          <button type="button" class="btn btn-xs" id="copyJoinToken">${ico('copy', 'icon icon-sm')} Copy token</button>
+        </div>
+        <span class="field-label">Paste on the machine (~30s to Ready)</span>
+        <div class="cmd-box">${escHtml(displayCmd)}</div>
+        <div class="field-hint">Token is copied directly to clipboard and never rendered in plain text. Preflight probes hardware (<span class="mono">device-cpu/cuda/metal</span>) and NATS TLS / <span class="mono">wss://</span> reachability before consuming the token.</div>
       </div>
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:4px;">
@@ -5427,7 +5724,8 @@ live: ${state.campLive}`;
     document.getElementById('machineModal').classList.add('open');
     document.getElementById('closeMachineModal').onclick = closeAddMachineModal;
     document.getElementById('closeMachineModal2').onclick = closeAddMachineModal;
-    document.getElementById('copyJoinCmd').onclick = () => copyText(cmd, 'join command');
+    document.getElementById('copyJoinToken').onclick = () => copyText('$THERMITE_JOIN_TOKEN', 'one-time join token (never shown in plain text)');
+    document.getElementById('copyJoinCmd').onclick = () => copyText(displayCmd, 'join command');
     document.querySelectorAll('[data-join-os]').forEach(b => b.onclick = () => {
       state.joinOs = b.dataset.joinOs;
       openAddMachineModal();
@@ -5476,33 +5774,34 @@ live: ${state.campLive}`;
       return item.title.toLowerCase().includes(q) || item.excerpt.toLowerCase().includes(q) || item.path.toLowerCase().includes(q);
     });
     const activeItem = results.find(i => i.id === state.kbSelectedItem) || results[0] || KB_ITEMS[0];
+    const leafInTree = state.kbFocusMode === 'item' && (activeItem?.id === 'kb-1' || activeItem?.id === 'kb-2');
 
     return `
       <div class="kb-grid">
         <!-- Hierarchical Tree (hard owner requirement) -->
         <aside class="tree-box" aria-label="Knowledge collections">
           <div style="font-size:11.5px;font-weight:600;color:var(--quiet);padding:4px 8px 6px;">Collections</div>
-          <button type="button" class="tree-row tree-l1 ${state.kbSelectedTree === 'all' ? 'active' : ''}" data-kb-tree="all">
+          <button type="button" class="tree-row tree-l1 ${!leafInTree && state.kbSelectedTree === 'all' ? 'active' : ''}" data-kb-tree="all">
             ${ico('folder', 'icon icon-sm')} <span class="truncate">All collections</span>
             <span class="tabular text-quiet" style="margin-left:auto;font-size:11.5px;">${KB_ITEMS.length}</span>
           </button>
-          <button type="button" class="tree-row tree-l2 ${state.kbSelectedTree === 'col-llama' ? 'active' : ''}" data-kb-tree="col-llama">
+          <button type="button" class="tree-row tree-l2 ${!leafInTree && state.kbSelectedTree === 'col-llama' ? 'active' : ''}" data-kb-tree="col-llama">
             ${ico('folder', 'icon icon-sm')} <span class="truncate">llama-prefill-cuda</span>
             <span class="tabular text-quiet" style="margin-left:auto;font-size:11.5px;">3</span>
           </button>
-          <button type="button" class="tree-row tree-l3 ${state.kbSelectedItem === 'kb-1' ? 'active' : ''}" data-kb-item="kb-1">
+          <button type="button" class="tree-row tree-l3 ${leafInTree && activeItem?.id === 'kb-1' ? 'active' : ''}" data-kb-item="kb-1">
             ${ico('file', 'icon icon-sm')} <span class="truncate">findings / reg-pressure</span>
           </button>
-          <button type="button" class="tree-row tree-l3 ${state.kbSelectedItem === 'kb-2' ? 'active' : ''}" data-kb-item="kb-2">
+          <button type="button" class="tree-row tree-l3 ${leafInTree && activeItem?.id === 'kb-2' ? 'active' : ''}" data-kb-item="kb-2">
             ${ico('file', 'icon icon-sm')} <span class="truncate">verdicts / champ-6</span>
           </button>
-          <button type="button" class="tree-row tree-l2 ${state.kbSelectedTree === 'col-mlx' ? 'active' : ''}" data-kb-tree="col-mlx">
+          <button type="button" class="tree-row tree-l2 ${!leafInTree && state.kbSelectedTree === 'col-mlx' ? 'active' : ''}" data-kb-tree="col-mlx">
             ${ico('folder', 'icon icon-sm')} <span class="truncate">mlx-quant-bench</span>
             <span class="tabular text-quiet" style="margin-left:auto;font-size:11.5px;">1</span>
           </button>
           <div style="height:1px;background:var(--border);margin:6px 4px;"></div>
           <div style="font-size:11.5px;font-weight:600;color:var(--quiet);padding:2px 8px 4px;">Shared (kind: shared)</div>
-          <button type="button" class="tree-row tree-l2 ${state.kbSelectedTree === 'col-shared' ? 'active' : ''}" data-kb-tree="col-shared">
+          <button type="button" class="tree-row tree-l2 ${!leafInTree && state.kbSelectedTree === 'col-shared' ? 'active' : ''}" data-kb-tree="col-shared">
             ${ico('folder', 'icon icon-sm')} <span class="truncate">cuda-kernel-patterns</span>
             <span class="tabular text-quiet" style="margin-left:auto;font-size:11.5px;">1</span>
           </button>
@@ -5512,7 +5811,7 @@ live: ${state.campLive}`;
         <div style="display:flex;flex-direction:column;gap:14px;min-width:0;">
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <div style="position:relative;flex:1 1 240px;">
-              <input id="kbSearchInput" class="input" style="padding-left:34px;" placeholder="Search scoped PG 18 FTS + pg_trgm (e.g., bank, swizzle, memory)..." value="${state.kbSearch}" />
+              <input id="kbSearchInput" class="input" style="padding-left:34px;" placeholder="Search scoped PG 18 FTS + pg_trgm (e.g., bank, swizzle, memory)..." value="${escHtml(state.kbSearch)}" />
               <span style="position:absolute;left:10px;top:10px;color:var(--quiet);">${ico('search')}</span>
             </div>
             <!-- Plugin slot: knowledge.toolbar -->
@@ -5533,12 +5832,12 @@ live: ${state.campLive}`;
             ${results.length === 0 ? `
               <div style="padding:18px;font-size:13px;color:var(--soft);">No items match this scope. Try enabling <span class="mono">knowledge-semantic</span> for conceptual matches or clearing the query.</div>
             ` : results.map((item, idx) => `
-              <div data-kb-item="${item.id}" style="padding:11px 14px;${idx ? 'border-top:1px solid var(--border);' : ''}cursor:pointer;background:${item.id === activeItem.id ? 'var(--flame-tint)' : 'transparent'};">
+              <div data-kb-item="${item.id}" style="padding:11px 14px;${idx ? 'border-top:1px solid var(--border);' : ''}cursor:pointer;background:${item.id === activeItem.id ? 'var(--muted)' : 'transparent'};">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                   <strong style="font-size:13.5px;">${item.title}</strong>
                   <div style="display:flex;gap:6px;align-items:center;">
-                    ${item.semanticOnly ? `<span class="chip chip-working">pgvector ${item.scoreVec}</span>` : `<span class="chip chip-idle">FTS ${item.scoreFts}</span>`}
-                    <span class="text-quiet" style="font-size:11.5px;">${item.at}</span>
+                    ${item.semanticOnly ? `<span class="chip chip-working">pgvector ${item.scoreVec}</span>` : `<span class="mono text-quiet" style="font-size:11.5px;">FTS ${item.scoreFts}</span>`}
+                    <span class="text-quiet" style="font-size:11.5px;">· ${item.at}</span>
                   </div>
                 </div>
                 <div class="mono text-quiet" style="font-size:11.5px;margin:2px 0 4px;">${item.path}</div>
@@ -5548,12 +5847,12 @@ live: ${state.campLive}`;
           </div>
 
           ${activeItem ? `
-            <article class="card card-pad">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-                <strong style="font-size:15px;">${activeItem.title}</strong>
-                <span class="mono text-quiet" style="font-size:11.5px;">blob ${activeItem.hash}</span>
+            <article class="card card-pad" style="background:var(--sidebar);">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;padding-bottom:8px;border-bottom:1px solid var(--border);font-size:11.5px;color:var(--quiet);">
+                <span><strong style="color:var(--soft);">Selected finding</strong> · <span class="mono">${activeItem.path}</span></span>
+                <span class="mono">blob ${activeItem.hash}</span>
               </div>
-              <div style="white-space:pre-line;font-size:13.5px;color:var(--soft);">${activeItem.body}</div>
+              <div style="white-space:pre-line;font-size:13.5px;color:var(--foreground);line-height:1.55;">${activeItem.body}</div>
             </article>
           ` : ''}
         </div>
@@ -5601,6 +5900,7 @@ live: ${state.campLive}`;
         </div>
 
         <div class="card" style="overflow:hidden;margin-bottom:14px;">
+          <div class="mobile-scroll-cue">Swipe table horizontally to compare all roles →</div>
           <div style="overflow-x:auto;">
             <table class="policy-matrix">
               <thead>
@@ -5653,21 +5953,44 @@ live: ${state.campLive}`;
           </div>
         </div>
 
-        <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px;">
-          <strong style="font-size:13.5px;">Active API / MCP PolicyGrant tokens</strong>
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            ${state.policyTokens.map(t => `
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--sidebar);font-size:12.5px;">
-                <div>
-                  <strong class="mono">${t.name}</strong>
-                  <span class="chip ${t.profile === 'autonomous_delegate' ? 'chip-flame' : 'chip-idle'}" style="margin-left:6px;">${t.profile}</span>
+        <div class="card" style="overflow:hidden;">
+          <div style="padding:12px 15px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13.5px;">Active API / MCP PolicyGrant tokens</strong>
+            <span class="text-quiet" style="font-size:12px;">Active tokens are never displayed again after creation</span>
+          </div>
+
+          ${state.mintedToken ? `
+            <div style="padding:12px 15px;border-bottom:1px solid var(--border);background:var(--good-tint);">
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                <span style="font-size:12.5px;font-weight:600;color:var(--good);min-width:0;">One-time token minted for <span class="mono">${escHtml(state.mintedToken.name)}</span> (${escHtml(state.mintedToken.profile)}) — copy now, it will not be shown again.</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="dismissMintedToken" style="flex-shrink:0;" aria-label="Dismiss minted token banner">${ico('x', 'icon icon-sm')} Dismiss</button>
+              </div>
+              <div class="secret-value-row">
+                <span class="mono tabular" style="font-size:12.5px;color:var(--foreground);">${escHtml(state.mintedToken.masked)}</span>
+                <button type="button" class="btn btn-xs" id="copyMintedToken">${ico('copy', 'icon icon-sm')} Copy token</button>
+              </div>
+            </div>
+          ` : ''}
+
+          <div>
+            ${state.policyTokens.length === 0 ? `
+              <div style="padding:14px 15px;font-size:13px;color:var(--quiet);">No delegated PolicyGrant tokens active. Mint one below to grant API/MCP access.</div>
+            ` : state.policyTokens.map((t, idx) => `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:11px 15px;${idx ? 'border-top:1px solid var(--border);' : ''}font-size:12.5px;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong class="mono">${escHtml(t.name)}</strong>
+                  <span class="text-quiet mono" style="font-size:12px;">· ${escHtml(t.profile)}</span>
                 </div>
-                <span class="text-quiet">Created ${t.created} · used ${t.lastUsed}</span>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <span class="text-quiet">Created ${escHtml(t.created)} · used ${escHtml(t.lastUsed)}</span>
+                  <button type="button" class="btn btn-ghost btn-xs text-wrong" data-revoke-token="${escHtml(t.name)}">Revoke</button>
+                </div>
               </div>
             `).join('')}
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px;">
-            <input id="newTokName" class="input" style="flex:1 1 180px;height:34px;" placeholder="Token label (e.g., nightly-agent)" value="${state.newTokenName}" />
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;padding:12px 15px;border-top:1px solid var(--border);background:var(--sidebar);">
+            <input id="newTokName" class="input" style="flex:1 1 180px;height:34px;" placeholder="Token label (e.g., nightly-agent)" value="${escHtml(state.newTokenName)}" />
             <select id="newTokProf" class="select" style="width:auto;min-width:220px;height:34px;">
               <option value="autonomous_delegate" ${state.newTokenProfile === 'autonomous_delegate' ? 'selected' : ''}>autonomous_delegate</option>
               <option value="operator" ${state.newTokenProfile === 'operator' ? 'selected' : ''}>operator</option>
@@ -5687,9 +6010,9 @@ live: ${state.campLive}`;
           ${state.plugins.map((p, idx) => `
             <div style="padding:12px 15px;${idx ? 'border-top:1px solid var(--border);' : ''}display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
               <div style="flex:1 1 280px;min-width:0;">
-                <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <strong class="mono" style="font-size:13.5px;">${p.name}</strong>
-                  <span class="chip ${p.tier.startsWith('Bundled') ? 'chip-good' : 'chip-idle'}">${p.tier}</span>
+                  <span class="text-quiet" style="font-size:12px;">${p.tier}</span>
                   <span class="wall-badge">slot: ${p.slot}</span>
                 </div>
                 <div class="text-soft" style="font-size:12.5px;margin-top:4px;">${p.desc}</div>
@@ -5707,7 +6030,7 @@ live: ${state.campLive}`;
       <div class="settings-shell">
         <nav class="settings-rail" role="tablist" aria-label="Setup sections">
           <button type="button" role="tab" data-setup-tab="providers" aria-selected="${state.setupTab === 'providers'}">${ico('key', 'icon icon-sm')} Providers</button>
-          <button type="button" role="tab" data-setup-tab="policy" aria-selected="${state.setupTab === 'policy'}">${ico('shield', 'icon icon-sm')} Delegation &amp; Policy</button>
+          <button type="button" role="tab" data-setup-tab="policy" aria-selected="${state.setupTab === 'policy'}">${ico('shield', 'icon icon-sm')} Policy &amp; Grants</button>
           <button type="button" role="tab" data-setup-tab="plugins" aria-selected="${state.setupTab === 'plugins'}">${ico('plug', 'icon icon-sm')} Plugins</button>
         </nav>
         <div style="min-width:0;">${tabBody}</div>
@@ -5725,10 +6048,6 @@ live: ${state.campLive}`;
               <div class="text-quiet" style="font-size:13px;margin-top:2px;">
                 ${isKb ? 'Scoped PostgreSQL 18 FTS + pg_trgm knowledge base with optional pgvector semantic lane.' : 'Providers, Git credentials, PolicyGrant delegation tokens, and Plugin Manager.'}
               </div>
-            </div>
-            <div class="seg" role="group" aria-label="Switch Knowledge or Setup">
-              <button type="button" data-ks-view="knowledge" aria-pressed="${isKb}">Knowledge Base</button>
-              <button type="button" data-ks-view="setup" aria-pressed="${!isKb}">Setup · Policy · Plugins</button>
             </div>
           </div>
 
@@ -5897,21 +6216,21 @@ live: ${state.campLive}`;
       const hasTokens = ev.tokensIn != null;
       tabBody = `
         ${hasMetrics ? `
-          <div class="card card-pad" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;flex-direction:column;gap:8px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <strong style="font-size:13px;">Judge measurement &amp; verification</strong>
               ${ev.heldOut ? `<span class="chip ${ev.heldOut.startsWith('Pass') ? 'chip-good' : (ev.heldOut.startsWith('Hold') ? 'chip-needs' : 'chip-idle')}">${escHtml(ev.heldOut)}</span>` : ''}
             </div>
-            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">
-              <div style="padding:7px 9px;border-radius:7px;background:var(--sidebar);border:1px solid var(--border);">
+            <div class="hairline-stats-3">
+              <div class="hairline-stat">
                 <div class="text-quiet" style="font-size:11px;">Before</div>
                 <div class="mono tabular" style="font-size:13px;font-weight:600;">${escHtml(ev.before || '—')}</div>
               </div>
-              <div style="padding:7px 9px;border-radius:7px;background:var(--sidebar);border:1px solid var(--border);">
+              <div class="hairline-stat">
                 <div class="text-quiet" style="font-size:11px;">After</div>
                 <div class="mono tabular" style="font-size:13px;font-weight:600;">${escHtml(ev.after || '—')}</div>
               </div>
-              <div style="padding:7px 9px;border-radius:7px;background:var(--sidebar);border:1px solid var(--border);">
+              <div class="hairline-stat">
                 <div class="text-quiet" style="font-size:11px;">Delta</div>
                 <div class="mono tabular" style="font-size:13px;font-weight:600;color:${ev.deltaPct > 0 ? 'var(--good)' : (ev.deltaPct < 0 ? 'var(--wrong)' : 'var(--foreground)')};">${ev.deltaPct != null ? `${ev.deltaPct > 0 ? '+' : ''}${ev.deltaPct}%` : '—'}</div>
               </div>
@@ -5935,22 +6254,22 @@ live: ${state.campLive}`;
           </div>` : ''}
 
         ${hasTokens ? `
-          <div class="card card-pad" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;flex-direction:column;gap:8px;${hasMetrics ? 'padding-top:12px;border-top:1px solid var(--border);' : ''}">
             <strong style="font-size:13px;">Model call telemetry (${escHtml(ev.model)})</strong>
-            <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
-              <div style="padding:7px 9px;border-radius:7px;background:var(--sidebar);border:1px solid var(--border);">
+            <div class="hairline-stats-2">
+              <div class="hairline-stat">
                 <div class="text-quiet" style="font-size:11px;">Tokens In / Out</div>
                 <div class="mono tabular" style="font-size:13px;font-weight:600;">${ev.tokensIn.toLocaleString()} / ${ev.tokensOut.toLocaleString()}</div>
               </div>
-              <div style="padding:7px 9px;border-radius:7px;background:var(--sidebar);border:1px solid var(--border);">
+              <div class="hairline-stat">
                 <div class="text-quiet" style="font-size:11px;">Prompt Cache Hit</div>
                 <div class="mono tabular text-good" style="font-size:13px;font-weight:600;">${ev.cachePct}% cached</div>
               </div>
-              <div style="padding:7px 9px;border-radius:7px;background:var(--sidebar);border:1px solid var(--border);">
+              <div class="hairline-stat">
                 <div class="text-quiet" style="font-size:11px;">TTFT</div>
                 <div class="mono tabular" style="font-size:13px;font-weight:600;">${ev.ttftMs} ms</div>
               </div>
-              <div style="padding:7px 9px;border-radius:7px;background:var(--sidebar);border:1px solid var(--border);">
+              <div class="hairline-stat">
                 <div class="text-quiet" style="font-size:11px;">Turn Duration</div>
                 <div class="mono tabular" style="font-size:13px;font-weight:600;">${fmtDur(ev.durationMs)}</div>
               </div>
@@ -6286,43 +6605,45 @@ live: ${state.campLive}`;
           </div>
         ` : ''}
 
-        <!-- Filtered 5-Stat Telemetry Ribbon + Stacked Timeline Histogram -->
+        <!-- Filtered 4-Stat Flat Hairline Strip + Stacked Timeline Histogram (collapsible on mobile) -->
         <div class="exp-viz-band">
-          <div class="exp-kpi-ribbon" aria-label="Filtered telemetry summary">
-            <div class="exp-kpi">
-              <div class="exp-kpi-lbl">Matched Events</div>
-              <div class="exp-kpi-val">${filtered.length} <span class="text-quiet" style="font-size:12px;font-weight:500;">/ ${EXPLORER_EVENTS.length}</span></div>
-              <div class="exp-kpi-sub">Window: ${state.expWindow === 'all' ? 'Full Run' : `Last ${state.expWindow}`}</div>
-            </div>
-            <div class="exp-kpi">
-              <div class="exp-kpi-lbl">Promoted Champions</div>
-              <div class="exp-kpi-val text-good">${promotedCnt}</div>
-              <div class="exp-kpi-sub">${winRate}% of ${judgedCnt} judged</div>
-            </div>
-            <div class="exp-kpi">
-              <div class="exp-kpi-lbl">Trial Duration (p50 / p95)</div>
-              <div class="exp-kpi-val">${p50 != null ? `${fmtDur(p50)} / ${fmtDur(p95)}` : '—'}</div>
-              <div class="exp-kpi-sub">${durs.length} measured runs</div>
-            </div>
-            <div class="exp-kpi">
-              <div class="exp-kpi-lbl">Tokens &amp; Avg Cache</div>
-              <div class="exp-kpi-val">${totalTokens ? fmtTok(totalTokens) : '—'} <span class="text-working" style="font-size:12.5px;">${avgCache != null ? `· ${avgCache.toFixed(1)}%` : ''}</span></div>
-              <div class="exp-kpi-sub">${calls.length} libfx model calls</div>
-            </div>
-            <div class="exp-kpi">
-              <div class="exp-kpi-lbl">Crash / Invalid Rate</div>
-              <div class="exp-kpi-val ${infraCnt + invalidCnt > 0 ? 'text-wrong' : 'text-good'}">${failRate}%</div>
-              <div class="exp-kpi-sub">${infraCnt} infra · ${invalidCnt} invalid</div>
-            </div>
-          </div>
+          <button type="button" class="exp-viz-mobile-toggle" id="expToggleMobileViz" aria-expanded="${state.expMobileVizOpen}">
+            <span>Metrics &amp; timeline <span class="text-quiet" style="font-weight:500;">· ${filtered.length} events · ${promotedCnt} promoted</span></span>
+            ${ico(state.expMobileVizOpen ? 'chevronDown' : 'chevronRight', 'icon icon-sm')}
+          </button>
 
-          ${buildExplorerHistogram(histEvents)}
+          <div class="exp-viz-collapsible ${state.expMobileVizOpen ? '' : 'mobile-collapsed'}">
+            <div class="exp-kpi-strip" aria-label="Filtered telemetry summary">
+              <div class="exp-kpi">
+                <div class="exp-kpi-lbl">Matched Events</div>
+                <div class="exp-kpi-val">${filtered.length} <span class="text-quiet" style="font-size:12px;font-weight:500;">/ ${EXPLORER_EVENTS.length}</span></div>
+                <div class="exp-kpi-sub">${state.expWindow === 'all' ? 'Full Run' : `Last ${state.expWindow}`}${p50 != null ? ` · p50 ${fmtDur(p50)}` : ''}</div>
+              </div>
+              <div class="exp-kpi">
+                <div class="exp-kpi-lbl">Promoted Champions</div>
+                <div class="exp-kpi-val text-good">${promotedCnt}</div>
+                <div class="exp-kpi-sub">${winRate}% of ${judgedCnt} judged${p95 != null ? ` · p95 ${fmtDur(p95)}` : ''}</div>
+              </div>
+              <div class="exp-kpi">
+                <div class="exp-kpi-lbl">Tokens &amp; Avg Cache</div>
+                <div class="exp-kpi-val">${totalTokens ? fmtTok(totalTokens) : '—'} <span class="text-working" style="font-size:12px;">${avgCache != null ? `· ${avgCache.toFixed(1)}%` : ''}</span></div>
+                <div class="exp-kpi-sub">${calls.length} libfx model calls</div>
+              </div>
+              <div class="exp-kpi">
+                <div class="exp-kpi-lbl">Crash / Invalid Rate</div>
+                <div class="exp-kpi-val ${infraCnt + invalidCnt > 0 ? 'text-wrong' : 'text-good'}">${failRate}%</div>
+                <div class="exp-kpi-sub">${infraCnt} infra · ${invalidCnt} invalid</div>
+              </div>
+            </div>
+
+            ${buildExplorerHistogram(histEvents)}
+          </div>
         </div>
 
         <!-- 3-Pane Resizable Observability Workbench -->
         <div class="exp-workbench" id="expWorkbench">
-          <!-- Left Datadog-Style Facet Sidebar -->
-          <aside class="exp-facet-rail ${!state.expFacetsOpen ? 'collapsed' : ''} ${state.expMobileFacetsOpen ? 'mobile-open' : ''}" aria-label="Facet filters">
+          <!-- Left Datadog-Style Facet Sidebar (auto-collapsed <= 1360px unless opened) -->
+          <aside class="exp-facet-rail ${!(state.expFacetsUserSet ? state.expFacetsOpen : (state.viewport === 'desktop' && window.innerWidth > 1360)) ? 'collapsed' : ''} ${state.expMobileFacetsOpen ? 'mobile-open' : ''}" aria-label="Facet filters">
             <div class="exp-facet-head">
               <span>Facets</span>
               <div style="display:flex;align-items:center;gap:4px;">
@@ -6339,7 +6660,7 @@ live: ${state.campLive}`;
             ${state.expMode === 'visual' ? `
               <div class="exp-stream-toolbar">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-xs" id="expToggleFacetsBtn" aria-expanded="${state.expFacetsOpen || state.expMobileFacetsOpen}">
+                  <button type="button" class="btn btn-xs" id="expToggleFacetsBtn" aria-expanded="${(state.expFacetsUserSet ? state.expFacetsOpen : (state.viewport === 'desktop' && window.innerWidth > 1360)) || state.expMobileFacetsOpen}">
                     ${ico('filter', 'icon icon-sm')}
                     <span>Facets${state.expChips.length ? ` (${state.expChips.length})` : ''}</span>
                   </button>
@@ -6378,12 +6699,12 @@ live: ${state.campLive}`;
                   const metricInk = ev.metricTone === 'idle' ? 'var(--soft)' : `var(--${ev.metricTone})`;
                   return `
                     <div class="exp-row ${sel ? 'selected' : ''}" data-exp-row="${ev.id}" tabindex="0" role="button" aria-selected="${sel}">
-                      <div class="exp-sev-bar exp-sev-${ev.sev}"></div>
                       <div class="exp-row-inner">
                         <div class="exp-row-top">
+                          <span class="dot dot-${ev.sev}"></span>
                           <span class="exp-ts">${ev.tsShort}</span>
                           <span class="exp-kind-badge" style="background:${kindBg};color:${kindInk};">${escHtml(ev.kind)}</span>
-                          <span class="exp-run-tag">${escHtml(ev.run)}${ev.attempt != null ? ` #${ev.attempt}` : ''}</span>
+                          <span class="exp-run-tag" title="${escHtml(ev.run)}${ev.attempt != null ? ` #${ev.attempt}` : ''}">${escHtml(ev.run)}${ev.attempt != null ? ` #${ev.attempt}` : ''}</span>
                           ${ev.metricLabel ? `<span class="exp-metric-pill" style="color:${metricInk};">${escHtml(ev.metricLabel)}</span>` : ''}
                         </div>
                         <div class="exp-row-main">
@@ -6410,8 +6731,8 @@ live: ${state.campLive}`;
               <div class="exp-stream-toolbar">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-xs" id="expToggleFacetsBtn">${ico('filter', 'icon icon-sm')} Facets</button>
-                  <span class="chip chip-idle" style="height:22px;font-size:11px;">RO · PG 18 · 5s timeout</span>
-                  <span class="tabular text-quiet">${sqlRes.rows.length} rows in ${sqlRes.ms} ms</span>
+                  <span class="text-quiet mono" style="font-size:11px;">RO · PG 18 · 5s timeout</span>
+                  <span class="tabular text-quiet">· ${sqlRes.rows.length} rows in ${sqlRes.ms} ms</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;">
                   <button type="button" class="btn btn-xs mobile-inspector-btn" id="openExpMobileInsp">${ico('panelRight', 'icon icon-sm')} Inspect</button>
@@ -6465,7 +6786,8 @@ live: ${state.campLive}`;
                               if (c.badge) {
                                 return `<td><span class="chip chip-${row._tone || 'idle'}" style="height:20px;font-size:11px;">${escHtml(txt)}</span></td>`;
                               }
-                              return `<td class="${c.mono ? 'mono' : ''} ${c.num ? 'tabular' : ''} ${c.k === 'summary' ? 'truncate' : ''}" style="${c.num ? 'text-align:right;' : ''}${c.k === 'summary' ? 'max-width:260px;' : ''}">${escHtml(txt)}</td>`;
+                              const nowrap = (c.k === 'run' || c.k === 'model' || c.k === 'machine' || c.k === 'kind' || c.k === 'ts') ? 'col-nowrap' : '';
+                              return `<td class="${c.mono ? 'mono' : ''} ${c.num ? 'tabular' : ''} ${nowrap} ${c.k === 'summary' ? 'truncate' : ''}" style="${c.num ? 'text-align:right;' : ''}${c.k === 'summary' ? 'max-width:260px;' : ''}">${escHtml(txt)}</td>`;
                             }).join('')}
                           </tr>`).join('')}
                       </tbody>
@@ -6480,7 +6802,7 @@ live: ${state.campLive}`;
           <div class="resize-gutter" id="expGutter" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize explorer inspector" aria-valuenow="${state.expInspWidth}" title="Drag to resize · double-click to reset · ←/→ arrows"></div>
 
           <!-- Right Resizable BesidePanel Inspector -->
-          <aside class="beside-pane ${state.expMobileInspOpen ? 'mobile-open' : ''}" id="expBeside" style="width:${state.expInspWidth}px;" aria-label="Event inspector">
+          <aside class="beside-pane ${state.expInspUserResized ? 'user-resized' : ''} ${state.expMobileInspOpen ? 'mobile-open' : ''}" id="expBeside" style="width:${state.expInspWidth}px;" aria-label="Event inspector">
             ${renderExplorerInspector(selEv)}
           </aside>
         </div>
@@ -6497,6 +6819,13 @@ live: ${state.campLive}`;
     document.querySelectorAll('.review-tab').forEach(b => {
       b.setAttribute('aria-selected', String(b.dataset.screen === state.screen));
     });
+    const ksSub = document.getElementById('reviewKsSub');
+    if (ksSub) {
+      ksSub.classList.toggle('visible', state.screen === 'knowledge-setup');
+      ksSub.querySelectorAll('[data-ks-view]').forEach(b => {
+        b.setAttribute('aria-pressed', String(b.dataset.ksView === state.ksView));
+      });
+    }
 
     if (state.screen === 'onboarding') root.innerHTML = renderOnboarding();
     else if (state.screen === 'home') root.innerHTML = renderHome();
@@ -6512,10 +6841,35 @@ live: ${state.campLive}`;
   function bindEvents() {
     // Sidebar navigation & mobile drawer
     document.querySelectorAll('[data-go-screen]').forEach(el => {
-      el.onclick = () => { state.screen = el.dataset.goScreen; state.drawerOpen = false; render(); };
+      el.onclick = () => {
+        if (state.screen !== el.dataset.goScreen) clearToast();
+        state.screen = el.dataset.goScreen;
+        state.drawerOpen = false;
+        render();
+      };
     });
     document.querySelectorAll('[data-go-ks]').forEach(el => {
-      el.onclick = () => { state.screen = 'knowledge-setup'; state.ksView = el.dataset.goKs; state.drawerOpen = false; render(); };
+      el.onclick = () => {
+        if (state.screen !== 'knowledge-setup' || state.ksView !== el.dataset.goKs) clearToast();
+        state.screen = 'knowledge-setup';
+        state.ksView = el.dataset.goKs;
+        state.drawerOpen = false;
+        render();
+      };
+    });
+    document.querySelectorAll('[data-pick-campaign]').forEach(el => {
+      el.onclick = () => {
+        const cid = el.dataset.pickCampaign;
+        const switched = state.activeCampaign !== cid || state.screen !== 'run';
+        if (switched) clearToast();
+        state.activeCampaign = cid;
+        state.screen = 'run';
+        state.drawerOpen = false;
+        render();
+        if (cid !== 'llama-prefill-cuda') {
+          showToast(`Viewing ${cid} header (attempt lineage uses flagship sample data)`);
+        }
+      };
     });
     const openSb = document.getElementById('openSidebarBtn');
     if (openSb) openSb.onclick = () => { state.drawerOpen = !state.drawerOpen; render(); };
@@ -6526,6 +6880,12 @@ live: ${state.campLive}`;
     document.querySelectorAll('[data-ob-step]').forEach(b => {
       b.onclick = () => { state.onboardStep = Number(b.dataset.obStep); render(); };
     });
+    const obUserEl = document.getElementById('obUser');
+    if (obUserEl) obUserEl.oninput = (e) => { state.accountUser = e.target.value; };
+    const obPassEl = document.getElementById('obPass');
+    if (obPassEl) obPassEl.oninput = (e) => { state.accountPass = e.target.value; };
+    const toggleObPass = document.getElementById('toggleObPass');
+    if (toggleObPass) toggleObPass.onclick = () => { state.accountPassVisible = !state.accountPassVisible; render(); };
     const ob1 = document.getElementById('obStep1Next');
     if (ob1) ob1.onclick = () => {
       state.accountUser = document.getElementById('obUser')?.value || 'owner';
@@ -6555,6 +6915,10 @@ live: ${state.campLive}`;
     });
     const provUrl = document.getElementById('provUrl');
     if (provUrl) provUrl.oninput = (e) => { state.providerUrl = e.target.value; };
+    const provKeyEl = document.getElementById('provKey');
+    if (provKeyEl) provKeyEl.oninput = (e) => { state.providerApiKey = e.target.value; };
+    const toggleProvKey = document.getElementById('toggleProvKey');
+    if (toggleProvKey) toggleProvKey.onclick = () => { state.providerKeyVisible = !state.providerKeyVisible; render(); };
     const obTest = document.getElementById('obTestProv');
     if (obTest) obTest.onclick = () => {
       state.providerTesting = true;
@@ -6670,13 +7034,14 @@ live: ${state.campLive}`;
     };
     const openRunExp = document.getElementById('openRunInExplorer');
     if (openRunExp) openRunExp.onclick = () => {
+      clearToast();
       state.screen = 'explorer';
       state.expMode = 'visual';
-      state.expChips = [{ key: 'run', value: 'llama-prefill-cuda', exclude: false }];
+      state.expChips = [{ key: 'run', value: state.activeCampaign, exclude: false }];
       state.expTimeSlice = null;
       state.expQuery = '';
       render();
-      showToast('Opened llama-prefill-cuda in Explorer');
+      showToast(`Opened ${state.activeCampaign} in Explorer`);
     };
     const focusSteer = document.getElementById('focusSteerBtn');
     if (focusSteer) focusSteer.onclick = () => {
@@ -6726,7 +7091,7 @@ live: ${state.campLive}`;
     const beside = document.getElementById('runBeside');
     const split = document.getElementById('workbenchSplit');
     if (gutter && beside && split) {
-      gutter.ondblclick = () => { state.inspectorWidth = 416; beside.style.width = '416px'; showToast('Inspector width reset'); };
+      gutter.ondblclick = () => { state.inspectorWidth = 416; state.runInspUserResized = false; beside.classList.remove('user-resized'); beside.style.width = '416px'; showToast('Inspector width reset'); };
       gutter.onpointerdown = (ev) => {
         if (ev.button !== 0) return;
         ev.preventDefault();
@@ -6738,6 +7103,8 @@ live: ${state.campLive}`;
         const onMove = (e) => {
           const next = Math.min(maxW, Math.max(300, Math.round(startW - (e.clientX - startX))));
           state.inspectorWidth = next;
+          state.runInspUserResized = true;
+          beside.classList.add('user-resized');
           beside.style.width = `${next}px`;
         };
         const onUp = () => {
@@ -6844,6 +7211,8 @@ live: ${state.campLive}`;
     bindField('cCheck', 'campCheck');
     bindField('cMetric', 'campMetric');
     bindField('cBranch', 'campBranch');
+    bindField('cEditablePaths', 'campEditablePaths');
+    bindField('cTopic', 'campTopic');
     const cDir = document.getElementById('cDir');
     if (cDir) cDir.onchange = (e) => { state.campDirection = e.target.value; updateYamlDom(); };
     const cDev = document.getElementById('cDev');
@@ -6896,14 +7265,11 @@ live: ${state.campLive}`;
     });
 
     // Screen 6: Knowledge & Setup
-    document.querySelectorAll('[data-ks-view]').forEach(b => {
-      b.onclick = () => { state.ksView = b.dataset.ksView; render(); };
-    });
     document.querySelectorAll('[data-kb-tree]').forEach(b => {
-      b.onclick = () => { state.kbSelectedTree = b.dataset.kbTree; render(); };
+      b.onclick = () => { state.kbSelectedTree = b.dataset.kbTree; state.kbFocusMode = 'tree'; render(); };
     });
     document.querySelectorAll('[data-kb-item]').forEach(b => {
-      b.onclick = () => { state.kbSelectedItem = b.dataset.kbItem; render(); };
+      b.onclick = () => { state.kbSelectedItem = b.dataset.kbItem; state.kbFocusMode = 'item'; render(); };
     });
     const kbS = document.getElementById('kbSearchInput');
     if (kbS) kbS.oninput = (e) => {
@@ -6926,20 +7292,43 @@ live: ${state.campLive}`;
       b.onclick = () => { state.setupTab = b.dataset.setupTab; render(); };
     });
     const setupAddProv = document.getElementById('setupAddProvider');
-    if (setupAddProv) setupAddProv.onclick = () => { state.screen = 'onboarding'; state.onboardStep = 2; render(); };
+    if (setupAddProv) setupAddProv.onclick = () => { clearToast(); state.screen = 'onboarding'; state.onboardStep = 2; render(); };
     document.querySelectorAll('[data-test-connected]').forEach(b => {
       b.onclick = () => showToast(`${b.dataset.testConnected}: healthy (138 ms TTFT)`);
     });
+    const newTokNameEl = document.getElementById('newTokName');
+    if (newTokNameEl) newTokNameEl.oninput = (e) => { state.newTokenName = e.target.value; };
+    const newTokProfEl = document.getElementById('newTokProf');
+    if (newTokProfEl) newTokProfEl.onchange = (e) => { state.newTokenProfile = e.target.value; };
     const mintBtn = document.getElementById('mintTokenBtn');
     if (mintBtn) mintBtn.onclick = () => {
       const name = document.getElementById('newTokName')?.value.trim();
       const prof = document.getElementById('newTokProf')?.value || 'autonomous_delegate';
       if (!name) return showToast('Enter a token label first');
       state.policyTokens.unshift({ name, profile: prof, created: 'just now', lastUsed: 'never' });
+      state.mintedToken = { name, profile: prof, masked: 'thm_tok_••••••••••••' };
       state.newTokenName = '';
       render();
       showToast(`Minted ${prof} PolicyGrant token "${name}"`);
     };
+    const copyMinted = document.getElementById('copyMintedToken');
+    if (copyMinted) copyMinted.onclick = () => copyText('$THERMITE_TOKEN', 'one-time PolicyGrant token (never shown in plain text)');
+    const dismissMinted = document.getElementById('dismissMintedToken');
+    if (dismissMinted) dismissMinted.onclick = () => { state.mintedToken = null; render(); };
+    document.querySelectorAll('[data-revoke-token]').forEach(b => {
+      b.onclick = () => {
+        const name = b.dataset.revokeToken;
+        const idx = state.policyTokens.findIndex(t => t.name === name);
+        if (idx < 0) return;
+        const removed = state.policyTokens.splice(idx, 1)[0];
+        if (state.mintedToken?.name === name) state.mintedToken = null;
+        render();
+        showToast(`Revoked PolicyGrant token "${removed.name}"`, () => {
+          state.policyTokens.splice(idx, 0, removed);
+          render();
+        });
+      };
+    });
     document.querySelectorAll('[data-toggle-plugin]').forEach(b => {
       b.onclick = () => {
         const p = state.plugins.find(x => x.id === b.dataset.togglePlugin);
@@ -7047,18 +7436,24 @@ live: ${state.campLive}`;
       };
     });
 
-    // Facet sidebar controls
+    // Facet sidebar & mobile metrics toggle controls
     const isNarrow = () => state.viewport !== 'desktop' || window.innerWidth <= 960;
+    const toggleMobViz = document.getElementById('expToggleMobileViz');
+    if (toggleMobViz) toggleMobViz.onclick = () => { state.expMobileVizOpen = !state.expMobileVizOpen; render(); };
     const toggleFacets = document.getElementById('expToggleFacetsBtn');
     if (toggleFacets) toggleFacets.onclick = () => {
       if (isNarrow()) state.expMobileFacetsOpen = !state.expMobileFacetsOpen;
-      else state.expFacetsOpen = !state.expFacetsOpen;
+      else {
+        const curOpen = state.expFacetsUserSet ? state.expFacetsOpen : (window.innerWidth > 1360);
+        state.expFacetsUserSet = true;
+        state.expFacetsOpen = !curOpen;
+      }
       render();
     };
     const closeFacets = document.getElementById('expCloseFacets');
     if (closeFacets) closeFacets.onclick = () => {
       if (isNarrow()) state.expMobileFacetsOpen = false;
-      else state.expFacetsOpen = false;
+      else { state.expFacetsUserSet = true; state.expFacetsOpen = false; }
       render();
     };
     const facetScrim = document.getElementById('expFacetScrim');
@@ -7194,10 +7589,10 @@ live: ${state.campLive}`;
     const expBeside = document.getElementById('expBeside');
     const expWb = document.getElementById('expWorkbench');
     if (expGutter && expBeside && expWb) {
-      expGutter.ondblclick = () => { state.expInspWidth = 396; expBeside.style.width = '396px'; showToast('Inspector width reset'); };
+      expGutter.ondblclick = () => { state.expInspWidth = 396; state.expInspUserResized = false; expBeside.classList.remove('user-resized'); expBeside.style.width = '396px'; showToast('Inspector width reset'); };
       expGutter.onkeydown = (e) => {
-        if (e.key === 'ArrowLeft') { state.expInspWidth = Math.min(620, state.expInspWidth + 24); expBeside.style.width = `${state.expInspWidth}px`; }
-        else if (e.key === 'ArrowRight') { state.expInspWidth = Math.max(290, state.expInspWidth - 24); expBeside.style.width = `${state.expInspWidth}px`; }
+        if (e.key === 'ArrowLeft') { state.expInspWidth = Math.min(620, state.expInspWidth + 24); state.expInspUserResized = true; expBeside.classList.add('user-resized'); expBeside.style.width = `${state.expInspWidth}px`; }
+        else if (e.key === 'ArrowRight') { state.expInspWidth = Math.max(290, state.expInspWidth - 24); state.expInspUserResized = true; expBeside.classList.add('user-resized'); expBeside.style.width = `${state.expInspWidth}px`; }
       };
       expGutter.onpointerdown = (ev) => {
         if (ev.button !== 0) return;
@@ -7210,6 +7605,8 @@ live: ${state.campLive}`;
         const onMove = (e) => {
           const next = Math.min(maxW, Math.max(290, Math.round(startW - (e.clientX - startX))));
           state.expInspWidth = next;
+          state.expInspUserResized = true;
+          expBeside.classList.add('user-resized');
           expBeside.style.width = `${next}px`;
         };
         const onUp = () => {
@@ -7258,12 +7655,31 @@ live: ${state.campLive}`;
      ======================================================================== */
   document.querySelectorAll('.review-tab').forEach(btn => {
     btn.addEventListener('click', () => {
+      if (state.screen !== btn.dataset.screen) clearToast();
       state.screen = btn.dataset.screen;
       state.drawerOpen = false;
       closeDrawer();
       closeJsonlModal();
       render();
     });
+  });
+
+  document.querySelectorAll('#reviewKsSub [data-ks-view]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (state.ksView !== btn.dataset.ksView) clearToast();
+      state.screen = 'knowledge-setup';
+      state.ksView = btn.dataset.ksView;
+      state.drawerOpen = false;
+      render();
+    });
+  });
+
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    if (state.screen === 'explorer' && !state.expFacetsUserSet) {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => render(), 120);
+    }
   });
 
   document.querySelectorAll('[data-vp]').forEach(btn => {
@@ -7309,7 +7725,11 @@ live: ${state.campLive}`;
       return;
     }
     const map = { '1': 'onboarding', '2': 'home', '3': 'run', '4': 'new-campaign', '5': 'compute', '6': 'knowledge-setup', '7': 'explorer' };
-    if (map[e.key]) { state.screen = map[e.key]; render(); }
+    if (map[e.key]) {
+      if (state.screen !== map[e.key]) clearToast();
+      state.screen = map[e.key];
+      render();
+    }
     else if (e.key.toLowerCase() === 't') setTheme(state.theme === 'light' ? 'dark' : 'light');
     else if (state.screen === 'run' && (e.key.toLowerCase() === 'a' || e.key.toLowerCase() === 'b')) {
       state.runDir = e.key.toUpperCase();

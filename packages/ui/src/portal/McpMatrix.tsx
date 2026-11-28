@@ -1,12 +1,20 @@
-import { Chip, Select } from "@iammrduncan/magnesium/parts";
-import { Button, Input, Textarea } from "@iammrduncan/magnesium/primitives";
-import { PlayIcon, RotateCcwIcon, SearchIcon } from "lucide-react";
+import { Chip, copyText, Select, TextArea, TextInput } from "@iammrduncan/magnesium/parts";
+import { Button } from "@iammrduncan/magnesium/primitives";
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  PlayIcon,
+  RotateCcwIcon,
+  SearchIcon,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import {
   type ApiCatalog,
   type AuthMode,
   authCallerLabel,
   COVERAGE_KEYS,
+  COVERAGE_SHORT_LABELS,
   isCoverageKey,
   methodToneClass,
   type PolicyProfileKey,
@@ -29,6 +37,7 @@ export interface McpCallResult {
   readonly toolName: string;
   readonly errorCode?: number;
   readonly outputText: string;
+  readonly envelopeText?: string;
 }
 
 export interface McpMatrixProps {
@@ -75,6 +84,8 @@ export function McpMatrix({
   const [search, setSearch] = useState("");
   const [groupFilter, setGroupFilter] = useState("all");
   const [modeFilter, setModeFilter] = useState("all");
+  const [copiedPane, setCopiedPane] = useState<"" | "list" | "call">("");
+  const [showEnvelope, setShowEnvelope] = useState(false);
 
   const { summary, actions, specialEndpoints } = catalog;
   const groups = useMemo(() => [...new Set(actions.map((a) => a.group))], [actions]);
@@ -110,10 +121,17 @@ export function McpMatrix({
 
   const profileCounts: readonly { readonly key: PolicyProfileKey; readonly label: string }[] = [
     { key: "owner", label: "Owner" },
-    { key: "autonomous_delegate", label: "Autonomous Delegate" },
+    { key: "autonomous_delegate", label: "Delegate" },
     { key: "operator", label: "Operator" },
     { key: "viewer", label: "Viewer" },
   ];
+
+  function flashCopied(which: "list" | "call") {
+    setCopiedPane(which);
+    window.setTimeout(() => {
+      setCopiedPane((prev) => (prev === which ? "" : prev));
+    }, 1800);
+  }
 
   function handleFormatArgs() {
     try {
@@ -124,9 +142,9 @@ export function McpMatrix({
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-8 px-4 py-6 sm:px-6">
-      {/* Editorial summary strip */}
-      <section aria-label="MCP coverage summary" className="flex flex-col gap-4">
+    <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-7 px-4 py-6 sm:px-6">
+      {/* Editorial 4-column summary strip (no duplicate profile button bar) */}
+      <section aria-label="MCP coverage summary" className="flex flex-col gap-2.5">
         <div className="grid grid-cols-2 divide-y divide-border border-y border-border sm:grid-cols-4 sm:divide-x sm:divide-y-0">
           <div className="flex flex-col gap-0.5 px-3 py-3 sm:px-4">
             <span className="text-xs text-quiet">Actions exposed as MCP</span>
@@ -141,7 +159,7 @@ export function McpMatrix({
             <span className="font-mono text-lg font-semibold text-foreground tabular-nums">
               {summary.nonMcpEndpoints}
             </span>
-            <span className="text-xs text-quiet">Auth cookies, health, git, WS</span>
+            <span className="text-xs text-quiet">Auth cookies, health, Git, WS</span>
           </div>
 
           <div className="flex flex-col gap-0.5 px-3 py-3 sm:px-4">
@@ -165,36 +183,38 @@ export function McpMatrix({
           </div>
         </div>
 
-        {/* Per-profile counts */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-semibold text-quiet">Tools by profile:</span>
+        {/* Quiet inline profile counts — clickable in dev without repeating AuthBar buttons */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-quiet">
+          <span>Profile tool counts:</span>
           {profileCounts.map((profile) => {
             const active = authMode === profile.key;
             const count = summary.byProfile[profile.key];
-            return (
+            return hasDevTokens ? (
               <button
                 key={profile.key}
                 type="button"
-                disabled={!hasDevTokens}
                 onClick={() => onSwitchProfileAndList(profile.key)}
-                title={
-                  hasDevTokens
-                    ? `Switch caller to ${profile.label} and run live tools/list`
-                    : `${profile.label}: ${count} tools`
-                }
+                title={`Switch caller to ${profile.label} and run live tools/list`}
                 className={
                   active
-                    ? "inline-flex items-center gap-1.5 rounded-md border border-brand-accent bg-brand-accent-tint px-2.5 py-1 font-medium text-brand-accent outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
-                    : "inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:hover:bg-background"
+                    ? "inline-flex items-center gap-1 rounded-sm font-semibold text-foreground underline decoration-border underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    : "inline-flex items-center gap-1 rounded-sm text-soft transition-colors outline-none hover:text-foreground hover:underline hover:underline-offset-4 focus-visible:ring-2 focus-visible:ring-ring"
                 }
               >
                 <span>{profile.label}</span>
-                <span className="font-mono font-semibold tabular-nums">{count}</span>
+                <span className="font-mono tabular-nums">{count}</span>
               </button>
+            ) : (
+              <span
+                key={profile.key}
+                className={active ? "font-semibold text-foreground" : "text-soft"}
+              >
+                {profile.label} <span className="font-mono tabular-nums">{count}</span>
+              </span>
             );
           })}
-          <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-sidebar px-2.5 py-1 text-quiet">
-            <span>run_worker</span>
+          <span>
+            Worker / Advisor{" "}
             <span className="font-mono font-semibold text-wrong tabular-nums">
               {summary.byProfile.run_worker}
             </span>
@@ -202,54 +222,79 @@ export function McpMatrix({
         </div>
       </section>
 
-      {/* Live POST /mcp Testers */}
+      {/* Live POST /mcp Testers — aligned 2-row headers, 1 primary CTA on tools/call */}
       <section className="grid grid-cols-1 gap-8 border-t border-border pt-6 lg:grid-cols-2">
         {/* tools/list */}
         <div className="flex min-w-0 flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-foreground">Live POST /mcp — tools/list</h2>
-              <p className="text-xs text-quiet">
-                Lists policy-filtered MCP tools for the selected caller and highlights active rows.
-              </p>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={listBusy}
+                  onClick={() => onRunList("initialize")}
+                >
+                  initialize
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={listBusy}
+                  onClick={() => onRunList("tools/list")}
+                >
+                  <PlayIcon className="size-3.5" aria-hidden="true" />
+                  <span>{listBusy ? "Running..." : "Run tools/list"}</span>
+                </Button>
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs text-quiet">
+              Lists policy-filtered MCP tools for the active caller and marks live matrix rows.
+            </p>
+          </div>
+
+          {listResult && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Chip tone={listResult.ok ? "good" : "wrong"}>
+                  <span className="tabular-nums">
+                    {listResult.method === "tools/list" && listResult.ok
+                      ? `HTTP ${listResult.status} · ${listResult.toolNames.length} tools`
+                      : `HTTP ${listResult.status}${listResult.errorCode ? ` · RPC ${listResult.errorCode}` : ""}`}
+                  </span>
+                </Chip>
+                <span className="font-mono text-xs text-quiet tabular-nums">
+                  {listResult.ms} ms
+                </span>
+              </div>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={listBusy}
-                onClick={() => onRunList("initialize")}
+                onClick={async () => {
+                  if (await copyText(listResult.outputText)) flashCopied("list");
+                }}
               >
-                initialize
+                {copiedPane === "list" ? (
+                  <>
+                    <CheckIcon className="size-3.5 text-good" aria-hidden="true" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <CopyIcon className="size-3.5" aria-hidden="true" />
+                    <span>Copy</span>
+                  </>
+                )}
               </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={listBusy}
-                onClick={() => onRunList("tools/list")}
-              >
-                <PlayIcon className="size-3.5" aria-hidden="true" />
-                {listBusy ? "Running..." : "Run tools/list"}
-              </Button>
-            </div>
-          </div>
-
-          {listResult && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Chip tone={listResult.ok ? "good" : "wrong"}>
-                <span className="tabular-nums">
-                  {listResult.method === "tools/list" && listResult.ok
-                    ? `HTTP ${listResult.status} · ${listResult.toolNames.length} tools`
-                    : `HTTP ${listResult.status}${listResult.errorCode ? ` · RPC ${listResult.errorCode}` : ""}`}
-                </span>
-              </Chip>
-              <span className="font-mono text-xs text-quiet tabular-nums">{listResult.ms} ms</span>
             </div>
           )}
 
           {liveToolSet && (
-            <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-border bg-sidebar p-2.5">
+            <div className="flex max-h-60 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-border bg-sidebar p-2.5">
               {listResult?.toolNames.length ? (
                 listResult.toolNames.map((name) => (
                   <button
@@ -258,8 +303,8 @@ export function McpMatrix({
                     onClick={() => onSelectTool(name)}
                     className={
                       name === selectedTool
-                        ? "rounded border border-brand-accent bg-brand-accent-tint px-2 py-0.5 font-mono text-[11px] font-semibold text-brand-accent"
-                        : "rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-soft transition-colors hover:border-brand-accent hover:text-foreground"
+                        ? "rounded-md border border-foreground/40 bg-chosen px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        : "rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-soft transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                     }
                   >
                     {name}
@@ -277,19 +322,25 @@ export function McpMatrix({
           </pre>
         </div>
 
-        {/* tools/call */}
+        {/* tools/call — holds the single primary CTA on the MCP view */}
         <div className="flex min-w-0 flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-foreground">Live POST /mcp — tools/call</h2>
-              <p className="text-xs text-quiet">
-                Invoke any MCP tool directly through Control's single Door executor.
-              </p>
+              <Button
+                type="button"
+                size="sm"
+                className="shrink-0"
+                disabled={callBusy}
+                onClick={onRunCall}
+              >
+                <PlayIcon className="size-3.5" aria-hidden="true" />
+                <span>{callBusy ? "Calling..." : "Run tools/call"}</span>
+              </Button>
             </div>
-            <Button type="button" size="sm" disabled={callBusy} onClick={onRunCall}>
-              <PlayIcon className="size-3.5" aria-hidden="true" />
-              {callBusy ? "Calling..." : "Run tools/call"}
-            </Button>
+            <p className="text-xs text-quiet">
+              Invokes any MCP tool directly through Control&apos;s single Door executor.
+            </p>
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -316,36 +367,93 @@ export function McpMatrix({
                 Arguments (JSON)
               </label>
               <div className="flex items-center gap-1">
-                <Button type="button" variant="ghost" size="xs" onClick={handleFormatArgs}>
+                <Button type="button" variant="ghost" size="sm" onClick={handleFormatArgs}>
                   Format
                 </Button>
-                <Button type="button" variant="ghost" size="xs" onClick={onResetCallArgs}>
-                  <RotateCcwIcon className="size-3" aria-hidden="true" />
-                  Reset
+                <Button type="button" variant="ghost" size="sm" onClick={onResetCallArgs}>
+                  <RotateCcwIcon className="size-3.5" aria-hidden="true" />
+                  <span>Reset</span>
                 </Button>
               </div>
             </div>
-            <Textarea
+            <TextArea
               id="mcp-call-args"
               value={callArgsText}
               onChange={(e) => onChangeCallArgs(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  onRunCall();
+                }
+              }}
               spellCheck={false}
-              rows={5}
-              className="min-h-24 bg-background font-mono text-xs leading-relaxed"
+              rows={4}
+              className="min-h-24 max-w-none font-mono text-xs leading-relaxed"
             />
           </div>
 
           {callResult && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Chip tone={callResult.ok ? "good" : "wrong"}>
-                <span className="tabular-nums">
-                  HTTP {callResult.status}
-                  {callResult.errorCode ? ` · RPC ${callResult.errorCode}` : " · OK"}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Chip tone={callResult.ok ? "good" : "wrong"}>
+                  <span className="tabular-nums">
+                    HTTP {callResult.status}
+                    {callResult.errorCode ? ` · RPC ${callResult.errorCode}` : " · OK"}
+                  </span>
+                </Chip>
+                <span className="font-mono text-xs text-quiet tabular-nums">
+                  {callResult.ms} ms
                 </span>
-              </Chip>
-              <span className="font-mono text-xs text-quiet tabular-nums">{callResult.ms} ms</span>
-              <span className="font-mono text-xs text-soft">{callResult.toolName}</span>
+                <span className="font-mono text-xs text-soft">{callResult.toolName}</span>
+              </div>
+              <div className="flex items-center gap-1">
+                {callResult.envelopeText && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={showEnvelope}
+                    onClick={() => setShowEnvelope((open) => !open)}
+                  >
+                    <ChevronRightIcon
+                      className={`size-3.5 transition-transform ${showEnvelope ? "rotate-90" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span>JSON-RPC envelope</span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={async () => {
+                    const text =
+                      showEnvelope && callResult.envelopeText
+                        ? callResult.envelopeText
+                        : callResult.outputText;
+                    if (await copyText(text)) flashCopied("call");
+                  }}
+                >
+                  {copiedPane === "call" ? (
+                    <>
+                      <CheckIcon className="size-3.5 text-good" aria-hidden="true" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3.5" aria-hidden="true" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </Button>
+              </div>
             </div>
+          )}
+
+          {showEnvelope && callResult?.envelopeText && (
+            <pre className="max-h-48 overflow-auto rounded-md border border-border bg-background p-3 font-mono text-[11px] leading-relaxed text-soft">
+              {callResult.envelopeText}
+            </pre>
           )}
 
           <pre className="max-h-64 overflow-auto rounded-md border border-border bg-sidebar p-3 font-mono text-xs leading-relaxed text-foreground">
@@ -354,7 +462,7 @@ export function McpMatrix({
         </div>
       </section>
 
-      {/* Policy Profile Coverage Matrix */}
+      {/* Policy Profile Coverage Matrix — flat typographic glyphs instead of 210 capsule pills */}
       <section className="flex flex-col gap-4 border-t border-border pt-6">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div>
@@ -370,18 +478,18 @@ export function McpMatrix({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-64">
+          <div className="relative w-full sm:w-72">
             <SearchIcon
               className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-quiet"
               aria-hidden="true"
             />
-            <Input
+            <TextInput
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter action, tool, capability..."
+              placeholder="Filter actions or capabilities..."
               aria-label="Filter policy coverage matrix"
-              className="h-8 pl-8 text-xs"
+              className="h-8 max-w-none pl-8 text-xs"
             />
           </div>
 
@@ -413,64 +521,114 @@ export function McpMatrix({
           </Select>
         </div>
 
-        <div className="overflow-x-auto rounded-md border border-border">
+        <div className="relative overflow-x-auto rounded-md border border-border">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-border bg-sidebar text-quiet">
                 <th className="px-3 py-2 font-semibold">Action</th>
                 <th className="px-3 py-2 font-semibold">MCP Tool</th>
                 <th className="px-3 py-2 font-semibold">Capability</th>
-                <th className="px-3 py-2 font-semibold">Viewer</th>
-                <th className="px-3 py-2 font-semibold">Operator</th>
-                <th className="px-3 py-2 font-semibold">Delegate</th>
-                <th className="px-3 py-2 font-semibold">Owner</th>
-                <th className="px-3 py-2 font-semibold">Worker</th>
-                <th className="px-3 py-2 font-semibold">Advisor</th>
+                {COVERAGE_KEYS.map((role) => {
+                  const isActiveCol = authMode === role;
+                  return (
+                    <th
+                      key={role}
+                      className={
+                        isActiveCol
+                          ? "bg-chosen px-2.5 py-2 text-center font-semibold text-foreground"
+                          : "px-2.5 py-2 text-center font-semibold"
+                      }
+                    >
+                      {COVERAGE_SHORT_LABELS[role]}
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {filteredActions.map((action) => {
-                const isLive = liveToolSet?.has(action.mcp.tool) ?? false;
-                return (
-                  <tr key={action.name} className={isLive ? "bg-good-tint/30" : undefined}>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onJumpToApiAction(action.name)}
-                        className="font-mono font-medium text-brand-accent hover:underline"
-                      >
-                        {action.name}
-                      </button>
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      <div className="flex items-center gap-1.5">
+              {filteredActions.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="px-4 py-6 text-center text-xs text-quiet">
+                    <span>No actions match the current filters. </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch("");
+                        setGroupFilter("all");
+                        setModeFilter("all");
+                      }}
+                      className="font-semibold text-brand-accent hover:underline"
+                    >
+                      Reset filters
+                    </button>
+                  </td>
+                </tr>
+              ) : (
+                filteredActions.map((action) => {
+                  const isLive = liveToolSet?.has(action.mcp.tool) ?? false;
+                  return (
+                    <tr key={action.name} className={isLive ? "bg-good-tint/25" : undefined}>
+                      <td className="px-3 py-2 whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => onSelectTool(action.mcp.tool)}
-                          className="font-mono text-foreground hover:text-brand-accent hover:underline"
+                          onClick={() => onJumpToApiAction(action.name)}
+                          className="font-mono font-medium text-brand-accent hover:underline"
                         >
-                          {action.mcp.tool}
+                          {action.name}
                         </button>
-                        {isLive && (
-                          <span className="font-mono text-[10px] font-semibold text-good">
-                            live
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-3 py-2 font-mono whitespace-nowrap text-soft">
-                      {action.capability}
-                    </td>
-                    {COVERAGE_KEYS.map((role) => (
-                      <td key={role} className="px-3 py-2 whitespace-nowrap">
-                        <Chip tone={action.policyCoverage[role] ? "good" : "wrong"}>
-                          {action.policyCoverage[role] ? "Covered" : "Blocked"}
-                        </Chip>
                       </td>
-                    ))}
-                  </tr>
-                );
-              })}
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onSelectTool(action.mcp.tool)}
+                            className="font-mono text-foreground hover:text-brand-accent hover:underline"
+                          >
+                            {action.mcp.tool}
+                          </button>
+                          {isLive && (
+                            <span className="font-mono text-[10px] font-semibold text-good">
+                              live
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 font-mono whitespace-nowrap text-soft">
+                        {action.capability}
+                      </td>
+                      {COVERAGE_KEYS.map((role) => {
+                        const allowed = action.policyCoverage[role];
+                        const isActiveCol = authMode === role;
+                        const isInternal = role === "run_worker" || role === "run_advisor";
+                        return (
+                          <td
+                            key={role}
+                            className={
+                              isActiveCol
+                                ? "bg-chosen/50 px-2.5 py-2 text-center whitespace-nowrap"
+                                : "px-2.5 py-2 text-center whitespace-nowrap"
+                            }
+                          >
+                            {allowed ? (
+                              <span className="relative inline-block font-mono font-semibold text-good">
+                                <span aria-hidden="true">✓</span>
+                                <span className="sr-only">Allowed</span>
+                              </span>
+                            ) : isInternal ? (
+                              <span className="text-[11px] font-medium text-wrong">Blocked</span>
+                            ) : (
+                              <span className="relative inline-block font-mono text-quiet">
+                                <span aria-hidden="true">—</span>
+                                <span className="sr-only">Denied</span>
+                              </span>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -490,7 +648,7 @@ export function McpMatrix({
           join preflight, binary Git Smart HTTP fetches, or WebSocket framing.
         </p>
 
-        <div className="overflow-x-auto rounded-md border border-border">
+        <div className="relative overflow-x-auto rounded-md border border-border">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-border bg-sidebar text-quiet">

@@ -168,8 +168,9 @@ export function isCoverageKey(mode: string): mode is CoverageKey {
 }
 
 /**
- * Builds a relative API URL that resolves identically under `/docs`, `/docs/`, or any reverse proxy
- * mount prefix without hardcoding hostnames or ports.
+ * Builds a relative API URL for `fetch()` and asset anchors so requests resolve identically under
+ * `/docs`, `/docs/`, or a reverse-proxy prefix. Visible UI labels should display `spec.fullRelPath`
+ * directly rather than leaking `./` prefixes.
  */
 export function apiUrl(path: string): string {
   const base =
@@ -204,11 +205,30 @@ export function buildAuthHeaders(
 }
 
 export function authCallerLabel(authMode: AuthMode, activeToken: string): string {
-  if (authMode === "cookie") return "Session cookie";
+  if (authMode === "cookie") return "Owner Cookie";
   if (authMode === "unauth") return "Unauthenticated";
   if (authMode === "custom") return activeToken ? "Custom bearer" : "Custom bearer (empty)";
   const profile = PROFILES.find((p) => p.key === authMode);
   return profile ? profile.label : "Unauthenticated";
+}
+
+/** Formats human-readable MCP tool traits without raw `key=boolean` debug noise. */
+export function mcpTraitsLabel(
+  mcp: { readonly readOnly: boolean; readonly destructive: boolean },
+  idempotent: boolean,
+): string {
+  const parts: string[] = [];
+  if (mcp.readOnly) {
+    parts.push("Read-only");
+  } else if (mcp.destructive) {
+    parts.push("Destructive");
+  } else {
+    parts.push("Mutating");
+  }
+  if (idempotent) {
+    parts.push("Idempotent");
+  }
+  return parts.join(" · ");
 }
 
 export function allCatalogItems(catalog: ApiCatalog | null): PortalItem[] {
