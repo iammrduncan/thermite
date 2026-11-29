@@ -1,0 +1,24 @@
+{
+  "name": "device-rocm",
+  "version": "1.0.0",
+  "description": "AMD ROCm GPU device plugin using rocm-smi and /dev/kfd.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "runner": "./src/index.ts",
+      "settings": [
+        {
+          "name": "drainMaxUtilPct",
+          "description": "Maximum GPU utilization percentage considered drained",
+          "default": "15"
+        },
+        {
+          "name": "kfdPath",
+          "description": "Path to AMD Kernel Fusion Driver device node",
+          "default": "/dev/kfd"
+        }
+      ]
+    }
+  }
+}

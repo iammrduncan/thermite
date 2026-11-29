@@ -1,0 +1,23 @@
+{
+  "name": "device-vulkan",
+  "version": "1.0.0",
+  "description": "Vulkan GPU device plugin supporting Linux DRM/Mesa and MoltenVK devices.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "runner": "./src/index.ts",
+      "settings": [
+        {
+          "name": "icdFilenames",
+          "description": "Optional VK_ICD_FILENAMES path list passed to measurement processes"
+        },
+        {
+          "name": "driDir",
+          "description": "DRM device directory to inspect for render nodes",
+          "default": "/dev/dri"
+        }
+      ]
+    }
+  }
+}

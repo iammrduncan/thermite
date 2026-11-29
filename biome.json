@@ -3,6 +3,7 @@
   "files": {
     "includes": [
       "packages/**",
+      "plugins/**",
       "scripts/**",
       "*.json",
       "!package-lock.json",
@@ -10,8 +11,11 @@
       "!node_modules",
       "!packages/*/dist",
       "!packages/*/node_modules",
+      "!plugins/*/dist",
+      "!plugins/*/node_modules",
       "!packages/design-system/src/primitives",
       "!packages/**/*.md",
+      "!plugins/**/*.md",
       "!!.claude",
       "!!.agents",
       "!!.internal",

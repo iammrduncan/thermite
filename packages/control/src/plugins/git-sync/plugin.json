@@ -1,7 +1,7 @@
 {
   "name": "git-sync",
   "version": "1.0.0",
-  "description": "Bundled Git auto-sync on champions (push, tag, GitHub PR, local) and incremental pull bundles.",
+  "description": "Bundled Git auto-sync on champions (push, tag, GitHub/GitLab/Gitea PR/MR, local) and incremental pull bundles.",
   "license": "Apache-2.0",
   "extensions": {
     "com.usethermite": {
@@ -14,9 +14,45 @@
           "default": "origin"
         },
         {
+          "name": "forge",
+          "description": "Explicit git forge override for PR/MR sync (github, gitlab, or gitea)"
+        },
+        {
+          "name": "allowedHosts",
+          "description": "Comma-separated allowlist of trusted git and forge hostnames"
+        },
+        {
           "name": "githubApiBase",
           "description": "GitHub REST API base URL",
           "default": "https://api.github.com"
+        },
+        {
+          "name": "gitlabApiBase",
+          "description": "GitLab REST API v4 base URL (for self-hosted GitLab)"
+        },
+        {
+          "name": "giteaApiBase",
+          "description": "Gitea/Forgejo REST API v1 base URL (for self-hosted Gitea or Forgejo)"
+        },
+        {
+          "name": "git_token",
+          "description": "Generic HTTPS git push token",
+          "secret": true
+        },
+        {
+          "name": "github_token",
+          "description": "GitHub API and HTTPS push token",
+          "secret": true
+        },
+        {
+          "name": "gitlab_token",
+          "description": "GitLab API (PRIVATE-TOKEN) and HTTPS push token",
+          "secret": true
+        },
+        {
+          "name": "gitea_token",
+          "description": "Gitea/Forgejo API and HTTPS push token",
+          "secret": true
         },
         {
           "name": "bundlesDir",

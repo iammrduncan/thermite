@@ -1220,7 +1220,7 @@
       </nav>
 
       <div class="header-actions">
-        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-8">Goal 8</a>
+        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-10">Goal 10</a>
         <a class="btn btn-sm header-doc-btn" href="../cutover-runbook.md">Cutover Runbook</a>
         <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
           <span id="theme-label">Dark</span>
@@ -1239,7 +1239,8 @@
         <a href="../decisions.md">Decisions</a>
       </div>
       <div class="mobile-drawer-docs">
-        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-8">Goal 8 Handoff</a>
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-10">Goal 10 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-8">Goal 8 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-7">Goal 7 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
@@ -1263,14 +1264,14 @@
             <h1>Goal Handoffs Hub</h1>
             <p class="lead">
               Hands-on verification guides, Magnesium-built live API &amp; MCP portal launchers, Magnesium design guidelines &amp; anti-slop gallery links, relative-path code walkthroughs, and honest scorecards for every completed goal on branch <code>v1</code>.
-              Wave 1 (Goals 0–8) is complete and ready for owner-gated <code>v1.0.0</code> cutover or Wave 2 plugin goals.
+              Wave 1 (Goals 0–8) is complete and Wave 2 plugin delivery is underway with <strong>Goal 10</strong> (independent device &amp; compute plugins + GitLab/Gitea PR adapters, <code>0</code> <code>packages/core</code> LOC added).
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-8">Goal 8 Handoff</a>
+              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-10">Goal 10 Handoff</a>
               <a class="btn" href="../cutover-runbook.md">v1.0.0 Cutover Runbook</a>
               <a class="btn" href="#top-launchers">Live Web UI &amp; Portal</a>
               <a class="btn" href="#gallery-launcher">Magnesium Gallery</a>
-              <a class="btn" href="#tracker">Wave 1 Tracker</a>
+              <a class="btn" href="#tracker">Wave 1 &amp; 2 Tracker</a>
               <a class="btn" href="#standing-rules">4 Standing Rules</a>
               <a class="btn" href="./index.html">Architecture</a>
             </div>
@@ -1279,14 +1280,14 @@
           <aside class="hero-summary-box" aria-label="v1 execution snapshot">
             <div class="hero-summary-title">
               <span>Branch <code>v1</code> Build Snapshot</span>
-              <span class="chip chip-good">Wave 1 · 9 / 9 Done</span>
+              <span class="chip chip-good">Wave 1 Done · G10 Done</span>
             </div>
             <ul class="hero-summary-list">
-              <li><span class="k">Latest Completed</span><span class="v mono">Goal 8 (Daemons, setup.sh, Docs &amp; CI)</span></li>
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 10 (Devices, Cloud &amp; Forges)</span></li>
+              <li><span class="k">Core Footprint (G10)</span><span class="v mono">0 core LOC · 5 plugins (2,806 LOC)</span></li>
+              <li><span class="k">Next Up (Owner Order)</span><span class="v">Goal 13 · knowledge-semantic (pgvector)</span></li>
+              <li><span class="k">Goal 10 Verification</span><span class="v mono">32/32 G10 + 6/6 CLI · 18/18 audit</span></li>
               <li><span class="k">Wave 1 Cutover</span><span class="v">Owner-ready (<a href="../cutover-runbook.md">cutover-runbook.md</a>)</span></li>
-              <li><span class="k">Wave 2 Next Up</span><span class="v">Goal 9 · harness-claude &amp; harness-agy</span></li>
-              <li><span class="k">Workspace Tests</span><span class="v mono">174 / 174 pass · 20 / 20 audit fixes</span></li>
-              <li><span class="k">Auto-Generated Ref</span><span class="v mono">35 actions (100% MCP) · 17 non-MCP · 15 CLI</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
           </aside>
@@ -1367,8 +1368,8 @@
           </div>
 
           <div class="next-goal-bar">
-            <span class="section-kicker" style="margin:0;">Wave 2 Next Step — Goal 9:</span>
-            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 9 from docs/plan/v1/roadmap.md on branch v1 (external CLI harnesses as independent plugins: harness-claude and harness-agy on the HarnessPlugin seam)</div>
+            <span class="section-kicker" style="margin:0;">Next Step (Owner Order) — Goal 13:</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 13 from docs/plan/v1/roadmap.md on branch v1 (semantic and extended Knowledge plugins: knowledge-semantic on pgvector halfvec HNSW + optional knowledge-ingest-pdf on KbPluginHooks)</div>
             <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
           </div>
 
@@ -1390,7 +1391,7 @@
             <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
             <h2>Wave 1 Progress Tracker (Goals 0–8)</h2>
             <p>
-              Select <strong>Goal 8</strong>, <strong>Goal 7</strong>, <strong>Goal 6</strong>, <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
+              Select <strong>Goal 10</strong> (in Wave 2 below) or <strong>Goals 8–1</strong> to open its hands-on handoff walkthrough.
               Wave 1 is complete; Goals 9–14 ship strictly as optional plugins with zero core edits.
             </p>
           </div>
@@ -1502,7 +1503,7 @@
             </div>
           </button>
 
-          <button type="button" class="milestone-card is-selected" data-select-goal="goal-8">
+          <button type="button" class="milestone-card" data-select-goal="goal-8">
             <div class="milestone-top">
               <span class="milestone-id">GOAL 8</span>
               <span class="chip chip-good">Done</span>
@@ -1511,40 +1512,93 @@
             <div class="milestone-desc">Production <code>thermite-control</code> &amp; <code>thermite-runner</code> daemons, <code>setup.sh</code>/<code>join.sh</code>/<code>agent-setup.txt</code>, 3-service <code>deploy/compose.yaml</code>, <code>systemd</code>/<code>launchd</code>, atomic rollback updates, generated API/MCP/CLI docs, lean v1 CI, and cutover runbook.</div>
             <div class="milestone-foot">
               <span>Wave 1 MVP Complete</span>
-              <span>Viewing handoff</span>
+              <span>Open Goal 8 handoff</span>
             </div>
           </button>
         </div>
 
-        <div class="post-mvp-wrap" aria-label="Post-MVP plugin goals 9 through 14">
+        <div class="post-mvp-wrap" aria-label="Wave 2 and Post-MVP plugin milestones Goals 9 through 14">
           <div class="post-mvp-head">
-            <h3 style="margin:0;">Post-MVP Plugins (Goals 9–14)</h3>
-            <span class="quiet-meta mono">Wave 2 Next: Goal 9 · Zero core LOC</span>
+            <h3 style="margin:0;">Wave 2 &amp; Plugin Milestones (Goals 9–14)</h3>
+            <span class="quiet-meta mono">Goal 9 Deferred · Goal 10 Done · Goal 13 Next · 0 core LOC</span>
           </div>
           <div class="post-mvp-grid">
-            <div class="post-mvp-item" style="border-color:var(--needs-edge);background:var(--needs-card);">
-              <strong>Goal 9 · v1.1 External Harnesses (Next)</strong>
-              <code>harness-claude</code>, <code>harness-agy</code>, optional <code>harness-codex</code>/<code>pi</code> via <code>HarnessPlugin</code>.
+            <div class="milestone-card">
+              <div class="milestone-top">
+                <span class="milestone-id">GOAL 9 · v1.1</span>
+                <span class="chip chip-idle">Deferred</span>
+              </div>
+              <div class="milestone-title">External CLI Harnesses</div>
+              <div class="milestone-desc"><code>harness-claude</code>, <code>harness-agy</code>, optional <code>harness-codex</code>/<code>pi</code> via <code>HarnessPlugin</code>. Deferred per owner execution order.</div>
+              <div class="milestone-foot">
+                <span>0 core LOC</span>
+                <span>Deferred</span>
+              </div>
             </div>
-            <div class="post-mvp-item">
-              <strong>Goal 10 · v1.1 Devices, Cloud &amp; Forges</strong>
-              <code>device-vulkan</code>/<code>rocm</code>, <code>compute-ssh</code>/<code>k8s</code>/<code>runpod</code>, GitLab &amp; Gitea PR adapters.
+
+            <button type="button" class="milestone-card is-selected" data-select-goal="goal-10">
+              <div class="milestone-top">
+                <span class="milestone-id">GOAL 10 · v1.1</span>
+                <span class="chip chip-good">Done</span>
+              </div>
+              <div class="milestone-title">Devices, Cloud Compute &amp; Forges</div>
+              <div class="milestone-desc"><code>device-vulkan</code>/<code>rocm</code>, <code>compute-ssh</code>/<code>k8s</code>/<code>runpod</code>, plus GitLab MR &amp; Gitea/Forgejo PR adapters in bundled <code>git-sync</code>.</div>
+              <div class="milestone-foot">
+                <span>0 core LOC · 2,806 plugin LOC · 18 audit fixes</span>
+                <span>Viewing handoff</span>
+              </div>
+            </button>
+
+            <div class="milestone-card">
+              <div class="milestone-top">
+                <span class="milestone-id">GOAL 11 · v1.2</span>
+                <span class="chip chip-idle">Deferred</span>
+              </div>
+              <div class="milestone-title">Remote WebRTC Pairing &amp; PWA</div>
+              <div class="milestone-desc"><code>web-pairing</code> (<code>web.usethermite.com</code>) Noise+Ed25519 QR/SAS WebRTC bridge &amp; <code>VitePWA</code>.</div>
+              <div class="milestone-foot">
+                <span>Skipped for now</span>
+                <span>Wave 3</span>
+              </div>
             </div>
-            <div class="post-mvp-item">
-              <strong>Goal 11 · v1.2 Remote Pairing &amp; PWA</strong>
-              <code>web-pairing</code> (<code>web.usethermite.com</code>) Noise+Ed25519 QR/SAS WebRTC bridge &amp; <code>VitePWA</code>.
+
+            <div class="milestone-card">
+              <div class="milestone-top">
+                <span class="milestone-id">GOAL 12 · v1.2</span>
+                <span class="chip chip-idle">Deferred</span>
+              </div>
+              <div class="milestone-title">Live Publishing &amp; Distillation</div>
+              <div class="milestone-desc"><code>live-publish</code> (<code>thermite live</code>) on <code>live-reader</code> NKey &amp; streaming <code>distill-jsonl</code> exporter.</div>
+              <div class="milestone-foot">
+                <span>Skipped for now</span>
+                <span>Wave 3</span>
+              </div>
             </div>
-            <div class="post-mvp-item">
-              <strong>Goal 12 · v1.2 Live &amp; Distillation</strong>
-              <code>live-publish</code> (<code>thermite live</code>) on <code>live-reader</code> NKey &amp; streaming <code>distill-jsonl</code> exporter.
+
+            <div class="milestone-card is-next">
+              <div class="milestone-top">
+                <span class="milestone-id">GOAL 13 · v1.2</span>
+                <span class="chip chip-needs">Next</span>
+              </div>
+              <div class="milestone-title">Semantic &amp; Extended Knowledge</div>
+              <div class="milestone-desc"><code>knowledge-semantic</code> (<code>pgvector</code> partial <code>halfvec</code> HNSW + cosine RRF) &amp; optional <code>knowledge-ingest-pdf</code> on <code>KbPluginHooks</code>.</div>
+              <div class="milestone-foot">
+                <span>Owner order: Next up</span>
+                <span>Wave 3</span>
+              </div>
             </div>
-            <div class="post-mvp-item">
-              <strong>Goal 13 · v1.2 Semantic Knowledge</strong>
-              <code>knowledge-semantic</code> (<code>pgvector</code> partial <code>halfvec</code> HNSW), optional <code>bm25</code> &amp; <code>ingest-pdf</code>.
-            </div>
-            <div class="post-mvp-item">
-              <strong>Goal 14 · v1.3 Copilot &amp; SQL Explorer</strong>
-              <code>thermy</code> operator copilot, read-only <code>sql-explorer</code>, <code>⌘K</code> search, and custom judge packs.
+
+            <div class="milestone-card">
+              <div class="milestone-top">
+                <span class="milestone-id">GOAL 14 · v1.3</span>
+                <span class="chip chip-idle">Planned</span>
+              </div>
+              <div class="milestone-title">Copilot &amp; SQL Explorer</div>
+              <div class="milestone-desc"><code>thermy</code> operator copilot, read-only <code>sql-explorer</code>, <code>⌘K</code> search, and custom judge packs.</div>
+              <div class="milestone-foot">
+                <span>0 core LOC</span>
+                <span>Wave 4</span>
+              </div>
             </div>
           </div>
         </div>
@@ -1552,7 +1606,7 @@
     </section>
 
     <!-- =====================================================================
-         SECTION 3: Interactive Goal Handoff Guides (Goal 8 Default, Goal 7..Goal 1)
+         SECTION 3: Interactive Goal Handoff Guides (Goal 10 Default, Goal 8..Goal 1)
          ===================================================================== -->
     <section id="handoff-guide" class="section">
       <div class="wrap">
@@ -1565,9 +1619,13 @@
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
-          <button id="tab-goal-8" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-8" data-goal-tab="goal-8">
-            <span>Goal 8 · Daemons, setup.sh, Docs &amp; Cutover</span>
+          <button id="tab-goal-10" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-10" data-goal-tab="goal-10">
+            <span>Goal 10 · Devices, Cloud &amp; Forges</span>
             <span class="tab-meta">Latest</span>
+          </button>
+          <button id="tab-goal-8" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-8" data-goal-tab="goal-8">
+            <span>Goal 8 · Daemons, setup.sh, Docs &amp; Cutover</span>
+            <span class="tab-meta">Wave 1 MVP</span>
           </button>
           <button id="tab-goal-7" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-7" data-goal-tab="goal-7">
             <span>Goal 7 · Unified CLI &amp; Core Web UI</span>
@@ -1600,9 +1658,313 @@
         </div>
 
         <!-- ===================================================================
-             TAB PANEL: GOAL 8 (Featured Default — Wave 1 MVP Complete)
+             TAB PANEL: GOAL 10 (Featured Default — Wave 2 Devices, Cloud & Forges)
              =================================================================== -->
-        <div id="panel-goal-8" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-8">
+        <div id="panel-goal-10" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-10">
+          <div class="panel-stack">
+
+            <!-- 1. Verify Goal 10 Plugins, Multi-Forge git-sync & Zero Core Bloat -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 10 · Step 1 of 4</p>
+                  <h3>Verify Independent Device &amp; Compute Plugins, Multi-Forge <code>git-sync</code> &amp; Hygiene</h3>
+                  <p style="font-size:13px;margin-top:4px;">Run auto-discovered typecheck and Biome lint across both <code>packages/</code> and <code>plugins/</code>, execute the 5 standalone plugin suites (real <code>-pgid</code> kills + loopback mock REST/GraphQL servers), and verify multi-forge <code>git-sync</code> (GitHub, GitLab subgroup <code>%2F</code>, Gitea/Forgejo/Codeberg) with zero <code>packages/core</code> changes.</p>
+                </div>
+                <span class="quiet-meta mono">0 Core LOC · 5 Plugins · 32 / 32 G10 + 6 / 6 CLI</span>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Auto-Discovered Plugin Typecheck &amp; Biome Lint (<code>packages/</code> + <code>plugins/</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 13 tsconfigs pass (5 plugins auto-discovered) · 0 Biome errors across 321 files</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Verify scripts/typecheck.mjs and biome.json cover plugins/** automatically</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g10-cmd-1">Copy</button>
+                    </div>
+                    <pre><code id="g10-cmd-1">npm run typecheck &amp;&amp; npm run lint</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Hardware Device Plugins (<code>device-vulkan</code> &amp; <code>device-rocm</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 10 / 10 pass (PluginHost.load, Mesa/MoltenVK &amp; rocm-smi JSON/CSV, rolling tail &gt;256 KiB, safe parseBytes, free-GPU &amp; token lock, real -pgid ESRCH kills)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Run Vulkan (/dev/dri) and ROCm (/dev/kfd) device plugin test suites</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g10-cmd-2">Copy</button>
+                    </div>
+                    <pre><code id="g10-cmd-2">node scripts/test.mjs plugins/device-vulkan/tests/device-vulkan.test.ts plugins/device-rocm/tests/device-rocm.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Cloud &amp; Cluster Compute Plugins (<code>compute-ssh</code>, <code>compute-k8s</code>, <code>compute-runpod</code>) &amp; CLI Env Token</strong>
+                    </div>
+                    <span class="expect-note">Expect: 10 / 10 compute + 6 / 6 CLI pass (stdin/THERMITE_JOIN_TOKEN env, async wall polling, Secret-before-Pod + full cleanup, scrub-before-slice)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Run SSH, Kubernetes REST, RunPod GraphQL, and CLI join-env test suites</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g10-cmd-3">Copy</button>
+                    </div>
+                    <pre><code id="g10-cmd-3">node scripts/test.mjs plugins/compute-ssh/tests/compute-ssh.test.ts plugins/compute-k8s/tests/compute-k8s.test.ts plugins/compute-runpod/tests/compute-runpod.test.ts packages/cli/tests/cli.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">04</span>
+                      <strong>Multi-Forge <code>git-sync</code> (GitHub, GitLab &amp; Gitea/Forgejo) &amp; Public-Repo Check</strong>
+                    </div>
+                    <span class="expect-note">Expect: 12 / 12 pass (host allowlist/SSRF guard, nested %2F MR, Gitea pagination &amp; fork filter, 302 refusal, scrub-before-slice) · 0 hits in Goal 10 files</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Run real loopback HTTP forge tests and public-repo check</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g10-cmd-4">Copy</button>
+                    </div>
+                    <pre><code id="g10-cmd-4">node scripts/test.mjs packages/control/tests/git-sync.test.ts
+node scripts/checks/public.mjs --untracked</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 10 · Step 2 of 4</p>
+                  <h3>"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root. Zero edits landed in <code>packages/core</code>, <code>packages/runner</code>, <code>packages/ui</code>, <code>deploy/Dockerfile</code>, or <code>package-lock.json</code>.</p>
+                </div>
+                <span class="quiet-meta mono">2,806 Plugin LOC · +391 Forge Adapter LOC · 0 Core LOC</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:190px;">Subsystem</th>
+                      <th>Relative Paths &amp; Size</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Plugin Auto-Discovery &amp; Zero Core Bloat</strong></td>
+                      <td class="path-cell">
+                        <code>scripts/typecheck.mjs</code> (63 LOC)<br>
+                        <code>scripts/test.mjs</code> (104 LOC)<br>
+                        <code>biome.json</code> (<code>plugins/**</code>)<br>
+                        <span class="quiet-meta">0 packages/core LOC added</span>
+                      </td>
+                      <td><code>scripts/typecheck.mjs</code> and <code>scripts/test.mjs</code> auto-discover <code>plugins/*/tsconfig.json</code> and <code>plugins/*/tests/**/*.test.ts</code> alongside <code>packages/</code>; <code>biome.json</code> includes <code>plugins/**</code> so Goals 10 &amp; 13 plugins lint automatically with zero <code>deploy/Dockerfile</code> or <code>package-lock.json</code> bloat.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Vulkan Device Plugin (<code>registerDevice</code>)</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/device-vulkan/plugin.json</code><br>
+                        <code>plugins/device-vulkan/src/index.ts</code> (491 LOC)<br>
+                        <code>plugins/device-vulkan/tests/device-vulkan.test.ts</code> (489 LOC)
+                      </td>
+                      <td>Probes <code>/dev/dri</code> (<code>renderD*</code>) + <code>vulkaninfo --summary</code> (Mesa multi-GPU, MoltenVK, CPU rasterizer filtering, safe <code>parseBytes</code>, graceful <code>[]</code>); free-GPU &amp; per-allocation token lock (<code>CONFLICT</code>); lazy <code>probe()</code> + single primary <code>MESA_VK_DEVICE_SELECT</code>; <code>checkDrained</code>; 256 KiB rolling-tail <code>-pgid</code> <code>measure()</code> + <code>telemetry()</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>ROCm Device Plugin (<code>registerDevice</code>)</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/device-rocm/plugin.json</code><br>
+                        <code>plugins/device-rocm/src/index.ts</code> (575 LOC)<br>
+                        <code>plugins/device-rocm/tests/device-rocm.test.ts</code> (510 LOC)
+                      </td>
+                      <td>Probes <code>/dev/kfd</code> + <code>rocm-smi</code> JSON (warning-prefixed JSON extraction + <code>--csv</code> fallback, safe <code>parseBytes</code>, graceful <code>[]</code>); free-GPU &amp; per-allocation token lock exporting <code>ROCR_VISIBLE_DEVICES</code> / <code>HIP_VISIBLE_DEVICES</code>; drain check (<code>--showpids</code> incl. blank-count safety + <code>--showuse</code>); rolling-tail <code>-pgid</code> <code>measure()</code> + <code>telemetry()</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>SSH Compute Plugin &amp; CLI Env Token (<code>registerCompute</code>)</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/compute-ssh/plugin.json</code><br>
+                        <code>plugins/compute-ssh/src/index.ts</code> (509 LOC)<br>
+                        <code>plugins/compute-ssh/tests/compute-ssh.test.ts</code> (381 LOC)<br>
+                        <code>packages/cli/src/ergonomic.ts</code> (409 LOC)<br>
+                        <code>packages/cli/tests/cli.test.ts</code> (1,190 LOC)
+                      </td>
+                      <td>Strict allowlist validation (<code>shell: false</code>, <code>strictHostKeyChecking</code> limited to <code>yes</code>/<code>accept-new</code>, safe <code>"$HOME"</code> <code>~/</code> expansion, IPv6 bracket stripping, <code>t.signal</code> wiring); stdin -&gt; <code>THERMITE_JOIN_TOKEN</code> env fallback in <code>thermite join</code> (zero <code>--token</code> in local or remote <code>ps</code> argv); fail-closed <code>wallProof.passed === true</code> gating; scrub-before-slice; idempotent <code>terminate</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Kubernetes Compute Plugin (<code>registerCompute</code>)</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/compute-k8s/plugin.json</code><br>
+                        <code>plugins/compute-k8s/src/index.ts</code> (684 LOC)<br>
+                        <code>plugins/compute-k8s/tests/compute-k8s.test.ts</code> (491 LOC)
+                      </td>
+                      <td>Direct K8s REST API (<code>redirect: "manual"</code> + <code>opaqueredirect</code>, HTTPS-only remote, <code>k8s_token</code>); discovers ready CPU + NVIDIA/AMD GPU pools; creates ephemeral <code>secretKeyRef</code> BEFORE hardened non-root Pod inside <code>try/finally</code>, snapshots existing IDs &amp; polls async <code>wallPassed === true</code> on unique <code>instanceId</code>, deletes Secret in <code>finally</code> and Pod on any failure, + <code>wss://&lt;control&gt;/nats</code> fallback.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>RunPod Compute Plugin (<code>registerCompute</code>)</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/compute-runpod/plugin.json</code><br>
+                        <code>plugins/compute-runpod/src/index.ts</code> (547 LOC)<br>
+                        <code>plugins/compute-runpod/tests/compute-runpod.test.ts</code> (419 LOC)
+                      </td>
+                      <td>GraphQL API (<code>redirect: "manual"</code> + <code>opaqueredirect</code>, HTTPS-only remote, fail-closed <code>runpod_api_key</code>); <code>gpuTypes</code> VRAM discovery; firewalled WSS/leaf provisioning (<code>THERMITE_NATS_PREFER_WS=1</code>, <code>THERMITE_NATS_LEAF_MODE=1</code>, <code>ports: ""</code>); pre-enrollment ID snapshot + async <code>wallPassed === true</code> polling; auto-terminates failed pods without swallowing auth errors; scrub-before-slice on both secrets.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Multi-Forge PR Adapters (<code>git-sync</code>)</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/plugins/git-sync/plugin.json</code> (64 LOC)<br>
+                        <code>packages/control/src/plugins/git-sync/gitlab.ts</code> (188 LOC)<br>
+                        <code>packages/control/src/plugins/git-sync/gitea.ts</code> (203 LOC)<br>
+                        <code>packages/control/src/plugins/git-sync/index.ts</code> (543 LOC)<br>
+                        <code>packages/control/tests/git-sync.test.ts</code> (1,984 LOC)
+                      </td>
+                      <td><code>gitlab.ts</code>: nested subgroup <code>%2F</code> encoding, idempotent REST v4 MR upsert (exact branch match, <code>PRIVATE-TOKEN</code>), <code>oauth2</code> HTTPS push. <code>gitea.ts</code>: paginated Gitea/Forgejo/Codeberg REST v1 PR upsert with <code>head.repo</code> fork collision filtering. Both enforce exact host allowlisting (<code>allowedHosts</code> / pinned <code>*ApiBase</code> / well-known hosts across API + push auth), <code>redirect: "manual"</code>, WHATWG path parsing (no <code>\</code> or userinfo), and scrub-before-slice across all 4 secrets.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 3. Security & Plugin Seam Highlights -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 10 · Step 3 of 4</p>
+                  <h3>Plugin Architecture &amp; Fail-Closed Security Boundaries</h3>
+                  <p style="font-size:13px;margin-top:4px;">Goal 10 proves the Wave 1 plugin architecture end-to-end: five hardware and cloud drivers landed outside <code>packages/</code> with zero core edits and strict credential isolation hardened by an 18-finding independent audit.</p>
+                </div>
+                <span class="quiet-meta mono">com.usethermite manifests · PluginHost seams</span>
+              </div>
+
+              <div class="two-col">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Zero Core Bloat Proof</h4>
+                  <ul class="clean-list">
+                    <li><strong><code>0</code> Core LOC Added:</strong> <code>packages/core</code>, <code>packages/runner</code>, <code>packages/ui</code>, <code>deploy/Dockerfile</code>, and <code>package-lock.json</code> stayed completely untouched (only targeted <code>git-sync</code> multi-forge adapters in Control and <code>THERMITE_JOIN_TOKEN</code> env fallback in CLI).</li>
+                    <li><strong>Auto-Discovered Toolchain:</strong> Drop a plugin under <code>plugins/&lt;name&gt;/</code> with <code>plugin.json</code> + <code>tsconfig.json</code>, and <code>npm run typecheck</code>, <code>npm test</code>, and <code>npm run lint</code> pick it up automatically.</li>
+                    <li><strong>Public Seams Only:</strong> All 5 plugins use only <code>registerDevice</code>, <code>registerCompute</code>, <code>registerActions</code>, <code>provide</code>, <code>secrets</code>, <code>settings</code>, and <code>callAction</code>.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Fail-Closed Credential &amp; Wall Controls</h4>
+                  <ul class="clean-list">
+                    <li><strong>Zero Argv &amp; SSRF Leakage:</strong> Stdin -&gt; <code>THERMITE_JOIN_TOKEN</code> env on SSH (zero <code>--token</code> in <code>ps</code>), Secret-before-Pod <code>secretKeyRef</code> deleted in <code>finally</code> on K8s, strict forge host allowlisting across API + HTTPS push, <code>redirect: "manual"</code>, HTTPS-only remote APIs, and scrub-before-slice on every secret.</li>
+                    <li><strong>Async Wall Proof &amp; Instance Isolation:</strong> Compute plugins snapshot pre-existing <code>machineId</code>s, bind unique <code>instanceId</code> names, poll until <code>wallPassed === true</code>, and auto-delete failed K8s Pods &amp; RunPod pods.</li>
+                    <li><strong>Process-Group &amp; Lock Isolation:</strong> Both Vulkan and ROCm device plugins enforce free-GPU token locks, 256 KiB rolling-tail <code>measure()</code> buffers, safe <code>parseBytes</code>, and real <code>-pgid</code> <code>SIGTERM</code>-&gt;<code>SIGKILL</code> cleanup.</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. Goal 10 Scorecard, Honest Gaps & Goal 13 Next Step -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 10 · Step 4 of 4</p>
+                  <h3>Goal 10 Scorecard, Honest Test Boundaries &amp; Goal 13 Next Step</h3>
+                </div>
+                <span class="quiet-meta mono">18 / 18 Audit Fixes · Goal 10 Done · Next: Goal 13</span>
+              </div>
+
+              <div class="kpi-strip">
+                <div class="kpi-cell">
+                  <div class="kpi-label">Core Bloat</div>
+                  <div class="kpi-val is-good num">0 LOC</div>
+                  <div class="kpi-sub"><code>packages/core</code>, <code>runner</code>, <code>ui</code>, <code>Dockerfile</code> &amp; <code>package-lock.json</code> untouched</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Standalone Plugins</div>
+                  <div class="kpi-val num">2,806 LOC</div>
+                  <div class="kpi-sub"><code>1,066</code> devices (<code>491</code> Vulkan + <code>575</code> ROCm) · <code>1,740</code> compute (<code>509</code> SSH + <code>684</code> K8s + <code>547</code> RunPod)</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Multi-Forge git-sync</div>
+                  <div class="kpi-val num">+391 LOC</div>
+                  <div class="kpi-sub"><code>188</code> <code>gitlab.ts</code> + <code>203</code> <code>gitea.ts</code> · host allowlist + 4-secret scrub · <code>12 / 12</code> tests</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Goal 10 Verification</div>
+                  <div class="kpi-val is-good num">32 / 32 + 6</div>
+                  <div class="kpi-sub"><code>10</code> device + <code>10</code> compute + <code>12</code> forge + <code>6</code> CLI tests · <code>18 / 18</code> audit fixes · <code>0</code> public hits</div>
+                </div>
+              </div>
+
+              <div class="two-col" style="margin-bottom:18px;">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Verified For Real (In-Process &amp; Loopback)</h4>
+                  <ul class="clean-list">
+                    <li><strong>PluginHost &amp; Door Actions:</strong> All 5 standalone plugins loaded via <code>PluginHost.load</code>, registered device/compute/action contracts, and unloaded cleanly.</li>
+                    <li><strong>Real OS <code>-pgid</code> Kills &amp; Rolling Tail:</strong> <code>device-vulkan</code> and <code>device-rocm</code> spawned real child/grandchild processes verifying <code>ESRCH</code> teardown on timeout/<code>AbortSignal</code> plus <code>&gt;256 KiB</code> trailing JSON metric retention.</li>
+                    <li><strong>Real Loopback HTTP &amp; CLI E2E:</strong> Verified GitLab nested subgroup <code>%2F</code> MR upsert, Gitea paginated/fork-filtered PR upsert, C1 host-allowlist SSRF guard, 302 redirect refusal, K8s REST Secret-before-Pod + cleanup, RunPod GraphQL async wall polling/auto-termination, and <code>THERMITE_JOIN_TOKEN</code> env fallback in <code>packages/cli</code>.</li>
+                    <li><strong>Repo-Wide Tooling:</strong> <code>npm run typecheck</code> (13 configs), <code>npm run lint</code> (321 files incl. 25 under <code>plugins/</code>), and <code>check:public</code> (0 hits in Goal 10 files) passed cleanly.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Not Yet Run on Live External Hardware/Clouds (Honest Gap)</h4>
+                  <ul class="clean-list">
+                    <li><strong>Physical Vulkan &amp; AMD ROCm GPUs:</strong> <code>/dev/dri</code> + <code>vulkaninfo --summary</code> and <code>/dev/kfd</code> + <code>rocm-smi</code> parsers were verified with realistic Mesa, MoltenVK, warning-prefixed JSON, and CSV fixtures; live GPU benchmark execution awaits physical hardware.</li>
+                    <li><strong>Live SSH, Kubernetes &amp; RunPod Clouds:</strong> <code>compute-ssh</code>, <code>compute-k8s</code>, and <code>compute-runpod</code> were verified against stubbed SSH executors and local loopback REST/GraphQL servers rather than a live cluster or paid RunPod account.</li>
+                    <li><strong>Live Hosted GitLab / Codeberg Remotes:</strong> Multi-forge push and MR/PR upsert ran against local bare Git repos and loopback HTTP servers; real external forge tokens remain owner-run.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-card-title">Next Step (Owner Order: Goal 10 -&gt; Goal 13) — Semantic &amp; Extended Knowledge Plugins</span>
+                  <button type="button" class="btn btn-xs" data-copy-target="g10-next-goal-cmd">Copy command</button>
+                </div>
+                <pre><code id="g10-next-goal-cmd">/swarm /goal Execute Goal 13 from docs/plan/v1/roadmap.md on branch v1 (semantic and extended Knowledge plugins: knowledge-semantic on pgvector halfvec HNSW + optional knowledge-ingest-pdf on KbPluginHooks)</code></pre>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 18 security, reliability &amp; correctness findings (1 CRITICAL, 5 HIGH, 8 MEDIUM, 4 LOW) caught &amp; fixed during Goal 10 independent audit</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><strong>[CRITICAL C1] SSRF &amp; forge token exfiltration via untrusted campaign <code>repoUrl</code> (<code>git-sync/{index,gitlab,gitea}.ts</code>):</strong> replaced substring host matching in <code>detectForgeHint</code> with exact well-known hosts (<code>github.com</code>, <code>gitlab.com</code>, <code>codeberg.org</code>) or pinned non-loopback <code>*ApiBase</code> / explicit <code>settings.allowedHosts</code>, enforced on both forge API calls and HTTPS push auth.</li>
+                  <li><strong>[HIGH H1] Async wall probe polling (<code>compute-k8s</code>, <code>compute-runpod</code>):</strong> kept polling <code>machines.list</code> until <code>wallPassed === true</code> or <code>deadline</code> expires (failing fast only on <code>status === "retired"</code> or K8s Pod <code>Failed</code>/<code>Succeeded</code>) instead of falsely failing on initial <code>wall_passed = FALSE</code>.</li>
+                  <li><strong>[HIGH H2] Pre-existing &amp; retired machine collisions (<code>compute-k8s</code>, <code>compute-runpod</code>):</strong> snapshotted existing <code>machineId</code>s before Secret/bootstrap delivery, excluded pre-existing and non-<code>online</code> rows, and bound <code>THERMITE_RUNNER_NAME</code> to the unique <code>instanceId</code>.</li>
+                  <li><strong>[HIGH H3] Zero remote <code>ps</code> argv token exposure (<code>compute-ssh</code>, <code>packages/cli/src/ergonomic.ts</code>):</strong> added <code>THERMITE_JOIN_TOKEN</code> env fallback in <code>thermite join</code> (with error redaction) and switched <code>compute-ssh</code> to read stdin into exported <code>THERMITE_JOIN_TOKEN</code> and run <code>exec thermite join &lt;url&gt; --json</code> without <code>--token</code> on argv.</li>
+                  <li><strong>[HIGH H4] Slice-before-scrub partial token prefix leaks (<code>compute-{ssh,k8s,runpod}</code>, <code>git-sync/{gitlab,gitea}.ts</code>):</strong> scrubbed full raw/JSON error bodies (and <code>e.details</code>) BEFORE <code>.slice(0, N)</code> across all 5 modules.</li>
+                  <li><strong>[HIGH H5] K8s Pod &amp; ephemeral Secret cleanup ordering (<code>compute-k8s</code>):</strong> created ephemeral Secret BEFORE Pod inside <code>try/finally</code> (eliminating <code>CreateContainerConfigError</code> backoff and post-commit etcd Secret leaks) and deleted the Pod in <code>catch</code> on any <code>enroll()</code> failure.</li>
+                  <li><strong>[MEDIUM M1] Backslash authority/path confusion &amp; userinfo creds (<code>git-sync/{gitlab,gitea}.ts</code>):</strong> rejected <code>\</code>, <code>http://</code> remote URLs, HTTPS userinfo, and SSH passwords, deriving repo paths strictly from WHATWG <code>u.pathname</code>.</li>
+                  <li><strong>[MEDIUM M2] Gitea open PR pagination &amp; fork collision (<code>git-sync/gitea.ts</code>):</strong> paginated <code>GET /pulls?state=open&amp;limit=50&amp;page=1..20</code> and matched <code>head.repo</code> against target <code>owner/repo</code> to ignore unrelated fork PRs.</li>
+                  <li><strong>[MEDIUM M3] Rolling tail metrics buffer (<code>device-vulkan</code>, <code>device-rocm</code>):</strong> replaced 256 KiB head truncation in <code>measure()</code> with bounded rolling tail (<code>capTail</code>) so verbose <code>&gt;256 KiB</code> benchmarks retain their trailing JSON metrics line.</li>
+                  <li><strong>[MEDIUM M4] Safe <code>parseBytes</code> (<code>device-vulkan</code>, <code>device-rocm</code>):</strong> rejected leading <code>-</code>, parsed unit-qualified sizes (<code>TiB</code>..<code>B</code>) before raw byte counts (fixing <code>"196608 MiB"</code>), and enforced <code>BigInt &lt;= MAX_SAFE_INTEGER</code> &amp; <code>Number.isSafeInteger</code>.</li>
+                  <li><strong>[MEDIUM M5] Free-GPU selection &amp; per-allocation token lock (<code>device-vulkan</code>, <code>device-rocm</code>):</strong> <code>allocate([], jobId)</code> picks the first free GPU; allocations track <code>{ jobId, token: Symbol }</code> and reject duplicate active locks (even from the same <code>jobId</code>) with <code>CONFLICT</code>.</li>
+                  <li><strong>[MEDIUM M6] SSH host-key, tilde &amp; IPv6 hardening (<code>compute-ssh</code>):</strong> removed <code>"no"</code> from <code>strictHostKeyChecking</code> (<code>"yes" | "accept-new"</code> only), expanded leading <code>~/</code> safely via <code>"$HOME"/'...'</code> (rejecting <code>~user</code>), and stripped IPv6 brackets (<code>[::1]</code> -&gt; <code>::1</code>).</li>
+                  <li><strong>[MEDIUM M7] URL &amp; error-details hardening (<code>compute-{k8s,runpod,ssh}</code>):</strong> rejected query/fragment (<code>u.search || u.hash</code>) and remote cleartext <code>http://</code> (loopback only), and recursively scrubbed <code>e.details</code> on rethrow.</li>
+                  <li><strong>[MEDIUM M8] Warning-prefixed <code>rocm-smi --json</code> fallback &amp; blank PID count (<code>device-rocm</code>):</strong> extracted JSON past leading warning lines with <code>--csv</code> fallback on parse failure, and counted blank GPU-count PID fields as active instead of <code>0</code>.</li>
+                  <li><strong>[LOW L1] Multi-forge manifest metadata (<code>git-sync/plugin.json</code>):</strong> updated description and declared <code>forge</code>, <code>allowedHosts</code>, <code>gitlabApiBase</code>, <code>giteaApiBase</code>, <code>gitlab_token</code>, and <code>gitea_token</code> settings.</li>
+                  <li><strong>[LOW L2] Strict GitLab MR branch matching (<code>git-sync/gitlab.ts</code>):</strong> required exact string <code>source_branch</code> and <code>target_branch</code> matches in <code>parseMr</code>.</li>
+                  <li><strong>[LOW L3] RunPod auth error preservation on <code>terminate()</code> (<code>compute-runpod</code>):</strong> tightened <code>isPodGoneMessage</code> so <code>"API key not found"</code> / auth failures are never swallowed as already-terminated.</li>
+                  <li><strong>[LOW L4] Operational edge-case hardening (all Goal 10 plugins &amp; <code>git-sync</code>):</strong> failed fast on K8s <code>phase === "Succeeded"</code>, checked <code>opaqueredirect</code> + <code>res.body?.cancel()</code> in K8s/RunPod, validated <code>commandTimeoutMs</code> &amp; wired <code>t.signal</code> in SSH, lazily probed Vulkan GPUs in <code>measure()</code> with single <code>MESA_VK_DEVICE_SELECT</code>, rejected blank <code>drainMaxUtilPct</code> in ROCm, made <code>https:</code> check case-insensitive in <code>git-sync</code>, and rejected remote cleartext <code>http://</code> in forge <code>apiBase</code>.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 8 (Wave 1 MVP Complete)
+             =================================================================== -->
+        <div id="panel-goal-8" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-8" hidden>
           <div class="panel-stack">
 
             <!-- 1. Verify Goal 8 Daemons, Installers, Generated Docs & CI -->
@@ -4321,7 +4683,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       <div class="footer-inner">
         <div>
           <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
-          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Wave 1 (Goals 0–8) complete.</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Wave 1 (Goals 0–8) &amp; Goal 10 complete · Next: Goal 13.</div>
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture</a>
@@ -4446,10 +4808,10 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
          ===================================================================== */
       const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
       const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
-      const goalIds = ["goal-8", "goal-7", "goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
+      const goalIds = ["goal-10", "goal-8", "goal-7", "goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
 
       function selectGoal(goalId, scrollToGuide) {
-        const id = goalIds.includes(goalId) ? goalId : "goal-8";
+        const id = goalIds.includes(goalId) ? goalId : "goal-10";
         tabBtns.forEach((btn) => {
           const active = btn.dataset.goalTab === id;
           btn.setAttribute("aria-selected", String(active));
@@ -4494,7 +4856,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       const initialHash = window.location.hash.replace(/^#/, "");
-      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-8", false);
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-10", false);
 
       /* =====================================================================
          4. Dynamic Origin Helper (Portal :8800 & Magnesium Gallery :5174)

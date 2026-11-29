@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,14 +14,20 @@ import { createPluginHost, parsePluginManifest } from "@thermite/core/plugin";
 import { createGrantFromProfile, type PolicyGrant } from "@thermite/core/policy";
 import {
   applyIncrementalPull,
+  buildAllowedHttpsAuthEnv,
   buildHttpsAuthEnv,
   createGitSyncPlugin,
   createIncrementalBundle,
   GIT_SYNC_MANIFEST,
   type GitSyncProvidedApi,
+  parseAllowedHosts,
+  parseGiteaRepoSlug,
   parseGitHubRepoSlug,
+  parseGitLabRepoPath,
   scrubStrings,
+  syncGiteaPullRequest,
   syncGitHubPullRequest,
+  syncGitLabMergeRequest,
 } from "../src/plugins/git-sync/index.ts";
 import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
@@ -917,6 +925,1060 @@ test("pull_bundle confines outputPath inside bundlesDir (fail-closed) and never 
     );
   } finally {
     await h.sql.end();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function startMockHttpServer(
+  handler: (
+    req: http.IncomingMessage,
+    bodyText: string,
+    res: http.ServerResponse,
+  ) => void | Promise<void>,
+): Promise<{ server: http.Server; baseUrl: string; close: () => Promise<void> }> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      void Promise.resolve(handler(req, bodyText, res)).catch((err) => {
+        res.statusCode = 500;
+        res.end(err instanceof Error ? err.message : String(err));
+      });
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  const close = () =>
+    new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  return { server, baseUrl: `http://127.0.0.1:${addr.port}`, close };
+}
+
+test("parseGitLabRepoPath, parseGiteaRepoSlug, and GitLab oauth2 HTTPS auth env", () => {
+  assert.deepEqual(parseGitLabRepoPath("https://gitlab.com/group/repo"), {
+    origin: "https://gitlab.com",
+    host: "gitlab.com",
+    projectPath: "group/repo",
+    encodedProjectPath: "group%2Frepo",
+  });
+  assert.deepEqual(parseGitLabRepoPath("https://gitlab.com/group/repo.git"), {
+    origin: "https://gitlab.com",
+    host: "gitlab.com",
+    projectPath: "group/repo",
+    encodedProjectPath: "group%2Frepo",
+  });
+  assert.deepEqual(parseGitLabRepoPath("git@gitlab.com:group/sub/repo.git"), {
+    origin: "https://gitlab.com",
+    host: "gitlab.com",
+    projectPath: "group/sub/repo",
+    encodedProjectPath: "group%2Fsub%2Frepo",
+  });
+  assert.deepEqual(
+    parseGitLabRepoPath("ssh://git@gitlab.example.com:2222/team/sub/deep/repo.git"),
+    {
+      origin: "https://gitlab.example.com",
+      host: "gitlab.example.com",
+      projectPath: "team/sub/deep/repo",
+      encodedProjectPath: "team%2Fsub%2Fdeep%2Frepo",
+    },
+  );
+  assert.deepEqual(parseGitLabRepoPath("https://gitlab.example.com:8443/team/sub/repo.git"), {
+    origin: "https://gitlab.example.com:8443",
+    host: "gitlab.example.com",
+    projectPath: "team/sub/repo",
+    encodedProjectPath: "team%2Fsub%2Frepo",
+  });
+  assert.ok(
+    parseGitLabRepoPath("git@gitlab.example.com:team/repo.git", ["gitlab.example.com"]) !== null,
+  );
+  assert.equal(parseGitLabRepoPath("git@gitlab.com:team/repo.git", ["gitlab.example.com"]), null);
+  assert.equal(parseGitLabRepoPath("git@gitlab.com:team/repo.git", []), null);
+  assert.equal(parseGitLabRepoPath("/tmp/origin.git"), null);
+  assert.equal(parseGitLabRepoPath("https://gitlab.com/only-one"), null);
+  assert.equal(parseGitLabRepoPath("https://gitlab.com/team/../escape.git"), null);
+  assert.equal(parseGitLabRepoPath("https://gitlab.com/team//repo.git"), null);
+  assert.equal(parseGitLabRepoPath("http://gitlab.com/group/repo.git"), null);
+  assert.equal(parseGitLabRepoPath("git://gitlab.com/group/repo.git"), null);
+  assert.equal(parseGitLabRepoPath("https://gitlab.com/group/repo.git?ref=main"), null);
+
+  assert.deepEqual(parseGiteaRepoSlug("https://gitea.example.com/owner/repo"), {
+    origin: "https://gitea.example.com",
+    host: "gitea.example.com",
+    owner: "owner",
+    repo: "repo",
+  });
+  assert.deepEqual(parseGiteaRepoSlug("https://gitea.example.com:3000/owner/repo.git"), {
+    origin: "https://gitea.example.com:3000",
+    host: "gitea.example.com",
+    owner: "owner",
+    repo: "repo",
+  });
+  assert.deepEqual(parseGiteaRepoSlug("git@codeberg.org:owner/repo.git"), {
+    origin: "https://codeberg.org",
+    host: "codeberg.org",
+    owner: "owner",
+    repo: "repo",
+  });
+  assert.deepEqual(parseGiteaRepoSlug("ssh://git@gitea.example.com:2222/owner/repo.git"), {
+    origin: "https://gitea.example.com",
+    host: "gitea.example.com",
+    owner: "owner",
+    repo: "repo",
+  });
+  assert.equal(parseGiteaRepoSlug("https://gitea.example.com/group/sub/repo.git"), null);
+  assert.equal(parseGiteaRepoSlug("/tmp/origin.git"), null);
+  assert.equal(parseGiteaRepoSlug("http://codeberg.org/owner/repo.git"), null);
+  assert.equal(parseGiteaRepoSlug("git://gitea.example.com/owner/repo.git"), null);
+  assert.equal(parseGiteaRepoSlug("https://gitea.example.com/owner/../repo.git"), null);
+
+  const redact: string[] = [];
+  const glTok = "test-gitlab-token-123";
+  const glB64 = Buffer.from(`oauth2:${glTok}`, "utf8").toString("base64");
+  assert.deepEqual(
+    buildHttpsAuthEnv("https://gitlab.example.com/team/sub/repo.git", glTok, redact, "oauth2"),
+    {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "http.https://gitlab.example.com.extraHeader",
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${glB64}`,
+    },
+  );
+  assert.deepEqual(redact, [glTok, glB64]);
+});
+
+test("onChampion pr (GitLab): creates then updates MR via real local HTTP mock server with subgroup %2F encoding", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-gitsync-gitlab-"));
+  const fix = await setupGitFixture(dir);
+  const glTok = "test-gitlab-token-123";
+  const expectedPrefix = "/api/v4/projects/team%2Fsub%2Fdeep%2Fmatmul/merge_requests";
+  const requests: Array<{
+    method: string;
+    rawUrl: string;
+    privateToken: string | undefined;
+    body?: Record<string, unknown>;
+  }> = [];
+  const openMrs: Array<{
+    iid: number;
+    web_url: string;
+    source_branch: string;
+    target_branch: string;
+    title: string;
+    description: string;
+  }> = [];
+
+  const mock = await startMockHttpServer((req, bodyText, res) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const rawUrl = req.url ?? "";
+    const tokenHeader =
+      typeof req.headers["private-token"] === "string" ? req.headers["private-token"] : undefined;
+    const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : undefined;
+    requests.push({ method, rawUrl, privateToken: tokenHeader, body });
+
+    if (tokenHeader !== glTok) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "401 Unauthorized" }));
+      return;
+    }
+
+    const [pathPart = "", queryPart = ""] = rawUrl.split("?");
+    const params = new URLSearchParams(queryPart);
+    if (method === "GET" && pathPart === expectedPrefix) {
+      const src = params.get("source_branch");
+      const tgt = params.get("target_branch");
+      const state = params.get("state");
+      const matched =
+        state === "opened"
+          ? openMrs.filter((m) => m.source_branch === src && m.target_branch === tgt)
+          : [];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(matched));
+      return;
+    }
+    if (method === "POST" && pathPart === expectedPrefix) {
+      const mr = {
+        iid: 17,
+        web_url: "https://git.corp.example/team/sub/deep/matmul/-/merge_requests/17",
+        source_branch: String(body?.source_branch ?? ""),
+        target_branch: String(body?.target_branch ?? ""),
+        title: String(body?.title ?? ""),
+        description: String(body?.description ?? ""),
+      };
+      openMrs.push(mr);
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify(mr));
+      return;
+    }
+    if (method === "PUT" && pathPart === `${expectedPrefix}/17`) {
+      const mr = openMrs.find((m) => m.iid === 17);
+      assert.ok(mr);
+      mr.title = String(body?.title ?? mr.title);
+      mr.description = String(body?.description ?? mr.description);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(mr));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ message: "not found" }));
+  });
+
+  const h = await createHarness({
+    mirrorBare: fix.mirrorBare,
+    gitPolicy: { onChampion: "pr", base: "main" },
+    remoteUrl: "ssh://git@git.corp.example:2222/team/sub/deep/matmul.git",
+    settings: { gitlabApiBase: `${mock.baseUrl}/api/v4`, allowedHosts: "git.corp.example" },
+  });
+
+  try {
+    // 1. Missing gitlab_token fails cleanly before making any HTTP call.
+    const sha1 = await addCommitToMirror(
+      fix.workDir,
+      fix.mirrorBare,
+      "kernel.c",
+      "int v = 30;\n",
+      "gitlab pass 1",
+    );
+    await h.promote("att-gl-1", sha1, "gitlab pass 1", -0.19);
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.ok, false);
+    assert.match(h.record.getState().runs[h.runId]?.lastGitSync?.error ?? "", /gitlab_token/);
+    assert.equal(requests.length, 0);
+
+    // 2. With gitlab_token set, creates MR (GET + POST) and emits git.sync_finished with prUrl.
+    h.secretMap.set("gitlab_token", glTok);
+    const sync1 = await h.door.execute(
+      "git-sync.sync_now",
+      { runId: h.runId, attemptId: "att-gl-1" },
+      {
+        principalId: "owner-1",
+        grant: createGrantFromProfile({
+          id: "g-gl-1",
+          label: "owner",
+          profile: "owner",
+          grantedBy: "owner-1",
+        }),
+        nowMs: Date.now(),
+      },
+    );
+    const expectedMrUrl = "https://git.corp.example/team/sub/deep/matmul/-/merge_requests/17";
+    assert.deepEqual(sync1, {
+      ok: true,
+      ref: `refs/heads/thermite/${h.campaignId}/${h.runId}`,
+      prUrl: expectedMrUrl,
+    });
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.ok, true);
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.prUrl, expectedMrUrl);
+    assert.equal(h.record.getState().attempts["att-gl-1"]?.gitSync?.prUrl, expectedMrUrl);
+    assert.equal(
+      await runGit([
+        "--git-dir",
+        fix.originBare,
+        "rev-parse",
+        `refs/heads/thermite/${h.campaignId}/${h.runId}`,
+      ]),
+      sha1,
+    );
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0]?.method, "GET");
+    assert.ok(requests[0]?.rawUrl.startsWith(`${expectedPrefix}?`));
+    assert.equal(requests[0]?.privateToken, glTok);
+    assert.equal(requests[1]?.method, "POST");
+    assert.equal(requests[1]?.rawUrl, expectedPrefix);
+    assert.equal(requests[1]?.body?.source_branch, `thermite/${h.campaignId}/${h.runId}`);
+    assert.equal(requests[1]?.body?.target_branch, "main");
+    assert.match(String(requests[1]?.body?.description ?? ""), /\| Metric delta \| `-0\.19` \|/);
+
+    // 3. Second champion finds open MR #17 and updates it idempotently via PUT.
+    const sha2 = await addCommitToMirror(
+      fix.workDir,
+      fix.mirrorBare,
+      "kernel.c",
+      "int v = 31;\n",
+      "gitlab pass 2",
+    );
+    await h.promote("att-gl-2", sha2, "gitlab pass 2", -0.35);
+    assert.equal(requests.length, 4);
+    assert.equal(requests[2]?.method, "GET");
+    assert.equal(requests[3]?.method, "PUT");
+    assert.equal(requests[3]?.rawUrl, `${expectedPrefix}/17`);
+    assert.match(String(requests[3]?.body?.title ?? ""), /gitlab pass 2/);
+    assert.match(String(requests[3]?.body?.description ?? ""), /\| Metric delta \| `-0\.35` \|/);
+    assert.equal(openMrs.length, 1);
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.ok, true);
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.prUrl, expectedMrUrl);
+
+    // 4. Direct syncGitLabMergeRequest verifies return shape (created: false on existing MR).
+    const directRes = await syncGitLabMergeRequest({
+      remoteUrl: "https://git.corp.example/team/sub/deep/matmul.git",
+      head: `thermite/${h.campaignId}/${h.runId}`,
+      base: "main",
+      title: "Direct update",
+      body: "Updated body",
+      token: glTok,
+      apiBase: `${mock.baseUrl}/api/v4`,
+    });
+    assert.deepEqual(directRes, { prUrl: expectedMrUrl, number: 17, created: false });
+  } finally {
+    await mock.close();
+    await h.sql.end();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("onChampion pr (Gitea/Forgejo): creates then updates PR via real local HTTP mock server with codeberg.org auto-detect", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-gitsync-gitea-"));
+  const fix = await setupGitFixture(dir);
+  const gtTok = "test-gitea-token-123";
+  const expectedPath = "/api/v1/repos/acme/matmul/pulls";
+  const requests: Array<{
+    method: string;
+    rawUrl: string;
+    authorization: string | undefined;
+    body?: Record<string, unknown>;
+  }> = [];
+  const openPrs: Array<{
+    number: number;
+    html_url: string;
+    head: { ref: string; repo?: { full_name: string } | null };
+    base: { ref: string; repo?: { full_name: string } | null };
+    title: string;
+    body: string;
+  }> = [
+    {
+      number: 5,
+      html_url: "https://codeberg.org/acme/matmul/pulls/5",
+      head: { ref: "unrelated-feature", repo: { full_name: "acme/matmul" } },
+      base: { ref: "main", repo: { full_name: "acme/matmul" } },
+      title: "Unrelated PR",
+      body: "Ignore me",
+    },
+    {
+      number: 77,
+      html_url: "https://codeberg.org/acme/matmul/pulls/77",
+      head: { ref: "thermite/matmul-cpu/run-1", repo: { full_name: "attacker/matmul" } },
+      base: { ref: "main", repo: { full_name: "acme/matmul" } },
+      title: "Fork PR with colliding branch",
+      body: "Must never be overwritten",
+    },
+  ];
+
+  const mock = await startMockHttpServer((req, bodyText, res) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const rawUrl = req.url ?? "";
+    const authHeader =
+      typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+    const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : undefined;
+    requests.push({ method, rawUrl, authorization: authHeader, body });
+
+    if (authHeader !== `token ${gtTok}`) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "Unauthorized" }));
+      return;
+    }
+    const [pathPart = "", queryPart = ""] = rawUrl.split("?");
+    if (method === "GET" && pathPart === expectedPath) {
+      const params = new URLSearchParams(queryPart);
+      assert.equal(params.get("state"), "open");
+      assert.equal(params.get("limit"), "50");
+      assert.equal(params.get("page"), "1");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(openPrs));
+      return;
+    }
+    if (method === "POST" && pathPart === expectedPath) {
+      const pr = {
+        number: 9,
+        html_url: "https://codeberg.org/acme/matmul/pulls/9",
+        head: { ref: String(body?.head ?? ""), repo: { full_name: "acme/matmul" } },
+        base: { ref: String(body?.base ?? ""), repo: { full_name: "acme/matmul" } },
+        title: String(body?.title ?? ""),
+        body: String(body?.body ?? ""),
+      };
+      openPrs.push(pr);
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify(pr));
+      return;
+    }
+    if (method === "PATCH" && pathPart === `${expectedPath}/9`) {
+      const pr = openPrs.find((p) => p.number === 9);
+      assert.ok(pr);
+      pr.title = String(body?.title ?? pr.title);
+      pr.body = String(body?.body ?? pr.body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(pr));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ message: "not found" }));
+  });
+
+  const h = await createHarness({
+    mirrorBare: fix.mirrorBare,
+    gitPolicy: { onChampion: "pr", base: "main" },
+    remoteUrl: "git@codeberg.org:acme/matmul.git",
+    settings: { giteaApiBase: `${mock.baseUrl}/api/v1` },
+  });
+
+  try {
+    // 1. Missing gitea_token fails cleanly before making any HTTP call.
+    const sha1 = await addCommitToMirror(
+      fix.workDir,
+      fix.mirrorBare,
+      "kernel.c",
+      "int v = 40;\n",
+      "gitea pass 1",
+    );
+    await h.promote("att-gt-1", sha1, "gitea pass 1", -0.22);
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.ok, false);
+    assert.match(h.record.getState().runs[h.runId]?.lastGitSync?.error ?? "", /gitea_token/);
+    assert.equal(requests.length, 0);
+
+    // 2. With gitea_token set, ignores unrelated PR #5, creates PR #9 (GET + POST), emits git.sync_finished.
+    h.secretMap.set("gitea_token", gtTok);
+    const sync1 = await h.door.execute(
+      "git-sync.sync_now",
+      { runId: h.runId, attemptId: "att-gt-1" },
+      {
+        principalId: "owner-1",
+        grant: createGrantFromProfile({
+          id: "g-gt-1",
+          label: "owner",
+          profile: "owner",
+          grantedBy: "owner-1",
+        }),
+        nowMs: Date.now(),
+      },
+    );
+    const expectedPrUrl = "https://codeberg.org/acme/matmul/pulls/9";
+    assert.deepEqual(sync1, {
+      ok: true,
+      ref: `refs/heads/thermite/${h.campaignId}/${h.runId}`,
+      prUrl: expectedPrUrl,
+    });
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.ok, true);
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.prUrl, expectedPrUrl);
+    assert.equal(h.record.getState().attempts["att-gt-1"]?.gitSync?.prUrl, expectedPrUrl);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0]?.method, "GET");
+    assert.equal(requests[0]?.rawUrl, `${expectedPath}?state=open&limit=50&page=1`);
+    assert.equal(requests[0]?.authorization, `token ${gtTok}`);
+    assert.equal(requests[1]?.method, "POST");
+    assert.equal(requests[1]?.rawUrl, expectedPath);
+    assert.equal(requests[1]?.body?.head, `thermite/${h.campaignId}/${h.runId}`);
+    assert.equal(requests[1]?.body?.base, "main");
+    assert.match(String(requests[1]?.body?.body ?? ""), /\| Metric delta \| `-0\.22` \|/);
+
+    // 3. Second champion finds open PR #9 matching head & base and updates it via PATCH (fork PR #77 untouched).
+    const sha2 = await addCommitToMirror(
+      fix.workDir,
+      fix.mirrorBare,
+      "kernel.c",
+      "int v = 41;\n",
+      "gitea pass 2",
+    );
+    await h.promote("att-gt-2", sha2, "gitea pass 2", -0.44);
+    assert.equal(requests.length, 4);
+    assert.equal(requests[2]?.method, "GET");
+    assert.equal(requests[3]?.method, "PATCH");
+    assert.equal(requests[3]?.rawUrl, `${expectedPath}/9`);
+    assert.match(String(requests[3]?.body?.title ?? ""), /gitea pass 2/);
+    assert.match(String(requests[3]?.body?.body ?? ""), /\| Metric delta \| `-0\.44` \|/);
+    assert.equal(openPrs.length, 3);
+    assert.equal(openPrs.find((p) => p.number === 77)?.title, "Fork PR with colliding branch");
+    assert.equal(h.record.getState().runs[h.runId]?.lastGitSync?.prUrl, expectedPrUrl);
+
+    // 4. Direct syncGiteaPullRequest returns { prUrl, number, created: false } for existing PR.
+    const directRes = await syncGiteaPullRequest({
+      remoteUrl: "https://codeberg.org/acme/matmul.git",
+      head: `thermite/${h.campaignId}/${h.runId}`,
+      base: "main",
+      title: "Direct Gitea update",
+      body: "Updated Gitea body",
+      token: gtTok,
+      apiBase: `${mock.baseUrl}/api/v1`,
+    });
+    assert.deepEqual(directRes, { prUrl: expectedPrUrl, number: 9, created: false });
+  } finally {
+    await mock.close();
+    await h.sql.end();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("GitLab & Gitea security: reject HTTP 302 redirects without leaking tokens, validate apiBase/forge, and scrub error tokens", async () => {
+  const glTok = "test-gitlab-token-123";
+  const gtTok = "test-gitea-token-123";
+  const pushGlTok = "test-gitlab-push-tok-456";
+  let leakHits = 0;
+
+  const mock = await startMockHttpServer((req, _bodyText, res) => {
+    const rawUrl = req.url ?? "";
+    if (rawUrl.startsWith("/leak-target")) {
+      leakHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("[]");
+      return;
+    }
+    if (rawUrl.startsWith("/redirect/")) {
+      res.writeHead(302, { location: `${mock.baseUrl}/leak-target` });
+      res.end();
+      return;
+    }
+    if (rawUrl.startsWith("/err-gitlab/")) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: `bad auth PRIVATE-TOKEN: ${glTok} raw=${glTok}` }));
+      return;
+    }
+    if (rawUrl.startsWith("/err-gitea/")) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: `bad auth AUTHORIZATION: token ${gtTok} raw=${gtTok}` }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-gitsync-sec-"));
+  const fix = await setupGitFixture(dir);
+  try {
+    // 1. HTTP 302 redirect is rejected cleanly and NEVER followed to /leak-target.
+    await assert.rejects(
+      () =>
+        syncGitLabMergeRequest({
+          remoteUrl: "https://gitlab.example.com/team/sub/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Redirect test",
+          body: "Body",
+          token: glTok,
+          apiBase: `${mock.baseUrl}/redirect/api/v4`,
+        }),
+      (err) => isThermiteError(err) && /redirect \(302\)/i.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        syncGiteaPullRequest({
+          remoteUrl: "https://gitea.example.com/acme/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Redirect test",
+          body: "Body",
+          token: gtTok,
+          apiBase: `${mock.baseUrl}/redirect/api/v1`,
+        }),
+      (err) => isThermiteError(err) && /redirect \(302\)/i.test(err.message),
+    );
+    assert.equal(leakHits, 0, "tokens must never be forwarded across redirects");
+
+    // 2. Tokens echoed in API errors are completely scrubbed.
+    await assert.rejects(
+      () =>
+        syncGitLabMergeRequest({
+          remoteUrl: "https://gitlab.example.com/team/sub/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Error scrub",
+          body: "Body",
+          token: glTok,
+          apiBase: `${mock.baseUrl}/err-gitlab/api/v4`,
+        }),
+      (err) =>
+        isThermiteError(err) && !err.message.includes(glTok) && err.message.includes("[redacted]"),
+    );
+    await assert.rejects(
+      () =>
+        syncGiteaPullRequest({
+          remoteUrl: "https://gitea.example.com/acme/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Error scrub",
+          body: "Body",
+          token: gtTok,
+          apiBase: `${mock.baseUrl}/err-gitea/api/v1`,
+        }),
+      (err) =>
+        isThermiteError(err) && !err.message.includes(gtTok) && err.message.includes("[redacted]"),
+    );
+
+    // 3. Invalid non-http(s) or credential-bearing apiBase URLs fail validation.
+    for (const badBase of [
+      "ftp://gitlab.example.com/api/v4",
+      "file:///etc/passwd",
+      "https://user:pass@gitlab.example.com/api/v4",
+    ]) {
+      await assert.rejects(
+        () =>
+          syncGitLabMergeRequest({
+            remoteUrl: "https://gitlab.example.com/team/repo.git",
+            head: "feat-1",
+            base: "main",
+            title: "Bad base",
+            body: "Body",
+            token: glTok,
+            apiBase: badBase,
+          }),
+        (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+      );
+      await assert.rejects(
+        () =>
+          syncGiteaPullRequest({
+            remoteUrl: "https://gitea.example.com/acme/repo.git",
+            head: "feat-1",
+            base: "main",
+            title: "Bad base",
+            body: "Body",
+            token: gtTok,
+            apiBase: badBase,
+          }),
+        (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+      );
+    }
+
+    // 4. Unrecognized forge and invalid explicit forge setting fail cleanly in plugin harness.
+    const sha = await addCommitToMirror(
+      fix.workDir,
+      fix.mirrorBare,
+      "kernel.c",
+      "int v = 50;\n",
+      "sec pass",
+    );
+    const hUnknown = await createHarness({
+      mirrorBare: fix.mirrorBare,
+      gitPolicy: { onChampion: "pr", base: "main" },
+      remoteUrl: "https://unknown.example/acme/matmul.git",
+    });
+    try {
+      await hUnknown.promote("att-unk", sha, "sec pass", -0.1);
+      const sync = hUnknown.record.getState().runs[hUnknown.runId]?.lastGitSync;
+      assert.equal(sync?.ok, false);
+      assert.match(sync?.error ?? "", /forge/i);
+    } finally {
+      await hUnknown.sql.end();
+    }
+
+    const hBadForge = await createHarness({
+      mirrorBare: fix.mirrorBare,
+      gitPolicy: { onChampion: "pr", base: "main" },
+      remoteUrl: "https://gitlab.example.com/team/matmul.git",
+      settings: { forge: "unsupported" },
+    });
+    try {
+      await hBadForge.promote("att-bad-f", sha, "sec pass", -0.1);
+      const sync = hBadForge.record.getState().runs[hBadForge.runId]?.lastGitSync;
+      assert.equal(sync?.ok, false);
+      assert.match(sync?.error ?? "", /Unsupported git forge/);
+    } finally {
+      await hBadForge.sql.end();
+    }
+
+    // 5. Plugin-level secret scrubbing: API error & HTTPS push failure never expose tokens.
+    const hErr = await createHarness({
+      mirrorBare: fix.mirrorBare,
+      gitPolicy: { onChampion: "pr", base: "main" },
+      remoteUrl: "https://git.corp.example/acme/matmul.git",
+      settings: {
+        forge: "gitea",
+        allowedHosts: "git.corp.example",
+        giteaApiBase: `${mock.baseUrl}/err-gitea/api/v1`,
+      },
+      secrets: { gitea_token: gtTok },
+    });
+    try {
+      await hErr.promote("att-err-gt", sha, "sec pass", -0.1);
+      const sync = hErr.record.getState().runs[hErr.runId]?.lastGitSync;
+      assert.equal(sync?.ok, false);
+      assert.ok(sync?.error && !sync.error.includes(gtTok) && sync.error.includes("[redacted]"));
+    } finally {
+      await hErr.sql.end();
+    }
+
+    const pushB64 = Buffer.from(`oauth2:${pushGlTok}`, "utf8").toString("base64");
+    const hPush = await createHarness({
+      mirrorBare: fix.mirrorBare,
+      gitPolicy: { onChampion: "push" },
+      remoteUrl: "https://127.0.0.1:1/team/sub/matmul.git",
+      settings: { forge: "gitlab", allowedHosts: "127.0.0.1" },
+      secrets: { gitlab_token: pushGlTok },
+    });
+    try {
+      await hPush.promote("att-gl-push", sha, "sec pass", -0.1);
+      const sync = hPush.record.getState().runs[hPush.runId]?.lastGitSync;
+      assert.equal(sync?.ok, false);
+      assert.ok(sync?.error && !sync.error.includes(pushGlTok) && !sync.error.includes(pushB64));
+    } finally {
+      await hPush.sql.end();
+    }
+  } finally {
+    await mock.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Goal 10 audit regressions: C1 host allowlist/SSRF, H4 scrub-before-slice, M1 URL parsing, M2 Gitea pagination/fork, L1/L2/L4", async () => {
+  const glTok = "test-gitlab-boundary-secret-987654";
+  const gtTok = "test-gitea-boundary-secret-123456";
+
+  // L1: plugin.json declares multi-forge description, settings, and secret entries.
+  const manifest = parsePluginManifest(GIT_SYNC_MANIFEST);
+  assert.match(manifest.description, /GitLab/);
+  assert.match(manifest.description, /Gitea/);
+  const settingMap = new Map(
+    (manifest.extensions["com.usethermite"].settings ?? []).map((s) => [s.name, s]),
+  );
+  for (const key of ["forge", "allowedHosts", "gitlabApiBase", "giteaApiBase"]) {
+    assert.ok(settingMap.has(key), `missing setting ${key}`);
+  }
+  for (const sec of ["git_token", "github_token", "gitlab_token", "gitea_token"]) {
+    assert.equal(settingMap.get(sec)?.secret, true, `setting ${sec} must be marked secret`);
+  }
+
+  // M1: reject backslash confusion, HTTPS userinfo creds, SSH passwords, and cleartext http remoteUrls.
+  for (const bad of [
+    "https://gitlab.com\\evil.example/team/repo.git",
+    "https://user:secret@gitlab.com/team/repo.git",
+    "https://token-only@gitlab.com/team/repo.git",
+    "ssh://git:secret@gitlab.example.com:2222/team/repo.git",
+    "http://127.0.0.1:8080/team/repo.git",
+  ]) {
+    assert.equal(parseGitLabRepoPath(bad), null, `GitLab parser must reject ${bad}`);
+    assert.equal(parseGiteaRepoSlug(bad), null, `Gitea parser must reject ${bad}`);
+  }
+  assert.deepEqual(parseAllowedHosts(" GitLab.Example.com, codeberg.org , gitlab.example.com "), [
+    "gitlab.example.com",
+    "codeberg.org",
+  ]);
+  assert.deepEqual(parseAllowedHosts(["Git.Corp.Example", "codeberg.org"]), [
+    "git.corp.example",
+    "codeberg.org",
+  ]);
+
+  // C1 & L4: host allowlist & case-insensitive HTTPS check in buildAllowedHttpsAuthEnv.
+  assert.deepEqual(
+    buildAllowedHttpsAuthEnv({
+      pushUrl: "https://gitlab.attacker.example/team/repo.git",
+      settings: {},
+      forgeToken: glTok,
+    }),
+    {},
+  );
+  assert.deepEqual(
+    buildAllowedHttpsAuthEnv({
+      pushUrl: "https://gitlab.attacker.example/team/repo.git",
+      settings: {},
+      gitToken: glTok,
+    }),
+    {},
+  );
+  assert.deepEqual(
+    buildAllowedHttpsAuthEnv({
+      pushUrl: "https://127.0.0.1:9999/team/repo.git",
+      settings: { forge: "gitlab" },
+      forgeToken: glTok,
+    }),
+    {},
+  );
+  assert.deepEqual(
+    buildAllowedHttpsAuthEnv({
+      pushUrl: "https://gitlab.com/attacker/repo.git",
+      settings: { gitlabApiBase: "https://gitlab.corp.example/api/v4" },
+      forgeToken: glTok,
+    }),
+    {},
+  );
+  const upperEnv = buildAllowedHttpsAuthEnv({
+    pushUrl: "HTTPS://gitlab.com/team/repo.git",
+    settings: {},
+    forgeToken: glTok,
+  });
+  const expectedGlB64 = Buffer.from(`oauth2:${glTok}`, "utf8").toString("base64");
+  assert.equal(upperEnv.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${expectedGlB64}`);
+  const corpEnv = buildAllowedHttpsAuthEnv({
+    pushUrl: "https://gitlab.corp.example/team/repo.git",
+    settings: { gitlabApiBase: "https://gitlab.corp.example/api/v4" },
+    forgeToken: glTok,
+  });
+  assert.equal(corpEnv.GIT_CONFIG_KEY_0, "http.https://gitlab.corp.example.extraHeader");
+
+  // L4: reject remote cleartext http:// in apiBase (loopback http:// remains allowed).
+  for (const cleartext of [
+    "http://gitlab.example.com/api/v4",
+    "http://codeberg.org/api/v1",
+    "http://192.0.2.10/api/v4",
+  ]) {
+    await assert.rejects(
+      () =>
+        syncGitLabMergeRequest({
+          remoteUrl: "https://gitlab.com/team/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Cleartext apiBase",
+          body: "Body",
+          token: glTok,
+          apiBase: cleartext,
+        }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+    await assert.rejects(
+      () =>
+        syncGiteaPullRequest({
+          remoteUrl: "https://codeberg.org/acme/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Cleartext apiBase",
+          body: "Body",
+          token: gtTok,
+          apiBase: cleartext,
+        }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+  }
+
+  // Real local HTTP mock server for H4 (scrub-before-slice), M2 (pagination + fork PR), L2 (malformed MR).
+  let mockHits = 0;
+  const giteaPagesRequested: number[] = [];
+  let giteaPatchedNum: number | null = null;
+  let gitlabPosted = false;
+
+  const mock = await startMockHttpServer((req, bodyText, res) => {
+    mockHits += 1;
+    const rawUrl = req.url ?? "";
+    const method = (req.method ?? "GET").toUpperCase();
+    const [pathPart = "", queryPart = ""] = rawUrl.split("?");
+    const params = new URLSearchParams(queryPart);
+
+    // H4: token straddling byte 200 in raw non-JSON error body.
+    if (pathPart.startsWith("/slice-gl/")) {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end(`${"a".repeat(190)}${glTok}-trailing`);
+      return;
+    }
+    if (pathPart.startsWith("/slice-gt/")) {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end(`${"b".repeat(190)}${gtTok}-trailing`);
+      return;
+    }
+
+    // L2: GitLab GET returns malformed MR missing source_branch/target_branch -> must NOT match!
+    if (pathPart === "/malformed-gl/api/v4/projects/team%2Frepo/merge_requests") {
+      if (method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify([
+            { iid: 99, web_url: "https://gitlab.com/team/repo/-/merge_requests/99" },
+          ]),
+        );
+        return;
+      }
+      if (method === "POST") {
+        gitlabPosted = true;
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            iid: 100,
+            web_url: "https://gitlab.com/team/repo/-/merge_requests/100",
+          }),
+        );
+        return;
+      }
+    }
+
+    // M2: Gitea page 1 has 50 non-matching PRs (incl. fork PR & null-repo PR), page 2 has matching PR #88.
+    if (pathPart === "/paged-gt/api/v1/repos/acme/matmul/pulls" && method === "GET") {
+      const page = Number(params.get("page") ?? "1");
+      giteaPagesRequested.push(page);
+      if (page === 1) {
+        const page1 = Array.from({ length: 50 }, (_, i) => ({
+          number: i + 1,
+          html_url: `https://codeberg.org/acme/matmul/pulls/${i + 1}`,
+          head:
+            i === 0
+              ? { ref: "feat-paged", repo: { full_name: "forker/matmul" } }
+              : i === 1
+                ? { ref: "feat-paged", repo: null }
+                : { ref: `other-${i}`, repo: { full_name: "acme/matmul" } },
+          base: { ref: "main", repo: { full_name: "acme/matmul" } },
+        }));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(page1));
+        return;
+      }
+      if (page === 2) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify([
+            {
+              number: 88,
+              html_url: "https://codeberg.org/acme/matmul/pulls/88",
+              head: { ref: "feat-paged", repo: { full_name: "acme/matmul" } },
+              base: { ref: "main", repo: { full_name: "acme/matmul" } },
+            },
+          ]),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("[]");
+      return;
+    }
+    if (pathPart === "/paged-gt/api/v1/repos/acme/matmul/pulls/88" && method === "PATCH") {
+      giteaPatchedNum = 88;
+      assert.ok(bodyText.includes("Paged title"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          number: 88,
+          html_url: "https://codeberg.org/acme/matmul/pulls/88",
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-gitsync-audit-"));
+  const fix = await setupGitFixture(dir);
+  try {
+    // H4 verification: token straddling byte 200 must leak ZERO prefix characters.
+    await assert.rejects(
+      () =>
+        syncGitLabMergeRequest({
+          remoteUrl: "https://gitlab.com/team/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Slice boundary",
+          body: "Body",
+          token: glTok,
+          apiBase: `${mock.baseUrl}/slice-gl/api/v4`,
+        }),
+      (err) =>
+        isThermiteError(err) &&
+        !err.message.includes(glTok.slice(0, 8)) &&
+        err.message.includes("[redacted]"),
+    );
+    await assert.rejects(
+      () =>
+        syncGiteaPullRequest({
+          remoteUrl: "https://codeberg.org/acme/repo.git",
+          head: "feat-1",
+          base: "main",
+          title: "Slice boundary",
+          body: "Body",
+          token: gtTok,
+          apiBase: `${mock.baseUrl}/slice-gt/api/v1`,
+        }),
+      (err) =>
+        isThermiteError(err) &&
+        !err.message.includes(gtTok.slice(0, 8)) &&
+        err.message.includes("[redacted]"),
+    );
+
+    // L2 verification: malformed MR without string branches is ignored and new MR #100 is created.
+    const mrRes = await syncGitLabMergeRequest({
+      remoteUrl: "https://gitlab.com/team/repo.git",
+      head: "feat-1",
+      base: "main",
+      title: "Fresh MR",
+      body: "Body",
+      token: glTok,
+      apiBase: `${mock.baseUrl}/malformed-gl/api/v4`,
+    });
+    assert.deepEqual(mrRes, {
+      prUrl: "https://gitlab.com/team/repo/-/merge_requests/100",
+      number: 100,
+      created: true,
+    });
+    assert.equal(gitlabPosted, true);
+
+    // M2 verification: Gitea paginates past 50 PRs (ignoring fork & null-repo PRs) and updates #88 on page 2.
+    const pagedRes = await syncGiteaPullRequest({
+      remoteUrl: "https://codeberg.org/acme/matmul.git",
+      head: "feat-paged",
+      base: "main",
+      title: "Paged title",
+      body: "Paged body",
+      token: gtTok,
+      apiBase: `${mock.baseUrl}/paged-gt/api/v1`,
+    });
+    assert.deepEqual(pagedRes, {
+      prUrl: "https://codeberg.org/acme/matmul/pulls/88",
+      number: 88,
+      created: false,
+    });
+    assert.deepEqual(giteaPagesRequested, [1, 2]);
+    assert.equal(giteaPatchedNum, 88);
+
+    // C1 end-to-end plugin SSRF repros: attacker substring hosts & unallowlisted localhost NEVER receive fetch calls!
+    const sha = await addCommitToMirror(
+      fix.workDir,
+      fix.mirrorBare,
+      "kernel.c",
+      "int v = 99;\n",
+      "ssrf probe",
+    );
+    let fetchCalls = 0;
+    const spyFetch: typeof fetch = async () => {
+      fetchCalls += 1;
+      return new Response("[]", { status: 200 });
+    };
+    const hitsBeforeSsrf = mockHits;
+    const ssrfCases: Array<{
+      remoteUrl: string;
+      settings?: Record<string, string>;
+      secrets: Record<string, string>;
+    }> = [
+      {
+        remoteUrl: "https://gitlab.attacker.example/team/repo.git",
+        secrets: { gitlab_token: glTok },
+      },
+      {
+        remoteUrl: "https://gitea.attacker.example/acme/repo.git",
+        secrets: { gitea_token: gtTok },
+      },
+      {
+        remoteUrl: "https://forgejo.attacker.example/acme/repo.git",
+        secrets: { gitea_token: gtTok },
+      },
+      {
+        remoteUrl: "https://gitlab.attacker.example/team/repo.git",
+        settings: { forge: "gitlab" },
+        secrets: { gitlab_token: glTok },
+      },
+      {
+        remoteUrl: `${mock.baseUrl}/team/repo.git`,
+        settings: { forge: "gitlab" },
+        secrets: { gitlab_token: glTok },
+      },
+      {
+        remoteUrl: "https://gitlab.com/attacker/repo.git",
+        settings: { gitlabApiBase: "https://gitlab.corp.example/api/v4" },
+        secrets: { gitlab_token: glTok },
+      },
+    ];
+    for (const [idx, c] of ssrfCases.entries()) {
+      const hh = await createHarness({
+        mirrorBare: fix.mirrorBare,
+        gitPolicy: { onChampion: "pr", base: "main" },
+        remoteUrl: c.remoteUrl,
+        settings: c.settings,
+        secrets: c.secrets,
+        fetch: spyFetch,
+      });
+      try {
+        await hh.promote(`att-ssrf-${idx}`, sha, "ssrf probe", -0.1);
+        const sync = hh.record.getState().runs[hh.runId]?.lastGitSync;
+        assert.equal(sync?.ok, false, `expected SSRF rejection for ${c.remoteUrl}`);
+      } finally {
+        await hh.sql.end();
+      }
+    }
+    assert.equal(fetchCalls, 0, "SSRF probes must never trigger forge API calls");
+    assert.equal(mockHits, hitsBeforeSsrf, "localhost SSRF probe must never hit local server");
+  } finally {
+    await mock.close();
     await fs.rm(dir, { recursive: true, force: true });
   }
 });

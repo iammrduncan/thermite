@@ -1,0 +1,49 @@
+{
+  "name": "compute-runpod",
+  "version": "1.0.0",
+  "description": "Provision and enroll GPU compute runners on RunPod via GraphQL API with WSS fallback transport and wall-proof enforcement.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./src/index.ts",
+      "settings": [
+        {
+          "name": "apiUrl",
+          "description": "RunPod GraphQL API endpoint URL",
+          "default": "https://api.runpod.io/graphql"
+        },
+        {
+          "name": "defaultImage",
+          "description": "Default container image for RunPod runner pods",
+          "default": "ghcr.io/usethermite/thermite-runner:1.0.0"
+        },
+        {
+          "name": "cloudType",
+          "description": "RunPod cloud type (SECURE, COMMUNITY, or ALL)",
+          "default": "SECURE"
+        },
+        {
+          "name": "gpuCount",
+          "description": "Default GPU count per provisioned pod",
+          "default": "1"
+        },
+        {
+          "name": "pollIntervalMs",
+          "description": "Polling interval in milliseconds while waiting for runner enrollment",
+          "default": "250"
+        },
+        {
+          "name": "enrollTimeoutMs",
+          "description": "Timeout in milliseconds while waiting for runner enrollment and wall proof",
+          "default": "60000"
+        },
+        {
+          "name": "runpod_api_key",
+          "description": "RunPod GraphQL API bearer key",
+          "secret": true
+        }
+      ]
+    }
+  }
+}

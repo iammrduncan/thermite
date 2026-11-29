@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // @ts-check
-// Runs `tsc --noEmit` across the root config and every workspace package tsconfig in parallel.
+// Runs `tsc --noEmit` across the root config and every workspace package and plugin tsconfig in parallel.
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -13,12 +13,13 @@ const tscBin = join(
 );
 
 const configs = ["tsconfig.json"];
-if (existsSync("packages")) {
-  for (const entry of readdirSync("packages", { withFileTypes: true }).sort((a, b) =>
+for (const root of ["packages", "plugins"]) {
+  if (!existsSync(root)) continue;
+  for (const entry of readdirSync(root, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   )) {
     if (!entry.isDirectory()) continue;
-    const cfg = `packages/${entry.name}/tsconfig.json`;
+    const cfg = `${root}/${entry.name}/tsconfig.json`;
     if (existsSync(cfg)) configs.push(cfg);
   }
 }

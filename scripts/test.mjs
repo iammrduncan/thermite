@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
-// Runs workspace unit tests (`packages/*/tests/**/*.test.ts`) in parallel inside a short
-// temporary directory that is cleaned up on exit.
+// Runs workspace unit tests (`packages/*/tests/**/*.test.ts` and `plugins/*/tests/**/*.test.ts`)
+// in parallel inside a short temporary directory that is cleaned up on exit.
 //
 // Usage: node scripts/test.mjs [files or globs...]
 // THERMITE_TEST_JOBS overrides concurrency (default: availableParallelism()).
@@ -12,16 +12,18 @@ import { join } from "node:path";
 
 /** @returns {string[]} */
 function discoverTests() {
-  if (!existsSync("packages")) return [];
   /** @type {string[]} */
   const found = [];
-  for (const pkg of readdirSync("packages", { withFileTypes: true })) {
-    if (!pkg.isDirectory()) continue;
-    const testsDir = `packages/${pkg.name}/tests`;
-    if (!existsSync(testsDir)) continue;
-    for (const entry of readdirSync(testsDir, { recursive: true })) {
-      const rel = String(entry).split("\\").join("/");
-      if (rel.endsWith(".test.ts")) found.push(`${testsDir}/${rel}`);
+  for (const root of ["packages", "plugins"]) {
+    if (!existsSync(root)) continue;
+    for (const pkg of readdirSync(root, { withFileTypes: true })) {
+      if (!pkg.isDirectory()) continue;
+      const testsDir = `${root}/${pkg.name}/tests`;
+      if (!existsSync(testsDir)) continue;
+      for (const entry of readdirSync(testsDir, { recursive: true })) {
+        const rel = String(entry).split("\\").join("/");
+        if (rel.endsWith(".test.ts")) found.push(`${testsDir}/${rel}`);
+      }
     }
   }
   return found.sort();

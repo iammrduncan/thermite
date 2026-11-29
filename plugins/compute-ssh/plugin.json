@@ -1,0 +1,29 @@
+{
+  "name": "compute-ssh",
+  "version": "1.0.0",
+  "description": "Provision and enroll Thermite compute runners on SSH hosts with stdin-only token delivery and wall-proof verification.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./src/index.ts",
+      "settings": [
+        {
+          "name": "targets",
+          "description": "JSON array of SSH target definitions ({ id, label, host, port?, user, identityFile?, strictHostKeyChecking?, wallMode?, runnerDir? })",
+          "default": "[]"
+        },
+        {
+          "name": "sshBin",
+          "description": "Path or binary name for the OpenSSH client",
+          "default": "ssh"
+        },
+        {
+          "name": "connectTimeoutSeconds",
+          "description": "SSH connection timeout in seconds",
+          "default": "5"
+        }
+      ]
+    }
+  }
+}

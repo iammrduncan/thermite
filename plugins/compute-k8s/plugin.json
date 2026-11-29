@@ -1,0 +1,44 @@
+{
+  "name": "compute-k8s",
+  "version": "1.0.0",
+  "description": "Provision and enroll hardened Kubernetes runner Pods via direct K8s REST API with ephemeral Secret token delivery.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./src/index.ts",
+      "settings": [
+        {
+          "name": "apiServer",
+          "description": "Kubernetes API server base URL",
+          "default": "https://kubernetes.default.svc"
+        },
+        {
+          "name": "namespace",
+          "description": "Kubernetes namespace scoped for Thermite runner Pods and ephemeral Secrets",
+          "default": "thermite"
+        },
+        {
+          "name": "defaultImage",
+          "description": "Default container image for Thermite runner Pods",
+          "default": "ghcr.io/usethermite/thermite-runner:1.0.0"
+        },
+        {
+          "name": "pollIntervalMs",
+          "description": "Polling interval in milliseconds while waiting for Pod readiness and enrollment",
+          "default": "250"
+        },
+        {
+          "name": "enrollTimeoutMs",
+          "description": "Timeout in milliseconds while waiting for runner enrollment and wall proof",
+          "default": "60000"
+        },
+        {
+          "name": "k8s_token",
+          "description": "Kubernetes ServiceAccount bearer token",
+          "secret": true
+        }
+      ]
+    }
+  }
+}

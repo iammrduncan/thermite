@@ -5,11 +5,17 @@ import type { AttemptState, DomainEvent, RunState } from "@thermite/core/machine
 import type { PluginApi, PluginManifest, PluginSetup } from "@thermite/core/plugin";
 import { parsePluginManifest } from "@thermite/core/plugin";
 import { z } from "zod";
+import * as GT from "./gitea.ts";
 import * as G from "./github.ts";
+import * as GL from "./gitlab.ts";
 import * as P from "./pull.ts";
 
+export * from "./gitea.ts";
 export * from "./github.ts";
+export * from "./gitlab.ts";
 export * from "./pull.ts";
+
+export type GitForge = "github" | "gitlab" | "gitea";
 
 type R<T> = Readonly<T>;
 type D1 = {
@@ -59,19 +65,167 @@ const assertSafeRemote = (v: string) => {
 const runBranch = (r: RunState) =>
   P.normalizeBranchRef(r.config.gitPolicy.branch || `thermite/${r.campaignId}/${r.runId}`);
 
-async function resolveRemotes(bare: string, setting: string, depUrl: string | null) {
+const FORGE_SECRET_KEYS = ["git_token", "github_token", "gitlab_token", "gitea_token"] as const;
+const PRIVATE_HDR_RE = /PRIVATE-TOKEN:\s*\S+/gi;
+const FORGE_META: Readonly<
+  Record<
+    GitForge,
+    {
+      secretKey: "github_token" | "gitlab_token" | "gitea_token";
+      httpsUser: string;
+      label: string;
+      repoLabel: string;
+    }
+  >
+> = {
+  github: {
+    secretKey: "github_token",
+    httpsUser: "x-access-token",
+    label: "GitHub PR",
+    repoLabel: "GitHub",
+  },
+  gitlab: {
+    secretKey: "gitlab_token",
+    httpsUser: "oauth2",
+    label: "GitLab MR",
+    repoLabel: "valid GitLab",
+  },
+  gitea: {
+    secretKey: "gitea_token",
+    httpsUser: "x-access-token",
+    label: "Gitea PR",
+    repoLabel: "valid Gitea/Forgejo",
+  },
+};
+
+const isLoopbackHost = (h: string) =>
+  h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+
+function tryUrl(raw?: string): URL | null {
+  const s = raw?.trim();
+  if (!s) return null;
+  try {
+    return new URL(s);
+  } catch {
+    return null;
+  }
+}
+
+function tryUrlHost(raw?: string): string | null {
+  const u = tryUrl(raw);
+  if (!u || !/^https?:$/.test(u.protocol) || !u.hostname) return null;
+  return u.hostname.toLowerCase();
+}
+
+export function parseAllowedHosts(raw?: string | readonly string[]): string[] {
+  const items = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[,\s]+/) : [];
+  return [...new Set(items.map((h) => h.trim().toLowerCase()).filter(Boolean))];
+}
+
+function allowedHostsForForge(
+  forge: GitForge,
+  settings: Readonly<Record<string, string>>,
+): string[] {
+  const explicit = parseAllowedHosts(settings.allowedHosts);
+  if (explicit.length > 0) return explicit;
+  if (forge === "github") return ["github.com"];
+  const apiHost = tryUrlHost(forge === "gitlab" ? settings.gitlabApiBase : settings.giteaApiBase);
+  const wellKnown = forge === "gitlab" ? "gitlab.com" : "codeberg.org";
+  if (apiHost) return isLoopbackHost(apiHost) ? [wellKnown] : [apiHost];
+  return [wellKnown];
+}
+
+function allowedPushHosts(settings: Readonly<Record<string, string>>): string[] {
+  const explicit = parseAllowedHosts(settings.allowedHosts);
+  if (explicit.length > 0) return explicit;
+  const hosts = new Set<string>();
+  for (const forge of ["github", "gitlab", "gitea"] as const) {
+    for (const h of allowedHostsForForge(forge, settings)) {
+      if (!isLoopbackHost(h)) hosts.add(h);
+    }
+  }
+  return [...hosts];
+}
+
+function detectForgeHint(
+  remoteUrl: string,
+  settings: Readonly<Record<string, string>>,
+  strictExplicit = false,
+): GitForge | null {
+  const explicit = settings.forge?.trim().toLowerCase();
+  if (explicit) {
+    if (explicit === "github" || explicit === "gitlab" || explicit === "gitea") return explicit;
+    if (strictExplicit) {
+      throw valE(`Unsupported git forge "${settings.forge}" (expected github, gitlab, or gitea)`);
+    }
+    return null;
+  }
+  if (G.parseGitHubRepoSlug(remoteUrl) !== null) return "github";
+  const host = GL.parseGitLabRepoPath(remoteUrl)?.host ?? "";
+  if (!host) return null;
+  const glApiHost = tryUrlHost(settings.gitlabApiBase);
+  const gtApiHost = tryUrlHost(settings.giteaApiBase);
+  if (glApiHost && !isLoopbackHost(glApiHost) && host === glApiHost) return "gitlab";
+  if (gtApiHost && !isLoopbackHost(gtApiHost) && host === gtApiHost) return "gitea";
+  if (host === "gitlab.com") return "gitlab";
+  if (host === "codeberg.org") return "gitea";
+  const hostAllowed = parseAllowedHosts(settings.allowedHosts).includes(host);
+  const hasGl = Boolean(settings.gitlabApiBase?.trim());
+  const hasGt = Boolean(settings.giteaApiBase?.trim());
+  if (hostAllowed) {
+    if (hasGl && !hasGt) return "gitlab";
+    if (hasGt && !hasGl) return "gitea";
+  }
+  return null;
+}
+
+function resolveForge(remoteUrl: string, settings: Readonly<Record<string, string>>): GitForge {
+  const forge = detectForgeHint(remoteUrl, settings, true);
+  if (!forge) {
+    throw valE(
+      "Unable to determine git forge from remote URL; set forge to github, gitlab, or gitea",
+    );
+  }
+  return forge;
+}
+
+function isForgeRemoteValid(
+  forge: GitForge,
+  remoteUrl: string,
+  allowedHosts: readonly string[],
+): boolean {
+  if (forge === "github") {
+    return G.parseGitHubRepoSlug(remoteUrl) !== null && allowedHosts.includes("github.com");
+  }
+  if (forge === "gitlab") return GL.parseGitLabRepoPath(remoteUrl, allowedHosts) !== null;
+  return GT.parseGiteaRepoSlug(remoteUrl, allowedHosts) !== null;
+}
+
+async function resolveRemotes(
+  bare: string,
+  setting: string,
+  depUrl: string | null,
+  prMode: boolean,
+  settings: Readonly<Record<string, string>>,
+) {
   const getU = (...a: string[]) =>
     P.gitDir(bare, ["remote", "get-url", ...a]).then(
       (s) => s.trim() || null,
       () => null,
     );
   const [cfg, cfgPush] = [await getU("--", setting), await getU("--push", "--", setting)];
+  const prRemoteUrl = depUrl ?? cfg ?? setting;
+  const forge = prMode ? resolveForge(prRemoteUrl, settings) : null;
+  const allowedHosts = forge ? allowedHostsForForge(forge, settings) : [];
+  const isForgeDep =
+    depUrl !== null &&
+    (G.parseGitHubRepoSlug(depUrl) !== null ||
+      (forge !== null && isForgeRemoteValid(forge, depUrl, allowedHosts)));
   const local =
-    G.parseGitHubRepoSlug(depUrl ?? "") !== null &&
-    ((cfg !== null && isLocal(cfg)) || (setting !== "origin" && isLocal(setting)));
+    isForgeDep && ((cfg !== null && isLocal(cfg)) || (setting !== "origin" && isLocal(setting)));
   const pushTarget = depUrl && cfg !== depUrl && !local ? depUrl : setting;
   const effectivePushUrl = pushTarget === setting ? (cfgPush ?? cfg ?? pushTarget) : pushTarget;
-  return { pushTarget, effectivePushUrl, prRemoteUrl: depUrl ?? cfg ?? setting };
+  return { pushTarget, effectivePushUrl, prRemoteUrl, forge, allowedHosts };
 }
 
 async function nextChampionTag(bare: string, campaignId: string): Promise<string> {
@@ -98,6 +252,7 @@ export function buildHttpsAuthEnv(
   pushUrl: string,
   token: string,
   redact?: string[],
+  username = "x-access-token",
 ): Record<string, string> {
   if (!token) return {};
   let parsed: URL;
@@ -107,7 +262,7 @@ export function buildHttpsAuthEnv(
     return {};
   }
   if (parsed.protocol !== "https:") return {};
-  const b64 = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+  const b64 = Buffer.from(`${username}:${token}`, "utf8").toString("base64");
   redact?.push(token, b64);
   return {
     GIT_CONFIG_COUNT: "1",
@@ -116,14 +271,113 @@ export function buildHttpsAuthEnv(
   };
 }
 
-async function httpsAuthEnv(t: PluginApi, pushUrl: string, ghTok: string | null, redact: string[]) {
-  if (!pushUrl.startsWith("https://")) return {};
-  const tok =
-    (await t.secrets.get("git_token"))?.trim() ||
-    ghTok ||
-    (await t.secrets.get("github_token"))?.trim() ||
-    "";
-  return buildHttpsAuthEnv(pushUrl, tok, redact);
+export function buildAllowedHttpsAuthEnv(opts: {
+  pushUrl: string;
+  settings: Readonly<Record<string, string>>;
+  forge?: GitForge | null;
+  forgeToken?: string | null;
+  gitToken?: string | null;
+  redact?: string[];
+}): Record<string, string> {
+  const parsed = tryUrl(opts.pushUrl);
+  if (parsed?.protocol !== "https:") return {};
+  const pushHost = parsed.hostname.toLowerCase();
+  const resolvedForge = opts.forge ?? detectForgeHint(opts.pushUrl, opts.settings, false);
+  const gitTok = opts.gitToken?.trim() || "";
+  if (gitTok) {
+    if (!allowedPushHosts(opts.settings).includes(pushHost)) return {};
+    return buildHttpsAuthEnv(
+      opts.pushUrl,
+      gitTok,
+      opts.redact,
+      resolvedForge === "gitlab" ? "oauth2" : "x-access-token",
+    );
+  }
+  const meta = resolvedForge ? FORGE_META[resolvedForge] : null;
+  const fTok = opts.forgeToken?.trim() || "";
+  if (resolvedForge && meta && fTok) {
+    if (!allowedHostsForForge(resolvedForge, opts.settings).includes(pushHost)) return {};
+    return buildHttpsAuthEnv(opts.pushUrl, fTok, opts.redact, meta.httpsUser);
+  }
+  return {};
+}
+
+async function httpsAuthEnv(
+  t: PluginApi,
+  pushUrl: string,
+  forge: GitForge | null,
+  forgeTok: string | null,
+  redact: string[],
+) {
+  if (tryUrl(pushUrl)?.protocol !== "https:") return {};
+  const resolvedForge = forge ?? detectForgeHint(pushUrl, t.settings, false);
+  const meta = resolvedForge ? FORGE_META[resolvedForge] : null;
+  const gitTok = (await t.secrets.get("git_token"))?.trim() || "";
+  const resolvedForgeTok =
+    !gitTok && meta ? forgeTok || (await t.secrets.get(meta.secretKey))?.trim() || "" : "";
+  return buildAllowedHttpsAuthEnv({
+    pushUrl,
+    settings: t.settings,
+    forge: resolvedForge,
+    forgeToken: resolvedForgeTok,
+    gitToken: gitTok,
+    redact,
+  });
+}
+
+async function syncForgePr(
+  forge: GitForge,
+  opts: {
+    remoteUrl: string;
+    head: string;
+    base: string;
+    title: string;
+    body: string;
+    token: string;
+    allowedHosts: readonly string[];
+    settings: Readonly<Record<string, string>>;
+    fetch?: typeof fetch;
+  },
+): Promise<string> {
+  if (forge === "github") {
+    const pr = await G.syncGitHubPullRequest({
+      remoteUrl: opts.remoteUrl,
+      head: opts.head,
+      base: opts.base,
+      title: opts.title,
+      body: opts.body,
+      token: opts.token,
+      apiBase: opts.settings.githubApiBase,
+      fetch: opts.fetch,
+    });
+    return pr.prUrl;
+  }
+  if (forge === "gitlab") {
+    const mr = await GL.syncGitLabMergeRequest({
+      remoteUrl: opts.remoteUrl,
+      head: opts.head,
+      base: opts.base,
+      title: opts.title,
+      body: opts.body,
+      token: opts.token,
+      apiBase: opts.settings.gitlabApiBase,
+      allowedHosts: opts.allowedHosts,
+      fetch: opts.fetch,
+    });
+    return mr.prUrl;
+  }
+  const pr = await GT.syncGiteaPullRequest({
+    remoteUrl: opts.remoteUrl,
+    head: opts.head,
+    base: opts.base,
+    title: opts.title,
+    body: opts.body,
+    token: opts.token,
+    apiBase: opts.settings.giteaApiBase,
+    allowedHosts: opts.allowedHosts,
+    fetch: opts.fetch,
+  });
+  return pr.prUrl;
 }
 
 export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
@@ -163,17 +417,22 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         const setting = assertSafeRemote((t.settings.remote || "origin").trim());
         const rawDep = deps.getRemoteUrl?.(run)?.trim() || null;
         const depUrl = rawDep ? assertSafeRemote(rawDep) : null;
-        const rem = await resolveRemotes(bare, setting, depUrl);
+        const rem = await resolveRemotes(bare, setting, depUrl, mode === "pr", t.settings);
         assertSafeRemote(rem.pushTarget);
-        let ghTok: string | null = null;
+        let forgeTok: string | null = null;
         if (mode === "pr") {
-          ghTok = (await t.secrets.get("github_token"))?.trim() || null;
-          if (!ghTok) throw valE('Missing required secret "github_token" for GitHub PR sync');
-          redact.push(ghTok);
-          if (!G.parseGitHubRepoSlug(rem.prRemoteUrl))
-            throw valE("Remote URL is not a GitHub repository");
+          const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, t.settings);
+          const meta = FORGE_META[forge];
+          if (!isForgeRemoteValid(forge, rem.prRemoteUrl, rem.allowedHosts)) {
+            throw valE(`Remote URL host is not allowed or not a ${meta.repoLabel} repository`);
+          }
+          forgeTok = (await t.secrets.get(meta.secretKey))?.trim() || null;
+          if (!forgeTok) {
+            throw valE(`Missing required secret "${meta.secretKey}" for ${meta.label} sync`);
+          }
+          redact.push(forgeTok);
         }
-        const env = await httpsAuthEnv(t, rem.effectivePushUrl, ghTok, redact);
+        const env = await httpsAuthEnv(t, rem.effectivePushUrl, rem.forge, forgeTok, redact);
         const pOpts = { env, redact };
         await P.gitDir(bare, ["push", "--", rem.pushTarget, `${sha}:${headRef}`], pOpts);
         await P.gitDir(bare, ["update-ref", headRef, sha]);
@@ -188,19 +447,33 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         }
         const base = P.normalizeBranchRef(run.config.gitPolicy.base || "main", "base");
         const { title, body } = buildPr(run, attemptId, sha, att, input.metricDelta);
-        const pr = await G.syncGitHubPullRequest({
+        const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, t.settings);
+        const prUrl = await syncForgePr(forge, {
           remoteUrl: rem.prRemoteUrl,
           head: branch,
           base,
           title,
           body,
-          token: ghTok ?? "",
-          apiBase: t.settings.githubApiBase,
+          token: forgeTok ?? "",
+          allowedHosts: rem.allowedHosts,
+          settings: t.settings,
           fetch: deps.fetch,
         });
-        return finish(run.runId, attemptId, { ok: true, ref: headRef, prUrl: pr.prUrl });
+        return finish(run.runId, attemptId, { ok: true, ref: headRef, prUrl });
       } catch (err) {
-        const error = P.scrubStrings(err instanceof Error ? err.message : String(err), redact);
+        const extra = await Promise.all(
+          FORGE_SECRET_KEYS.map((k) =>
+            t.secrets.get(k).then(
+              (v) => v?.trim() || "",
+              () => "",
+            ),
+          ),
+        );
+        const raw = (err instanceof Error ? err.message : String(err)).replace(
+          PRIVATE_HDR_RE,
+          "PRIVATE-TOKEN: [redacted]",
+        );
+        const error = P.scrubStrings(raw, [...redact, ...extra]);
         return finish(run.runId, attemptId, { ok: false, error });
       }
     }

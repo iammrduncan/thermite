@@ -728,6 +728,55 @@ test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean
     );
     assert.equal(jFlagHost.code, 0, jFlagHost.stderr);
     assert.equal(joinCalls.at(-1)?.wallMode, "host");
+
+    // 9. thermite join falls back to THERMITE_JOIN_TOKEN env when --token is omitted,
+    //    CLI --token overrides env, blank env fails usage, and errors redact THERMITE_JOIN_TOKEN.
+    const jEnvToken = await invokeCli(
+      ["join", "http://127.0.0.1:8800", "--skip-service", "--json"],
+      {
+        cwd: dir,
+        env: { THERMITE_JOIN_TOKEN: "thm_env_join_secret_99" },
+        joinMachine: mockJoin,
+      },
+    );
+    assert.equal(jEnvToken.code, 0, jEnvToken.stderr);
+    assert.equal(joinCalls.at(-1)?.token, "thm_env_join_secret_99");
+
+    const jCliOverEnv = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_cli_override_77",
+        "--skip-service",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { THERMITE_JOIN_TOKEN: "thm_env_join_secret_99" },
+        joinMachine: mockJoin,
+      },
+    );
+    assert.equal(jCliOverEnv.code, 0, jCliOverEnv.stderr);
+    assert.equal(joinCalls.at(-1)?.token, "thm_cli_override_77");
+
+    const jBlankEnv = await invokeCli(["join", "http://127.0.0.1:8800", "--skip-service"], {
+      cwd: dir,
+      env: { THERMITE_JOIN_TOKEN: "   " },
+      joinMachine: mockJoin,
+    });
+    assert.equal(jBlankEnv.code, 2);
+
+    const jEnvErr = await invokeCli(["join", "http://127.0.0.1:8800", "--skip-service"], {
+      cwd: dir,
+      env: { THERMITE_JOIN_TOKEN: "thm_env_leak_guard_88" },
+      joinMachine: async () => {
+        throw new Error("join failed for thm_env_leak_guard_88");
+      },
+    });
+    assert.equal(jEnvErr.code, 1);
+    assert.equal(jEnvErr.stderr.includes("thm_env_leak_guard_88"), false);
+    assert.ok(jEnvErr.stderr.includes("[redacted]"));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

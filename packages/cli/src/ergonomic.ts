@@ -4,7 +4,14 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
-import { type CliContext, formatKeyValue, formatTable, isObj, usageErr } from "./format.ts";
+import {
+  type CliContext,
+  formatKeyValue,
+  formatTable,
+  isObj,
+  redactAuth,
+  usageErr,
+} from "./format.ts";
 import { parseFlags, renderFlagsHelp, type SchemaProp } from "./generated.ts";
 
 type S = string;
@@ -251,7 +258,11 @@ const mtokCmd: Fn = async (v, pos, ctx) => {
 };
 const joinCmd: Fn = async (v, pos, ctx) => {
   const controlUrl = pos[0] ?? (ctx.explicitUrl ? ctx.baseUrl : usageErr("Missing <controlUrl>."));
-  const token = ctx.cliTokens.at(-1) ?? usageErr("Missing required flag: --token.");
+  const envJoinTok = ctx.io.env.THERMITE_JOIN_TOKEN?.trim() || undefined;
+  const token =
+    ctx.cliTokens.at(-1) ??
+    envJoinTok ??
+    usageErr("Missing required flag: --token (or THERMITE_JOIN_TOKEN).");
   const configDir = resolve(ctx.io.cwd, String(v.configDir ?? runnerDir(ctx)));
   const wallMode = resolveWallMode(v.wall, ctx.io.env.THERMITE_RUNNER_WALL);
   const n = typeof v.name === "string" ? { name: v.name } : {};
@@ -263,9 +274,19 @@ const joinCmd: Fn = async (v, pos, ctx) => {
     ...n,
     ...opt("wallMode", wallMode),
   };
-  const { config, service, ...rest } = await ctx.io.joinMachine({ ...b, fetchImpl: ctx.io.fetch });
-  const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };
-  return { data: { ...rest, ...net, ...opt("servicePath", service?.path) } };
+  try {
+    const { config, service, ...rest } = await ctx.io.joinMachine({
+      ...b,
+      fetchImpl: ctx.io.fetch,
+    });
+    const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };
+    return { data: { ...rest, ...net, ...opt("servicePath", service?.path) } };
+  } catch (err) {
+    if (Err.isThermiteError(err)) {
+      throw new Err.ThermiteError(err.code, redactAuth(err.message, [token]), err.details);
+    }
+    throw new Error(redactAuth(err instanceof Error ? err.message : String(err), [token]));
+  }
 };
 const leaveCmd: Fn = async (v, _p, ctx) => {
   const configDir = resolve(ctx.io.cwd, String(v.configDir ?? runnerDir(ctx)));
