@@ -1220,7 +1220,7 @@
       </nav>
 
       <div class="header-actions">
-        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-5">Goal 5</a>
+        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-6">Goal 6</a>
         <a class="btn btn-sm header-doc-btn" href="../mockups/index.html">UI Mockups</a>
         <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
           <span id="theme-label">Dark</span>
@@ -1239,7 +1239,8 @@
         <a href="../decisions.md">Decisions</a>
       </div>
       <div class="mobile-drawer-docs">
-        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-3">Goal 3 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-2">Goal 2 Handoff</a>
@@ -1263,7 +1264,7 @@
               All local service ports derive dynamically at runtime with zero hardcoded hosts or external CDNs.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
+              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
               <a class="btn" href="#top-launchers">Live API &amp; MCP Portal</a>
               <a class="btn" href="#gallery-launcher">Magnesium Gallery</a>
               <a class="btn" href="#tracker">Wave 1 Tracker</a>
@@ -1276,14 +1277,14 @@
           <aside class="hero-summary-box" aria-label="v1 execution snapshot">
             <div class="hero-summary-title">
               <span>Branch <code>v1</code> Build Snapshot</span>
-              <span class="chip chip-good">Goals 0–5 Done</span>
+              <span class="chip chip-good">Goals 0–6 Done</span>
             </div>
             <ul class="hero-summary-list">
-              <li><span class="k">Latest Completed</span><span class="v mono">Goal 5 (Modes, Judge &amp; git-sync)</span></li>
-              <li><span class="k">Next Up</span><span class="v">Goal 6 · Lean Core PG 18 FTS Knowledge</span></li>
-              <li><span class="k">Goal 5 Footprint</span><span class="v mono">2,033 LOC · 20 G5 / 131 tests</span></li>
-              <li><span class="k">Live Portal Surface</span><span class="v mono">37 actions (35 core + 2 git-sync)</span></li>
-              <li><span class="k">PG 18 Control Schema</span><span class="v mono">15 tables (migration 008)</span></li>
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 6 (PG 18 Knowledge Engine)</span></li>
+              <li><span class="k">Next Up</span><span class="v">Goal 7 · Unified CLI &amp; Core Web UI</span></li>
+              <li><span class="k">Goal 6 Footprint</span><span class="v mono">1,066 LOC · 18 G6 / 149 tests</span></li>
+              <li><span class="k">Live Portal Surface</span><span class="v mono">37 actions · Real PG 18 FTS KB</span></li>
+              <li><span class="k">PG 18 Control Schema</span><span class="v mono">23 tables (migration 009 · 8 kb_*)</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
           </aside>
@@ -1298,7 +1299,7 @@
                 <span class="quiet-meta mono" data-portal-base-display>http://127.0.0.1:8800</span>
               </div>
               <p style="font-size:13px;">
-                Built with real <code>@iammrduncan/magnesium</code> (<code>packages/ui/src/portal/</code>, served at <code>/docs</code>). Now boots live <code>git-sync@1.0.0</code> (37 total actions) &amp; A/A-calibrated <code>thermite-stat-judge@1.0.0</code>, masks secrets via <code>SecretInput</code>, and keeps snippets on <code>$THERMITE_TOKEN</code>.
+                Built with real <code>@iammrduncan/magnesium</code> (<code>packages/ui/src/portal/</code>, served at <code>/docs</code>). Boots real PG 18 FTS + <code>pg_trgm</code> Knowledge (<code>8 kb_*</code> tables, seeded finding + transcript for Decision #13), <code>git-sync@1.0.0</code> (37 actions), and A/A-calibrated <code>thermite-stat-judge@1.0.0</code>.
               </p>
               <div class="quick-launch-links">
                 <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Open Portal (/docs)</a>
@@ -1363,8 +1364,8 @@
           </div>
 
           <div class="next-goal-bar">
-            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 6):</span>
-            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 6 from docs/plan/v1/roadmap.md on branch v1 (1-day 60-needle PG 18 FTS benchmark gate + lean core Knowledge engine: normalized kb_* tables, content-addressed blobs, heading-aware chunker, dual tsvector + pg_trgm, pure RRF, policy grants &amp; KbPluginHooks)</div>
+            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 7):</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 7 from docs/plan/v1/roadmap.md on branch v1 (auto-generated unified CLI packages/cli from core/api and thin Magnesium React 19 Web UI packages/ui: 3-step onboarding, Home/Needs you, Compute, Knowledge, Campaigns+Run, Setup, and plugin UI runtime bridge)</div>
             <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
           </div>
         </div>
@@ -1381,11 +1382,11 @@
             <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
             <h2>Wave 1 Progress Tracker (Goals 0–8)</h2>
             <p>
-              Select <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
+              Select <strong>Goal 6</strong>, <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
               Wave 1 targets ~12.0k–16.2k LOC total; Goals 9–14 ship strictly as optional plugins with zero core edits.
             </p>
           </div>
-          <span class="quiet-meta mono">6 / 9 milestones complete</span>
+          <span class="quiet-meta mono">7 / 9 milestones complete</span>
         </div>
 
         <div class="milestone-grid" aria-label="Wave 1 milestones Goals 0 through 8">
@@ -1454,7 +1455,7 @@
             </div>
           </button>
 
-          <button type="button" class="milestone-card is-selected" data-select-goal="goal-5">
+          <button type="button" class="milestone-card" data-select-goal="goal-5">
             <div class="milestone-top">
               <span class="milestone-id">GOAL 5</span>
               <span class="chip chip-good">Done</span>
@@ -1463,27 +1464,27 @@
             <div class="milestone-desc">Minimal 7–12 line <code>thermite.yaml</code> + immutable snapshots, Hill Climb (A/A + AB/BA), Goal, Research modes, statistical judge, and default-on <code>git-sync</code> (<code>push</code>/<code>pr</code>/<code>tag</code>/<code>none</code> + incremental pull).</div>
             <div class="milestone-foot">
               <span>2,033 LOC · 20 G5 / 131 total tests</span>
+              <span>Open Goal 5 handoff</span>
+            </div>
+          </button>
+
+          <button type="button" class="milestone-card is-selected" data-select-goal="goal-6">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 6</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">Core Knowledge Engine (PG 18 FTS)</div>
+            <div class="milestone-desc">Real PG 18.7 60-needle benchmark (30k &amp; 150k, 16/16 gates PASS) + lean 8-table PG 18 FTS/<code>pg_trgm</code> KB, heading chunker, pure RRF, O(1) coalesced empty-scope, grants &amp; <code>KbPluginHooks</code>.</div>
+            <div class="milestone-foot">
+              <span>1,066 LOC · 18 G6 / 149 total tests</span>
               <span>Viewing handoff</span>
             </div>
           </button>
 
           <div class="milestone-card is-next">
             <div class="milestone-top">
-              <span class="milestone-id">GOAL 6</span>
-              <span class="chip chip-flame">Next</span>
-            </div>
-            <div class="milestone-title">Core Knowledge Engine (PG 18 FTS)</div>
-            <div class="milestone-desc">1-day 60-needle benchmark first, then normalized PG 18 FTS + <code>pg_trgm</code> tables, campaign &amp; shared collections, and <code>KbPluginHooks</code>.</div>
-            <div class="milestone-foot">
-              <span>Est. 900–1,100 LOC</span>
-              <span>Depends on G3</span>
-            </div>
-          </div>
-
-          <div class="milestone-card">
-            <div class="milestone-top">
               <span class="milestone-id">GOAL 7</span>
-              <span class="chip chip-idle">Planned</span>
+              <span class="chip chip-flame">Next</span>
             </div>
             <div class="milestone-title">Unified CLI &amp; Core Web UI</div>
             <div class="milestone-desc">Auto-derived <code>packages/cli</code> plus thin <code>packages/ui</code> on <code>@iammrduncan/magnesium</code> (5 core nav slots + 6 bounded plugin slots).</div>
@@ -1543,7 +1544,7 @@
     </section>
 
     <!-- =====================================================================
-         SECTION 3: Interactive Goal Handoff Guides (Goal 5 Default, Goal 4, Goal 3, Goal 2, Goal 1)
+         SECTION 3: Interactive Goal Handoff Guides (Goal 6 Default, Goal 5, Goal 4, Goal 3, Goal 2, Goal 1)
          ===================================================================== -->
     <section id="handoff-guide" class="section">
       <div class="wrap">
@@ -1556,9 +1557,13 @@
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
-          <button id="tab-goal-5" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-5" data-goal-tab="goal-5">
-            <span>Goal 5 · Campaign Modes, Judge &amp; git-sync</span>
+          <button id="tab-goal-6" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-6" data-goal-tab="goal-6">
+            <span>Goal 6 · Core Knowledge Engine (PG 18 FTS)</span>
             <span class="tab-meta">Latest</span>
+          </button>
+          <button id="tab-goal-5" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-5" data-goal-tab="goal-5">
+            <span>Goal 5 · Campaign Modes, Judge &amp; git-sync</span>
+            <span class="tab-meta">2,033 LOC</span>
           </button>
           <button id="tab-goal-4" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-4" data-goal-tab="goal-4">
             <span>Goal 4 · harness-libfx, Providers &amp; Walls</span>
@@ -1579,9 +1584,481 @@
         </div>
 
         <!-- ===================================================================
-             TAB PANEL: GOAL 5 (Featured Default)
+             TAB PANEL: GOAL 6 (Featured Default)
              =================================================================== -->
-        <div id="panel-goal-5" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-5">
+        <div id="panel-goal-6" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-6">
+          <div class="panel-stack">
+
+            <!-- 1. Run the Goal 6 Benchmark & KB Verification Suites -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 6 · Step 1 of 4</p>
+                  <h3>Run the Goal 6 Benchmark &amp; KB Verification Suites</h3>
+                  <p style="font-size:13px;margin-top:4px;">Run the pure Sans-I/O query/chunker/RRF suite, the full 8-table PG 18 FTS + <code>pg_trgm</code> integration &amp; Door suite on PGlite, the zero-container 60-needle smoke benchmark, or the full real PostgreSQL 18.7 30k &amp; 150k benchmark.</p>
+                </div>
+                <span class="quiet-meta mono">18 Goal 6 tests · 149 / 149 workspace</span>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Pure Sans-I/O Core KB Suite (<code>parseKbQuery</code>, <code>compilePgTsQueries</code>, <code>chunkKbDocument</code>, <code>fuseRrfCandidates</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 8 / 8 pass (0 node:* imports · &lt;= 360 LOC · 5 MB Markdown chunked in ~60ms · surrogate &amp; injection safe)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Pure browser-safe query compiler, heading-aware chunker &amp; quadratic-authority RRF fusion</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-cmd-1">Copy</button>
+                    </div>
+                    <pre><code id="g6-cmd-1">node scripts/test.mjs packages/core/tests/kb.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>PG 18 Knowledge Store, Single-Round-Trip Search, Grants, Plugin Hooks &amp; Door Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 10 / 10 pass (8 kb_* tables · SHA-256 blobs · O(1) coalesced empty-scope · Decision #13 · plugin lanes · Door &amp; audit regressions)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Full 8-table PGlite + pg_trgm integration, policy grants, KbSearchLane RRF &amp; REST/MCP Door suite</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-cmd-2">Copy</button>
+                    </div>
+                    <pre><code id="g6-cmd-2">node scripts/test.mjs packages/control/tests/kb.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Zero-Container 60-Needle Smoke Benchmark (In-Process PGlite + <code>pg_trgm</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: B1/B2/B4/P@1 100.0% · 0 transcript leaks (opt-in=yes) · 100/100 O(1) db=1 · PASS</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Fast local 60-needle sanity run with zero external containers</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-cmd-3">Copy</button>
+                    </div>
+                    <pre><code id="g6-cmd-3">node scripts/bench/kb-benchmark.mjs --pglite --scales 600</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">04</span>
+                      <strong>Real PostgreSQL 18.7 60-Needle Benchmark (30k &amp; 150k Chunks · Optional <code>--pgvector</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 16/16 gates PASS at 30k &amp; 150k (drops its isolated kb_bench schema automatically)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Reproduce the full PG 18.7 30k &amp; 150k benchmark (add --pgvector on a pgvector server)</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-cmd-4">Copy</button>
+                    </div>
+                    <pre><code id="g6-cmd-4">node scripts/bench/kb-benchmark.mjs --pg-url postgres://postgres:postgres@127.0.0.1:5432/postgres --scales 30000,150000</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">05</span>
+                      <strong>Full Workspace Fast Check Pipeline (Typecheck, Biome, Public, Design, All Tests, UI Build)</strong>
+                    </div>
+                    <span class="expect-note">Expect: &lt; 60s · 0 typecheck/Biome errors · 0 check:public hits · 149 / 149 workspace tests green</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Complete v1 pre-commit verification across all 7 workspace packages</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-cmd-5">Copy</button>
+                    </div>
+                    <pre><code id="g6-cmd-5">npm run check -- --all</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 6 · Step 2 of 4</p>
+                  <h3>"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root for direct inspection against Goal 6, <a href="../goal-0/knowledge-research.md"><code>knowledge-research.md</code></a>, and Decision #13 (default transcript exclusion).</p>
+                </div>
+                <span class="quiet-meta mono">1,066 raw LOC combined (359 core + 707 control &lt;= 1,100 cap)</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:190px;">Subsystem</th>
+                      <th>Relative Paths &amp; Size</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Pure Sans-I/O Core KB</strong></td>
+                      <td class="path-cell">
+                        <code>packages/core/src/kb/query.ts</code> (131 LOC)<br>
+                        <code>packages/core/src/kb/chunker.ts</code> (144 LOC)<br>
+                        <code>packages/core/src/kb/rrf.ts</code> (80 LOC)<br>
+                        <code>packages/core/src/kb/index.ts</code> (4 LOC)<br>
+                        <span class="quiet-meta">359 LOC subtotal (&lt;= 360)</span>
+                      </td>
+                      <td>Zero-I/O browser-safe layer (<code>@thermite/core/kb</code>): <code>parseKbQuery</code> + injection-proof <code>compilePgTsQueries</code> (preserving <code>--flags</code>, <code>snake_case</code>, <code>0x</code> hex prefixes, <code>&lt;-&gt;</code> phrases, <code>-exclude</code>, 2-term quorum fallback, NUL stripping, and escaped <code>pg_trgm</code> patterns), linear-time heading-aware <code>chunkKbDocument</code> (fenced code preservation + surrogate-safe splits), and <code>fuseRrfCandidates</code> (<code>k = 60</code> + finite-guarded quadratic authority multiplier).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>PG 18 Knowledge Store</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/kb/store.ts</code> (453 LOC)<br>
+                        <code>packages/control/src/kb/index.ts</code> (2 LOC)
+                      </td>
+                      <td><code>createKnowledgeStore</code>: generation-guarded single-flight O(1) empty-scope coalescing with write/delete invalidation, <code>campaign | shared</code> collections, SHA-256 <code>kb_blobs</code> dedup + <code>KbExtractor</code> hook, immutable <code>kb_versions</code> + <code>kb_links</code>, cooperative 200-chunk async indexer publishing <code>kb.index_requested</code> + error-isolated <code>onItemIndexed</code> + <code>flushIndexQueue()</code>, and strictly intersected policy-governed <code>kb_grants</code> / <code>kb_run_scopes</code> / <code>resolveReadableCollections</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Single-Round-Trip Search &amp; Plugin Lanes</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/kb/search.ts</code> (252 LOC)<br>
+                        <span class="quiet-meta">707 LOC control subtotal · 1,066 combined</span>
+                      </td>
+                      <td><code>searchKnowledge</code> &amp; <code>findExactQuote</code>: O(1) empty-scope short-circuit before any GIN scan or plugin call, indexed recency fast path for empty queries, single-round-trip parameterized <code>UNION ALL</code> across <code>tsv_en</code> / <code>tsv_code</code> / bounded <code>pg_trgm</code> + quorum fallback, concurrent timeout-guarded <code>KbSearchLane</code> fan-out with positive-integer ID filtering + strict scope &amp; Decision #13 transcript hydration guard, Core RRF fusion, and bounded 0-hit <code>suggest: true</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Migration <code>009_knowledge</code> &amp; Pool</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/record/migrations.ts</code> (111 LOC)<br>
+                        <code>packages/control/src/record/pg.ts</code> (83 LOC)
+                      </td>
+                      <td>Migration <code>009_knowledge</code> enables <code>pg_trgm</code> and adds all 8 normalized <code>kb_*</code> tables (<code>kb_collections</code>, <code>kb_blobs</code>, <code>kb_items</code>, <code>kb_versions</code>, <code>kb_chunks</code> w/ stored generated <code>tsv_en</code> + <code>tsv_code</code>, <code>kb_links</code>, <code>kb_grants</code>, <code>kb_run_scopes</code>) plus 9 GIN/B-tree indexes (23 total tables); <code>createPgSql</code> defaults <code>max = 20</code> per benchmark finding #2.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Unified Door KB Handlers</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/door/handlers.ts</code> (378 LOC total)
+                      </td>
+                      <td>Replaced Goal 3 in-memory KB stubs with live <code>createKnowledgeStore</code> across <code>kb.collections_list</code>, <code>kb.collection_create</code>, <code>kb.item_write</code> (<code>syncIndex: true</code>), and <code>kb.search</code> — strictly enforcing grant <code>scope.campaignIds</code> confinement, Decision #13 <code>include_transcripts</code> default <code>false</code>, and readable scope intersection across REST, MCP, and <code>/docs</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Pre-Build Benchmark &amp; Report</strong></td>
+                      <td class="path-cell">
+                        <code>scripts/bench/kb-benchmark.mjs</code> (3,887 LOC)<br>
+                        <a href="../goal-6-kb-benchmark.md"><code>docs/plan/v1/goal-6-kb-benchmark.md</code></a>
+                      </td>
+                      <td>Reproducible 60-needle benchmark (B1–B4, narrow 0.5% <code>col-00</code>, 100-conc empty-scope, 16-worker concurrent search + 5 MB async ingest, optional <code>pgvector</code> <code>halfvec</code> HNSW Lane <code>B-vec</code>) and full benchmark report capturing real PG 18.7 30k &amp; 150k numbers and the two architectural fixes.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 3. Live Hands-On Exploration -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 6 · Step 3 of 4</p>
+                  <h3>Live Hands-On Exploration (Dev Portal &amp; Local One-Liners)</h3>
+                  <p style="font-size:13px;margin-top:4px;">Boot <code>npm run dev:portal</code> to run live <code>POST /v1/kb/search</code> queries against real PostgreSQL FTS + <code>pg_trgm</code> in <code>/docs</code> (showing Decision #13 transcript exclusion &amp; opt-in), or exercise the Core KB compiler and PGlite store directly in Node 22.</p>
+                </div>
+                <span class="quiet-meta mono">BASE = <code data-portal-base-display>http://127.0.0.1:8800</code></span>
+              </div>
+
+              <div class="launcher-surface" style="margin-bottom:18px;">
+                <div class="launcher-block">
+                  <div class="panel-header" style="margin-bottom:8px;">
+                    <h4 style="margin:0;font-size:15px;">Updated Dev Portal Playground (<code>npm run dev:portal</code>)</h4>
+                    <span class="quiet-meta">PG 18 FTS + <code>pg_trgm</code> · 8 <code>kb_*</code> tables · Decision #13 Try-It</span>
+                  </div>
+                  <p style="font-size:13px;">
+                    <code>npm run dev:portal</code> now boots in-process PGlite with <code>@electric-sql/pglite/contrib/pg_trgm</code> enabled for migration <code>009_knowledge</code>, keeping the seeded <code>matmul-findings</code> shared finding AND seeding <code>Compaction transcript #1 (excluded by default)</code> (<code>kind: "transcript"</code>). Open <code>/docs</code> → <code>POST /v1/kb/search</code> and toggle <code>include_transcripts</code> from <code>false</code> to <code>true</code> to watch real PG 18 FTS + <code>pg_trgm</code> enforce Decision #13 live!
+                  </p>
+                  <div class="launcher-actions" style="margin-bottom:0;">
+                    <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Open Live Portal (/docs)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/catalog.json" data-portal-path="/v1/catalog.json" target="_blank" rel="noopener">API/MCP Catalog (37 Actions)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/openapi.json" data-portal-path="/v1/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1 JSON</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/health" data-portal-path="/v1/health" target="_blank" rel="noopener">Control Health (/v1/health)</a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Live <code>POST /v1/kb/search</code> Decision #13 Check Against Dev Portal (<code>include_transcripts: false</code> vs <code>true</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: default returns 1 hit (finding only) · opt-in returns 2 hits (finding #1, transcript #2)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Compare real PG FTS + pg_trgm search with and without compaction transcripts on ${BASE}</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-live-1">Copy</button>
+                    </div>
+                    <pre><code id="g6-live-1" data-tpl='# Terminal 1 — boot playground with real PGlite + pg_trgm (8 kb_* tables)
+npm run dev:portal
+
+# Terminal 2 — sign in as dev owner and search seeded matmul-findings
+curl -sS -c /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"username":"owner","password":"thermite-dev"}&apos; "${BASE}/v1/auth/login" >/dev/null
+
+# Default (Decision #13: include_transcripts=false -> 1 finding, 0 transcripts)
+curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"query":"SIMD L1 cache blocking"}&apos; "${BASE}/v1/kb/search" && echo
+
+# Explicit opt-in (include_transcripts=true -> finding ranked #1, compaction transcript #2)
+curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"query":"SIMD L1 cache blocking","include_transcripts":true}&apos; "${BASE}/v1/kb/search" && echo'></code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Compile Code/Flag Queries &amp; Run the Heading-Aware Markdown Chunker Locally</strong>
+                    </div>
+                    <span class="expect-note">Expect: --max-reg-count=64 kept in terms · escaped trgmPatterns · headingPath: "Kernel Notes &gt; Tile Sizing" (len 117)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Zero-daemon Node 22 one-liner exercising @thermite/core/kb query compiler &amp; chunker</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-live-2">Copy</button>
+                    </div>
+                    <pre><code id="g6-live-2">node --experimental-strip-types --disable-warning=ExperimentalWarning -e '
+import { chunkKbDocument, compilePgTsQueries, parseKbQuery } from "@thermite/core/kb";
+
+const parsed = parseKbQuery("flash_attn_bwd_fp16 --max-reg-count=64 \"kv cache\" -noise kind:finding");
+const compiled = compilePgTsQueries(parsed);
+const md = "# Kernel Notes\n## Tile Sizing\nUse `flash_attn_bwd_fp16` with `--max-reg-count=64`.\n```cuda\n__global__ void k() {}\n```\n";
+const chunks = chunkKbDocument(md, { maxChars: 240 });
+console.log(JSON.stringify({
+  terms: parsed.terms,
+  phrases: parsed.phrases,
+  excluded: parsed.excluded,
+  filters: parsed.filters,
+  codeQuery: compiled.codeQuery,
+  trgmPatterns: compiled.trgmPatterns,
+  chunks: chunks.map((c) => ({ chunkNo: c.chunkNo, headingPath: c.headingPath, len: c.content.length })),
+}, null, 2));
+'</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Exercise Real In-Process PGlite <code>createKnowledgeStore</code> (O(1) Empty-Scope + Dual FTS/<code>pg_trgm</code> RRF + Decision #13)</strong>
+                    </div>
+                    <span class="expect-note">Expect: emptyScopeShortCircuit: true · defaultHits: 1 (finding, 3 lanes) · optInHits: 2 (finding + transcript)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Zero-daemon Node 22 one-liner running migration 009_knowledge &amp; createKnowledgeStore on PGlite</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g6-live-3">Copy</button>
+                    </div>
+                    <pre><code id="g6-live-3">node --experimental-strip-types --disable-warning=ExperimentalWarning -e '
+import { PGlite } from "@electric-sql/pglite";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import { createKnowledgeStore, migrateControlDb } from "@thermite/control";
+
+const db = new PGlite("memory://", { extensions: { pg_trgm } });
+await db.waitReady;
+const sql = async (strings, ...vals) => (await db.query(strings.reduce((a, s, i) => a + (i ? `$${i}` : "") + s, ""), vals)).rows;
+sql.unsafe = async (q, p) => (await db.query(q, p ? [...p] : undefined)).rows;
+await migrateControlDb(sql);
+
+const kb = createKnowledgeStore({ sql });
+const col = await kb.createCollection({ name: "shared/kernels", kind: "shared" });
+const emptyRes = await kb.search({ query: "flash_attn_bwd_fp16", scope: { collectionIds: [col.collectionId] } });
+await kb.writeItem({ collectionId: col.collectionId, title: "FP16 backward kernel win", content: "flash_attn_bwd_fp16 with --max-reg-count=64 reduced spill traffic by 31%.", kind: "finding", syncIndex: true });
+await kb.writeItem({ collectionId: col.collectionId, title: "Compaction transcript", content: "Transcript mentioning flash_attn_bwd_fp16 and --max-reg-count=64 repeatedly.", kind: "transcript", syncIndex: true });
+
+const defRes = await kb.search({ query: "flash_attn_bwd_fp16 --max-reg-count=64", scope: { collectionIds: [col.collectionId] } });
+const optRes = await kb.search({ query: "flash_attn_bwd_fp16 --max-reg-count=64", scope: { collectionIds: [col.collectionId], includeTranscripts: true } });
+console.log(JSON.stringify({
+  emptyScopeShortCircuit: emptyRes.emptyScope,
+  defaultHits: defRes.hits.map((h) => ({ kind: h.kind, title: h.title, lanes: h.lanes })),
+  optInHits: optRes.hits.map((h) => ({ kind: h.kind, title: h.title, lanes: h.lanes })),
+}, null, 2));
+await db.close();
+'</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. Goal 6 Real PG 18.7 Benchmark & Verification Scorecard -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 6 · Step 4 of 4</p>
+                  <h3>Goal 6 Real PG 18.7 Benchmark &amp; Verification Scorecard</h3>
+                </div>
+                <span class="quiet-meta mono">1,066 raw LOC (&lt;= 1,100 cap) · 16/16 PG 18.7 Gates PASS · 6 Audit Fixes</span>
+              </div>
+
+              <div class="kpi-strip">
+                <div class="kpi-cell">
+                  <div class="kpi-label">Core + Control KB</div>
+                  <div class="kpi-val num">1,066 LOC</div>
+                  <div class="kpi-sub"><code>359</code> core + <code>707</code> control (<code>&lt;= 1,100</code> cap · <code>+0</code> deps · <code>-90.8%</code> vs v0.2)</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Workspace Tests</div>
+                  <div class="kpi-val is-good num">149 / 149</div>
+                  <div class="kpi-sub"><code>18</code> Goal 6 (<code>8</code> core + <code>10</code> control) · <code>0</code> skipped</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">PG 18.7 @ 150k p95</div>
+                  <div class="kpi-val is-good num">18.28 ms</div>
+                  <div class="kpi-sub"><code>3.05 ms</code> p50 · <code>0.23 ms</code> empty 100c · <code>47.09 ms</code> 16w conc · <code>0.94 ms</code> EL lag</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Recall &amp; pgvector B3</div>
+                  <div class="kpi-val is-good num">100.0%</div>
+                  <div class="kpi-sub"><code>B1@5</code> / <code>B2@10</code> / <code>B4@10</code> / <code>B4 P@1</code> · <code>0</code> leaks · <code>+100 pp</code> B3 lift</div>
+                </div>
+              </div>
+
+              <div class="table-wrap" style="margin-bottom:18px;">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Benchmark Metric (<a href="../goal-6-kb-benchmark.md">Full Report</a>)</th>
+                      <th>Goal 6 Gate</th>
+                      <th>PG 18.7 @ 30k</th>
+                      <th>PG 18.7 @ 150k</th>
+                      <th>pgvector 0.8.7 @ 30k (B-vec)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>B1 Recall@5 (Code / Exact)</strong></td>
+                      <td class="mono">&gt;= 95.0%</td>
+                      <td class="mono"><strong>100.0%</strong></td>
+                      <td class="mono"><strong>100.0%</strong></td>
+                      <td class="mono"><strong>100.0%</strong> (0 reg)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>B2 Recall@10 (Factual / 4 Twins)</strong></td>
+                      <td class="mono">&gt;= 85.0%</td>
+                      <td class="mono"><strong>100.0%</strong></td>
+                      <td class="mono"><strong>100.0%</strong></td>
+                      <td class="mono"><strong>100.0%</strong> (0 reg)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>B3 Recall@10 (Vocab-Gap)</strong></td>
+                      <td class="mono">baseline / &gt;= +25 pp</td>
+                      <td class="mono">0.0% (lexical)</td>
+                      <td class="mono">0.0% (lexical)</td>
+                      <td class="mono"><strong>100.0% (+100 pp)</strong></td>
+                    </tr>
+                    <tr>
+                      <td><strong>B4 Recall@10 &amp; P@1 (vs 50 KB + Logs)</strong></td>
+                      <td class="mono">&gt;= 95% / &gt;= 90%</td>
+                      <td class="mono"><strong>100.0% / 100.0%</strong></td>
+                      <td class="mono"><strong>100.0% / 100.0%</strong></td>
+                      <td class="mono"><strong>100.0% / 100.0%</strong></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Scoped Query p50 / p95</strong></td>
+                      <td class="mono">&lt; 20 ms / &lt; 50 ms</td>
+                      <td class="mono"><strong>2.57 / 8.91 ms</strong></td>
+                      <td class="mono"><strong>3.05 / 18.28 ms</strong></td>
+                      <td class="mono"><strong>4.82 / 7.41 ms</strong></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Narrow 0.5% Filter p50 / p95 (R@10)</strong></td>
+                      <td class="mono">&lt; 20 ms / &lt; 50 ms</td>
+                      <td class="mono"><strong>2.03 / 7.18 ms</strong> (83.3%)</td>
+                      <td class="mono"><strong>2.37 / 7.47 ms</strong> (83.3%)</td>
+                      <td class="mono"><strong>1.33 / 1.89 ms</strong> (100%)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Empty Fresh Run (100 conc) p50 / p95</strong></td>
+                      <td class="mono">&lt; 1.0 ms (100% O(1))</td>
+                      <td class="mono"><strong>0.33 / 0.36 ms</strong> (db=1)</td>
+                      <td class="mono"><strong>0.20 / 0.23 ms</strong> (db=1)</td>
+                      <td class="mono">1.75 / 2.02 ms (pre-coalesce)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Concurrent 16w Search p50 / p95</strong></td>
+                      <td class="mono">&lt; 50.0 ms (0 err)</td>
+                      <td class="mono"><strong>12.58 / 30.60 ms</strong> (4,473 q)</td>
+                      <td class="mono"><strong>14.72 / 47.09 ms</strong> (2,514 q)</td>
+                      <td class="mono"><strong>9.58 / 28.33 ms</strong> (4,350 q)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Concurrent Ingest + 5 MB Async Doc</strong></td>
+                      <td class="mono">&gt;= 100 items/s</td>
+                      <td class="mono"><strong>262.0 items/s</strong></td>
+                      <td class="mono"><strong>274.4 items/s</strong></td>
+                      <td class="mono"><strong>250.4 items/s</strong></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Event-Loop Delay p95 / Transcript Leaks</strong></td>
+                      <td class="mono">&lt; 5.0 ms / 0 leaks</td>
+                      <td class="mono"><strong>1.23 ms / 0 leaks</strong></td>
+                      <td class="mono"><strong>0.94 ms / 0 leaks</strong></td>
+                      <td class="mono"><strong>1.70 ms / 0 leaks</strong></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="two-col">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Verified For Real (Podman PG 18.7, pgvector 0.8.7 &amp; PGlite)</h4>
+                  <ul class="clean-list">
+                    <li><strong>Real Containerized PG 18.7 @ 30k &amp; 150k Chunks:</strong> Executed inside a <code>1 GB</code> RAM container (<code>256 MB</code> <code>shared_buffers</code>, <code>32 MB</code> <code>work_mem</code>, <code>256 MB</code> <code>maintenance_work_mem</code>, pooled <code>postgres.js</code> <code>max = 20</code>) clearing all <code>16 / 16</code> gates at both scales with <code>0</code> search errors and <code>0</code> transcript leaks.</li>
+                    <li><strong>Two Pre-Build Findings Baked Directly Into Production:</strong> (1) Generation-guarded single-flight O(1) empty-scope coalescing cut 100-conc empty-scope p95 from <code>1.36 ms</code> to <code>0.23 ms</code> (<code>db = 1</code>); (2) Single-round-trip <code>UNION ALL</code> + <code>pool.max = 20</code> + 200-chunk async yields cut 16-reader concurrent search p95 from <code>70.44 ms</code> to <code>47.09 ms</code> at 150k chunks while lifting ingest to <code>274.4 items/s</code>.</li>
+                    <li><strong>Real PGlite + <code>pg_trgm</code> Store, Hooks &amp; Live Portal:</strong> All 8 <code>kb_*</code> tables, SHA-256 blob deduplication, <code>KbSearchLane</code>/<code>KbExtractor</code> hooks, <code>kb_grants</code>/<code>kb_run_scopes</code>, Door REST/MCP integration, and live <code>dev-portal.mjs</code> Decision #13 Try-It verified end-to-end.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Honest Boundaries &amp; Extension Decisions</h4>
+                  <ul class="clean-list">
+                    <li><strong><code>pg_textsearch</code> (<code>knowledge-bm25</code>) Stays Deferred:</strong> Core PG 18 dual <code>tsvector</code> + <code>pg_trgm</code> + quadratic authority prior already scored <code>100.0%</code> on B2 Recall@10, B4 Recall@10, and B4 P@1, leaving zero headroom for the <code>+8 pp</code> adoption bar.</li>
+                    <li><strong>Synthetic 64-Dim Vectors in Pre-Build <code>B-vec</code> Benchmark:</strong> The <code>pgvector/pgvector:0.8.7-pg17-trixie</code> run validated real <code>halfvec</code> HNSW + <code>iterative_scan = 'relaxed_order'</code> mechanics &amp; RRF fusion (<code>+100 pp</code> B3 lift, <code>7.41 ms</code> p95); real embedding model recall is measured when optional plugin <code>knowledge-semantic</code> lands in Goal 13.</li>
+                    <li><strong><code>pgvector</code> Run Timing &amp; CI Stack:</strong> The <code>pgvector</code> container run executed before the single-flight empty-scope patch (<code>pool.max = 12</code>, <code>2.02 ms</code> empty p95); the single-flight fix was then verified on PG 18.7 (<code>0.36 / 0.23 ms</code>). Workspace unit tests run on PGlite + <code>pg_trgm</code>, while multi-container PG 18 compose CI lands in Goal 8.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 6 security &amp; edge-case findings caught &amp; fixed during Goal 6 independent verification</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><code>control/src/door/handlers.ts</code>: enforced collection ownership &amp; <code>grant.scope.campaignIds</code> confinement across <code>kb.item_write</code>, <code>kb.collection_create</code>, <code>kb.collections_list</code>, and <code>kb.search</code> so scoped grants cannot write into or read another campaign's collection via mismatched <code>campaignId</code> / <code>runId</code> / <code>collectionIds</code>.</li>
+                  <li><code>control/src/kb/store.ts</code> (<code>resolveReadableCollections</code>): separated explicit <code>collectionIds: []</code> from <code>undefined</code>, treated existing <code>kb_run_scopes</code> rows with <code>collections: []</code> as empty <code>[]</code> (never falling back to all collections), and strictly intersected <code>seed</code>, <code>runAllowed</code>, and <code>req</code>.</li>
+                  <li><code>core/src/kb/chunker.ts</code> (<code>snapStart</code>): dropped the <code>p &gt; min</code> guard (<code>isMidPair(s, p) ? p + 1 : p</code>) so UTF-16 surrogate pairs are never split in block overlap or <code>emitLarge</code> when clamping to <code>min</code>.</li>
+                  <li><code>control/src/kb/{search,store}.ts</code>: filtered plugin-lane <code>itemId</code>s to safe positive integers before <code>$7::bigint[]</code> hydration, and isolated <code>pluginHost.emitKbItemIndexed</code> inside <code>try/catch</code> so faulty plugins never fail committed Core writes.</li>
+                  <li><code>core/src/kb/{query,rrf}.ts</code> &amp; <code>control/src/kb/{store,search}.ts</code>: normalized empty <code>runId: ""</code> to <code>null</code> in <code>isScopeEmpty</code>/<code>writeItem</code> for cache invalidation, stripped <code>\0</code> NUL bytes across query/suggest/quote inputs, and validated finite <code>[0, 100]</code> <code>authority</code> in <code>writeItem</code> &amp; <code>fuseRrfCandidates</code>.</li>
+                  <li><code>core/tests/kb.test.ts</code>: relaxed the 5 MB Markdown chunking test's parallel-load wall ceiling to <code>&lt; 2000 ms</code> (isolated ~56 ms) to eliminate parallel CI contention flakes while keeping regression coverage strict.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 5
+             =================================================================== -->
+        <div id="panel-goal-5" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-5" hidden>
           <div class="panel-stack">
 
             <!-- 1. Run the Goal 5 Verification & < 30s E2E Suites -->
@@ -3119,12 +3596,13 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       <div class="footer-inner">
         <div>
           <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
-          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–5 verified.</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–6 verified.</div>
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture</a>
           <a href="./process.html">Feature Process</a>
           <a href="./handoffs.html">Goal Handoffs</a>
+          <a href="../goal-6-kb-benchmark.md">Goal 6 Benchmark</a>
           <a href="../mockups/index.html">Interactive UI Mockups</a>
           <a href="../roadmap.md">Roadmap (G1–G14)</a>
           <a href="../decisions.md">Decisions (16)</a>
@@ -3240,10 +3718,10 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
          ===================================================================== */
       const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
       const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
-      const goalIds = ["goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
+      const goalIds = ["goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
 
       function selectGoal(goalId, scrollToGuide) {
-        const id = goalIds.includes(goalId) ? goalId : "goal-5";
+        const id = goalIds.includes(goalId) ? goalId : "goal-6";
         tabBtns.forEach((btn) => {
           const active = btn.dataset.goalTab === id;
           btn.setAttribute("aria-selected", String(active));
@@ -3288,7 +3766,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       const initialHash = window.location.hash.replace(/^#/, "");
-      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-5", false);
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-6", false);
 
       /* =====================================================================
          4. Dynamic Origin Helper (Portal :8800 & Magnesium Gallery :5174)

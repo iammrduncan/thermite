@@ -13,6 +13,7 @@ import {
   manifestToRunConfig,
   parseCampaignYaml,
 } from "../campaigns/index.ts";
+import { createKnowledgeStore, type KbCollection } from "../kb/index.ts";
 import type { ControlRecord } from "../record/index.ts";
 
 type S = string;
@@ -22,9 +23,13 @@ type D2 = { pluginHost?: PluginHost; natsUrl: S; installedPluginPrefixes?: reado
 type NUC = Omit<SyncUsersConfigOptions, "runners">;
 export type DoorHandlerDeps = Readonly<D1 & D2 & { natsUsersConfig?: NUC }>;
 type PR = { name: S; version: S; description: S; enabled: boolean };
-type KK = "campaign" | "shared";
-type KC = { collectionId: S; name: S; kind: KK; campaignId?: S; description?: S };
-type KI = { itemId: S; collectionId: S; title: S; snippet: S; raw: S; score: number; kind: S };
+const toKbCol = ({ collectionId, name, kind, campaignId, description }: KbCollection) => ({
+  collectionId,
+  name,
+  kind,
+  ...(campaignId !== undefined ? { campaignId } : {}),
+  ...(description !== undefined ? { description } : {}),
+});
 const str = String;
 const rnd = (p: S) => `${p}_${randomBytes(8).toString("hex")}`;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -60,8 +65,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const st = () => record.getState();
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
   const runAt = new Map<S, S>();
-  const kbCols: KC[] = [];
-  const kbItems: KI[] = [];
+  const kb = createKnowledgeStore({ sql: q, pluginHost, bus });
   const syncRunners = async () => {
     if (!bus) return;
     if (!deps.natsUsersConfig) return bus.reloadServer();
@@ -243,27 +247,91 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "machines.drain": (i) => setMach(i.machineId, "draining"),
     "machines.retire": (i) => setMach(i.machineId, "retired"),
-    "kb.collections_list": ({ kind: k, campaignId: c }) => ({
-      collections: kbCols.filter((x) => (!k || x.kind === k) && (!c || x.campaignId === c)),
-    }),
-    "kb.collection_create": (i) => {
-      const col: KC = { collectionId: rnd("kbc"), ...i };
-      kbCols.push(col);
-      return col;
+    "kb.collections_list": async ({ kind, campaignId }, { grant }) => {
+      const cols = await kb.listCollections({ kind, campaignId });
+      const gCamps = grant.scope?.campaignIds;
+      if (!gCamps) return { collections: cols.map(toKbCol) };
+      const allowed = new Set(
+        (await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds,
+      );
+      return { collections: cols.filter((c) => allowed.has(c.collectionId)).map(toKbCol) };
     },
-    "kb.search": ({ query, collectionIds: cs, include_transcripts: inc, limit }) => {
-      const qs = query.toLowerCase();
-      const f = (x: KI) => (!cs || cs.includes(x.collectionId)) && x.raw.includes(qs);
-      const h = kbItems.filter((x) => f(x) && (inc || x.kind !== "transcript"));
-      return { hits: h.slice(0, limit) };
+    "kb.collection_create": async (i, { grant }) => {
+      const gCamps = grant.scope?.campaignIds;
+      if (gCamps)
+        check(
+          i.campaignId !== undefined && gCamps.includes(i.campaignId),
+          "FORBIDDEN",
+          "Collection campaign outside grant scope.",
+        );
+      return toKbCol(await kb.createCollection(i));
     },
-    "kb.item_write": ({ collectionId: c, title, content, kind }) => {
-      const ok = kbCols.some((x) => x.collectionId === c);
-      check(ok, "NOT_FOUND", `Collection "${c}" not found.`);
-      const [itemId, snippet] = [rnd("kbi"), content.slice(0, 160)];
-      const raw = `${title}\n${content}`.toLowerCase();
-      kbItems.push({ itemId, collectionId: c, title, snippet, raw, score: 1, kind });
-      return { itemId, versionId: rnd("kbv"), collectionId: c };
+    "kb.search": async (
+      { query, collectionIds, campaignId, runId, include_transcripts, limit },
+      { grant },
+    ) => {
+      const resolved = await kb.resolveReadableCollections({
+        collectionIds,
+        campaignId,
+        campaignIds: grant.scope?.campaignIds,
+        runId,
+      });
+      const res = await kb.search({
+        query,
+        scope: {
+          collectionIds: resolved.collectionIds,
+          ...(resolved.runId ? { runId: resolved.runId } : {}),
+          ownRunOnly: resolved.ownRunOnly,
+          includeTranscripts: include_transcripts,
+        },
+        limit,
+      });
+      return {
+        hits: res.hits.map((h) => ({
+          itemId: str(h.itemId),
+          collectionId: h.collectionId,
+          title: h.title,
+          snippet: h.snippet,
+          score: h.score,
+          kind: h.kind,
+        })),
+      };
+    },
+    "kb.item_write": async (
+      { collectionId, title, content, kind, campaignId, tags },
+      { actor, grant },
+    ) => {
+      const col = must(
+        (await kb.getCollection(collectionId)) ?? undefined,
+        `Collection "${collectionId}" not found.`,
+      );
+      if (campaignId !== undefined)
+        check(
+          col.campaignId === campaignId,
+          "FORBIDDEN",
+          `Collection "${collectionId}" does not belong to campaign "${campaignId}".`,
+        );
+      const gCamps = grant.scope?.campaignIds;
+      if (gCamps)
+        check(
+          col.campaignId !== undefined && gCamps.includes(col.campaignId),
+          "FORBIDDEN",
+          `Collection "${collectionId}" is outside grant campaign scope.`,
+        );
+      const res = await kb.writeItem({
+        collectionId,
+        title,
+        content,
+        kind,
+        meta: tags?.length ? { tags } : undefined,
+        by: actor.principalId,
+        syncIndex: true,
+      });
+      return {
+        itemId: str(res.itemId),
+        versionId: `kbv_${res.itemId}_${res.version}`,
+        collectionId: res.collectionId,
+      };
     },
     "settings.get": (i) => getSet(i.section),
     "settings.update": async ({ patch }) => {

@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { createUser } from "@nats-io/nkeys";
 import {
   bootstrapOwner,
@@ -101,7 +102,7 @@ function wrapTx(tx, nextSp) {
 
 /** @returns {Promise<PluginSql & { end(): Promise<void> }>} */
 async function createInProcessPgSql() {
-  const db = new PGlite("memory://");
+  const db = new PGlite("memory://", { extensions: { pg_trgm } });
   await db.waitReady;
   let spCounter = 0;
   const nextSp = () => `sp_${++spCounter}`;
@@ -402,6 +403,17 @@ await ctl.door.execute(
   delAuth,
 );
 await ctl.door.execute(
+  "kb.item_write",
+  {
+    collectionId: col.collectionId,
+    title: "Compaction transcript #1 (excluded by default)",
+    content:
+      "Verbose compaction transcript summarizing earlier SIMD and L1 cache blocking matmul trial logs.",
+    kind: "transcript",
+  },
+  delAuth,
+);
+await ctl.door.execute(
   "settings.update",
   { patch: { theme: { preset: "magnesium" }, portal: { playground: true } } },
   delAuth,
@@ -515,6 +527,7 @@ ${buildNote}
   Control Wall       : ${wallNote}
   Bundled Plugins    : ${gitSync.manifest.name}@${gitSync.manifest.version} (actions: ${gitSyncActionNames})
   Statistical Judge  : ${judgeCalibration.judgePlugin}@${judgeCalibration.judgeVersion} (A/A calibrated)
+  Knowledge Engine   : PG 18 FTS + pg_trgm (8 kb_* tables, O(1) short-circuit)
 Press Ctrl+C to stop and clean up temporary state.
 `);
 

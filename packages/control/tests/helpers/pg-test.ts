@@ -1,4 +1,5 @@
 import { PGlite, type Transaction } from "@electric-sql/pglite";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import type { PluginSql } from "@thermite/core/plugin";
 
 type Row = Record<string, unknown>;
@@ -49,7 +50,7 @@ function wrapTx(tx: Transaction, nextSavepoint: () => string): PluginSql {
 }
 
 export async function createTestPgSql(dataDir = "memory://"): Promise<TestPgSql> {
-  const db = new PGlite(dataDir);
+  const db = new PGlite(dataDir, { extensions: { pg_trgm } });
   await db.waitReady;
   let spCounter = 0;
   const nextSavepoint = () => `sp_${++spCounter}`;

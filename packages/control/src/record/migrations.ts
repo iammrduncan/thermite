@@ -23,6 +23,14 @@ export const CONTROL_TABLES = [
   "thermite_harness_journal",
   "thermite_harness_checkpoints",
   "thermite_providers",
+  "kb_collections",
+  "kb_blobs",
+  "kb_items",
+  "kb_versions",
+  "kb_chunks",
+  "kb_links",
+  "kb_grants",
+  "kb_run_scopes",
 ] as const;
 
 export type ControlTableName = (typeof CONTROL_TABLES)[number];
@@ -68,6 +76,26 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "CREATE TABLE IF NOT EXISTS thermite_harness_journal (session_id TEXT NOT NULL, seq BIGINT NOT NULL, cursor TEXT NOT NULL, prev_cursor TEXT NOT NULL, idempotency_key TEXT NOT NULL, barrier BOOLEAN NOT NULL DEFAULT FALSE, data BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (session_id, seq), UNIQUE (session_id, cursor), UNIQUE (session_id, prev_cursor), UNIQUE (session_id, idempotency_key))",
     "CREATE TABLE IF NOT EXISTS thermite_harness_checkpoints (session_id TEXT PRIMARY KEY, through_cursor TEXT NOT NULL, data BYTEA NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
     "CREATE TABLE IF NOT EXISTS thermite_providers (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, auth_kind TEXT NOT NULL, api_shape TEXT NOT NULL, base_url TEXT, headers JSONB NOT NULL DEFAULT '{}'::jsonb, config JSONB NOT NULL DEFAULT '{}'::jsonb, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+  ]),
+  mig("009_knowledge", "kb_collections", [
+    "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+    "CREATE TABLE IF NOT EXISTS kb_collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'campaign', campaign_id TEXT, description TEXT, item_count INT NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE TABLE IF NOT EXISTS kb_blobs (sha256 TEXT PRIMARY KEY, bytes INT NOT NULL, mime TEXT NOT NULL DEFAULT 'text/plain', content TEXT NOT NULL, extracted_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE TABLE IF NOT EXISTS kb_items (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, collection_id TEXT NOT NULL REFERENCES kb_collections(id) ON DELETE CASCADE, run_id TEXT, slot TEXT NOT NULL DEFAULT 'owner', kind TEXT NOT NULL DEFAULT 'note', ref TEXT NOT NULL, version INT NOT NULL DEFAULT 1, title TEXT NOT NULL, outcome TEXT, authority SMALLINT NOT NULL DEFAULT 50, meta JSONB NOT NULL DEFAULT '{}'::jsonb, blob_sha256 TEXT REFERENCES kb_blobs(sha256), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE NULLS NOT DISTINCT (collection_id, run_id, slot, kind, ref))",
+    "CREATE TABLE IF NOT EXISTS kb_versions (item_id BIGINT NOT NULL REFERENCES kb_items(id) ON DELETE CASCADE, version INT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', blob_sha256 TEXT REFERENCES kb_blobs(sha256), meta JSONB NOT NULL DEFAULT '{}'::jsonb, by TEXT NOT NULL DEFAULT 'system', at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (item_id, version))",
+    "CREATE TABLE IF NOT EXISTS kb_chunks (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, item_id BIGINT NOT NULL REFERENCES kb_items(id) ON DELETE CASCADE, collection_id TEXT NOT NULL, run_id TEXT, chunk_no INT NOT NULL, heading_path TEXT NOT NULL DEFAULT '', char_start INT NOT NULL, char_end INT NOT NULL, content TEXT NOT NULL, tsv_en TSVECTOR GENERATED ALWAYS AS (setweight(to_tsvector('english', coalesce(heading_path, '')), 'A') || setweight(to_tsvector('english', content), 'B')) STORED, tsv_code TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', regexp_replace(coalesce(heading_path, '') || ' ' || content, '[/\\\\.:-]+', ' ', 'g'))) STORED)",
+    "CREATE TABLE IF NOT EXISTS kb_links (item_id BIGINT NOT NULL REFERENCES kb_items(id) ON DELETE CASCADE, version INT NOT NULL, rel TEXT NOT NULL, target_id BIGINT NOT NULL REFERENCES kb_items(id) ON DELETE CASCADE, PRIMARY KEY (item_id, version, rel, target_id))",
+    "CREATE TABLE IF NOT EXISTS kb_grants (grantee_collection TEXT NOT NULL REFERENCES kb_collections(id) ON DELETE CASCADE, target_collection TEXT NOT NULL REFERENCES kb_collections(id) ON DELETE CASCADE, granted_by TEXT NOT NULL, granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (grantee_collection, target_collection))",
+    "CREATE TABLE IF NOT EXISTS kb_run_scopes (run_id TEXT PRIMARY KEY, own_run_only BOOLEAN NOT NULL DEFAULT FALSE, collections TEXT[] NOT NULL DEFAULT '{}'::text[], updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE INDEX IF NOT EXISTS kb_items_scope_updated ON kb_items (collection_id, updated_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS kb_items_run_updated ON kb_items (collection_id, run_id, updated_at DESC) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS kb_items_facets ON kb_items (collection_id, kind, outcome, slot)",
+    "CREATE INDEX IF NOT EXISTS kb_chunks_scope_item ON kb_chunks (collection_id, run_id, item_id)",
+    "CREATE INDEX IF NOT EXISTS kb_chunks_item_id ON kb_chunks (item_id)",
+    "CREATE INDEX IF NOT EXISTS kb_chunks_tsv_en ON kb_chunks USING gin (tsv_en)",
+    "CREATE INDEX IF NOT EXISTS kb_chunks_tsv_code ON kb_chunks USING gin (tsv_code)",
+    "CREATE INDEX IF NOT EXISTS kb_chunks_trgm ON kb_chunks USING gin (content gin_trgm_ops)",
+    "CREATE INDEX IF NOT EXISTS kb_items_title_trgm ON kb_items USING gin (title gin_trgm_ops)",
   ]),
 ];
 

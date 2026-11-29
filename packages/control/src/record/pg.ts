@@ -31,7 +31,7 @@ function wrapPg(raw: PgQueryable): PluginSql {
 }
 
 export function createPgSql(url: string, opts?: { max?: number }): CloseablePluginSql {
-  const raw = postgres(url, { max: opts?.max ?? 10, onnotice: () => {} });
+  const raw = postgres(url, { max: opts?.max ?? 20, onnotice: () => {} });
   const sql = wrapPg(raw) as CloseablePluginSql;
   sql.end = () => raw.end({ timeout: 5 });
   return sql;
