@@ -1,0 +1,18 @@
+[Unit]
+Description=Thermite Control Stack
+Documentation=https://usethermite.com
+After=network-online.target docker.service podman.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/thermite
+EnvironmentFile=-/etc/thermite/thermite.env
+ExecStart=/usr/local/bin/thermite up
+ExecStop=/usr/local/bin/thermite down
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

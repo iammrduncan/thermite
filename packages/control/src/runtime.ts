@@ -1,0 +1,1396 @@
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { type AddressInfo, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createUser, fromSeed } from "@nats-io/nkeys";
+import { THERMITE_VERSION } from "@thermite/core";
+import type { CoreActionName, DoorExecutor, InputOf, OutputOf } from "@thermite/core/api";
+import { runLiveSubject } from "@thermite/core/bus";
+import { ThermiteError } from "@thermite/core/errors";
+import {
+  type ControlState,
+  type Effect,
+  hasOpenNeed,
+  isMachineEligible,
+  type JobSpec,
+  type MachineState,
+  type MetricSamples,
+  type RunState,
+} from "@thermite/core/machine";
+import {
+  createPluginHost,
+  type HarnessPlugin,
+  type PluginHost,
+  type PluginSql,
+  type WallPlugin,
+  type WallSelfTestReport,
+} from "@thermite/core/plugin";
+import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
+import { createLibfxHarnessPlugin, createPgHarnessPersistence } from "@thermite/harness-libfx";
+import {
+  type ControlBus,
+  createNatsControlBus,
+  type JobDispatchPayload,
+  type JobResultMessage,
+  type MachineHeartbeatMessage,
+  type NatsRunnerEntry,
+  renderNatsUsersConfig,
+  writeNatsConfigAtomic,
+} from "./bus/index.ts";
+import {
+  type CampaignManifest,
+  createJudgeSnapshot,
+  createMatmulSampleBareRepo,
+  MATMUL_CPU_JUDGE_FILES,
+  parseCampaignYaml,
+} from "./campaigns/index.ts";
+import {
+  createCampaignEngine,
+  type HarnessModelConfig,
+  type JobRunContext,
+  type JobRunner,
+  type JobRunResult,
+  registerDefaultJudge,
+  type StatisticalJudgeOptions,
+} from "./engine/index.ts";
+import { createGitSyncPlugin } from "./plugins/git-sync/index.ts";
+import { createProviderStore, getProviderCatalogEntry } from "./providers/index.ts";
+import {
+  type CloseablePluginSql,
+  type ControlRecord,
+  createPgSql,
+  migrateControlDb,
+} from "./record/index.ts";
+import { createSecretsStore } from "./secrets.ts";
+import { type ControlServer, createControlServer } from "./server.ts";
+import {
+  createWallMicrosandboxPlugin,
+  createWallOsPlugin,
+  createWallToolsPlugin,
+  createWorktreeManager,
+  selectWallPlugin,
+} from "./walls/index.ts";
+
+export type ControlWallMode = "wall-tools" | "wall-os" | "wall-microsandbox";
+
+export type ControlRuntimeOptions = Readonly<{
+  databaseUrl?: string;
+  natsUrl?: string;
+  natsWsUpstreamUrl?: string;
+  natsUsersConfigPath?: string;
+  omitJetstream?: boolean;
+  dataDir?: string;
+  secretKeyPath?: string;
+  host?: string;
+  port?: number;
+  wallMode?: ControlWallMode;
+  noAuthLoopback?: boolean;
+  busCaPemPath?: string;
+  publicControlUrl?: string;
+  portalDistDir?: string;
+  sql?: PluginSql;
+  bus?: ControlBus;
+  harness?: HarnessPlugin;
+  wall?: WallPlugin;
+  fetch?: typeof fetch;
+  judgeOptions?: StatisticalJudgeOptions;
+  connectRetries?: number;
+  retryDelayMs?: number;
+  maxAttemptsPerRun?: number;
+  hillClimbBlocks?: number;
+  jobTimeoutMs?: number;
+  trialPollMs?: number;
+  autoResumeRuns?: boolean;
+  onLog?: (msg: string) => void;
+}>;
+
+export type ControlRuntimeHandle = Readonly<{
+  server: ControlServer;
+  url: string;
+  port: number;
+  dataDir: string;
+  wallId: string;
+  wallProof: WallSelfTestReport;
+  natsUsersConfigPath: string;
+  pluginHost: PluginHost;
+  activeRunIds(): readonly string[];
+  close(): Promise<void>;
+}>;
+
+export type InitNatsAuthOptions = Readonly<{
+  dataDir?: string;
+  natsUsersConfigPath?: string;
+  omitJetstream?: boolean;
+  runners?: readonly NatsRunnerEntry[];
+  force?: boolean;
+}>;
+
+export type InitNatsAuthResult = Readonly<{
+  controlPubKey: string;
+  systemPubKey: string;
+  usersConfigPath: string;
+}>;
+
+type PendingJob = {
+  resolve: (res: JobResultMessage) => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
+};
+type ActiveRun = { ac: AbortController; done: Promise<void> };
+type CachedRepo = { repoId: string; bareRepoPath: string; remoteUrl: string | null };
+type CampaignRow = {
+  campaign_id: string;
+  name: string;
+  mode: string;
+  yaml: string;
+  repo_url: string | null;
+};
+
+const CONTROL_ACTOR: ActorRef = {
+  principalId: "control-runtime",
+  principalKind: "operator_token",
+};
+const DEFAULT_AA_BLOCKS = [
+  { a1: [10.0, 10.1, 9.9, 10.0], a2: [10.0, 10.05, 9.95, 10.0] },
+  { a1: [10.0, 10.02, 9.98, 10.0], a2: [10.01, 9.99, 10.0, 10.0] },
+  { a1: [10.0, 10.01, 9.99, 10.0], a2: [10.0, 10.0, 10.0, 10.0] },
+] as const;
+const WALL_MODES = new Set<ControlWallMode>(["wall-tools", "wall-os", "wall-microsandbox"]);
+const SAFE_SHELL = /^[A-Za-z0-9._/:+-]+$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const EMPTY_SHA256 = createHash("sha256").update("").digest("hex");
+const EMPTY_EXEC_SHA256 = createHash("sha256").update(":").digest("hex");
+
+const hasCode = (e: unknown, code: string) =>
+  Boolean(e && typeof e === "object" && "code" in e && e.code === code);
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const shQuote = (s: string) => (SAFE_SHELL.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`);
+const isFile = (p: string) =>
+  stat(p).then(
+    (s) => s.isFile(),
+    () => false,
+  );
+const sanitizeId = (raw: string, fallback: string) => {
+  const clean = raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return clean && clean !== "." && !clean.includes("..") ? clean.slice(0, 64) : fallback;
+};
+const defaultDataDir = () => {
+  const fromEnv = process.env.THERMITE_DATA_DIR?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  return existsSync("/var/lib/thermite") ? "/var/lib/thermite/data" : resolve(".thermite-data");
+};
+function parsePort(raw: string | undefined, fallback: number): number {
+  if (!raw?.trim()) return fallback;
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid THERMITE_PORT "${raw}"`);
+  }
+  return n;
+}
+function parseWallMode(raw: string | undefined): ControlWallMode {
+  const val = (raw?.trim() || "wall-tools") as ControlWallMode;
+  if (!WALL_MODES.has(val)) {
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid THERMITE_WALL "${String(raw)}"`);
+  }
+  return val;
+}
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((res) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      res();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      res();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+async function retryStartup<T>(label: string, fn: () => Promise<T>, retries: number, ms: number) {
+  let lastErr: unknown;
+  const attempts = Math.max(1, retries + 1);
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (i + 1 < attempts) await sleep(ms);
+    }
+  }
+  throw new ThermiteError(
+    "INTERNAL",
+    `Failed to connect to ${label} after ${attempts} attempt(s): ${errMsg(lastErr)}`,
+  );
+}
+async function loadOrCreateNKey(filePath: string): Promise<{ seed: string; publicKey: string }> {
+  const parse = (raw: string) => {
+    const seed = raw.trim();
+    const kp = fromSeed(new TextEncoder().encode(seed));
+    return { seed, publicKey: kp.getPublicKey() };
+  };
+  try {
+    return parse(await readFile(filePath, "utf8"));
+  } catch (err) {
+    if (!hasCode(err, "ENOENT")) throw err;
+  }
+  const kp = createUser();
+  const seed = new TextDecoder().decode(kp.getSeed());
+  try {
+    await writeFile(filePath, `${seed}\n`, { flag: "wx", mode: 0o600 });
+    await chmod(filePath, 0o600);
+    return { seed, publicKey: kp.getPublicKey() };
+  } catch (err) {
+    if (hasCode(err, "EEXIST")) return parse(await readFile(filePath, "utf8"));
+    throw err;
+  }
+}
+async function runControlWallSelfTest(wall: WallPlugin): Promise<WallSelfTestReport> {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-control-wall-"));
+  const [secretFile, stateDir, siblingDir] = [
+    join(dir, "secret.key"),
+    join(dir, "state"),
+    join(dir, "sibling"),
+  ];
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(siblingDir, { recursive: true });
+  await writeFile(secretFile, `sentinel-${randomBytes(8).toString("hex")}`, { mode: 0o600 });
+  await writeFile(join(siblingDir, "probe"), "sibling", "utf8");
+  const srv = createServer((sock) => sock.destroy());
+  const port = await new Promise<number>((res, rej) =>
+    srv.once("error", rej).listen(0, "127.0.0.1", () => res((srv.address() as AddressInfo).port)),
+  );
+  try {
+    return await wall.selfTest({
+      secretFile,
+      stateDir,
+      siblingDir,
+      blockedTcp: [{ host: "127.0.0.1", port }],
+    });
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+async function resolveControlWall(wallMode: ControlWallMode, override?: WallPlugin) {
+  if (override) {
+    const avail = await override.probeAvailable();
+    if (!avail.ok) {
+      throw new ThermiteError("INTERNAL", `Wall "${override.id}" unavailable: ${avail.reason}`);
+    }
+    return override;
+  }
+  const list: WallPlugin[] =
+    wallMode === "wall-os"
+      ? [createWallOsPlugin()]
+      : wallMode === "wall-microsandbox"
+        ? [createWallMicrosandboxPlugin()]
+        : [createWallToolsPlugin()];
+  const wall = await selectWallPlugin(list, { preferredOrder: [wallMode] });
+  if (!wall) throw new ThermiteError("INTERNAL", `Control wall "${wallMode}" is not available.`);
+  return wall;
+}
+const deviceMatches = (m: MachineState, dev: string) =>
+  m.devices.length === 0
+    ? dev === "cpu"
+    : m.devices.some((d) => d.kind === dev || (d.capabilities?.includes(dev) ?? false));
+const selectMachineForDevice = (state: ControlState, device: string): MachineState | undefined =>
+  Object.values(state.machines)
+    .filter((m) => isMachineEligible(m) && deviceMatches(m, device))
+    .sort(
+      (a, b) => a.activeJobs.length - b.activeJobs.length || a.machineId.localeCompare(b.machineId),
+    )[0];
+
+function expandTemplate(tpl: string, vars: Readonly<Record<string, unknown>>): string {
+  return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k: string) => {
+    if (k === "out") return '"$OUT"';
+    return vars[k] === undefined || vars[k] === null ? m : shQuote(String(vars[k]));
+  });
+}
+function buildJobCommand(manifest: CampaignManifest, ctx: JobRunContext, matmulJudge: boolean) {
+  const env: Record<string, string> = {
+    THERMITE_JOB_ROLE: ctx.role ?? "measure",
+    ...(ctx.caseName ? { THERMITE_CASE: ctx.caseName } : {}),
+  };
+  const buildCmd = manifest.build?.trim() || "";
+  if (ctx.command) {
+    const script = buildCmd ? `set -e; ${buildCmd} && ${ctx.command}` : ctx.command;
+    return { command: ["sh", "-c", script] as const, env };
+  }
+  const cases = manifest.cases ?? {};
+  const chosen =
+    (ctx.caseName ? cases[ctx.caseName] : undefined) ??
+    Object.values(cases).find((c) => !c.hidden) ??
+    {};
+  let runCmd = expandTemplate(manifest.run ?? "true", chosen);
+  let checkCmd = manifest.check ? expandTemplate(manifest.check, chosen) : "";
+  const setup = ["OUT=$(mktemp -d)"];
+  if (matmulJudge) {
+    env.THERMITE_BENCH_B64 = Buffer.from(
+      MATMUL_CPU_JUDGE_FILES["bench.mjs"] ?? "",
+      "utf8",
+    ).toString("base64");
+    env.THERMITE_CHECK_B64 = Buffer.from(
+      MATMUL_CPU_JUDGE_FILES["check.mjs"] ?? "",
+      "utf8",
+    ).toString("base64");
+    setup.push(
+      "JDIR=$(mktemp -d)",
+      "node -e \"const fs=require('node:fs');const d=process.argv[1];fs.writeFileSync(d+'/bench.mjs',Buffer.from(process.env.THERMITE_BENCH_B64,'base64'));fs.writeFileSync(d+'/check.mjs',Buffer.from(process.env.THERMITE_CHECK_B64,'base64'));\" \"$JDIR\"",
+    );
+    runCmd = runCmd.replace(/\bbench\.mjs\b/g, '"$JDIR/bench.mjs"');
+    checkCmd = checkCmd.replace(/\bcheck\.mjs\b/g, '"$JDIR/check.mjs"');
+  }
+  const trap = matmulJudge ? 'trap \'rm -rf "$OUT" "$JDIR"\' EXIT' : "trap 'rm -rf \"$OUT\"' EXIT";
+  const steps = [
+    ...setup,
+    ...(buildCmd ? [buildCmd] : []),
+    runCmd,
+    ...(checkCmd ? [checkCmd] : []),
+  ];
+  const script = `set -e; ${trap}; ${steps.join(" && ")}`;
+  return { command: ["sh", "-c", script] as const, env };
+}
+function normalizeMetrics(m: MetricSamples | undefined, metric: string): MetricSamples | undefined {
+  if (!m) return undefined;
+  const named = m.extra?.[metric];
+  return typeof named === "number" && Number.isFinite(named) && named !== m.primary
+    ? { ...m, primary: named }
+    : m;
+}
+function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNum: number) {
+  const editable = manifest.editable_paths.join(", ");
+  if (manifest.mode === "goal") {
+    const lines = (manifest.goals ?? []).map((g) => {
+      const th =
+        g.metric && g.op && g.value !== undefined ? ` (${g.metric} ${g.op} ${g.value})` : "";
+      return `- ${g.id}: \`${g.run}\`${th}`;
+    });
+    return {
+      instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. Use file tools to satisfy all goal checks.`,
+      prompt: `Attempt #${attemptNum} for run ${run.runId}. Satisfy every goal:\n${lines.join("\n")}`,
+    };
+  }
+  const dir = manifest.score.direction === "min" ? "minimize" : "maximize";
+  const champ = run.championAttemptId
+    ? `Current champion: ${run.championAttemptId}. Build on it to further improve.`
+    : "No champion yet; establish the first statistically verified improvement over baseline.";
+  return {
+    instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${manifest.score.metric}". Editable paths: ${editable}.`,
+    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Optimize code to ${dir} "${manifest.score.metric}".`,
+  };
+}
+
+export async function initNatsAuthConfig(
+  opts: InitNatsAuthOptions = {},
+): Promise<InitNatsAuthResult> {
+  const dataDir = opts.dataDir ? resolve(opts.dataDir) : defaultDataDir();
+  const natsDir = join(dataDir, "nats");
+  const usersConfigPath =
+    opts.natsUsersConfigPath ??
+    (process.env.THERMITE_NATS_CONFIG_PATH?.trim() || join(natsDir, "users.conf"));
+  const omitJetstream = opts.omitJetstream ?? process.env.THERMITE_NATS_OMIT_JETSTREAM === "1";
+
+  await mkdir(natsDir, { recursive: true, mode: 0o755 });
+  await chmod(natsDir, 0o755);
+  const confDir = dirname(usersConfigPath);
+  await mkdir(confDir, { recursive: true, mode: 0o755 });
+  await chmod(confDir, 0o755);
+
+  const controlKey = await loadOrCreateNKey(join(natsDir, "control.nk"));
+  const systemKey = await loadOrCreateNKey(join(natsDir, "system.nk"));
+
+  const existingStat = await lstat(usersConfigPath).catch(() => null);
+  if (existingStat?.isSymbolicLink()) {
+    throw new ThermiteError(
+      "FORBIDDEN",
+      `Refusing to write NATS config through symlink: ${usersConfigPath}`,
+    );
+  }
+  let skipOverwrite = false;
+  if (!opts.force && !opts.runners && existingStat?.isFile()) {
+    const existing = await readFile(usersConfigPath, "utf8").catch(() => "");
+    const hasAuth =
+      existing.includes("system_account: SYS") &&
+      existing.includes(controlKey.publicKey) &&
+      existing.includes(systemKey.publicKey);
+    const jsConflict = omitJetstream && /\bjetstream\s*\{/.test(existing);
+    if (hasAuth && !jsConflict) {
+      await chmod(usersConfigPath, 0o644);
+      skipOverwrite = true;
+    }
+  }
+  if (!skipOverwrite) {
+    await writeNatsConfigAtomic(
+      usersConfigPath,
+      renderNatsUsersConfig({
+        controlPubKey: controlKey.publicKey,
+        systemPubKey: systemKey.publicKey,
+        runners: opts.runners ?? [],
+        includeJetstream: !omitJetstream,
+      }),
+      0o644,
+    );
+  }
+  return {
+    controlPubKey: controlKey.publicKey,
+    systemPubKey: systemKey.publicKey,
+    usersConfigPath,
+  };
+}
+
+export async function bootControlRuntime(
+  opts: ControlRuntimeOptions = {},
+): Promise<ControlRuntimeHandle> {
+  // Validate required config BEFORE touching filesystem or generating keys (#11)
+  const dbUrl = opts.sql
+    ? undefined
+    : (opts.databaseUrl ?? process.env.THERMITE_DATABASE_URL?.trim());
+  if (!opts.sql && !dbUrl) {
+    throw new ThermiteError("VALIDATION_ERROR", "THERMITE_DATABASE_URL is required.");
+  }
+  const port = opts.port !== undefined ? opts.port : parsePort(process.env.THERMITE_PORT, 8800);
+  const wallMode = opts.wallMode ?? parseWallMode(process.env.THERMITE_WALL);
+
+  const dataDir = opts.dataDir ? resolve(opts.dataDir) : defaultDataDir();
+  const [reposDir, bundlesDir, worktreesDir, scratchDir, snapshotsDir, natsDir] = [
+    "repos",
+    "bundles",
+    "worktrees",
+    "scratch",
+    "snapshots",
+    "nats",
+  ].map((s) => join(dataDir, s)) as [string, string, string, string, string, string];
+
+  const natsUrl =
+    opts.natsUrl ?? (process.env.THERMITE_NATS_URL?.trim() || "nats://127.0.0.1:4222");
+  const natsWsUpstreamUrl =
+    opts.natsWsUpstreamUrl ?? (process.env.THERMITE_NATS_WS_URL?.trim() || undefined);
+  const natsUsersConfigPath =
+    opts.natsUsersConfigPath ??
+    (process.env.THERMITE_NATS_CONFIG_PATH?.trim() || join(natsDir, "users.conf"));
+  const omitJetstream = opts.omitJetstream ?? process.env.THERMITE_NATS_OMIT_JETSTREAM === "1";
+  const secretKeyPath =
+    opts.secretKeyPath ??
+    (process.env.THERMITE_SECRET_KEY_PATH?.trim() || join(dataDir, "secret.key"));
+  const host = opts.host ?? (process.env.THERMITE_HOST?.trim() || "127.0.0.1");
+  const noAuthLoopback = opts.noAuthLoopback ?? process.env.THERMITE_NO_AUTH_LOOPBACK === "1";
+  const busCaPemPath = opts.busCaPemPath ?? (process.env.THERMITE_BUS_CA_PATH?.trim() || undefined);
+  const publicControlUrl =
+    opts.publicControlUrl ?? (process.env.THERMITE_PUBLIC_URL?.trim() || undefined);
+  const [connectRetries, retryDelayMs] = [opts.connectRetries ?? 30, opts.retryDelayMs ?? 1_000];
+  const log = opts.onLog ?? (() => {});
+
+  // 1. Ensure data directories exist (0755 on nats/ so NATS can read 0644 users.conf; 0600 on *.nk seeds)
+  for (const d of [reposDir, bundlesDir, worktreesDir, scratchDir, snapshotsDir]) {
+    await mkdir(d, { recursive: true });
+  }
+  await mkdir(natsDir, { recursive: true, mode: 0o755 });
+  await chmod(natsDir, 0o755);
+  const confDir = dirname(natsUsersConfigPath);
+  await mkdir(confDir, { recursive: true, mode: 0o755 });
+  await chmod(confDir, 0o755);
+
+  // 2. Ensure NATS NKey seeds exist (0600)
+  const controlKey = await loadOrCreateNKey(join(natsDir, "control.nk"));
+  const systemKey = await loadOrCreateNKey(join(natsDir, "system.nk"));
+  const busCaPem = busCaPemPath
+    ? (await readFile(busCaPemPath, "utf8")).trim() || undefined
+    : undefined;
+
+  // 3. Connect PostgreSQL (bounded startup retry) & migrate
+  let ownedSql: CloseablePluginSql | null = null;
+  let sql: PluginSql;
+  if (opts.sql) {
+    sql = opts.sql;
+  } else {
+    ownedSql = createPgSql(dbUrl ?? "");
+    sql = ownedSql;
+  }
+
+  let ownedBus: ControlBus | null = null;
+  let server: ControlServer | null = null;
+
+  try {
+    await retryStartup("PostgreSQL", () => sql`SELECT 1 AS ok`, connectRetries, retryDelayMs);
+    await migrateControlDb(sql);
+
+    // 4. Write initial users.conf BEFORE connecting to NATS (preserving enrolled runners)
+    const runnerRows = await sql<{ machine_id: string; public_key: string }>`
+      SELECT machine_id, public_key FROM thermite_machines WHERE status <> 'retired'
+    `;
+    const runners: NatsRunnerEntry[] = runnerRows.map((r) => ({
+      machineId: String(r.machine_id),
+      publicKey: String(r.public_key),
+    }));
+    await writeNatsConfigAtomic(
+      natsUsersConfigPath,
+      renderNatsUsersConfig({
+        controlPubKey: controlKey.publicKey,
+        systemPubKey: systemKey.publicKey,
+        runners,
+        includeJetstream: !omitJetstream,
+      }),
+      0o644,
+    );
+
+    // 5. Initialize secrets & provider store
+    const secrets = await createSecretsStore(sql, secretKeyPath);
+    const providerStore = createProviderStore(sql, secrets);
+
+    // 6. Connect NATS (bounded startup retry), reload synced users.conf, & provision JetStream streams
+    let rawBus: ControlBus;
+    if (opts.bus) {
+      rawBus = opts.bus;
+    } else {
+      rawBus = await retryStartup(
+        "NATS",
+        () =>
+          createNatsControlBus({
+            servers: natsUrl,
+            controlSeed: controlKey.seed,
+            systemSeed: systemKey.seed,
+            ...(busCaPem ? { tls: { caPem: busCaPem } } : {}),
+          }),
+        connectRetries,
+        retryDelayMs,
+      );
+      ownedBus = rawBus;
+    }
+    await rawBus.reloadServer().catch((err) => {
+      log(`NATS reload skipped on boot: ${errMsg(err)}`);
+    });
+    await rawBus.provisionStreams();
+    for (const r of runners) await rawBus.ensureRunnerConsumer(r.machineId);
+
+    // 7. Ensure pre-bundled matmul-cpu bare repo exists (idempotent across restarts)
+    if (!(await isFile(join(reposDir, "matmul-cpu.git", "HEAD")))) {
+      await createMatmulSampleBareRepo(reposDir, "matmul-cpu");
+    }
+
+    // 8. Select Control wall & verify via active selfTest()
+    const wall = await resolveControlWall(wallMode, opts.wall);
+    const wallProof = await runControlWallSelfTest(wall);
+    if (!wallProof.ok) {
+      const failed = Object.entries(wallProof.probes)
+        .filter(([, v]) => v !== "blocked" && v !== "killed")
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ");
+      throw new ThermiteError("INTERNAL", `Control wall "${wall.id}" self-test failed: ${failed}`);
+    }
+
+    // 9. Orchestrator state, pending JOBS map, and single-consumer bus adapter
+    const pendingJobs = new Map<string, PendingJob>();
+    const activeRuns = new Map<string, ActiveRun>();
+    const pendingRestarts = new Set<string>();
+    const campaignRepos = new Map<string, CachedRepo>();
+    const selfTestJobs = new Map<
+      string,
+      { machineId: string; nonce: string; timer: NodeJS.Timeout }
+    >();
+    const probedMachines = new Set<string>();
+    const hbWaiters = new Set<() => void>();
+    const worktrees = createWorktreeManager({ mirrorsDir: reposDir, worktreesDir });
+    let closed = false;
+    let doorRef: DoorExecutor | null = null;
+    let recordRef: ControlRecord | null = null;
+    let realPluginHost: PluginHost | null = null;
+    const pluginHostProxy = new Proxy({} as PluginHost, {
+      get(_target, prop) {
+        if (!realPluginHost) throw new ThermiteError("INTERNAL", "PluginHost not initialized.");
+        const val = Reflect.get(realPluginHost, prop);
+        return typeof val === "function" ? val.bind(realPluginHost) : val;
+      },
+    });
+    let serverUrl = `http://${host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host}:${port}`;
+
+    const gitBaseUrl = () => (publicControlUrl ? publicControlUrl.replace(/\/+$/, "") : serverUrl);
+    const publishLive = (runId: string, payload: Record<string, unknown>) => {
+      void rawBus
+        .publishLive(runLiveSubject(runId, "control"), { runId, at: Date.now(), ...payload })
+        .catch(() => {});
+    };
+    const openNeed = async (runId: string, summary: string, tag: string) => {
+      const rec = recordRef;
+      if (!rec || closed) return;
+      const st = rec.getState();
+      if (!st.runs[runId] || hasOpenNeed(st, runId, "custom", {})) return;
+      const needId = `need_${sanitizeId(runId, "run")}_${tag}_${randomBytes(3).toString("hex")}`;
+      await rec.dispatch({
+        type: "need.opened",
+        runId,
+        needId,
+        kind: "custom",
+        scope: {},
+        summary,
+      });
+    };
+
+    const probeMachineWall = (machineId: string) => {
+      if (closed || probedMachines.has(machineId)) return;
+      probedMachines.add(machineId);
+      const jobId = `self_test:${machineId}:${randomBytes(4).toString("hex")}`;
+      const nonce = randomBytes(16).toString("hex");
+      const timer = setTimeout(() => {
+        selfTestJobs.delete(jobId);
+        probedMachines.delete(machineId);
+      }, 20_000);
+      timer.unref();
+      selfTestJobs.set(jobId, { machineId, nonce, timer });
+      void rawBus
+        .dispatchJob(machineId, {
+          jobId,
+          runId: "system",
+          kind: "self_test",
+          deviceIds: [],
+          deadlineAt: Date.now() + 15_000,
+          env: { THERMITE_SELF_TEST_NONCE: nonce },
+        })
+        .catch(() => {
+          clearTimeout(timer);
+          selfTestJobs.delete(jobId);
+          probedMachines.delete(machineId);
+        });
+    };
+
+    const handleJobResult = async (msg: JobResultMessage) => {
+      const pending = pendingJobs.get(msg.jobId);
+      if (pending) {
+        pending.cleanup();
+        pendingJobs.delete(msg.jobId);
+        pending.resolve(msg);
+      }
+      const probe = selfTestJobs.get(msg.jobId);
+      if (probe && probe.machineId === msg.machineId && recordRef && !closed) {
+        clearTimeout(probe.timer);
+        selfTestJobs.delete(msg.jobId);
+        const digest = typeof msg.artifactsDigest === "string" ? msg.artifactsDigest.trim() : "";
+        const validDigest =
+          HEX64_RE.test(digest) && digest !== EMPTY_SHA256 && digest !== EMPTY_EXEC_SHA256;
+        const passed = msg.outcome === "ok" && validDigest;
+        if (!passed) probedMachines.delete(msg.machineId);
+        const proofDigest = validDigest ? digest : `invalid:${msg.jobId}`;
+        const detail = passed
+          ? "runner active wall selfTest verified"
+          : validDigest
+            ? `self_test outcome=${msg.outcome}`
+            : "self_test missing valid 64-hex wall proof digest";
+        await sql`
+          UPDATE thermite_machines SET wall_passed = ${passed}, updated_at = NOW()
+          WHERE machine_id = ${msg.machineId}
+        `.catch(() => {});
+        await recordRef
+          .dispatch({
+            type: "machine.wall_checked",
+            machineId: msg.machineId,
+            passed,
+            proofDigest,
+            detail,
+          })
+          .catch(() => {});
+      }
+    };
+
+    const serverBus: ControlBus = {
+      provisionStreams: () => rawBus.provisionStreams(),
+      ensureRunnerConsumer: (id) => rawBus.ensureRunnerConsumer(id),
+      publishEvent: (s, p, o) => rawBus.publishEvent(s, p, o),
+      dispatchJob: (mId, job) =>
+        job.jobId.startsWith("job:") && activeRuns.has(job.runId)
+          ? Promise.resolve({ duplicate: false })
+          : rawBus.dispatchJob(mId, job),
+      cancelJob: (mId, jId, r) => rawBus.cancelJob(mId, jId, r),
+      publishLive: (s, p) => rawBus.publishLive(s, p),
+      subscribeJobResults: (handler) =>
+        rawBus.subscribeJobResults(async (msg) => {
+          await handler(msg);
+          await handleJobResult(msg);
+        }),
+      subscribeHeartbeats: (handler) =>
+        rawBus.subscribeHeartbeats(async (hb: MachineHeartbeatMessage) => {
+          await handler(hb);
+          for (const wake of [...hbWaiters]) wake();
+          const m = recordRef?.getState().machines[hb.machineId];
+          if (m && m.status === "online" && !m.wallPassed) probeMachineWall(hb.machineId);
+        }),
+      subscribeLive: (pat, h) => rawBus.subscribeLive(pat, h),
+      reloadServer: () => rawBus.reloadServer(),
+      syncUsersConfig: (o) => rawBus.syncUsersConfig(o),
+      close: () => rawBus.close(),
+    };
+
+    const devicesDrained = (machineId: string, deviceIds: readonly string[]): boolean => {
+      const m = recordRef?.getState().machines[machineId];
+      if (!m) return false;
+      const ids = deviceIds.length ? deviceIds : m.telemetry.map((t) => t.id);
+      return ids.every((id) => m.telemetry.find((t) => t.id === id)?.drained !== false);
+    };
+
+    const waitForDevicesDrained = async (
+      machineId: string,
+      deviceIds: readonly string[],
+      signal: AbortSignal,
+      maxWaitMs = 6_000,
+    ): Promise<void> => {
+      if (devicesDrained(machineId, deviceIds) || signal.aborted || closed) return;
+      await new Promise<void>((res) => {
+        const done = () => {
+          clearTimeout(timer);
+          hbWaiters.delete(onHb);
+          signal.removeEventListener("abort", done);
+          res();
+        };
+        const onHb = () => {
+          if (devicesDrained(machineId, deviceIds) || closed) done();
+        };
+        const timer = setTimeout(done, maxWaitMs);
+        hbWaiters.add(onHb);
+        signal.addEventListener("abort", done, { once: true });
+      });
+    };
+
+    const waitForJobResult = (
+      jobId: string,
+      machineId: string,
+      timeoutMs: number,
+      signal: AbortSignal,
+    ): Promise<JobResultMessage> =>
+      new Promise<JobResultMessage>((res, rej) => {
+        const onAbort = () => {
+          cleanup();
+          pendingJobs.delete(jobId);
+          void rawBus.cancelJob(machineId, jobId, "run_stopped").catch(() => {});
+          rej(new ThermiteError("CONFLICT", `Job "${jobId}" cancelled because run stopped.`));
+        };
+        const timer = setTimeout(
+          () => {
+            cleanup();
+            pendingJobs.delete(jobId);
+            void rawBus.cancelJob(machineId, jobId, "timeout").catch(() => {});
+            res({ jobId, machineId, outcome: "timeout" });
+          },
+          Math.max(50, timeoutMs),
+        );
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        pendingJobs.set(jobId, { resolve: res, reject: rej, cleanup });
+      });
+
+    const resolveRepo = async (c: CampaignRow, m: CampaignManifest): Promise<CachedRepo | null> => {
+      const remoteUrl = c.repo_url?.trim() || m.repo?.trim() || null;
+      if (remoteUrl) {
+        const repoId = sanitizeId(m.name || c.campaign_id, c.campaign_id);
+        const mirrored = await worktrees.ensureBareMirror(repoId, remoteUrl);
+        const entry: CachedRepo = { repoId, bareRepoPath: mirrored.mirrorDir, remoteUrl };
+        campaignRepos.set(c.campaign_id, entry);
+        return entry;
+      }
+      const slug = sanitizeId(m.name, "");
+      const ids = [
+        ...(slug ? [slug] : []),
+        ...(slug.startsWith("matmul-cpu") ? ["matmul-cpu"] : []),
+      ];
+      for (const repoId of ids) {
+        const bareRepoPath = join(reposDir, `${repoId}.git`);
+        if (await isFile(join(bareRepoPath, "HEAD"))) {
+          const entry: CachedRepo = { repoId, bareRepoPath, remoteUrl: null };
+          campaignRepos.set(c.campaign_id, entry);
+          return entry;
+        }
+      }
+      return null;
+    };
+
+    const runCoordinator = async (runId: string, signal: AbortSignal): Promise<void> => {
+      const [rec, srv] = [recordRef, server];
+      if (!rec || !srv || signal.aborted || closed) return;
+      const initialRun = rec.getState().runs[runId];
+      if (initialRun?.status !== "running") return;
+
+      const [campaign] = await sql<CampaignRow>`
+        SELECT campaign_id, name, mode, yaml, repo_url
+        FROM thermite_campaigns WHERE campaign_id = ${initialRun.campaignId}
+      `;
+      if (!campaign) {
+        const summary = `Campaign "${initialRun.campaignId}" not found.`;
+        publishLive(runId, { type: "control.blocked", reason: "missing_campaign", summary });
+        await openNeed(runId, summary, "campaign");
+        return;
+      }
+      const parsed = parseCampaignYaml(String(campaign.yaml ?? ""));
+      if (!parsed.valid || !parsed.manifest) {
+        const summary = `Invalid thermite.yaml: ${parsed.errors.join("; ")}`;
+        publishLive(runId, { type: "control.blocked", reason: "invalid_yaml", summary });
+        await openNeed(runId, summary, "yaml");
+        return;
+      }
+      const manifest = parsed.manifest;
+
+      const provider = (await providerStore.listProviders()).find((p) => p.enabled);
+      if (!provider) {
+        const summary =
+          "No enabled model provider configured. Connect a provider in Setup, then resume this run.";
+        publishLive(runId, { type: "control.blocked", reason: "no_provider", summary });
+        await openNeed(runId, summary, "provider");
+        return;
+      }
+      await providerStore.resolveCredentials(provider.id);
+      const cfgModel =
+        (typeof provider.config.defaultModel === "string" && provider.config.defaultModel.trim()) ||
+        (typeof provider.config.model === "string" && provider.config.model.trim()) ||
+        "";
+      const catModel = getProviderCatalogEntry(provider.kind)?.defaultModels?.[0] ?? "";
+      const modelId =
+        initialRun.config.plannerModel?.trim() || cfgModel || catModel || "gpt-4o-mini";
+      const modelConfig: HarnessModelConfig = {
+        model: { id: modelId },
+        provider: {
+          id: provider.id,
+          authKind: provider.authKind,
+          apiShape: provider.apiShape,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(Object.keys(provider.headers).length ? { headers: { ...provider.headers } } : {}),
+        },
+        credentials: () => providerStore.resolveCredentials(provider.id),
+        ...(initialRun.config.caps?.maxTurns
+          ? { limits: { maxTurns: initialRun.config.caps.maxTurns } }
+          : {}),
+      };
+
+      const harness: HarnessPlugin =
+        opts.harness ??
+        (() => {
+          const base = createLibfxHarnessPlugin({
+            runId,
+            scratchDir: join(scratchDir, sanitizeId(runId, "run")),
+            fetch: opts.fetch,
+            onLiveEvent: (subj, ev) => {
+              void rawBus.publishLive(subj, ev).catch(() => {});
+            },
+          });
+          return {
+            ...base,
+            openSession: (spec) =>
+              base.openSession({
+                ...spec,
+                persistence: spec.persistence ?? createPgHarnessPersistence(sql, spec.sessionId),
+              }),
+          };
+        })();
+
+      if (manifest.mode === "research") {
+        const engine = createCampaignEngine({
+          record: rec,
+          pluginHost: pluginHostProxy,
+          harness,
+          wall,
+          worktrees,
+          runJob: async () => ({ outcome: "ok" }),
+          modelConfig,
+          scratchRoot: scratchDir,
+        });
+        publishLive(runId, { type: "control.started", mode: "research" });
+        const topic = manifest.topic ?? manifest.name;
+        const questions = manifest.questions?.length ? manifest.questions : [topic];
+        const res = await engine.runResearchSession({
+          runId,
+          topic,
+          questions,
+          seeds: manifest.seeds ?? [],
+          instructions: `Research "${topic}" using archived sources and record verbatim citations.`,
+          prompt: `Investigate: ${questions.join("; ")}`,
+          rounds: [
+            {
+              hypothesisId: "hyp-1",
+              decision: "support",
+              certainty: "medium",
+              summary: `Initial synthesis for ${topic}`,
+            },
+          ],
+          ...(opts.fetch ? { fetchOptions: { fetch: opts.fetch } } : {}),
+        });
+        publishLive(runId, {
+          type: "control.completed",
+          mode: "research",
+          verdict: res.verdict.outcome,
+        });
+        if (!signal.aborted && rec.getState().runs[runId]?.status === "running") {
+          await rec.dispatch({
+            type: "run.status_changed",
+            runId,
+            status: "completed",
+            reason: "research_completed",
+            actor: CONTROL_ACTOR,
+          });
+        }
+        return;
+      }
+
+      const machine = selectMachineForDevice(rec.getState(), manifest.device);
+      if (!machine) {
+        const summary = `No online, wall-verified runner matching "${manifest.device}" is available. Join and start a runner, then resume this run.`;
+        publishLive(runId, {
+          type: "control.blocked",
+          reason: "no_machine",
+          device: manifest.device,
+          summary,
+        });
+        await openNeed(runId, summary, "machine");
+        return;
+      }
+      const repo = await resolveRepo(campaign, manifest);
+      if (!repo) {
+        const summary = `No repository configured or mirrored for campaign "${manifest.name}".`;
+        publishLive(runId, { type: "control.blocked", reason: "no_repo", summary });
+        await openNeed(runId, summary, "repo");
+        return;
+      }
+
+      const matmulJudge = repo.repoId === "matmul-cpu" || manifest.name === "matmul-cpu";
+      const snapshot = await createJudgeSnapshot(manifest, {
+        snapshotRoot: snapshotsDir,
+        ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
+        forbiddenRoots: [worktreesDir],
+      });
+
+      try {
+        const jobEpoch = randomBytes(3).toString("hex");
+        const scopeJobId = (id: string) => (id.startsWith("job:") ? `${id}_${jobEpoch}` : id);
+        const scopedRecord: ControlRecord = {
+          sql: rec.sql,
+          getState: () => rec.getState(),
+          listEvents: (sinceSeq) => rec.listEvents(sinceSeq),
+          dispatch(ev) {
+            if (ev.type === "job.dispatched" || ev.type === "job.finished") {
+              return rec.dispatch({ ...ev, jobId: scopeJobId(ev.jobId) });
+            }
+            return rec.dispatch(ev);
+          },
+        };
+        const runJob: JobRunner = async (
+          job: JobSpec,
+          ctx: JobRunContext,
+        ): Promise<JobRunResult> => {
+          if (signal.aborted || closed) return { outcome: "cancelled", passed: false };
+          const jobId = scopeJobId(job.jobId);
+          const targetMid = rec.getState().jobs[jobId]?.machineId ?? machine.machineId;
+          const commitRef = ctx.commitRef ?? job.commitRef;
+          const timeoutMs = opts.jobTimeoutMs ?? Math.max(1_000, job.deadlineAt - Date.now());
+          let jobToken = "";
+          try {
+            jobToken = srv.jobTokens.issue({
+              jobId,
+              machineId: targetMid,
+              repoId: repo.repoId,
+              ttlMs: Math.max(30_000, timeoutMs + 15_000),
+            });
+            const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
+            const { command, env } = buildJobCommand(manifest, ctx, matmulJudge);
+            const payload: JobDispatchPayload = {
+              ...job,
+              jobId,
+              ...(commitRef ? { commitRef } : {}),
+              repoUrl,
+              jobToken,
+              command,
+              env,
+            };
+            const waiter = waitForJobResult(jobId, targetMid, timeoutMs, signal);
+            // Attach rejection handler immediately so aborting while dispatchJob is awaiting
+            // never triggers Node's fatal unhandledRejection event (#341).
+            void waiter.catch(() => {});
+            try {
+              await rawBus.dispatchJob(targetMid, payload);
+            } catch (dispatchErr) {
+              const p = pendingJobs.get(jobId);
+              if (p) {
+                p.cleanup();
+                pendingJobs.delete(jobId);
+              }
+              throw dispatchErr;
+            }
+            const r = await waiter;
+            await waitForDevicesDrained(targetMid, job.deviceIds, signal);
+            const metrics = normalizeMetrics(r.metrics, manifest.score.metric);
+            return {
+              outcome: r.outcome,
+              ...(r.errorHash ? { errorHash: r.errorHash } : {}),
+              ...(metrics ? { metrics } : {}),
+              ...(r.artifactsDigest ? { artifactsDigest: r.artifactsDigest } : {}),
+              passed: r.outcome === "ok",
+            };
+          } catch (err) {
+            const p = pendingJobs.get(jobId);
+            if (p) {
+              p.cleanup();
+              pendingJobs.delete(jobId);
+            }
+            throw err;
+          } finally {
+            if (jobToken) srv.jobTokens.revoke(jobToken);
+          }
+        };
+
+        const engine = createCampaignEngine({
+          record: scopedRecord,
+          pluginHost: pluginHostProxy,
+          harness,
+          wall,
+          worktrees,
+          runJob,
+          modelConfig,
+          scratchRoot: scratchDir,
+        });
+        publishLive(runId, {
+          type: "control.started",
+          mode: manifest.mode,
+          machineId: machine.machineId,
+          repoId: repo.repoId,
+        });
+
+        const startedAt = Date.now();
+        const maxAttempts = opts.maxAttemptsPerRun ?? initialRun.config.caps?.maxAttempts;
+        const maxDurationMs = initialRun.config.caps?.maxDurationMs;
+        const laneId = "lane-1";
+        let [attemptSeq, completedAttempts, errStreak] = [0, 0, 0];
+
+        while (!signal.aborted && !closed) {
+          const curRun = rec.getState().runs[runId];
+          if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
+          if (maxAttempts !== undefined && completedAttempts >= maxAttempts) {
+            await rec.dispatch({
+              type: "run.status_changed",
+              runId,
+              status: "completed",
+              reason: "max_attempts_reached",
+              actor: CONTROL_ACTOR,
+            });
+            break;
+          }
+          if (maxDurationMs !== undefined && Date.now() - startedAt >= maxDurationMs) {
+            await rec.dispatch({
+              type: "run.status_changed",
+              runId,
+              status: "completed",
+              reason: "max_duration_reached",
+              actor: CONTROL_ACTOR,
+            });
+            break;
+          }
+
+          const curMachine = selectMachineForDevice(rec.getState(), manifest.device);
+          if (!curMachine) {
+            const summary = `Runner matching "${manifest.device}" went offline or became ineligible.`;
+            publishLive(runId, { type: "control.blocked", reason: "no_machine", summary });
+            await openNeed(runId, summary, "machine");
+            break;
+          }
+          const matching = curMachine.devices
+            .filter(
+              (d) =>
+                d.kind === manifest.device || (d.capabilities?.includes(manifest.device) ?? false),
+            )
+            .map((d) => d.id);
+          const deviceIds = matching.length ? [matching[0] ?? "cpu-0"] : [];
+          await waitForDevicesDrained(curMachine.machineId, deviceIds, signal);
+          if (signal.aborted || closed) break;
+          attemptSeq += 1;
+          const attemptId = `att_${sanitizeId(runId.slice(-10), "run")}_${attemptSeq}_${randomBytes(3).toString("hex")}`;
+          const champId = curRun.championAttemptId;
+          const baseRef =
+            (champId ? rec.getState().attempts[champId]?.commitRef : undefined) ?? "HEAD";
+          const { instructions, prompt } = buildWorkerPrompts(manifest, curRun, attemptSeq);
+          const baseReq = {
+            runId,
+            laneId,
+            attemptId,
+            repoId: repo.repoId,
+            baseRef,
+            parentId: champId,
+            machineId: curMachine.machineId,
+            deviceIds,
+            editablePaths: manifest.editable_paths,
+            instructions,
+            prompt,
+            snapshotDir: snapshot.dir,
+          };
+
+          try {
+            if (manifest.mode === "goal") {
+              const res = await engine.runGoalAttempt({
+                ...baseReq,
+                goals: manifest.goals ?? [],
+                reviewPanel: manifest.reviewPanel,
+              });
+              completedAttempts += 1;
+              errStreak = 0;
+              publishLive(runId, {
+                type: "control.attempt_done",
+                attemptId,
+                verdict: res.verdict.outcome,
+                promoted: res.promoted,
+              });
+              if (
+                res.promoted &&
+                !signal.aborted &&
+                rec.getState().runs[runId]?.status === "running"
+              ) {
+                await rec.dispatch({
+                  type: "run.status_changed",
+                  runId,
+                  status: "completed",
+                  reason: "goal_achieved",
+                  actor: CONTROL_ACTOR,
+                });
+                break;
+              }
+            } else {
+              const res = await engine.runHillClimbAttempt({
+                ...baseReq,
+                direction: manifest.score.direction,
+                minEffect: manifest.score.minEffect,
+                blocks: opts.hillClimbBlocks ?? 4,
+                heldOutCases: Object.keys(snapshot.hiddenCases),
+              });
+              completedAttempts += 1;
+              errStreak = 0;
+              publishLive(runId, {
+                type: "control.attempt_done",
+                attemptId,
+                verdict: res.verdict?.outcome ?? "failed",
+                promoted: res.promoted,
+              });
+            }
+          } catch (err) {
+            if (signal.aborted || closed) break;
+            errStreak += 1;
+            const message = errMsg(err);
+            publishLive(runId, { type: "control.trial_error", attemptId, message });
+            if (errStreak >= 3) {
+              await openNeed(
+                runId,
+                `Trial loop paused after ${errStreak} errors: ${message}`,
+                "trial_err",
+              );
+              break;
+            }
+          }
+          await sleep(opts.trialPollMs ?? 200, signal);
+        }
+      } finally {
+        await snapshot.cleanup().catch(() => {});
+      }
+    };
+
+    const startRunLoop = (runId: string) => {
+      if (closed) return;
+      const existing = activeRuns.get(runId);
+      if (existing) {
+        if (existing.ac.signal.aborted) pendingRestarts.add(runId);
+        return;
+      }
+      pendingRestarts.delete(runId);
+      const ac = new AbortController();
+      const entry: ActiveRun = { ac, done: Promise.resolve() };
+      const done = runCoordinator(runId, ac.signal)
+        .catch((err) => {
+          if (!ac.signal.aborted && !closed) {
+            const message = errMsg(err);
+            log(`run ${runId} coordinator error: ${message}`);
+            publishLive(runId, { type: "control.error", message });
+          }
+        })
+        .finally(() => {
+          if (activeRuns.get(runId) === entry) activeRuns.delete(runId);
+          if (
+            !closed &&
+            pendingRestarts.delete(runId) &&
+            recordRef?.getState().runs[runId]?.status === "running"
+          ) {
+            startRunLoop(runId);
+          }
+        });
+      entry.done = done;
+      activeRuns.set(runId, entry);
+    };
+    const stopRunLoop = (runId: string, reason: string) => {
+      pendingRestarts.delete(runId);
+      activeRuns.get(runId)?.ac.abort(reason);
+    };
+
+    const onEffect = (ef: Effect) => {
+      if (ef.kind !== "persist_pg") return;
+      for (const { event: ev } of ef.events) {
+        if (ev.type === "run.created") startRunLoop(ev.runId);
+        else if (ev.type === "run.status_changed") {
+          if (ev.status === "running") startRunLoop(ev.runId);
+          else stopRunLoop(ev.runId, ev.status);
+        } else if (ev.type === "need.resolved" && ev.runId) {
+          if (recordRef?.getState().runs[ev.runId]?.status === "running") startRunLoop(ev.runId);
+        }
+      }
+    };
+
+    // 10. Boot Control server first so bound port is known for PluginHost.localUrl (#17)
+    server = await createControlServer({
+      sql,
+      bus: serverBus,
+      secrets,
+      providerStore,
+      pluginHost: pluginHostProxy,
+      host,
+      port,
+      natsUrl,
+      natsWsUpstreamUrl,
+      busCaPem,
+      reposDir,
+      noAuthLoopback,
+      portalDistDir: opts.portalDistDir,
+      natsUsersConfig: {
+        configPath: natsUsersConfigPath,
+        controlPubKey: controlKey.publicKey,
+        systemPubKey: systemKey.publicKey,
+        includeJetstream: !omitJetstream,
+        fileMode: 0o644,
+      },
+      onEffect,
+    });
+    doorRef = server.door;
+    recordRef = server.record;
+    serverUrl =
+      host === "0.0.0.0" || host === "::" ? `http://127.0.0.1:${server.port}` : server.url;
+
+    // 11. Create PluginHost with bound localUrl & register default statistical judge
+    const pluginHost = createPluginHost({
+      thermiteVersion: THERMITE_VERSION.replace(/-.+$/, ""),
+      localUrl: serverUrl,
+      callAction: async <N extends CoreActionName>(
+        name: N,
+        input: InputOf<N>,
+        grant: PolicyGrant | null,
+      ): Promise<OutputOf<N>> => {
+        if (!doorRef) throw new ThermiteError("INTERNAL", "Control door not initialized.");
+        if (!grant) throw new ThermiteError("UNAUTHORIZED", "Plugin grant required.");
+        return doorRef.execute(name, input, {
+          principalId: `plugin:${grant.id}`,
+          grant,
+          nowMs: Date.now(),
+        });
+      },
+      registerPluginActions: (p, b) => doorRef?.registerPluginActions(p, b),
+      unregisterPluginActions: (p) => doorRef?.unregisterPluginActions(p),
+    });
+    realPluginHost = pluginHost;
+
+    const cal = await registerDefaultJudge(
+      pluginHost,
+      opts.judgeOptions ?? { aaBlocks: DEFAULT_AA_BLOCKS },
+    );
+    if (!cal.ok) {
+      throw new ThermiteError(
+        "INTERNAL",
+        `Default statistical judge failed calibration: ${cal.detail}`,
+      );
+    }
+
+    // 12. Load bundled git-sync plugin & warm campaign repo cache (including remote repos, #12)
+    const resolveBareRepoPath = (run: RunState): string | null => {
+      const cached = campaignRepos.get(run.campaignId);
+      if (cached) return cached.bareRepoPath;
+      const matmul = join(reposDir, "matmul-cpu.git");
+      return existsSync(join(matmul, "HEAD")) ? matmul : null;
+    };
+    await pluginHost.load({
+      ...createGitSyncPlugin({
+        getRun: (id) => server?.record.getState().runs[id],
+        getAttempt: (id) => server?.record.getState().attempts[id],
+        getBareRepoPath: resolveBareRepoPath,
+        getRemoteUrl: (run) => campaignRepos.get(run.campaignId)?.remoteUrl ?? null,
+        dispatchEvent: (ev) => {
+          if (!server) throw new ThermiteError("INTERNAL", "Control server closed.");
+          return server.record.dispatch(ev);
+        },
+        bundlesDir,
+        fetch: opts.fetch,
+      }),
+      secrets: secrets.forPlugin("git-sync"),
+      settings: { bundlesDir },
+    });
+
+    const existing = await sql<CampaignRow>`
+      SELECT campaign_id, name, mode, yaml, repo_url FROM thermite_campaigns
+    `;
+    for (const c of existing) {
+      const p = parseCampaignYaml(String(c.yaml ?? ""));
+      const remoteUrl = c.repo_url?.trim() || p.manifest?.repo?.trim() || null;
+      const slug = sanitizeId(p.manifest?.name || c.name || c.campaign_id, c.campaign_id);
+      const bareRepoPath = join(reposDir, `${slug}.git`);
+      if (remoteUrl) {
+        campaignRepos.set(c.campaign_id, { repoId: slug, bareRepoPath, remoteUrl });
+      } else if (slug && existsSync(join(bareRepoPath, "HEAD"))) {
+        campaignRepos.set(c.campaign_id, { repoId: slug, bareRepoPath, remoteUrl: null });
+      }
+    }
+
+    if (opts.autoResumeRuns !== false) {
+      for (const r of Object.values(server.record.getState().runs)) {
+        if (r.status === "running") startRunLoop(r.runId);
+      }
+    }
+
+    let closePromise: Promise<void> | null = null;
+    const close = (): Promise<void> => {
+      if (!closePromise) {
+        closePromise = (async () => {
+          closed = true;
+          pendingRestarts.clear();
+          for (const wake of [...hbWaiters]) wake();
+          hbWaiters.clear();
+          for (const probe of selfTestJobs.values()) clearTimeout(probe.timer);
+          selfTestJobs.clear();
+          for (const active of activeRuns.values()) active.ac.abort("shutdown");
+          for (const [jid, p] of [...pendingJobs.entries()]) {
+            p.cleanup();
+            pendingJobs.delete(jid);
+            p.reject(new ThermiteError("CONFLICT", `Control shutting down; job ${jid} aborted.`));
+          }
+          await Promise.allSettled([...activeRuns.values()].map((a) => a.done));
+          activeRuns.clear();
+          if (pluginHost.getPlugin("git-sync")) await pluginHost.unload("git-sync").catch(() => {});
+          await server?.close();
+          if (ownedBus) await ownedBus.close().catch(() => {});
+          if (ownedSql) await ownedSql.end().catch(() => {});
+        })();
+      }
+      return closePromise;
+    };
+
+    return {
+      server,
+      url: server.url,
+      port: server.port,
+      dataDir,
+      wallId: wall.id,
+      wallProof,
+      natsUsersConfigPath,
+      pluginHost,
+      activeRunIds: () => [...activeRuns.keys()],
+      close,
+    };
+  } catch (err) {
+    if (server) await server.close().catch(() => {});
+    if (ownedBus) await ownedBus.close().catch(() => {});
+    if (ownedSql) await ownedSql.end().catch(() => {});
+    throw err;
+  }
+}

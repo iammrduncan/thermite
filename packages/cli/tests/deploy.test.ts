@@ -1,0 +1,855 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const repoFile = (...parts: string[]) => join(ROOT, ...parts);
+
+type CmdResult = Readonly<{ status: number | null; stdout: string; stderr: string }>;
+
+function runCmd(
+  file: string,
+  args: readonly string[],
+  opts?: { cwd?: string; env?: NodeJS.ProcessEnv },
+): Promise<CmdResult> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(file, [...args], {
+      cwd: opts?.cwd ?? ROOT,
+      env: opts?.env ?? process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (status) => {
+      resolvePromise({ status, stdout, stderr });
+    });
+  });
+}
+
+function parseComposeServiceNames(yaml: string): string[] {
+  const lines = yaml.split(/\r?\n/);
+  const names: string[] = [];
+  let inServices = false;
+  for (const line of lines) {
+    if (/^services:\s*$/.test(line)) {
+      inServices = true;
+      continue;
+    }
+    if (inServices && /^\S/.test(line) && !line.startsWith("#")) {
+      break;
+    }
+    if (inServices) {
+      const m = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+      if (m?.[1]) names.push(m[1]);
+    }
+  }
+  return names;
+}
+
+function extractComposeServiceBlock(yaml: string, name: string): string {
+  const lines = yaml.split(/\r?\n/);
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] === `  ${name}:`) {
+      start = i;
+      break;
+    }
+  }
+  assert.ok(start >= 0, `Missing service block: ${name}`);
+  const out = [lines[start] ?? ""];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(line) || (/^\S/.test(line) && !line.startsWith("#"))) {
+      break;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+function assertValidPlistXml(xml: string) {
+  assert.match(xml, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+  assert.match(xml, /<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN"/);
+  const body = xml
+    .replace(/<\?[\s\S]*?\?>/g, "")
+    .replace(/<!DOCTYPE[\s\S]*?>/g, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+  const stack: string[] = [];
+  for (const m of body.matchAll(/<(\/?)([A-Za-z0-9_:-]+)(?:\s+[^>]*)?(\/?)>/g)) {
+    const isClose = m[1] === "/";
+    const tag = m[2] ?? "";
+    const isSelfClose = m[3] === "/";
+    if (isSelfClose) continue;
+    if (isClose) {
+      assert.equal(stack.pop(), tag, `Mismatched XML closing tag </${tag}>`);
+    } else {
+      stack.push(tag);
+    }
+  }
+  assert.deepEqual(stack, [], "Unclosed XML tags in launchd plist");
+}
+
+test("shell syntax checks and executable permissions on deploy scripts", async () => {
+  for (const rel of ["setup.sh", "deploy/thermite", "join.sh"]) {
+    const st = await stat(repoFile(rel));
+    assert.ok((st.mode & 0o111) !== 0, `${rel} must be executable`);
+  }
+
+  const bashSetup = await runCmd("bash", ["-n", repoFile("setup.sh")]);
+  assert.equal(bashSetup.status, 0, bashSetup.stderr);
+
+  const bashThermite = await runCmd("bash", ["-n", repoFile("deploy/thermite")]);
+  assert.equal(bashThermite.status, 0, bashThermite.stderr);
+
+  const shJoin = await runCmd("sh", ["-n", repoFile("join.sh")]);
+  assert.equal(shJoin.status, 0, shJoin.stderr);
+});
+
+test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback binds, and zero socket mounts", async () => {
+  const compose = await readFile(repoFile("deploy/compose.yaml"), "utf8");
+  const devCompose = await readFile(repoFile("deploy/compose.dev.yaml"), "utf8");
+
+  const services = parseComposeServiceNames(compose);
+  assert.deepEqual([...services].sort(), ["control", "db", "nats"]);
+  assert.equal(services.length, 3);
+
+  const lineCount = compose.trimEnd().split(/\r?\n/).length;
+  assert.ok(
+    lineCount >= 50 && lineCount <= 85,
+    `Expected concise 3-service compose (~55-75 lines), got ${lineCount}`,
+  );
+
+  // Zero host container socket mounts anywhere.
+  assert.equal(/docker\.sock|podman\.sock/i.test(compose), false);
+
+  // Exact pinned digests match compose.dev.yaml.
+  const natsDigest =
+    "docker.io/library/nats:2.15.1-alpine@sha256:7ae34c25dfd6fe2e01c6483eabef20d796690fdcac6c4d94ca780a6cf9877fde";
+  const dbDigest =
+    "docker.io/pgvector/pgvector:0.8.7-pg18-trixie@sha256:ab49524d18df7200b74ac9a475e1db6297fc1eb57da4c214c63d10ecc4b754fa";
+  assert.ok(devCompose.includes(natsDigest));
+  assert.ok(devCompose.includes(dbDigest));
+
+  const controlBlock = extractComposeServiceBlock(compose, "control");
+  const natsBlock = extractComposeServiceBlock(compose, "nats");
+  const dbBlock = extractComposeServiceBlock(compose, "db");
+
+  assert.match(
+    controlBlock,
+    /image:\s*\$\{THERMITE_IMAGE:-ghcr\.io\/iammrduncan\/thermite:v1\.0\.0\}/,
+  );
+  assert.match(controlBlock, /"127\.0\.0\.1:\$\{THERMITE_PORT:-8800\}:8800"/);
+  assert.ok(controlBlock.includes("/etc/thermite/secret.key:/etc/thermite/secret.key:ro"));
+  assert.ok(controlBlock.includes("/var/lib/thermite/data:/var/lib/thermite/data"));
+  assert.ok(controlBlock.includes("/var/lib/thermite/nats:/var/lib/thermite/nats"));
+  assert.ok(
+    controlBlock.includes("/var/lib/thermite/control/requests:/var/lib/thermite/control/requests"),
+  );
+  assert.ok(controlBlock.includes("THERMITE_DATABASE_URL:"));
+  assert.ok(controlBlock.includes("THERMITE_NATS_URL: nats://nats:4222"));
+  assert.ok(controlBlock.includes("THERMITE_NATS_WS_URL: ws://nats:9222"));
+  assert.ok(controlBlock.includes("THERMITE_NATS_CONFIG_PATH: /var/lib/thermite/nats/users.conf"));
+  assert.ok(controlBlock.includes('THERMITE_NATS_OMIT_JETSTREAM: "1"'));
+  assert.ok(controlBlock.includes("THERMITE_SECRET_KEY_PATH: /etc/thermite/secret.key"));
+  assert.ok(controlBlock.includes("THERMITE_DATA_DIR: /var/lib/thermite/data"));
+  assert.ok(controlBlock.includes("http://127.0.0.1:8800/v1/health"));
+
+  assert.ok(natsBlock.includes(natsDigest));
+  assert.match(natsBlock, /"\$\{THERMITE_NATS_BIND:-127\.0\.0\.1:4222\}:4222"/);
+  assert.ok(natsBlock.includes("./nats.conf:/etc/nats/nats.conf:ro"));
+  assert.ok(natsBlock.includes("/var/lib/thermite/nats:/etc/nats/dynamic:ro"));
+  assert.ok(natsBlock.includes("http://127.0.0.1:8222/healthz?js-enabled-only=true"));
+
+  assert.ok(dbBlock.includes(dbDigest));
+  assert.equal(/^\s+ports:/m.test(dbBlock), false, "db must not publish host ports");
+  assert.match(dbBlock, /POSTGRES_PASSWORD:\s*\$\{THERMITE_PG_PASSWORD:\?required\}/);
+  assert.ok(dbBlock.includes("pg_isready"));
+});
+
+test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and agent-setup.txt are well-formed", async () => {
+  const dockerfile = await readFile(repoFile("deploy/Dockerfile"), "utf8");
+  assert.ok(
+    (dockerfile.match(/^FROM\s+node:22/gm) ?? []).length >= 2,
+    "Dockerfile must be multi-stage Node 22",
+  );
+  assert.ok(dockerfile.includes("npm ci"));
+  assert.ok(dockerfile.includes("npm run build:ui"));
+  assert.match(dockerfile, /\bgit\b[\s\S]*\bca-certificates\b[\s\S]*\bcurl\b/);
+  assert.match(dockerfile, /^USER\s+thermite$/m);
+  assert.match(dockerfile, /^EXPOSE\s+8800$/m);
+  assert.ok(dockerfile.includes("http://127.0.0.1:8800/v1/health"));
+  assert.ok(dockerfile.includes("packages/control/src/bin.ts"));
+
+  const natsConf = await readFile(repoFile("deploy/nats.conf"), "utf8");
+  assert.match(natsConf, /^port:\s*4222$/m);
+  assert.match(natsConf, /^http_port:\s*8222$/m);
+  assert.match(natsConf, /jetstream\s*\{[\s\S]*store_dir:\s*\/data[\s\S]*\}/);
+  assert.match(natsConf, /websocket\s*\{[\s\S]*port:\s*9222[\s\S]*no_tls:\s*true[\s\S]*\}/);
+  assert.match(natsConf, /^include\s+\/etc\/nats\/dynamic\/users\.conf$/m);
+
+  const thermiteSvc = await readFile(repoFile("deploy/systemd/thermite.service"), "utf8");
+  assert.ok(thermiteSvc.includes("RemainAfterExit=yes"));
+  assert.ok(thermiteSvc.includes("ExecStart=/usr/local/bin/thermite up"));
+  assert.ok(thermiteSvc.includes("ExecStop=/usr/local/bin/thermite down"));
+
+  const controlPath = await readFile(repoFile("deploy/systemd/thermite-control.path"), "utf8");
+  assert.ok(controlPath.includes("PathExistsGlob=/var/lib/thermite/control/requests/*.json"));
+  assert.ok(controlPath.includes("Unit=thermite-control.service"));
+
+  const controlSvc = await readFile(repoFile("deploy/systemd/thermite-control.service"), "utf8");
+  assert.ok(controlSvc.includes("Type=oneshot"));
+  assert.ok(controlSvc.includes("ExecStart=/usr/local/bin/thermite apply"));
+  assert.ok(controlSvc.includes("NoNewPrivileges=yes"));
+  assert.ok(controlSvc.includes("ProtectSystem=strict"));
+  for (const rwPath of [
+    "-/run/libpod",
+    "-/run/containers",
+    "-/run/crun",
+    "-/run/netns",
+    "-/run/podman",
+    "-/var/lib/docker",
+    "-/run/docker.sock",
+  ]) {
+    assert.ok(controlSvc.includes(rwPath), `Missing Podman/Docker ReadWritePath ${rwPath}`);
+  }
+
+  const runnerSvc = await readFile(repoFile("deploy/systemd/thermite-runner.service"), "utf8");
+  assert.ok(runnerSvc.includes("ExecStart=/usr/local/bin/thermite runner"));
+  assert.ok(runnerSvc.includes("KillMode=control-group"));
+  assert.ok(runnerSvc.includes("NoNewPrivileges=yes"));
+  assert.ok(runnerSvc.includes("Restart=always"));
+
+  const plist = await readFile(repoFile("deploy/launchd/com.usethermite.runner.plist"), "utf8");
+  assertValidPlistXml(plist);
+  assert.ok(plist.includes("<string>com.usethermite.runner</string>"));
+  assert.ok(plist.includes("<string>/usr/local/bin/thermite</string>"));
+  assert.ok(plist.includes("<string>runner</string>"));
+  assert.ok(plist.includes("<key>THERMITE_RUNNER_CONFIG_DIR</key>"));
+  assert.ok(plist.includes("<string>/var/lib/thermite/runner</string>"));
+
+  // setup.sh security invariants: no comment-only NATS placeholder, root-owned receipts/processed,
+  // Node + app bundle install, and tmp cleanup on curl failure.
+  const setupSh = await readFile(repoFile("setup.sh"), "utf8");
+  assert.equal(setupSh.includes("Populated automatically on boot"), false);
+  assert.match(setupSh, /chmod 0755 "\$\{THERMITE_DATA\}\/nats"/);
+  assert.match(setupSh, /chown root:thermite "\$\{THERMITE_DATA\}\/control"/);
+  assert.match(setupSh, /chmod 0750 "\$\{THERMITE_DATA\}\/control"/);
+  assert.match(setupSh, /chown thermite:thermite "\$\{THERMITE_DATA\}\/control\/requests"/);
+  assert.match(setupSh, /chmod 0770 "\$\{THERMITE_DATA\}\/control\/requests"/);
+  assert.match(
+    setupSh,
+    /chown root:root "\$\{THERMITE_DATA\}\/control\/processed" "\$\{THERMITE_DATA\}\/control\/receipts"/,
+  );
+  assert.ok(setupSh.includes("install_app_bundle"));
+  assert.ok(setupSh.includes("ensure_node"));
+  assert.ok(setupSh.includes('rm -f -- "$tmp"'));
+  assert.equal(
+    setupSh.includes("--workspaces=false"),
+    false,
+    "setup.sh must not use --workspaces=false with npm ci (breaks @thermite/* workspace links)",
+  );
+  assert.ok(setupSh.includes("npm ci --omit=dev"));
+
+  // join.sh macOS default config dir aligns with launchd plist (/var/lib/thermite/runner).
+  const joinSh = await readFile(repoFile("join.sh"), "utf8");
+  assert.equal(joinSh.includes("$HOME/.config/thermite/runner"), false);
+  assert.ok(joinSh.includes("THERMITE_RUNNER_CONFIG_DIR:-/var/lib/thermite/runner"));
+  assert.ok(joinSh.includes("install_runner_wrapper"));
+  assert.ok(joinSh.includes("sudo ln -sf"));
+
+  const agentDoc = await readFile(repoFile("agent-setup.txt"), "utf8");
+  assert.ok(agentDoc.includes("setup.sh"));
+  assert.ok(agentDoc.includes("join.sh"));
+  assert.ok(agentDoc.includes("/v1/health"));
+  assert.ok(agentDoc.includes("thermite join"));
+  assert.ok(agentDoc.includes("matmul-cpu"));
+});
+
+test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall forwarding, and non-destructive preflight", async () => {
+  const setupHelp = await runCmd("bash", [repoFile("setup.sh"), "--dry-run", "--help"]);
+  assert.equal(setupHelp.status, 0, setupHelp.stderr);
+  assert.ok(setupHelp.stdout.includes("--dry-run"));
+  assert.ok(setupHelp.stdout.includes("--check-only"));
+  assert.ok(setupHelp.stdout.includes("--port"));
+  assert.ok(setupHelp.stdout.includes("--engine"));
+  assert.ok(setupHelp.stdout.includes("--no-runner"));
+
+  const setupDry = await runCmd("bash", [
+    repoFile("setup.sh"),
+    "--dry-run",
+    "--port",
+    "8899",
+    "--no-runner",
+    "v1.0.1",
+  ]);
+  assert.equal(setupDry.status, 0, setupDry.stderr);
+  assert.ok(setupDry.stdout.includes("Dry-run plan"));
+  assert.ok(setupDry.stdout.includes("http://127.0.0.1:8899"));
+  assert.ok(setupDry.stdout.includes("v1.0.1"));
+  assert.ok(setupDry.stdout.includes("/opt/thermite/app"));
+
+  const setupBadPort = await runCmd("bash", [repoFile("setup.sh"), "--port", "70000", "--dry-run"]);
+  assert.notEqual(setupBadPort.status, 0);
+
+  const joinHelp = await runCmd("sh", [repoFile("join.sh"), "--help"]);
+  assert.equal(joinHelp.status, 0, joinHelp.stderr);
+  assert.ok(joinHelp.stdout.includes("--token"));
+  assert.ok(joinHelp.stdout.includes("--wall"));
+  assert.ok(joinHelp.stdout.includes("--dry-run"));
+
+  const joinDryNoName = await runCmd("sh", [
+    repoFile("join.sh"),
+    "http://127.0.0.1:8800",
+    "--token",
+    "thm_join_dryrun_example",
+    "--dry-run",
+  ]);
+  assert.equal(joinDryNoName.status, 0, joinDryNoName.stderr);
+  assert.ok(joinDryNoName.stdout.includes("thermite join http://127.0.0.1:8800"));
+  assert.ok(joinDryNoName.stdout.includes("--wall "));
+
+  const joinDry = await runCmd("sh", [
+    repoFile("join.sh"),
+    "http://127.0.0.1:8800",
+    "--token",
+    "thm_join_dryrun_example",
+    "--name",
+    "lab-box",
+    "--wall",
+    "host",
+    "--dry-run",
+  ]);
+  assert.equal(joinDry.status, 0, joinDry.stderr);
+  assert.ok(joinDry.stdout.includes("POST http://127.0.0.1:8800/v1/machines/preflight"));
+  assert.ok(joinDry.stdout.includes("thermite join http://127.0.0.1:8800"));
+  assert.ok(joinDry.stdout.includes("--wall host"));
+  assert.ok(joinDry.stdout.includes("--name lab-box"));
+
+  const joinBadUrl = await runCmd("sh", [
+    repoFile("join.sh"),
+    "ftp://example.com",
+    "--token",
+    "thm_join_bad",
+    "--dry-run",
+  ]);
+  assert.notEqual(joinBadUrl.status, 0);
+
+  const joinBadWall = await runCmd("sh", [
+    repoFile("join.sh"),
+    "http://127.0.0.1:8800",
+    "--token",
+    "thm_join_bad",
+    "--wall",
+    "invalid",
+    "--dry-run",
+  ]);
+  assert.notEqual(joinBadWall.status, 0);
+
+  // Verify join.sh runs non-destructive preflight BEFORE calling thermite join and forwards --wall.
+  const dir = await mkdtemp(join(tmpdir(), "thermite-join-test-"));
+  let preflightOk = false;
+  let preflightCalls = 0;
+  const server = createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/v1/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v1/machines/preflight") {
+      preflightCalls += 1;
+      res.writeHead(preflightOk ? 200 : 401, { "content-type": "application/json" });
+      res.end(JSON.stringify(preflightOk ? { valid: true } : { valid: false }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as AddressInfo).port;
+    const url = `http://127.0.0.1:${port}`;
+    const joinLog = join(dir, "join.log");
+    const fakeCli = join(dir, "fake-thermite");
+    await writeFile(fakeCli, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${joinLog}"\nexit 0\n`, "utf8");
+    await chmod(fakeCli, 0o755);
+
+    const env = { ...process.env, THERMITE_BIN: fakeCli };
+    const rej = await runCmd(
+      "sh",
+      [repoFile("join.sh"), url, "--token", "thm_join_invalid", "--config-dir", join(dir, "cfg")],
+      { env },
+    );
+    assert.notEqual(rej.status, 0);
+    assert.equal(preflightCalls, 1);
+    assert.equal(existsSync(joinLog), false, "thermite join must not run when preflight fails");
+
+    preflightOk = true;
+    const ok = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        url,
+        "--token",
+        "thm_join_valid",
+        "--name",
+        "workstation",
+        "--wall",
+        "host",
+        "--config-dir",
+        join(dir, "cfg"),
+      ],
+      { env },
+    );
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(preflightCalls, 2);
+    const logged = await readFile(joinLog, "utf8");
+    assert.ok(logged.includes(`join ${url} --token thm_join_valid --wall host`));
+    assert.ok(logged.includes("--name workstation"));
+
+    // Verify standalone runner bundle + executable wrapper + /usr/local/bin/thermite symlink (#341 #1).
+    const mockSrc = join(dir, "mock-src");
+    const appDir = join(dir, "standalone-app");
+    const binDir = join(dir, "local-bin");
+    const binLink = join(binDir, "thermite");
+    const wrapLog = join(dir, "wrap.log");
+    await mkdir(join(mockSrc, "packages", "core"), { recursive: true });
+    await mkdir(join(mockSrc, "packages", "runner"), { recursive: true });
+    await mkdir(join(mockSrc, "packages", "cli", "src"), { recursive: true });
+    await mkdir(join(mockSrc, "node_modules"), { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await writeFile(join(mockSrc, "package.json"), '{"name":"thermite","type":"module"}\n', "utf8");
+    await writeFile(join(mockSrc, "package-lock.json"), "{}\n", "utf8");
+    await writeFile(
+      join(mockSrc, "packages", "cli", "src", "bin.ts"),
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(wrapLog)}, process.argv.slice(2).join(" ") + "\\n");\n`,
+      "utf8",
+    );
+
+    const standalone = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        url,
+        "--token",
+        "thm_join_standalone",
+        "--wall",
+        "host",
+        "--config-dir",
+        join(dir, "standalone-cfg"),
+      ],
+      {
+        env: {
+          ...process.env,
+          THERMITE_BIN: "",
+          THERMITE_SOURCE_DIR: mockSrc,
+          THERMITE_RUNNER_APP_DIR: appDir,
+          THERMITE_BIN_LINK: binLink,
+        },
+      },
+    );
+    assert.equal(standalone.status, 0, standalone.stderr);
+    const wrapperPath = join(appDir, "bin", "thermite");
+    assert.equal((await stat(wrapperPath)).mode & 0o777, 0o755);
+    assert.equal((await lstat(binLink)).isSymbolicLink(), true);
+    const wrapLogged = await readFile(wrapLog, "utf8");
+    assert.ok(wrapLogged.includes(`join ${url} --token thm_join_standalone --wall host`));
+
+    // Executing via the symlink (as systemd/launchd ExecStart=/usr/local/bin/thermite runner does) works!
+    const runViaLink = await runCmd(binLink, ["runner"]);
+    assert.equal(runViaLink.status, 0, runViaLink.stderr);
+    assert.ok((await readFile(wrapLog, "utf8")).includes("runner\n"));
+  } finally {
+    await new Promise<void>((res) => server.close(() => res()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deploy/thermite E2E: NATS auth bootstrap, backup/restore flags, status --json, rollback, symlink-safe apply, uninstall guards, and rotate-key", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-deploy-e2e-"));
+  const homeDir = join(dir, "thermite-home");
+  const dataDir = join(dir, "thermite-data");
+  const etcDir = join(dir, "thermite-etc");
+  const dockerLog = join(dir, "docker.log");
+  const restoredSql = join(dir, "restored.sql");
+  const fakeDocker = join(dir, "docker");
+
+  await mkdir(homeDir, { recursive: true });
+  await mkdir(join(dataDir, "control", "requests"), { recursive: true });
+  await mkdir(join(dataDir, "control", "receipts"), { recursive: true });
+  await mkdir(etcDir, { recursive: true });
+
+  const envFile = join(homeDir, ".env");
+  const secretKeyPath = join(etcDir, "secret.key");
+  const originalSecret = "a".repeat(64);
+  await writeFile(join(homeDir, "compose.yaml"), "name: thermite\nservices: {}\n", "utf8");
+  await writeFile(
+    envFile,
+    "THERMITE_IMAGE=ghcr.io/iammrduncan/thermite:v1.0.0\nTHERMITE_PORT=8800\n",
+    "utf8",
+  );
+  await writeFile(secretKeyPath, originalSecret, { mode: 0o400 });
+
+  const dumpContent =
+    "-- thermite test dump\nCREATE TABLE demo(id INT);\nINSERT INTO demo VALUES (1);\n";
+  await writeFile(
+    fakeDocker,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${dockerLog}"
+if [[ "$*" == *"--init-nats-config"* ]]; then
+  if [[ -n "\${FAKE_BROKEN_NATS_INIT:-}" ]]; then
+    exit 0
+  fi
+  mkdir -p "${dataDir}/nats"
+  cat > "${dataDir}/nats/users.conf" <<'CONF'
+system_account: SYS
+accounts {
+  THERMITE { jetstream: enabled }
+  SYS {}
+}
+CONF
+  chmod 0644 "${dataDir}/nats/users.conf"
+  exit 0
+fi
+if [[ "$*" == *"/app/packages/cli/src/bin.ts"* ]]; then
+  printf '{"ok":true,"forwarded":true}\\n'
+  exit 0
+fi
+if [[ "$*" == *"pg_dump"* ]]; then
+  cat <<'SQL'
+${dumpContent.trimEnd()}
+SQL
+  exit 0
+fi
+if [[ "$*" == *"SELECT COUNT(*) FROM thermite_secrets"* ]]; then
+  printf '2\\n'
+  exit 0
+fi
+if [[ "$*" == *"psql"* ]]; then
+  cat > "${restoredSql}"
+  exit 0
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeDocker, 0o755);
+
+  let healthStatus = 200;
+  const server = createServer((req, res) => {
+    if (req.url === "/v1/health") {
+      res.writeHead(healthStatus, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: healthStatus === 200 }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as AddressInfo).port;
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      THERMITE_HOME: homeDir,
+      THERMITE_DATA: dataDir,
+      THERMITE_ETC: etcDir,
+      THERMITE_COMPOSE_BIN: fakeDocker,
+      THERMITE_HEALTH_URL: `http://127.0.0.1:${port}/v1/health`,
+      THERMITE_HEALTH_TIMEOUT: "2",
+      THERMITE_HEALTH_INTERVAL: "0.05",
+      THERMITE_HEALTH_RETRIES: "3",
+    };
+
+    const thermite = (args: readonly string[], extraEnv?: NodeJS.ProcessEnv) =>
+      runCmd(repoFile("deploy/thermite"), args, { env: { ...baseEnv, ...extraEnv } });
+
+    // 1. CRITICAL #1: `thermite up` refuses symlinked users.conf, fails closed if auth init fails,
+    //    and bootstraps authenticated SYS/THERMITE users.conf BEFORE running `compose up -d`.
+    await mkdir(join(dataDir, "nats"), { recursive: true });
+    await symlink(join(dir, "dangling-target"), join(dataDir, "nats", "users.conf"));
+    const upSymlink = await thermite(["up"]);
+    assert.notEqual(upSymlink.status, 0);
+    assert.match(upSymlink.stderr, /symlink/i);
+    await rm(join(dataDir, "nats", "users.conf"));
+
+    // Comment-only users.conf must NOT be accepted; if bootstrap fails to populate auth, `up` fails closed.
+    await writeFile(join(dataDir, "nats", "users.conf"), "# placeholder only\n", "utf8");
+    await writeFile(dockerLog, "", "utf8");
+    const upBroken = await thermite(["up"], { FAKE_BROKEN_NATS_INIT: "1" });
+    assert.notEqual(upBroken.status, 0);
+    assert.equal((await readFile(dockerLog, "utf8")).includes(" up -d"), false);
+
+    // Real bootstrap populates authenticated users.conf (0644) BEFORE `compose up -d`.
+    await writeFile(dockerLog, "", "utf8");
+    const upOk = await thermite(["up"]);
+    assert.equal(upOk.status, 0, upOk.stderr);
+    const upLogLines = (await readFile(dockerLog, "utf8")).trim().split("\n");
+    const initIdx = upLogLines.findIndex((l) => l.includes("--init-nats-config"));
+    const upIdx = upLogLines.findIndex((l) => l.includes(" up -d"));
+    assert.ok(initIdx >= 0 && upIdx > initIdx, "NATS auth init must run BEFORE compose up -d");
+    assert.equal((await stat(join(dataDir, "nats", "users.conf"))).mode & 0o777, 0o644);
+    assert.equal((await stat(join(dataDir, "nats"))).mode & 0o777, 0o755);
+
+    // 2. HIGH #4: backup positional + --out / --out=, restore positional + --in / --in=, status --json.
+    const sqlOut = join(dir, "manual.sql");
+    const bkSql = await thermite(["backup", sqlOut]);
+    assert.equal(bkSql.status, 0, bkSql.stderr);
+    assert.equal(bkSql.stdout.trim(), sqlOut);
+    assert.equal((await stat(sqlOut)).mode & 0o777, 0o600);
+    assert.equal(await readFile(sqlOut, "utf8"), dumpContent);
+
+    const outFlagFile = join(dir, "flag-backup.sql");
+    const bkFlag = await thermite(["backup", "--out", outFlagFile]);
+    assert.equal(bkFlag.status, 0, bkFlag.stderr);
+    assert.equal(bkFlag.stdout.trim(), outFlagFile);
+    assert.equal((await stat(outFlagFile)).mode & 0o777, 0o600);
+    assert.equal(await readFile(outFlagFile, "utf8"), dumpContent);
+
+    const gzOut = join(dir, "manual.sql.gz");
+    const bkGz = await thermite(["backup", `--out=${gzOut}`]);
+    assert.equal(bkGz.status, 0, bkGz.stderr);
+    assert.equal((await stat(gzOut)).mode & 0o777, 0o600);
+    assert.equal(gunzipSync(await readFile(gzOut)).toString("utf8"), dumpContent);
+
+    const rstPos = await thermite(["restore", sqlOut]);
+    assert.equal(rstPos.status, 0, rstPos.stderr);
+    assert.equal(await readFile(restoredSql, "utf8"), dumpContent);
+
+    await writeFile(restoredSql, "", "utf8");
+    const rstFlag = await thermite(["restore", "--in", outFlagFile]);
+    assert.equal(rstFlag.status, 0, rstFlag.stderr);
+    assert.equal(await readFile(restoredSql, "utf8"), dumpContent);
+
+    await writeFile(restoredSql, "", "utf8");
+    const rstEq = await thermite(["restore", `--in=${gzOut}`]);
+    assert.equal(rstEq.status, 0, rstEq.stderr);
+    assert.equal(await readFile(restoredSql, "utf8"), dumpContent);
+
+    assert.notEqual((await thermite(["restore", "--in", join(dir, "missing.sql")])).status, 0);
+
+    // CRITICAL #3 + HIGH #4: status --json and API commands fall back cleanly to Control container CLI
+    // when local /opt/thermite/app is absent.
+    const stJson = await thermite(["status", "--json"], { THERMITE_DISABLE_CHECKOUT_CLI: "1" });
+    assert.equal(stJson.status, 0, stJson.stderr);
+    assert.deepEqual(JSON.parse(stJson.stdout), { ok: true, forwarded: true });
+
+    const runsFallback = await thermite(["runs", "list"], { THERMITE_DISABLE_CHECKOUT_CLI: "1" });
+    assert.equal(runsFallback.status, 0, runsFallback.stderr);
+    assert.deepEqual(JSON.parse(runsFallback.stdout), { ok: true, forwarded: true });
+
+    // 3. Successful update v1.0.1 writes new tag and creates a pre-update backup.
+    healthStatus = 200;
+    const updOk = await thermite(["update", "v1.0.1"]);
+    assert.equal(updOk.status, 0, updOk.stderr);
+    const envAfterOk = await readFile(envFile, "utf8");
+    assert.match(envAfterOk, /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.1$/m);
+    const backups = await readdir(join(dataDir, "backups"));
+    assert.ok(
+      backups.some((f) => f.startsWith("pre-update-") && f.endsWith(".sql.gz")),
+      "Expected pre-update backup file",
+    );
+
+    // LOW #19: non-numeric health timeout env var rejected BEFORE mutating .env or arithmetic.
+    const badTimeout = await thermite(["update", "v1.0.2"], {
+      THERMITE_HEALTH_TIMEOUT: "1+$(id)",
+    });
+    assert.notEqual(badTimeout.status, 0);
+    assert.match(badTimeout.stderr, /Invalid THERMITE_HEALTH_TIMEOUT/);
+    assert.match(
+      await readFile(envFile, "utf8"),
+      /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.1$/m,
+      ".env must stay untouched when health env validation fails",
+    );
+
+    // 4. Failed health check (503) on v1.0.2-broken automatically rolls back .env to v1.0.1 and re-runs up -d.
+    await writeFile(dockerLog, "", "utf8");
+    healthStatus = 503;
+    const updFail = await thermite(["update", "v1.0.2-broken"]);
+    assert.notEqual(updFail.status, 0, "Expected non-zero exit when health check fails");
+    assert.match(updFail.stderr, /rolling back/i);
+    const envAfterRollback = await readFile(envFile, "utf8");
+    assert.match(
+      envAfterRollback,
+      /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.1$/m,
+      "Expected .env rolled back to v1.0.1",
+    );
+    const rollbackLog = (await readFile(dockerLog, "utf8")).trim().split("\n");
+    const upCalls = rollbackLog.filter((l) => l.includes(" up -d"));
+    assert.equal(upCalls.length, 2, "Expected initial up -d plus rollback up -d");
+
+    // 5. CRITICAL #2: Symlink-in-receipts attack MUST leave secret.key untouched!
+    healthStatus = 200;
+    const reqDir = join(dataDir, "control", "requests");
+    const rcptDir = join(dataDir, "control", "receipts");
+    const pwnReceipt = join(rcptDir, "pwn.receipt.json");
+    await symlink(secretKeyPath, pwnReceipt);
+    await writeFile(join(reqDir, "pwn.json"), JSON.stringify({ action: "shell" }), "utf8");
+
+    const applySymlinkAttack = await thermite(["apply"]);
+    assert.notEqual(applySymlinkAttack.status, 0);
+    assert.equal(
+      await readFile(secretKeyPath, "utf8"),
+      originalSecret,
+      "secret.key must NEVER be overwritten via a symlink in control/receipts",
+    );
+    const rcptLst = await lstat(pwnReceipt);
+    assert.equal(rcptLst.isSymbolicLink(), false, "receipt symlink must be atomically replaced");
+    assert.equal(rcptLst.mode & 0o777, 0o600);
+    assert.equal(
+      (JSON.parse(await readFile(pwnReceipt, "utf8")) as { status: string }).status,
+      "rejected",
+    );
+
+    // Valid apply requests succeed cleanly.
+    await writeFile(
+      join(reqDir, "01-update.json"),
+      JSON.stringify({ action: "update", version: "v1.0.3" }),
+      "utf8",
+    );
+    await writeFile(join(reqDir, "02-backup.json"), JSON.stringify({ action: "backup" }), "utf8");
+    const applyOk = await thermite(["apply"]);
+    assert.equal(applyOk.status, 0, applyOk.stderr);
+    assert.match(
+      await readFile(envFile, "utf8"),
+      /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.3$/m,
+    );
+    assert.deepEqual(await readdir(reqDir), []);
+    const rcpt1 = JSON.parse(await readFile(join(rcptDir, "01-update.receipt.json"), "utf8")) as {
+      status: string;
+    };
+    const rcpt2 = JSON.parse(await readFile(join(rcptDir, "02-backup.receipt.json"), "utf8")) as {
+      status: string;
+    };
+    assert.equal(rcpt1.status, "ok");
+    assert.equal(rcpt2.status, "ok");
+
+    // Malicious injection, disallowed action, malformed JSON, empty version, and symlink requests rejected.
+    const pwnMarker = join(dir, "pwned");
+    await writeFile(
+      join(reqDir, "03-inject.json"),
+      JSON.stringify({ action: "update", version: `v1.0.4; touch ${pwnMarker}` }),
+      "utf8",
+    );
+    await writeFile(
+      join(reqDir, "04-cmdsub.json"),
+      JSON.stringify({ action: "update", version: "$(id)" }),
+      "utf8",
+    );
+    await writeFile(
+      join(reqDir, "05-disallowed.json"),
+      JSON.stringify({ action: "shell", version: "v1.0.4" }),
+      "utf8",
+    );
+    await writeFile(join(reqDir, "06-badjson.json"), "{not-valid-json", "utf8");
+    await symlink(envFile, join(reqDir, "07-symlink.json"));
+    await writeFile(
+      join(reqDir, "08-emptyver.json"),
+      JSON.stringify({ action: "update", version: "" }),
+      "utf8",
+    );
+
+    const applyBad = await thermite(["apply"]);
+    assert.notEqual(applyBad.status, 0);
+    assert.equal(existsSync(pwnMarker), false, "Shell injection must never execute");
+    assert.deepEqual(await readdir(reqDir), [], "Rejected requests must be drained from requests/");
+    assert.match(
+      await readFile(envFile, "utf8"),
+      /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.3$/m,
+      ".env must stay unchanged after rejected requests",
+    );
+    for (const id of [
+      "03-inject",
+      "04-cmdsub",
+      "05-disallowed",
+      "06-badjson",
+      "07-symlink",
+      "08-emptyver",
+    ]) {
+      const r = JSON.parse(await readFile(join(rcptDir, `${id}.receipt.json`), "utf8")) as {
+        status: string;
+      };
+      assert.equal(r.status, "rejected", `Expected rejected receipt for ${id}`);
+    }
+
+    // 6. rotate-key guards active sealed secrets and succeeds cleanly with --force.
+    const rotBlocked = await thermite(["rotate-key"]);
+    assert.notEqual(rotBlocked.status, 0);
+    assert.match(rotBlocked.stderr, /sealed secret/i);
+
+    const rotOk = await thermite(["rotate-key", "--force"]);
+    assert.equal(rotOk.status, 0, rotOk.stderr);
+    const rotated = (await readFile(secretKeyPath, "utf8")).trim();
+    assert.match(rotated, /^[0-9a-f]{64}$/);
+    assert.notEqual(rotated, originalSecret);
+    assert.equal((await stat(secretKeyPath)).mode & 0o777, 0o400);
+    const etcEntries = await readdir(etcDir);
+    assert.ok(etcEntries.some((f) => f.startsWith("secret.key.bak.")));
+
+    // 7. HIGH #9: `uninstall --purge` refuses unsafe/system/relative/non-thermite paths,
+    //    and succeeds cleanly on valid thermite-scoped directories.
+    const unsafeCases: Array<Record<string, string>> = [
+      { THERMITE_DATA: "/" },
+      { THERMITE_ETC: "/etc" },
+      { THERMITE_DATA: "/var/lib" },
+      { THERMITE_HOME: "/opt" },
+      { THERMITE_DATA: "/tmp" },
+      { THERMITE_DATA: "relative/thermite" },
+      { THERMITE_DATA: join(dir, "unrelated-folder") },
+    ];
+    for (const badEnv of unsafeCases) {
+      const res = await thermite(["uninstall", "--purge"], {
+        ...badEnv,
+        THERMITE_BIN_LINK: join(dir, "thermite-bin"),
+        THERMITE_SYSTEMD_DIR: join(dir, "systemd"),
+      });
+      assert.notEqual(res.status, 0, `uninstall --purge must refuse ${JSON.stringify(badEnv)}`);
+      assert.match(res.stderr, /Refusing unsafe/i);
+    }
+
+    // Safe purge removes thermite-home, thermite-data, and thermite-etc cleanly.
+    const safeBin = join(dir, "thermite-bin");
+    await writeFile(safeBin, "", "utf8");
+    const uninstallOk = await thermite(["uninstall", "--purge"], {
+      THERMITE_BIN_LINK: safeBin,
+      THERMITE_SYSTEMD_DIR: join(dir, "systemd"),
+    });
+    assert.equal(uninstallOk.status, 0, uninstallOk.stderr);
+    assert.equal(existsSync(homeDir), false);
+    assert.equal(existsSync(dataDir), false);
+    assert.equal(existsSync(etcDir), false);
+    assert.equal(existsSync(safeBin), false);
+  } finally {
+    await new Promise<void>((res) => server.close(() => res()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

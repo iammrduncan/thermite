@@ -1220,8 +1220,8 @@
       </nav>
 
       <div class="header-actions">
-        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-7">Goal 7</a>
-        <a class="btn btn-sm header-doc-btn" href="../mockups/index.html">UI Mockups</a>
+        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-8">Goal 8</a>
+        <a class="btn btn-sm header-doc-btn" href="../cutover-runbook.md">Cutover Runbook</a>
         <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
           <span id="theme-label">Dark</span>
         </button>
@@ -1234,12 +1234,13 @@
         <a href="./index.html">Architecture</a>
         <a href="./process.html">Process</a>
         <a href="./handoffs.html" class="active" aria-current="page">Handoffs</a>
-        <a href="../mockups/index.html">UI Mockups</a>
+        <a href="../cutover-runbook.md">Cutover Runbook</a>
         <a href="../roadmap.md">Roadmap</a>
         <a href="../decisions.md">Decisions</a>
       </div>
       <div class="mobile-drawer-docs">
-        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-7">Goal 7 Handoff</a>
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-8">Goal 8 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-7">Goal 7 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
@@ -1262,30 +1263,30 @@
             <h1>Goal Handoffs Hub</h1>
             <p class="lead">
               Hands-on verification guides, Magnesium-built live API &amp; MCP portal launchers, Magnesium design guidelines &amp; anti-slop gallery links, relative-path code walkthroughs, and honest scorecards for every completed goal on branch <code>v1</code>.
-              All local service ports derive dynamically at runtime with zero hardcoded hosts or external CDNs.
+              Wave 1 (Goals 0–8) is complete and ready for owner-gated <code>v1.0.0</code> cutover or Wave 2 plugin goals.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-7">Goal 7 Handoff</a>
+              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-8">Goal 8 Handoff</a>
+              <a class="btn" href="../cutover-runbook.md">v1.0.0 Cutover Runbook</a>
               <a class="btn" href="#top-launchers">Live Web UI &amp; Portal</a>
               <a class="btn" href="#gallery-launcher">Magnesium Gallery</a>
               <a class="btn" href="#tracker">Wave 1 Tracker</a>
               <a class="btn" href="#standing-rules">4 Standing Rules</a>
               <a class="btn" href="./index.html">Architecture</a>
-              <a class="btn" href="../mockups/index.html">UI Mockups</a>
             </div>
           </div>
 
           <aside class="hero-summary-box" aria-label="v1 execution snapshot">
             <div class="hero-summary-title">
               <span>Branch <code>v1</code> Build Snapshot</span>
-              <span class="chip chip-good">Goals 0–7 Done</span>
+              <span class="chip chip-good">Wave 1 · 9 / 9 Done</span>
             </div>
             <ul class="hero-summary-list">
-              <li><span class="k">Latest Completed</span><span class="v mono">Goal 7 (Unified CLI &amp; Core Web UI)</span></li>
-              <li><span class="k">Next Up</span><span class="v">Goal 8 · Packaging, setup.sh &amp; v1.0</span></li>
-              <li><span class="k">Goal 7 Footprint</span><span class="v mono">707 CLI · 2,768 UI · +514 Ctl LOC</span></li>
-              <li><span class="k">Workspace Tests</span><span class="v mono">157 / 157 (65 Control · 5 CLI E2E)</span></li>
-              <li><span class="k">Live Control Surface</span><span class="v mono">35+2 actions · 17 non-MCP · 11 fixes</span></li>
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 8 (Daemons, setup.sh, Docs &amp; CI)</span></li>
+              <li><span class="k">Wave 1 Cutover</span><span class="v">Owner-ready (<a href="../cutover-runbook.md">cutover-runbook.md</a>)</span></li>
+              <li><span class="k">Wave 2 Next Up</span><span class="v">Goal 9 · harness-claude &amp; harness-agy</span></li>
+              <li><span class="k">Workspace Tests</span><span class="v mono">174 / 174 pass · 20 / 20 audit fixes</span></li>
+              <li><span class="k">Auto-Generated Ref</span><span class="v mono">35 actions (100% MCP) · 17 non-MCP · 15 CLI</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
           </aside>
@@ -1366,9 +1367,14 @@
           </div>
 
           <div class="next-goal-bar">
-            <span class="section-kicker" style="margin:0;">Next Step — Goal 8:</span>
-            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 8 from docs/plan/v1/roadmap.md on branch v1 (packaging, one-liner install, and production hardening: setup.sh, systemd/launchd/docker-compose, backup/restore, zero-downtime update, and docs)</div>
+            <span class="section-kicker" style="margin:0;">Wave 2 Next Step — Goal 9:</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 9 from docs/plan/v1/roadmap.md on branch v1 (external CLI harnesses as independent plugins: harness-claude and harness-agy on the HarnessPlugin seam)</div>
             <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
+          </div>
+
+          <div class="honest-box is-warn" style="margin-top:14px;">
+            <strong style="color:var(--ink);">Owner-gated <code>v1.0.0</code> cutover ready:</strong>
+            Branch <code>v1</code> holds the complete Wave 1 MVP while <code>main</code> remains untouched on <code>v0.2.x</code>. When you are ready to preserve <code>release/v0.2</code>, merge <code>main</code> with <code>-s ours</code>, fast-forward <code>main</code>, and tag <code>v1.0.0</code>, follow <a href="../cutover-runbook.md"><code>docs/plan/v1/cutover-runbook.md</code></a>.
           </div>
         </div>
       </div>
@@ -1384,11 +1390,11 @@
             <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
             <h2>Wave 1 Progress Tracker (Goals 0–8)</h2>
             <p>
-              Select <strong>Goal 7</strong>, <strong>Goal 6</strong>, <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
-              Wave 1 targets ~12.0k–16.2k LOC total; Goals 9–14 ship strictly as optional plugins with zero core edits.
+              Select <strong>Goal 8</strong>, <strong>Goal 7</strong>, <strong>Goal 6</strong>, <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
+              Wave 1 is complete; Goals 9–14 ship strictly as optional plugins with zero core edits.
             </p>
           </div>
-          <span class="quiet-meta mono">8 / 9 milestones complete</span>
+          <span class="chip chip-good">9 / 9 Done — Wave 1 v1.0 MVP Complete!</span>
         </div>
 
         <div class="milestone-grid" aria-label="Wave 1 milestones Goals 0 through 8">
@@ -1483,7 +1489,7 @@
             </div>
           </button>
 
-          <button type="button" class="milestone-card is-selected" data-select-goal="goal-7">
+          <button type="button" class="milestone-card" data-select-goal="goal-7">
             <div class="milestone-top">
               <span class="milestone-id">GOAL 7</span>
               <span class="chip chip-good">Done</span>
@@ -1491,33 +1497,33 @@
             <div class="milestone-title">Unified CLI &amp; Core Web UI</div>
             <div class="milestone-desc">Auto-generated <code>packages/cli</code> (35/35 <code>CORE_ACTIONS</code> + ergonomic commands), thin Magnesium React 19 <code>packages/ui</code> (onboarding + 5 screens + Run SSE + plugin bridge), and Control SPA/SSE/provider routes.</div>
             <div class="milestone-foot">
-              <span>707 CLI · 2,768 UI · +514 Ctl LOC</span>
-              <span>Viewing handoff</span>
+              <span>34059a24 · 707 CLI · 2,768 UI</span>
+              <span>Open Goal 7 handoff</span>
             </div>
           </button>
 
-          <div class="milestone-card is-next">
+          <button type="button" class="milestone-card is-selected" data-select-goal="goal-8">
             <div class="milestone-top">
               <span class="milestone-id">GOAL 8</span>
-              <span class="chip chip-flame">Next</span>
+              <span class="chip chip-good">Done</span>
             </div>
-            <div class="milestone-title">setup.sh, Docs &amp; v1.0.0 Cutover</div>
-            <div class="milestone-desc">One-liner <code>setup.sh</code>/<code>join.sh</code>, <code>systemd</code>/<code>launchd</code>/3-service <code>docker-compose</code>, backup/restore, zero-downtime update, auto-generated docs, and <code>v1.0.0</code> cutover.</div>
+            <div class="milestone-title">Daemons, setup.sh, Docs, CI &amp; Cutover</div>
+            <div class="milestone-desc">Production <code>thermite-control</code> &amp; <code>thermite-runner</code> daemons, <code>setup.sh</code>/<code>join.sh</code>/<code>agent-setup.txt</code>, 3-service <code>deploy/compose.yaml</code>, <code>systemd</code>/<code>launchd</code>, atomic rollback updates, generated API/MCP/CLI docs, lean v1 CI, and cutover runbook.</div>
             <div class="milestone-foot">
-              <span>Est. 500–700 LOC</span>
-              <span>Depends on G7</span>
+              <span>Wave 1 MVP Complete</span>
+              <span>Viewing handoff</span>
             </div>
-          </div>
+          </button>
         </div>
 
         <div class="post-mvp-wrap" aria-label="Post-MVP plugin goals 9 through 14">
           <div class="post-mvp-head">
             <h3 style="margin:0;">Post-MVP Plugins (Goals 9–14)</h3>
-            <span class="quiet-meta mono">Zero core LOC</span>
+            <span class="quiet-meta mono">Wave 2 Next: Goal 9 · Zero core LOC</span>
           </div>
           <div class="post-mvp-grid">
-            <div class="post-mvp-item">
-              <strong>Goal 9 · v1.1 External Harnesses</strong>
+            <div class="post-mvp-item" style="border-color:var(--needs-edge);background:var(--needs-card);">
+              <strong>Goal 9 · v1.1 External Harnesses (Next)</strong>
               <code>harness-claude</code>, <code>harness-agy</code>, optional <code>harness-codex</code>/<code>pi</code> via <code>HarnessPlugin</code>.
             </div>
             <div class="post-mvp-item">
@@ -1546,7 +1552,7 @@
     </section>
 
     <!-- =====================================================================
-         SECTION 3: Interactive Goal Handoff Guides (Goal 7 Default, Goal 6, Goal 5, Goal 4, Goal 3, Goal 2, Goal 1)
+         SECTION 3: Interactive Goal Handoff Guides (Goal 8 Default, Goal 7..Goal 1)
          ===================================================================== -->
     <section id="handoff-guide" class="section">
       <div class="wrap">
@@ -1559,9 +1565,13 @@
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
-          <button id="tab-goal-7" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-7" data-goal-tab="goal-7">
-            <span>Goal 7 · Unified CLI &amp; Core Web UI</span>
+          <button id="tab-goal-8" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-8" data-goal-tab="goal-8">
+            <span>Goal 8 · Daemons, setup.sh, Docs &amp; Cutover</span>
             <span class="tab-meta">Latest</span>
+          </button>
+          <button id="tab-goal-7" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-7" data-goal-tab="goal-7">
+            <span>Goal 7 · Unified CLI &amp; Core Web UI</span>
+            <span class="tab-meta">CLI + UI</span>
           </button>
           <button id="tab-goal-6" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-6" data-goal-tab="goal-6">
             <span>Goal 6 · Core Knowledge Engine (PG 18 FTS)</span>
@@ -1590,9 +1600,352 @@
         </div>
 
         <!-- ===================================================================
-             TAB PANEL: GOAL 7 (Featured Default)
+             TAB PANEL: GOAL 8 (Featured Default — Wave 1 MVP Complete)
              =================================================================== -->
-        <div id="panel-goal-7" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-7">
+        <div id="panel-goal-8" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-8">
+          <div class="panel-stack">
+
+            <!-- 1. Verify Goal 8 Daemons, Installers, Generated Docs & CI -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 8 · Step 1 of 4</p>
+                  <h3>Verify Production Daemons, Install Scripts, Generated Docs &amp; CI</h3>
+                  <p style="font-size:13px;margin-top:4px;">Run syntax and dry-run checks across <code>setup.sh</code>, <code>join.sh</code>, and <code>deploy/thermite</code>, verify auto-generated <code>docs/reference/api-mcp-cli.md</code> freshness, validate the 3-service Compose stack, and run the daemon &amp; deploy test suites.</p>
+                </div>
+                <span class="quiet-meta mono">Wave 1 · 9 / 9 Milestones Complete</span>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Shell Syntax &amp; Non-Destructive Preflight Dry-Runs (<code>setup.sh</code>, <code>join.sh</code>, <code>deploy/thermite</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: exit 0 on bash -n / sh -n · zero host mutations on --check-only / --dry-run</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Validate shell syntax and non-destructive preflight flags</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g8-cmd-1">Copy</button>
+                    </div>
+                    <pre><code id="g8-cmd-1">bash -n setup.sh deploy/thermite &amp;&amp; sh -n join.sh
+./setup.sh --help &amp;&amp; ./setup.sh --check-only
+sh ./join.sh --help</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Auto-Generated API / MCP / CLI Reference Freshness Gate</strong>
+                    </div>
+                    <span class="expect-note">Expect: api-docs: ok (35 CORE_ACTIONS · 100% MCP · 17 non-MCP · 15 CLI commands)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Check deterministic docs/reference/api-mcp-cli.md against @thermite/core/api</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g8-cmd-2">Copy</button>
+                    </div>
+                    <pre><code id="g8-cmd-2">node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/generate-api-docs.mjs --check</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Production Daemon Runtimes, Runner CLI &amp; Atomic Rollback Lifecycle Suites</strong>
+                    </div>
+                    <span class="expect-note">Expect: Control &amp; Runner daemon boot, thermite runner, backup/restore, rollback update &amp; apply injection tests pass</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Run Goal 8 daemon, runner CLI, and deploy lifecycle test suites</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g8-cmd-3">Copy</button>
+                    </div>
+                    <pre><code id="g8-cmd-3">node scripts/test.mjs packages/control/tests/runtime.test.ts packages/runner/tests/runtime.test.ts packages/cli/tests/deploy.test.ts packages/cli/tests/cli.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">04</span>
+                      <strong>Compose Manifest Validation, Container Image Build &amp; Full Check Pipeline</strong>
+                    </div>
+                    <span class="expect-note">Expect: 3 services (control, nats, db), 0 container socket mounts, 0 public-check hits, all workspace tests green</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Validate deploy/compose.yaml, build deploy/Dockerfile, and run full fast check</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g8-cmd-4">Copy</button>
+                    </div>
+                    <pre><code id="g8-cmd-4">THERMITE_PG_PASSWORD=local-validate docker compose -f deploy/compose.yaml config -q
+docker build -f deploy/Dockerfile -t thermite-control:local .
+npm run check -- --all</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 8 · Step 2 of 4</p>
+                  <h3>"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root for direct review against Goal 8, zero host container socket exposure, atomic rollback updates, auto-generated docs, and cleanroom v1 CI.</p>
+                </div>
+                <span class="quiet-meta mono">Daemons · Installers · Compose · systemd/launchd · Docs · CI</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:190px;">Subsystem</th>
+                      <th>Relative Paths</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Production Control &amp; Runner Daemons</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/runtime.ts</code><br>
+                        <code>packages/control/src/bin.ts</code><br>
+                        <code>packages/runner/src/runtime.ts</code><br>
+                        <code>packages/runner/src/bin.ts</code><br>
+                        <code>packages/cli/src/ergonomic.ts</code>
+                      </td>
+                      <td>Real <code>thermite-control</code> (with <code>--init-nats-config</code> zero-window authenticated NATS bootstrap) and <code>thermite-runner</code> binaries plus <code>thermite runner</code> &amp; <code>thermite join --wall container|host</code>: startup retry loops for PG 18 &amp; NATS JetStream, active nonce-bound runner <code>self_test</code>, <code>manifest.build</code> + <code>mktemp -d</code> execution, pause/resume restart queue + epoch jobIds, bundled <code>matmul-cpu</code> + <code>git-sync</code> + statistical judge, and clean <code>SIGINT</code>/<code>SIGTERM</code> shutdown.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>One-Command Install &amp; Machine Join</strong></td>
+                      <td class="path-cell">
+                        <code>setup.sh</code><br>
+                        <code>join.sh</code><br>
+                        <code>agent-setup.txt</code>
+                      </td>
+                      <td><code>setup.sh</code> runs non-destructive preflight (OS/arch, <code>systemd</code>, pkg manager, ports <code>8800</code>/<code>4222</code>, disk <code>&gt;= 3 GB</code>, snap-Docker rejection), verifies/installs Node <code>&gt;= 22.19</code> + <code>/opt/thermite/app</code> bundle, writes <code>0400</code> <code>/etc/thermite/secret.key</code> and root-owned <code>0700</code> <code>control/{processed,receipts}</code>, and auto-enrolls the local runner. POSIX <code>join.sh</code> calls <code>POST /v1/machines/preflight</code> before burning the token, bootstraps the thin runner bundle if needed, runs <code>thermite join --wall</code> (aligned to <code>/var/lib/thermite/runner</code> on macOS), and prints exact <code>systemd</code>/<code>launchd</code> activation commands.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>3-Service Compose Stack &amp; Host CLI</strong></td>
+                      <td class="path-cell">
+                        <code>deploy/Dockerfile</code><br>
+                        <code>deploy/compose.yaml</code><br>
+                        <code>deploy/nats.conf</code><br>
+                        <code>deploy/thermite</code>
+                      </td>
+                      <td>Multi-stage non-root Node 22 <code>Dockerfile</code>, strictly 3-service <code>compose.yaml</code> (<code>control</code> with <code>THERMITE_NATS_OMIT_JETSTREAM=1</code>, pinned <code>nats:2.15.1-alpine</code>, pinned internal-only <code>pgvector/pgvector:0.8.7-pg18-trixie</code>, zero host container socket mounts), and executable <code>deploy/thermite</code> with authenticated first-boot NATS init, <code>backup --out</code>, <code>restore --in</code>, <code>status --json</code> + container CLI fallback, auto-rollback <code>update</code>, <code>O_NOFOLLOW</code>/atomic-move <code>apply</code>, guarded <code>uninstall [--purge]</code>, and <code>rotate-key</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>OS Service Units (Linux &amp; macOS)</strong></td>
+                      <td class="path-cell">
+                        <code>deploy/systemd/thermite.service</code><br>
+                        <code>deploy/systemd/thermite-control.path</code><br>
+                        <code>deploy/systemd/thermite-control.service</code><br>
+                        <code>deploy/systemd/thermite-runner.service</code><br>
+                        <code>deploy/launchd/com.usethermite.runner.plist</code>
+                      </td>
+                      <td>Boot lifecycle (<code>thermite.service</code>), hardened host-side request dropbox (<code>thermite-control.path</code> -&gt; <code>thermite apply</code> with Podman/Docker <code>ReadWritePaths</code>, ready for automated or future UI updates while <strong>Setup &gt; System</strong> currently surfaces copyable CLI commands), hardened Linux runner (<code>KillMode=control-group</code>, <code>NoNewPrivileges=yes</code>), and macOS Apple Silicon <code>launchd</code> plist aligned to <code>/var/lib/thermite/runner</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Auto-Generated Docs, Guides &amp; Credits</strong></td>
+                      <td class="path-cell">
+                        <code>scripts/generate-api-docs.mjs</code><br>
+                        <code>docs/reference/api-mcp-cli.md</code><br>
+                        <code>docs/v1-quickstart.md</code><br>
+                        <code>README.md</code><br>
+                        <code>CREDITS.md</code>
+                      </td>
+                      <td>Deterministic <code>// @ts-check</code> doc generator driven by <code>CORE_ACTIONS</code> + <code>buildApiCatalog</code> (<code>35</code> Core actions, <code>100%</code> MCP coverage, policy profile matrix, <code>17</code> non-MCP endpoints, <code>15</code> ergonomic CLI commands, <code>--check</code> CI gate), crisp v1 <code>README.md</code> &amp; operator <code>v1-quickstart.md</code>, and updated <code>CREDITS.md</code> covering <code>libfx</code>, <code>fxbot</code>/<code>@iammrduncan/magnesium</code>, <code>pgvector</code>, <code>bubblewrap</code>, <code>@anthropic-ai/sandbox-runtime</code>, <code>libkrun</code>/<code>microsandbox</code>, NATS, <code>postgres.js</code>/<code>PGlite</code>, UI libs, and MIT provider logos.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Cleanroom v1 CI &amp; Cutover Runbook</strong></td>
+                      <td class="path-cell">
+                        <code>.github/workflows/ci.yml</code><br>
+                        <code>docs/plan/v1/cutover-runbook.md</code>
+                      </td>
+                      <td>Least-privilege (<code>contents: read</code>) SHA-pinned v1 CI workflow (<code>checks</code> on Node 22.22 + docs/shell gates, <code>integration-services</code> with real pinned PG 18 <code>pgvector</code> + NATS 2.15.1 + Compose/Dockerfile validation, and pinned <code>gitleaks:v8.30.1</code>) plus owner-gated <code>v1.0.0</code> cutover checklist and honest LOC footprint breakdown.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 3. Production Install, Day-2 Ops & Owner Cutover Callout -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 8 · Step 3 of 4</p>
+                  <h3>Production Install, Machine Join &amp; Owner-Gated <code>v1.0.0</code> Cutover</h3>
+                  <p style="font-size:13px;margin-top:4px;">Review the clean-VM deployment flow and day-2 lifecycle commands. Branch <code>v1</code> stays cleanly ready for owner sign-off without mutating <code>main</code>.</p>
+                </div>
+                <span class="quiet-meta mono">main stays v0.2.x until owner cutover</span>
+              </div>
+
+              <div class="launcher-surface" style="margin-bottom:18px;">
+                <div class="launcher-block">
+                  <div class="panel-header" style="margin-bottom:8px;">
+                    <h4 style="margin:0;font-size:15px;">Ready to cut <code>v1.0.0</code> to <code>main</code>?</h4>
+                    <span class="chip chip-needs">Owner Sign-Off Required</span>
+                  </div>
+                  <p style="font-size:13px;">
+                    The full pre-cutover verification gates, exact non-destructive git commands (<code>git branch release/v0.2 main</code> -&gt; <code>git merge -s ours main</code> -&gt; <code>git merge --ff-only v1</code> -&gt; <code>git tag -a v1.0.0</code>), honest <code>v1</code> LOC breakdown, and clean-VM smoke checklist live in <a href="../cutover-runbook.md"><code>docs/plan/v1/cutover-runbook.md</code></a>.
+                  </p>
+                  <div class="launcher-actions" style="margin-bottom:0;">
+                    <a class="btn btn-primary btn-sm" href="../cutover-runbook.md">Open Cutover Runbook</a>
+                    <a class="btn btn-sm" href="../../../v1-quickstart.md">v1 Quickstart Guide</a>
+                    <a class="btn btn-sm" href="../../../reference/api-mcp-cli.md">API / MCP / CLI Reference</a>
+                    <a class="btn btn-sm" href="../../../../CREDITS.md">CREDITS.md</a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Clean Linux Host Install &amp; Second Machine Join (Linux / macOS Apple Silicon)</strong>
+                    </div>
+                    <span class="expect-note">Expect: Control + local runner healthy in &lt; 3 min · remote runner online in &lt; 30s</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">One-command install and remote runner enrollment</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g8-ops-1">Copy</button>
+                    </div>
+                    <pre><code id="g8-ops-1"># On Linux host (Control + local runner):
+curl -fsSL https://usethermite.com/setup.sh | sudo bash
+
+# Mint join token on Control, then join a Linux GPU box or macOS Apple Silicon host:
+thermite machine token --label remote-worker
+curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token thm_join_example</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Day-2 Host Lifecycle (Status, Atomic Backup/Restore, Zero-Downtime Update &amp; Rollback)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 0600 SQL dump · automatic rollback on failed /v1/health · hardened host apply via systemd path unit</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Host operations via /usr/local/bin/thermite (deploy/thermite)</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g8-ops-2">Copy</button>
+                    </div>
+                    <pre><code id="g8-ops-2">thermite status
+thermite logs control --tail 100
+thermite backup --out /var/lib/thermite/backups/manual.sql
+thermite restore --in /var/lib/thermite/backups/manual.sql
+thermite update v1.0.1</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. Wave 1 Final Scorecard & Wave 2 Next Step -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 8 · Step 4 of 4</p>
+                  <h3>Wave 1 (<code>v1.0</code> MVP) Scorecard &amp; Wave 2 Next Step</h3>
+                </div>
+                <span class="quiet-meta mono">9 / 9 Wave 1 Milestones Done · Ready for Cutover or Goal 9</span>
+              </div>
+
+              <div class="kpi-strip">
+                <div class="kpi-cell">
+                  <div class="kpi-label">Wave 1 Progress</div>
+                  <div class="kpi-val is-good num">9 / 9 Done</div>
+                  <div class="kpi-sub"><code>174 / 174</code> workspace tests · <code>20 / 20</code> Goal 8 audit fixes</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Core MVP Runtime</div>
+                  <div class="kpi-val num" id="g8-kpi-loc">18,165 LOC</div>
+                  <div class="kpi-sub"><code>124</code> code files (<code>18,378</code> incl. JSON · ~12x smaller than v0.2; excl. <code>/docs</code> portal <code>3,951</code>, tests <code>20,974</code> &amp; Magnesium <code>11,287</code>)</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">API / MCP / CLI Parity</div>
+                  <div class="kpi-val is-good num">35 / 35 MCP</div>
+                  <div class="kpi-sub"><code>100%</code> MCP coverage · <code>17</code> non-MCP · <code>15</code> ergonomic CLI commands</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Production Stack</div>
+                  <div class="kpi-val is-good num">3 Svcs · 0 Socks</div>
+                  <div class="kpi-sub">Authenticated first-boot NATS (<code>--init-nats-config</code>) · pinned PG 18 <code>pgvector</code> &amp; NATS 2.15.1</div>
+                </div>
+              </div>
+
+              <div class="two-col" style="margin-bottom:18px;">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Delivered &amp; Hardened Across Goal 8</h4>
+                  <ul class="clean-list">
+                    <li><strong>Production Daemons:</strong> <code>thermite-control</code> (with <code>--init-nats-config</code>) &amp; <code>thermite-runner</code> binaries, active nonce-bound runner <code>self_test</code>, <code>manifest.build</code> + <code>mktemp -d</code> execution, pause/resume restart queue, and <code>thermite runner</code> / <code>thermite join --wall</code> CLI commands.</li>
+                    <li><strong>Packaging &amp; Host Lifecycle:</strong> <code>setup.sh</code>, POSIX <code>join.sh</code> (Linux + macOS), <code>agent-setup.txt</code>, multi-stage non-root <code>deploy/Dockerfile</code>, 3-service <code>deploy/compose.yaml</code>, <code>deploy/thermite</code> (<code>backup --out</code>, <code>restore --in</code>, <code>status --json</code>, auto-rollback <code>update</code>, root-owned <code>O_NOFOLLOW</code> <code>apply</code>, guarded <code>uninstall --purge</code>), and <code>systemd</code>/<code>launchd</code> units.</li>
+                    <li><strong>Generated Docs, Guides &amp; Lean CI:</strong> Deterministic <code>scripts/generate-api-docs.mjs</code> + <code>docs/reference/api-mcp-cli.md</code>, v1 <code>README.md</code>, <code>docs/v1-quickstart.md</code>, updated <code>CREDITS.md</code>, owner-gated <code>docs/plan/v1/cutover-runbook.md</code>, and 3-job cleanroom <code>.github/workflows/ci.yml</code>.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Owner-Gated Verification Before Tagging <code>v1.0.0</code></h4>
+                  <ul class="clean-list">
+                    <li><strong>Clean Linux VM Live Smoke:</strong> Execute <code>setup.sh</code> -&gt; 3-step UI onboarding -&gt; <code>matmul-cpu</code> -&gt; second-machine <code>join.sh</code> -&gt; <code>backup</code>/<code>restore</code>/<code>update</code> per <a href="../cutover-runbook.md"><code>cutover-runbook.md</code></a>.</li>
+                    <li><strong>Physical macOS Apple Silicon Check:</strong> Confirm live <code>join.sh</code> + <code>launchd</code> (<code>/var/lib/thermite/runner</code>) + <code>device-metal</code> / MLX on Apple Silicon hardware.</li>
+                    <li><strong>Owner Cutover &amp; Publishing:</strong> Branch <code>v1</code> leaves <code>main</code> untouched on <code>v0.2.x</code> until the owner runs the <code>-s ours</code> cutover, tags <code>v1.0.0</code>, pushes GHCR images, and publishes <code>setup.sh</code>/<code>join.sh</code>/<code>agent-setup.txt</code>.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-card-title">Wave 2 Next Step — Goal 9 (External CLI Harnesses: harness-claude &amp; harness-agy)</span>
+                  <button type="button" class="btn btn-xs" data-copy-target="g8-next-goal-cmd">Copy command</button>
+                </div>
+                <pre><code id="g8-next-goal-cmd">/swarm /goal Execute Goal 9 from docs/plan/v1/roadmap.md on branch v1 (external CLI harnesses as independent plugins: harness-claude and harness-agy on the HarnessPlugin seam)</code></pre>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 20 security, reliability &amp; accuracy findings (3 CRITICAL, 7 HIGH, 6 MEDIUM, 4 LOW) caught &amp; fixed during Goal 8 independent verification</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><strong>[CRITICAL] Zero-window authenticated NATS first boot &amp; <code>users.conf</code> permissions (<code>nats-config.ts</code>, <code>control-bus.ts</code>, <code>runtime.ts</code>, <code>bin.ts</code>, <code>compose.yaml</code>, <code>deploy/thermite</code>, <code>setup.sh</code>):</strong> added <code>includeJetstream: false</code> / <code>THERMITE_NATS_OMIT_JETSTREAM=1</code>, <code>0644</code> <code>users.conf</code> with <code>0600</code> NKey seeds, symlink refusal, and pre-start <code>thermite-control --init-nats-config</code> bootstrap so <code>nats</code> never starts unauthenticated or fails on duplicate <code>jetstream</code> blocks.</li>
+                  <li><strong>[CRITICAL] Root symlink overwrite &amp; TOCTOU in <code>deploy/thermite apply</code> &amp; <code>setup.sh</code>:</strong> locked <code>control/processed</code> and <code>control/receipts</code> to <code>root:root 0700</code>, rejected symlinked directories, atomically moved each request into <code>processed/</code> before <code>O_NOFOLLOW</code> parsing (64 KiB cap), and wrote <code>0600</code> receipts via <code>mktemp</code> + atomic <code>mv -f</code>.</li>
+                  <li><strong>[CRITICAL] Working host CLI &amp; thin runner bundle on installed hosts (<code>setup.sh</code>, <code>join.sh</code>, <code>deploy/thermite</code>, <code>packages/runner/src/service.ts</code>):</strong> verified/installed Node <code>&gt;= 22.19</code> + <code>/opt/thermite/app</code> (plain <code>npm ci --omit=dev</code>) in <code>setup.sh</code>, added thin runner bundle + executable <code>/usr/local/bin/thermite</code> wrapper/symlink in <code>join.sh</code>, aligned default macOS <code>launchd</code> plist argv to <code>/usr/local/bin/thermite</code>, and added <code>compose exec -T control</code> CLI fallback in <code>deploy/thermite</code>.</li>
+                  <li><strong>[HIGH] <code>deploy/thermite</code> CLI flag parity (<code>backup --out</code>, <code>restore --in</code>, <code>status --json</code>):</strong> supported both positional and <code>--out</code>/<code>--in</code> flags and forwarded <code>status --json</code>/<code>--url</code>/<code>--token</code> to the Node CLI.</li>
+                  <li><strong>[HIGH] Podman rootful/rootless <code>ReadWritePaths</code> in <code>deploy/systemd/thermite-control.service</code>:</strong> added <code>/run/libpod</code>, <code>/run/containers</code>, <code>/run/crun</code>, <code>/run/netns</code>, <code>/run/podman</code>, <code>/var/lib/docker</code>, and <code>/run/docker.sock</code> optional paths so systemd-triggered updates work under both Podman and Docker.</li>
+                  <li><strong>[HIGH] <code>thermite join --wall</code> &amp; runner env wiring (<code>packages/runner/src/{join,runtime}.ts</code>, <code>packages/cli/src/ergonomic.ts</code>):</strong> exported <code>createWallHostPlugin()</code>, forwarded <code>--wall container|host</code> / <code>THERMITE_RUNNER_WALL</code> into <code>joinMachine</code>, and wired <code>THERMITE_RUNNER_{WALL,WORK_DIR,HEARTBEAT_MS}</code> into <code>thermite runner</code>.</li>
+                  <li><strong>[HIGH] Active nonce-bound runner <code>self_test</code> verification (<code>packages/runner/src/worker.ts</code>, <code>packages/control/src/runtime.ts</code>):</strong> intercepted <code>kind === "self_test"</code> jobs to run real <code>runActiveWallSelfTest(wall)</code> bound to a fresh 128-bit <code>THERMITE_SELF_TEST_NONCE</code>, failing closed on broken walls.</li>
+                  <li><strong>[HIGH] <code>runs.pause</code> + immediate <code>runs.resume</code> race &amp; NATS dedup epoch (<code>packages/control/src/runtime.ts</code>):</strong> queued immediate resumes via <code>pendingRestarts</code> with identity-checked cleanup and added per-coordinator <code>jobEpoch</code> suffixing so resumed jobs never collide with NATS's 7-day <code>Nats-Msg-Id</code> window.</li>
+                  <li><strong>[HIGH] <code>deploy/thermite uninstall --purge</code> path safety guards:</strong> added canonical path checks refusing empty, relative, symlinked, root, or protected system paths and requiring a <code>thermite</code> basename component.</li>
+                  <li><strong>[HIGH] <code>manifest.build</code> execution in <code>buildJobCommand</code> (<code>packages/control/src/runtime.ts</code>):</strong> executed <code>manifest.build</code> under <code>set -e</code> before <code>hill_climb</code> run/check and <code>goal</code> verifier commands.</li>
+                  <li><strong>[MEDIUM] Premature <code>.thermite-data/</code> &amp; NKey creation (<code>packages/control/src/runtime.ts</code>):</strong> validated <code>THERMITE_DATABASE_URL</code>, <code>port</code>, and <code>wallMode</code> before creating directories or NKeys, and cleaned stray <code>.thermite-data/</code>.</li>
+                  <li><strong>[MEDIUM] Post-restart remote-repo fallback (<code>packages/control/src/runtime.ts</code>):</strong> warmed <code>campaignRepos</code> on boot for all campaigns including remote <code>repo_url</code>/<code>manifest.repo</code> rows so <code>git-sync</code> never falls back to <code>matmul-cpu.git</code>.</li>
+                  <li><strong>[MEDIUM] Unhandled rejection &amp; <code>jobToken</code> leak window in <code>runJob</code> (<code>packages/control/src/runtime.ts</code>):</strong> moved <code>jobToken</code> creation inside <code>try/finally</code> revoke and attached error handling to <code>waiter</code> before <code>dispatchJob</code>.</li>
+                  <li><strong>[MEDIUM] Workspace lockfile sync (<code>package-lock.json</code>):</strong> ran <code>npm install --package-lock-only</code> to sync <code>@thermite/harness-libfx</code> dependency and <code>bin</code> entries.</li>
+                  <li><strong>[MEDIUM] Exact final LOC &amp; test counts (<code>cutover-runbook.md</code>, <code>handoffs.html</code>):</strong> re-measured every package and test suite after all Round 1 &amp; Round 2 fixes (<code>18,165</code> Core MVP LOC, <code>20,974</code> test LOC, <code>174 / 174</code> passing tests).</li>
+                  <li><strong>[MEDIUM] Honest operational docs &amp; macOS <code>launchd</code> config alignment (<code>join.sh</code>, <code>v1-quickstart.md</code>, <code>api-mcp-cli.md</code>, <code>cutover-runbook.md</code>, <code>handoffs.html</code>):</strong> aligned macOS <code>join.sh</code> default config dir to <code>/var/lib/thermite/runner</code> matching <code>com.usethermite.runner.plist</code>, documented exact <code>join.sh</code> activation output, and accurately described <code>thermite-control.path</code> vs <strong>Setup &gt; System</strong> copyable CLI update commands.</li>
+                  <li><strong>[LOW] <code>PluginHost</code> bound <code>localUrl</code> on <code>port: 0</code> (<code>packages/control/src/runtime.ts</code>):</strong> bound <code>PluginHost</code> after <code>createControlServer</code> acquires its real ephemeral port.</li>
+                  <li><strong>[LOW] Unpredictable per-job temp dirs (<code>packages/control/src/runtime.ts</code>):</strong> replaced sequential <code>/tmp/thermite-out-*</code> paths with <code>mktemp -d</code> + <code>trap</code> cleanup.</li>
+                  <li><strong>[LOW] Numeric env validation &amp; temp file cleanup (<code>deploy/thermite</code>, <code>setup.sh</code>):</strong> validated <code>THERMITE_HEALTH_{TIMEOUT,RETRIES,INTERVAL}</code> before arithmetic evaluation and cleaned failed <code>install_asset</code> temp downloads.</li>
+                  <li><strong>[LOW] Verified clean surfaces:</strong> independent audit confirmed <code>.github/workflows/ci.yml</code>, <code>CREDITS.md</code>, <code>compose.yaml</code> 3-service/digest/no-socket/loopback invariants, <code>git-http.ts</code>, and fail-closed secret/seed redaction passed with zero findings.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 7
+             =================================================================== -->
+        <div id="panel-goal-7" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-7" hidden>
           <div class="panel-stack">
 
             <!-- 1. Run the Goal 7 Verification & CLI/Control E2E Suites -->
@@ -3968,12 +4321,15 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       <div class="footer-inner">
         <div>
           <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
-          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–7 verified.</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Wave 1 (Goals 0–8) complete.</div>
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture</a>
           <a href="./process.html">Feature Process</a>
           <a href="./handoffs.html">Goal Handoffs</a>
+          <a href="../cutover-runbook.md">v1.0.0 Cutover Runbook</a>
+          <a href="../../../reference/api-mcp-cli.md">API/MCP/CLI Ref</a>
+          <a href="../../../v1-quickstart.md">v1 Quickstart</a>
           <a href="../goal-6-kb-benchmark.md">Goal 6 Benchmark</a>
           <a href="../mockups/index.html">Interactive UI Mockups</a>
           <a href="../roadmap.md">Roadmap (G1–G14)</a>
@@ -4090,10 +4446,10 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
          ===================================================================== */
       const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
       const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
-      const goalIds = ["goal-7", "goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
+      const goalIds = ["goal-8", "goal-7", "goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
 
       function selectGoal(goalId, scrollToGuide) {
-        const id = goalIds.includes(goalId) ? goalId : "goal-7";
+        const id = goalIds.includes(goalId) ? goalId : "goal-8";
         tabBtns.forEach((btn) => {
           const active = btn.dataset.goalTab === id;
           btn.setAttribute("aria-selected", String(active));
@@ -4138,7 +4494,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       const initialHash = window.location.hash.replace(/^#/, "");
-      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-7", false);
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-8", false);
 
       /* =====================================================================
          4. Dynamic Origin Helper (Portal :8800 & Magnesium Gallery :5174)

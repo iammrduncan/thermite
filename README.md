@@ -1,147 +1,176 @@
 # Thermite
 
-**Give AI agents a metric. Keep only the wins that hold up.**
+**Agents propose changes; code they cannot touch measures, judges, and promotes them.**
 
-Thermite is open-source **autoresearch**: AI agents that run experiments in a loop, for hours or days, on your own machines. You set the goal: a number to push (tokens a second, accuracy, latency, memory, cost, a benchmark score), a list of checks to pass, or a question to answer. A judge that the agents can't see or change measures every attempt, and keeps only what it confirms. One dashboard, with a REST API and MCP, shows and steers every campaign on every machine.
+Thermite is an open-source **autoresearch harness** for long-running engineering, optimization, and evidence-backed research on your own hardware. One central Control plane owns the ledger, scheduler, agent runtime, and judge; thin hardware runners execute isolated build/measure jobs over NATS JetStream; and a single typed action registry powers the Web UI, REST API, MCP server, and CLI with zero surface drift.
 
 [![ci](https://github.com/iammrduncan/thermite/actions/workflows/ci.yml/badge.svg)](https://github.com/iammrduncan/thermite/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 ![Node.js 22.19+](https://img.shields.io/badge/node-%E2%89%A522.19-339933)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/3Qs2uejUf9)
 
-[Quick start](https://usethermite.com/tutorials/first-run/) · [Documentation](https://usethermite.com) · [Architecture](https://usethermite.com/explanation/how-it-fits-together/) · [Changelog](https://usethermite.com/project/changelog/) · [Roadmap](docs/plan/roadmap.md) · [Changelog](CHANGELOG.md) · [Discord](https://discord.gg/3Qs2uejUf9)
+[v1 Quickstart](docs/v1-quickstart.md) · [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) · [v1 Roadmap](docs/plan/v1/roadmap.md) · [Decisions](docs/plan/v1/decisions.md) · [Credits](CREDITS.md) · [Security](SECURITY.md) · [Discord](https://discord.gg/3Qs2uejUf9)
 
-> [!WARNING]
-> **Thermite is under heavy development.** It changes every day, and some parts will break. If you don't want to take every update as it comes, pin a release: install from a tagged release's bundle, whose compose file pins every image by digest, and update when you choose. Most of Thermite can be driven from the dashboard, and its REST API and MCP server work well with coding agents, which can help you set it up, test it and run it.
+---
 
-> **Status:** v0.2.4 is out: install it from its [release bundle](https://github.com/iammrduncan/thermite/releases/tag/v0.2.4). A v0.1.1 to v0.2.3 stack updates to it in place; v0.1.0 breaks from them, so install fresh from it ([changelog](CHANGELOG.md)). Each fix to it is a release of its own (v0.2.5, v0.2.6), and new features go on toward v0.3.0: see the [roadmap](docs/plan/roadmap.md).
+## Install in one command
 
-![The dashboard's page for one run: its champion's value, its cost and its tokens at the top, where the run started, the champion's gains over time, what each lane works on now, and the run's champion and promotion rule](docs/_site/src/assets/screenshots/run.webp)
+### Linux host (Control + local runner)
 
-## The idea
-
-A lot of engineering is a loop. Change something, measure it, keep it if it is better, undo it if it isn't, and try the next idea. **Autoresearch** hands that loop to AI agents, so it runs through the night, on many ideas at once, without you.
-
-The hard part is trusting the results. An agent asked to make a number go up will sometimes make it only look higher: it skips the slow case, moves the timer, or just reports a win. So in Thermite, agents only propose. A separate program, the **judge**, builds each change, runs it against the best version so far on the same hardware, checks that its output is still right, and decides. The agents can neither read the judge nor change it.
-
-## What you can point it at
-
-Each campaign is one of three kinds, called **modes**:
-
-| Mode | Use it to | It runs until | For example |
-| --- | --- | --- | --- |
-| **Hill climb** | Push one number, such as speed, size or accuracy, as far as it goes, with guards so that nothing else gets worse | You stop it | Make a matmul kernel faster without breaking its tests |
-| **Goal** | Meet a list of checks: it builds, it loads the model, its answers match | Every required goal is met, or the evidence shows that they cannot be | Port a library to a new platform: it builds, matches its goldens and meets a speed target |
-| **Research** | Answer a question from sources. Code checks every quote, word for word, against the page it came from | A review panel finds every question answered, its research stops adding, or its longest time is up | How do modern memory allocators keep tail latency low? |
-
-The modes combine: a hill climb or a goal campaign can read what a research campaign found. [Choose a campaign mode](https://usethermite.com/how-to/campaigns/choose-a-mode/) helps you pick, [campaign modes](https://usethermite.com/explanation/campaign-modes/) explains each, and the [contract reference](https://usethermite.com/reference/contract/) has every field.
-
-## How a campaign runs
-
-1. **You set the goal.** On the dashboard, or from a script or your own AI assistant, say what to improve and how to measure it: where the project is, which files the agents may change, and a **kit** that builds, runs and checks it. The **New campaign** page can write a simple kit from your answers.
-2. **Agents try ideas side by side.** Each agent works in its own **lane**, on its own copy of the code. A stateless planner gives each lane a different experiment from one shared queue, so the search stays wide. Every agent session starts fresh from the run's records, so a crash loses nothing.
-3. **The judge decides.** It builds each change and measures it against the best version so far, on the same device. A change that looks better must hold up again before it counts: on fresh runs, and on test cases the agents never saw when the campaign has them.
-4. **Wins become the new starting point.** The best confirmed version is the **champion**, and the next ideas build on it. A change that loses is kept too, with its code and the judge's reasons.
-5. **You watch, steer and take the result.** Follow each agent live, add ideas, send the agents a message or pause the run. When you are happy, download the champion as a patch for your project.
-
-```mermaid
-flowchart LR
-  Planner["Planner<br/>(gives each lane an experiment)"] --> Workers["Workers<br/>(a fresh agent for each trial)"]
-  Workers -- a change and a claim --> Judge["Judge<br/>(code the agents cannot change)"]
-  Judge -- confirmed win --> Champion[(Champion)]
-  Judge -- every result, with its reasons --> Ledger[(Ledger)]
-  Champion --> Planner
-  Ledger --> Planner
-```
-
-## Why you can trust the results
-
-- **Agents never grade their own work.** They submit a change and what they expect it to do. "The agent says it's faster" and "it is faster" stay separate: only the judge's measurement counts.
-- **The judge holds the clock.** It times each change and the champion in alternating blocks on the same device, decides with statistics, and times the champion against itself once a day to learn how noisy the machine is.
-- **A surprising win gets a second look.** On a rig with an auditor, an unusually large gain is audited before it is kept. You can also ask to approve every new champion yourself.
-- **You can watch it catch cheats.** Each project comes with a **kit**, the judge's half of the project: how a change is built, run, timed and checked. Agents never see it. Thermite's CPU smoke kit ships 12 changes whose right verdicts are known: a real speed-up, a no-op, a timer edit, a fallback to the reference code, NaN output, memory and disk exhaustion, and an attempt to overwrite the champion. The judge acceptance test requires each one to get its expected verdict, and the [quick start](https://usethermite.com/tutorials/first-run/) shows it on your computer. [Kits](https://usethermite.com/explanation/kits/) and [judging](https://usethermite.com/explanation/why-agents-never-judge/) explain the mechanism.
-
-## What you get
-
-- **It keeps going.** There are no default caps on turns, submissions, failures or wall time. A campaign runs until its goals are met or its questions are answered, its research stops adding, its time is up, or you stop it; only the limits you configure apply.
-- **Your machines, your models.** Run it on your own computer, on machines with GPUs over SSH, on a Kubernetes cluster, or on a RunPod GPU by the hour. The agents use a free model, a model server of your own, an API key, or a Claude or ChatGPT subscription.
-- **Nothing useful is thrown away.** Every losing attempt is kept with its code and its verdict. Agents keep field notes as they work, and each campaign's records go into a knowledge base that later runs read.
-- **People stay in charge.** One dashboard shows every campaign on every machine, live. You can pause, redirect, message, reset and reassign any run from the dashboard, the REST API or an MCP client, and decide which wins wait for your approval.
-
-## Quick start
-
-You need Linux or macOS, and Podman or Docker with compose. Thermite runs from published images: you build nothing. A model is optional at first: the judge works without one.
-
-Before you give Thermite a model, read the [known limits](https://usethermite.com/reference/known-limits/). Agents run the code that a model writes on your computer, and under compose that code can reach your local network. [The security model](https://usethermite.com/explanation/security-model/) says what each part can reach and what it trusts.
+Installs the 3-service Compose stack (`control`, `nats`, PostgreSQL 18 `db` — zero host container socket mounts inside Compose), `systemd` boot and atomic update units, sealed `/etc/thermite/secret.key`, the `/usr/local/bin/thermite` CLI, and an auto-enrolled local `thermite-runner.service`:
 
 ```sh
-mkdir thermite && cd thermite
-curl -fsSLO https://github.com/iammrduncan/thermite/releases/latest/download/compose.yaml
-docker compose run --rm init     # writes local tokens to .dev/
-docker compose up -d
+curl -fsSL https://usethermite.com/setup.sh | sudo bash
 ```
 
-With Podman, write `podman compose` in place of `docker compose`. The first start downloads the images. To check the machine before the first `up`, run `npx thermite doctor` from the [command line](https://usethermite.com/how-to/install/one-machine/#the-command-line), built from the source with Node.js and git: it checks Docker or Podman, compose, the port, disk and the clock, and says how to fix each problem ([Troubleshoot](https://usethermite.com/how-to/operate/troubleshoot/#check-the-machine)). Then:
+Open `http://127.0.0.1:8800` and complete the 3-step onboarding (owner account, model provider with live connectivity test, and 1-click bundled `matmul-cpu` run).
 
-1. Open <http://127.0.0.1:8800/ui> and sign in with the token in `.dev/secrets/control-admin-token`.
-2. Open **Rigs › local-1**, and under **Checks** press **Run it** beside **Judge smoke**. The rig builds a small benchmark and submits known changes to its judge: a real speed-up, a no-op, broken builds and attempts to cheat. Each one gets its expected verdict within a few minutes on a CPU.
-3. Add a model under **Settings › Providers** (any OpenAI-compatible endpoint with tool calling, Anthropic, or OpenCode), then start a campaign from **Campaigns › New campaign**: on the sample project in [`examples/matmul-cpu`](examples/matmul-cpu/README.md), a folder of this repository, or on your own project.
+Prefer handing installation to a coding agent? Point it at `https://usethermite.com/agent-setup.txt`.
 
-The [tutorials](https://usethermite.com/tutorials/first-run/) walk through every step, up to taking the winning patch back to your project ([Your own project](https://usethermite.com/tutorials/your-own-project/)). To build Thermite from its source code instead, see [Contributing](https://usethermite.com/project/contributing/#set-up).
+### Join any Linux or macOS Apple Silicon machine
 
-**Just want to look around?** `npm ci && node --experimental-strip-types scripts/dev/dashboard-demo/main.ts` serves the dashboard with synthetic campaigns and rigs at <http://127.0.0.1:8810/ui>, with no containers. It prints the token to sign in with.
+Mint a single-use join token from **Compute › Add machine**, the CLI (`thermite machine token --label gpu-box`), or MCP (`machines_token_create`), then run one command on the target machine:
 
-## Architecture
+```sh
+# With the thermite CLI installed:
+thermite join https://control.example.com --token thm_join_example
+
+# Or bootstrap a fresh Linux / macOS Apple Silicon runner in one command:
+curl -fsSL https://usethermite.com/join.sh | sh -s -- https://control.example.com --token thm_join_example
+```
+
+`join` runs a non-destructive preflight before burning the token, probes hardware (`device-cpu`, `device-cuda`, or native macOS `device-metal` / MLX), generates a local Ed25519 NATS NKey (`runner.nk`, `0600`) whose private seed never leaves the machine, connects via direct NATS TLS (`:4222`) or WebSocket fallback (`wss://<control>/nats`), and writes a `systemd` or `launchd` service definition with exact activation commands.
+
+---
+
+## 12-line campaign manifest (`thermite.yaml`)
+
+Control snapshots judge scripts and hidden cases outside worker workspaces so agents never read or modify the evaluator. Default limits are host-proportional (no hidden turn, trial, or spend caps unless configured — only Sans-I/O safety circuit breakers).
+
+```yaml
+name: matmul-cpu
+mode: hill_climb
+device: cpu
+run: node bench.mjs --size {size} --out {out}/res.json
+check: node check.mjs {out}/res.json
+cases:
+  small: { size: 32 }
+  large: { size: 64 }
+  held: { size: 48, hidden: true }
+score: { metric: time_ms, direction: min }
+git: { onChampion: push, branch: thermite/matmul-cpu }
+live: false
+```
+
+Validate or start it from any surface:
+
+```sh
+thermite run thermite.yaml --dry-run
+thermite run thermite.yaml
+thermite pull <runId>
+```
+
+---
+
+## Three campaign modes
+
+| Mode | Goal | How the judge decides |
+| --- | --- | --- |
+| **Hill climb** (`hill_climb`) | Push one metric (latency, throughput, memory, accuracy) while guard metrics hold. | Automatic baseline A/A noise calibration, interleaved A/B + B/A timed blocks on the same device, statistical confidence intervals, and hidden held-out cases before promotion. |
+| **Goal** (`goal`) | Satisfy an explicit list of build, test, correctness, and threshold checks. | Runs deterministic verifier commands and metric predicates outside worker zones; promotes when required gates pass. |
+| **Research** (`research`) | Answer technical questions from archived, verifiable primary sources. | SSRF-safe source fetch/archiving, verbatim quote verification against archived snapshots, 3-round `(decision, certainty)` oscillation freeze breaker, and structured synthesis. |
+
+On every confirmed promotion, the bundled `git-sync` plugin applies `git.onChampion` (`push`, `pr`, `tag`, or `none`) from Control's bare Git mirror, or lets you pull incremental Git bundles with `thermite pull <runId>`.
+
+---
+
+## Unified API, MCP & CLI parity
+
+Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `35` actions):
+
+- **REST (`/v1/*`) & Live Portal (`/docs`):** Auto-generated OpenAPI 3.1 (`/v1/openapi.json`), machine-readable catalog (`/v1/catalog.json`), and interactive Magnesium portal at `/docs`.
+- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`35 / 35`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
+- **Composable delegation (`@thermite/core/policy`):** Built-in profiles (`viewer`, `operator`, `autonomous_delegate`, `owner`) allow full autonomous campaign delegation without hardcoded owner-only walls, while internal `run_worker` and `run_advisor` principals are structurally denied the Control Door regardless of grant.
+- **Unified CLI (`packages/cli`):** Auto-registers all `35` Core actions alongside `15` ergonomic workflows (`init`, `run`, `status`, `pull`, `machine token`, `join`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
+
+See the auto-generated [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) for every route, MCP tool, CLI command, schema field, and policy matrix.
+
+---
+
+## Thin Magnesium Web UI
+
+Control serves the React 19 / Vite Web UI (`packages/ui`) at `/` and the interactive API & MCP Portal at `/docs`, built on the shared [`@iammrduncan/magnesium`](packages/design-system) design system (clean white & black OKLCH neutrals, restrained Thermite flame accents, tight `4px / 6px / 8px` geometry, light/dark modes, and `390px` mobile layouts). The UI talks exclusively through the browser-safe typed client (`@thermite/core/client`) and policy-scoped SSE (`/v1/runs/:runId/live`) with zero UI-only backdoors:
+
+- **3-step resumable Onboarding** (Owner account -> Provider catalog + live test -> 1-click `matmul-cpu` or own repo)
+- **Home / Needs you** (auto-clearing readiness strip + non-blocking approval cards)
+- **Compute** (`machine › device` inventory + copy-only masked `thermite join` tokens)
+- **Knowledge** (PostgreSQL 18 FTS + `pg_trgm` collections & search, excluding compaction transcripts by default)
+- **Campaigns + Run** (sticky campaign creator, dry-run, Summary, Live SSE trace, Attempts, Results)
+- **Setup** (Providers, Git, PolicyGrant tokens, Plugins, System status & updates)
+
+---
+
+## Architecture (`packages/*`)
 
 ```mermaid
 flowchart TB
-  subgraph Control[Control service]
-    UI[Dashboard]
-    API[REST API and MCP]
+  User[Operators, CLI & MCP Agents] --> Control
+  subgraph Control[Control Plane — packages/control]
+    UI[Magnesium Web UI / & Portal /docs]
+    Door[Unified Door: REST + MCP + PolicyGrant]
+    Core[Sans-I/O Reducers & Breakers — packages/core]
+    Harness[Agent Runtime — packages/harness-libfx + Walls]
+    KB[PG 18 FTS + pg_trgm Knowledge & git-sync]
   end
-  subgraph Rig[Rig, repeated across the fleet]
-    S[Supervisor]
-    H[Harness: judge, ledger, planner, workers]
-  end
-  People[People and agents] --> UI
-  People --> API
-  S -- reports, signed commands --> API
-  S --> H
-  H --> M[Model endpoint]
-  S --> Net[Git, the internet, frontier models]
+  Control <--> PG[(PostgreSQL 18 · pgvector-ready)]
+  Control <--> NATS((NATS JetStream · EVENTS / JOBS / LIVE))
+  NATS <--> Runner[Thin Runners — packages/runner<br/>CPU · CUDA · macOS Metal/MLX]
+  Runner -- read-only Git Smart HTTP --> Control
 ```
 
-- A **rig** is two containers. The **harness** does the research. It needs only DNS, the internet and its model endpoint; on Kubernetes, network rules keep it to those, and under compose or on a machine it can also reach the local network ([known limits](https://usethermite.com/reference/known-limits/)). The **supervisor** does everything that needs more reach: git, reporting and relaying signed commands from control.
-- Rigs run under docker-compose or podman-compose on one machine. **Control** can also set rigs up on your own machines over SSH, or on a Kubernetes cluster.
-- **Target drivers** connect the judge to what is measured: CPUs, CUDA GPUs and, through Vulkan, a Mac's own GPU today.
-
-More in [architecture](https://usethermite.com/explanation/how-it-fits-together/).
-
-## Documentation
-
-| Read this | To |
+| Package | Role |
 | --- | --- |
-| [Quick start](https://usethermite.com/tutorials/first-run/) | Go from the release's compose file to a first verdict, then to agents on your own project |
-| [Write a kit](https://usethermite.com/how-to/campaigns/write-a-kit/) | Teach the judge how to build, run and check your project |
-| [Judging and integrity](https://usethermite.com/explanation/why-agents-never-judge/) | See how results are accepted without trusting the agents |
-| [Known limits](https://usethermite.com/reference/known-limits/) | Know the risks and what is not built yet, before you run it |
-| [The security model](https://usethermite.com/explanation/security-model/) | See what each part can reach and what it trusts |
-| [Settings reference](https://usethermite.com/reference/settings/) | Configure control, the harness and the supervisor |
-| [Contributing](https://usethermite.com/project/contributing/) | Set up a copy, run the checks and the acceptance tests, and send a change |
-| [Glossary](https://usethermite.com/reference/glossary/) | Look up a term |
+| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 35-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure KB query/chunker/RRF, and `PluginHost`. |
+| [`packages/control`](packages/control) | Production `thermite-control` daemon: single-writer `EVENTS` -> PostgreSQL 18 (`postgres.js` + `plugin_<name>` schemas), NATS provisioning & WSS `/nats` proxy, read-only Git Smart HTTP mirror, AES-256-GCM sealed secrets, 3-tier control walls (`wall-tools` with virtual bash, `wall-os`, `wall-microsandbox`), campaign modes + statistical judge, PG 18 FTS KB, and bundled `git-sync`. |
+| [`packages/runner`](packages/runner) | Hardware-only `thermite-runner` daemon (zero Postgres, zero UI, zero model keys): `thermite join`, Ed25519 NKey auth, `device-cpu` / `device-cuda` / `device-metal`, hardened `wall-container` + fail-closed `selfTest()`, `-pgid` process-group timeout kills, and `systemd` / `launchd` units. |
+| [`packages/harness-libfx`](packages/harness-libfx) | Built-in agent execution loop on `libfx` (`createFxEngine`) behind `HarnessPlugin`: fenced PostgreSQL checkpoints, LAN HTTP loopback routing, Anthropic Messages caching translator, SSE usage telemetry, stall/retry guards, and 60 KiB UTF-8 tool caps. |
+| [`packages/cli`](packages/cli) | Auto-generated CLI over `CORE_ACTIONS` plus ergonomic campaign, runner enrollment, and Compose lifecycle commands (`--json` everywhere). |
+| [`packages/ui`](packages/ui) | Thin React 19 Web UI (`/`) and API & MCP Portal (`/docs`) plus frozen same-origin plugin UI bridge (`window.__THERMITE_PLUGIN_RUNTIME__`). |
+| [`packages/design-system`](packages/design-system) | Shared `@iammrduncan/magnesium` primitives, operator parts (`SecretValue`, `SettingsShell`, `NeedCard`), dual presets (`thermite.css`, `fxbot.css`), and lazy MIT provider logos (`./provider-logos`). |
 
-## Community and contributing
+---
 
-Thermite's community meets on the [Hackers in the Loop Discord](https://discord.gg/3Qs2uejUf9): questions, ideas and results go there. Bugs and feature requests go in [GitHub issues](https://github.com/iammrduncan/thermite/issues).
+## Local source checkout development
 
-- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) has the essentials. There is no contributor agreement and no sign-off rule. Read [CONVENTIONS.md](CONVENTIONS.md) before you change the code, and run `npm run check` (typecheck, lint, tests and the public-content check) before you open a pull request. [Contributing](https://usethermite.com/project/contributing/#the-checks) lists the compose and acceptance tests for changes to containers, the judge or control.
-- **Code of conduct:** the [Contributor Covenant 2.1](CODE_OF_CONDUCT.md).
-- **Security:** report a problem privately, as [SECURITY.md](SECURITY.md) says, never in a public issue.
+Requires **Node.js `>= 22.19`** (recommended `22.22+`) and Docker or Podman for backing services:
 
-## Credits
+```sh
+npm ci
+npm run build:ui
 
-Thermite builds on other people's research and software. [Credits](https://usethermite.com/project/credits/) lists the papers, systems, programs, libraries, standards and services it draws on, runs or ships, each with its licence.
+# Option A: zero-container live playground (in-process PGlite + JetStream + seeded demo data)
+npm run dev:portal
 
-## License
+# Option B: real PostgreSQL 18 + NATS JetStream backing services
+docker compose -f deploy/compose.dev.yaml up -d
+THERMITE_DATABASE_URL=postgres://thermite:thermite-dev@127.0.0.1:5432/thermite \
+  THERMITE_NATS_URL=nats://127.0.0.1:4222 \
+  THERMITE_NO_AUTH_LOOPBACK=1 \
+  npm run control
 
-[Apache License 2.0](LICENSE). Version 0.1.0 was released under the MIT License.
+# Run the fast local check pipeline (typecheck, Biome lint, public check, design-system check, tests)
+npm run check -- --all
+```
+
+See the full [v1 Quickstart](docs/v1-quickstart.md) for deployment, multi-machine joins, day-2 operations, backups, and source workflows.
+
+---
+
+## Community, security & credits
+
+- **Quickstart & Reference:** [v1 Quickstart](docs/v1-quickstart.md) · [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md)
+- **Community:** [Hackers in the Loop Discord](https://discord.gg/3Qs2uejUf9) · [GitHub Issues](https://github.com/iammrduncan/thermite/issues)
+- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **Security:** Report vulnerabilities privately via [SECURITY.md](SECURITY.md) — never in public issues or pull requests.
+- **Credits:** [CREDITS.md](CREDITS.md) lists the papers, systems, runtimes, sandboxes, libraries, and provider logos Thermite draws on or ships.
+- **License:** [Apache License 2.0](LICENSE) (v0.1.0 was MIT).

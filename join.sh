@@ -1,0 +1,364 @@
+#!/bin/sh
+set -eu
+
+# Thermite v1 Machine Join Bootstrapper (POSIX sh, Linux & macOS).
+# Usage:
+#   curl -fsSL https://usethermite.com/join.sh | sh -s -- <control-url> --token <tok> [options]
+
+CONTROL_URL=""
+JOIN_TOKEN=""
+RUNNER_NAME=""
+WALL_MODE=""
+CONFIG_DIR=""
+DRY_RUN=0
+VERSION="${THERMITE_VERSION:-v1.0.0}"
+THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
+THERMITE_RUNNER_APP_DIR="${THERMITE_RUNNER_APP_DIR:-}"
+THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
+THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
+
+usage() {
+  cat <<'EOF'
+Thermite v1 Machine Join Bootstrapper
+
+Usage:
+  curl -fsSL https://usethermite.com/join.sh | sh -s -- <control-url> --token <tok> [options]
+  sh join.sh <control-url> --token <tok> [options]
+
+Options:
+  --token <tok>         One-time join token minted by Control (required)
+  --name <label>        Friendly machine label in Compute (default: hostname)
+  --wall <mode>         Execution wall: container or host (default: container on Linux, host on macOS)
+  --config-dir <dir>    Directory for runner.json and runner.nk (default: /var/lib/thermite/runner)
+  --dry-run             Print preflight and join plan without mutating disk or burning the token
+  -h, --help            Show this help message
+EOF
+}
+
+die() {
+  printf 'join.sh: error: %s\n' "$*" >&2
+  exit 1
+}
+
+info() {
+  printf 'join.sh: %s\n' "$*"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --token)
+      [ $# -ge 2 ] || die "--token requires a value."
+      JOIN_TOKEN="$2"
+      shift 2
+      ;;
+    --token=*)
+      JOIN_TOKEN="${1#*=}"
+      shift
+      ;;
+    --name)
+      [ $# -ge 2 ] || die "--name requires a value."
+      RUNNER_NAME="$2"
+      shift 2
+      ;;
+    --name=*)
+      RUNNER_NAME="${1#*=}"
+      shift
+      ;;
+    --wall)
+      [ $# -ge 2 ] || die "--wall requires 'container' or 'host'."
+      WALL_MODE="$2"
+      shift 2
+      ;;
+    --wall=*)
+      WALL_MODE="${1#*=}"
+      shift
+      ;;
+    --config-dir)
+      [ $# -ge 2 ] || die "--config-dir requires a directory path."
+      CONFIG_DIR="$2"
+      shift 2
+      ;;
+    --config-dir=*)
+      CONFIG_DIR="${1#*=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      if [ -n "$CONTROL_URL" ]; then
+        die "Unexpected positional argument: $1"
+      fi
+      CONTROL_URL="$1"
+      shift
+      ;;
+  esac
+done
+
+[ -n "$CONTROL_URL" ] || die "Missing <control-url>. Run with --help for usage."
+[ -n "$JOIN_TOKEN" ] || die "Missing required --token <tok>."
+
+case "$CONTROL_URL" in
+  http://*|https://*) ;;
+  *) die "Invalid <control-url> '${CONTROL_URL}': must start with http:// or https://." ;;
+esac
+CONTROL_URL="${CONTROL_URL%/}"
+
+case "$JOIN_TOKEN" in
+  *[!A-Za-z0-9._:-]*)
+    die "Invalid characters in --token."
+    ;;
+esac
+
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+
+case "$OS_NAME" in
+  Linux)
+    SERVICE_KIND="systemd"
+    [ -n "$WALL_MODE" ] || WALL_MODE="container"
+    [ -n "$CONFIG_DIR" ] || CONFIG_DIR="${THERMITE_RUNNER_CONFIG_DIR:-/var/lib/thermite/runner}"
+    [ -n "$THERMITE_RUNNER_APP_DIR" ] || THERMITE_RUNNER_APP_DIR="/opt/thermite/app"
+    ;;
+  Darwin)
+    SERVICE_KIND="launchd"
+    [ -n "$WALL_MODE" ] || WALL_MODE="host"
+    # Matches deploy/launchd/com.usethermite.runner.plist default config dir.
+    [ -n "$CONFIG_DIR" ] || CONFIG_DIR="${THERMITE_RUNNER_CONFIG_DIR:-/var/lib/thermite/runner}"
+    [ -n "$THERMITE_RUNNER_APP_DIR" ] || THERMITE_RUNNER_APP_DIR="/usr/local/lib/thermite/app"
+    ;;
+  *)
+    die "Unsupported OS '${OS_NAME}'. Supported platforms: Linux and macOS."
+    ;;
+esac
+
+case "$ARCH_NAME" in
+  x86_64|amd64|aarch64|arm64) ;;
+  *) die "Unsupported architecture '${ARCH_NAME}' (expected x86_64 or arm64/aarch64)." ;;
+esac
+
+case "$WALL_MODE" in
+  container|host) ;;
+  *) die "Invalid --wall '${WALL_MODE}': expected 'container' or 'host'." ;;
+esac
+
+check_node_version() {
+  if ! command -v node >/dev/null 2>&1; then
+    return 1
+  fi
+  _ver="$(node -v 2>/dev/null || true)"
+  _clean="${_ver#v}"
+  _maj="${_clean%%.*}"
+  _rest="${_clean#*.}"
+  _min="${_rest%%.*}"
+  case "$_maj" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_min" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$_maj" -gt 22 ]; then
+    return 0
+  fi
+  if [ "$_maj" -eq 22 ] && [ "$_min" -ge 19 ]; then
+    return 0
+  fi
+  return 1
+}
+
+NODE_STATUS="missing"
+if check_node_version; then
+  NODE_STATUS="$(node -v)"
+elif command -v node >/dev/null 2>&1; then
+  NODE_STATUS="$(node -v) (needs >= 22.19)"
+fi
+
+THERMITE_BIN="${THERMITE_BIN:-}"
+if [ -n "$THERMITE_BIN" ] && [ -x "$THERMITE_BIN" ]; then
+  :
+elif command -v thermite >/dev/null 2>&1; then
+  THERMITE_BIN="$(command -v thermite)"
+elif [ -x "$THERMITE_BIN_LINK" ]; then
+  THERMITE_BIN="$THERMITE_BIN_LINK"
+else
+  THERMITE_BIN=""
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  NAME_FLAG=""
+  if [ -n "$RUNNER_NAME" ]; then
+    NAME_FLAG=" --name ${RUNNER_NAME}"
+  fi
+  cat <<EOF
+Thermite join dry-run (no files modified, token not consumed):
+  Platform:      ${OS_NAME} (${ARCH_NAME}, service: ${SERVICE_KIND})
+  Node.js:       ${NODE_STATUS}
+  CLI binary:    ${THERMITE_BIN:-will bootstrap runner bundle at ${THERMITE_RUNNER_APP_DIR}}
+  Control URL:   ${CONTROL_URL}
+  Wall mode:     ${WALL_MODE}
+  Config dir:    ${CONFIG_DIR}
+  Machine name:  ${RUNNER_NAME:-$(hostname)}
+  Preflight:     GET ${CONTROL_URL}/v1/health
+                 POST ${CONTROL_URL}/v1/machines/preflight
+  Enroll cmd:    thermite join ${CONTROL_URL} --token <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${NAME_FLAG}
+EOF
+  exit 0
+fi
+
+command -v curl >/dev/null 2>&1 || die "curl is required."
+
+# Step 1: Non-destructive preflight BEFORE installing or burning the join token.
+info "checking Control health at ${CONTROL_URL}/v1/health"
+curl -fsS --max-time 10 "${CONTROL_URL}/v1/health" >/dev/null \
+  || die "Control is unreachable at ${CONTROL_URL}/v1/health."
+
+info "running non-destructive token preflight (POST ${CONTROL_URL}/v1/machines/preflight)"
+PREFLIGHT_RESP="$(curl -fsS --max-time 10 \
+  -X POST \
+  -H "content-type: application/json" \
+  -d "{\"token\":\"${JOIN_TOKEN}\"}" \
+  "${CONTROL_URL}/v1/machines/preflight")" \
+  || die "Join preflight failed; token was not consumed."
+
+PREFLIGHT_COMPACT="$(printf '%s' "$PREFLIGHT_RESP" | tr -d ' \t\r\n')"
+case "$PREFLIGHT_COMPACT" in
+  *'"valid":true'*)
+    info "preflight ok"
+    ;;
+  *)
+    die "Join preflight rejected token: ${PREFLIGHT_RESP}"
+    ;;
+esac
+
+# Step 2: Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
+if ! check_node_version; then
+  if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    info "installing Node.js 22 via Homebrew"
+    brew install node@22 >/dev/null 2>&1 || brew install node >/dev/null 2>&1 || true
+    PATH="/opt/homebrew/opt/node@22/bin:/usr/local/opt/node@22/bin:$PATH"
+    export PATH
+  fi
+fi
+
+if ! check_node_version; then
+  die "Node.js >= 22.19 is required (found: ${NODE_STATUS}). Install Node 22 LTS and re-run join.sh."
+fi
+
+install_thin_runner_bundle() {
+  _parent="$(dirname -- "$THERMITE_RUNNER_APP_DIR")"
+  mkdir -p -- "$_parent"
+  _stage="$(mktemp -d "${_parent}/.thermite-runner-stage.XXXXXX")"
+  _tar=""
+
+  if [ -n "$THERMITE_SOURCE_DIR" ] && [ -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]; then
+    mkdir -p -- "${_stage}/packages"
+    cp -- "${THERMITE_SOURCE_DIR}/package.json" "${THERMITE_SOURCE_DIR}/package-lock.json" "${_stage}/"
+    cp -R -- "${THERMITE_SOURCE_DIR}/packages/core" "${_stage}/packages/core"
+    cp -R -- "${THERMITE_SOURCE_DIR}/packages/runner" "${_stage}/packages/runner"
+    cp -R -- "${THERMITE_SOURCE_DIR}/packages/cli" "${_stage}/packages/cli"
+    if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then
+      cp -a -- "${THERMITE_SOURCE_DIR}/node_modules" "${_stage}/node_modules"
+    else
+      if ! (cd "$_stage" && npm ci --omit=dev); then
+        rm -rf -- "$_stage"
+        die "Failed to install thin runner dependencies."
+      fi
+    fi
+  else
+    _url="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
+    _tar="$(umask 077 && mktemp "${_parent}/.thermite-runner-tar.XXXXXX")"
+    if ! curl -fsSL "$_url" -o "$_tar" || ! tar -xzf "$_tar" --strip-components=1 -C "$_stage"; then
+      rm -rf -- "$_stage" "$_tar"
+      die "Failed to fetch Thermite thin runner bundle from ${_url}."
+    fi
+    rm -f -- "$_tar"
+    if ! (cd "$_stage" && npm ci --omit=dev); then
+      rm -rf -- "$_stage"
+      die "Failed to install thin runner Node dependencies."
+    fi
+  fi
+
+  if [ ! -f "${_stage}/packages/cli/src/bin.ts" ]; then
+    rm -rf -- "$_stage"
+    die "Thin runner bundle missing packages/cli/src/bin.ts."
+  fi
+
+  rm -rf -- "$THERMITE_RUNNER_APP_DIR"
+  mv -f -- "$_stage" "$THERMITE_RUNNER_APP_DIR"
+}
+
+install_runner_wrapper() {
+  _wrapper_dir="${THERMITE_RUNNER_APP_DIR}/bin"
+  _wrapper="${_wrapper_dir}/thermite"
+  mkdir -p -- "$_wrapper_dir"
+  _escaped_app="$(printf '%s' "$THERMITE_RUNNER_APP_DIR" | sed "s/'/'\\\\''/g")"
+  _w_tmp="$(mktemp "${_wrapper_dir}/.thermite-wrap.XXXXXX")"
+  cat > "$_w_tmp" <<EOF
+#!/bin/sh
+set -eu
+exec node --experimental-strip-types --disable-warning=ExperimentalWarning '${_escaped_app}/packages/cli/src/bin.ts' "\$@"
+EOF
+  chmod 0755 "$_w_tmp"
+  mv -f -- "$_w_tmp" "$_wrapper"
+
+  _link_dir="$(dirname -- "$THERMITE_BIN_LINK")"
+  if [ -d "$_link_dir" ] && [ -w "$_link_dir" ]; then
+    ln -sf "$_wrapper" "$THERMITE_BIN_LINK"
+    THERMITE_BIN="$THERMITE_BIN_LINK"
+    info "installed runner CLI wrapper at ${_wrapper} (linked to ${THERMITE_BIN_LINK})"
+  else
+    THERMITE_BIN="$_wrapper"
+    info "installed runner CLI wrapper at ${_wrapper}"
+    info "symlink for systemd/launchd with: sudo ln -sf '${_wrapper}' '${THERMITE_BIN_LINK}'"
+  fi
+}
+
+if [ -n "$THERMITE_BIN" ]; then
+  :
+elif [ -f "${THERMITE_RUNNER_APP_DIR}/packages/cli/src/bin.ts" ]; then
+  install_runner_wrapper
+else
+  info "installing thin runner bundle to ${THERMITE_RUNNER_APP_DIR}"
+  install_thin_runner_bundle
+  install_runner_wrapper
+fi
+
+# Step 3: Enroll runner with thermite join (NKey generated locally; private seed never leaves host).
+export THERMITE_RUNNER_WALL="$WALL_MODE"
+export THERMITE_RUNNER_CONFIG_DIR="$CONFIG_DIR"
+
+set -- join "$CONTROL_URL" --token "$JOIN_TOKEN" --wall "$WALL_MODE" --config-dir "$CONFIG_DIR"
+if [ -n "$RUNNER_NAME" ]; then
+  set -- "$@" --name "$RUNNER_NAME"
+fi
+
+info "enrolling runner via ${THERMITE_BIN} join"
+"$THERMITE_BIN" "$@"
+
+# Step 4: Service status & activation summary.
+if [ ! -x "$THERMITE_BIN_LINK" ] && [ -x "${THERMITE_RUNNER_APP_DIR}/bin/thermite" ]; then
+  info "before enabling service, link CLI globally: sudo ln -sf '${THERMITE_RUNNER_APP_DIR}/bin/thermite' '${THERMITE_BIN_LINK}'"
+fi
+if [ "$SERVICE_KIND" = "systemd" ]; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files thermite-runner.service >/dev/null 2>&1; then
+    info "systemd service status:"
+    systemctl --no-pager status thermite-runner.service || true
+  else
+    info "generated systemd unit at ${CONFIG_DIR}/service/thermite-runner.service"
+    info "activate with: sudo cp ${CONFIG_DIR}/service/thermite-runner.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now thermite-runner.service"
+  fi
+else
+  if command -v launchctl >/dev/null 2>&1; then
+    info "generated launchd plist at ${CONFIG_DIR}/service/com.usethermite.runner.plist"
+    info "activate with: sudo cp ${CONFIG_DIR}/service/com.usethermite.runner.plist /Library/LaunchDaemons/ && sudo launchctl load -w /Library/LaunchDaemons/com.usethermite.runner.plist"
+    launchctl list com.usethermite.runner 2>/dev/null || true
+  fi
+fi

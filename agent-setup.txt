@@ -1,0 +1,93 @@
+Thermite v1 — Agent Setup Instructions
+======================================
+
+Follow these steps in order. Stop and report the exact output if any check fails.
+
+1. Preflight & Install Control (Linux with systemd, x86_64 or arm64)
+--------------------------------------------------------------------
+Preview first without modifying the machine:
+
+  curl -fsSL https://usethermite.com/setup.sh | bash -s -- --dry-run
+
+Run the install (3-service Compose stack: control, nats, db; zero host socket mounts):
+
+  curl -fsSL https://usethermite.com/setup.sh | sudo bash
+
+Optional flags:
+  --port <port>          Loopback port (default: 8800)
+  --engine docker|podman Select container runtime explicitly
+  --no-runner            Skip installing the local host runner unit
+  [version]              Pin a release tag (e.g. v1.0.0)
+
+Source-checkout alternative (macOS or Linux development):
+  npm ci
+  npm run build:ui
+  docker compose -f deploy/compose.dev.yaml up -d
+  THERMITE_DATABASE_URL=postgres://thermite:thermite-dev@127.0.0.1:5432/thermite \
+    THERMITE_NO_AUTH_LOOPBACK=1 npm run control
+
+2. Verify Control Health
+------------------------
+Confirm Control is responding on loopback:
+
+  curl -fsS http://127.0.0.1:8800/v1/health
+  thermite status
+
+Expected JSON includes `"ok": true`, `"version"`, `"natsUrl"`, and `"wsFallbackUrl"`.
+
+Remote access (choose one):
+  - SSH tunnel:      ssh -N -L 8800:127.0.0.1:8800 <user>@<host>
+  - Tailscale HTTPS: sudo tailscale serve --bg 8800
+
+3. Complete Onboarding & Mint a Join Token
+------------------------------------------
+Open http://127.0.0.1:8800 in a browser (or use the REST API):
+  - Step 1: Create the owner account (POST /v1/auth/bootstrap).
+  - Step 2: Connect a model provider in Setup > Providers (or skip for judge-only runs).
+  - Step 3: Mint a runner join token (UI: Compute > Add machine, or CLI):
+
+  thermite machine token --label local-runner --json
+
+4. Join a Runner (Linux systemd or macOS launchd)
+-------------------------------------------------
+On any Linux or Apple Silicon macOS machine with Node.js >= 22.19:
+
+  curl -fsSL https://usethermite.com/join.sh | sh -s -- http://127.0.0.1:8800 --token <join-token>
+
+Or with the CLI directly:
+
+  thermite join http://127.0.0.1:8800 --token <join-token> --name local-runner
+
+`join.sh` runs non-destructive preflight (POST /v1/machines/preflight) before consuming
+the token, generates an Ed25519 NATS NKey locally (0600), and configures the OS service:
+  - Linux: systemd unit thermite-runner.service
+  - macOS: launchd plist com.usethermite.runner.plist
+
+Verify the machine appears as Ready:
+
+  thermite machines list --json
+
+5. Launch the Bundled matmul-cpu Sample Campaign
+------------------------------------------------
+Start the 60-second bundled sample from Step 3 of the onboarding UI, or via CLI/API:
+
+  curl -fsS http://127.0.0.1:8800/v1/samples/matmul-cpu \
+    -H "Authorization: Bearer <owner-token>" > matmul-sample.json
+
+  thermite init --mode hill_climb --name matmul-cpu
+  thermite run thermite.yaml --dry-run
+  thermite run thermite.yaml
+
+Inspect progress and fetch the champion bundle:
+
+  thermite status
+  thermite runs list
+  thermite pull <runId> --out champion.bundle
+
+6. Day-2 Host Operations
+------------------------
+  thermite backup                     # Atomic 0600 PostgreSQL dump in /var/lib/thermite/backups/
+  thermite restore <backup.sql.gz>    # Restore PostgreSQL with ON_ERROR_STOP=1
+  thermite update <version>           # Pre-update backup + pull + health check + auto-rollback
+  thermite logs control               # Tail Control logs
+  thermite uninstall                  # Stop services and remove units (--purge deletes data)

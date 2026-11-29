@@ -205,6 +205,17 @@ test("joinMachine writes 0o600 Ed25519 NKey (seed never sent), config, and syste
     assert.match(macSvc.content, /a&amp;b/);
     assert.match(macSvc.content, /val&quot;1/);
 
+    // Default darwin launchd plist uses absolute /usr/local/bin/thermite path (#341)
+    const macDefault = await writeServiceFile({
+      platform: "darwin",
+      outDir: join(dir, "mac-svc-default"),
+      configDir: "/var/lib/thermite/runner",
+    });
+    assert.match(
+      macDefault.content,
+      /<key>ProgramArguments<\/key><array>\n\s*<string>\/usr\/local\/bin\/thermite<\/string>\n\s*<string>runner<\/string>/,
+    );
+
     assert.throws(
       () => renderSystemdUnit({ execStart: "/bin/true\nEvil=1", configDir: "/tmp" }),
       /newlines/,

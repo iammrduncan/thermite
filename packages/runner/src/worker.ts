@@ -151,6 +151,15 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     let alloc: Awaited<ReturnType<typeof allocDevices>> | null = null;
     let zone: P.Zone | null = null;
     try {
+      if (job.kind === "self_test") {
+        const proof = await runActiveWallSelfTest(wall, opts.selfTestTargets);
+        await opts.onWallChecked?.(proof);
+        const nonce = job.env?.THERMITE_SELF_TEST_NONCE?.trim() ?? "";
+        const artifactsDigest = nonce ? sha256(`${proof.proofDigest}:${nonce}`) : proof.proofDigest;
+        const outcome: M.JobOutcome = proof.passed ? "ok" : "invalid";
+        const err = proof.passed ? {} : { errorHash: sha256(proof.detail), error: proof.detail };
+        return { jobId, runId, machineId, outcome, ...err, artifactsDigest, finishedAt: now() };
+      }
       await mkdir(workspaceDir, { recursive: true });
       await mkdir(scratchDir, { recursive: true });
       let sha = commitRef;

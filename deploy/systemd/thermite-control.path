@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Thermite Control host action requests
+Documentation=https://usethermite.com
+
+[Path]
+PathExistsGlob=/var/lib/thermite/control/requests/*.json
+Unit=thermite-control.service
+
+[Install]
+WantedBy=multi-user.target

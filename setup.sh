@@ -1,0 +1,698 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="${THERMITE_VERSION:-v1.0.0}"
+PORT="${THERMITE_PORT:-8800}"
+NATS_PORT=4222
+ENGINE="${THERMITE_ENGINE:-}"
+DRY_RUN=0
+CHECK_ONLY=0
+NO_RUNNER=0
+
+THERMITE_HOME="${THERMITE_HOME:-/opt/thermite}"
+THERMITE_DATA="${THERMITE_DATA:-/var/lib/thermite}"
+THERMITE_ETC="${THERMITE_ETC:-/etc/thermite}"
+THERMITE_SYSTEMD_DIR="${THERMITE_SYSTEMD_DIR:-/etc/systemd/system}"
+THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
+THERMITE_IMAGE_REPO="${THERMITE_IMAGE_REPO:-ghcr.io/iammrduncan/thermite}"
+THERMITE_RELEASE_BASE_URL="${THERMITE_RELEASE_BASE_URL:-https://raw.githubusercontent.com/iammrduncan/thermite}"
+THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
+THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
+
+VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
+PREFLIGHT_FAILURES=0
+DETECTED_PKG_MGR=""
+DETECTED_ENGINE=""
+NODE_STATUS="missing"
+INSTALLED_PACKAGES=()
+
+usage() {
+  cat <<'EOF'
+Thermite v1 One-Command Installer
+
+Usage:
+  curl -fsSL https://usethermite.com/setup.sh | sudo bash
+  ./setup.sh [options] [version]
+
+Options:
+  --dry-run             Run preflight checks and print planned steps without modifying the host
+  --check-only          Run non-destructive preflight checks and exit
+  --port <port>         Loopback HTTP port for Control UI/API/MCP (default: 8800)
+  --engine <engine>     Container engine: docker or podman (default: auto-detect)
+  --no-runner           Do not install or configure the local host runner service
+  -h, --help            Show this help message
+
+Positional arguments:
+  [version]             Release tag to install (default: v1.0.0)
+EOF
+}
+
+log_ok()   { printf '  [ok]   %s\n' "$*"; }
+log_warn() { printf '  [warn] %s\n' "$*"; }
+log_fail() { printf '  [fail] %s\n' "$*" >&2; PREFLIGHT_FAILURES=$((PREFLIGHT_FAILURES + 1)); }
+die()      { printf 'setup.sh: error: %s\n' "$*" >&2; exit 1; }
+
+parse_args() {
+  local positional_set=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --check-only)
+        CHECK_ONLY=1
+        shift
+        ;;
+      --no-runner)
+        NO_RUNNER=1
+        shift
+        ;;
+      --port)
+        [[ $# -ge 2 ]] || die "--port requires a value."
+        PORT="$2"
+        shift 2
+        ;;
+      --port=*)
+        PORT="${1#*=}"
+        shift
+        ;;
+      --engine)
+        [[ $# -ge 2 ]] || die "--engine requires a value (docker or podman)."
+        ENGINE="$2"
+        shift 2
+        ;;
+      --engine=*)
+        ENGINE="${1#*=}"
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        die "Unknown option: $1 (try --help)"
+        ;;
+      *)
+        if [[ "$positional_set" -eq 1 ]]; then
+          die "Unexpected positional argument: $1"
+        fi
+        VERSION="$1"
+        positional_set=1
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ! "$PORT" =~ ^[0-9]+$ ]] || [[ "$PORT" -lt 1 || "$PORT" -gt 65535 ]]; then
+    die "Invalid --port '${PORT}': must be an integer between 1 and 65535."
+  fi
+
+  if [[ -n "$ENGINE" && "$ENGINE" != "docker" && "$ENGINE" != "podman" ]]; then
+    die "Invalid --engine '${ENGINE}': expected 'docker' or 'podman'."
+  fi
+
+  if [[ ! "$VERSION" =~ $VERSION_RE ]]; then
+    die "Invalid version '${VERSION}': expected semver (e.g. v1.0.0)."
+  fi
+}
+
+check_node_ge_22_19() {
+  command -v node >/dev/null 2>&1 || return 1
+  local ver clean maj rest min
+  ver="$(node -v 2>/dev/null || true)"
+  clean="${ver#v}"
+  maj="${clean%%.*}"
+  rest="${clean#*.}"
+  min="${rest%%.*}"
+  [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] || return 1
+  if [[ "$maj" -gt 22 ]] || [[ "$maj" -eq 22 && "$min" -ge 19 ]]; then
+    return 0
+  fi
+  return 1
+}
+
+check_port_free() {
+  local port="$1"
+  local in_use=0
+  if command -v ss >/dev/null 2>&1; then
+    if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -qE "(^|:)${port}$"; then
+      in_use=1
+    fi
+  elif command -v netstat >/dev/null 2>&1; then
+    if netstat -ltn 2>/dev/null | awk '{print $4}' | grep -qE "(^|:)${port}$"; then
+      in_use=1
+    fi
+  fi
+
+  if [[ "$in_use" -eq 1 ]]; then
+    if [[ -f "${THERMITE_HOME}/compose.yaml" ]]; then
+      log_warn "port ${port} is already listening (existing Thermite install detected at ${THERMITE_HOME})"
+    else
+      log_fail "port ${port} is already in use; free it or pass --port <other>"
+    fi
+  else
+    log_ok "port ${port} is available"
+  fi
+}
+
+detect_pkg_manager() {
+  local mgr
+  for mgr in apt-get dnf zypper pacman; do
+    if command -v "$mgr" >/dev/null 2>&1; then
+      DETECTED_PKG_MGR="$mgr"
+      return 0
+    fi
+  done
+  DETECTED_PKG_MGR=""
+}
+
+run_preflight() {
+  printf 'Running non-destructive preflight checks...\n'
+
+  # 1. OS & architecture
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  if [[ "$os" == "Linux" ]]; then
+    log_ok "OS: Linux"
+  else
+    log_fail "OS '${os}' is not Linux (for macOS runners use join.sh; for local dev run from a checkout)"
+  fi
+
+  case "$arch" in
+    x86_64|aarch64|arm64)
+      log_ok "arch: ${arch}"
+      ;;
+    *)
+      log_fail "unsupported architecture '${arch}' (expected x86_64 or aarch64)"
+      ;;
+  esac
+
+  # 2. systemd (with WSL2 hint)
+  if [[ -d /run/systemd/system ]]; then
+    log_ok "systemd: active"
+  else
+    if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+      log_fail "systemd is not running (WSL2 detected: add '[boot]' and 'systemd=true' to /etc/wsl.conf, then run 'wsl --shutdown')"
+    else
+      log_fail "systemd is not running as PID 1 (/run/systemd/system missing)"
+    fi
+  fi
+
+  # 3. Distro package manager
+  detect_pkg_manager
+  if [[ -n "$DETECTED_PKG_MGR" ]]; then
+    log_ok "package manager: ${DETECTED_PKG_MGR}"
+  else
+    log_warn "no supported distro package manager found (apt-get/dnf/zypper/pacman); container engine must already be installed"
+  fi
+
+  # 4. Reject snap-Docker cleanly
+  local snap_docker=0
+  if [[ -x /snap/bin/docker ]]; then
+    snap_docker=1
+  elif command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
+    snap_docker=1
+  fi
+  if [[ "$snap_docker" -eq 1 ]]; then
+    log_fail "snap-installed Docker detected (/snap/bin/docker); remove it ('sudo snap remove docker') and install Podman or Docker CE instead"
+  else
+    log_ok "snap-Docker: not present"
+  fi
+
+  # 5. Container engine probe
+  if [[ -n "$ENGINE" ]]; then
+    DETECTED_ENGINE="$ENGINE"
+    log_ok "container engine requested: ${DETECTED_ENGINE}"
+  elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    DETECTED_ENGINE="docker"
+    log_ok "container engine: reusing running docker + compose"
+  elif command -v podman >/dev/null 2>&1 && (podman compose version >/dev/null 2>&1 || command -v podman-compose >/dev/null 2>&1); then
+    DETECTED_ENGINE="podman"
+    log_ok "container engine: reusing podman + compose"
+  else
+    DETECTED_ENGINE="podman"
+    if [[ -n "$DETECTED_PKG_MGR" ]]; then
+      log_ok "container engine: will install podman + compose via ${DETECTED_PKG_MGR}"
+    else
+      log_fail "no container engine (docker/podman + compose) found and no supported package manager available"
+    fi
+  fi
+
+  # 6. Host Node.js >= 22.19 (for native host CLI and thermite-runner.service)
+  if check_node_ge_22_19; then
+    NODE_STATUS="$(node -v)"
+    log_ok "Node.js: ${NODE_STATUS} (>= 22.19)"
+  elif command -v node >/dev/null 2>&1; then
+    NODE_STATUS="$(node -v) (will upgrade to >= 22.19)"
+    log_warn "Node.js: $(node -v) (< 22.19; host CLI/runner requires Node >= 22.19)"
+  else
+    NODE_STATUS="missing (will install Node >= 22.19)"
+    log_ok "Node.js: not present yet (will install >= 22.19 for host CLI and runner)"
+  fi
+
+  # 7. Ports (Control HTTP + NATS)
+  check_port_free "$PORT"
+  check_port_free "$NATS_PORT"
+
+  # 8. Free disk >= 3 GB on /var/lib (or / fallback)
+  local check_dir="/var/lib"
+  [[ -d "$check_dir" ]] || check_dir="/"
+  local avail_kb avail_gb
+  avail_kb="$(df -Pk "$check_dir" | awk 'NR==2 {print $4}')"
+  avail_gb="$((avail_kb / 1048576))"
+  if [[ "$avail_kb" -ge 3145728 ]]; then
+    log_ok "disk free on ${check_dir}: ${avail_gb} GB (>= 3 GB required)"
+  else
+    log_fail "disk free on ${check_dir}: ${avail_gb} GB (< 3 GB required)"
+  fi
+
+  # 9. RAM warning if < 1 GB
+  if [[ -r /proc/meminfo ]]; then
+    local mem_kb mem_mb
+    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+    mem_mb="$((mem_kb / 1024))"
+    if [[ "$mem_kb" -lt 1048576 ]]; then
+      log_warn "memory: ${mem_mb} MB (< 1024 MB recommended for Control + Postgres + NATS)"
+    else
+      log_ok "memory: ${mem_mb} MB"
+    fi
+  fi
+}
+
+print_dry_run_plan() {
+  local image="${THERMITE_IMAGE_REPO}:${VERSION}"
+  local runner_plan="thermite-runner.service"
+  if [[ "$NO_RUNNER" -eq 1 ]]; then
+    runner_plan="disabled (--no-runner)"
+  fi
+  cat <<EOF
+
+Dry-run plan (no files or services modified):
+  Version:         ${VERSION}
+  Control image:   ${image}
+  Container stack: ${DETECTED_ENGINE} compose (3 services: control, nats, db; zero host socket mounts)
+  Host Node.js:    ${NODE_STATUS}
+  Host CLI bundle: ${THERMITE_HOME}/app (powers thermite join/runner/init/run/pull)
+  Control bind:    http://127.0.0.1:${PORT}
+  NATS bind:       127.0.0.1:${NATS_PORT} (bootstrapped with NKey SYS/THERMITE auth before NATS start)
+  Install dir:     ${THERMITE_HOME}/{compose.yaml,nats.conf,.env,thermite,app}
+  CLI symlink:     ${THERMITE_BIN_LINK} -> ${THERMITE_HOME}/thermite
+  Secrets & env:   ${THERMITE_ETC}/{secret.key (0400),thermite.env,packages}
+  Data dir:        ${THERMITE_DATA}/{data,nats (0755),backups (0700),control/{requests (0770),processed (root:root 0700),receipts (root:root 0700)}}
+  Systemd units:   thermite.service, thermite-control.path, thermite-control.service
+  Local runner:    ${runner_plan}
+EOF
+}
+
+record_packages() {
+  local pkg_file="${THERMITE_ETC}/packages"
+  mkdir -p -- "$THERMITE_ETC"
+  touch "$pkg_file"
+  local pkg
+  for pkg in "$@"; do
+    if ! grep -qxF "$pkg" "$pkg_file" 2>/dev/null; then
+      printf '%s\n' "$pkg" >> "$pkg_file"
+    fi
+  done
+  chmod 0644 "$pkg_file"
+}
+
+ensure_engine() {
+  if [[ "$DETECTED_ENGINE" == "docker" ]]; then
+    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+      return 0
+    fi
+    die "Docker with Compose v2 not found. Install Docker CE first or omit --engine docker to install Podman."
+  fi
+
+  if command -v podman >/dev/null 2>&1 && (podman compose version >/dev/null 2>&1 || command -v podman-compose >/dev/null 2>&1); then
+    return 0
+  fi
+
+  [[ -n "$DETECTED_PKG_MGR" ]] || die "Cannot install podman: no supported package manager detected."
+  printf 'Installing podman and compose via %s...\n' "$DETECTED_PKG_MGR"
+
+  case "$DETECTED_PKG_MGR" in
+    apt-get)
+      INSTALLED_PACKAGES=(podman podman-compose openssl curl tar)
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${INSTALLED_PACKAGES[@]}"
+      ;;
+    dnf)
+      INSTALLED_PACKAGES=(podman podman-compose openssl curl tar)
+      dnf install -y -q "${INSTALLED_PACKAGES[@]}"
+      ;;
+    zypper)
+      INSTALLED_PACKAGES=(podman podman-compose openssl curl tar)
+      zypper --non-interactive install "${INSTALLED_PACKAGES[@]}"
+      ;;
+    pacman)
+      INSTALLED_PACKAGES=(podman podman-compose openssl curl tar)
+      pacman -Sy --noconfirm --needed "${INSTALLED_PACKAGES[@]}"
+      ;;
+    *)
+      die "Unsupported package manager: ${DETECTED_PKG_MGR}"
+      ;;
+  esac
+
+  record_packages "${INSTALLED_PACKAGES[@]}"
+}
+
+ensure_node() {
+  if check_node_ge_22_19; then
+    return 0
+  fi
+
+  if [[ -n "$DETECTED_PKG_MGR" ]]; then
+    printf 'Installing Node.js via %s...\n' "$DETECTED_PKG_MGR"
+    case "$DETECTED_PKG_MGR" in
+      apt-get)
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm || true
+        record_packages nodejs npm
+        ;;
+      dnf)
+        dnf install -y -q nodejs npm || true
+        record_packages nodejs npm
+        ;;
+      zypper)
+        zypper --non-interactive install nodejs22 npm22 || zypper --non-interactive install nodejs npm || true
+        record_packages nodejs npm
+        ;;
+      pacman)
+        pacman -Sy --noconfirm --needed nodejs npm || true
+        record_packages nodejs npm
+        ;;
+    esac
+  fi
+
+  if ! check_node_ge_22_19; then
+    local found="none"
+    command -v node >/dev/null 2>&1 && found="$(node -v 2>/dev/null || printf 'unknown')"
+    die "Node.js >= 22.19 is required for host CLI and runner (found: ${found}). Install Node.js 22 LTS and re-run setup.sh."
+  fi
+}
+
+install_asset() {
+  local rel_path="$1"
+  local dest="$2"
+  local mode="$3"
+  local script_dir=""
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    script_dir="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+
+  mkdir -p -- "$(dirname -- "$dest")"
+  if [[ -n "$THERMITE_SOURCE_DIR" && -f "${THERMITE_SOURCE_DIR}/${rel_path}" ]]; then
+    install -m "$mode" "${THERMITE_SOURCE_DIR}/${rel_path}" "$dest"
+  elif [[ -n "$script_dir" && -f "${script_dir}/${rel_path}" ]]; then
+    install -m "$mode" "${script_dir}/${rel_path}" "$dest"
+  else
+    local tmp url
+    url="${THERMITE_RELEASE_BASE_URL}/${VERSION}/${rel_path}"
+    tmp="$(umask 077 && mktemp "${dest}.XXXXXX")"
+    if ! curl -fsSL "$url" -o "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f -- "$tmp" "$dest"; then
+      rm -f -- "$tmp"
+      die "Failed to fetch ${rel_path} from ${url}"
+    fi
+  fi
+}
+
+install_app_bundle() {
+  local app_dir="${THERMITE_HOME}/app"
+  local src_dir=""
+  local script_dir=""
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    script_dir="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+
+  if [[ -n "$THERMITE_SOURCE_DIR" && -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]]; then
+    src_dir="$THERMITE_SOURCE_DIR"
+  elif [[ -n "$script_dir" && -f "${script_dir}/packages/cli/src/bin.ts" ]]; then
+    src_dir="$script_dir"
+  fi
+
+  local stage_dir tmp_tar=""
+  stage_dir="$(mktemp -d "${THERMITE_HOME}/.app-stage.XXXXXX")"
+  cleanup_stage() {
+    rm -rf -- "$stage_dir"
+    [[ -n "$tmp_tar" ]] && rm -f -- "$tmp_tar"
+  }
+
+  if [[ -n "$src_dir" ]]; then
+    mkdir -p -- "${stage_dir}/packages"
+    cp -- "${src_dir}/package.json" "${src_dir}/package-lock.json" "${src_dir}/tsconfig.base.json" "${src_dir}/tsconfig.json" "${stage_dir}/"
+    local pkg
+    for pkg in core runner cli; do
+      cp -R -- "${src_dir}/packages/${pkg}" "${stage_dir}/packages/${pkg}"
+    done
+    if [[ -d "${src_dir}/node_modules" ]]; then
+      cp -a -- "${src_dir}/node_modules" "${stage_dir}/node_modules"
+    else
+      if ! (cd "$stage_dir" && npm ci --omit=dev >/dev/null 2>&1); then
+        cleanup_stage
+        die "Failed to install runtime dependencies for ${app_dir}"
+      fi
+    fi
+  else
+    local tarball_url="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
+    tmp_tar="$(umask 077 && mktemp "${THERMITE_HOME}/.thermite-src-tar.XXXXXX")"
+    if ! curl -fsSL "$tarball_url" -o "$tmp_tar" \
+      || ! tar -xzf "$tmp_tar" --strip-components=1 -C "$stage_dir"; then
+      cleanup_stage
+      die "Failed to download or extract Thermite runtime bundle from ${tarball_url}"
+    fi
+    rm -f -- "$tmp_tar"
+    tmp_tar=""
+    if ! (cd "$stage_dir" && npm ci --omit=dev); then
+      cleanup_stage
+      die "Failed to install Node runtime dependencies in ${stage_dir}"
+    fi
+  fi
+
+  if [[ ! -f "${stage_dir}/packages/cli/src/bin.ts" ]]; then
+    cleanup_stage
+    die "Runtime bundle is missing packages/cli/src/bin.ts"
+  fi
+
+  rm -rf -- "$app_dir"
+  mv -f -- "$stage_dir" "$app_dir"
+  chmod -R a+rX "$app_dir"
+}
+
+setup_layout_and_secrets() {
+  if ! id -u thermite >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$THERMITE_DATA" --shell /usr/sbin/nologin thermite
+  fi
+
+  local t_uid t_gid
+  t_uid="$(id -u thermite)"
+  t_gid="$(id -g thermite)"
+
+  local p
+  for p in \
+    "$THERMITE_ETC" \
+    "$THERMITE_HOME" \
+    "$THERMITE_DATA" \
+    "${THERMITE_DATA}/nats" \
+    "${THERMITE_DATA}/nats/users.conf" \
+    "${THERMITE_DATA}/control" \
+    "${THERMITE_DATA}/control/requests" \
+    "${THERMITE_DATA}/control/processed" \
+    "${THERMITE_DATA}/control/receipts"; do
+    [[ ! -L "$p" ]] || die "Refusing symlinked path: ${p}"
+  done
+
+  mkdir -p -- \
+    "$THERMITE_ETC" \
+    "$THERMITE_HOME" \
+    "${THERMITE_DATA}/data" \
+    "${THERMITE_DATA}/nats" \
+    "${THERMITE_DATA}/backups" \
+    "${THERMITE_DATA}/control/requests" \
+    "${THERMITE_DATA}/control/processed" \
+    "${THERMITE_DATA}/control/receipts" \
+    "${THERMITE_DATA}/runner"
+
+  chown root:thermite "$THERMITE_ETC"
+  chmod 0750 "$THERMITE_ETC"
+
+  # Strict privilege separation under /var/lib/thermite:
+  # - data/nats/backups/runner belong to thermite (nats is 0755 so NATS container reads users.conf).
+  # - control/ is root:thermite 0750 so thermite cannot rename/replace child directories.
+  # - control/requests is thermite:thermite 0770 so Control can queue requests.
+  # - control/processed and control/receipts are strictly root:root 0700.
+  chown root:thermite "$THERMITE_DATA"
+  chmod 0750 "$THERMITE_DATA"
+  chown -R thermite:thermite \
+    "${THERMITE_DATA}/data" \
+    "${THERMITE_DATA}/nats" \
+    "${THERMITE_DATA}/backups" \
+    "${THERMITE_DATA}/runner"
+  chmod 0755 "${THERMITE_DATA}/nats"
+  chmod 0700 "${THERMITE_DATA}/backups" "${THERMITE_DATA}/runner"
+
+  chown root:thermite "${THERMITE_DATA}/control"
+  chmod 0750 "${THERMITE_DATA}/control"
+  chown thermite:thermite "${THERMITE_DATA}/control/requests"
+  chmod 0770 "${THERMITE_DATA}/control/requests"
+  chown root:root "${THERMITE_DATA}/control/processed" "${THERMITE_DATA}/control/receipts"
+  chmod 0700 "${THERMITE_DATA}/control/processed" "${THERMITE_DATA}/control/receipts"
+
+  # Sealed master key (0400, idempotent — never overwrite an existing key).
+  if [[ ! -f "${THERMITE_ETC}/secret.key" ]]; then
+    local key_tmp
+    key_tmp="$(umask 077 && mktemp "${THERMITE_ETC}/.secret.key.XXXXXX")"
+    (umask 077 && openssl rand -hex 32 > "$key_tmp")
+    chown thermite:thermite "$key_tmp"
+    chmod 0400 "$key_tmp"
+    mv -f -- "$key_tmp" "${THERMITE_ETC}/secret.key"
+  fi
+
+  # Non-secret host environment overrides.
+  if [[ ! -f "${THERMITE_ETC}/thermite.env" ]]; then
+    cat > "${THERMITE_ETC}/thermite.env" <<EOF
+THERMITE_ENGINE=${DETECTED_ENGINE}
+THERMITE_PORT=${PORT}
+EOF
+    chown root:thermite "${THERMITE_ETC}/thermite.env"
+    chmod 0640 "${THERMITE_ETC}/thermite.env"
+  fi
+
+  # Install Compose stack, NATS config, host CLI, and runtime app bundle.
+  install_asset "deploy/compose.yaml" "${THERMITE_HOME}/compose.yaml" 0644
+  install_asset "deploy/nats.conf" "${THERMITE_HOME}/nats.conf" 0644
+  install_asset "deploy/thermite" "${THERMITE_HOME}/thermite" 0755
+  ln -sfn "${THERMITE_HOME}/thermite" "$THERMITE_BIN_LINK"
+  install_app_bundle
+
+  # Generate /opt/thermite/.env with strong PG password (preserved across re-runs).
+  local pg_pass=""
+  if [[ -f "${THERMITE_HOME}/.env" ]]; then
+    pg_pass="$(awk -F= '$1=="THERMITE_PG_PASSWORD"{print substr($0, index($0,"=")+1)}' "${THERMITE_HOME}/.env" | tail -n 1)"
+  fi
+  if [[ -z "$pg_pass" ]]; then
+    pg_pass="$(openssl rand -hex 24)"
+  fi
+
+  local env_tmp
+  env_tmp="$(umask 077 && mktemp "${THERMITE_HOME}/.env.XXXXXX")"
+  cat > "$env_tmp" <<EOF
+THERMITE_IMAGE=${THERMITE_IMAGE_REPO}:${VERSION}
+THERMITE_PORT=${PORT}
+THERMITE_NATS_BIND=127.0.0.1:${NATS_PORT}
+THERMITE_PG_PASSWORD=${pg_pass}
+THERMITE_UID=${t_uid}
+THERMITE_GID=${t_gid}
+EOF
+  chmod 0600 "$env_tmp"
+  mv -f -- "$env_tmp" "${THERMITE_HOME}/.env"
+
+  # Install systemd units.
+  install_asset "deploy/systemd/thermite.service" "${THERMITE_SYSTEMD_DIR}/thermite.service" 0644
+  install_asset "deploy/systemd/thermite-control.path" "${THERMITE_SYSTEMD_DIR}/thermite-control.path" 0644
+  install_asset "deploy/systemd/thermite-control.service" "${THERMITE_SYSTEMD_DIR}/thermite-control.service" 0644
+  if [[ "$NO_RUNNER" -eq 0 ]]; then
+    install_asset "deploy/systemd/thermite-runner.service" "${THERMITE_SYSTEMD_DIR}/thermite-runner.service" 0644
+  fi
+}
+
+start_and_verify() {
+  systemctl daemon-reload
+  # thermite.service runs `/usr/local/bin/thermite up`, which bootstraps authenticated
+  # NATS NKeys + users.conf BEFORE starting NATS (zero unauthenticated boot window).
+  systemctl enable --now thermite.service thermite-control.path
+
+  local health_url="http://127.0.0.1:${PORT}/v1/health"
+  printf 'Waiting for Control health at %s...\n' "$health_url"
+  local i
+  for i in $(seq 1 60); do
+    if curl -fsS --max-time 3 "$health_url" >/dev/null 2>&1; then
+      log_ok "Control is healthy at ${health_url}"
+      break
+    fi
+    if [[ "$i" -eq 60 ]]; then
+      die "Control did not become healthy within 60s. Check 'thermite logs control'."
+    fi
+    sleep 1
+  done
+
+  if [[ "$NO_RUNNER" -eq 0 ]]; then
+    if [[ -f "${THERMITE_DATA}/runner/runner.json" ]]; then
+      systemctl enable --now thermite-runner.service
+      log_ok "local host runner enabled (thermite-runner.service)"
+    elif [[ -n "${THERMITE_LOCAL_JOIN_TOKEN:-}" ]]; then
+      "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" \
+        --token "$THERMITE_LOCAL_JOIN_TOKEN" \
+        --config-dir "${THERMITE_DATA}/runner" \
+        --skip-service
+      chown -R thermite:thermite "${THERMITE_DATA}/runner"
+      systemctl enable --now thermite-runner.service
+      log_ok "local host runner enrolled and started (thermite-runner.service)"
+    else
+      log_ok "thermite-runner.service installed (enroll after owner signup via Compute > Add machine)"
+    fi
+  fi
+}
+
+print_finish() {
+  cat <<EOF
+
+Thermite ${VERSION} is running.
+
+  Open locally:
+    http://127.0.0.1:${PORT}
+
+  Access over SSH tunnel:
+    ssh -N -L ${PORT}:127.0.0.1:${PORT} <you>@<host>
+
+  Expose over Tailscale (HTTPS + WSS /nats proxy):
+    sudo tailscale serve --bg ${PORT}
+
+  Useful commands:
+    thermite status
+    thermite logs control
+    thermite backup
+    thermite update <version>
+EOF
+}
+
+main() {
+  parse_args "$@"
+  run_preflight
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    print_dry_run_plan
+    exit 0
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    if [[ "$PREFLIGHT_FAILURES" -gt 0 ]]; then
+      printf '\nPreflight failed with %d issue(s).\n' "$PREFLIGHT_FAILURES" >&2
+      exit 1
+    fi
+    printf '\nPreflight passed.\n'
+    exit 0
+  fi
+
+  if [[ "$(id -u)" -ne 0 ]]; then
+    die "setup.sh must be run as root (use: sudo bash setup.sh)."
+  fi
+
+  if [[ "$PREFLIGHT_FAILURES" -gt 0 ]]; then
+    die "Preflight failed with ${PREFLIGHT_FAILURES} issue(s); no changes were made."
+  fi
+
+  ensure_engine
+  ensure_node
+  setup_layout_and_secrets
+  start_and_verify
+  print_finish
+}
+
+main "$@"

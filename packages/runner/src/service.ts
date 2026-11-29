@@ -62,7 +62,7 @@ export async function writeServiceFile(opts: WriteServiceOptions): Promise<Servi
   const plist = label.endsWith(".plist") ? label : `${label}.plist`;
   const file = darwin ? plist : (opts.unitName ?? "thermite-runner.service");
   const argv = opts.programArguments ??
-    opts.execStart?.split(/\s+/).filter(Boolean) ?? ["thermite", "runner"];
+    opts.execStart?.split(/\s+/).filter(Boolean) ?? ["/usr/local/bin/thermite", "runner"];
   const execStart =
     opts.execStart ?? opts.programArguments?.join(" ") ?? "/usr/local/bin/thermite runner";
   const logDir = opts.logDir ?? join(opts.configDir, "logs");

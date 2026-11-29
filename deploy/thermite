@@ -1,0 +1,1009 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+THERMITE_HOME="${THERMITE_HOME:-/opt/thermite}"
+THERMITE_DATA="${THERMITE_DATA:-/var/lib/thermite}"
+THERMITE_ETC="${THERMITE_ETC:-/etc/thermite}"
+THERMITE_SYSTEMD_DIR="${THERMITE_SYSTEMD_DIR:-/etc/systemd/system}"
+THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
+THERMITE_VERSION_DEFAULT="v1.0.0"
+
+COMPOSE_FILE="${THERMITE_COMPOSE_FILE:-${THERMITE_HOME}/compose.yaml}"
+ENV_FILE="${THERMITE_ENV_FILE:-${THERMITE_HOME}/.env}"
+HOST_ENV_FILE="${THERMITE_ETC}/thermite.env"
+SECRET_KEY_PATH="${THERMITE_SECRET_KEY_PATH:-${THERMITE_ETC}/secret.key}"
+
+VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
+DEFAULT_IMAGE_REPO="ghcr.io/iammrduncan/thermite"
+DEFAULT_IMAGE="${DEFAULT_IMAGE_REPO}:${THERMITE_VERSION_DEFAULT}"
+
+COMPOSE_CMD=()
+
+die() {
+  printf 'thermite: %s\n' "$*" >&2
+  exit 1
+}
+
+info() {
+  printf 'thermite: %s\n' "$*"
+}
+
+env_get() {
+  local file="$1"
+  local key="$2"
+  [[ -f "$file" ]] || return 0
+  awk -v k="$key" '
+    BEGIN { FS="=" }
+    $0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/ { next }
+    {
+      lhs = $1
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+      if (lhs == k) {
+        idx = index($0, "=")
+        val = substr($0, idx + 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+            (substr(val, 1, 1) == "'"'"'" && substr(val, length(val), 1) == "'"'"'")) {
+          val = substr(val, 2, length(val) - 2)
+        }
+        found = val
+      }
+    }
+    END { if (found != "") print found }
+  ' "$file"
+}
+
+env_set_atomic() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  local dir tmp
+  dir="$(dirname -- "$file")"
+  mkdir -p -- "$dir"
+  tmp="$(umask 077 && mktemp "${dir}/.env.XXXXXX")"
+  if [[ -f "$file" ]]; then
+    THERMITE_ENV_KEY="$key" THERMITE_ENV_VAL="$value" awk '
+      BEGIN {
+        k = ENVIRON["THERMITE_ENV_KEY"]
+        v = ENVIRON["THERMITE_ENV_VAL"]
+        updated = 0
+      }
+      {
+        line = $0
+        if (line ~ /^[[:space:]]*#/ || line ~ /^[[:space:]]*$/) {
+          print line
+          next
+        }
+        idx = index(line, "=")
+        if (idx > 0) {
+          lhs = substr(line, 1, idx - 1)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+          if (lhs == k) {
+            if (!updated) {
+              print k "=" v
+              updated = 1
+            }
+            next
+          }
+        }
+        print line
+      }
+      END {
+        if (!updated) {
+          print k "=" v
+        }
+      }
+    ' "$file" > "$tmp"
+  else
+    printf '%s=%s\n' "$key" "$value" > "$tmp"
+  fi
+  chmod 0600 "$tmp"
+  mv -f -- "$tmp" "$file"
+}
+
+resolve_health_url() {
+  if [[ -n "${THERMITE_HEALTH_URL:-}" ]]; then
+    printf '%s\n' "$THERMITE_HEALTH_URL"
+    return 0
+  fi
+  local port
+  port="${THERMITE_PORT:-$(env_get "$ENV_FILE" THERMITE_PORT)}"
+  if [[ -z "$port" ]]; then
+    port="$(env_get "$HOST_ENV_FILE" THERMITE_PORT)"
+  fi
+  port="${port:-8800}"
+  printf 'http://127.0.0.1:%s/v1/health\n' "$port"
+}
+
+detect_compose() {
+  if [[ -n "${THERMITE_COMPOSE_BIN:-}" ]]; then
+    if [[ -x "$THERMITE_COMPOSE_BIN" ]]; then
+      case "$(basename -- "$THERMITE_COMPOSE_BIN")" in
+        *-compose) COMPOSE_CMD=("$THERMITE_COMPOSE_BIN") ;;
+        *) COMPOSE_CMD=("$THERMITE_COMPOSE_BIN" "compose") ;;
+      esac
+      return 0
+    fi
+    read -r -a COMPOSE_CMD <<< "$THERMITE_COMPOSE_BIN"
+    if [[ ${#COMPOSE_CMD[@]} -eq 0 ]]; then
+      die "THERMITE_COMPOSE_BIN is empty."
+    fi
+    if [[ ${#COMPOSE_CMD[@]} -eq 1 ]]; then
+      case "$(basename -- "${COMPOSE_CMD[0]}")" in
+        *-compose) ;;
+        *) COMPOSE_CMD+=("compose") ;;
+      esac
+    fi
+    command -v "${COMPOSE_CMD[0]}" >/dev/null 2>&1 || die "Configured compose binary not found: ${COMPOSE_CMD[0]}"
+    return 0
+  fi
+
+  local preferred
+  preferred="${THERMITE_ENGINE:-$(env_get "$HOST_ENV_FILE" THERMITE_ENGINE)}"
+
+  if [[ "$preferred" == "podman" ]]; then
+    if command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
+      COMPOSE_CMD=("podman" "compose")
+      return 0
+    fi
+    if command -v podman-compose >/dev/null 2>&1; then
+      COMPOSE_CMD=("podman-compose")
+      return 0
+    fi
+  fi
+
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD=("docker" "compose")
+    return 0
+  fi
+  if command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
+    COMPOSE_CMD=("podman" "compose")
+    return 0
+  fi
+  if command -v podman-compose >/dev/null 2>&1; then
+    COMPOSE_CMD=("podman-compose")
+    return 0
+  fi
+  if command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_CMD=("docker-compose")
+    return 0
+  fi
+
+  die "No container Compose tool found (install docker compose or podman compose)."
+}
+
+run_compose() {
+  detect_compose
+  [[ -f "$COMPOSE_FILE" ]] || die "Compose file not found: ${COMPOSE_FILE}"
+  local args=(-f "$COMPOSE_FILE")
+  if [[ -f "$ENV_FILE" ]]; then
+    args+=(--env-file "$ENV_FILE")
+  fi
+  "${COMPOSE_CMD[@]}" "${args[@]}" "$@"
+}
+
+is_nats_auth_config_valid() {
+  local users_conf="$1"
+  [[ ! -L "$users_conf" && -f "$users_conf" && -s "$users_conf" ]] || return 1
+  grep -qE '^[[:space:]]*system_account:[[:space:]]*SYS([[:space:]]|$)' "$users_conf" || return 1
+  grep -qE '^[[:space:]]*accounts[[:space:]]*\{' "$users_conf" || return 1
+  return 0
+}
+
+ensure_nats_auth_config() {
+  local nats_dir="${THERMITE_DATA}/nats"
+  local users_conf="${nats_dir}/users.conf"
+
+  [[ ! -L "$THERMITE_DATA" ]] || die "Refusing symlinked data directory: ${THERMITE_DATA}"
+  [[ ! -L "$nats_dir" ]] || die "Refusing symlinked NATS directory: ${nats_dir}"
+  [[ ! -L "$users_conf" ]] || die "Refusing symlinked NATS users config: ${users_conf}"
+
+  mkdir -p -- "$nats_dir" || return 1
+  chmod 0755 "$nats_dir" || return 1
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
+    chown thermite:thermite "$nats_dir" || return 1
+  fi
+
+  if is_nats_auth_config_valid "$users_conf"; then
+    chmod 0644 "$users_conf" 2>/dev/null || true
+    return 0
+  fi
+
+  info "bootstrapping authenticated NATS NKey config at ${users_conf}"
+  if [[ -n "${THERMITE_INIT_NATS_CMD:-}" ]]; then
+    [[ -x "$THERMITE_INIT_NATS_CMD" ]] || die "THERMITE_INIT_NATS_CMD is not executable: ${THERMITE_INIT_NATS_CMD}"
+    "$THERMITE_INIT_NATS_CMD" "$users_conf" || return 1
+  else
+    run_compose run --rm --no-deps control \
+      node --experimental-strip-types --disable-warning=ExperimentalWarning \
+      packages/control/src/bin.ts --init-nats-config || return 1
+  fi
+
+  if ! is_nats_auth_config_valid "$users_conf"; then
+    die "NATS auth bootstrap failed: ${users_conf} is missing authenticated SYS/THERMITE accounts."
+  fi
+  chmod 0644 "$users_conf" 2>/dev/null || true
+}
+
+validate_health_env() {
+  local timeout="${THERMITE_HEALTH_TIMEOUT:-60}"
+  local interval="${THERMITE_HEALTH_INTERVAL:-1}"
+  local max_retries="${THERMITE_HEALTH_RETRIES:-0}"
+
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "Invalid THERMITE_HEALTH_TIMEOUT '${timeout}': expected non-negative integer."
+  [[ "$max_retries" =~ ^[0-9]+$ ]] || die "Invalid THERMITE_HEALTH_RETRIES '${max_retries}': expected non-negative integer."
+  [[ "$interval" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "Invalid THERMITE_HEALTH_INTERVAL '${interval}': expected non-negative number."
+}
+
+wait_for_health() {
+  local url="$1"
+  validate_health_env
+  local timeout="${THERMITE_HEALTH_TIMEOUT:-60}"
+  local interval="${THERMITE_HEALTH_INTERVAL:-1}"
+  local max_retries="${THERMITE_HEALTH_RETRIES:-0}"
+
+  local deadline=$((SECONDS + timeout))
+  local attempts=0
+
+  while true; do
+    attempts=$((attempts + 1))
+    if curl -fsS --max-time 3 "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ "$max_retries" -gt 0 && "$attempts" -ge "$max_retries" ]]; then
+      return 1
+    fi
+    if [[ "$SECONDS" -ge "$deadline" ]]; then
+      return 1
+    fi
+    sleep "$interval"
+  done
+}
+
+cmd_up() {
+  ensure_nats_auth_config
+  run_compose up -d "$@"
+}
+
+cmd_down() {
+  run_compose down "$@"
+}
+
+cmd_logs() {
+  run_compose logs "$@"
+}
+
+cmd_status() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      -h|--help)
+        printf 'Usage: thermite status [--json] [--url <url>] [--token <token>]\n'
+        return 0
+        ;;
+      --json|--url|--url=*|--token|--token=*)
+        cmd_passthrough status "$@"
+        return $?
+        ;;
+    esac
+  done
+
+  if [[ $# -gt 0 ]]; then
+    cmd_passthrough status "$@"
+    return $?
+  fi
+
+  local health_url
+  health_url="$(resolve_health_url)"
+  run_compose ps
+  printf '\n'
+  if curl -fsS --max-time 3 "$health_url" >/dev/null 2>&1; then
+    info "control health: ok (${health_url})"
+  else
+    info "control health: unreachable (${health_url})"
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files thermite-runner.service >/dev/null 2>&1; then
+    local runner_state
+    runner_state="$(systemctl is-active thermite-runner.service 2>/dev/null || true)"
+    info "local runner: ${runner_state:-inactive}"
+  fi
+}
+
+cmd_backup() {
+  local out_path=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        printf 'Usage: thermite backup [--out <file.sql|file.sql.gz>] [file.sql|file.sql.gz]\n'
+        return 0
+        ;;
+      --out)
+        [[ $# -ge 2 ]] || die "--out requires a file path."
+        out_path="$2"
+        shift 2
+        ;;
+      --out=*)
+        out_path="${1#*=}"
+        [[ -n "$out_path" ]] || die "--out requires a non-empty file path."
+        shift
+        ;;
+      --)
+        shift
+        if [[ $# -gt 0 ]]; then
+          [[ -z "$out_path" ]] || die "Unexpected extra backup path: $1"
+          out_path="$1"
+          shift
+        fi
+        [[ $# -eq 0 ]] || die "Unexpected argument for backup: $1"
+        ;;
+      -*)
+        die "Unknown flag for backup: $1"
+        ;;
+      *)
+        [[ -z "$out_path" ]] || die "Unexpected extra backup path: $1"
+        out_path="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$out_path" ]]; then
+    local backups_dir="${THERMITE_DATA}/backups"
+    mkdir -p -- "$backups_dir" || return 1
+    chmod 0700 "$backups_dir" || return 1
+    out_path="${backups_dir}/thermite-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+  fi
+
+  local out_dir tmp rc=0
+  out_dir="$(dirname -- "$out_path")"
+  mkdir -p -- "$out_dir" || return 1
+  tmp="$(umask 077 && mktemp "${out_dir}/.thermite-backup.XXXXXX")" || return 1
+
+  if [[ "$out_path" == *.gz ]]; then
+    run_compose exec -T db pg_dump -U thermite -d thermite | gzip -c > "$tmp" || rc=$?
+  else
+    run_compose exec -T db pg_dump -U thermite -d thermite > "$tmp" || rc=$?
+  fi
+
+  if [[ "$rc" -ne 0 ]]; then
+    rm -f -- "$tmp"
+    return "$rc"
+  fi
+
+  chmod 0600 "$tmp" || { rm -f -- "$tmp"; return 1; }
+  mv -f -- "$tmp" "$out_path" || { rm -f -- "$tmp"; return 1; }
+  printf '%s\n' "$out_path"
+}
+
+cmd_restore() {
+  local in_path=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        printf 'Usage: thermite restore [--in <backup.sql|backup.sql.gz>] <backup.sql|backup.sql.gz>\n'
+        return 0
+        ;;
+      --in)
+        [[ $# -ge 2 ]] || die "--in requires a backup file path."
+        in_path="$2"
+        shift 2
+        ;;
+      --in=*)
+        in_path="${1#*=}"
+        [[ -n "$in_path" ]] || die "--in requires a non-empty backup file path."
+        shift
+        ;;
+      --)
+        shift
+        if [[ $# -gt 0 ]]; then
+          [[ -z "$in_path" ]] || die "Unexpected extra restore path: $1"
+          in_path="$1"
+          shift
+        fi
+        [[ $# -eq 0 ]] || die "Unexpected argument for restore: $1"
+        ;;
+      -*)
+        die "Unknown flag for restore: $1"
+        ;;
+      *)
+        [[ -z "$in_path" ]] || die "Unexpected extra restore path: $1"
+        in_path="$1"
+        shift
+        ;;
+    esac
+  done
+
+  [[ -n "$in_path" ]] || die "Usage: thermite restore [--in] <backup.sql|backup.sql.gz>"
+  [[ -f "$in_path" && -r "$in_path" ]] || die "Backup file not readable: ${in_path}"
+
+  if [[ "$in_path" == *.gz ]]; then
+    gzip -dc -- "$in_path" | run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermite || return 1
+  else
+    run_compose exec -T db psql -v ON_ERROR_STOP=1 -U thermite -d thermite < "$in_path" || return 1
+  fi
+  info "restore complete from ${in_path}"
+}
+
+cmd_update() {
+  local version="${1:-}"
+  if [[ -n "$version" && ! "$version" =~ $VERSION_RE ]]; then
+    die "Invalid release version '${version}'. Expected semver (e.g. v1.0.1)."
+  fi
+  validate_health_env
+
+  local prev_image image_repo target_image health_url backup_path
+  prev_image="$(env_get "$ENV_FILE" THERMITE_IMAGE)"
+  prev_image="${prev_image:-$DEFAULT_IMAGE}"
+
+  image_repo="${prev_image%@*}"
+  if [[ "${image_repo##*/}" == *:* ]]; then
+    image_repo="${image_repo%:*}"
+  fi
+  image_repo="${image_repo:-$DEFAULT_IMAGE_REPO}"
+
+  if [[ -n "$version" ]]; then
+    target_image="${image_repo}:${version}"
+  else
+    target_image="$prev_image"
+  fi
+
+  local backups_dir="${THERMITE_DATA}/backups"
+  mkdir -p -- "$backups_dir" || return 1
+  chmod 0700 "$backups_dir" || return 1
+  backup_path="${backups_dir}/pre-update-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+  info "creating pre-update backup at ${backup_path}"
+  cmd_backup "$backup_path" >/dev/null || return 1
+
+  env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$target_image" || return 1
+
+  if ! run_compose pull control; then
+    printf 'thermite: pull failed for %s; restoring %s\n' "$target_image" "$prev_image" >&2
+    env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
+    return 1
+  fi
+
+  if ! ensure_nats_auth_config; then
+    printf 'thermite: NATS auth check failed for %s; rolling back to %s\n' "$target_image" "$prev_image" >&2
+    env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
+    return 1
+  fi
+
+  if ! run_compose up -d; then
+    printf 'thermite: compose up failed for %s; rolling back to %s\n' "$target_image" "$prev_image" >&2
+    env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
+    run_compose up -d || true
+    return 1
+  fi
+
+  health_url="$(resolve_health_url)"
+  if ! wait_for_health "$health_url"; then
+    printf 'thermite: health check failed at %s after updating to %s; rolling back to %s\n' \
+      "$health_url" "$target_image" "$prev_image" >&2
+    env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
+    run_compose up -d || true
+    return 1
+  fi
+
+  info "updated to ${target_image} (backup: ${backup_path})"
+}
+
+parse_request_json() {
+  local req_file="$1"
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      let fd;
+      let raw;
+      try {
+        fd = fs.openSync(process.argv[1], fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size > 65536) process.exit(2);
+        raw = fs.readFileSync(fd, "utf8");
+      } catch {
+        process.exit(2);
+      } finally {
+        if (fd !== undefined) {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+      let obj;
+      try {
+        obj = JSON.parse(raw);
+      } catch {
+        process.exit(2);
+      }
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) process.exit(2);
+      const action = typeof obj.action === "string" ? obj.action : "";
+      const hasVer = Object.prototype.hasOwnProperty.call(obj, "version") && obj.version !== undefined && obj.version !== null;
+      if (hasVer && typeof obj.version !== "string") process.exit(2);
+      const version = hasVer ? obj.version : "";
+      if (/[\r\n\t\0]/.test(action) || /[\r\n\t\0]/.test(version)) process.exit(2);
+      process.stdout.write(`${action}\t${hasVer ? "1" : "0"}\t${version}\n`);
+    ' "$req_file"
+    return $?
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, os, stat, sys
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = None
+try:
+    fd = os.open(sys.argv[1], flags)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        sys.exit(2)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = None
+        obj = json.load(fh)
+except Exception:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+    sys.exit(2)
+if not isinstance(obj, dict):
+    sys.exit(2)
+action = obj.get("action")
+if not isinstance(action, str):
+    sys.exit(2)
+has_ver = "version" in obj and obj["version"] is not None
+if has_ver:
+    version = obj["version"]
+    if not isinstance(version, str):
+        sys.exit(2)
+else:
+    version = ""
+for field in (action, version):
+    if any(c in field for c in ("\r", "\n", "\t", "\0")):
+        sys.exit(2)
+sys.stdout.write(f"{action}\t{\"1\" if has_ver else \"0\"}\t{version}\n")
+' "$req_file"
+    return $?
+  fi
+
+  # Strict fallback parser when neither node nor python3 is available.
+  [[ ! -L "$req_file" && -f "$req_file" ]] || return 2
+  local flat action has_ver version
+  flat="$(tr '\r\n' '  ' < "$req_file")"
+  action="$(printf '%s' "$flat" | sed -nE 's/.*"action"[[:space:]]*:[[:space:]]*"([^"\\]*)".*/\1/p')"
+  if printf '%s' "$flat" | grep -qE '"version"[[:space:]]*:'; then
+    has_ver="1"
+    version="$(printf '%s' "$flat" | sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([^"\\]*)".*/\1/p')"
+    if [[ -z "$version" ]]; then
+      return 2
+    fi
+  else
+    has_ver="0"
+    version=""
+  fi
+  [[ -n "$action" ]] || return 2
+  printf '%s\t%s\t%s\n' "$action" "$has_ver" "$version"
+}
+
+write_receipt() {
+  local rcpt_file="$1"
+  local status="$2"
+  local action="$3"
+  local detail="$4"
+  local rcpt_dir tmp ts clean_action clean_detail
+
+  rcpt_dir="$(dirname -- "$rcpt_file")"
+  [[ ! -L "$rcpt_dir" && -d "$rcpt_dir" ]] || die "Refusing unsafe receipts directory: ${rcpt_dir}"
+
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  clean_action="$(printf '%s' "$action" | tr -cd 'A-Za-z0-9._-')"
+  clean_detail="$(printf '%s' "$detail" | tr -cd 'A-Za-z0-9 ._:()/@+-')"
+
+  tmp="$(umask 077 && mktemp "${rcpt_dir}/.receipt.XXXXXX")"
+  printf '{"status":"%s","action":"%s","timestamp":"%s","detail":"%s"}\n' \
+    "$status" "$clean_action" "$ts" "$clean_detail" > "$tmp"
+  chmod 0600 "$tmp"
+  # Atomic rename replaces any pre-planted symlink without dereferencing it.
+  mv -f -- "$tmp" "$rcpt_file"
+}
+
+cmd_apply() {
+  local control_dir="${THERMITE_DATA}/control"
+  local req_dir="${control_dir}/requests"
+  local done_dir="${control_dir}/processed"
+  local rcpt_dir="${control_dir}/receipts"
+
+  [[ ! -L "$THERMITE_DATA" ]] || die "Refusing symlinked data directory: ${THERMITE_DATA}"
+  [[ ! -L "$control_dir" ]] || die "Refusing symlinked control directory: ${control_dir}"
+  [[ ! -L "$req_dir" ]] || die "Refusing symlinked requests directory: ${req_dir}"
+  [[ ! -L "$done_dir" ]] || die "Refusing symlinked processed directory: ${done_dir}"
+  [[ ! -L "$rcpt_dir" ]] || die "Refusing symlinked receipts directory: ${rcpt_dir}"
+
+  mkdir -p -- "$req_dir" "$done_dir" "$rcpt_dir"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if getent group thermite >/dev/null 2>&1; then
+      chown root:thermite "$control_dir"
+    else
+      chown root:root "$control_dir"
+    fi
+    chmod 0750 "$control_dir"
+    chown root:root "$done_dir" "$rcpt_dir"
+  fi
+  chmod 0700 "$done_dir" "$rcpt_dir"
+
+  shopt -s nullglob
+  local req_files=("${req_dir}"/*.json)
+  shopt -u nullglob
+
+  if [[ ${#req_files[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  local had_error=0
+  local req_file base ts rcpt_file parsed action has_ver version work_file
+
+  for req_file in "${req_files[@]}"; do
+    base="$(basename -- "$req_file")"
+    ts="$(date -u +%Y%m%dT%H%M%SZ)"
+    rcpt_file="${rcpt_dir}/${base%.json}.receipt.json"
+
+    if [[ -L "$req_file" || ! -f "$req_file" ]]; then
+      rm -f -- "$req_file"
+      write_receipt "$rcpt_file" "rejected" "invalid" "Request must be a regular file"
+      printf 'thermite: rejected non-regular request %s\n' "$base" >&2
+      had_error=1
+      continue
+    fi
+
+    # Atomically isolate the request into root-owned 0700 processed/ BEFORE reading or parsing
+    # so the unprivileged thermite user cannot swap it mid-flight (eliminates TOCTOU).
+    work_file="${done_dir}/${base}.${ts}.processing"
+    if ! mv -f -- "$req_file" "$work_file"; then
+      write_receipt "$rcpt_file" "rejected" "invalid" "Failed to isolate request file"
+      printf 'thermite: failed to isolate request %s\n' "$base" >&2
+      had_error=1
+      continue
+    fi
+
+    if [[ -L "$work_file" || ! -f "$work_file" ]]; then
+      rm -f -- "$work_file"
+      write_receipt "$rcpt_file" "rejected" "invalid" "Request was not a regular file after isolation"
+      printf 'thermite: rejected non-regular isolated request %s\n' "$base" >&2
+      had_error=1
+      continue
+    fi
+
+    if ! parsed="$(parse_request_json "$work_file" 2>/dev/null)"; then
+      mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+      write_receipt "$rcpt_file" "rejected" "invalid" "Malformed JSON request"
+      printf 'thermite: rejected malformed request %s\n' "$base" >&2
+      had_error=1
+      continue
+    fi
+
+    IFS=$'\t' read -r action has_ver version <<< "$parsed"
+
+    case "$action" in
+      update)
+        if [[ "$has_ver" == "1" ]]; then
+          if [[ -z "$version" || ! "$version" =~ $VERSION_RE ]]; then
+            mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+            write_receipt "$rcpt_file" "rejected" "update" "Invalid version string"
+            printf 'thermite: rejected invalid version in %s\n' "$base" >&2
+            had_error=1
+            continue
+          fi
+        fi
+        ;;
+      backup)
+        ;;
+      *)
+        mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+        write_receipt "$rcpt_file" "rejected" "$action" "Action not allowlisted"
+        printf 'thermite: rejected disallowed action in %s\n' "$base" >&2
+        had_error=1
+        continue
+        ;;
+    esac
+
+    if [[ "$action" == "backup" ]]; then
+      if out="$(cmd_backup)"; then
+        mv -f -- "$work_file" "${done_dir}/${base}.${ts}.done"
+        write_receipt "$rcpt_file" "ok" "backup" "Saved backup to ${out}"
+      else
+        mv -f -- "$work_file" "${done_dir}/${base}.${ts}.failed"
+        write_receipt "$rcpt_file" "failed" "backup" "Backup execution failed"
+        had_error=1
+      fi
+    elif [[ "$action" == "update" ]]; then
+      if [[ "$has_ver" != "1" ]]; then
+        if ( cmd_update ); then
+          mv -f -- "$work_file" "${done_dir}/${base}.${ts}.done"
+          write_receipt "$rcpt_file" "ok" "update" "Updated stack"
+        else
+          mv -f -- "$work_file" "${done_dir}/${base}.${ts}.failed"
+          write_receipt "$rcpt_file" "failed" "update" "Update failed and rolled back"
+          had_error=1
+        fi
+      else
+        if ( cmd_update "$version" ); then
+          mv -f -- "$work_file" "${done_dir}/${base}.${ts}.done"
+          write_receipt "$rcpt_file" "ok" "update" "Updated stack to ${version}"
+        else
+          mv -f -- "$work_file" "${done_dir}/${base}.${ts}.failed"
+          write_receipt "$rcpt_file" "failed" "update" "Update to ${version} failed and rolled back"
+          had_error=1
+        fi
+      fi
+    fi
+  done
+
+  return "$had_error"
+}
+
+cmd_rotate_key() {
+  local force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      -h|--help)
+        printf 'Usage: thermite rotate-key [--force]\n'
+        return 0
+        ;;
+      *) die "Unknown flag for rotate-key: $1" ;;
+    esac
+  done
+
+  if [[ "$force" -eq 0 ]]; then
+    local sealed_count=""
+    if [[ -f "$COMPOSE_FILE" ]]; then
+      sealed_count="$(run_compose exec -T db psql -tA -U thermite -d thermite -c "SELECT COUNT(*) FROM thermite_secrets;" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [[ "$sealed_count" =~ ^[0-9]+$ && "$sealed_count" -gt 0 ]]; then
+      die "Refusing to rotate ${SECRET_KEY_PATH}: ${sealed_count} sealed secret(s) exist in thermite_secrets. Run 'thermite backup' first, then pass --force and re-save provider/git credentials."
+    fi
+    if [[ -z "$sealed_count" && -f "$SECRET_KEY_PATH" ]]; then
+      die "Cannot verify active sealed secrets in PostgreSQL. Run 'thermite backup' and pass --force to rotate ${SECRET_KEY_PATH}."
+    fi
+  fi
+
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to generate a new secret key."
+  local key_dir tmp backup_key
+  key_dir="$(dirname -- "$SECRET_KEY_PATH")"
+  mkdir -p -- "$key_dir"
+  tmp="$(umask 077 && mktemp "${key_dir}/.secret.key.XXXXXX")"
+  (umask 077 && openssl rand -hex 32 > "$tmp")
+  chmod 0400 "$tmp"
+
+  if [[ -f "$SECRET_KEY_PATH" ]]; then
+    backup_key="${SECRET_KEY_PATH}.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    cp -p -- "$SECRET_KEY_PATH" "$backup_key"
+    chmod 0400 "$backup_key"
+    info "previous key backed up to ${backup_key}"
+  fi
+
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
+    chown thermite:thermite "$tmp"
+  fi
+  mv -f -- "$tmp" "$SECRET_KEY_PATH"
+  info "rotated ${SECRET_KEY_PATH} (mode 0400). Restart Control with 'thermite down && thermite up'."
+}
+
+assert_safe_purge_path() {
+  local label="$1"
+  local raw="$2"
+  [[ -n "$raw" ]] || die "Refusing unsafe ${label}: path is empty."
+  [[ "$raw" == /* ]] || die "Refusing unsafe ${label} '${raw}': path must be absolute."
+  [[ "/${raw}/" != *"/../"* ]] || die "Refusing unsafe ${label} '${raw}': path must not contain '..'."
+  [[ ! -L "$raw" ]] || die "Refusing unsafe ${label} '${raw}': path must not be a symlink."
+
+  local canon
+  if command -v readlink >/dev/null 2>&1 && canon="$(readlink -m -- "$raw" 2>/dev/null)"; then
+    :
+  else
+    canon="${raw%/}"
+    [[ -n "$canon" ]] || canon="/"
+  fi
+
+  case "$canon" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/usr/local|/var|/var/lib|/var/tmp)
+      die "Refusing unsafe ${label} '${raw}' (resolves to protected system path '${canon}')."
+      ;;
+  esac
+
+  if [[ ! "$canon" =~ ^/[^/]+/[^/]+ ]]; then
+    die "Refusing unsafe ${label} '${raw}': canonical path '${canon}' must have at least 2 components."
+  fi
+
+  local base base_lc
+  base="$(basename -- "$canon")"
+  base_lc="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$base_lc" != *thermite* ]]; then
+    die "Refusing unsafe ${label} '${raw}': basename '${base}' must contain 'thermite'."
+  fi
+}
+
+cmd_uninstall() {
+  local purge=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --purge) purge=1; shift ;;
+      -h|--help)
+        printf 'Usage: thermite uninstall [--purge]\n'
+        return 0
+        ;;
+      *) die "Unknown flag for uninstall: $1" ;;
+    esac
+  done
+
+  assert_safe_purge_path "THERMITE_HOME" "$THERMITE_HOME"
+  if [[ "$purge" -eq 1 ]]; then
+    assert_safe_purge_path "THERMITE_DATA" "$THERMITE_DATA"
+    assert_safe_purge_path "THERMITE_ETC" "$THERMITE_ETC"
+  fi
+  if [[ -n "$THERMITE_BIN_LINK" ]]; then
+    [[ "$THERMITE_BIN_LINK" == /* && "$(basename -- "$THERMITE_BIN_LINK" | tr '[:upper:]' '[:lower:]')" == *thermite* ]] \
+      || die "Refusing unsafe THERMITE_BIN_LINK '${THERMITE_BIN_LINK}'."
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    local unit
+    for unit in thermite-runner.service thermite-control.path thermite-control.service thermite.service; do
+      systemctl disable --now "$unit" 2>/dev/null || true
+      rm -f -- "${THERMITE_SYSTEMD_DIR}/${unit}"
+    done
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+
+  if [[ -f "$COMPOSE_FILE" ]]; then
+    if [[ "$purge" -eq 1 ]]; then
+      run_compose down -v 2>/dev/null || true
+    else
+      run_compose down 2>/dev/null || true
+    fi
+  fi
+
+  local pkg_file="${THERMITE_ETC}/packages"
+  if [[ -f "$pkg_file" ]]; then
+    info "packages installed by setup.sh (recorded in ${pkg_file}):"
+    sed 's/^/  - /' "$pkg_file"
+    info "remove any unwanted host packages manually with your distro package manager."
+  fi
+
+  if [[ -n "$THERMITE_BIN_LINK" && ! -d "$THERMITE_BIN_LINK" ]]; then
+    rm -f -- "$THERMITE_BIN_LINK"
+  fi
+  rm -rf -- "$THERMITE_HOME"
+
+  if [[ "$purge" -eq 1 ]]; then
+    rm -rf -- "$THERMITE_DATA" "$THERMITE_ETC"
+    info "uninstalled Thermite and purged data (${THERMITE_DATA}) and config (${THERMITE_ETC})."
+  else
+    info "uninstalled Thermite service files. Preserved data in ${THERMITE_DATA} and config in ${THERMITE_ETC} (pass --purge to remove)."
+  fi
+}
+
+find_node_cli_entry() {
+  if [[ -n "${THERMITE_CLI_ENTRY:-}" && -f "$THERMITE_CLI_ENTRY" ]]; then
+    printf '%s\n' "$THERMITE_CLI_ENTRY"
+    return 0
+  fi
+  if [[ -f "${THERMITE_HOME}/app/packages/cli/src/bin.ts" ]]; then
+    printf '%s\n' "${THERMITE_HOME}/app/packages/cli/src/bin.ts"
+    return 0
+  fi
+  if [[ -n "${THERMITE_DISABLE_CHECKOUT_CLI:-}" ]]; then
+    return 1
+  fi
+  local script_real script_dir
+  script_real="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+  script_dir="$(cd "$(dirname -- "$script_real")" && pwd)"
+  if [[ -f "${script_dir}/../packages/cli/src/bin.ts" ]]; then
+    printf '%s\n' "${script_dir}/../packages/cli/src/bin.ts"
+    return 0
+  fi
+  return 1
+}
+
+is_container_fallback_command() {
+  case "${1:-}" in
+    init|run|pull|machine|machines|runs|campaigns|attempts|promotions|needs|kb|settings|tokens|plugins|terminal|status)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+cmd_passthrough() {
+  local cli_entry=""
+  if cli_entry="$(find_node_cli_entry)" && command -v node >/dev/null 2>&1; then
+    exec node --experimental-strip-types --disable-warning=ExperimentalWarning "$cli_entry" "$@"
+  fi
+
+  if is_container_fallback_command "${1:-}" && [[ -f "$COMPOSE_FILE" ]]; then
+    run_compose exec -T control \
+      node --experimental-strip-types --disable-warning=ExperimentalWarning \
+      /app/packages/cli/src/bin.ts "$@"
+    return $?
+  fi
+
+  if [[ -z "$cli_entry" ]]; then
+    die "Thermite Node CLI not installed at ${THERMITE_HOME}/app/packages/cli/src/bin.ts (re-run setup.sh or join.sh, or set THERMITE_CLI_ENTRY)."
+  fi
+  die "Node.js >= 22.19 is required to run 'thermite $*'."
+}
+
+usage() {
+  cat <<'EOF'
+Usage: thermite <command> [args...]
+
+Host stack lifecycle commands:
+  up                             Start the 3-service Compose stack (bootstraps NATS auth first)
+  down                           Stop the Compose stack
+  status [--json]                Show host stack status (or forward --json/--url/--token to CLI)
+  logs [service]                 Show Compose logs
+  backup [--out <file>] [file]   Atomically dump PostgreSQL to .sql.gz or .sql (mode 0600)
+  restore [--in <file>] <file>   Restore PostgreSQL from a .sql or .sql.gz dump
+  update [version]               Backup, pull, restart, health-check, and auto-rollback on failure
+  apply                          Process allowlisted Control action requests (update/backup)
+  rotate-key                     Safely rotate /etc/thermite/secret.key (--force if secrets exist)
+  uninstall [--purge]            Stop services, print installed packages, remove units safely
+
+CLI & runner pass-through commands (delegates to host Node CLI or Control container):
+  init | run | pull | machine | join | leave | runner | campaigns | runs | kb | tokens | ...
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    ""|-h|--help|help)
+      usage
+      exit 0
+      ;;
+    up)
+      shift
+      cmd_up "$@"
+      ;;
+    down)
+      shift
+      cmd_down "$@"
+      ;;
+    status)
+      shift
+      cmd_status "$@"
+      ;;
+    logs)
+      shift
+      cmd_logs "$@"
+      ;;
+    backup)
+      shift
+      cmd_backup "$@"
+      ;;
+    restore)
+      shift
+      cmd_restore "$@"
+      ;;
+    update)
+      shift
+      cmd_update "$@"
+      ;;
+    apply)
+      shift
+      cmd_apply "$@"
+      ;;
+    rotate-key)
+      shift
+      cmd_rotate_key "$@"
+      ;;
+    uninstall)
+      shift
+      cmd_uninstall "$@"
+      ;;
+    *)
+      cmd_passthrough "$@"
+      ;;
+  esac
+}
+
+main "$@"

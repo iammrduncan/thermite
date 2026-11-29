@@ -11,6 +11,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "bin": {
+    "thermite-control": "./src/bin.ts"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
@@ -20,13 +23,13 @@
     "@nats-io/nkeys": "^2.1.0",
     "@nats-io/transport-node": "^3.5.0",
     "@thermite/core": "*",
+    "@thermite/harness-libfx": "*",
     "postgres": "^4.1.1",
     "ws": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.1",
-    "@thermite/harness-libfx": "*",
     "@types/ws": "^8.18.2"
   }
 }

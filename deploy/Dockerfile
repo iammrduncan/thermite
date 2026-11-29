@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+
+FROM node:22-bookworm-slim AS builder
+
+WORKDIR /app
+
+COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
+COPY packages/core/package.json ./packages/core/
+COPY packages/control/package.json ./packages/control/
+COPY packages/runner/package.json ./packages/runner/
+COPY packages/harness-libfx/package.json ./packages/harness-libfx/
+COPY packages/cli/package.json ./packages/cli/
+COPY packages/ui/package.json ./packages/ui/
+COPY packages/design-system/package.json ./packages/design-system/
+
+RUN npm ci
+
+COPY packages ./packages
+
+RUN npm run build:ui && npm prune --omit=dev
+
+FROM node:22-bookworm-slim AS runtime
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupmod -n thermite node \
+  && usermod -l thermite -d /var/lib/thermite -s /usr/sbin/nologin node \
+  && mkdir -p /var/lib/thermite/data /var/lib/thermite/nats /var/lib/thermite/control/requests /etc/thermite \
+  && chown -R thermite:thermite /var/lib/thermite
+
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    THERMITE_HOST=0.0.0.0 \
+    THERMITE_PORT=8800 \
+    THERMITE_DATA_DIR=/var/lib/thermite/data \
+    THERMITE_SECRET_KEY_PATH=/etc/thermite/secret.key \
+    THERMITE_NATS_CONFIG_PATH=/var/lib/thermite/nats/users.conf
+
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages ./packages
+
+USER thermite
+
+EXPOSE 8800
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=6 \
+  CMD curl -fsS http://127.0.0.1:8800/v1/health >/dev/null || exit 1
+
+CMD ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "packages/control/src/bin.ts"]

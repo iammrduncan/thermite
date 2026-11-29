@@ -23,6 +23,9 @@
     "ui:dev": "npm --workspace=@thermite/ui run dev",
     "build:ui": "npm --workspace=@thermite/ui run build",
     "dev:portal": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/dev-portal.mjs",
+    "control": "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/control/src/bin.ts",
+    "runner": "node --experimental-strip-types --disable-warning=ExperimentalWarning packages/runner/src/bin.ts",
+    "docs:generate": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/generate-api-docs.mjs",
     "check": "node scripts/check.mjs"
   },
   "devDependencies": {

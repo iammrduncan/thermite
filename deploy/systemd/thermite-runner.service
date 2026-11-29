@@ -1,0 +1,23 @@
+[Unit]
+Description=Thermite Hardware Runner
+Documentation=https://usethermite.com
+After=network-online.target thermite.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=thermite
+WorkingDirectory=/var/lib/thermite/runner
+Environment="THERMITE_RUNNER_CONFIG_DIR=/var/lib/thermite/runner"
+EnvironmentFile=-/etc/thermite/thermite.env
+ExecStart=/usr/local/bin/thermite runner
+KillMode=control-group
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+
+[Install]
+WantedBy=multi-user.target

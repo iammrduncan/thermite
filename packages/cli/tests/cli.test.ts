@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { THERMITE_VERSION } from "@thermite/core";
@@ -11,7 +11,10 @@ import { createPluginHost } from "@thermite/core/plugin";
 import {
   createBuiltinDevicePlugins,
   createHostTestWallPlugin,
+  type JoinOptions,
+  type JoinResult,
   joinMachine,
+  type RunnerDaemonOptions,
 } from "@thermite/runner";
 import {
   createControlServer,
@@ -94,6 +97,7 @@ test("CLI help, version, validation errors (exit 2), and secret redaction", asyn
   assert.ok(rootHelp.stdout.includes("API resource groups"));
   assert.ok(rootHelp.stdout.includes("init"));
   assert.ok(rootHelp.stdout.includes("machine token"));
+  assert.ok(rootHelp.stdout.includes("runner"));
   assert.ok(rootHelp.stdout.includes("campaigns"));
   assert.ok(rootHelp.stdout.includes("kb"));
 
@@ -111,6 +115,20 @@ test("CLI help, version, validation errors (exit 2), and secret redaction", asyn
     initHelp.stdout.includes("--mode") && initHelp.stdout.includes("hill_climb|goal|research"),
   );
 
+  const joinHelp = await invokeCli(["join", "--help"]);
+  assert.equal(joinHelp.code, 0);
+  assert.ok(joinHelp.stdout.includes("--wall") && joinHelp.stdout.includes("container|host"));
+
+  const runnerHelp = await invokeCli(["runner", "--help"]);
+  assert.equal(runnerHelp.code, 0);
+  assert.ok(
+    runnerHelp.stdout.includes("--config-dir") &&
+      runnerHelp.stdout.includes("--work-dir") &&
+      runnerHelp.stdout.includes("--wall") &&
+      runnerHelp.stdout.includes("container|host") &&
+      runnerHelp.stdout.includes("--heartbeat-ms"),
+  );
+
   // Exit code 2 for validation / usage errors.
   assert.equal((await invokeCli(["unknown-cmd"])).code, 2);
   assert.equal((await invokeCli(["runs"])).code, 2);
@@ -121,6 +139,36 @@ test("CLI help, version, validation errors (exit 2), and secret redaction", asyn
   assert.equal((await invokeCli(["pull"])).code, 2);
   assert.equal((await invokeCli(["machine", "token"])).code, 2);
   assert.equal((await invokeCli(["join", "http://127.0.0.1:8800"])).code, 2);
+  assert.equal(
+    (await invokeCli(["join", "http://127.0.0.1:8800", "--token", "tok", "--wall", "bogus"])).code,
+    2,
+  );
+  assert.equal(
+    (
+      await invokeCli(["join", "http://127.0.0.1:8800", "--token", "tok"], {
+        env: { THERMITE_RUNNER_WALL: "bogus" },
+      })
+    ).code,
+    2,
+  );
+  assert.equal((await invokeCli(["runner", "--wall", "bogus"])).code, 2);
+  assert.equal((await invokeCli(["runner"], { env: { THERMITE_RUNNER_WALL: "bogus" } })).code, 2);
+  assert.equal((await invokeCli(["runner", "--heartbeat-ms", "0"])).code, 2);
+  assert.equal((await invokeCli(["runner", "--heartbeat-ms", "-10"])).code, 2);
+  assert.equal(
+    (await invokeCli(["runner"], { env: { THERMITE_RUNNER_HEARTBEAT_MS: "abc" } })).code,
+    2,
+  );
+  assert.equal(
+    (await invokeCli(["runner"], { env: { THERMITE_RUNNER_HEARTBEAT_MS: "0" } })).code,
+    2,
+  );
+  assert.equal(
+    (await invokeCli(["runner"], { env: { THERMITE_RUNNER_HEARTBEAT_MS: "12.5" } })).code,
+    2,
+  );
+  assert.equal((await invokeCli(["runner", "--config-dir", ""])).code, 2);
+  assert.equal((await invokeCli(["runner", "unexpected-arg"])).code, 2);
   assert.equal((await invokeCli(["restore", "--dry-run"])).code, 2);
   assert.equal(
     (await invokeCli(["runs", "update-config", "run_1", "--patch", "not-json"])).code,
@@ -312,10 +360,32 @@ test("CLI compose lifecycle commands: up, down, logs, update, backup, restore (d
   try {
     const up = await invokeCli(["up", "--dry-run", "--runtime", "podman", "--json"], io);
     assert.equal(up.code, 0);
-    const upObj = up.json as { dryRun: boolean; file: string; args: string[] };
+    const upObj = up.json as { dryRun: boolean; file: string; composeFile: string; args: string[] };
     assert.equal(upObj.dryRun, true);
     assert.equal(upObj.file, "podman");
+    assert.equal(upObj.composeFile, "deploy/compose.dev.yaml");
     assert.deepEqual(upObj.args.slice(-2), ["up", "-d"]);
+
+    // Compose file precedence: --compose-file > THERMITE_COMPOSE_FILE > deploy/compose.yaml > deploy/compose.dev.yaml.
+    await mkdir(join(dir, "deploy"), { recursive: true });
+    await writeFile(join(dir, "deploy", "compose.yaml"), "services: {}\n", "utf8");
+    const upProd = await invokeCli(["up", "--dry-run", "--json"], io);
+    assert.equal(upProd.code, 0);
+    assert.equal((upProd.json as { composeFile: string }).composeFile, "deploy/compose.yaml");
+
+    const upEnv = await invokeCli(["up", "--dry-run", "--json"], {
+      ...io,
+      env: { THERMITE_COMPOSE_FILE: "env-compose.yaml" },
+    });
+    assert.equal(upEnv.code, 0);
+    assert.equal((upEnv.json as { composeFile: string }).composeFile, "env-compose.yaml");
+
+    const upFlagOverEnv = await invokeCli(
+      ["up", "--compose-file", "flag-compose.yaml", "--dry-run", "--json"],
+      { ...io, env: { THERMITE_COMPOSE_FILE: "env-compose.yaml" } },
+    );
+    assert.equal(upFlagOverEnv.code, 0);
+    assert.equal((upFlagOverEnv.json as { composeFile: string }).composeFile, "flag-compose.yaml");
 
     const down = await invokeCli(["down", "--volumes", "--dry-run", "--json"], io);
     assert.equal(down.code, 0);
@@ -368,6 +438,296 @@ test("CLI compose lifecycle commands: up, down, logs, update, backup, restore (d
     assert.equal(rExec.code, 0);
     assert.equal(recorded.length, 2);
     assert.equal(recorded[1]?.input, "-- sql dump\nSELECT 1;\n");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean shutdown", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-runner-"));
+  try {
+    const calls: RunnerDaemonOptions[] = [];
+    let stops = 0;
+
+    const makeMockBoot = (): NonNullable<CliIo["bootRunnerDaemon"]> => async (opts) => {
+      calls.push(opts);
+      opts.onReady?.({ machineId: "m_test1", wallProofDigest: "sha256_proof", devicesCount: 2 });
+      return {
+        machineId: "m_test1",
+        wallProofDigest: "sha256_proof",
+        async stop() {
+          stops += 1;
+        },
+      };
+    };
+
+    // 1. Default configDir resolves to ~/.config/thermite/runner when no flag/env is set.
+    const rDef = await invokeCli(["runner", "--json"], {
+      cwd: dir,
+      env: {},
+      signal: AbortSignal.abort(),
+      bootRunnerDaemon: makeMockBoot(),
+    });
+    assert.equal(rDef.code, 0, rDef.stderr);
+    assert.equal(calls.at(-1)?.configDir, join(homedir(), ".config", "thermite", "runner"));
+    assert.equal(stops, 1);
+
+    // 2. THERMITE_RUNNER_DIR fallback -> THERMITE_RUNNER_CONFIG_DIR precedence -> --config-dir precedence.
+    const legacyDir = join(dir, "legacy-cfg");
+    const envCfgDir = join(dir, "env-cfg");
+    const flagCfgDir = join(dir, "flag-cfg");
+
+    const rLegacy = await invokeCli(["runner", "--json"], {
+      cwd: dir,
+      env: { THERMITE_RUNNER_DIR: legacyDir },
+      signal: AbortSignal.abort(),
+      bootRunnerDaemon: makeMockBoot(),
+    });
+    assert.equal(rLegacy.code, 0, rLegacy.stderr);
+    assert.equal(calls.at(-1)?.configDir, legacyDir);
+
+    const rEnvCfg = await invokeCli(["runner", "--json"], {
+      cwd: dir,
+      env: { THERMITE_RUNNER_CONFIG_DIR: envCfgDir, THERMITE_RUNNER_DIR: legacyDir },
+      signal: AbortSignal.abort(),
+      bootRunnerDaemon: makeMockBoot(),
+    });
+    assert.equal(rEnvCfg.code, 0, rEnvCfg.stderr);
+    assert.equal(calls.at(-1)?.configDir, envCfgDir);
+
+    // 3. Live wait until AbortController abort + async stop() + full flags + pure JSON output.
+    const ac = new AbortController();
+    const liveSigintBefore = process.listenerCount("SIGINT");
+    const liveSigtermBefore = process.listenerCount("SIGTERM");
+    let stopResolved = false;
+    let bootCompleted = false;
+    const workDir = join(dir, "work-root");
+    const runPromise = invokeCli(
+      [
+        "runner",
+        "--config-dir",
+        flagCfgDir,
+        "--work-dir",
+        workDir,
+        "--wall",
+        "host",
+        "--heartbeat-ms",
+        "2500",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { THERMITE_RUNNER_CONFIG_DIR: envCfgDir },
+        signal: ac.signal,
+        bootRunnerDaemon: async (opts) => {
+          calls.push(opts);
+          opts.onReady?.({ machineId: "m_live", wallProofDigest: "digest_live", devicesCount: 3 });
+          bootCompleted = true;
+          return {
+            machineId: "m_live",
+            wallProofDigest: "digest_live",
+            async stop() {
+              await new Promise((r) => setTimeout(r, 10));
+              stops += 1;
+              stopResolved = true;
+            },
+          };
+        },
+      },
+    );
+
+    // Verify daemon stays running and holds SIGINT/SIGTERM hooks until signal aborts.
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(bootCompleted, true);
+    assert.equal(stopResolved, false);
+    assert.equal(process.listenerCount("SIGINT"), liveSigintBefore + 1);
+    assert.equal(process.listenerCount("SIGTERM"), liveSigtermBefore + 1);
+    ac.abort();
+
+    const rLive = await runPromise;
+    assert.equal(rLive.code, 0, rLive.stderr);
+    assert.equal(stopResolved, true);
+    assert.equal(process.listenerCount("SIGINT"), liveSigintBefore);
+    assert.equal(process.listenerCount("SIGTERM"), liveSigtermBefore);
+    const liveCall = calls.at(-1);
+    assert.equal(liveCall?.configDir, flagCfgDir);
+    assert.equal(liveCall?.workRoot, workDir);
+    assert.equal(liveCall?.wallMode, "host");
+    assert.equal(liveCall?.heartbeatIntervalMs, 2500);
+    assert.equal(liveCall?.signal?.aborted, true);
+    assert.deepEqual(rLive.json, {
+      machineId: "m_live",
+      wallProofDigest: "digest_live",
+      configDir: flagCfgDir,
+      workRoot: workDir,
+      wallMode: "host",
+      heartbeatIntervalMs: 2500,
+      devicesCount: 3,
+      stopped: true,
+    });
+
+    // 4. Plain-text output emits ASCII ready line without ANSI codes.
+    const rText = await invokeCli(["runner", "--config-dir", flagCfgDir], {
+      cwd: dir,
+      env: {},
+      signal: AbortSignal.abort(),
+      bootRunnerDaemon: makeMockBoot(),
+    });
+    assert.equal(rText.code, 0, rText.stderr);
+    assert.ok(rText.stdout.includes("thermite runner ready: machineId=m_test1"));
+    assert.equal(ANSI_RE.test(rText.stdout), false);
+
+    // 5. Boot failure exits 1 and cleans up process signal listeners cleanly.
+    const sigintBefore = process.listenerCount("SIGINT");
+    const sigtermBefore = process.listenerCount("SIGTERM");
+    const rFail = await invokeCli(["runner", "--config-dir", flagCfgDir], {
+      cwd: dir,
+      env: {},
+      bootRunnerDaemon: async () => {
+        throw new Error("missing runner.json");
+      },
+    });
+    assert.equal(rFail.code, 1);
+    assert.match(rFail.stderr, /missing runner\.json/);
+    assert.equal(process.listenerCount("SIGINT"), sigintBefore);
+    assert.equal(process.listenerCount("SIGTERM"), sigtermBefore);
+
+    // 6. Default (unmocked) bootRunnerDaemon from @thermite/runner fails closed on missing config.
+    const rUnmocked = await invokeCli(["runner", "--config-dir", join(dir, "missing-cfg")], {
+      cwd: dir,
+      env: {},
+    });
+    assert.equal(rUnmocked.code, 1);
+    assert.match(rUnmocked.stderr, /runner\.json/i);
+    assert.equal(process.listenerCount("SIGINT"), sigintBefore);
+    assert.equal(process.listenerCount("SIGTERM"), sigtermBefore);
+
+    // 7. Runner env fallbacks: THERMITE_RUNNER_WALL, THERMITE_RUNNER_WORK_DIR, THERMITE_RUNNER_HEARTBEAT_MS.
+    const rEnvFallbacks = await invokeCli(["runner", "--json"], {
+      cwd: dir,
+      env: {
+        THERMITE_RUNNER_CONFIG_DIR: envCfgDir,
+        THERMITE_RUNNER_WALL: "host",
+        THERMITE_RUNNER_WORK_DIR: "rel-work",
+        THERMITE_RUNNER_HEARTBEAT_MS: "3500",
+      },
+      signal: AbortSignal.abort(),
+      bootRunnerDaemon: makeMockBoot(),
+    });
+    assert.equal(rEnvFallbacks.code, 0, rEnvFallbacks.stderr);
+    const envFbCall = calls.at(-1);
+    assert.equal(envFbCall?.configDir, envCfgDir);
+    assert.equal(envFbCall?.wallMode, "host");
+    assert.equal(envFbCall?.workRoot, join(dir, "rel-work"));
+    assert.equal(envFbCall?.heartbeatIntervalMs, 3500);
+
+    // CLI flags override runner env vars cleanly.
+    const rFlagOverrides = await invokeCli(
+      [
+        "runner",
+        "--wall",
+        "container",
+        "--work-dir",
+        "cli-work",
+        "--heartbeat-ms",
+        "1500",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: {
+          THERMITE_RUNNER_WALL: "host",
+          THERMITE_RUNNER_WORK_DIR: "rel-work",
+          THERMITE_RUNNER_HEARTBEAT_MS: "3500",
+        },
+        signal: AbortSignal.abort(),
+        bootRunnerDaemon: makeMockBoot(),
+      },
+    );
+    assert.equal(rFlagOverrides.code, 0, rFlagOverrides.stderr);
+    const flagOvCall = calls.at(-1);
+    assert.equal(flagOvCall?.wallMode, "container");
+    assert.equal(flagOvCall?.workRoot, join(dir, "cli-work"));
+    assert.equal(flagOvCall?.heartbeatIntervalMs, 1500);
+
+    // 8. thermite join --wall and THERMITE_RUNNER_WALL forwarding into joinMachine.
+    const joinCalls: JoinOptions[] = [];
+    const mockJoin = async (opts: JoinOptions): Promise<JoinResult> => {
+      joinCalls.push(opts);
+      const wallPlugin = opts.wallMode === "host" ? "wall-host" : "wall-container";
+      return {
+        machineId: "m_join1",
+        publicKey: "UDUMMY",
+        nkeyPath: join(opts.configDir, "runner.nk"),
+        configPath: join(opts.configDir, "runner.json"),
+        config: {
+          machineId: "m_join1",
+          controlUrl: opts.controlUrl,
+          natsUrl: "nats://127.0.0.1:4222",
+          wallPlugin,
+          wallVersion: "1.0.0",
+        },
+        devices: [],
+        wallProof: {
+          passed: true,
+          proofDigest: "digest_join",
+          detail: "ok",
+          report: {
+            wallId: wallPlugin,
+            boundary: opts.wallMode === "host" ? "os" : "container",
+            ok: true,
+            probes: {},
+            skipped: [],
+          },
+        },
+      };
+    };
+
+    const jDefault = await invokeCli(
+      ["join", "http://127.0.0.1:8800", "--token", "thm_join_1", "--skip-service", "--json"],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(jDefault.code, 0, jDefault.stderr);
+    assert.equal(Object.hasOwn(joinCalls.at(-1) ?? {}, "wallMode"), false);
+
+    const jEnvWall = await invokeCli(
+      ["join", "http://127.0.0.1:8800", "--token", "thm_join_2", "--skip-service", "--json"],
+      { cwd: dir, env: { THERMITE_RUNNER_WALL: "host" }, joinMachine: mockJoin },
+    );
+    assert.equal(jEnvWall.code, 0, jEnvWall.stderr);
+    assert.equal(joinCalls.at(-1)?.wallMode, "host");
+
+    const jFlagWall = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_join_3",
+        "--wall",
+        "container",
+        "--skip-service",
+        "--json",
+      ],
+      { cwd: dir, env: { THERMITE_RUNNER_WALL: "host" }, joinMachine: mockJoin },
+    );
+    assert.equal(jFlagWall.code, 0, jFlagWall.stderr);
+    assert.equal(joinCalls.at(-1)?.wallMode, "container");
+
+    const jFlagHost = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_join_4",
+        "--wall",
+        "host",
+        "--skip-service",
+        "--json",
+      ],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(jFlagHost.code, 0, jFlagHost.stderr);
+    assert.equal(joinCalls.at(-1)?.wallMode, "host");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -746,6 +1106,32 @@ test("CLI real-server E2E workflow: init -> run -> status -> pause/resume -> tok
     const machGet = await invokeCli(["machines", "get", joined.machineId, "--json"], baseIo);
     assert.equal(machGet.code, 0, machGet.stderr);
     assert.equal((machGet.json as { status: string }).status, "retired");
+
+    // 11b. Real unmocked joinMachine with --wall host (no wall override needed).
+    const hostRunnerDir = join(dir, "host-runner-cfg");
+    const hostJoinRes = await invokeCli(
+      [
+        "join",
+        ctl.url,
+        "--token",
+        (mtGen.json as { token: string }).token,
+        "--name",
+        "mac-box",
+        "--wall",
+        "host",
+        "--config-dir",
+        hostRunnerDir,
+        "--skip-service",
+        "--json",
+      ],
+      { cwd: dir, env: { THERMITE_URL: ctl.url, THERMITE_TOKEN: ownerTok.token } },
+    );
+    assert.equal(hostJoinRes.code, 0, hostJoinRes.stderr);
+    const hostJoined = hostJoinRes.json as { machineId: string; configPath: string };
+    const hostCfg = JSON.parse(await readFile(hostJoined.configPath, "utf8")) as {
+      wallPlugin: string;
+    };
+    assert.equal(hostCfg.wallPlugin, "wall-host");
   } finally {
     await ctl.close();
     await bus.close();

@@ -1,0 +1,252 @@
+# Thermite v1 Quickstart & Operator Guide
+
+This guide walks through installing Thermite v1 on a Linux host, onboarding your first campaign, joining additional Linux or macOS Apple Silicon runners, authoring `thermite.yaml`, running day-2 operations (backups, restores, zero-downtime updates, uninstall), and developing from a source checkout.
+
+For the full generated REST, MCP, and CLI reference, see [`docs/reference/api-mcp-cli.md`](reference/api-mcp-cli.md).
+
+---
+
+## 1. One-Command Install (`setup.sh`) & 3-Step Onboarding
+
+### Install Control + local runner on Linux
+
+Supported hosts: Linux (`x86_64` or `arm64`) with `systemd` and `apt`, `dnf`, `zypper`, or `pacman`.
+
+```sh
+curl -fsSL https://usethermite.com/setup.sh | sudo bash
+```
+
+Optional overrides:
+
+```sh
+# Pin a release version or choose port / container engine:
+curl -fsSL https://usethermite.com/setup.sh | sudo THERMITE_PORT=8800 bash -s -- --engine podman v1.0.0
+
+# Inspect preflight checks without mutating the host:
+curl -fsSL https://usethermite.com/setup.sh | bash -s -- --check-only
+```
+
+Prefer letting an AI coding agent run setup for you? Tell it:
+
+> Follow `https://usethermite.com/agent-setup.txt` to install and verify Thermite on this machine.
+
+What `setup.sh` provisions:
+1. **Non-destructive preflight** (before writing anything): verifies OS/arch, `systemd`, package manager, port availability (`8800`, `4222`), `>= 3 GB` free disk in `/var/lib`, and rejects snap-Docker.
+2. **Container runtime & Compose v2**: reuses running Docker or Podman, or installs distro Podman + Compose v2 and records installed packages in `/etc/thermite/packages`.
+3. **Zero-ceremony layout, Node runtime & sealed secrets**:
+   - Verifies or installs Node.js `>= 22.19` and installs the Thermite CLI/runner runtime bundle at `/opt/thermite/app`.
+   - System user `thermite` and sealed key `/etc/thermite/secret.key` (`0400`, AES-256-GCM master key for provider keys, Git tokens, and NATS CA material).
+   - Non-secret overrides in `/etc/thermite/thermite.env`.
+   - Stack files in `/opt/thermite/{compose.yaml, nats.conf, .env, thermite}`, symlinked to `/usr/local/bin/thermite`.
+   - Persistent data in `/var/lib/thermite/{data, nats, backups, control/requests}` with root-owned `0700` `/var/lib/thermite/control/{processed, receipts}`.
+4. **3-service Compose stack (`deploy/compose.yaml`) & authenticated NATS first boot**:
+   - Before starting `nats` on first boot, `thermite up` runs `thermite-control --init-nats-config` to mint `0600` `control.nk` and `system.nk` NKey seeds and write `0644` `/var/lib/thermite/nats/users.conf` (`THERMITE` and `SYS` accounts) so `nats` never starts with an unauthenticated window.
+   - `control`: Unified Door (REST, MCP, Web UI `/`, Portal `/docs`, SSE `/v1/runs/:runId/live`, Git Smart HTTP, and `/nats` WS proxy) bound to `127.0.0.1:8800` by default. Never mounts the host Docker/Podman socket.
+   - `nats`: JetStream (`nats:2.15.1-alpine`, pinned by digest) bound to `127.0.0.1:4222` by default, with internal WS (`:9222`) proxied behind Control's `:8800`.
+   - `db`: PostgreSQL 18 (`pgvector/pgvector:0.8.7-pg18-trixie`, pinned by digest) on the internal Compose network only (no published host port).
+5. **Systemd units & auto-enrolled host runner**:
+   - `thermite.service` (boot/shutdown via `thermite up` / `thermite down`).
+   - `thermite-control.path` + `thermite-control.service` (hardened host-side request dropbox invoking `thermite apply` on `/var/lib/thermite/control/requests/*.json` for automated or future UI-triggered rollback updates without container socket exposure).
+   - `thermite-runner.service` (auto-enrolled local compute runner on the host, outside Compose, unless `--no-runner` is passed).
+
+### Reach the Web UI safely
+
+- **Local browser:** `http://127.0.0.1:8800`
+- **Over SSH:** `ssh -N -L 8800:127.0.0.1:8800 <user>@<host>` then open `http://127.0.0.1:8800`
+- **Single-port HTTPS proxy (e.g., Tailscale Serve):** `sudo tailscale serve --bg 8800` (works for both the Web UI and remote runners using `wss://<control>/nats`)
+
+### Complete the 3-step browser onboarding
+
+Onboarding state persists in PostgreSQL so refreshing or restarting resumes where you left off:
+
+1. **Create owner account:** Pick a username and password (`POST /v1/auth/bootstrap`). Issues an `HttpOnly` session cookie.
+2. **Connect a model provider:** Choose from the embedded catalog (Anthropic, OpenAI, OpenRouter, or a keyless LAN HTTP local server such as Ollama, vLLM, or llama.cpp). Click **Test** to run an SSRF-hardened live check before saving (`Skip for now` stays available for judge-only runs).
+3. **Run something real (`matmul-cpu`):** Click **Run `matmul-cpu` sample** to baseline and launch the pre-bundled 60-second CPU matrix-multiplication campaign on your local runner, or switch to **Point at your own repository**.
+
+---
+
+## 2. Joining a Second Machine (Linux & macOS Apple Silicon)
+
+Remote runners hold zero Postgres credentials, zero UI, and zero model API keys — they only run isolated build/measure `JOBS` and stream `LIVE` logs.
+
+### Step 1: Mint a single-use join token on Control
+
+From **Compute › Add machine** in the Web UI, via MCP (`machines_token_create`), or from the CLI:
+
+```sh
+thermite machine token --label gpu-workstation --ttl 900
+```
+
+Tokens expire in 15 minutes by default and are **not burned** if preflight checks fail.
+
+### Step 2: Join the machine
+
+If `thermite` is already installed on the machine:
+
+```sh
+thermite join https://control.example.com --token thm_join_example --name gpu-workstation --wall container
+```
+
+On a fresh **Linux** (`systemd`) or **macOS Apple Silicon** (`launchd`) machine, use the POSIX `join.sh` bootstrapper:
+
+```sh
+curl -fsSL https://usethermite.com/join.sh | sh -s -- \
+  https://control.example.com \
+  --token thm_join_example \
+  --name apple-silicon-mac
+```
+
+What happens automatically during join:
+1. **Non-destructive preflight:** Calls `GET <control>/v1/health` and `POST <control>/v1/machines/preflight` before installing anything or burning the token.
+2. **Thin runner bootstrap:** When `thermite` is not yet installed on the machine, `join.sh` verifies Node.js `>= 22.19` and installs only the thin runner bundle (`core`, `runner`, `cli`) to `THERMITE_RUNNER_APP_DIR` (defaults to `/var/lib/thermite/runner` config dir on macOS to match `deploy/launchd/com.usethermite.runner.plist`).
+3. **Hardware device probe:**
+   - **Linux:** `device-cpu` (cores/RAM/arch) and `device-cuda` (`nvidia-smi` GPUs, VRAM, driver, CDI readiness); defaults to `--wall container`.
+   - **macOS Apple Silicon:** `device-cpu` and native **`device-metal`** (Apple Silicon GPU, unified memory, and MLX availability) running natively via `launchd` (`--wall host` default) without container GPU limitations.
+4. **Wall self-test:** Runs the fail-closed wall isolation `selfTest()` before registering.
+5. **Zero-YAML Ed25519 NKey enrollment:** Invokes `thermite join --wall <mode> --config-dir <dir>`, minting a local Ed25519 NKey (`runner.nk`, `0600`) whose private seed stays on disk, registering only its public key via `POST /v1/machines/enroll`, receiving a scoped `runner:<machineId>` NATS credential, and connecting over direct NATS TLS (`:4222`) or WebSocket fallback (`wss://<control>/nats`).
+6. **OS service file & activation:** Writes `thermite-runner.service` (`systemd`, `KillMode=control-group`) on Linux or `com.usethermite.runner.plist` (`launchd`, aligned to `/var/lib/thermite/runner`) on macOS and prints the exact `cp` + `systemctl enable --now` / `launchctl load -w` activation command (or prints current status if `thermite-runner.service` is already installed).
+
+To disconnect and optionally retire a runner:
+
+```sh
+thermite leave --retire
+```
+
+---
+
+## 3. Running Your Own Campaign
+
+### Scaffold `thermite.yaml`
+
+```sh
+thermite init --mode hill_climb --name my-kernel
+```
+
+Or write a minimal 12-line manifest directly:
+
+```yaml
+name: my-kernel
+mode: hill_climb
+repo: https://github.com/org/my-kernel.git
+device: cpu
+build: cc -O2 -o bench bench.c src/kernel.c
+run: ./bench --size {size} --out {out}/res.json
+check: ./check.sh {out}/res.json
+cases:
+  small: { size: 128 }
+  large: { size: 512 }
+  held: { size: 384, hidden: true }
+score: { metric: time_ms, direction: min }
+git: { onChampion: push, branch: thermite/my-kernel }
+```
+
+Goal and Research campaigns use the same manifest format:
+
+```yaml
+# Goal mode
+name: add-fp16
+mode: goal
+repo: https://github.com/org/engine.git
+build: cmake --build build
+goals:
+  - { id: tests, run: ctest --output-on-failure }
+  - { id: speed, run: ./bench --fp16, metric: tok_s, op: ">=", value: 120 }
+git: { onChampion: pr, branch: thermite/add-fp16 }
+```
+
+```yaml
+# Research mode
+name: allocator-tail-latency
+mode: research
+topic: How modern allocators keep p99 latency low under high thread contention
+questions:
+  - Which thread-local caching designs avoid lock contention?
+  - What do published benchmarks show for jemalloc vs mimalloc vs snmalloc?
+seeds: [https://example.com/allocators-overview]
+live: true
+```
+
+### Dry-run, launch, and pull champions
+
+```sh
+# 1. Validate YAML and verify matched compute machines before spending tokens
+thermite run thermite.yaml --dry-run
+
+# 2. Create the campaign and start a run
+thermite run thermite.yaml
+
+# 3. Monitor from the CLI (or watch live SSE traces in the Web UI)
+thermite status
+thermite runs list --json
+
+# 4. Pull an incremental Git bundle of confirmed champions when git.onChampion is "none" (or anytime)
+thermite pull <runId> --out champion.bundle
+git fetch ./champion.bundle HEAD:refs/heads/thermite-champion
+```
+
+---
+
+## 4. Day-2 Operations
+
+When installed via `setup.sh`, `/usr/local/bin/thermite` wraps both host lifecycle operations (`deploy/thermite`) and the unified CLI:
+
+| Operation | Command | Behavior |
+| --- | --- | --- |
+| **Status & health** | `thermite status [--json]` | Reports Control `/v1/health`, running campaigns, open needs, and enrolled machines (host wrapper forwards `--json`/`--url`/`--token` to the Node CLI, falling back to `compose exec -T control` if `/opt/thermite/app` is absent). |
+| **Logs** | `thermite logs [control\|nats\|db] --follow --tail 100` | Streams container logs from the 3-service Compose stack. |
+| **Start / stop** | `thermite up` / `thermite down` | Bootstraps authenticated NATS NKeys/`users.conf` (`--init-nats-config`) before first `nats` start and starts or stops `control`, `nats`, and `db` without removing volumes. |
+| **Backup PostgreSQL** | `thermite backup [--out /path/to/backup.sql]` | Runs `pg_dump` against `db` and writes an atomic `0600` SQL dump (accepts positional or `--out`; default under `/var/lib/thermite/backups/`). |
+| **Restore PostgreSQL** | `thermite restore --in /path/to/backup.sql` | Restores a SQL dump via `psql -v ON_ERROR_STOP=1` (accepts positional or `--in`). |
+| **Zero-downtime update with rollback** | `thermite update [v1.x.y]` | Takes a pre-update PostgreSQL backup, updates `THERMITE_IMAGE` in `/opt/thermite/.env`, pulls and restarts `control`, polls `/v1/health`, and **automatically rolls back `.env` and restarts the previous version** if health does not return `200`. |
+| **Safe host update dropbox** | `thermite-control.path` -> `thermite apply` | Because `control` never mounts the host container socket, host `systemd` (`thermite-control.path` -> `thermite-control.service`) watches `/var/lib/thermite/control/requests/*.json` and runs `thermite apply`. Each request is atomically moved into root-owned `0700` `processed/` before opening with `O_NOFOLLOW`, version tags are strictly validated against shell metacharacters, `thermite update` runs, and an atomic `0600` receipt is written to root-owned `receipts/`. Ready for automated or future UI-triggered updates; **Setup › System** currently displays the copyable CLI `thermite update` and `thermite backup` commands. |
+| **Rotate secret key** | `thermite rotate-key` | Guides safe `/etc/thermite/secret.key` rotation and guards against invalidating active sealed secrets. |
+| **Uninstall** | `thermite uninstall [--purge]` | Stops and removes `systemd` units and `/opt/thermite` (with canonical path guards blocking `/` or system directories), prints packages recorded in `/etc/thermite/packages`, and preserves `/var/lib/thermite` unless `--purge` is explicitly passed. |
+
+---
+
+## 5. Running from Source Checkout
+
+Prerequisites: **Node.js `>= 22.19`** (`22.22+` recommended), `git`, and Docker or Podman for backing services.
+
+```sh
+# Install workspace dependencies and build both Magnesium bundles (/ and /docs)
+npm ci
+npm run build:ui
+```
+
+### Option A: Zero-container Dev Playground (fastest UI/API/CLI loop)
+
+Boots a real Control server backed by in-process PGlite (`pg_trgm` enabled), an in-process JetStream broker, a real bare Git mirror, and seeded demo data (`owner` / `thermite-dev`):
+
+```sh
+npm run dev:portal
+# Web UI: http://127.0.0.1:8800/
+# Portal: http://127.0.0.1:8800/docs
+```
+
+### Option B: Full local stack with real PostgreSQL 18 + NATS JetStream
+
+```sh
+# 1. Start backing services (PG 18 pgvector + NATS 2.15.1 JetStream)
+docker compose -f deploy/compose.dev.yaml up -d
+
+# 2. Boot production Control daemon directly from TypeScript source
+THERMITE_DATABASE_URL=postgres://thermite:thermite-dev@127.0.0.1:5432/thermite \
+  THERMITE_NATS_URL=nats://127.0.0.1:4222 \
+  THERMITE_DATA_DIR=./.dev/v1-data \
+  THERMITE_NO_AUTH_LOOPBACK=1 \
+  npm run control
+
+# 3. In another terminal, enroll and run a local runner from source
+node packages/cli/src/bin.ts machine token --label dev-local --json
+node packages/cli/src/bin.ts join http://127.0.0.1:8800 --token <token> --skip-service
+npm run runner
+```
+
+### Useful dev scripts
+
+```sh
+npm run check -- --all     # typecheck, Biome lint, check:public, check:design, all tests, build:ui
+npm run docs:generate      # regenerate docs/reference/api-mcp-cli.md from CORE_ACTIONS
+npm run design:dev         # dev-only @iammrduncan/magnesium design system gallery (:5174)
+```

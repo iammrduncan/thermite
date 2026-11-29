@@ -12,6 +12,7 @@ type V = Record<S, unknown>;
 type EC = Err.ThermiteErrorCode;
 type Flags = Readonly<Record<S, SchemaProp>>;
 type Mode = "hill_climb" | "goal" | "research";
+type WallMode = "container" | "host";
 type Life = "up" | "down" | "logs" | "update" | "backup" | "restore";
 type Fn = (v: V, pos: readonly S[], ctx: CliContext) => Promise<ErgonomicResult>;
 export type ErgonomicResult = Readonly<{ data: unknown; text?: S }>;
@@ -22,7 +23,16 @@ export type ErgonomicCommand = Readonly<EC1 & EC2>;
 const clientFor = (ctx: CliContext, baseUrl = ctx.baseUrl) =>
   createThermiteClient({ baseUrl, token: ctx.token, fetch: ctx.io.fetch });
 const runnerDir = (ctx: CliContext) =>
-  ctx.io.env.THERMITE_RUNNER_DIR || join(homedir(), ".config", "thermite", "runner");
+  ctx.io.env.THERMITE_RUNNER_CONFIG_DIR?.trim() ||
+  ctx.io.env.THERMITE_RUNNER_DIR?.trim() ||
+  join(homedir(), ".config", "thermite", "runner");
+function resolveWallMode(flagVal: unknown, envVal: S | undefined): WallMode | undefined {
+  const raw = typeof flagVal === "string" ? flagVal : envVal?.trim() || undefined;
+  if (raw === undefined) return undefined;
+  if (raw !== "container" && raw !== "host")
+    usageErr(`Invalid wall mode "${raw}" (expected "container" or "host").`);
+  return raw;
+}
 const opt = <K extends S, T>(k: K, v: T | undefined) => (v !== undefined ? { [k]: v } : {});
 function spec(raw: S): Flags {
   const out: Record<S, SchemaProp> = {};
@@ -103,7 +113,8 @@ function makeLifecycle([action, hdr, extra]: readonly [Life, S, S]): ErgonomicCo
     if (rt !== "docker" && rt !== "podman") usageErr(`Invalid --runtime "${rt}".`);
     const yml = "deploy/compose.yaml";
     const def = existsSync(resolve(cwd, yml)) ? yml : "deploy/compose.dev.yaml";
-    const composeFile = String(v.composeFile ?? env.THERMITE_COMPOSE_FILE ?? def);
+    const envFile = env.THERMITE_COMPOSE_FILE?.trim() || undefined;
+    const composeFile = String(v.composeFile ?? envFile ?? def);
     const [base, svc] = [["compose", "-f", composeFile], String(v.dbService ?? "db")];
     const [usr, db] = [String(v.dbUser ?? "thermite"), String(v.dbName ?? "thermite")];
     const isBk = action === "backup";
@@ -242,8 +253,16 @@ const joinCmd: Fn = async (v, pos, ctx) => {
   const controlUrl = pos[0] ?? (ctx.explicitUrl ? ctx.baseUrl : usageErr("Missing <controlUrl>."));
   const token = ctx.cliTokens.at(-1) ?? usageErr("Missing required flag: --token.");
   const configDir = resolve(ctx.io.cwd, String(v.configDir ?? runnerDir(ctx)));
+  const wallMode = resolveWallMode(v.wall, ctx.io.env.THERMITE_RUNNER_WALL);
   const n = typeof v.name === "string" ? { name: v.name } : {};
-  const b = { controlUrl, token, configDir, skipService: v.skipService === true, ...n };
+  const b = {
+    controlUrl,
+    token,
+    configDir,
+    skipService: v.skipService === true,
+    ...n,
+    ...opt("wallMode", wallMode),
+  };
   const { config, service, ...rest } = await ctx.io.joinMachine({ ...b, fetchImpl: ctx.io.fetch });
   const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };
   return { data: { ...rest, ...net, ...opt("servicePath", service?.path) } };
@@ -264,15 +283,93 @@ const leaveCmd: Fn = async (v, _p, ctx) => {
   await Promise.all(removed.map((f) => rm(f, { force: true })));
   return { data: { machineId: machineId ?? null, configDir, retired: retire, removed } };
 };
+const runnerCmd: Fn = async (v, _p, ctx) => {
+  const rawCfg = typeof v.configDir === "string" ? v.configDir.trim() : undefined;
+  if (v.configDir !== undefined && !rawCfg) usageErr('Flag "--config-dir" must not be empty.');
+  const configDir = resolve(ctx.io.cwd, rawCfg ?? runnerDir(ctx));
+  const rawWork =
+    typeof v.workDir === "string"
+      ? v.workDir.trim()
+      : ctx.io.env.THERMITE_RUNNER_WORK_DIR?.trim() || undefined;
+  if (v.workDir !== undefined && !rawWork) usageErr('Flag "--work-dir" must not be empty.');
+  const workRoot = rawWork ? resolve(ctx.io.cwd, rawWork) : undefined;
+  const wallMode = resolveWallMode(v.wall, ctx.io.env.THERMITE_RUNNER_WALL);
+  let heartbeatIntervalMs = v.heartbeatMs as number | undefined;
+  if (heartbeatIntervalMs === undefined) {
+    const rawHb = ctx.io.env.THERMITE_RUNNER_HEARTBEAT_MS?.trim();
+    if (rawHb) {
+      const n = Number(rawHb);
+      if (!Number.isInteger(n) || n <= 0)
+        usageErr(`Invalid THERMITE_RUNNER_HEARTBEAT_MS "${rawHb}" (expected positive integer).`);
+      heartbeatIntervalMs = n;
+    }
+  }
+  if (heartbeatIntervalMs !== undefined && heartbeatIntervalMs <= 0)
+    usageErr('Flag "--heartbeat-ms" must be > 0.');
+  const ac = new AbortController();
+  const abort = () => {
+    if (!ac.signal.aborted) ac.abort();
+  };
+  const extSig = ctx.io.signal;
+  if (extSig?.aborted) ac.abort();
+  else extSig?.addEventListener("abort", abort, { once: true });
+  process.once("SIGINT", abort);
+  process.once("SIGTERM", abort);
+  let readyInfo: { machineId: S; wallProofDigest: S; devicesCount: number } | undefined;
+  let handle: Awaited<ReturnType<typeof ctx.io.bootRunnerDaemon>> | undefined;
+  try {
+    const h = await ctx.io.bootRunnerDaemon({
+      configDir,
+      ...opt("workRoot", workRoot),
+      ...opt("wallMode", wallMode),
+      ...opt("heartbeatIntervalMs", heartbeatIntervalMs),
+      signal: ac.signal,
+      onReady: (info) => {
+        readyInfo = info;
+        if (!ctx.json) {
+          ctx.io.stdout(
+            `thermite runner ready: machineId=${info.machineId} wallProof=${info.wallProofDigest} devices=${info.devicesCount}\n`,
+          );
+        }
+      },
+    });
+    handle = h;
+    if (!ac.signal.aborted) {
+      await new Promise<void>((res) => {
+        ac.signal.addEventListener("abort", () => res(), { once: true });
+      });
+    }
+    return {
+      data: {
+        machineId: h.machineId,
+        wallProofDigest: h.wallProofDigest,
+        configDir,
+        ...opt("workRoot", workRoot),
+        ...opt("wallMode", wallMode),
+        ...opt("heartbeatIntervalMs", heartbeatIntervalMs),
+        ...opt("devicesCount", readyInfo?.devicesCount),
+        stopped: true,
+      },
+    };
+  } finally {
+    extSig?.removeEventListener("abort", abort);
+    process.off("SIGINT", abort);
+    process.off("SIGTERM", abort);
+    if (handle) await handle.stop();
+  }
+};
 const M_HDR = "machine token|--label <l>|Mint runner join token.";
+const J_FLG = "name configDir wall:container|host skipService:b";
+const R_FLG = "configDir workDir wall:container|host heartbeatMs:i";
 const ROWS: readonly DefRow[] = [
   ["init||Scaffold thermite.yaml.", "mode:hill_climb|goal|research name out force:b", 0, initCmd],
   ["run|[file]|Dry-run or start campaign.", "name repoUrl dryRun:b live:b machineIds:a", 1, runCmd],
   ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
   ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
   [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],
-  ["join|<url> --token <tok>|Enroll compute runner.", "name configDir skipService:b", 1, joinCmd],
+  ["join|<url> --token <tok>|Enroll compute runner.", J_FLG, 1, joinCmd],
   ["leave||Remove runner files / retire.", "configDir machineId retire:b", 0, leaveCmd],
+  ["runner||Run compute runner daemon.", R_FLG, 0, runnerCmd],
 ];
 export const ERGONOMIC_COMMANDS: readonly ErgonomicCommand[] = [
   ...ROWS.map(defCmd),

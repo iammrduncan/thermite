@@ -1,0 +1,964 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import { promisify } from "node:util";
+import { createUser } from "@nats-io/nkeys";
+import type { HarnessEvent, HarnessPlugin } from "@thermite/core/plugin";
+import { createGrantFromProfile } from "@thermite/core/policy";
+import {
+  bootControlRuntime,
+  initNatsAuthConfig,
+  MATMUL_CPU_OPTIMIZED_KERNEL,
+  MATMUL_CPU_SAMPLE_YAML,
+  renderNatsUsersConfig,
+  STATISTICAL_JUDGE_ID,
+  writeNatsConfigAtomic,
+} from "../src/index.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
+import { createTestPgSql } from "./helpers/pg-test.ts";
+
+const execFileP = promisify(execFile);
+
+async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+function ownerAuth() {
+  return {
+    principalId: "owner:test",
+    grant: createGrantFromProfile({
+      id: "grant-owner-rt",
+      label: "runtime-test-owner",
+      profile: "owner",
+      grantedBy: "test",
+    }),
+    nowMs: Date.now(),
+  };
+}
+
+function createScriptedMatmulHarness(): HarnessPlugin {
+  return {
+    id: "scripted-matmul",
+    name: "Scripted Matmul Harness",
+    version: "1.0.0",
+    capabilities: {
+      tools: "host_fn",
+      steering: "none",
+      durableResume: false,
+      interactiveTerminal: false,
+      compactionControl: "native_only",
+      supportsResearch: true,
+    },
+    supportsAuth: () => true,
+    async openSession(spec) {
+      return {
+        sessionId: spec.sessionId,
+        async *runTurn(): AsyncIterable<HarnessEvent> {
+          const writeTool = spec.tools.find((t) => t.name === "write_file");
+          assert.ok(writeTool, "worker session must expose write_file tool");
+          const ac = new AbortController();
+          await writeTool.execute(
+            { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
+            { signal: ac.signal, callId: "call-write-matmul" },
+          );
+          yield { type: "text_delta", delta: "Optimized matmul kernel with i-k-j loop unrolling." };
+          yield { type: "turn_end", stopReason: "end_turn" };
+        },
+        async steer(_text, id) {
+          return { id: id ?? "s1", mode: "queued" };
+        },
+        async cancel() {},
+        async close() {},
+      };
+    },
+  };
+}
+
+describe("Control production runtime (bootControlRuntime)", () => {
+  test("boot initializes dirs, NKeys, users.conf, matmul-cpu repo, git-sync, statistical judge, wall-tools self-test, and preserves runners across restart", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "thermite-ctl-boot-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    try {
+      const rt = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus,
+        port: 0,
+        noAuthLoopback: true,
+        connectRetries: 1,
+        retryDelayMs: 10,
+      });
+
+      let controlNkFirst = "";
+      let enrolledPubKey = "";
+      try {
+        // Data subdirectories & 0755 perms on nats/ (so NATS reads 0644 users.conf; 0600 on *.nk seeds)
+        for (const sub of ["repos", "bundles", "worktrees", "scratch", "snapshots", "nats"]) {
+          const st = await stat(join(dataDir, sub));
+          assert.ok(st.isDirectory(), `expected ${sub}/ directory`);
+        }
+        const natsMode = (await stat(join(dataDir, "nats"))).mode & 0o777;
+        assert.equal(natsMode, 0o755);
+
+        // NKeys exist with 0600 perms and users.conf written 0644 with control & system pubkeys
+        for (const keyFile of ["control.nk", "system.nk"]) {
+          const p = join(dataDir, "nats", keyFile);
+          assert.equal((await stat(p)).mode & 0o777, 0o600);
+          assert.ok((await readFile(p, "utf8")).trim().startsWith("SU"));
+        }
+        controlNkFirst = (await readFile(join(dataDir, "nats", "control.nk"), "utf8")).trim();
+        assert.equal((await stat(rt.natsUsersConfigPath)).mode & 0o777, 0o644);
+        const usersConf = await readFile(rt.natsUsersConfigPath, "utf8");
+        assert.match(usersConf, /# control/);
+        assert.match(usersConf, /# system/);
+        assert.ok(bus.reloadCount >= 1, "boot must trigger NATS reload for synced users.conf");
+
+        // PluginHost receives the real bound localUrl even when port: 0 (#17)
+        let seenLocalUrl = "";
+        await rt.pluginHost.load({
+          manifest: {
+            name: "url-probe-test",
+            version: "1.0.0",
+            description: "Checks bound localUrl",
+            license: "Apache-2.0",
+            extensions: { "com.usethermite": { minThermite: "1.0.0" } },
+          },
+          setup: (api) => {
+            seenLocalUrl = api.localUrl;
+          },
+        });
+        assert.equal(seenLocalUrl, rt.url);
+        assert.ok(!seenLocalUrl.endsWith(":0"));
+        await rt.pluginHost.unload("url-probe-test");
+
+        // Pre-bundled matmul-cpu bare repo initialized
+        assert.ok((await stat(join(dataDir, "repos", "matmul-cpu.git", "HEAD"))).isFile());
+
+        // Bundled git-sync plugin loaded & Door actions registered
+        assert.ok(rt.pluginHost.getPlugin("git-sync"));
+        assert.ok(rt.server.door.getAction("git-sync.pull_bundle"));
+        assert.ok(rt.server.door.getAction("git-sync.sync_now"));
+
+        // Default statistical judge calibrated & verified
+        assert.ok(rt.pluginHost.getVerifiedJudge(STATISTICAL_JUDGE_ID));
+
+        // Control wall selected & verified via selfTest()
+        assert.equal(rt.wallId, "wall-tools");
+        assert.equal(rt.wallProof.ok, true);
+        assert.equal(rt.wallProof.probes.secret_read, "blocked");
+        assert.equal(rt.wallProof.probes.network_egress, "blocked");
+
+        // HTTP /v1/health responds 200
+        const healthRes = await fetch(`${rt.url}/v1/health`);
+        assert.equal(healthRes.status, 200);
+        const health = (await healthRes.json()) as { ok: boolean };
+        assert.equal(health.ok, true);
+
+        // Enroll a runner so restart persistence of users.conf can be verified
+        const auth = ownerAuth();
+        const { token } = await rt.server.door.execute(
+          "machines.token_create",
+          { label: "persist-node", ttlSeconds: 300 },
+          auth,
+        );
+        enrolledPubKey = createUser().getPublicKey();
+        await rt.server.door.execute(
+          "machines.enroll",
+          {
+            token,
+            publicKey: enrolledPubKey,
+            name: "persist-node",
+            wallPlugin: "wall-container",
+            wallVersion: "1.0.0",
+            devices: [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+          },
+          auth,
+        );
+      } finally {
+        await rt.close();
+      }
+
+      // Restart against same dataDir + Postgres: reuses NKeys and preserves enrolled runner in users.conf
+      const bus2 = createTestBus();
+      const rt2 = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus: bus2,
+        port: 0,
+        noAuthLoopback: true,
+        connectRetries: 1,
+        retryDelayMs: 10,
+      });
+      try {
+        const controlNkSecond = (
+          await readFile(join(dataDir, "nats", "control.nk"), "utf8")
+        ).trim();
+        assert.equal(controlNkSecond, controlNkFirst);
+        const usersConf2 = await readFile(rt2.natsUsersConfigPath, "utf8");
+        assert.ok(usersConf2.includes(enrolledPubKey), "restart must preserve runner pubkey");
+      } finally {
+        await rt2.close();
+        await bus2.close();
+      }
+    } finally {
+      await bus.close();
+      await sql.end();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("starting matmul-cpu via Control Door runs live orchestrator, dispatches jobs with Git-HTTP tokens, judges/promotes, and closes cleanly", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "thermite-ctl-e2e-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      harness: createScriptedMatmulHarness(),
+      maxAttemptsPerRun: 1,
+      hillClimbBlocks: 3,
+      trialPollMs: 10,
+      connectRetries: 1,
+      retryDelayMs: 10,
+    });
+
+    const runnerStop = new AbortController();
+    let runnerLoop: Promise<void> | null = null;
+
+    try {
+      const auth = ownerAuth();
+      assert.ok(rt.server.providerStore);
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      });
+
+      // Enroll a CPU runner and mark wall verified
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "cpu-node-1", ttlSeconds: 300 },
+        auth,
+      );
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          publicKey: createUser().getPublicKey(),
+          name: "cpu-node-1",
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "Local CPU", capabilities: ["cpu"] }],
+        },
+        auth,
+      );
+      const { machineId } = enrolled;
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId,
+        passed: true,
+        proofDigest: "sha256:verified-test",
+        detail: "all probes blocked",
+      });
+
+      // In-process runner worker consuming dispatched JOBS from bus and validating Git-HTTP token
+      const runnerPort = bus.createRunnerPort(machineId);
+      const dispatchedJobs: Array<{
+        jobId: string;
+        role?: string;
+        repoUrl?: string;
+        jobToken?: string;
+        commitRef?: string;
+        gitHttpStatus: number;
+      }> = [];
+
+      runnerLoop = (async () => {
+        while (!runnerStop.signal.aborted) {
+          const pulled = await runnerPort.pullJob(30);
+          if (!pulled) continue;
+          const { job } = pulled;
+          assert.ok(
+            job.repoUrl?.endsWith("/git/matmul-cpu.git"),
+            `unexpected repoUrl ${job.repoUrl}`,
+          );
+          assert.ok(job.jobToken, "dispatched job must carry short-lived jobToken");
+          assert.ok(job.commitRef, "dispatched job must carry commitRef");
+          assert.ok(job.command && job.command.length > 0, "dispatched job must carry command");
+
+          // Verify the short-lived jobToken actually authenticates against Control's Git-HTTP server
+          const gitRes = await fetch(`${job.repoUrl}/info/refs?service=git-upload-pack`, {
+            headers: { authorization: `Bearer ${job.jobToken}` },
+          });
+          await gitRes.arrayBuffer();
+          const role = job.env?.THERMITE_JOB_ROLE;
+          dispatchedJobs.push({
+            jobId: job.jobId,
+            role,
+            repoUrl: job.repoUrl,
+            jobToken: job.jobToken,
+            commitRef: job.commitRef,
+            gitHttpStatus: gitRes.status,
+          });
+
+          const timeMs = role === "baseline" ? 10.0 : 2.1;
+          await runnerPort.publishJobResult({
+            jobId: job.jobId,
+            runId: job.runId,
+            machineId,
+            outcome: "ok",
+            metrics: {
+              primary: timeMs,
+              extra: { time_ms: timeMs, gflops: role === "baseline" ? 2.0 : 9.5 },
+            },
+            artifactsDigest: `sha256:art-${job.jobId}`,
+            exitCode: 0,
+          });
+          await pulled.ack();
+        }
+      })();
+
+      // Create & start matmul-cpu campaign via Control Door
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      const started = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId, live: false },
+        auth,
+      );
+      const { runId } = started;
+
+      // Wait for Live Run Orchestrator to complete attempt, judge, promote, and finish run
+      await waitFor(() => rt.server.record.getState().runs[runId]?.status === "completed");
+
+      const run = rt.server.record.getState().runs[runId];
+      assert.ok(run);
+      assert.equal(run.status, "completed");
+      assert.ok(run.championAttemptId, "improving matmul attempt must be promoted as champion");
+
+      const champion = rt.server.record.getState().attempts[run.championAttemptId];
+      assert.ok(champion);
+      assert.equal(champion.status, "promoted");
+      assert.equal(champion.verdict?.outcome, "improve");
+
+      // 3 interleaved AB/BA blocks (6 legs) + 1 held-out case ("held") = 7 dispatched jobs
+      assert.equal(dispatchedJobs.length, 7);
+      assert.ok(dispatchedJobs.every((j) => j.gitHttpStatus === 200));
+
+      // All short-lived job tokens must be revoked once their jobs complete
+      for (const j of dispatchedJobs) {
+        assert.equal(rt.server.jobTokens.validate(j.jobToken ?? "", "matmul-cpu"), false);
+      }
+
+      // Bundled git-sync.pull_bundle works immediately on the promoted run
+      const pulled = (await rt.server.door.execute(
+        "git-sync.pull_bundle",
+        { runId, outputPath: `${runId}.bundle` },
+        auth,
+      )) as { bundlePath: string; commit: string; incremental: boolean; bytes: number };
+      assert.equal(pulled.commit, champion.commitRef);
+      assert.ok(pulled.bytes > 0);
+
+      // Live control messages published for started + attempt_done
+      assert.ok(
+        bus.liveMessages.some(
+          (m) =>
+            m.subject === `t.run.${runId}.live.control` &&
+            (m.data as { type?: string })?.type === "control.started",
+        ),
+      );
+      assert.ok(
+        bus.liveMessages.some(
+          (m) =>
+            m.subject === `t.run.${runId}.live.control` &&
+            (m.data as { type?: string; promoted?: boolean })?.type === "control.attempt_done" &&
+            (m.data as { promoted?: boolean }).promoted === true,
+        ),
+      );
+
+      // Stop cleanly with zero lingering active runs
+      runnerStop.abort();
+      await runnerLoop;
+      await runnerPort.close();
+      await rt.close();
+      assert.deepEqual(rt.activeRunIds(), []);
+    } finally {
+      runnerStop.abort();
+      if (runnerLoop) await runnerLoop.catch(() => {});
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("gracefully opens actionable needs + live status when no provider or no wall-verified machine is ready", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "thermite-ctl-needs-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      harness: createScriptedMatmulHarness(),
+      connectRetries: 1,
+      retryDelayMs: 10,
+    });
+
+    try {
+      const auth = ownerAuth();
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+
+      // 1. No provider configured -> opens actionable need + publishes live blocked status
+      const r1 = await rt.server.door.execute("runs.start", { campaignId: cmp.campaignId }, auth);
+      await waitFor(() =>
+        Object.values(rt.server.record.getState().needs).some(
+          (n) => n.runId === r1.runId && n.status === "open",
+        ),
+      );
+      const provNeed = Object.values(rt.server.record.getState().needs).find(
+        (n) => n.runId === r1.runId,
+      );
+      assert.ok(provNeed);
+      assert.match(provNeed.summary, /provider/i);
+      assert.ok(
+        bus.liveMessages.some(
+          (m) =>
+            m.subject === `t.run.${r1.runId}.live.control` &&
+            (m.data as { reason?: string })?.reason === "no_provider",
+        ),
+      );
+
+      // 2. Provider connected, but no online wall-verified machine yet -> opens actionable need
+      assert.ok(rt.server.providerStore);
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      });
+      const r2 = await rt.server.door.execute("runs.start", { campaignId: cmp.campaignId }, auth);
+      await waitFor(() =>
+        Object.values(rt.server.record.getState().needs).some(
+          (n) => n.runId === r2.runId && n.status === "open",
+        ),
+      );
+      const machNeed = Object.values(rt.server.record.getState().needs).find(
+        (n) => n.runId === r2.runId,
+      );
+      assert.ok(machNeed);
+      assert.match(machNeed.summary, /runner|cpu/i);
+      assert.ok(
+        bus.liveMessages.some(
+          (m) =>
+            m.subject === `t.run.${r2.runId}.live.control` &&
+            (m.data as { reason?: string })?.reason === "no_machine",
+        ),
+      );
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("handles startup DB retries, fail-closed missing databaseUrl, self_test probe verification, and runs.pause job cancellation", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "thermite-ctl-hardening-"));
+    const rawSql = await createTestPgSql();
+    const bus = createTestBus();
+
+    // Fail-closed when THERMITE_DATABASE_URL is missing and no sql injected (and creates ZERO dirs/keys, #11)
+    const noDbDir = join(dataDir, "no-db");
+    const prevDbUrl = process.env.THERMITE_DATABASE_URL;
+    delete process.env.THERMITE_DATABASE_URL;
+    try {
+      await assert.rejects(
+        bootControlRuntime({ dataDir: noDbDir, port: 0, connectRetries: 0 }),
+        /THERMITE_DATABASE_URL/i,
+      );
+      await assert.rejects(stat(noDbDir), /ENOENT/);
+    } finally {
+      if (prevDbUrl !== undefined) process.env.THERMITE_DATABASE_URL = prevDbUrl;
+    }
+
+    // Wrap sql so first 2 readiness checks fail (simulating Compose db startup)
+    let failuresLeft = 2;
+    const flakySql: typeof rawSql = Object.assign(
+      async <T extends Record<string, unknown> = Record<string, unknown>>(
+        strings: TemplateStringsArray,
+        ...values: readonly unknown[]
+      ): Promise<T[]> => {
+        if (failuresLeft > 0) {
+          failuresLeft -= 1;
+          throw new Error("ECONNREFUSED");
+        }
+        return rawSql<T>(strings, ...values);
+      },
+      {
+        db: rawSql.db,
+        ...(rawSql.unsafe ? { unsafe: rawSql.unsafe.bind(rawSql) } : {}),
+        ...(rawSql.begin ? { begin: rawSql.begin.bind(rawSql) } : {}),
+        end: rawSql.end.bind(rawSql),
+      },
+    );
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql: flakySql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      harness: createScriptedMatmulHarness(),
+      connectRetries: 5,
+      retryDelayMs: 5,
+      jobTimeoutMs: 5_000,
+    });
+
+    try {
+      assert.equal(failuresLeft, 0, "startup retry loop must recover after transient DB errors");
+      const auth = ownerAuth();
+      assert.ok(rt.server.providerStore);
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      });
+
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "probe-node", ttlSeconds: 300 },
+        auth,
+      );
+      const { machineId } = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          publicKey: createUser().getPublicKey(),
+          name: "probe-node",
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+        },
+        auth,
+      );
+      assert.equal(rt.server.record.getState().machines[machineId]?.wallPassed, false);
+
+      const runnerPort = bus.createRunnerPort(machineId);
+
+      // Forged self_test jobId not issued by Control must NOT flip wallPassed
+      await runnerPort.publishJobResult({
+        jobId: `self_test:${machineId}:forged`,
+        machineId,
+        outcome: "ok",
+        artifactsDigest: "sha256:forged",
+      });
+      assert.equal(rt.server.record.getState().machines[machineId]?.wallPassed, false);
+
+      // Heartbeat triggers Control's genuine self_test job with a random nonce (#7)
+      await runnerPort.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      const probeJob1 = await runnerPort.pullJob(1_000);
+      assert.ok(probeJob1 && probeJob1.job.kind === "self_test");
+      assert.match(probeJob1.job.env?.THERMITE_SELF_TEST_NONCE ?? "", /^[0-9a-f]{32}$/);
+
+      // Forged exit-0 response with non-hex / empty-exec digest must be REJECTED (#7)
+      await runnerPort.publishJobResult({
+        jobId: probeJob1.job.jobId,
+        runId: probeJob1.job.runId,
+        machineId,
+        outcome: "ok",
+        artifactsDigest: createHash("sha256").update(":").digest("hex"),
+      });
+      await probeJob1.ack();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(rt.server.record.getState().machines[machineId]?.wallPassed, false);
+
+      // Next heartbeat issues a fresh self_test; answering with a genuine 64-hex wall proof flips wallPassed -> true
+      await runnerPort.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      const probeJob2 = await runnerPort.pullJob(1_000);
+      assert.ok(probeJob2 && probeJob2.job.kind === "self_test");
+      const validDigest = createHash("sha256")
+        .update(`wall-ok:${probeJob2.job.env?.THERMITE_SELF_TEST_NONCE}`)
+        .digest("hex");
+      await runnerPort.publishJobResult({
+        jobId: probeJob2.job.jobId,
+        runId: probeJob2.job.runId,
+        machineId,
+        outcome: "ok",
+        artifactsDigest: validDigest,
+      });
+      await probeJob2.ack();
+      await waitFor(() => rt.server.record.getState().machines[machineId]?.wallPassed === true);
+
+      // Start a run, wait for first measurement job to be dispatched, then pause the run mid-job
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      const { runId } = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId },
+        auth,
+      );
+      const inFlight = await runnerPort.pullJob(3_000);
+      assert.ok(inFlight, "expected in-flight measurement job");
+
+      await rt.server.door.execute("runs.pause", { runId, reason: "operator_pause" }, auth);
+      await waitFor(() => bus.cancels.some((c) => c.jobId === inFlight.job.jobId));
+      await waitFor(() => !rt.activeRunIds().includes(runId));
+      await inFlight.ack();
+      await runnerPort.close();
+    } finally {
+      await rt.close();
+      await bus.close();
+      await rawSql.end();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("audit regressions: --init-nats-config (0644, omitJetstream, symlink refuse), pause+immediate resume (#8), manifest.build + mktemp (#10/#18), and remote repo cache across restart (#12)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-ctl-audit-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    try {
+      // 1. initNatsAuthConfig + bin.ts --init-nats-config (#1)
+      const natsConfPath = join(dir, "nats-shared", "users.conf");
+      const initDir = join(dir, "init-data");
+      const initRes = await initNatsAuthConfig({
+        dataDir: initDir,
+        natsUsersConfigPath: natsConfPath,
+        omitJetstream: true,
+      });
+      assert.equal((await stat(natsConfPath)).mode & 0o777, 0o644);
+      const rendered = await readFile(natsConfPath, "utf8");
+      assert.match(rendered, /system_account: SYS/);
+      assert.ok(rendered.includes(initRes.controlPubKey));
+      assert.ok(rendered.includes(initRes.systemPubKey));
+      assert.ok(!rendered.includes("jetstream {"), "omitJetstream must omit jetstream block");
+      // Default renderNatsUsersConfig aligns store_dir to /data
+      const fullConf = renderNatsUsersConfig({
+        controlPubKey: initRes.controlPubKey,
+        systemPubKey: initRes.systemPubKey,
+        runners: [],
+      });
+      assert.match(fullConf, /store_dir: "\/data"/);
+
+      // Symlink refusal in writeNatsConfigAtomic
+      const symTarget = join(dir, "victim.txt");
+      const symLink = join(dir, "evil-users.conf");
+      await symlink(symTarget, symLink);
+      await assert.rejects(writeNatsConfigAtomic(symLink, "content"), /symlink/i);
+
+      // bin.ts --init-nats-config CLI works with zero DB/NATS running
+      const binOut = await execFileP(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--disable-warning=ExperimentalWarning",
+          join(process.cwd(), "packages/control/src/bin.ts"),
+          "--init-nats-config",
+        ],
+        {
+          env: {
+            ...process.env,
+            THERMITE_DATA_DIR: initDir,
+            THERMITE_NATS_CONFIG_PATH: natsConfPath,
+            THERMITE_NATS_OMIT_JETSTREAM: "1",
+          },
+        },
+      );
+      assert.match(binOut.stdout, /NATS auth config ready/);
+
+      // 2. Boot Control with omitJetstream, test manifest.build + mktemp (#10/#18) & immediate pause+resume (#8)
+      const dataDir = join(dir, "ctl-data");
+      const rt = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus,
+        port: 0,
+        noAuthLoopback: true,
+        omitJetstream: true,
+        harness: createScriptedMatmulHarness(),
+        maxAttemptsPerRun: 1,
+        hillClimbBlocks: 2,
+        trialPollMs: 10,
+        connectRetries: 1,
+        retryDelayMs: 10,
+      });
+
+      const auth = ownerAuth();
+      const runnerStop = new AbortController();
+      let runnerTask: Promise<void> | null = null;
+      try {
+        const ctlConf = await readFile(rt.natsUsersConfigPath, "utf8");
+        assert.ok(!ctlConf.includes("jetstream {"));
+        assert.ok(rt.server.providerStore);
+        await rt.server.providerStore.connectProvider({
+          kind: "ollama",
+          name: "Local Ollama",
+          baseUrl: "http://127.0.0.1:11434/v1",
+        });
+        const { token } = await rt.server.door.execute(
+          "machines.token_create",
+          { label: "n1", ttlSeconds: 300 },
+          auth,
+        );
+        const { machineId } = await rt.server.door.execute(
+          "machines.enroll",
+          {
+            token,
+            publicKey: createUser().getPublicKey(),
+            name: "n1",
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+            devices: [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+          },
+          auth,
+        );
+        await rt.server.record.dispatch({
+          type: "machine.wall_checked",
+          machineId,
+          passed: true,
+          proofDigest: createHash("sha256").update("ok").digest("hex"),
+        });
+
+        const buildYaml = `${MATMUL_CPU_SAMPLE_YAML}\nbuild: echo THERMITE_BUILD_STEP\n`;
+        const cmp = await rt.server.door.execute(
+          "campaigns.create",
+          { name: "matmul-cpu", yaml: buildYaml },
+          auth,
+        );
+        const { runId } = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId },
+          auth,
+        );
+
+        const runnerPort = bus.createRunnerPort(machineId);
+        const firstJob = await runnerPort.pullJob(3_000);
+        assert.ok(firstJob);
+        const cmdStr = (firstJob.job.command ?? []).join(" ");
+        assert.ok(cmdStr.includes("echo THERMITE_BUILD_STEP"), "manifest.build must be executed");
+        assert.ok(cmdStr.includes("mktemp -d"), "buildJobCommand must use mktemp -d");
+        assert.ok(!cmdStr.includes("/tmp/thermite-out-job"), "must not use predictable /tmp path");
+
+        // Pause and IMMEDIATELY resume while first coordinator is unwinding (#8)
+        await rt.server.door.execute("runs.pause", { runId, reason: "quick_pause" }, auth);
+        await rt.server.door.execute("runs.resume", { runId, reason: "immediate_resume" }, auth);
+        await firstJob.ack();
+
+        // Now answer resumed run's jobs and verify it was NOT orphaned and completes!
+        runnerTask = (async () => {
+          while (!runnerStop.signal.aborted) {
+            const pulled = await runnerPort.pullJob(25);
+            if (!pulled) continue;
+            const role = pulled.job.env?.THERMITE_JOB_ROLE;
+            const t = role === "baseline" ? 10.0 : 2.0;
+            await runnerPort.publishJobResult({
+              jobId: pulled.job.jobId,
+              runId: pulled.job.runId,
+              machineId,
+              outcome: "ok",
+              metrics: { primary: t, extra: { time_ms: t } },
+              artifactsDigest: createHash("sha256").update(pulled.job.jobId).digest("hex"),
+            });
+            await pulled.ack();
+          }
+        })();
+
+        await waitFor(() => rt.server.record.getState().runs[runId]?.status === "completed", 8_000);
+        assert.ok(rt.server.record.getState().runs[runId]?.championAttemptId);
+
+        // 3. Seed a remote-repo campaign & verify restart preserves its repo path instead of matmul-cpu (#12)
+        const remoteCmp = await rt.server.door.execute(
+          "campaigns.create",
+          {
+            name: "custom-remote-repo",
+            yaml: "name: custom-remote-repo\nmode: hill_climb\nrun: echo ok\n",
+            repoUrl: "https://example.invalid/org/custom-remote-repo.git",
+          },
+          auth,
+        );
+        const remoteRun = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: remoteCmp.campaignId },
+          auth,
+        );
+        await rt.server.door.execute("runs.pause", { runId: remoteRun.runId }, auth);
+
+        runnerStop.abort();
+        await runnerTask;
+        await runnerPort.close();
+        await rt.close();
+
+        // Restart Control: git-sync.pull_bundle on remoteRun must NOT silently pull matmul-cpu.git!
+        const bus2 = createTestBus();
+        const rt2 = await bootControlRuntime({
+          dataDir,
+          sql,
+          bus: bus2,
+          port: 0,
+          noAuthLoopback: true,
+          autoResumeRuns: false,
+          connectRetries: 1,
+          retryDelayMs: 10,
+        });
+        try {
+          await assert.rejects(
+            rt2.server.door.execute(
+              "git-sync.pull_bundle",
+              { runId: remoteRun.runId, outputPath: "remote.bundle" },
+              auth,
+            ),
+            /custom-remote-repo\.git|does not exist|failed/i,
+          );
+        } finally {
+          await rt2.close();
+          await bus2.close();
+        }
+      } finally {
+        runnerStop.abort();
+        if (runnerTask) await runnerTask.catch(() => {});
+        await rt.close();
+      }
+    } finally {
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("aborting a run while dispatchJob is in flight triggers ZERO unhandledRejection events and revokes jobToken (#341)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-ctl-abort-dispatch-"));
+    const sql = await createTestPgSql();
+    const baseBus = createTestBus();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    let dispatchStartedResolve: (() => void) | null = null;
+    const dispatchStarted = new Promise<void>((r) => {
+      dispatchStartedResolve = r;
+    });
+    let issuedToken = "";
+    const slowBus: typeof baseBus = {
+      ...baseBus,
+      async dispatchJob(machineId, job) {
+        if (job.jobToken) issuedToken = job.jobToken;
+        dispatchStartedResolve?.();
+        // Simulate slow NATS ack that succeeds AFTER runs.pause aborts the run
+        await new Promise((r) => setTimeout(r, 80));
+        return baseBus.dispatchJob(machineId, job);
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      dataDir: dir,
+      sql,
+      bus: slowBus,
+      port: 0,
+      noAuthLoopback: true,
+      harness: createScriptedMatmulHarness(),
+      connectRetries: 1,
+      retryDelayMs: 10,
+    });
+
+    try {
+      const auth = ownerAuth();
+      assert.ok(rt.server.providerStore);
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      });
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "slow-bus-node", ttlSeconds: 300 },
+        auth,
+      );
+      const { machineId } = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          publicKey: createUser().getPublicKey(),
+          name: "slow-bus-node",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+        },
+        auth,
+      );
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId,
+        passed: true,
+        proofDigest: createHash("sha256").update("ok").digest("hex"),
+      });
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      const { runId } = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId },
+        auth,
+      );
+
+      // Wait until dispatchJob is mid-await, then immediately pause the run
+      await dispatchStarted;
+      await rt.server.door.execute("runs.pause", { runId, reason: "abort_during_dispatch" }, auth);
+      await waitFor(() => !rt.activeRunIds().includes(runId), 3_000);
+      // Give macrotask/microtask queue time to surface any unhandledRejection
+      await new Promise((r) => setTimeout(r, 120));
+
+      assert.equal(unhandled.length, 0, `Unexpected unhandledRejections: ${String(unhandled)}`);
+      assert.ok(issuedToken.length > 0, "expected jobToken to be issued");
+      assert.equal(
+        rt.server.jobTokens.validate(issuedToken, "matmul-cpu"),
+        false,
+        "issued jobToken must be revoked on abort during dispatchJob",
+      );
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await rt.close();
+      await baseBus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

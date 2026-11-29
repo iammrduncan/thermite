@@ -1,4 +1,4 @@
-import type { joinMachine } from "@thermite/runner";
+import type { bootRunnerDaemon, joinMachine } from "@thermite/runner";
 
 type R<T> = Readonly<T>;
 type S = string;
@@ -7,10 +7,21 @@ type Env = R<Record<S, S | undefined>>;
 export type ExecCommandInput = R<{ file: S; args: readonly S[]; cwd?: S; env?: Env; input?: S }>;
 export type ExecCommandResult = R<{ exitCode: number; stdout: S; stderr: S }>;
 type ExecFn = (c: ExecCommandInput) => Promise<ExecCommandResult>;
-type I1 = { stdout?: (s: S) => void; stderr?: (s: S) => void; env?: Env; cwd?: S };
-type I2 = { fetch?: typeof fetch; execCommand?: ExecFn; joinMachine?: typeof joinMachine };
+type I1 = {
+  stdout?: (s: S) => void;
+  stderr?: (s: S) => void;
+  env?: Env;
+  cwd?: S;
+  signal?: AbortSignal;
+};
+type I2 = {
+  fetch?: typeof fetch;
+  execCommand?: ExecFn;
+  joinMachine?: typeof joinMachine;
+  bootRunnerDaemon?: typeof bootRunnerDaemon;
+};
 export type CliIo = R<I1 & I2>;
-export type ResolvedCliIo = Required<CliIo>;
+export type ResolvedCliIo = R<Required<Omit<CliIo, "signal">> & Pick<CliIo, "signal">>;
 type C1 = { baseUrl: S; explicitUrl: boolean; token?: S; cliTokens: readonly S[]; envToken?: S };
 export type CliContext = R<C1 & { json: boolean; io: ResolvedCliIo }>;
 export class CliUsageError extends Error {

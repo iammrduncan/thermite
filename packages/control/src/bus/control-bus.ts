@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   AckPolicy,
@@ -48,7 +48,8 @@ export type MachineHeartbeatMessage = R<{
 export type LiveMessage = R<{ subject: string; data: unknown; at: number }>;
 export type PublishEventOptions = R<{ msgId?: string; headers?: R<Record<string, string>> }>;
 export type SubscriptionHandle = { unsubscribe(): void };
-export type SyncUsersConfigOptions = NatsUsersConfigOptions & R<{ configPath: string }>;
+export type SyncUsersConfigOptions = NatsUsersConfigOptions &
+  R<{ configPath: string; fileMode?: number }>;
 export type NatsControlBusOptions = R<{
   servers: string | readonly string[];
   controlSeed: string | Uint8Array;
@@ -131,10 +132,22 @@ function buildConnOpts(
   };
 }
 
-export async function writeNatsConfigAtomic(configPath: string, content: string): Promise<void> {
-  await mkdir(dirname(configPath), { recursive: true });
+export async function writeNatsConfigAtomic(
+  configPath: string,
+  content: string,
+  mode = 0o600,
+): Promise<void> {
+  const existing = await lstat(configPath).catch(() => null);
+  if (existing?.isSymbolicLink()) {
+    throw new ThermiteError(
+      "FORBIDDEN",
+      `Refusing to write NATS config through symlink: ${configPath}`,
+    );
+  }
+  await mkdir(dirname(configPath), { recursive: true, mode: 0o755 });
   const tmp = `${configPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-  await writeFile(tmp, content, { mode: 0o600 });
+  await writeFile(tmp, content, { mode });
+  await chmod(tmp, mode);
   await rename(tmp, configPath);
 }
 
@@ -255,7 +268,11 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
       });
     },
     async syncUsersConfig(syncOpts) {
-      await writeNatsConfigAtomic(syncOpts.configPath, renderNatsUsersConfig(syncOpts));
+      await writeNatsConfigAtomic(
+        syncOpts.configPath,
+        renderNatsUsersConfig(syncOpts),
+        syncOpts.fileMode ?? 0o600,
+      );
       await bus.reloadServer();
     },
     async close() {

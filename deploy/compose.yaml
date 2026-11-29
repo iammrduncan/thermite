@@ -1,0 +1,75 @@
+name: thermite
+
+services:
+  control:
+    image: ${THERMITE_IMAGE:-ghcr.io/iammrduncan/thermite:v1.0.0}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    user: "${THERMITE_UID:-1000}:${THERMITE_GID:-1000}"
+    ports:
+      - "127.0.0.1:${THERMITE_PORT:-8800}:8800"
+    environment:
+      THERMITE_DATABASE_URL: postgres://thermite:${THERMITE_PG_PASSWORD:?required}@db:5432/thermite
+      THERMITE_NATS_URL: nats://nats:4222
+      THERMITE_NATS_WS_URL: ws://nats:9222
+      THERMITE_NATS_CONFIG_PATH: /var/lib/thermite/nats/users.conf
+      THERMITE_NATS_OMIT_JETSTREAM: "1"
+      THERMITE_SECRET_KEY_PATH: /etc/thermite/secret.key
+      THERMITE_DATA_DIR: /var/lib/thermite/data
+      THERMITE_HOST: 0.0.0.0
+      THERMITE_PORT: "8800"
+      THERMITE_NO_AUTH_LOOPBACK: ${THERMITE_NO_AUTH_LOOPBACK:-0}
+    volumes:
+      - /etc/thermite/secret.key:/etc/thermite/secret.key:ro
+      - /var/lib/thermite/data:/var/lib/thermite/data
+      - /var/lib/thermite/nats:/var/lib/thermite/nats
+      - /var/lib/thermite/control/requests:/var/lib/thermite/control/requests
+    depends_on:
+      db:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8800/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  nats:
+    image: docker.io/library/nats:2.15.1-alpine@sha256:7ae34c25dfd6fe2e01c6483eabef20d796690fdcac6c4d94ca780a6cf9877fde
+    command: ["-c", "/etc/nats/nats.conf"]
+    ports:
+      - "${THERMITE_NATS_BIND:-127.0.0.1:4222}:4222"
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro
+      - /var/lib/thermite/nats:/etc/nats/dynamic:ro
+      - thermite_nats:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  db:
+    image: docker.io/pgvector/pgvector:0.8.7-pg18-trixie@sha256:ab49524d18df7200b74ac9a475e1db6297fc1eb57da4c214c63d10ecc4b754fa
+    environment:
+      POSTGRES_DB: thermite
+      POSTGRES_USER: thermite
+      POSTGRES_PASSWORD: ${THERMITE_PG_PASSWORD:?required}
+    volumes:
+      - thermite_pg:/var/lib/postgresql
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "thermite", "-d", "thermite"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  thermite_nats:
+  thermite_pg:

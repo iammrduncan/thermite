@@ -5,6 +5,7 @@ import { createUser } from "@nats-io/nkeys";
 import type { DeviceInfo } from "@thermite/core/machine";
 import type { DevicePlugin, WallPlugin, WallSelfTestTargets } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins } from "./devices/index.ts";
+import { createWallHostPlugin } from "./runtime.ts";
 import { type ServiceFileResult, writeServiceFile } from "./service.ts";
 import { createWallContainerPlugin } from "./wall/index.ts";
 import { runActiveWallSelfTest, type WallCheckProof } from "./worker.ts";
@@ -13,7 +14,12 @@ type R<T> = Readonly<T>;
 type C1 = { machineId: string; controlUrl: string; natsUrl: string; wsFallbackUrl?: string };
 export type RunnerConfigFile = R<C1 & { wallPlugin: string; wallVersion: string }>;
 type J1 = { controlUrl: string; token: string; configDir: string; name?: string };
-type J2 = { devicePlugins?: readonly DevicePlugin[]; wall?: WallPlugin; fetchImpl?: typeof fetch };
+type J2 = {
+  devicePlugins?: readonly DevicePlugin[];
+  wall?: WallPlugin;
+  wallMode?: "container" | "host";
+  fetchImpl?: typeof fetch;
+};
 type J3 = {
   selfTestTargets?: WallSelfTestTargets;
   platform?: NodeJS.Platform;
@@ -39,7 +45,11 @@ const writeSecret = async (path: string, content: string) => {
 export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   const fetchFn = opts.fetchImpl ?? fetch;
   const controlUrl = opts.controlUrl.replace(/\/+$/, "");
-  const wall = opts.wall ?? createWallContainerPlugin();
+  let wall: WallPlugin;
+  if (opts.wall) wall = opts.wall;
+  else if (opts.wallMode === "host") wall = createWallHostPlugin();
+  else if (!opts.wallMode || opts.wallMode === "container") wall = createWallContainerPlugin();
+  else throw new Error(`Unsupported runner wallMode "${String(opts.wallMode)}"`);
   const plugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
   const post = (p: string, body: unknown) =>
     fetchFn(`${controlUrl}${p}`, {

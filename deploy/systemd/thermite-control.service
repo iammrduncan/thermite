@@ -1,0 +1,25 @@
+[Unit]
+Description=Apply queued Thermite Control host actions
+Documentation=https://usethermite.com
+After=thermite.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/thermite
+EnvironmentFile=-/etc/thermite/thermite.env
+ExecStart=/usr/local/bin/thermite apply
+TimeoutStartSec=600
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/thermite /var/lib/thermite /etc/thermite -/var/lib/containers -/run/libpod -/run/containers -/run/crun -/run/netns -/run/podman -/var/lib/docker -/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target
