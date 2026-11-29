@@ -1220,7 +1220,7 @@
       </nav>
 
       <div class="header-actions">
-        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-10">Goal 10</a>
+        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-13">Goal 13</a>
         <a class="btn btn-sm header-doc-btn" href="../cutover-runbook.md">Cutover Runbook</a>
         <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
           <span id="theme-label">Dark</span>
@@ -1239,7 +1239,8 @@
         <a href="../decisions.md">Decisions</a>
       </div>
       <div class="mobile-drawer-docs">
-        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-10">Goal 10 Handoff</a>
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-13">Goal 13 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-10">Goal 10 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-8">Goal 8 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-7">Goal 7 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
@@ -1264,14 +1265,15 @@
             <h1>Goal Handoffs Hub</h1>
             <p class="lead">
               Hands-on verification guides, Magnesium-built live API &amp; MCP portal launchers, Magnesium design guidelines &amp; anti-slop gallery links, relative-path code walkthroughs, and honest scorecards for every completed goal on branch <code>v1</code>.
-              Wave 1 (Goals 0–8) is complete and Wave 2 plugin delivery is underway with <strong>Goal 10</strong> (independent device &amp; compute plugins + GitLab/Gitea PR adapters, <code>0</code> <code>packages/core</code> LOC added).
+              Wave 1 (Goals 0–8) is complete, and Wave 2/3 plugin delivery now ships both <strong>Goal 10</strong> (device/compute plugins + multi-forge <code>git-sync</code>) and <strong>Goal 13</strong> (<code>knowledge-semantic</code> on <code>pgvector</code> <code>halfvec</code> HNSW + isolated <code>knowledge-ingest-pdf</code> on <code>KbPluginHooks</code>, <code>0</code> <code>packages/core</code> &amp; <code>0</code> <code>packages/control</code> LOC added).
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-10">Goal 10 Handoff</a>
+              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-13">Goal 13 Handoff</a>
+              <a class="btn" href="#handoff-guide" data-jump-goal="goal-10">Goal 10 Handoff</a>
               <a class="btn" href="../cutover-runbook.md">v1.0.0 Cutover Runbook</a>
               <a class="btn" href="#top-launchers">Live Web UI &amp; Portal</a>
               <a class="btn" href="#gallery-launcher">Magnesium Gallery</a>
-              <a class="btn" href="#tracker">Wave 1 &amp; 2 Tracker</a>
+              <a class="btn" href="#tracker">Wave 1–3 Tracker</a>
               <a class="btn" href="#standing-rules">4 Standing Rules</a>
               <a class="btn" href="./index.html">Architecture</a>
             </div>
@@ -1280,13 +1282,13 @@
           <aside class="hero-summary-box" aria-label="v1 execution snapshot">
             <div class="hero-summary-title">
               <span>Branch <code>v1</code> Build Snapshot</span>
-              <span class="chip chip-good">Wave 1 Done · G10 Done</span>
+              <span class="chip chip-good">Wave 1 · G10 · G13 Done</span>
             </div>
             <ul class="hero-summary-list">
-              <li><span class="k">Latest Completed</span><span class="v mono">Goal 10 (Devices, Cloud &amp; Forges)</span></li>
-              <li><span class="k">Core Footprint (G10)</span><span class="v mono">0 core LOC · 5 plugins (2,806 LOC)</span></li>
-              <li><span class="k">Next Up (Owner Order)</span><span class="v">Goal 13 · knowledge-semantic (pgvector)</span></li>
-              <li><span class="k">Goal 10 Verification</span><span class="v mono">32/32 G10 + 6/6 CLI · 18/18 audit</span></li>
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 13 (Semantic &amp; Ingest KB)</span></li>
+              <li><span class="k">Core Footprint (G13)</span><span class="v mono">0 core/control LOC · 2 plugins (2,064 LOC)</span></li>
+              <li><span class="k">Next Up (Owner Choice)</span><span class="v">Deferred plugins (G11 / G12 / G9) or v1 VM test</span></li>
+              <li><span class="k">Goal 13 Verification</span><span class="v mono">12/12 G13 tests · 20/20 audit fixes</span></li>
               <li><span class="k">Wave 1 Cutover</span><span class="v">Owner-ready (<a href="../cutover-runbook.md">cutover-runbook.md</a>)</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
@@ -1368,8 +1370,8 @@
           </div>
 
           <div class="next-goal-bar">
-            <span class="section-kicker" style="margin:0;">Next Step (Owner Order) — Goal 13:</span>
-            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 13 from docs/plan/v1/roadmap.md on branch v1 (semantic and extended Knowledge plugins: knowledge-semantic on pgvector halfvec HNSW + optional knowledge-ingest-pdf on KbPluginHooks)</div>
+            <span class="section-kicker" style="margin:0;">Next Step (Deferred Plugins: Goal 11 / 12 / 9, or v1 VM Test):</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 11 from docs/plan/v1/roadmap.md on branch v1 (optional web-pairing Noise+Ed25519 QR/SAS WebRTC bridge and VitePWA, 0 core LOC)</div>
             <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
           </div>
 
@@ -1391,7 +1393,7 @@
             <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
             <h2>Wave 1 Progress Tracker (Goals 0–8)</h2>
             <p>
-              Select <strong>Goal 10</strong> (in Wave 2 below) or <strong>Goals 8–1</strong> to open its hands-on handoff walkthrough.
+              Select <strong>Goal 13</strong> or <strong>Goal 10</strong> (in Wave 2 &amp; 3 below), or <strong>Goals 8–1</strong>, to open its hands-on handoff walkthrough.
               Wave 1 is complete; Goals 9–14 ship strictly as optional plugins with zero core edits.
             </p>
           </div>
@@ -1519,8 +1521,8 @@
 
         <div class="post-mvp-wrap" aria-label="Wave 2 and Post-MVP plugin milestones Goals 9 through 14">
           <div class="post-mvp-head">
-            <h3 style="margin:0;">Wave 2 &amp; Plugin Milestones (Goals 9–14)</h3>
-            <span class="quiet-meta mono">Goal 9 Deferred · Goal 10 Done · Goal 13 Next · 0 core LOC</span>
+            <h3 style="margin:0;">Wave 2 &amp; 3 Plugin Milestones (Goals 9–14)</h3>
+            <span class="quiet-meta mono">Goal 10 Done · Goal 13 Done · Goals 9 / 11 / 12 Deferred · Goal 14 Planned · 0 core LOC</span>
           </div>
           <div class="post-mvp-grid">
             <div class="milestone-card">
@@ -1536,7 +1538,7 @@
               </div>
             </div>
 
-            <button type="button" class="milestone-card is-selected" data-select-goal="goal-10">
+            <button type="button" class="milestone-card" data-select-goal="goal-10">
               <div class="milestone-top">
                 <span class="milestone-id">GOAL 10 · v1.1</span>
                 <span class="chip chip-good">Done</span>
@@ -1545,7 +1547,7 @@
               <div class="milestone-desc"><code>device-vulkan</code>/<code>rocm</code>, <code>compute-ssh</code>/<code>k8s</code>/<code>runpod</code>, plus GitLab MR &amp; Gitea/Forgejo PR adapters in bundled <code>git-sync</code>.</div>
               <div class="milestone-foot">
                 <span>0 core LOC · 2,806 plugin LOC · 18 audit fixes</span>
-                <span>Viewing handoff</span>
+                <span>Open Goal 10 handoff</span>
               </div>
             </button>
 
@@ -1575,18 +1577,18 @@
               </div>
             </div>
 
-            <div class="milestone-card is-next">
+            <button type="button" class="milestone-card is-selected" data-select-goal="goal-13">
               <div class="milestone-top">
                 <span class="milestone-id">GOAL 13 · v1.2</span>
-                <span class="chip chip-needs">Next</span>
+                <span class="chip chip-good">Done</span>
               </div>
               <div class="milestone-title">Semantic &amp; Extended Knowledge</div>
-              <div class="milestone-desc"><code>knowledge-semantic</code> (<code>pgvector</code> partial <code>halfvec</code> HNSW + cosine RRF) &amp; optional <code>knowledge-ingest-pdf</code> on <code>KbPluginHooks</code>.</div>
+              <div class="milestone-desc"><code>knowledge-semantic</code> (<code>pgvector</code> partial <code>halfvec</code> HNSW + cosine RRF) &amp; isolated <code>knowledge-ingest-pdf</code> (PDF/HTML/DOCX) on <code>KbPluginHooks</code>; <code>knowledge-bm25</code> skipped per Goal 6 gate.</div>
               <div class="milestone-foot">
-                <span>Owner order: Next up</span>
-                <span>Wave 3</span>
+                <span>0 core/control LOC · 2,064 plugin LOC · 20 audit fixes</span>
+                <span>Viewing handoff</span>
               </div>
-            </div>
+            </button>
 
             <div class="milestone-card">
               <div class="milestone-top">
@@ -1606,7 +1608,7 @@
     </section>
 
     <!-- =====================================================================
-         SECTION 3: Interactive Goal Handoff Guides (Goal 10 Default, Goal 8..Goal 1)
+         SECTION 3: Interactive Goal Handoff Guides (Goal 13 Default, Goal 10, Goal 8..Goal 1)
          ===================================================================== -->
     <section id="handoff-guide" class="section">
       <div class="wrap">
@@ -1619,9 +1621,13 @@
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
-          <button id="tab-goal-10" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-10" data-goal-tab="goal-10">
-            <span>Goal 10 · Devices, Cloud &amp; Forges</span>
+          <button id="tab-goal-13" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-13" data-goal-tab="goal-13">
+            <span>Goal 13 · Semantic &amp; Ingest Knowledge</span>
             <span class="tab-meta">Latest</span>
+          </button>
+          <button id="tab-goal-10" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-10" data-goal-tab="goal-10">
+            <span>Goal 10 · Devices, Cloud &amp; Forges</span>
+            <span class="tab-meta">2,806 LOC</span>
           </button>
           <button id="tab-goal-8" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-8" data-goal-tab="goal-8">
             <span>Goal 8 · Daemons, setup.sh, Docs &amp; Cutover</span>
@@ -1658,9 +1664,315 @@
         </div>
 
         <!-- ===================================================================
-             TAB PANEL: GOAL 10 (Featured Default — Wave 2 Devices, Cloud & Forges)
+             TAB PANEL: GOAL 13 (Featured Default — Wave 3 Semantic & Ingest KB)
              =================================================================== -->
-        <div id="panel-goal-10" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-10">
+        <div id="panel-goal-13" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-13">
+          <div class="panel-stack">
+
+            <!-- 1. Verify Goal 13 Knowledge Plugins & Zero Core/Control Bloat -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 13 · Step 1 of 4</p>
+                  <h3>Verify Semantic &amp; Document-Ingest Knowledge Plugins &amp; Hygiene</h3>
+                  <p style="font-size:13px;margin-top:4px;">Run auto-discovered typecheck and Biome lint across <code>packages/</code> and <code>plugins/</code>, execute the <code>knowledge-semantic</code> (<code>pgvector</code> <code>halfvec</code> HNSW + cosine RRF + fallback) and <code>knowledge-ingest-pdf</code> (isolated <code>-pgid</code> PDF/HTML/DOCX extractor) test suites, and confirm zero edits in <code>packages/core</code> and <code>packages/control</code>.</p>
+                </div>
+                <span class="quiet-meta mono">0 Core/Control LOC · 2 Plugins · 12 / 12 G13 Tests · 20 / 20 Audit</span>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Auto-Discovered Plugin Typecheck &amp; Biome Lint (<code>packages/</code> + <code>plugins/</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 15 tsconfigs pass (7 plugins auto-discovered) · 0 Biome errors across 335 files</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Verify both Goal 13 plugins typecheck and lint cleanly without custom wiring</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g13-cmd-1">Copy</button>
+                    </div>
+                    <pre><code id="g13-cmd-1">npm run typecheck &amp;&amp; npm run lint</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong><code>knowledge-semantic</code> Suite (RRF B3 Lift, Cosine Gate, Fallback, SSRF &amp; <code>halfvec</code> HNSW)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 7 / 7 pass (+100 pp B3 lift 0% -&gt; 100%, 100% B1/B4 preserved, mode=off 0 calls, 503/timeout fallback, bounded HTTP stream, timed DNS/NAT64/SSRF, halfvec HNSW + iterative_scan)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Run real PGlite + loopback /v1/embeddings suite (optional live pgvector env var)</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g13-cmd-2">Copy</button>
+                    </div>
+                    <pre><code id="g13-cmd-2">node scripts/test.mjs plugins/knowledge-semantic/tests/knowledge-semantic.test.ts
+# Optional live pgvector PG 18 container run:
+# THERMITE_PGVECTOR_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres node scripts/test.mjs plugins/knowledge-semantic/tests/knowledge-semantic.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong><code>knowledge-ingest-pdf</code> Suite (PDF / HTML / XHTML / DOCX, Bomb Guards &amp; <code>-pgid</code> Kills)</strong>
+                    </div>
+                    <span class="expect-note">Expect: 5 / 5 pass (linear O(N) HTML/DOCX &amp; PDF parsers, ZIP/PDF/Contents-ref bombs, DTD &amp; trailer /Encrypt rejection, stdin pdftotext + O_NOFOLLOW, oracle-free allowedRoots, -pgid unload drain)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Run isolated subprocess extractor, bomb-defense, and real PGlite KB integration suite</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g13-cmd-3">Copy</button>
+                    </div>
+                    <pre><code id="g13-cmd-3">node scripts/test.mjs plugins/knowledge-ingest-pdf/tests/knowledge-ingest-pdf.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">04</span>
+                      <strong>Zero Core/Control Bloat &amp; Public-Repo Check</strong>
+                    </div>
+                    <span class="expect-note">Expect: 0 lines changed in packages/core &amp; packages/control · 0 public-check hits in Goal 13 files</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Verify pure KbPluginHooks isolation and public-content hygiene</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g13-cmd-4">Copy</button>
+                    </div>
+                    <pre><code id="g13-cmd-4">git diff --stat packages/core packages/control
+npm run check:public &amp;&amp; node scripts/checks/public.mjs --untracked</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 13 · Step 2 of 4</p>
+                  <h3>"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root. Zero edits landed in <code>packages/core</code>, <code>packages/control</code>, <code>packages/runner</code>, <code>packages/cli</code>, <code>packages/ui</code>, <code>deploy/</code>, or <code>package-lock.json</code>.</p>
+                </div>
+                <span class="quiet-meta mono">2,064 Plugin LOC (879 Semantic + 1,185 Ingest) · 0 Core/Control LOC</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:190px;">Subsystem</th>
+                      <th>Relative Paths &amp; Size</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong><code>knowledge-semantic</code> Lifecycle &amp; RRF Lane</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/knowledge-semantic/plugin.json</code> (58 LOC)<br>
+                        <code>plugins/knowledge-semantic/src/index.ts</code> (304 LOC)<br>
+                        <code>plugins/knowledge-semantic/tests/knowledge-semantic.test.ts</code> (1,342 LOC)
+                      </td>
+                      <td>Pure <code>KbPluginHooks</code> plugin exporting <code>KNOWLEDGE_SEMANTIC_MANIFEST</code> &amp; <code>createSemanticKnowledgePlugin(opts?)</code>. Bounded non-blocking <code>onItemIndexed</code> batch queue with <code>content_sha256</code> skip + vector cache; cosine-gated <code>semantic</code> RRF lane with seamless Core FTS fallback on <code>mode === "off"</code>, <code>503</code>, or timeout; validated <code>knowledge-semantic.status</code> &amp; <code>knowledge-semantic.reindex</code> (<code>batchSize</code> <code>1..256</code>, accurate per-batch <code>embedded</code> counts); <code>t.provide({ status, flush, reindex })</code>; clean unload abort/drain.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>OpenAI-Compatible Batch Embedder &amp; SSRF Guards</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/knowledge-semantic/src/embedder.ts</code> (306 LOC)
+                      </td>
+                      <td><code>off | local | remote</code> OpenAI-compatible client normalizing <code>/v1/embeddings</code> vs <code>/embeddings</code>; enforces <code>https:</code> on <code>remote</code>; blocks cloud metadata SSRF across literal &amp; timed abort-aware DNS-resolved IPv4/IPv6/mapped + RFC 8215 NAT64 (<code>64:ff9b:1::/48</code>) targets; uses <code>redirect: "manual"</code>; streams responses with bounded caps (<code>64 KiB</code> error / <code>16 MiB</code> OK + stream cancel); scrubs secrets across error bodies &amp; <code>statusText</code> before slicing; validates finite L2-normalized vectors.</td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>pgvector</code> <code>halfvec</code> HNSW &amp; Scoped Search</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/knowledge-semantic/src/pgvector.ts</code> (269 LOC)
+                      </td>
+                      <td>Owns <code>plugin_knowledge_semantic.chunk_embeddings</code> (<code>ON DELETE CASCADE</code>); auto-detects <code>pgvector</code> <code>public.halfvec</code> with <code>jsonb</code> fallback for PGlite &amp; upgrades legacy <code>jsonb</code> schemas via <code>ADD COLUMN IF NOT EXISTS</code>; builds lazy partial <code>halfvec</code> HNSW per <code>(model, dims)</code> (<code>idx_kb_sem_hnsw_&lt;hash16&gt;</code>); queries via <code>OPERATOR(public.&lt;=&gt;)</code> with <code>SET LOCAL hnsw.iterative_scan = 'relaxed_order'</code>, <code>hnsw.ef_search</code>, PG <code>'NaN'::float8</code> guard, full <code>KbScopeFilter</code>, <code>minCosine</code> gate, and best-chunk dedupe.</td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>knowledge-ingest-pdf</code> Runner &amp; <code>-pgid</code> Isolation</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/knowledge-ingest-pdf/plugin.json</code> (43 LOC)<br>
+                        <code>plugins/knowledge-ingest-pdf/src/index.ts</code> (282 LOC)<br>
+                        <code>plugins/knowledge-ingest-pdf/tests/knowledge-ingest-pdf.test.ts</code> (990 LOC)
+                      </td>
+                      <td>Zero external npm dependencies (<code>@thermite/core</code> only). Exports <code>KNOWLEDGE_INGEST_PDF_MANIFEST</code>, <code>SUPPORTED_INGEST_MIMES</code>, <code>createIngestExtractor(opts?)</code>, and <code>createKnowledgeIngestPdfPlugin(opts?)</code> (<code>registerExtractor</code> + <code>provide({ extractor })</code>). Clamps caller <code>maxBytes</code>/<code>maxPages</code>/<code>maxChars</code>/<code>timeoutMs</code> to operator ceilings; isolates extraction in detached <code>-pgid</code> groups (<code>SIGTERM</code> -&gt; <code>SIGKILL</code>) and drains active workers on <code>PluginHost.unload()</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Isolated Worker &amp; Path / TOCTOU Confinement</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/knowledge-ingest-pdf/src/worker.ts</code> (254 LOC)
+                      </td>
+                      <td>Isolated Node stdin/stdout worker (<code>{ path, mime, limits, preferPdftotext, allowedRoots }</code> -&gt; <code>{ text, pages?, note? }</code>). Oracle-free component-by-component <code>resolveConfinedPath</code> enforces <code>allowedRoots</code> across <code>..</code>, sibling-prefix, directory/chained dangling symlinks &amp; loops (<code>FORBIDDEN</code>); reads via POSIX <code>O_RDONLY | O_NOFOLLOW | O_NONBLOCK</code> + <code>fstatSync</code>; pipes already-bounded bytes over stdin to <code>pdftotext -enc UTF-8 -l &lt;maxPages&gt; - -</code> (zero path TOCTOU/flag injection) with pure-Node PDF fallback.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Zero-Dep PDF, HTML/XHTML &amp; DOCX Parsers</strong></td>
+                      <td class="path-cell">
+                        <code>plugins/knowledge-ingest-pdf/src/parsers.ts</code> (649 LOC)
+                      </td>
+                      <td><code>extractPdfBuiltin</code>: indirect objects + <code>/Length</code>, trailer <code>/Encrypt</code> rejection, iterative depth/node-capped <code>/Pages</code>/<code>/Kids</code> traversal, total decoded-bytes &amp; <code>4,096</code> <code>/Contents</code> ref caps (compressed + uncompressed), bounded <code>inflateSync</code>, linear text-op &amp; UTF-16BE decoding. <code>extractHtmlToMarkdown</code>: linear O(N) scanners stripping comments/<code>&lt;script&gt;</code>/<code>&lt;style&gt;</code>/<code>&lt;svg&gt;</code> (incl. unclosed to EOF), single-pass <code>decodeXmlEntities</code>, NUL rejection. <code>extractDocxToMarkdown</code>: bounded PKZIP w/ path/duplicate/LFH-CD checks, ECMA-376 DTD/<code>ENTITY</code> rejection, linear <code>&lt;w:p&gt;</code>/<code>&lt;w:t&gt;</code> Markdown.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 3. Architecture Seams, Security Hardening & BM25 Benchmark Gate -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 13 · Step 3 of 4</p>
+                  <h3>Pure <code>KbPluginHooks</code> Seams, Defense-in-Depth &amp; Benchmark-Gated Scope</h3>
+                  <p style="font-size:13px;margin-top:4px;">Goal 13 validates Goal 6's extension contract without modifying a single line of Core or Control, while strictly honoring the Goal 6 empirical benchmark gate on optional extensions.</p>
+                </div>
+                <span class="quiet-meta mono">KbPluginHooks · Zero Core/Control Edits</span>
+              </div>
+
+              <div class="two-col">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Zero Core &amp; Control Coupling</h4>
+                  <ul class="clean-list">
+                    <li><strong><code>0</code> Core &amp; <code>0</code> Control LOC Added:</strong> Both <code>knowledge-semantic</code> and <code>knowledge-ingest-pdf</code> plug into <code>PluginHost</code> solely via public <code>KbPluginHooks</code> (<code>registerSearchLane</code>, <code>onItemIndexed</code>, <code>registerExtractor</code>, <code>registerActions</code>, <code>provide</code>, <code>sql</code>).</li>
+                    <li><strong>Seamless Core FTS Fallback:</strong> With default <code>mode === "off"</code>, <code>knowledge-semantic</code> issues zero HTTP calls and zero extra schema writes; when an embedder returns <code>503</code> or times out, search degrades transparently to Core PG 18 FTS with zero query errors.</li>
+                    <li><strong>Zero External npm Dependencies:</strong> <code>knowledge-ingest-pdf</code> uses only Node built-ins (<code>node:zlib</code>, <code>node:fs</code>, <code>node:child_process</code>) and <code>@thermite/core</code>, leaving <code>package-lock.json</code> untouched.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">SSRF, Archive-Bomb &amp; Process-Group Hardening</h4>
+                  <ul class="clean-list">
+                    <li><strong>Embedder Network &amp; Secret Hygiene:</strong> Remote mode requires <code>https:</code>, blocks literal &amp; timed abort-aware DNS cloud metadata targets (IPv4/IPv6/mapped + RFC 8215 <code>64:ff9b:1::/48</code>), enforces <code>redirect: "manual"</code>, streams HTTP bodies under strict byte caps (<code>64 KiB</code> error / <code>16 MiB</code> OK), validates finite L2-normalized vectors, and scrubs secrets across error bodies &amp; <code>statusText</code> before slicing.</li>
+                    <li><strong>Detached <code>-pgid</code> Extraction Isolation:</strong> Every PDF/HTML/DOCX parse runs inside a detached child process group terminated via <code>-pgid</code> (<code>SIGTERM</code> -&gt; <code>SIGKILL</code>) on operator-clamped <code>timeoutMs</code>, <code>AbortSignal</code>, or plugin unload (with active-worker drain on <code>PluginHost.unload()</code>).</li>
+                    <li><strong>O(N) Scanners, Bomb &amp; Path Confinement:</strong> Linear O(N) HTML/DOCX scanners, bounded decompression &amp; uncompressed PDF <code>/Contents</code> stream caps (<code>4,096</code> refs), iterative <code>/Pages</code> walk, trailer <code>/Encrypt</code> &amp; DOCX DTD/<code>ENTITY</code> rejection, ZIP LFH/CD consistency checks, POSIX <code>O_NOFOLLOW | O_NONBLOCK</code> + stdin-piped <code>pdftotext</code>, and oracle-free <code>allowedRoots</code> symlink confinement.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="honest-box" style="margin-top:16px;">
+                <h4 style="margin:0;font-size:14px;color:var(--ink);">Why <code>knowledge-bm25</code> Was Intentionally Skipped (Goal 6 Benchmark Gate)</h4>
+                <p style="font-size:13px;margin-top:6px;">
+                  Per <a href="../goal-6-kb-benchmark.md"><code>docs/plan/v1/goal-6-kb-benchmark.md</code></a> §4 and <a href="../roadmap.md"><code>docs/plan/v1/roadmap.md</code></a> Goal 13, an optional <code>knowledge-bm25</code> (<code>pg_textsearch</code>) plugin was strictly gated on delivering <strong><code>&gt;= +8 percentage points</code></strong> Recall@10 lift on B2 or B4 over Core FTS.
+                  In the real PostgreSQL 18.7 benchmark at both <code>30,000</code> and <code>150,000</code> chunks, Core native dual <code>tsvector</code> (<code>english</code> + <code>simple</code>) + <code>pg_trgm</code> + quadratic authority prior already hit <strong><code>100.0%</code> Recall@5 on B1</strong>, <strong><code>100.0%</code> Recall@10 on B2</strong>, and <strong><code>100.0%</code> Recall@10 &amp; P@1 on B4</strong> — leaving <strong><code>0 pp</code> remaining headroom</strong> (below the <code>&gt;= +8 pp</code> gate).
+                  Skipping <code>knowledge-bm25</code> avoids bundling or maintaining a non-standard PostgreSQL BM25 extension for zero measurable gain, while <code>KbPluginHooks</code> remains open if a future corpus ever shows lexical headroom.
+                </p>
+              </div>
+            </div>
+
+            <!-- 4. Goal 13 Scorecard, Honest Test Boundaries & Next Step -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 13 · Step 4 of 4</p>
+                  <h3>Goal 13 Scorecard, Honest Test Boundaries &amp; Next Step</h3>
+                </div>
+                <span class="quiet-meta mono">20 / 20 Audit Fixes · Goal 13 Done · 12 / 12 Tests</span>
+              </div>
+
+              <div class="kpi-strip">
+                <div class="kpi-cell">
+                  <div class="kpi-label">Core &amp; Control Bloat</div>
+                  <div class="kpi-val is-good num">0 LOC</div>
+                  <div class="kpi-sub"><code>packages/core</code>, <code>packages/control</code>, <code>runner</code>, <code>cli</code>, <code>ui</code> &amp; <code>package-lock.json</code> untouched</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">knowledge-semantic</div>
+                  <div class="kpi-val num">879 LOC</div>
+                  <div class="kpi-sub"><code>306</code> <code>embedder.ts</code> + <code>269</code> <code>pgvector.ts</code> + <code>304</code> <code>index.ts</code> · <code>7 / 7</code> tests · <code>+100 pp</code> B3 lift</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">knowledge-ingest-pdf</div>
+                  <div class="kpi-val num">1,185 LOC</div>
+                  <div class="kpi-sub"><code>649</code> <code>parsers.ts</code> + <code>254</code> <code>worker.ts</code> + <code>282</code> <code>index.ts</code> · <code>0</code> npm deps · <code>5 / 5</code> tests</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">knowledge-bm25 Gate</div>
+                  <div class="kpi-val is-good num">Skipped</div>
+                  <div class="kpi-sub">Core PG 18 FTS + <code>pg_trgm</code> hit <code>100%</code> B1/B2/B4 (<code>0 pp</code> headroom vs <code>&gt;= +8 pp</code> gate)</div>
+                </div>
+              </div>
+
+              <div class="two-col" style="margin-bottom:18px;">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Verified For Real (PGlite, Loopback HTTP &amp; Real <code>-pgid</code>)</h4>
+                  <ul class="clean-list">
+                    <li><strong>Semantic RRF Lift &amp; Isolation:</strong> Real PGlite <code>createKnowledgeStore</code> + <code>PluginHost</code> RRF verified <strong><code>+100 pp</code></strong> B3 conceptual Recall@10 lift (<code>0% -&gt; 100%</code>) with <strong><code>100%</code></strong> B1/B4 preservation, <code>minCosine</code> gating, default transcript exclusion, collection/run/facet/exclusion isolation, <code>ON DELETE CASCADE</code>, <code>OPERATOR(public.&lt;=&gt;)</code> under plugin <code>search_path</code>, and <code>mode=off</code> zero-call isolation.</li>
+                    <li><strong>Fallback, Loopback Embedder &amp; Audit Regressions (<code>7 / 7</code>):</strong> Verified seamless Core FTS fallback on <code>503</code> &amp; timeout, real local HTTP <code>/v1/embeddings</code> server, bounded streaming HTTP caps, timed DNS &amp; RFC 8215 NAT64 SSRF blocks, <code>statusText</code> scrubbing, <code>reindex({ batchSize: 0 })</code> rejection, <code>jsonb</code> -&gt; <code>halfvec</code> schema upgrade, and PG <code>'NaN'::float8</code> filtering.</li>
+                    <li><strong>Document Extraction, Linear Scanners &amp; <code>-pgid</code> Drain (<code>5 / 5</code>):</strong> Verified O(N) HTML/DOCX/PDF parsers, ZIP/PDF/<code>/Contents</code>-ref bomb guards, ECMA-376 DTD &amp; trailer <code>/Encrypt</code> rejection, iterative <code>/Pages</code> walk, <code>PluginHost.load</code> + real PGlite <code>writeItem</code> -&gt; <code>search</code>, stdin <code>pdftotext</code> + <code>O_NOFOLLOW</code>, oracle-free <code>allowedRoots</code>, operator limit clamping, and <code>unload()</code> <code>-pgid</code> worker drain.</li>
+                    <li><strong>Repo-Wide Tooling &amp; Audit:</strong> <code>npm run typecheck</code> (<code>15</code> configs), <code>npm run lint</code> (<code>335</code> files, <code>0</code> errors), <code>npm run check:design</code>, <code>check:public</code> (<code>0</code> hits in Goal 13 files), and all <code>20 / 20</code> independent audit findings (<code>0C / 5H / 8M / 7L</code>) verified.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Not Yet Run on Live External Daemons / Models (Honest Gap)</h4>
+                  <ul class="clean-list">
+                    <li><strong>Live <code>pgvector</code> Extension Server:</strong> In-process tests ran on PGlite (<code>jsonb</code> fallback) alongside exact <code>halfvec</code> HNSW DDL &amp; <code>SET LOCAL hnsw.iterative_scan = 'relaxed_order'</code> SQL verification; live PostgreSQL 18 <code>pgvector</code> execution is opt-in via <code>THERMITE_PGVECTOR_URL</code> (matching Goal 6's validated <code>pgvector</code> 0.8.7 30k benchmark at <code>7.41 ms</code> scoped p95).</li>
+                    <li><strong>Live Embedding Model Recall:</strong> B3 <code>+100 pp</code> lift ran with deterministic vectors and a loopback <code>/v1/embeddings</code> server rather than live local <code>llama.cpp</code> (<code>EmbeddingGemma 2</code> / <code>Qwen3-Embedding</code>) or hosted API model weights.</li>
+                    <li><strong>Real-World Complex / Scanned PDFs:</strong> Pure-Node FlateDecode/text-op parsing and optional stdin-piped <code>pdftotext</code> fallback were tested on synthetic multi-stream, cyclic, bomb, and encrypted PDFs; scanned OCR PDFs and arbitrary publisher layouts require system <code>poppler-utils</code> / external OCR.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span class="code-card-title">Next Deferred Plugin Milestone — Goal 11 (or Goal 12 / Goal 9)</span>
+                    <button type="button" class="btn btn-xs" data-copy-target="g13-next-goal-cmd">Copy command</button>
+                  </div>
+                  <pre><code id="g13-next-goal-cmd">/swarm /goal Execute Goal 11 from docs/plan/v1/roadmap.md on branch v1 (optional web-pairing Noise+Ed25519 QR/SAS WebRTC bridge and VitePWA, 0 core LOC)</code></pre>
+                </div>
+
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span class="code-card-title">Alternative Next Step — Hands-On VM / Live v1 Stack Verification</span>
+                    <button type="button" class="btn btn-xs" data-copy-target="g13-next-vm-cmd">Copy command</button>
+                  </div>
+                  <pre><code id="g13-next-vm-cmd"># Full workspace check + launch live Magnesium Control UI &amp; Portal (:8800) on v1
+npm run check -- --all &amp;&amp; THERMITE_HOST=0.0.0.0 npm run dev:portal</code></pre>
+                </div>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 20 security, reliability &amp; correctness findings (0 CRITICAL, 5 HIGH, 8 MEDIUM, 7 LOW) caught &amp; fixed during Goal 13 independent audit</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><strong>[HIGH #1] Unbounded HTTP response body read (<code>knowledge-semantic/src/embedder.ts</code>):</strong> replaced unbounded <code>res.text()</code> with streaming <code>readBoundedText()</code> via <code>res.body.getReader()</code> + <code>Content-Length</code> pre-check (<code>64 KiB</code> cap on <code>!res.ok</code>, <code>16 MiB</code> cap on <code>200 OK</code>, cancelling the stream on overflow).</li>
+                  <li><strong>[HIGH #2] Quadratic O(N²) ReDoS in HTML &amp; DOCX parsers (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> eliminated all lazy <code>[\s\S]*?</code> and <code>[^&gt;]*&gt;</code> cross-tag regexes (<code>&lt;!--</code>, <code>&lt;?</code>, <code>&lt;h1&gt;..&lt;h6&gt;</code>, <code>&lt;w:p&gt;</code>, <code>&lt;w:t&gt;</code>) via linear O(N) <code>indexOf</code> scanners.</li>
+                  <li><strong>[HIGH #3] Uncompressed PDF <code>/Contents</code> reference amplification bomb (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> charged both compressed and uncompressed stream bytes against <code>cap</code> (<code>totalDecoded</code>) and capped total <code>/Contents</code> stream references at <code>4,096</code>.</li>
+                  <li><strong>[HIGH #4] Unclosed HTML <code>&lt;!--</code> comment leakage (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> linear HTML comment stripping now removes unclosed <code>&lt;!--</code> comments through EOF.</li>
+                  <li><strong>[HIGH #5] <code>pdftotext</code> &amp; <code>openSync</code> TOCTOU (<code>knowledge-ingest-pdf/src/worker.ts</code>):</strong> piped already-bounded bytes over stdin to <code>pdftotext -enc UTF-8 -l &lt;maxPages&gt; - -</code> (eliminating path re-open &amp; flag injection) and opened files with POSIX <code>O_RDONLY | O_NOFOLLOW | O_NONBLOCK</code> (<code>ELOOP</code> -&gt; <code>FORBIDDEN</code>).</li>
+                  <li><strong>[MEDIUM #6] <code>reindex({ batchSize: 0 })</code> infinite loop (<code>knowledge-semantic/src/index.ts</code>):</strong> enforced <code>intIn(..., "batchSize", 1, 256)</code> directly inside <code>reindex()</code> and <code>embedAndStore()</code> (plus non-empty <code>collectionId</code> validation).</li>
+                  <li><strong>[MEDIUM #7] Caller limit ceiling bypass (<code>knowledge-ingest-pdf/src/index.ts</code>):</strong> clamped caller <code>limits.{maxBytes,maxPages,timeoutMs}</code> (alongside <code>maxChars</code>) with <code>Math.min(..., defX)</code> to enforce operator plugin ceilings.</li>
+                  <li><strong>[MEDIUM #8] DOCX <code>&lt;!DOCTYPE&gt;</code> internal-subset bypass (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> rejected any <code>word/document.xml</code> containing <code>&lt;!DOCTYPE</code> or <code>&lt;!ENTITY</code> with <code>ThermiteError("VALIDATION_ERROR")</code> per ECMA-376.</li>
+                  <li><strong>[MEDIUM #9] Standard PDF <code>trailer</code> <code>/Encrypt</code> bypass (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> added <code>hasEncryptedTrailer</code> scanning <code>trailer &lt;&lt; ... &gt;&gt;</code> dictionaries outside stream byte ranges for <code>/Encrypt</code>.</li>
+                  <li><strong>[MEDIUM #10] Deep <code>/Pages</code>/<code>/Kids</code> call-stack overflow (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> replaced recursive <code>walk()</code> with an explicit iterative stack bounded by <code>MAX_PDF_TREE_DEPTH = 256</code> and <code>MAX_PDF_TREE_NODES = 10_000</code>.</li>
+                  <li><strong>[MEDIUM #11] <code>allowedRoots</code> file-existence oracle (<code>knowledge-ingest-pdf/src/worker.ts</code>):</strong> added component-by-component <code>resolveConfinedPath</code> following symlink hops (cap <code>40</code>) so directory symlinks to missing targets, chained dangling symlinks, and loops consistently return <code>FORBIDDEN</code>.</li>
+                  <li><strong>[MEDIUM #12] Un-timed DNS lookup &amp; abort race (<code>knowledge-semantic/src/embedder.ts</code>):</strong> raced <code>resolveDns(host)</code> against <code>sig</code> via <code>raceAbort()</code> and re-checked <code>sig.aborted</code> immediately before and after DNS resolution.</li>
+                  <li><strong>[MEDIUM #13] <code>PluginHost.unload()</code> in-flight worker race (<code>knowledge-ingest-pdf/src/index.ts</code>):</strong> tracked active extraction promises in <code>setup(t)</code> and returned an async cleanup hook awaiting <code>Promise.allSettled([...active])</code> before <code>unload()</code> resolves.</li>
+                  <li><strong>[LOW #14] Unscrubbed <code>res.statusText</code> (<code>knowledge-semantic/src/embedder.ts</code>):</strong> scrubbed <code>res.statusText</code> through <code>scrubSecrets()</code> before <code>.slice(0, 240)</code> when error bodies are empty.</li>
+                  <li><strong>[LOW #15] RFC 8215 local-use NAT64 bypass (<code>knowledge-semantic/src/embedder.ts</code>):</strong> blocked <code>64:ff9b:1::/48</code> in <code>isBlockedEmbedderIp()</code>.</li>
+                  <li><strong>[LOW #16] <code>jsonb</code> -&gt; <code>pgvector</code> schema upgrade mismatch (<code>knowledge-semantic/src/pgvector.ts</code>):</strong> ran <code>ALTER TABLE chunk_embeddings ADD COLUMN IF NOT EXISTS embedding public.halfvec</code>, dropped legacy <code>NOT NULL</code> on <code>embedding_json</code>, and filtered <code>embedding IS NOT NULL</code> on <code>pgvector</code> queries.</li>
+                  <li><strong>[LOW #17] PostgreSQL <code>float8</code> <code>'NaN'</code> threshold bypass (<code>knowledge-semantic/src/pgvector.ts</code>):</strong> updated <code>buildHalfvecSearchSql</code> to <code>WHERE dist &lt;&gt; 'NaN'::float8 AND dist &lt;= (1.0 - $9)</code> plus <code>Number.isFinite</code> checks on both <code>pgvector</code> and <code>jsonb</code> paths.</li>
+                  <li><strong>[LOW #18] Mid-upsert <code>embedded</code> count &amp; mid-body abort masking (<code>knowledge-semantic/src/{index,embedder}.ts</code>):</strong> incremented <code>embedded</code> per completed batch in <code>embedAndStore()</code> and propagated mid-body timeout/abort errors cleanly instead of masking as <code>"invalid payload"</code>.</li>
+                  <li><strong>[LOW #19] ZIP differential hygiene (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> rejected unsafe entry paths (<code>..</code>, <code>\</code>, leading <code>/</code>, drive prefix, NUL), duplicate <code>word/document.xml</code>, and LFH/Central-Directory filename, method, and non-bit-3 size mismatches.</li>
+                  <li><strong>[LOW #20] Unclosed <code>&lt;script ...</code> &amp; comment-leading HTML sniffing (<code>knowledge-ingest-pdf/src/parsers.ts</code>):</strong> stripped unclosed <code>&lt;script ...</code> (no <code>&gt;</code>) through EOF and recognized HTML starting with <code>&lt;!--</code> in <code>sniffMimeFromBuffer</code>.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 10 (Wave 2 — Devices, Cloud & Forges)
+             =================================================================== -->
+        <div id="panel-goal-10" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-10" hidden>
           <div class="panel-stack">
 
             <!-- 1. Verify Goal 10 Plugins, Multi-Forge git-sync & Zero Core Bloat -->
@@ -4683,7 +4995,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       <div class="footer-inner">
         <div>
           <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
-          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Wave 1 (Goals 0–8) &amp; Goal 10 complete · Next: Goal 13.</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Wave 1 (Goals 0–8), Goal 10 &amp; Goal 13 complete.</div>
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture</a>
@@ -4804,14 +5116,14 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       /* =====================================================================
-         3. Goal Handoff Tabs + Wave 1 Milestone Sync
+         3. Goal Handoff Tabs + Wave 1-3 Milestone Sync
          ===================================================================== */
       const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
       const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
-      const goalIds = ["goal-10", "goal-8", "goal-7", "goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
+      const goalIds = ["goal-13", "goal-10", "goal-8", "goal-7", "goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
 
       function selectGoal(goalId, scrollToGuide) {
-        const id = goalIds.includes(goalId) ? goalId : "goal-10";
+        const id = goalIds.includes(goalId) ? goalId : "goal-13";
         tabBtns.forEach((btn) => {
           const active = btn.dataset.goalTab === id;
           btn.setAttribute("aria-selected", String(active));
@@ -4856,7 +5168,12 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       const initialHash = window.location.hash.replace(/^#/, "");
-      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-10", false);
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-13", false);
+
+      window.addEventListener("hashchange", () => {
+        const h = window.location.hash.replace(/^#/, "");
+        if (goalIds.includes(h)) selectGoal(h, false);
+      });
 
       /* =====================================================================
          4. Dynamic Origin Helper (Portal :8800 & Magnesium Gallery :5174)

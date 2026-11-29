@@ -1,0 +1,58 @@
+{
+  "name": "knowledge-semantic",
+  "version": "1.0.0",
+  "description": "Optional pgvector halfvec HNSW semantic search lane for Thermite Knowledge Base with local and remote OpenAI-compatible embeddings.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./src/index.ts",
+      "settings": [
+        {
+          "name": "mode",
+          "description": "Embedding mode: off, local (OpenAI-compatible loopback/LAN HTTP), or remote (HTTPS API)",
+          "default": "off"
+        },
+        {
+          "name": "model",
+          "description": "Embedding model identifier (for example embeddinggemma-300m or text-embedding-3-small)",
+          "default": "embeddinggemma-300m"
+        },
+        {
+          "name": "dims",
+          "description": "Expected embedding vector dimensionality (1..4096)",
+          "default": "768"
+        },
+        {
+          "name": "baseUrl",
+          "description": "Embedding endpoint base URL (local HTTP for mode=local; HTTPS required for mode=remote)"
+        },
+        {
+          "name": "minCosine",
+          "description": "Minimum cosine similarity threshold (0..1) to include a semantic candidate",
+          "default": "0.35"
+        },
+        {
+          "name": "batchSize",
+          "description": "Maximum chunks sent per embedder request (1..256)",
+          "default": "32"
+        },
+        {
+          "name": "efSearch",
+          "description": "pgvector HNSW hnsw.ef_search parameter for semantic queries (1..1000)",
+          "default": "80"
+        },
+        {
+          "name": "timeoutMs",
+          "description": "Per-request embedder timeout in milliseconds",
+          "default": "5000"
+        },
+        {
+          "name": "embedder_api_key",
+          "description": "Bearer API key for remote mode (optional for local mode)",
+          "secret": true
+        }
+      ]
+    }
+  }
+}

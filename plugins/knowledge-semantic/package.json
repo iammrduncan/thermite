@@ -1,0 +1,21 @@
+{
+  "name": "@thermite/plugin-knowledge-semantic",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Thermite Knowledge Base semantic search plugin (pgvector halfvec HNSW + OpenAI-compatible embeddings).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@thermite/core": "*",
+    "zod": "^4.6.7"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "name": "knowledge-ingest-pdf",
+  "version": "1.0.0",
+  "description": "Isolated PDF, HTML, XHTML, and DOCX knowledge-base document extractor with resource and process-group limits.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./src/index.ts",
+      "settings": [
+        {
+          "name": "allowedRoots",
+          "description": "Optional JSON array or path-delimiter-separated list of allowed root directories for blob extraction"
+        },
+        {
+          "name": "maxBytes",
+          "description": "Maximum source file size in bytes before extraction is refused",
+          "default": "26214400"
+        },
+        {
+          "name": "maxPages",
+          "description": "Maximum number of PDF pages to extract",
+          "default": "200"
+        },
+        {
+          "name": "maxChars",
+          "description": "Maximum extracted output characters",
+          "default": "500000"
+        },
+        {
+          "name": "timeoutMs",
+          "description": "Maximum extraction worker runtime in milliseconds",
+          "default": "15000"
+        },
+        {
+          "name": "preferPdftotext",
+          "description": "Prefer external pdftotext subprocess when available (true or false)",
+          "default": "true"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@thermite/plugin-knowledge-ingest-pdf",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Thermite isolated PDF, HTML, and DOCX knowledge-base document extractor plugin.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@thermite/core": "*"
+  }
+}
