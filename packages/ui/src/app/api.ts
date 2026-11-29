@@ -1,0 +1,161 @@
+import type { Tone } from "@iammrduncan/magnesium/parts";
+import type { ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
+import type { OutputOf } from "@thermite/core/api";
+import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
+
+type S = string;
+type B = boolean;
+export type RunSummary = OutputOf<"runs.list">["runs"][number];
+export type RunDetail = OutputOf<"runs.get">;
+export type AttemptSummary = OutputOf<"attempts.list">["attempts"][number];
+export type NeedSummary = OutputOf<"needs.list">["needs"][number];
+export type MachineSummary = OutputOf<"machines.list">["machines"][number];
+export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
+export type KbHit = OutputOf<"kb.search">["hits"][number];
+export type PolicyGrant = OutputOf<"tokens.list">["grants"][number];
+export type PluginSummary = OutputOf<"plugins.list">["plugins"][number];
+export type DryRunOut = OutputOf<"campaigns.dry_run">;
+export type HealthInfo = { ok: B; version: S; natsUrl: S; wsFallbackUrl: S };
+export type AuthStatus = {
+  hasOwner: B;
+  authenticated: B;
+  username?: S;
+  principalId?: S;
+  noAuthLoopback: B;
+};
+export type DemoLoginInfo = { username: S; password: S };
+export type ProviderRecord = {
+  id: S;
+  kind: S;
+  name: S;
+  authKind: S;
+  apiShape: S;
+  baseUrl: S | null;
+  enabled: B;
+  hasSecret: B;
+  createdAt: S;
+  updatedAt: S;
+};
+export type ProviderTestResult = {
+  ok: B;
+  latencyMs: number;
+  models?: Array<{ id: S; name?: S }>;
+  error?: S;
+};
+export type OnboardingState = {
+  step?: number;
+  completed?: B;
+  skippedProvider?: B;
+  skippedCampaign?: B;
+};
+export type GitSettings = { mode?: "push" | "pr" | "tag" | "none"; remote?: S };
+export type LiveMessage = { id: number; subject: S; data: unknown; at: S };
+export type LiveStatus = "connecting" | "open" | "error";
+
+export const createAppClient = (): ThermiteClient =>
+  createThermiteClient({
+    baseUrl: window.location.origin,
+    fetch: (u, init) => fetch(u, { ...init, credentials: "same-origin" }),
+  });
+export const errMsg = (e: unknown): S => (e instanceof Error ? e.message : String(e));
+
+async function reqJson<T>(path: S, init?: RequestInit): Promise<T> {
+  const headers = {
+    accept: "application/json",
+    ...(init?.body ? { "content-type": "application/json" } : {}),
+    ...init?.headers,
+  };
+  const res = await fetch(path, { ...init, credentials: "same-origin", headers });
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { message: text };
+    }
+  }
+  if (!res.ok) {
+    const r = data && typeof data === "object" ? (data as Record<S, unknown>) : {};
+    const inner = r.error && typeof r.error === "object" ? (r.error as Record<S, unknown>) : r;
+    throw new Error(
+      typeof inner.message === "string" && inner.message ? inner.message : `HTTP ${res.status}`,
+    );
+  }
+  return data as T;
+}
+
+const post = <T>(path: S, body?: unknown) =>
+  reqJson<T>(path, {
+    method: "POST",
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+
+export const getHealth = () => reqJson<HealthInfo>("/v1/health");
+export const getAuthStatus = () => reqJson<AuthStatus>("/v1/auth/status");
+export const bootstrapOwner = (username: S, password: S) =>
+  post<{ ownerId: S; username: S }>("/v1/auth/bootstrap", { username, password });
+export const loginOwner = (username: S, password: S) =>
+  post<{ ownerId: S; username: S }>("/v1/auth/login", { username, password });
+export const logoutOwner = () => post<{ ok: true }>("/v1/auth/logout");
+
+/** Reads ONLY optional dev ownerLogin credentials; never reads or exposes any raw tokens. */
+export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
+  try {
+    const res = await fetch("/v1/dev/demo-tokens", { credentials: "same-origin" });
+    if (!res.ok) return null;
+    const d = (await res.json()) as { ownerLogin?: { username?: unknown; password?: unknown } };
+    const [u, p] = [d?.ownerLogin?.username, d?.ownerLogin?.password];
+    return typeof u === "string" && typeof p === "string" && u && p
+      ? { username: u, password: p }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export const getProviderCatalog = () =>
+  reqJson<{ providers: ProviderCatalogEntry[] }>("/v1/providers/catalog");
+export const listProviders = () => reqJson<{ providers: ProviderRecord[] }>("/v1/providers");
+export const connectProvider = (body: Record<S, S | undefined>) =>
+  post<{ provider: ProviderRecord }>("/v1/providers", body);
+export const testProvider = (body: { providerId?: S; kind: S; baseUrl?: S; apiKey?: S }) =>
+  post<ProviderTestResult>("/v1/providers/test", body);
+export const removeProvider = (id: S) =>
+  reqJson<{ providerId: S; removed: true }>(`/v1/providers/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+export const getMatmulSample = () => reqJson<{ name: S; yaml: S }>("/v1/samples/matmul-cpu");
+
+let liveSeq = 0;
+export function subscribeRunLive(
+  runId: S,
+  onEvent: (m: LiveMessage) => void,
+  onStatus: (s: LiveStatus) => void,
+): () => void {
+  onStatus("connecting");
+  const es = new EventSource(`/v1/runs/${encodeURIComponent(runId)}/live`);
+  es.addEventListener("connected", () => onStatus("open"));
+  es.addEventListener("live", (ev) => {
+    const raw = (ev as MessageEvent<S>).data;
+    try {
+      const p = JSON.parse(raw) as Omit<LiveMessage, "id">;
+      onEvent({ id: ++liveSeq, subject: p.subject, data: p.data, at: p.at });
+    } catch {
+      onEvent({ id: ++liveSeq, subject: "live", data: raw, at: new Date().toISOString() });
+    }
+  });
+  es.onerror = () => onStatus("error");
+  return () => es.close();
+}
+
+export const runTone = (s: S): Tone =>
+  s === "running" ? "working" : s === "completed" ? "good" : s === "paused" ? "needs" : "none";
+export const machineTone = (s: S): Tone =>
+  s === "online" ? "good" : s === "draining" ? "needs" : s === "offline" ? "wrong" : "none";
+export const formatBytes = (b?: number): S =>
+  !b || b <= 0
+    ? ""
+    : b >= 1024 ** 3
+      ? `${(b / 1024 ** 3).toFixed(1)} GiB`
+      : `${Math.round(b / 1024 ** 2)} MiB`;

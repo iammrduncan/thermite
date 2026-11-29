@@ -8,13 +8,17 @@
   "engines": {
     "node": ">=22.19"
   },
+  "bin": {
+    "thermite": "./src/bin.ts"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@thermite/core": "*"
+    "@thermite/core": "*",
+    "@thermite/runner": "*"
   }
 }

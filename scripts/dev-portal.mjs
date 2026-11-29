@@ -3,8 +3,10 @@
 // Zero-setup Dev Portal Playground: boots a real live Thermite Control server with in-process
 // PGlite, an in-process JetStream broker, real secrets store, real bare Git repo, and pre-seeded
 // demo data so every endpoint in GET /docs works immediately.
+import { lookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
@@ -18,10 +20,13 @@ import {
   createProviderStore,
   createWallToolsPlugin,
   encodeJobPayload,
+  getProviderCatalogEntry,
   loadProviderCatalog,
   MATMUL_CPU_SAMPLE_YAML,
+  normalizeProviderBaseUrl,
   registerDefaultJudge,
   renderNatsUsersConfig,
+  testProviderConnection,
   writeNatsConfigAtomic,
 } from "@thermite/control";
 import {
@@ -31,6 +36,7 @@ import {
   jobMsgId,
   matchesNatsSubject,
 } from "@thermite/core/bus";
+import { ThermiteError } from "@thermite/core/errors";
 import { createPluginHost } from "@thermite/core/plugin";
 import { createCpuDevicePlugin } from "@thermite/runner";
 
@@ -40,7 +46,252 @@ import { createCpuDevicePlugin } from "@thermite/runner";
 /** @typedef {import("@thermite/control").JobResultMessage} JobResultMessage */
 /** @typedef {import("@thermite/control").MachineHeartbeatMessage} MachineHeartbeatMessage */
 /** @typedef {import("@thermite/control").LiveMessage} LiveMessage */
+/** @typedef {import("@thermite/control").ProviderStore} ProviderStore */
+/** @typedef {import("@thermite/control").TestProviderInput} TestProviderInput */
+/** @typedef {import("@thermite/control").TestProviderResult} TestProviderResult */
 /** @typedef {import("@electric-sql/pglite").Transaction} PgTx */
+
+const META_HOSTS = new Set([
+  "fd00:ec2::254",
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata",
+  "instance-data",
+]);
+
+/**
+ * @param {number} a
+ * @param {number} b
+ * @param {number} c
+ * @param {number} d
+ */
+function isBlockedIpv4(a, b, c, d) {
+  return a === 0 || (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
+}
+
+/**
+ * @param {string} raw
+ * @returns {number[] | null}
+ */
+function parseIpv6Groups(raw) {
+  let s =
+    raw
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .split("%")[0] ?? "";
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon !== -1 && s.slice(lastColon + 1).includes(".")) {
+    const v4 = s
+      .slice(lastColon + 1)
+      .split(".")
+      .map((p) => Number.parseInt(p, 10));
+    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = (((v4[0] ?? 0) << 8) | (v4[1] ?? 0)).toString(16);
+    const lo = (((v4[2] ?? 0) << 8) | (v4[3] ?? 0)).toString(16);
+    s = `${s.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const full = [...left, ...Array(missing).fill("0"), ...right];
+  if (full.length !== 8) return null;
+  const nums = full.map((h) => Number.parseInt(h, 16));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
+  return nums;
+}
+
+/** @param {string} raw */
+function isBlockedIp(raw) {
+  const clean =
+    raw
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .split("%")[0] ?? "";
+  const v = isIP(clean);
+  if (v === 4) {
+    const [a = -1, b = -1, c = -1, d = -1] = clean.split(".").map((p) => Number.parseInt(p, 10));
+    return isBlockedIpv4(a, b, c, d);
+  }
+  if (v === 6) {
+    const g = parseIpv6Groups(clean);
+    if (!g) return true;
+    if (g.every((n) => n === 0)) return true;
+    if (((g[0] ?? 0) & 0xffc0) === 0xfe80) return true;
+    if (
+      g[0] === 0xfd00 &&
+      g[1] === 0x0ec2 &&
+      g[2] === 0 &&
+      g[3] === 0 &&
+      g[4] === 0 &&
+      g[5] === 0 &&
+      g[6] === 0 &&
+      g[7] === 0x0254
+    ) {
+      return true;
+    }
+    const g03Zero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0;
+    const isMapped = g03Zero && g[4] === 0 && g[5] === 0xffff;
+    const isTranslated = g03Zero && g[4] === 0xffff && g[5] === 0;
+    const isCompat = g03Zero && g[4] === 0 && g[5] === 0 && (g[6] !== 0 || (g[7] ?? 0) > 1);
+    const isNat64 =
+      g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    if (isMapped || isTranslated || isCompat || isNat64) {
+      const hi = g[6] ?? 0;
+      const lo = g[7] ?? 0;
+      return isBlockedIpv4((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+    }
+  }
+  return false;
+}
+
+/**
+ * @param {string} rawUrl
+ * @param {boolean} allowHttpLan
+ * @returns {Promise<string>}
+ */
+async function assertSafeProviderUrl(rawUrl, allowHttpLan) {
+  const t = rawUrl.trim();
+  const u = t ? URL.parse(t) : null;
+  if (!u || (u.protocol !== "https:" && u.protocol !== "http:")) {
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid provider baseUrl "${t}".`);
+  }
+  const host = u.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (META_HOSTS.has(host) || isBlockedIp(host)) {
+    throw new ThermiteError("VALIDATION_ERROR", `Blocked provider host "${host}".`);
+  }
+  const normalized = normalizeProviderBaseUrl(t, { allowHttpLan });
+  if (isIP(host) === 0) {
+    /** @type {readonly { address: string }[]} */
+    let addrs = [];
+    try {
+      addrs = await lookup(host, { all: true });
+    } catch {
+      addrs = [];
+    }
+    if (addrs.some((a) => isBlockedIp(a.address))) {
+      throw new ThermiteError("VALIDATION_ERROR", `Blocked resolved IP for host "${host}".`);
+    }
+  }
+  return normalized;
+}
+
+/** @type {Readonly<Record<string, { defaultUrl: string; models: readonly { id: string; name: string; contextWindow: number }[] }>>} */
+const PLAYGROUND_DEMO_PROVIDERS = {
+  "dev-ollama-local": {
+    defaultUrl: "http://127.0.0.1:11434/v1",
+    models: [
+      { id: "qwen2.5-coder:14b", name: "Qwen 2.5 Coder 14B (Playground)", contextWindow: 32768 },
+      { id: "llama3.1:8b", name: "Llama 3.1 8B (Playground)", contextWindow: 131072 },
+    ],
+  },
+  "dev-llamacpp-local": {
+    defaultUrl: "http://127.0.0.1:8080/v1",
+    models: [
+      {
+        id: "qwen2.5-coder-7b-q4_k_m",
+        name: "Qwen 2.5 Coder 7B Q4 (Playground)",
+        contextWindow: 32768,
+      },
+    ],
+  },
+};
+
+/**
+ * @param {() => ProviderStore | undefined} getStore
+ * @returns {(input: TestProviderInput) => Promise<TestProviderResult>}
+ */
+function createPlaygroundTestProvider(getStore) {
+  /** @param {string | undefined} raw */
+  const trimSlash = (raw) => (raw ?? "").trim().replace(/\/+$/, "");
+
+  return async (input) => {
+    const cleanUrl = trimSlash(input.baseUrl);
+    const hasInlineCreds = Boolean(input.apiKey || input.accessToken);
+    if (input.providerId && input.providerId in PLAYGROUND_DEMO_PROVIDERS) {
+      const demo = PLAYGROUND_DEMO_PROVIDERS[input.providerId];
+      if (demo && (!cleanUrl || cleanUrl === demo.defaultUrl)) {
+        return { ok: true, latencyMs: 12, models: demo.models };
+      }
+    }
+    if (!input.providerId && input.kind === "ollama") {
+      const demo = PLAYGROUND_DEMO_PROVIDERS["dev-ollama-local"];
+      if (demo && (!cleanUrl || cleanUrl === demo.defaultUrl)) {
+        return { ok: true, latencyMs: 12, models: demo.models };
+      }
+    }
+    if (!input.providerId && input.kind === "llamacpp") {
+      const demo = PLAYGROUND_DEMO_PROVIDERS["dev-llamacpp-local"];
+      if (demo && (!cleanUrl || cleanUrl === demo.defaultUrl)) {
+        return { ok: true, latencyMs: 12, models: demo.models };
+      }
+    }
+
+    const store = getStore();
+    const saved = input.providerId && store ? await store.getProvider(input.providerId) : null;
+    if (input.providerId && store && !saved) {
+      throw new ThermiteError("NOT_FOUND", `Provider "${input.providerId}" not found.`);
+    }
+    const kind = input.kind || saved?.kind || "";
+    const entry = getProviderCatalogEntry(kind);
+    if (!entry) {
+      throw new ThermiteError("VALIDATION_ERROR", `Unknown provider kind "${kind}".`);
+    }
+    const authKind = saved?.authKind ?? entry.authKind;
+    const apiShape = saved?.apiShape ?? entry.apiShape;
+    const allowHttpLan = authKind === "local_http";
+
+    let baseUrl = "";
+    if (input.providerId && !hasInlineCreds) {
+      const savedUrl = await assertSafeProviderUrl(
+        saved?.baseUrl ?? entry.baseUrl ?? "",
+        allowHttpLan,
+      );
+      if (input.baseUrl) {
+        const requestedUrl = await assertSafeProviderUrl(input.baseUrl, allowHttpLan);
+        if (requestedUrl !== savedUrl) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            "Cannot override baseUrl when testing a saved provider with stored credentials.",
+          );
+        }
+      }
+      baseUrl = savedUrl;
+    } else {
+      baseUrl = await assertSafeProviderUrl(
+        input.baseUrl ?? saved?.baseUrl ?? entry.baseUrl ?? "",
+        allowHttpLan,
+      );
+    }
+
+    let apiKey = input.apiKey;
+    let accessToken = input.accessToken;
+    if (input.providerId && !hasInlineCreds && store) {
+      const creds = await store.resolveCredentials(input.providerId);
+      apiKey = creds.apiKey;
+      accessToken = creds.accessToken;
+    }
+    if (authKind === "api_key" && !apiKey && !accessToken) {
+      return { ok: false, latencyMs: 0, error: "API key is required to test this provider." };
+    }
+    const probe = await testProviderConnection(
+      { kind: entry.id, authKind, apiShape, baseUrl, headers: saved?.headers, apiKey, accessToken },
+      { timeoutMs: 3_000, fetch: (u, init) => fetch(u, { ...init, redirect: "manual" }) },
+    );
+    return probe.ok
+      ? { ok: true, latencyMs: probe.latencyMs, models: probe.models }
+      : {
+          ok: false,
+          latencyMs: probe.latencyMs,
+          error: probe.status ? `HTTP ${probe.status}` : (probe.error ?? "Connection failed."),
+        };
+  };
+}
 
 /**
  * @param {TemplateStringsArray} strings
@@ -227,6 +478,8 @@ const demoPayload = {
 
 /** @type {DoorExecutor | null} */
 let doorRef = null;
+/** @type {ProviderStore | undefined} */
+let providerStoreRef;
 const pluginHost = createPluginHost({
   thermiteVersion: "1.0.0",
   callAction: async (name, input, grant) => {
@@ -257,8 +510,10 @@ const ctl = await createControlServer({
   },
   noAuthLoopback: false,
   devDemoTokens: () => demoPayload,
+  testProvider: createPlaygroundTestProvider(() => providerStoreRef),
 });
 doorRef = ctl.door;
+providerStoreRef = ctl.providerStore;
 
 // 1. Bootstrap dev owner account
 await bootstrapOwner(sql, "owner", "thermite-dev");
@@ -415,7 +670,13 @@ await ctl.door.execute(
 );
 await ctl.door.execute(
   "settings.update",
-  { patch: { theme: { preset: "magnesium" }, portal: { playground: true } } },
+  {
+    patch: {
+      theme: { preset: "magnesium" },
+      portal: { playground: true },
+      onboarding: { completed: true, step: 3 },
+    },
+  },
   delAuth,
 );
 
@@ -455,7 +716,8 @@ if (!judgeCalibration.ok) {
 }
 
 const providerCatalog = loadProviderCatalog();
-const providerStore = createProviderStore(sql, ctl.secrets);
+const providerStore = ctl.providerStore ?? createProviderStore(sql, ctl.secrets);
+providerStoreRef = providerStore;
 const ollamaProvider = await providerStore.connectProvider({
   id: "dev-ollama-local",
   kind: "ollama",
@@ -503,27 +765,31 @@ demoPayload.seedIds = {
   providerIds: [ollamaProvider.id, llamacppProvider.id],
 };
 
+const appBuilt = existsSync(new URL("../packages/ui/dist/index.html", import.meta.url));
 const portalBuilt = existsSync(new URL("../packages/ui/dist/docs.html", import.meta.url));
-const buildNote = portalBuilt
-  ? "  Portal Bundle      : packages/ui/dist/docs.html (Magnesium UI ready)"
-  : "  Portal Bundle      : NOT BUILT — run `npm run build:ui` before opening /docs";
+const missingBundles = [!appBuilt && "index.html", !portalBuilt && "docs.html"].filter(Boolean);
+const buildNote =
+  missingBundles.length === 0
+    ? "  UI Bundles         : packages/ui/dist/{index.html,docs.html} (Magnesium UI ready)"
+    : `  UI Bundles         : NOT BUILT (${missingBundles.join(", ")}) — run \`npm run build:ui\` before opening / or /docs`;
 const wallProbeCount = Object.keys(wallSelfTest.probes).length;
 const wallNote = wallSelfTest.ok
   ? `wall-tools self-test passed (${wallProbeCount}/${wallProbeCount} probes blocked)`
   : `wall-tools self-test FAILED`;
 
 console.log(`
-Thermite v1 — Dev Portal Playground Ready
+Thermite v1 — Dev Playground Ready
+  Web UI (Magnesium) : ${ctl.url}/
   Interactive Portal : ${ctl.url}/docs
 ${buildNote}
   OpenAPI 3.1 JSON   : ${ctl.url}/v1/openapi.json
   API/MCP Catalog    : ${ctl.url}/v1/catalog.json
   MCP JSON-RPC 2.0   : ${ctl.url}/mcp
-  Dev Owner Login    : owner (cookie auth; dev credentials loaded in /docs Owner Login)
+  Dev Owner Login    : owner (cookie auth; dev credentials loaded on Sign In & /docs)
   Seeded Machine     : local-workstation (${enrolled.machineId}) · wall-container passed
   Seeded Campaign    : matmul-cpu-demo (${campaign.campaignId}) · run ${run.runId}
   Seeded Attempt/Need: ${attemptId} · ${needId} (open approval)
-  Provider Catalog   : ${providerCatalog.length} providers (${seededProviders.length} seeded: ${seededProviders.map((p) => p.kind).join(", ")})
+  Provider Catalog   : ${providerCatalog.length} providers (${seededProviders.length} seeded: ${seededProviders.map((p) => p.kind).join(", ")}; playground test stubbed)
   Control Wall       : ${wallNote}
   Bundled Plugins    : ${gitSync.manifest.name}@${gitSync.manifest.version} (actions: ${gitSyncActionNames})
   Statistical Judge  : ${judgeCalibration.judgePlugin}@${judgeCalibration.judgeVersion} (A/A calibrated)

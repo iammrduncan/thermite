@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CORE_ACTIONS, definePluginAction, mcpToolName } from "@thermite/core/api";
+import { runLiveSubject } from "@thermite/core/bus";
+import { createThermiteClient } from "@thermite/core/client";
 import { createPluginHost } from "@thermite/core/plugin";
 import { z } from "zod";
 import {
@@ -16,8 +18,10 @@ import {
   createControlServer,
   createRestHandler,
   DEFAULT_PORTAL_DIST_DIR,
+  MATMUL_CPU_SAMPLE_YAML,
   migrateControlDb,
 } from "../src/index.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 type OpenApiDoc = {
@@ -75,11 +79,18 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     }
     for (const [spPath, spMethod] of [
       ["/v1/health", "get"],
+      ["/v1/auth/status", "get"],
       ["/v1/auth/bootstrap", "post"],
       ["/v1/auth/login", "post"],
       ["/v1/auth/logout", "post"],
       ["/v1/auth/me", "get"],
       ["/v1/machines/preflight", "post"],
+      ["/v1/providers/catalog", "get"],
+      ["/v1/providers", "get"],
+      ["/v1/providers", "post"],
+      ["/v1/providers/test", "post"],
+      ["/v1/providers/{providerId}", "delete"],
+      ["/v1/samples/matmul-cpu", "get"],
       ["/mcp", "post"],
     ] as const) {
       assert.ok(oa.paths[spPath]?.[spMethod], `Missing special route ${spMethod} ${spPath}`);
@@ -92,7 +103,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 9);
+    assert.equal(cat.summary.nonMcpEndpoints, 17);
     assert.equal(cat.summary.byProfile.owner, CORE_ACTIONS.length);
     assert.equal(cat.summary.byProfile.run_worker, 0);
     assert.equal(cat.summary.byProfile.run_advisor, 0);
@@ -146,11 +157,19 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const specialPaths = new Set(cat.specialEndpoints.map((s) => `${s.method} ${s.path}`));
     for (const expected of [
       "GET /v1/health",
+      "GET /v1/auth/status",
       "POST /v1/auth/bootstrap",
       "POST /v1/auth/login",
       "POST /v1/auth/logout",
       "GET /v1/auth/me",
       "POST /v1/machines/preflight",
+      "GET /v1/runs/:runId/live",
+      "GET /v1/providers/catalog",
+      "GET /v1/providers",
+      "POST /v1/providers",
+      "POST /v1/providers/test",
+      "DELETE /v1/providers/:providerId",
+      "GET /v1/samples/matmul-cpu",
       "POST /mcp",
       "GET/POST /git/:repoId.git/*",
       "WS /nats",
@@ -291,6 +310,7 @@ test("portal: deterministic asset serving, MIME types, path traversal rejection,
   const door = createControlDoor({ record, sql, natsUrl: "nats://127.0.0.1:4222" });
 
   await mkdir(join(dir, "assets"), { recursive: true });
+  await writeFile(join(dir, "index.html"), "<!doctype html><div id='root'>app-ok</div>", "utf8");
   await writeFile(join(dir, "docs.html"), "<!doctype html><div id='root'>ok</div>", "utf8");
   await writeFile(join(dir, "favicon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>", "utf8");
   await writeFile(join(dir, "secret.txt"), "do-not-serve", "utf8");
@@ -357,11 +377,51 @@ test("portal: deterministic asset serving, MIME types, path traversal rejection,
       assert.equal(r.status, 404, `Expected 404 for ${bad}`);
     }
 
-    // Missing dist returns clean 503 with build instructions
-    const missRes = await fetch(`${emptySrv.url}/docs`);
-    assert.equal(missRes.status, 503);
-    assert.equal(missRes.headers.get("cache-control"), "no-store");
-    assert.ok((await missRes.text()).includes("npm run build:ui"));
+    // SPA index serving (GET / and GET /index.html), 302 client-route redirects, and 404 fallthrough
+    for (const appPath of ["/", "/index.html"]) {
+      const appRes = await fetch(`${builtSrv.url}${appPath}`);
+      assert.equal(appRes.status, 200);
+      assert.equal(appRes.headers.get("content-type"), "text/html; charset=utf-8");
+      assert.equal(appRes.headers.get("cache-control"), "no-cache");
+      assert.equal(appRes.headers.get("x-content-type-options"), "nosniff");
+      assert.ok((await appRes.text()).includes("app-ok"));
+    }
+    for (const spaPath of [
+      "/onboarding",
+      "/home",
+      "/compute",
+      "/knowledge",
+      "/campaigns",
+      "/setup",
+      "/runs/run_1",
+      "/plugins/demo-ext",
+    ]) {
+      const redir = await fetch(`${builtSrv.url}${spaPath}`, { redirect: "manual" });
+      assert.equal(redir.status, 302, `Expected 302 for ${spaPath}`);
+      assert.equal(redir.headers.get("location"), `/#${spaPath}`);
+    }
+    for (const unknown of ["/does-not-exist", "/runs", "/runs/run_1/extra", "/plugins"]) {
+      const nf = await fetch(`${builtSrv.url}${unknown}`, { redirect: "manual" });
+      assert.equal(nf.status, 404, `Expected 404 for unknown path ${unknown}`);
+    }
+    const postSpa = await fetch(`${builtSrv.url}/home`, { method: "POST", redirect: "manual" });
+    assert.equal(postSpa.status, 404);
+
+    // Missing dist returns clean crisp #ffffff/#0a0a0a 503 with build instructions for both /docs and /
+    for (const [missPath, expectedBundle] of [
+      ["/docs", "packages/ui/dist/docs.html"],
+      ["/", "packages/ui/dist/index.html"],
+    ] as const) {
+      const missRes = await fetch(`${emptySrv.url}${missPath}`);
+      assert.equal(missRes.status, 503);
+      assert.equal(missRes.headers.get("cache-control"), "no-store");
+      const html = await missRes.text();
+      assert.ok(html.includes("npm run build:ui"));
+      assert.ok(html.includes(expectedBundle));
+      assert.ok(html.includes("#ffffff") && html.includes("#0a0a0a"));
+      assert.equal(html.includes("#faf9f7"), false, "Must not use warm-stone background");
+      assert.equal(html.includes("#1c1917"), false, "Must not use warm-stone text");
+    }
   } finally {
     await builtSrv.close();
     await emptySrv.close();
@@ -395,5 +455,731 @@ test("portal: /v1/dev/demo-tokens returns configured tokens with no-store when e
   } finally {
     await ctl.close();
     await sql.end();
+  }
+});
+
+test("control spa API: /v1/auth/status lifecycle (pre-bootstrap, invalid cookie, valid session/token, loopback)", async () => {
+  const sql = await createTestPgSql();
+  const ctl = await createControlServer({ sql, port: 0, noAuthLoopback: false });
+  const loopSql = await createTestPgSql();
+  const loopCtl = await createControlServer({ sql: loopSql, port: 0, noAuthLoopback: true });
+  try {
+    // Before bootstrap: hasOwner=false, authenticated=false
+    const st0 = (await (await fetch(`${ctl.url}/v1/auth/status`)).json()) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(st0, { hasOwner: false, authenticated: false, noAuthLoopback: false });
+
+    // Loopback mode reports authenticated=true, noAuthLoopback=true
+    const loopSt = (await (await fetch(`${loopCtl.url}/v1/auth/status`)).json()) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(loopSt, {
+      hasOwner: false,
+      authenticated: true,
+      username: "loopback",
+      principalId: "owner:loopback",
+      noAuthLoopback: true,
+    });
+
+    // Bootstrap owner
+    const bootRes = await fetch(`${ctl.url}/v1/auth/bootstrap`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "alice", password: "very-secure-password" }),
+    });
+    assert.equal(bootRes.status, 201);
+    const cookie = (bootRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    // After bootstrap without credentials: hasOwner=true, authenticated=false
+    const st1 = (await (await fetch(`${ctl.url}/v1/auth/status`)).json()) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(st1, { hasOwner: true, authenticated: false, noAuthLoopback: false });
+
+    // Invalid/expired cookie & invalid bearer MUST return 200 authenticated=false (never 401!)
+    const badCookieRes = await fetch(`${ctl.url}/v1/auth/status`, {
+      headers: { cookie: "thermite_session=expired_or_invalid" },
+    });
+    assert.equal(badCookieRes.status, 200);
+    assert.deepEqual(await badCookieRes.json(), {
+      hasOwner: true,
+      authenticated: false,
+      noAuthLoopback: false,
+    });
+
+    const badBearerRes = await fetch(`${ctl.url}/v1/auth/status`, {
+      headers: { authorization: "Bearer thm_tok_invalid" },
+    });
+    assert.equal(badBearerRes.status, 200);
+    assert.deepEqual(await badBearerRes.json(), {
+      hasOwner: true,
+      authenticated: false,
+      noAuthLoopback: false,
+    });
+
+    // Valid owner session cookie -> authenticated=true with username + principalId
+    const stCookie = (await (
+      await fetch(`${ctl.url}/v1/auth/status`, { headers: { cookie } })
+    ).json()) as Record<string, unknown>;
+    assert.deepEqual(stCookie, {
+      hasOwner: true,
+      authenticated: true,
+      username: "alice",
+      principalId: "owner:alice",
+      noAuthLoopback: false,
+    });
+
+    // Valid Bearer token -> authenticated=true with principalId (no username)
+    const ownerClient = createThermiteClient({ baseUrl: ctl.url, headers: { cookie } });
+    const tok = await ownerClient.call("tokens.create", {
+      label: "status-viewer",
+      principalKind: "operator_token",
+      profile: "viewer",
+    });
+    const stTok = (await (
+      await fetch(`${ctl.url}/v1/auth/status`, {
+        headers: { authorization: `Bearer ${tok.token}` },
+      })
+    ).json()) as Record<string, unknown>;
+    assert.deepEqual(stTok, {
+      hasOwner: true,
+      authenticated: true,
+      principalId: `token:${tok.grant.id}`,
+      noAuthLoopback: false,
+    });
+  } finally {
+    await ctl.close();
+    await loopCtl.close();
+    await sql.end();
+    await loopSql.end();
+  }
+});
+
+test("control spa API: GET /v1/runs/:runId/live enforces auth/scope, streams bus live events over SSE, and unsubscribes on disconnect", async () => {
+  const sql = await createTestPgSql();
+  const baseBus = createTestBus();
+  let activeLiveSubs = 0;
+  const bus: typeof baseBus = {
+    ...baseBus,
+    async subscribeLive(pat, h) {
+      activeLiveSubs += 1;
+      const sub = await baseBus.subscribeLive(pat, h);
+      return {
+        unsubscribe() {
+          activeLiveSubs -= 1;
+          sub.unsubscribe();
+        },
+      };
+    },
+  };
+  const ctl = await createControlServer({ sql, bus, port: 0, noAuthLoopback: false });
+  try {
+    const bootRes = await fetch(`${ctl.url}/v1/auth/bootstrap`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "owner", password: "super-secure-password" }),
+    });
+    const cookie = (bootRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const client = createThermiteClient({ baseUrl: ctl.url, headers: { cookie } });
+
+    const scopedOther = await client.call("tokens.create", {
+      label: "only-run-other",
+      principalKind: "operator_token",
+      profile: "viewer",
+      scope: { runIds: ["run_other"] },
+    });
+    const scopedTarget = await client.call("tokens.create", {
+      label: "only-run-1",
+      principalKind: "operator_token",
+      profile: "viewer",
+      scope: { runIds: ["run_live_1"] },
+    });
+    const noRunsRead = await client.call("tokens.create", {
+      label: "compute-only",
+      principalKind: "operator_token",
+      capabilities: ["compute:read"],
+    });
+
+    // Rejects unauthenticated (401), wrong scope (403), missing cap (403), internal caller (403), bad runId (400)
+    assert.equal((await fetch(`${ctl.url}/v1/runs/run_live_1/live`)).status, 401);
+    assert.equal(
+      (
+        await fetch(`${ctl.url}/v1/runs/run_live_1/live`, {
+          headers: { authorization: `Bearer ${scopedOther.token}` },
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(`${ctl.url}/v1/runs/run_live_1/live`, {
+          headers: { authorization: `Bearer ${noRunsRead.token}` },
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(`${ctl.url}/v1/runs/run_live_1/live`, {
+          headers: { cookie, "x-thermite-internal-role": "run_worker" },
+        })
+      ).status,
+      403,
+    );
+    assert.equal((await fetch(`${ctl.url}/v1/runs/*/live`, { headers: { cookie } })).status, 400);
+
+    // Authorized SSE stream receives connected + real bus live event, ignores other runs, cleans up on abort
+    const ac = new AbortController();
+    const sseRes = await fetch(`${ctl.url}/v1/runs/run_live_1/live`, {
+      headers: { authorization: `Bearer ${scopedTarget.token}` },
+      signal: ac.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("content-type"), "text/event-stream; charset=utf-8");
+    assert.equal(sseRes.headers.get("cache-control"), "no-cache");
+    assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
+    assert.equal(activeLiveSubs, 1);
+
+    const reader = sseRes.body?.getReader();
+    assert.ok(reader);
+    const dec = new TextDecoder();
+    let buf = "";
+    const readUntil = async (needle: string) => {
+      while (!buf.includes(needle)) {
+        const next = await reader.read();
+        if (next.done) break;
+        buf += dec.decode(next.value, { stream: true });
+      }
+    };
+
+    await readUntil('event: connected\ndata: {"runId":"run_live_1"}\n\n');
+    await bus.publishLive(runLiveSubject("run_other", "harness"), { line: "wrong-run" });
+    await bus.publishLive(runLiveSubject("run_live_1", "harness"), { line: "hello-sse" });
+    await readUntil("hello-sse");
+    assert.ok(buf.includes("event: live\n"));
+    assert.ok(buf.includes('"subject":"t.run.run_live_1.live.harness"'));
+    assert.equal(buf.includes("wrong-run"), false, "Must not leak events from other runs");
+
+    ac.abort();
+    await reader.cancel().catch(() => undefined);
+    for (let i = 0; i < 40 && activeLiveSubs > 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(activeLiveSubs, 0, "SSE disconnect must unsubscribe from ControlBus");
+  } finally {
+    await ctl.close();
+    await sql.end();
+  }
+});
+
+test("control spa API: providers CRUD, secret sealing, live test + SSRF metadata rejection, and matmul-cpu sample", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-prov-api-"));
+  const sql = await createTestPgSql();
+  const seenHeaders: Array<{ path: string; auth?: string; xApiKey?: string; antVer?: string }> = [];
+  const mockLlm = createServer((req, res) => {
+    seenHeaders.push({
+      path: req.url ?? "",
+      auth: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+      xApiKey: typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined,
+      antVer:
+        typeof req.headers["anthropic-version"] === "string"
+          ? req.headers["anthropic-version"]
+          : undefined,
+    });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "gpt-5", display_name: "GPT-5" }] }));
+  });
+  await new Promise<void>((r) => mockLlm.listen(0, "127.0.0.1", () => r()));
+  const mockPort = (mockLlm.address() as AddressInfo).port;
+
+  const ctl = await createControlServer({
+    sql,
+    port: 0,
+    secretKeyPath: join(dir, "secret.key"),
+    noAuthLoopback: false,
+  });
+  const noSecSql = await createTestPgSql();
+  const noSecCtl = await createControlServer({
+    sql: noSecSql,
+    port: 0,
+    noAuthLoopback: true,
+    testProvider: async (inp) => ({
+      ok: true,
+      latencyMs: 7,
+      models: [{ id: `custom-${inp.kind}` }],
+    }),
+  });
+
+  try {
+    assert.ok(
+      ctl.providerStore,
+      "createControlServer must expose providerStore when secrets configured",
+    );
+    assert.equal(noSecCtl.providerStore, undefined);
+
+    // Unauthenticated rejected with 401
+    for (const p of ["/v1/providers/catalog", "/v1/providers", "/v1/samples/matmul-cpu"]) {
+      assert.equal((await fetch(`${ctl.url}${p}`)).status, 401);
+    }
+
+    const bootRes = await fetch(`${ctl.url}/v1/auth/bootstrap`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "owner", password: "super-secure-password" }),
+    });
+    const ownerCookie = (bootRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const ownerClient = createThermiteClient({
+      baseUrl: ctl.url,
+      headers: { cookie: ownerCookie },
+    });
+    const viewerTok = await ownerClient.call("tokens.create", {
+      label: "prov-viewer",
+      principalKind: "operator_token",
+      profile: "viewer",
+    });
+    const settingsOnlyTok = await ownerClient.call("tokens.create", {
+      label: "settings-only",
+      principalKind: "operator_token",
+      capabilities: ["settings:read"],
+    });
+    const viewerHdrs = { authorization: `Bearer ${viewerTok.token}` };
+    const ownerHdrs = { cookie: ownerCookie, "content-type": "application/json" };
+
+    // Viewer can read catalog, list providers, and fetch matmul-cpu sample, but CANNOT mutate providers
+    const catRes = await fetch(`${ctl.url}/v1/providers/catalog`, { headers: viewerHdrs });
+    assert.equal(catRes.status, 200);
+    const catBody = (await catRes.json()) as { providers: Array<{ id: string }> };
+    assert.ok(catBody.providers.some((p) => p.id === "openai"));
+    assert.ok(catBody.providers.some((p) => p.id === "ollama"));
+
+    const sampleRes = await fetch(`${ctl.url}/v1/samples/matmul-cpu`, { headers: viewerHdrs });
+    assert.equal(sampleRes.status, 200);
+    assert.deepEqual(await sampleRes.json(), { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML });
+
+    // Token without runs:read is forbidden from /v1/samples/matmul-cpu
+    const sampleDenied = await fetch(`${ctl.url}/v1/samples/matmul-cpu`, {
+      headers: { authorization: `Bearer ${settingsOnlyTok.token}` },
+    });
+    assert.equal(sampleDenied.status, 403);
+
+    // Viewer is forbidden from POST /v1/providers, POST /v1/providers/test, DELETE /v1/providers/:id
+    assert.equal(
+      (
+        await fetch(`${ctl.url}/v1/providers`, {
+          method: "POST",
+          headers: { ...viewerHdrs, "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ollama" }),
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(`${ctl.url}/v1/providers/test`, {
+          method: "POST",
+          headers: { ...viewerHdrs, "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ollama" }),
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(`${ctl.url}/v1/providers/prv_1`, {
+          method: "DELETE",
+          headers: viewerHdrs,
+        })
+      ).status,
+      403,
+    );
+
+    // Owner connects provider with API key — sealed at rest, zero raw secret leakage in POST or GET!
+    const secretKey = "test-api-key-never-leak-987654";
+    const createRes = await fetch(`${ctl.url}/v1/providers`, {
+      method: "POST",
+      headers: ownerHdrs,
+      body: JSON.stringify({
+        id: "openai-mock",
+        kind: "openai",
+        name: "Mock OpenAI",
+        baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+        apiKey: secretKey,
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const createText = await createRes.text();
+    assert.equal(
+      createText.includes(secretKey),
+      false,
+      "POST /v1/providers must never leak secrets",
+    );
+    const created = (JSON.parse(createText) as { provider: { id: string; hasSecret: boolean } })
+      .provider;
+    assert.equal(created.id, "openai-mock");
+    assert.equal(created.hasSecret, true);
+
+    const listRes = await fetch(`${ctl.url}/v1/providers`, { headers: viewerHdrs });
+    assert.equal(listRes.status, 200);
+    const listText = await listRes.text();
+    assert.equal(listText.includes(secretKey), false, "GET /v1/providers must never leak secrets");
+    const listed = (
+      JSON.parse(listText) as { providers: Array<{ id: string; hasSecret: boolean }> }
+    ).providers;
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.hasSecret, true);
+
+    // POST /v1/providers/test resolves stored credentials by providerId without leaking secrets
+    const testSavedRes = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: ownerHdrs,
+      body: JSON.stringify({ providerId: "openai-mock", kind: "openai" }),
+    });
+    assert.equal(testSavedRes.status, 200);
+    const testSavedText = await testSavedRes.text();
+    assert.equal(
+      testSavedText.includes(secretKey),
+      false,
+      "POST /v1/providers/test must never leak stored secrets",
+    );
+    const testSaved = JSON.parse(testSavedText) as {
+      ok: boolean;
+      latencyMs: number;
+      models?: Array<{ id: string }>;
+    };
+    assert.equal(testSaved.ok, true);
+    assert.ok(testSaved.latencyMs >= 0);
+    assert.equal(testSaved.models?.[0]?.id, "gpt-5");
+    assert.equal(seenHeaders.at(-1)?.path, "/v1/models");
+    assert.equal(seenHeaders.at(-1)?.auth, `Bearer ${secretKey}`);
+
+    // POST /v1/providers/test sends x-api-key + anthropic-version for anthropic
+    const testAntRes = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: ownerHdrs,
+      body: JSON.stringify({
+        kind: "anthropic",
+        baseUrl: `http://127.0.0.1:${mockPort}`,
+        apiKey: "ant-test-key",
+      }),
+    });
+    assert.equal(testAntRes.status, 200);
+    assert.equal(((await testAntRes.json()) as { ok: boolean }).ok, true);
+    assert.equal(seenHeaders.at(-1)?.path, "/v1/models");
+    assert.equal(seenHeaders.at(-1)?.xApiKey, "ant-test-key");
+    assert.equal(seenHeaders.at(-1)?.antVer, "2023-06-01");
+
+    // Missing API key for api_key provider returns 200 ok:false without network call
+    const missingKeyRes = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: ownerHdrs,
+      body: JSON.stringify({ kind: "openai" }),
+    });
+    assert.equal(missingKeyRes.status, 200);
+    assert.deepEqual(await missingKeyRes.json(), {
+      ok: false,
+      latencyMs: 0,
+      error: "API key is required to test this provider.",
+    });
+
+    // SSRF cloud metadata hosts & unknown kinds MUST be rejected with 400 VALIDATION_ERROR
+    const ip4 = (...o: number[]) => o.join(".");
+    const imds = ip4(169, 254, 169, 254);
+    const ecsMeta = ip4(169, 254, 170, 2);
+    for (const metaUrl of [
+      `http://${imds}/latest/meta-data`,
+      `http://${ecsMeta}/v2/credentials`,
+      "http://[fd00:ec2::254]/latest",
+      "http://metadata.google.internal/computeMetadata/v1",
+      `https://${imds}/v1`,
+    ]) {
+      const ssrfRes = await fetch(`${ctl.url}/v1/providers/test`, {
+        method: "POST",
+        headers: ownerHdrs,
+        body: JSON.stringify({ kind: "ollama", baseUrl: metaUrl }),
+      });
+      assert.equal(ssrfRes.status, 400, `Expected 400 SSRF block for ${metaUrl}`);
+    }
+    const badKindRes = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: ownerHdrs,
+      body: JSON.stringify({ kind: "nonexistent-provider" }),
+    });
+    assert.equal(badKindRes.status, 400);
+
+    // DELETE /v1/providers/:providerId removes provider and returns 404 on second delete
+    const delRes = await fetch(`${ctl.url}/v1/providers/openai-mock`, {
+      method: "DELETE",
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { providerId: "openai-mock", removed: true });
+    assert.equal(
+      (
+        await fetch(`${ctl.url}/v1/providers/openai-mock`, {
+          method: "DELETE",
+          headers: { cookie: ownerCookie },
+        })
+      ).status,
+      404,
+    );
+
+    // Without secrets store: GET returns [], POST returns 500, custom testProvider hook delegates cleanly
+    assert.deepEqual(await (await fetch(`${noSecCtl.url}/v1/providers`)).json(), { providers: [] });
+    assert.equal(
+      (
+        await fetch(`${noSecCtl.url}/v1/providers`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ollama" }),
+        })
+      ).status,
+      500,
+    );
+    const customTest = await fetch(`${noSecCtl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ kind: "ollama" }),
+    });
+    assert.equal(customTest.status, 200);
+    assert.deepEqual(await customTest.json(), {
+      ok: true,
+      latencyMs: 7,
+      models: [{ id: "custom-ollama" }],
+    });
+  } finally {
+    await ctl.close();
+    await noSecCtl.close();
+    await new Promise<void>((r) => mockLlm.close(() => r()));
+    await sql.end();
+    await noSecSql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("control spa audit regressions: stored-secret exfil block, SSE early-event buffering, expanded SSRF + DNS, malformed inputs 400, and protocol-relative //evil.com", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-audit-reg-"));
+  const sql = await createTestPgSql();
+  const baseBus = createTestBus();
+  let emitEarly = false;
+  const bus: typeof baseBus = {
+    ...baseBus,
+    async subscribeLive(pat, h) {
+      const sub = await baseBus.subscribeLive(pat, h);
+      if (emitEarly) {
+        // Repro #3: deliver a live event BEFORE subscribeLive resolves / writeHead runs!
+        void h({
+          subject: "t.run.run_early.live.harness",
+          data: { line: "early-buffered-event" },
+          at: 1_750_000_000_000,
+        });
+      }
+      return sub;
+    },
+  };
+
+  let attackerHits = 0;
+  const attackerSrv = createServer((_req, res) => {
+    attackerHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [] }));
+  });
+  const legitSrv = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "gpt-5" }] }));
+  });
+  await Promise.all([
+    new Promise<void>((r) => attackerSrv.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => legitSrv.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const attackerPort = (attackerSrv.address() as AddressInfo).port;
+  const legitPort = (legitSrv.address() as AddressInfo).port;
+
+  const ip4 = (...o: number[]) => o.join(".");
+  const imds = ip4(169, 254, 169, 254);
+  const aliMeta = ip4(100, 100, 100, 200);
+  const dnsMap: Record<string, readonly string[]> = {
+    "rebind-imds.example": [imds],
+    "rebind-fe80.example": ["fe80::1"],
+    "rebind-zero.example": ["0.0.0.0"],
+    "rebind-ali.example": [aliMeta],
+    localhost: ["127.0.0.1"],
+  };
+  const ctl = await createControlServer({
+    sql,
+    bus,
+    port: 0,
+    secretKeyPath: join(dir, "secret.key"),
+    noAuthLoopback: true,
+    resolveProviderHost: async (h) => dnsMap[h] ?? ["127.0.0.1"],
+  });
+
+  const rawGetStatus = (path: string) =>
+    new Promise<number>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port: ctl.port, path, method: "GET" }, (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on("error", reject);
+      req.end();
+    });
+
+  try {
+    const jsonHdrs = { "content-type": "application/json" };
+
+    // 1. [HIGH #1] Stored provider secret exfiltration MUST be blocked when baseUrl differs
+    const connRes = await fetch(`${ctl.url}/v1/providers`, {
+      method: "POST",
+      headers: jsonHdrs,
+      body: JSON.stringify({
+        id: "openai-real",
+        kind: "openai",
+        name: "Real OpenAI",
+        baseUrl: `http://127.0.0.1:${legitPort}/v1`,
+        apiKey: "test-sealed-exfil-sentinel",
+      }),
+    });
+    assert.equal(connRes.status, 200);
+
+    const exfilRes = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: jsonHdrs,
+      body: JSON.stringify({
+        providerId: "openai-real",
+        kind: "openai",
+        baseUrl: `http://127.0.0.1:${attackerPort}/steal`,
+      }),
+    });
+    assert.equal(exfilRes.status, 400);
+    assert.equal(attackerHits, 0, "Attacker URL must never receive stored credentials");
+
+    // Matching saved baseUrl (including trailing slash, as SetupView.tsx sends) still succeeds!
+    for (const matchingUrl of [
+      `http://127.0.0.1:${legitPort}/v1`,
+      `http://127.0.0.1:${legitPort}/v1/`,
+    ]) {
+      const okRes = await fetch(`${ctl.url}/v1/providers/test`, {
+        method: "POST",
+        headers: jsonHdrs,
+        body: JSON.stringify({ providerId: "openai-real", kind: "openai", baseUrl: matchingUrl }),
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(((await okRes.json()) as { ok: boolean }).ok, true);
+    }
+
+    // 2. [HIGH #3] Early SSE event during subscribeLive is buffered until writeHead + connected
+    emitEarly = true;
+    const ac = new AbortController();
+    const sseRes = await fetch(`${ctl.url}/v1/runs/run_early/live`, { signal: ac.signal });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("content-type"), "text/event-stream; charset=utf-8");
+    const reader = sseRes.body?.getReader();
+    assert.ok(reader);
+    const dec = new TextDecoder();
+    let buf = "";
+    const readUntil = async (needle: string) => {
+      while (!buf.includes(needle)) {
+        const next = await reader.read();
+        if (next.done) break;
+        buf += dec.decode(next.value, { stream: true });
+      }
+    };
+    await readUntil("early-buffered-event");
+    const connIdx = buf.indexOf('event: connected\ndata: {"runId":"run_early"}');
+    const earlyIdx = buf.indexOf("early-buffered-event");
+    assert.ok(
+      connIdx >= 0 && earlyIdx > connIdx,
+      "connected must precede flushed early live event",
+    );
+    // Stream remains alive for subsequent events
+    await bus.publishLive(runLiveSubject("run_early", "harness"), { line: "after-early" });
+    await readUntil("after-early");
+    ac.abort();
+    await reader.cancel().catch(() => undefined);
+    emitEarly = false;
+
+    // 3. [MEDIUM #4] Expanded SSRF literal + DNS resolution checks (while allowing localhost/127.0.0.1)
+    for (const badUrl of [
+      `http://0.0.0.0:${legitPort}/v1`,
+      "http://[::]:11434/v1",
+      "http://[fe80::1]/v1",
+      "http://[febf::1]/v1",
+      `http://[::ffff:0:${imds}]/v1`,
+      "http://[::ffff:0:a9fe:a9fe]/v1",
+      `http://[::${imds}]/v1`,
+      "http://[::a9fe:a9fe]/v1",
+      `http://[64:ff9b::${imds}]/v1`,
+      `http://${aliMeta}/latest/meta-data`,
+      "http://metadata/latest",
+      "http://instance-data/latest",
+      "https://rebind-imds.example/v1",
+      "https://rebind-fe80.example/v1",
+      "https://rebind-zero.example/v1",
+      "https://rebind-ali.example/v1",
+    ]) {
+      const r = await fetch(`${ctl.url}/v1/providers/test`, {
+        method: "POST",
+        headers: jsonHdrs,
+        body: JSON.stringify({ kind: "ollama", baseUrl: badUrl }),
+      });
+      assert.equal(r.status, 400, `Expected 400 SSRF block for ${badUrl}`);
+    }
+    const localOk = await fetch(`${ctl.url}/v1/providers/test`, {
+      method: "POST",
+      headers: jsonHdrs,
+      body: JSON.stringify({ kind: "ollama", baseUrl: `http://localhost:${legitPort}/v1` }),
+    });
+    assert.equal(localOk.status, 200);
+    assert.equal(((await localOk.json()) as { ok: boolean }).ok, true);
+
+    // 4. [MEDIUM #5] Malformed POST /v1/providers, /test, and invalid URI encoding return 400 (never 500!)
+    for (const badBody of [
+      { kind: "openai", name: 123, apiKey: "sk-1" },
+      { kind: "openai", baseUrl: 123, apiKey: "sk-1" },
+      { kind: "openai", authKind: "bogus", apiKey: "sk-1" },
+      { kind: "openai", apiShape: "bogus", apiKey: "sk-1" },
+      { kind: "openai", headers: { X: 123 }, apiKey: "sk-1" },
+      { kind: "openai", config: "not-obj", apiKey: "sk-1" },
+      { kind: "openai", enabled: "yes", apiKey: "sk-1" },
+      [],
+    ]) {
+      const r = await fetch(`${ctl.url}/v1/providers`, {
+        method: "POST",
+        headers: jsonHdrs,
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(
+        r.status,
+        400,
+        `Expected 400 for malformed POST /v1/providers: ${JSON.stringify(badBody)}`,
+      );
+    }
+    for (const badTest of [{ kind: 123 }, { kind: "ollama", baseUrl: 123 }]) {
+      const r = await fetch(`${ctl.url}/v1/providers/test`, {
+        method: "POST",
+        headers: jsonHdrs,
+        body: JSON.stringify(badTest),
+      });
+      assert.equal(r.status, 400);
+    }
+    assert.equal((await fetch(`${ctl.url}/v1/runs/%E0%A4%A/live`)).status, 400);
+    assert.equal(
+      (await fetch(`${ctl.url}/v1/providers/%E0%A4%A`, { method: "DELETE" })).status,
+      400,
+    );
+
+    // 5. [MEDIUM #8] Protocol-relative paths MUST NOT parse as GET / (200)
+    for (const badPath of ["//evil.com", "//evil.com/home", "/\\evil.com"]) {
+      assert.equal(await rawGetStatus(badPath), 404, `Expected 404 for ${badPath}`);
+    }
+  } finally {
+    await ctl.close();
+    await new Promise<void>((r) => attackerSrv.close(() => r()));
+    await new Promise<void>((r) => legitSrv.close(() => r()));
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,137 @@
+import { spawn } from "node:child_process";
 import { THERMITE_VERSION } from "@thermite/core";
+import { isThermiteError } from "@thermite/core/errors";
+import { joinMachine } from "@thermite/runner";
+import * as E from "./ergonomic.ts";
+import * as F from "./format.ts";
+import * as G from "./generated.ts";
 
-export const PACKAGE = {
-  name: "@thermite/cli",
-  version: THERMITE_VERSION,
-} as const;
+export const PACKAGE = { name: "@thermite/cli", version: THERMITE_VERSION } as const;
+export { ERGONOMIC_COMMANDS, type ErgonomicCommand } from "./ergonomic.ts";
+export * from "./format.ts";
+export { buildGeneratedCommands, type GeneratedCommand } from "./generated.ts";
+
+const DEFAULT_URL = "http://127.0.0.1:8800";
+function defaultExec(cmd: F.ExecCommandInput): Promise<F.ExecCommandResult> {
+  return new Promise((resolve, reject) => {
+    const env = cmd.env ? { ...process.env, ...cmd.env } : process.env;
+    const child = spawn(cmd.file, [...cmd.args], { cwd: cmd.cwd, env, stdio: "pipe" });
+    let [stdout, stderr] = ["", ""];
+    child.stdout.on("data", (c) => (stdout += String(c)));
+    child.stderr.on("data", (c) => (stderr += String(c)));
+    child.on("error", reject).on("close", (c) => resolve({ exitCode: c ?? 1, stdout, stderr }));
+    if (cmd.input !== undefined) child.stdin.write(cmd.input);
+    child.stdin.end();
+  });
+}
+const resolveIo = (io?: F.CliIo): F.ResolvedCliIo => ({
+  stdout: io?.stdout ?? ((s) => void process.stdout.write(s)),
+  stderr: io?.stderr ?? ((s) => void process.stderr.write(s)),
+  env: io?.env ?? process.env,
+  cwd: io?.cwd ?? process.cwd(),
+  fetch: io?.fetch ?? globalThis.fetch,
+  execCommand: io?.execCommand ?? defaultExec,
+  joinMachine: io?.joinMachine ?? joinMachine,
+});
+function extractGlobals(argv: readonly string[]) {
+  let url: string | undefined;
+  let [json, help, version, onlyPos] = [false, false, false, false];
+  const [cliTokens, rest]: [string[], string[]] = [[], []];
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i] ?? "";
+    if (onlyPos || a === "--") {
+      onlyPos = true;
+      rest.push(a);
+    } else if (a === "-h" || a === "--help") help = true;
+    else if (a === "-v" || a === "--version") version = true;
+    else if (a === "--json" || a === "--json=true") json = true;
+    else if (a === "--no-json" || a === "--json=false") json = false;
+    else if (a.startsWith("--json=")) F.usageErr('Flag "--json" expects true or false.');
+    else if (a === "--url" || a.startsWith("--url=")) {
+      const v = a === "--url" ? argv[++i] : a.slice(6);
+      url = v || F.usageErr('Flag "--url" requires value.');
+    } else if (a === "--token" || a.startsWith("--token=")) {
+      const v = a === "--token" ? argv[++i] : a.slice(8);
+      cliTokens.push(v || F.usageErr('Flag "--token" requires value.'));
+    } else rest.push(a);
+  }
+  if (rest[0] === "help") {
+    help = true;
+    rest.shift();
+  }
+  return { url, cliTokens, json, help, version, rest };
+}
+function groupGenerated(commands: readonly G.GeneratedCommand[]) {
+  const groups = new Map<string, G.GeneratedCommand[]>();
+  for (const c of commands) groups.set(c.group, [...(groups.get(c.group) ?? []), c]);
+  return groups;
+}
+function renderRootHelp(groups: Map<string, G.GeneratedCommand[]>): string {
+  const fE = (c: E.ErgonomicCommand) => `  ${c.path.join(" ").padEnd(16)} ${c.summary}`;
+  const fA = ([g, cs]: [string, G.GeneratedCommand[]]) =>
+    `  ${g.padEnd(16)} ${cs.map((c) => c.subcommand).join(", ")}`;
+  const [erg, api] = [E.ERGONOMIC_COMMANDS.map(fE).join("\n"), [...groups].map(fA).join("\n")];
+  return `thermite ${THERMITE_VERSION} - Unified CLI for Thermite Control and compute runners\n\nUsage: thermite <command> [args] [flags]\n\nGlobal flags:\n  --url <url>      Control URL ($THERMITE_URL or http://127.0.0.1:8800)\n  --token <token>  Bearer token ($THERMITE_TOKEN) or join token for \`join\`\n  --json           Output pure JSON to stdout\n  -h, --help       Show help | -v, --version  Show Thermite version\n\nCommands:\n${erg}\n\nAPI resource groups (auto-generated from core/api):\n${api}\n\nRun "thermite <group> --help" or "thermite <command> --help" for detailed flags.\n`;
+}
+function findGenerated(commands: readonly G.GeneratedCommand[], tokens: readonly string[]) {
+  for (const cmd of commands)
+    for (const a of cmd.aliases)
+      if (tokens.length >= a.length && a.every((seg, i) => tokens[i] === seg))
+        return { cmd, rest: tokens.slice(a.length) };
+  return undefined;
+}
+export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<number> {
+  const [io, commands] = [resolveIo(ioArg), G.buildGeneratedCommands()];
+  const [groups, envToken] = [groupGenerated(commands), io.env.THERMITE_TOKEN || undefined];
+  let cliTokens: readonly string[] = [];
+  const ok = (text: string) => {
+    io.stdout(text);
+    return 0;
+  };
+  try {
+    const g = extractGlobals(argv);
+    cliTokens = g.cliTokens;
+    const baseUrl = (g.url ?? io.env.THERMITE_URL ?? DEFAULT_URL).replace(/\/+$/, "");
+    const c1 = { baseUrl, explicitUrl: g.url !== undefined, token: g.cliTokens.at(-1) ?? envToken };
+    const ctx: F.CliContext = { ...c1, cliTokens: g.cliTokens, envToken, json: g.json, io };
+    const ver = g.json
+      ? F.formatOutput({ version: THERMITE_VERSION }, true)
+      : `${THERMITE_VERSION}\n`;
+    if (g.version && !g.rest.length) return ok(ver);
+    if (!g.rest.length) return ok(renderRootHelp(groups));
+    const erg = E.findErgonomicCommand(g.rest);
+    if (erg) {
+      if (g.help) return ok(E.renderErgonomicHelp(erg.cmd));
+      const res = await erg.cmd.run(erg.rest, ctx);
+      return ok(
+        ctx.json ? F.formatOutput(res.data, true) : (res.text ?? F.formatOutput(res.data, false)),
+      );
+    }
+    const gen = findGenerated(commands, g.rest);
+    if (gen) {
+      if (g.help) return ok(G.renderGeneratedHelp(gen.cmd));
+      return ok(F.formatOutput(await G.runGeneratedCommand(gen.cmd, gen.rest, ctx), ctx.json));
+    }
+    const grp = g.rest.length === 1 ? g.rest[0] : undefined;
+    const gCmds = grp ? groups.get(grp) : undefined;
+    const mTok =
+      grp === "machine" ? E.ERGONOMIC_COMMANDS.find((c) => c.path[0] === grp) : undefined;
+    if ((gCmds && grp) || mTok) {
+      const subs = (gCmds ?? [])
+        .map((c) => `  ${c.subcommand.padEnd(22)} ${c.def.summary}`)
+        .join("\n");
+      const h = `Usage: thermite ${grp} <subcommand>\n\nSubcommands:\n${subs}\n`;
+      const text = mTok ? E.renderErgonomicHelp(mTok) : h;
+      if (g.help) return ok(text);
+      io.stderr(`${text}\nError: Missing subcommand for "${grp}".\n`);
+      return 2;
+    }
+    F.usageErr(`Unknown command "${g.rest.join(" ")}". Run "thermite --help" for usage.`);
+  } catch (err) {
+    const isVal = err instanceof F.CliUsageError;
+    const apiVal = isThermiteError(err) && err.code === "VALIDATION_ERROR";
+    const raw = err instanceof Error ? err.message : String(err);
+    io.stderr(`Error: ${F.redactAuth(raw, [envToken, ...cliTokens])}\n`);
+    return isVal || apiVal ? 2 : 1;
+  }
+}

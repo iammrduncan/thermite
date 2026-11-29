@@ -1,0 +1,217 @@
+import * as M from "@iammrduncan/magnesium/parts";
+import type { ThermiteClient } from "@thermite/core/client";
+import { type FormEvent, useEffect, useState } from "react";
+import { Mark, Thermy } from "../brand/index.ts";
+import * as Api from "./api.ts";
+import { ProviderPanel } from "./ProviderPanel.tsx";
+import { FieldInput, useAsync, useForm } from "./ui.tsx";
+
+type Props = {
+  auth: Api.AuthStatus;
+  onboarding: Api.OnboardingState;
+  client: ThermiteClient;
+  onAuthenticated: () => Promise<void>;
+  onOnboardingChange: (next: Api.OnboardingState) => void;
+  onComplete: (hash: string) => void;
+};
+
+export function Onboarding({
+  auth,
+  onboarding,
+  client,
+  onAuthenticated,
+  onOnboardingChange,
+  onComplete,
+}: Props) {
+  const step = !auth.authenticated ? 1 : onboarding.step === 3 ? 3 : 2;
+  const creds = useForm({ u: "owner", p: "" });
+  const custom = useForm({ name: "", repo: "", yaml: "" });
+  const [demo, setDemo] = useState<Api.DemoLoginInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (auth.hasOwner && !auth.authenticated) void Api.getDevDemoLogin().then(setDemo);
+  }, [auth.hasOwner, auth.authenticated]);
+
+  const provs = useAsync(async () => {
+    if (step !== 2 || !auth.authenticated) return null;
+    const [c, l] = await Promise.all([Api.getProviderCatalog(), Api.listProviders()]);
+    return { cat: c.providers, list: l.providers };
+  }, `${step}:${auth.authenticated}`);
+
+  const run = (fn: () => Promise<void>) => {
+    setBusy(true);
+    setErr("");
+    void fn()
+      .catch((e) => setErr(Api.errMsg(e)))
+      .finally(() => setBusy(false));
+  };
+  const save = async (next: Api.OnboardingState) => {
+    await client.call("settings.update", { patch: { onboarding: next } });
+    onOnboardingChange(next);
+  };
+  const launch = async (name: string, yaml: string, repoUrl?: string) => {
+    const cmp = await client.call("campaigns.create", {
+      name,
+      yaml,
+      ...(repoUrl ? { repoUrl } : {}),
+    });
+    const r = await client.call("runs.start", { campaignId: cmp.campaignId, live: true });
+    await save({ step: 3, completed: true, skippedProvider: skippedP, skippedCampaign: false });
+    onComplete(`#/runs/${encodeURIComponent(r.runId)}`);
+  };
+
+  const provList = provs.data?.list ?? [];
+  const skippedP = onboarding.skippedProvider ?? false;
+  const title =
+    step === 1
+      ? auth.hasOwner
+        ? "Sign in to Thermite"
+        : "Create owner account"
+      : step === 2
+        ? "Connect a model provider"
+        : "Start your first campaign";
+
+  const onAuth = (e: FormEvent) => {
+    e.preventDefault();
+    run(async () => {
+      const [u, p] = [creds.values.u.trim(), creds.values.p];
+      if (auth.hasOwner) await Api.loginOwner(u, p);
+      else await Api.bootstrapOwner(u, p);
+      creds.set({ p: "" });
+      await onAuthenticated();
+    });
+  };
+  const onDev = () =>
+    demo &&
+    run(async () => {
+      await Api.loginOwner(demo.username, demo.password);
+      await onAuthenticated();
+    });
+  const toStep =
+    (s: 2 | 3, sp = skippedP) =>
+    () =>
+      run(() => save({ step: s, completed: false, skippedProvider: sp, skippedCampaign: false }));
+  const onSample = () =>
+    run(async () => {
+      const s = await Api.getMatmulSample();
+      await launch(s.name, s.yaml);
+    });
+  const onCustom = (e: FormEvent) => {
+    e.preventDefault();
+    run(() =>
+      launch(custom.values.name.trim(), custom.values.yaml, custom.values.repo.trim() || undefined),
+    );
+  };
+  const onSkipAll = () =>
+    run(async () => {
+      await save({ step: 3, completed: true, skippedProvider: skippedP, skippedCampaign: true });
+      onComplete("#/home");
+    });
+
+  return (
+    <M.Lone art={<Thermy size="small" />} brand={<Mark />} name="Thermite" sentence={title}>
+      <p className="text-center text-xs text-quiet tabular-nums">
+        Step {step} of 3 · {step === 1 ? "Account" : step === 2 ? "Provider" : "Campaign"}
+      </p>
+      {step === 1 && (
+        <M.Form onSubmit={onAuth}>
+          <FieldInput f={creds.bind("u", "Username")} req ac="username" />
+          <FieldInput
+            f={creds.bind(
+              "p",
+              "Password",
+              auth.hasOwner ? "Owner password." : "At least 8 characters.",
+            )}
+            req
+            secret
+            min={auth.hasOwner ? 1 : 8}
+            ac={auth.hasOwner ? "current-password" : "new-password"}
+          />
+          {err && <M.FormError>{err}</M.FormError>}
+          <M.Acts>
+            {demo && (
+              <M.Act look="text" type="button" disabled={busy} onClick={onDev}>
+                Use dev login
+              </M.Act>
+            )}
+            <M.Act look="main" type="submit" disabled={busy}>
+              {busy ? "Signing in..." : auth.hasOwner ? "Sign in" : "Create account"}
+            </M.Act>
+          </M.Acts>
+        </M.Form>
+      )}
+      {step === 2 && (
+        <div className="flex flex-col gap-4">
+          {provList.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {provList.map((p) => (
+                <M.Chip key={p.id} tone="good">
+                  {p.name}
+                </M.Chip>
+              ))}
+            </div>
+          )}
+          <ProviderPanel
+            catalog={provs.data?.cat ?? null}
+            loading={provs.loading}
+            error={provs.error}
+            onRetry={() => void provs.reload()}
+            onConnected={provs.reload}
+          />
+          {err && <M.FormError>{err}</M.FormError>}
+          <M.Acts>
+            <M.Act type="button" disabled={busy} onClick={toStep(3, true)}>
+              Skip for now
+            </M.Act>
+            <M.Act
+              look="main"
+              type="button"
+              disabled={busy}
+              onClick={toStep(3, provList.length === 0)}
+            >
+              Continue
+            </M.Act>
+          </M.Acts>
+        </div>
+      )}
+      {step === 3 && (
+        <div className="flex flex-col gap-4">
+          <p className="text-sm text-soft">
+            Launch the built-in CPU matmul sample or bring your own campaign YAML.
+          </p>
+          {err && <M.FormError>{err}</M.FormError>}
+          <M.Acts>
+            <M.Act look="main" type="button" disabled={busy} onClick={onSample}>
+              {busy ? "Launching..." : "Launch matmul-cpu sample"}
+            </M.Act>
+          </M.Acts>
+          <M.Fold title="Use your own repo or YAML">
+            <M.Form onSubmit={onCustom}>
+              <FieldInput f={custom.bind("name", "Campaign name")} req ph="my-campaign" />
+              <FieldInput
+                f={custom.bind("repo", "Repository URL (optional)")}
+                ph="https://github.com/org/repo"
+              />
+              <FieldInput f={custom.bind("yaml", "Campaign YAML")} req rows={5} mono />
+              <M.Acts>
+                <M.Act look="main" type="submit" disabled={busy}>
+                  Create & Start Run
+                </M.Act>
+              </M.Acts>
+            </M.Form>
+          </M.Fold>
+          <M.Acts>
+            <M.Act look="text" type="button" disabled={busy} onClick={toStep(2)}>
+              Back
+            </M.Act>
+            <M.Act type="button" disabled={busy} onClick={onSkipAll}>
+              Skip for now
+            </M.Act>
+          </M.Acts>
+        </div>
+      )}
+    </M.Lone>
+  );
+}

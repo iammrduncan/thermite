@@ -1,18 +1,19 @@
+import dns from "node:dns/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import net from "node:net";
 import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
+import { assertSubjectToken } from "@thermite/core/bus";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
+import { type Capability, evaluatePolicy } from "@thermite/core/policy";
+import { z } from "zod";
 import * as A from "../auth/index.ts";
+import type { ControlBus, SubscriptionHandle } from "../bus/index.ts";
+import { MATMUL_CPU_SAMPLE_YAML } from "../campaigns/index.ts";
+import * as Prov from "../providers/index.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
-import {
-  buildApiCatalog,
-  buildOpenApiSpec,
-  type PortalResponse,
-  readPortalAsset,
-  readPortalFavicon,
-  renderApiPortalPage,
-} from "./portal.ts";
+import * as Ptl from "./portal.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
 const MCP_ERR: Record<string, number> = {
@@ -20,22 +21,275 @@ const MCP_ERR: Record<string, number> = {
   FORBIDDEN: -32003,
   UNAUTHORIZED: -32001,
 };
+const SPA_STATIC = new Set("/onboarding /home /compute /knowledge /campaigns /setup".split(" "));
+const META_HOSTS = new Set(
+  "0.0.0.0 :: fd00:ec2::254 metadata.google.internal metadata.goog metadata instance-data instance-data.ec2.internal".split(
+    " ",
+  ),
+);
+const CONNECT_PROVIDER_SCHEMA = z.object({
+  id: z.string().optional(),
+  kind: z.string().trim().min(1),
+  name: z.string().optional(),
+  authKind: Prov.AuthKindSchema.optional(),
+  apiShape: Prov.ApiShapeSchema.optional(),
+  baseUrl: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  enabled: z.boolean().optional(),
+  apiKey: z.string().optional(),
+  accessToken: z.string().optional(),
+  refreshToken: z.string().optional(),
+  accountId: z.string().optional(),
+  serviceAccount: z.string().optional(),
+  expiresAt: z.number().finite().optional(),
+});
+const TEST_PROVIDER_SCHEMA = z.object({
+  providerId: z.string().optional(),
+  kind: z.string().optional(),
+  baseUrl: z.string().optional(),
+  apiKey: z.string().optional(),
+  accessToken: z.string().optional(),
+});
 type S = string;
 type Obj = Record<S, unknown>;
 type StrMap = Record<S, S>;
-type O1 = { door: Api.DoorExecutor; sql: PluginSql; pluginHost?: PluginHost; natsUrl: S };
+export type TestProviderInput = Readonly<{
+  providerId?: S;
+  kind: S;
+  baseUrl?: S;
+  apiKey?: S;
+  accessToken?: S;
+}>;
+export type TestProviderResult = Readonly<{
+  ok: boolean;
+  latencyMs: number;
+  models?: readonly Prov.ProviderModelInfo[];
+  error?: S;
+}>;
+export type ResolveProviderHost = (hostname: S) => Promise<readonly S[]>;
+type O1 = { door: Api.DoorExecutor; sql: PluginSql; bus?: ControlBus; pluginHost?: PluginHost };
 type O2 = {
+  natsUrl: S;
   wsFallbackUrl: S;
   busCaPem?: S;
   noAuthLoopback?: boolean;
   now?: () => number;
   devDemoTokens?: () => Obj;
   portalDistDir?: S;
+  providerStore?: Prov.ProviderStore;
+  testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
+  resolveProviderHost?: ResolveProviderHost;
 };
 export type RestHandlerOptions = Readonly<O1 & O2>;
 const str = String;
+const optStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const asObj = (v: unknown): Obj =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {};
+const isSpaRoute = (p: S) => SPA_STATIC.has(p) || /^\/(?:runs|plugins)\/[^/]+$/.test(p);
+const normHost = (h: S) =>
+  h
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+const blockedV4 = (a: number, b: number, c: number, d: number) =>
+  a === 0 || (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
+const defaultResolveHost: ResolveProviderHost = async (h) =>
+  (await dns.lookup(h, { all: true, verbatim: true })).map((r) => r.address);
+
+function isBlockedProviderIp(rawIp: S): boolean {
+  const ip = normHost(rawIp).split("%")[0] ?? "";
+  if (net.isIPv4(ip)) {
+    const [a = 0, b = 0, c = 0, d = 0] = ip.split(".").map(Number);
+    return blockedV4(a, b, c, d);
+  }
+  if (!net.isIPv6(ip)) return false;
+  const s = ip.replace(/:(\d+\.\d+\.\d+\.\d+)$/, (_, v: S) => {
+    const [a = 0, b = 0, c = 0, d = 0] = v.split(".").map(Number);
+    return `:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  });
+  const [l = "", r] = s.split("::");
+  const [la, ra] = [l ? l.split(":") : [], r ? r.split(":") : []];
+  const pad = r !== undefined ? Array<S>(Math.max(0, 8 - la.length - ra.length)).fill("0") : [];
+  const gs = [...la, ...pad, ...ra].map((x) => Number.parseInt(x, 16));
+  if (gs.length !== 8 || gs.some((n) => !Number.isFinite(n))) return true;
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = gs;
+  const z4 = !g0 && !g1 && !g2 && !g3;
+  if (z4 && !g4 && !g5 && !g6 && !g7) return true;
+  if (z4 && !g4 && !g5 && !g6 && g7 === 1) return false;
+  const nat64 = g0 === 0x64 && g1 === 0xff9b && !g2 && !g3 && !g4 && !g5;
+  if ((z4 && ((!g4 && (g5 === 0xffff || !g5)) || (g4 === 0xffff && !g5))) || nat64)
+    return blockedV4(g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff);
+  if (g0 === 0x2002 && blockedV4(g1 >> 8, g1 & 0xff, g2 >> 8, g2 & 0xff)) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  return g0 === 0xfd00 && g1 === 0x0ec2 && !g2 && !g3 && !g4 && !g5 && !g6 && g7 === 0x0254;
+}
+
+function assertSafeProviderUrl(rawUrl: S, allowHttpLan: boolean): S {
+  const t = rawUrl.trim();
+  const u = t ? URL.parse(t) : null;
+  if (!u || (u.protocol !== "https:" && u.protocol !== "http:"))
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid provider baseUrl "${t}".`);
+  const host = normHost(u.hostname);
+  if (
+    META_HOSTS.has(host) ||
+    host.endsWith(".metadata.google.internal") ||
+    isBlockedProviderIp(host)
+  )
+    throw new ThermiteError("VALIDATION_ERROR", `Blocked metadata/reserved host "${host}".`);
+  return Prov.normalizeProviderBaseUrl(t, { allowHttpLan });
+}
+
+async function defaultTestProvider(
+  input: TestProviderInput,
+  store?: Prov.ProviderStore,
+  resolveHost: ResolveProviderHost = defaultResolveHost,
+): Promise<TestProviderResult> {
+  const saved = input.providerId && store ? await store.getProvider(input.providerId) : null;
+  if (input.providerId && store && !saved)
+    throw new ThermiteError("NOT_FOUND", `Provider "${input.providerId}" not found.`);
+  const kind = input.kind || saved?.kind || "";
+  const entry = Prov.getProviderCatalogEntry(kind);
+  if (!entry) throw new ThermiteError("VALIDATION_ERROR", `Unknown provider kind "${kind}".`);
+  const [authKind, apiShape] = [
+    saved?.authKind ?? entry.authKind,
+    saved?.apiShape ?? entry.apiShape,
+  ];
+  const allowLan = authKind === "local_http";
+  const usingStored = Boolean(input.providerId && !input.apiKey && !input.accessToken && store);
+  const expectedUrl = usingStored
+    ? assertSafeProviderUrl(saved?.baseUrl ?? entry.baseUrl ?? "", allowLan)
+    : undefined;
+  let baseUrl: S;
+  if (usingStored && expectedUrl !== undefined) {
+    if (input.baseUrl) {
+      const reqUrl = assertSafeProviderUrl(input.baseUrl, allowLan);
+      if (reqUrl !== expectedUrl)
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          "Cannot override baseUrl when testing with stored credentials.",
+        );
+    }
+    baseUrl = expectedUrl;
+  } else {
+    baseUrl = assertSafeProviderUrl(
+      input.baseUrl ?? saved?.baseUrl ?? entry.baseUrl ?? "",
+      allowLan,
+    );
+  }
+  let { apiKey, accessToken } = input;
+  if (usingStored && input.providerId && store) {
+    const creds = await store.resolveCredentials(input.providerId);
+    [apiKey, accessToken] = [creds.apiKey, creds.accessToken];
+  }
+  if (authKind === "api_key" && !apiKey && !accessToken)
+    return { ok: false, latencyMs: 0, error: "API key is required to test this provider." };
+  const host = normHost(new URL(baseUrl).hostname);
+  if (!net.isIP(host)) {
+    let addrs: readonly S[];
+    try {
+      addrs = await resolveHost(host);
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: err instanceof Error ? err.message : "DNS lookup failed.",
+      };
+    }
+    if (!addrs.length)
+      return { ok: false, latencyMs: 0, error: `DNS lookup returned no addresses for "${host}".` };
+    for (const ip of addrs) {
+      if (isBlockedProviderIp(ip))
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `Blocked metadata/reserved IP "${ip}" for host "${host}".`,
+        );
+    }
+  }
+  const headers = usingStored ? saved?.headers : undefined;
+  const probe = await Prov.testProviderConnection(
+    { kind: entry.id, authKind, apiShape, baseUrl, headers, apiKey, accessToken },
+    { timeoutMs: 3_000, fetch: (u, init) => fetch(u, { ...init, redirect: "manual" }) },
+  );
+  return probe.ok
+    ? { ok: true, latencyMs: probe.latencyMs, models: probe.models }
+    : {
+        ok: false,
+        latencyMs: probe.latencyMs,
+        error: probe.status ? `HTTP ${probe.status}` : (probe.error ?? "Connection failed."),
+      };
+}
+
+async function streamRunLive(
+  req: IncomingMessage,
+  res: ServerResponse,
+  runId: S,
+  bus?: ControlBus,
+): Promise<true> {
+  let safeId: S;
+  try {
+    safeId = assertSubjectToken(runId, "runId");
+  } catch {
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid runId "${runId}".`);
+  }
+  let closed = false;
+  let ready = false;
+  const pending: S[] = [];
+  let sub: SubscriptionHandle | null = null;
+  const writeSse = (c: S) => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    if (!ready) {
+      if (pending.length < 256) pending.push(c);
+      return;
+    }
+    res.write(c);
+  };
+  const ping = setInterval(() => {
+    if (ready) writeSse(": ping\n\n");
+  }, 15_000);
+  ping.unref();
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    pending.length = 0;
+    clearInterval(ping);
+    sub?.unsubscribe();
+    sub = null;
+  };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  res.on("error", cleanup);
+  if (bus) {
+    try {
+      sub = await bus.subscribeLive(`t.run.${safeId}.live.*`, (m) => {
+        writeSse(
+          `event: live\ndata: ${JSON.stringify({ subject: m.subject, data: m.data, at: m.at })}\n\n`,
+        );
+      });
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+    if (closed) {
+      sub.unsubscribe();
+      sub = null;
+      return true;
+    }
+  }
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
+  res.flushHeaders?.();
+  ready = true;
+  writeSse(`event: connected\ndata: ${JSON.stringify({ runId: safeId })}\n\n`);
+  for (const chunk of pending) writeSse(chunk);
+  pending.length = 0;
+  return true;
+}
 export const flatHeaders = (req: IncomingMessage): StrMap =>
   Object.fromEntries(
     Object.entries(req.headers).flatMap(([k, v]) => (typeof v === "string" ? [[k, v]] : [])),
@@ -58,11 +312,18 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 export function matchPath(tpl: S, path: S): StrMap | null {
   const [ts, ps] = [tpl.split("/").filter(Boolean), path.split("/").filter(Boolean)];
   if (ts.length !== ps.length) return null;
+  for (let i = 0; i < ts.length; i++) {
+    if (!ts[i]?.startsWith(":") && ts[i] !== ps[i]) return null;
+  }
   const out: StrMap = {};
   for (let i = 0; i < ts.length; i++) {
     const [t = "", p = ""] = [ts[i], ps[i]];
-    if (t.startsWith(":")) out[t.slice(1)] = decodeURIComponent(p);
-    else if (t !== p) return null;
+    if (!t.startsWith(":")) continue;
+    try {
+      out[t.slice(1)] = decodeURIComponent(p);
+    } catch {
+      throw new ThermiteError("VALIDATION_ERROR", "Malformed URI encoding in route parameter.");
+    }
   }
   return out;
 }
@@ -96,17 +357,34 @@ export function createRestHandler(opts: RestHandlerOptions) {
   const ca = opts.busCaPem ? { busCaPem: opts.busCaPem } : {};
   const health = { ok: true, version: THERMITE_VERSION, natsUrl, wsFallbackUrl, ...ca };
   const readObj = async (req: IncomingMessage) => asObj(await readJson(req));
+  const requirePolicy = async (
+    req: IncomingMessage,
+    capability: Capability,
+    scope?: { runId?: S; campaignId?: S },
+  ) => {
+    const auth = await A.authenticateRequest(req, sql, authOpts());
+    const dec = evaluatePolicy(
+      auth.grant,
+      { capability, principalId: auth.principalId, ...scope },
+      auth.nowMs,
+    );
+    if (!dec.ok) throw new ThermiteError(dec.code, dec.reason);
+    return auth;
+  };
 
   return async function handleRest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const method = (req.method ?? "GET").toUpperCase();
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const rawUrl = req.url ?? "/";
+    if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.startsWith("/\\"))
+      return false;
+    const url = new URL(rawUrl, "http://localhost");
     const [p, key] = [url.pathname, `${method} ${url.pathname}`];
     const send = (st: number, body: unknown, h?: StrMap): true => {
       res.writeHead(st, body === null ? h : { "content-type": "application/json", ...h });
       res.end(body === null ? "" : JSON.stringify(body));
       return true;
     };
-    const sendPortal = (r: PortalResponse): true => {
+    const sendPortal = (r: Ptl.PortalResponse): true => {
       res.writeHead(r.status, {
         "content-type": r.contentType,
         "cache-control": r.cacheControl,
@@ -116,28 +394,48 @@ export function createRestHandler(opts: RestHandlerOptions) {
       return true;
     };
     try {
+      if (key === "GET /" || key === "GET /index.html")
+        return sendPortal(Ptl.renderAppPage(opts.portalDistDir));
+      if (method === "GET" && isSpaRoute(p))
+        return send(302, null, { location: `/#${p}${url.search}` });
       if (key === "GET /docs" || key === "GET /docs/")
-        return sendPortal(renderApiPortalPage(opts.portalDistDir));
+        return sendPortal(Ptl.renderApiPortalPage(opts.portalDistDir));
       if (key === "GET /docs/favicon.svg" || key === "GET /favicon.svg") {
-        const fav = readPortalFavicon(opts.portalDistDir);
+        const fav = Ptl.readPortalFavicon(opts.portalDistDir);
         if (fav) return sendPortal(fav);
       }
       if (method === "GET" && (p.startsWith("/docs/assets/") || p.startsWith("/assets/"))) {
-        const rawName = p.slice(
-          p.startsWith("/docs/assets/") ? "/docs/assets/".length : "/assets/".length,
-        );
-        const asset = readPortalAsset(rawName, opts.portalDistDir);
-        if (!asset)
-          return send(404, {
-            error: { code: "NOT_FOUND", message: "Asset not found.", status: 404 },
-          });
-        return sendPortal(asset);
+        const rawName = p.slice(p.startsWith("/docs/assets/") ? 13 : 8);
+        const asset = Ptl.readPortalAsset(rawName, opts.portalDistDir);
+        return asset
+          ? sendPortal(asset)
+          : send(404, { error: { code: "NOT_FOUND", message: "Asset not found.", status: 404 } });
       }
-      if (key === "GET /v1/openapi.json") return send(200, buildOpenApiSpec(door.listActions()));
-      if (key === "GET /v1/catalog.json") return send(200, buildApiCatalog(door.listActions()));
+      if (key === "GET /v1/openapi.json")
+        return send(200, Ptl.buildOpenApiSpec(door.listActions()));
+      if (key === "GET /v1/catalog.json") return send(200, Ptl.buildApiCatalog(door.listActions()));
       if (key === "GET /v1/dev/demo-tokens" && opts.devDemoTokens)
         return send(200, opts.devDemoTokens(), { "cache-control": "no-store" });
       if (key === "GET /v1/health") return send(200, health);
+      if (key === "GET /v1/auth/status") {
+        const hasOwner = (await sql`SELECT 1 FROM thermite_owners LIMIT 1`).length > 0;
+        let auth: Api.DoorAuth | null = null;
+        try {
+          auth = await A.authenticateRequest(req, sql, authOpts());
+        } catch (err) {
+          if (!isThermiteError(err) || err.code !== "UNAUTHORIZED") throw err;
+        }
+        const ok = Boolean(auth?.grant);
+        const u = ok && auth?.principalId.startsWith("owner:") ? auth.principalId.slice(6) : "";
+        const body = {
+          hasOwner,
+          authenticated: ok,
+          ...(u ? { username: u } : {}),
+          ...(ok && auth ? { principalId: auth.principalId } : {}),
+          noAuthLoopback: Boolean(opts.noAuthLoopback),
+        };
+        return send(200, body, { "cache-control": "no-store" });
+      }
       if (key === "POST /v1/auth/bootstrap" || key === "POST /v1/auth/login") {
         const b = await readObj(req);
         const [u, pw, boot] = [str(b.username ?? ""), str(b.password ?? ""), key.endsWith("p")];
@@ -154,6 +452,77 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const a = await A.authenticateRequest(req, sql, authOpts());
         if (!a.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
         return send(200, { principalId: a.principalId, grant: a.grant });
+      }
+      if (key === "GET /v1/providers/catalog") {
+        await requirePolicy(req, "settings:read");
+        return send(200, { providers: Prov.loadProviderCatalog() });
+      }
+      if (key === "GET /v1/providers") {
+        await requirePolicy(req, "settings:read");
+        return send(200, {
+          providers: opts.providerStore ? await opts.providerStore.listProviders() : [],
+        });
+      }
+      if (key === "POST /v1/providers") {
+        await requirePolicy(req, "settings:write");
+        if (!opts.providerStore)
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        const parsed = CONNECT_PROVIDER_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid provider payload.", {
+            issues: parsed.error.issues,
+          });
+        const b = parsed.data;
+        const entry = Prov.getProviderCatalogEntry(b.kind);
+        if (entry && optStr(b.baseUrl))
+          assertSafeProviderUrl(b.baseUrl ?? "", (b.authKind ?? entry.authKind) === "local_http");
+        const provider = await opts.providerStore.connectProvider(b);
+        return send(200, { provider });
+      }
+      if (key === "POST /v1/providers/test") {
+        await requirePolicy(req, "settings:write");
+        const parsed = TEST_PROVIDER_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid provider test payload.", {
+            issues: parsed.error.issues,
+          });
+        const b = parsed.data;
+        const [providerId, baseUrl, apiKey, accessToken] = [
+          optStr(b.providerId),
+          optStr(b.baseUrl),
+          optStr(b.apiKey),
+          optStr(b.accessToken),
+        ];
+        const inp: TestProviderInput = {
+          kind: (b.kind ?? "").trim(),
+          ...(providerId ? { providerId } : {}),
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          ...(accessToken ? { accessToken } : {}),
+        };
+        const out = opts.testProvider
+          ? await opts.testProvider(inp)
+          : await defaultTestProvider(inp, opts.providerStore, opts.resolveProviderHost);
+        return send(200, out);
+      }
+      const delProv = method === "DELETE" ? matchPath("/v1/providers/:providerId", p) : null;
+      if (delProv) {
+        await requirePolicy(req, "settings:write");
+        if (!opts.providerStore)
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        const providerId = delProv.providerId ?? "";
+        await opts.providerStore.removeProvider(providerId);
+        return send(200, { providerId, removed: true });
+      }
+      if (key === "GET /v1/samples/matmul-cpu") {
+        await requirePolicy(req, "runs:read");
+        return send(200, { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML });
+      }
+      const liveMatch = method === "GET" ? matchPath("/v1/runs/:runId/live", p) : null;
+      if (liveMatch) {
+        const runId = liveMatch.runId ?? "";
+        await requirePolicy(req, "runs:read", { runId });
+        return await streamRunLive(req, res, runId, opts.bus);
       }
       if (key === "POST /v1/machines/preflight") {
         const { t } = await peekJoin(sql, await readObj(req), now());
@@ -210,8 +579,16 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       return false;
     } catch (err) {
+      if (res.headersSent) {
+        if (!res.writableEnded && !res.destroyed) res.end();
+        return true;
+      }
       const msg = err instanceof Error ? err.message : "Internal error.";
-      const e = isThermiteError(err) ? err : new ThermiteError("INTERNAL", msg);
+      const e = isThermiteError(err)
+        ? err
+        : err instanceof z.ZodError
+          ? new ThermiteError("VALIDATION_ERROR", "Validation failed.", { issues: err.issues })
+          : new ThermiteError("INTERNAL", msg);
       return send(e.status, { error: e.toJSON() });
     }
   };

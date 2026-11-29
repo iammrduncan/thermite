@@ -1,0 +1,182 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import * as Api from "@thermite/core/api";
+import { createThermiteClient } from "@thermite/core/client";
+import { type CliContext, isObj, toKebab, toSnake, usageErr } from "./format.ts";
+
+type S = string;
+type R<T> = Readonly<T>;
+type SP1 = { type?: S; enum?: readonly unknown[]; default?: unknown; items?: SchemaProp };
+export type SchemaProp = R<SP1>;
+type Props = R<Record<S, SchemaProp>>;
+type ParseOut = Promise<R<{ values: Record<S, unknown>; positionals: readonly S[] }>>;
+type G1 = { def: Api.CoreActionDef; group: S; subcommand: S; canonicalPath: readonly S[] };
+type G2 = { aliases: readonly (readonly S[])[]; schema: Api.JsonSchema; pathParams: readonly S[] };
+export type GeneratedCommand = R<G1 & G2>;
+
+const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
+const getProps = (s: Api.JsonSchema): Props =>
+  (isObj(s.properties) ? s.properties : {}) as Record<S, SchemaProp>;
+const getReq = (s: Api.JsonSchema, ps: Props) => {
+  const req = Array.isArray(s.required) ? s.required.map(String) : [];
+  return new Set(req.filter((k) => ps[k]?.default === undefined));
+};
+const parseNum = (raw: S, flag: S, int: boolean) => {
+  const n = Number(raw.trim());
+  if (!raw.trim() || !Number.isFinite(n) || (int && !Number.isInteger(n)))
+    usageErr(`Flag "--${flag}" expects ${int ? "an integer" : "a number"}, got "${raw}".`);
+  return n;
+};
+const parseBool = (raw: S, flag: S) =>
+  raw === "true" || raw === "false" ? raw === "true" : usageErr(`Flag "--${flag}" expects bool.`);
+function jsonOf<T>(text: S, pred: (v: unknown) => v is T, msg: S): T {
+  let p: unknown;
+  try {
+    p = JSON.parse(text);
+  } catch {
+    usageErr(msg);
+  }
+  return pred(p) ? p : usageErr(msg);
+}
+export function buildGeneratedCommands(): readonly GeneratedCommand[] {
+  return Api.CORE_ACTIONS.map((def) => {
+    const cli = Api.cliCommandPath(def).slice(9).trim().split(/\s+/);
+    const parts = def.name.split(".");
+    const group = parts[0] ?? cli[0] ?? "core";
+    const subcommand = (parts.slice(1).join("-") || cli.slice(1).join("-")).replaceAll("_", "-");
+    const canonicalPath = [group, subcommand];
+    const seen = new Set<S>();
+    const raw = [canonicalPath, parts, cli.map((s) => s.replaceAll("_", "-")), cli];
+    const ok = (p: readonly S[]) =>
+      p.length > 0 && !seen.has(p.join("\0")) && !!seen.add(p.join("\0"));
+    const aliases = raw.filter(ok);
+    const pathParams = [...def.http.path.matchAll(PARAM_RE)].map((m) => m[1] ?? "").filter(Boolean);
+    const base = { def, group, subcommand, canonicalPath, aliases };
+    return { ...base, schema: Api.actionToJsonSchema(def), pathParams };
+  });
+}
+async function coerce(raw: S, flag: S, key: S, p: SchemaProp, cwd: S, allow: boolean) {
+  const t = p.type;
+  if (t === "integer" || t === "number") return parseNum(raw, flag, t === "integer");
+  if (t === "boolean") return parseBool(raw, flag);
+  let text = raw;
+  if (allow && raw.startsWith("\\@")) {
+    text = raw.slice(1);
+  } else if (allow && raw[0] === "@" && raw.length > 1) {
+    const ref = raw.slice(1);
+    if (!/\s/.test(ref) || /^[/.~]/.test(ref)) {
+      const f = ref.startsWith("~/") ? join(homedir(), ref.slice(2)) : resolve(cwd, ref);
+      if (existsSync(f)) text = await readFile(f, "utf8");
+      else if (key !== "source") usageErr(`Cannot read "${ref}".`);
+    }
+  }
+  if (t === "object") return jsonOf(text, isObj, `Flag "--${flag}" expects JSON object.`);
+  if (t === "array") {
+    const [tr, it] = [text.trim(), p.items?.type ?? "string"];
+    if (tr[0] === "[" && tr.at(-1) === "]")
+      return jsonOf(tr, Array.isArray, `Flag "--${flag}" expects JSON array.`);
+    if (it === "object") return [jsonOf(tr, isObj, `Flag "--${flag}" expects JSON object/array.`)];
+    const xs = (text.includes(",") ? text.split(",") : [text]).map((x) => x.trim()).filter(Boolean);
+    if (it === "integer" || it === "number")
+      return xs.map((x) => parseNum(x, flag, it === "integer"));
+    return it === "boolean" ? xs.map((x) => parseBool(x, flag)) : xs;
+  }
+  if (Array.isArray(p.enum) && !p.enum.includes(text))
+    usageErr(`Invalid value "${text}" for "--${flag}". Allowed: ${p.enum.join(", ")}.`);
+  return text;
+}
+export async function parseFlags(
+  args: readonly S[],
+  props: Props,
+  cwd: S,
+  lbl: S,
+  fRef = false,
+): ParseOut {
+  const [flags, negs] = [new Map<S, S>(), new Map<S, S>()];
+  for (const [k, p] of Object.entries(props)) {
+    const names = [k, toKebab(k), toSnake(k)];
+    for (const n of names) flags.set(n, k);
+    if (p.type === "boolean") for (const n of names) negs.set(`no-${n}`, k);
+    if (p.type === "array" && k.endsWith("s") && k.length > 2) {
+      const s = k.slice(0, -1);
+      for (const n of [s, toKebab(s), toSnake(s)]) if (!flags.has(n)) flags.set(n, k);
+    }
+  }
+  const [values, positionals]: [Record<S, unknown>, S[]] = [{}, []];
+  let onlyPos = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (onlyPos || arg === "--") {
+      if (onlyPos) positionals.push(arg);
+      onlyPos = true;
+    } else if (!arg.startsWith("--") || arg.length <= 2) {
+      if (arg[0] === "-" && arg.length > 1) usageErr(`Unknown flag "${arg}" for "${lbl}".`);
+      positionals.push(arg);
+    } else {
+      const eq = arg.indexOf("=");
+      const raw = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+      const inl = eq >= 0 ? arg.slice(eq + 1) : undefined;
+      const negKey = negs.get(raw);
+      if (negKey) {
+        if (inl !== undefined) usageErr(`Negated flag "--${raw}" takes no value.`);
+        values[negKey] = false;
+      } else {
+        const key = flags.get(raw) ?? usageErr(`Unknown flag "--${raw}" for "${lbl}".`);
+        const prop = props[key] ?? {};
+        if (prop.type === "boolean") {
+          const nxt = args[i + 1];
+          if (inl !== undefined) values[key] = parseBool(inl, raw);
+          else values[key] = nxt === "true" || nxt === "false" ? args[++i] === "true" : true;
+        } else {
+          const next = inl !== undefined ? inl : args[++i];
+          if (next === undefined) usageErr(`Flag "--${raw}" requires a value.`);
+          const val = await coerce(next, raw, key, prop, cwd, fRef);
+          const prev = (values[key] as unknown[]) ?? [];
+          values[key] = prop.type === "array" ? [...prev, ...(val as unknown[])] : val;
+        }
+      }
+    }
+  }
+  return { values, positionals };
+}
+export async function parseSchemaArgs(cmd: GeneratedCommand, args: readonly S[], ctx: CliContext) {
+  const [props, label] = [getProps(cmd.schema), `thermite ${cmd.canonicalPath.join(" ")}`];
+  const { values, positionals } = await parseFlags(args, props, ctx.io.cwd, label, true);
+  if (Object.hasOwn(props, "token") && values.token === undefined && ctx.cliTokens.length)
+    values.token = ctx.cliTokens.at(-1);
+  const unbound = cmd.pathParams.filter((p) => values[p] === undefined);
+  if (positionals.length > unbound.length)
+    usageErr(`Unexpected argument "${positionals[unbound.length]}" for "${label}".`);
+  for (let i = 0; i < positionals.length; i += 1)
+    if (unbound[i]) values[unbound[i] as S] = positionals[i];
+  const miss = [...getReq(cmd.schema, props)].filter((k) => values[k] === undefined);
+  if (miss.length) usageErr(`Missing required: ${miss.map((k) => `--${toKebab(k)}`).join(", ")}.`);
+  return values;
+}
+export function renderFlagsHelp(props: Props, req = new Set<S>(), pos: readonly S[] = []) {
+  return Object.entries(props).map(([k, p]) => {
+    const a = [...(req.has(k) ? ["required"] : []), ...(pos.includes(k) ? ["positional"] : [])];
+    const b = p.default !== undefined ? [`default: ${p.default}`] : [];
+    const c = Array.isArray(p.enum) ? [`values: ${p.enum.join("|")}`] : [];
+    const m = [...a, ...b, ...c].join(", ");
+    return `  ${`--${toKebab(k)}`.padEnd(22)} <${p.type === "object" ? "json" : (p.type ?? "string")}>${m ? ` (${m})` : ""}`;
+  });
+}
+export function renderGeneratedHelp(cmd: GeneratedCommand): S {
+  const props = getProps(cmd.schema);
+  const pos = cmd.pathParams.map((p) => `[<${toKebab(p)}>]`).join(" ");
+  const fl = renderFlagsHelp(props, getReq(cmd.schema, props), cmd.pathParams);
+  const u = `Usage: thermite ${cmd.group} ${cmd.subcommand}${pos ? ` ${pos}` : ""} [flags]`;
+  const r = `  Route: ${cmd.def.http.method} ${cmd.def.http.path} (${cmd.def.capability})`;
+  const tip = "Tips: --camelCase/--kebab-case/--snake_case; strings/json accept @<file>.";
+  return `${[u, "", `  ${cmd.def.summary}`, r, ...(fl.length ? ["", "Flags:", ...fl] : []), "", tip].join("\n")}\n`;
+}
+export async function runGeneratedCommand(cmd: GeneratedCommand, a: readonly S[], ctx: CliContext) {
+  const input = await parseSchemaArgs(cmd, a, ctx);
+  const enroll = cmd.def.name === "machines.enroll";
+  const token = enroll ? (ctx.cliTokens.length >= 2 ? ctx.cliTokens[0] : ctx.envToken) : ctx.token;
+  const client = createThermiteClient({ baseUrl: ctx.baseUrl, token, fetch: ctx.io.fetch });
+  return client.callAction(cmd.def as Api.AnyActionDef, input);
+}

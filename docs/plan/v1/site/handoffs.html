@@ -1220,7 +1220,7 @@
       </nav>
 
       <div class="header-actions">
-        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-6">Goal 6</a>
+        <a class="btn btn-sm header-doc-btn" href="#handoff-guide" data-jump-goal="goal-7">Goal 7</a>
         <a class="btn btn-sm header-doc-btn" href="../mockups/index.html">UI Mockups</a>
         <button id="theme-toggle" class="btn btn-sm" type="button" aria-label="Switch color theme" aria-pressed="false">
           <span id="theme-label">Dark</span>
@@ -1239,7 +1239,8 @@
         <a href="../decisions.md">Decisions</a>
       </div>
       <div class="mobile-drawer-docs">
-        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
+        <a class="btn btn-primary btn-sm" href="#handoff-guide" data-jump-goal="goal-7">Goal 7 Handoff</a>
+        <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-5">Goal 5 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-4">Goal 4 Handoff</a>
         <a class="btn btn-sm" href="#handoff-guide" data-jump-goal="goal-3">Goal 3 Handoff</a>
@@ -1264,8 +1265,8 @@
               All local service ports derive dynamically at runtime with zero hardcoded hosts or external CDNs.
             </p>
             <div class="hero-actions">
-              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-6">Goal 6 Handoff</a>
-              <a class="btn" href="#top-launchers">Live API &amp; MCP Portal</a>
+              <a class="btn btn-primary" href="#handoff-guide" data-jump-goal="goal-7">Goal 7 Handoff</a>
+              <a class="btn" href="#top-launchers">Live Web UI &amp; Portal</a>
               <a class="btn" href="#gallery-launcher">Magnesium Gallery</a>
               <a class="btn" href="#tracker">Wave 1 Tracker</a>
               <a class="btn" href="#standing-rules">4 Standing Rules</a>
@@ -1277,32 +1278,33 @@
           <aside class="hero-summary-box" aria-label="v1 execution snapshot">
             <div class="hero-summary-title">
               <span>Branch <code>v1</code> Build Snapshot</span>
-              <span class="chip chip-good">Goals 0–6 Done</span>
+              <span class="chip chip-good">Goals 0–7 Done</span>
             </div>
             <ul class="hero-summary-list">
-              <li><span class="k">Latest Completed</span><span class="v mono">Goal 6 (PG 18 Knowledge Engine)</span></li>
-              <li><span class="k">Next Up</span><span class="v">Goal 7 · Unified CLI &amp; Core Web UI</span></li>
-              <li><span class="k">Goal 6 Footprint</span><span class="v mono">1,066 LOC · 18 G6 / 149 tests</span></li>
-              <li><span class="k">Live Portal Surface</span><span class="v mono">37 actions · Real PG 18 FTS KB</span></li>
-              <li><span class="k">PG 18 Control Schema</span><span class="v mono">23 tables (migration 009 · 8 kb_*)</span></li>
+              <li><span class="k">Latest Completed</span><span class="v mono">Goal 7 (Unified CLI &amp; Core Web UI)</span></li>
+              <li><span class="k">Next Up</span><span class="v">Goal 8 · Packaging, setup.sh &amp; v1.0</span></li>
+              <li><span class="k">Goal 7 Footprint</span><span class="v mono">707 CLI · 2,768 UI · +514 Ctl LOC</span></li>
+              <li><span class="k">Workspace Tests</span><span class="v mono">157 / 157 (65 Control · 5 CLI E2E)</span></li>
+              <li><span class="k">Live Control Surface</span><span class="v mono">35+2 actions · 17 non-MCP · 11 fixes</span></li>
               <li><span class="k">Public-Repo Hygiene</span><span class="v">0 private hosts · 0 external CDNs</span></li>
             </ul>
           </aside>
         </div>
 
-        <!-- Top Live Local & Tailscale Launchers Strip (:8800 + :5174) -->
-        <div id="top-launchers" class="quick-launch-strip" aria-label="Live local and Tailscale service launchers">
+        <!-- Top Live Local & Remote Service Launchers Strip (:8800 + :5174) -->
+        <div id="top-launchers" class="quick-launch-strip" aria-label="Live local service launchers">
           <div class="quick-launch-grid">
             <div class="quick-launch-pane">
               <div class="quick-launch-head">
-                <h2>Live API &amp; MCP Portal</h2>
+                <h2>Live Magnesium Web UI &amp; Portal</h2>
                 <span class="quiet-meta mono" data-portal-base-display>http://127.0.0.1:8800</span>
               </div>
               <p style="font-size:13px;">
-                Built with real <code>@iammrduncan/magnesium</code> (<code>packages/ui/src/portal/</code>, served at <code>/docs</code>). Boots real PG 18 FTS + <code>pg_trgm</code> Knowledge (<code>8 kb_*</code> tables, seeded finding + transcript for Decision #13), <code>git-sync@1.0.0</code> (37 actions), and A/A-calibrated <code>thermite-stat-judge@1.0.0</code>.
+                Control serves the thin Magnesium React 19 Web UI at <code>/</code> (<code>packages/ui/dist/index.html</code>) alongside the Interactive API &amp; MCP Portal at <code>/docs</code>. Pre-seeded with <code>matmul-cpu-demo</code>, open approval <code>NeedCard</code>, <code>local-workstation</code>, PG 18 FTS KB, and playground-testable Ollama/llama.cpp providers.
               </p>
               <div class="quick-launch-links">
-                <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Open Portal (/docs)</a>
+                <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/" data-portal-path="/" target="_blank" rel="noopener">Open Web UI (/)</a>
+                <a class="btn btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Portal (/docs)</a>
                 <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/openapi.json" data-portal-path="/v1/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1</a>
                 <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/catalog.json" data-portal-path="/v1/catalog.json" target="_blank" rel="noopener">Catalog JSON</a>
               </div>
@@ -1364,8 +1366,8 @@
           </div>
 
           <div class="next-goal-bar">
-            <span class="section-kicker" style="margin:0;">Next Goal Command (Goal 7):</span>
-            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 7 from docs/plan/v1/roadmap.md on branch v1 (auto-generated unified CLI packages/cli from core/api and thin Magnesium React 19 Web UI packages/ui: 3-step onboarding, Home/Needs you, Compute, Knowledge, Campaigns+Run, Setup, and plugin UI runtime bridge)</div>
+            <span class="section-kicker" style="margin:0;">Next Step — Goal 8:</span>
+            <div id="next-goal-cmd" class="next-goal-cmd">/swarm /goal Execute Goal 8 from docs/plan/v1/roadmap.md on branch v1 (packaging, one-liner install, and production hardening: setup.sh, systemd/launchd/docker-compose, backup/restore, zero-downtime update, and docs)</div>
             <button type="button" class="btn btn-sm" data-copy-target="next-goal-cmd">Copy command</button>
           </div>
         </div>
@@ -1382,11 +1384,11 @@
             <p class="section-kicker">Execution Progress · v1.0 Cleanroom MVP</p>
             <h2>Wave 1 Progress Tracker (Goals 0–8)</h2>
             <p>
-              Select <strong>Goal 6</strong>, <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
+              Select <strong>Goal 7</strong>, <strong>Goal 6</strong>, <strong>Goal 5</strong>, <strong>Goal 4</strong>, <strong>Goal 3</strong>, <strong>Goal 2</strong>, or <strong>Goal 1</strong> below to open its hands-on handoff walkthrough.
               Wave 1 targets ~12.0k–16.2k LOC total; Goals 9–14 ship strictly as optional plugins with zero core edits.
             </p>
           </div>
-          <span class="quiet-meta mono">7 / 9 milestones complete</span>
+          <span class="quiet-meta mono">8 / 9 milestones complete</span>
         </div>
 
         <div class="milestone-grid" aria-label="Wave 1 milestones Goals 0 through 8">
@@ -1468,7 +1470,7 @@
             </div>
           </button>
 
-          <button type="button" class="milestone-card is-selected" data-select-goal="goal-6">
+          <button type="button" class="milestone-card" data-select-goal="goal-6">
             <div class="milestone-top">
               <span class="milestone-id">GOAL 6</span>
               <span class="chip chip-good">Done</span>
@@ -1476,31 +1478,31 @@
             <div class="milestone-title">Core Knowledge Engine (PG 18 FTS)</div>
             <div class="milestone-desc">Real PG 18.7 60-needle benchmark (30k &amp; 150k, 16/16 gates PASS) + lean 8-table PG 18 FTS/<code>pg_trgm</code> KB, heading chunker, pure RRF, O(1) coalesced empty-scope, grants &amp; <code>KbPluginHooks</code>.</div>
             <div class="milestone-foot">
-              <span>1,066 LOC · 18 G6 / 149 total tests</span>
+              <span>58a1f15d · 1,066 LOC · 18 tests</span>
+              <span>Open Goal 6 handoff</span>
+            </div>
+          </button>
+
+          <button type="button" class="milestone-card is-selected" data-select-goal="goal-7">
+            <div class="milestone-top">
+              <span class="milestone-id">GOAL 7</span>
+              <span class="chip chip-good">Done</span>
+            </div>
+            <div class="milestone-title">Unified CLI &amp; Core Web UI</div>
+            <div class="milestone-desc">Auto-generated <code>packages/cli</code> (35/35 <code>CORE_ACTIONS</code> + ergonomic commands), thin Magnesium React 19 <code>packages/ui</code> (onboarding + 5 screens + Run SSE + plugin bridge), and Control SPA/SSE/provider routes.</div>
+            <div class="milestone-foot">
+              <span>707 CLI · 2,768 UI · +514 Ctl LOC</span>
               <span>Viewing handoff</span>
             </div>
           </button>
 
           <div class="milestone-card is-next">
             <div class="milestone-top">
-              <span class="milestone-id">GOAL 7</span>
+              <span class="milestone-id">GOAL 8</span>
               <span class="chip chip-flame">Next</span>
             </div>
-            <div class="milestone-title">Unified CLI &amp; Core Web UI</div>
-            <div class="milestone-desc">Auto-derived <code>packages/cli</code> plus thin <code>packages/ui</code> on <code>@iammrduncan/magnesium</code> (5 core nav slots + 6 bounded plugin slots).</div>
-            <div class="milestone-foot">
-              <span>Est. 1,700–2,300 LOC</span>
-              <span>Depends on G1, G5, G6</span>
-            </div>
-          </div>
-
-          <div class="milestone-card">
-            <div class="milestone-top">
-              <span class="milestone-id">GOAL 8</span>
-              <span class="chip chip-idle">Planned</span>
-            </div>
             <div class="milestone-title">setup.sh, Docs &amp; v1.0.0 Cutover</div>
-            <div class="milestone-desc">One-command <code>setup.sh</code>/<code>join.sh</code>, 3-service compose, auto-generated docs, <code>release/v0.2</code> archive, and <code>v1.0.0</code> tag.</div>
+            <div class="milestone-desc">One-liner <code>setup.sh</code>/<code>join.sh</code>, <code>systemd</code>/<code>launchd</code>/3-service <code>docker-compose</code>, backup/restore, zero-downtime update, auto-generated docs, and <code>v1.0.0</code> cutover.</div>
             <div class="milestone-foot">
               <span>Est. 500–700 LOC</span>
               <span>Depends on G7</span>
@@ -1544,7 +1546,7 @@
     </section>
 
     <!-- =====================================================================
-         SECTION 3: Interactive Goal Handoff Guides (Goal 6 Default, Goal 5, Goal 4, Goal 3, Goal 2, Goal 1)
+         SECTION 3: Interactive Goal Handoff Guides (Goal 7 Default, Goal 6, Goal 5, Goal 4, Goal 3, Goal 2, Goal 1)
          ===================================================================== -->
     <section id="handoff-guide" class="section">
       <div class="wrap">
@@ -1557,9 +1559,13 @@
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Completed goal handoff guides">
-          <button id="tab-goal-6" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-6" data-goal-tab="goal-6">
-            <span>Goal 6 · Core Knowledge Engine (PG 18 FTS)</span>
+          <button id="tab-goal-7" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-goal-7" data-goal-tab="goal-7">
+            <span>Goal 7 · Unified CLI &amp; Core Web UI</span>
             <span class="tab-meta">Latest</span>
+          </button>
+          <button id="tab-goal-6" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-6" data-goal-tab="goal-6">
+            <span>Goal 6 · Core Knowledge Engine (PG 18 FTS)</span>
+            <span class="tab-meta">1,066 LOC</span>
           </button>
           <button id="tab-goal-5" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-goal-5" data-goal-tab="goal-5">
             <span>Goal 5 · Campaign Modes, Judge &amp; git-sync</span>
@@ -1584,9 +1590,375 @@
         </div>
 
         <!-- ===================================================================
-             TAB PANEL: GOAL 6 (Featured Default)
+             TAB PANEL: GOAL 7 (Featured Default)
              =================================================================== -->
-        <div id="panel-goal-6" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-6">
+        <div id="panel-goal-7" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-7">
+          <div class="panel-stack">
+
+            <!-- 1. Run the Goal 7 Verification & CLI/Control E2E Suites -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 7 · Step 1 of 4</p>
+                  <h3>Run the Goal 7 CLI, Control SPA/SSE/Providers &amp; UI Checks</h3>
+                  <p style="font-size:13px;margin-top:4px;">Verify all 35/35 auto-registered <code>CORE_ACTIONS</code> and ergonomic workflows in <code>packages/cli</code>, Control's SPA/auth/SSE/provider/sample HTTP routes, the dual Magnesium bundle build (<code>index.html</code> + <code>docs.html</code>), and the full workspace check suite.</p>
+                </div>
+                <span class="quiet-meta mono">65 Control · 5 CLI E2E · 157 / 157 workspace</span>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Auto-Generated Unified CLI &amp; 100% CLI-Only Real-Server E2E Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 5 / 5 pass (35/35 CORE_ACTIONS · help/version/exit-2/redaction · compose dry-run &amp; exec · full E2E · security regressions)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Real in-process Control server (PGlite + pg_trgm + git-sync) driven exclusively through packages/cli</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g7-cmd-1">Copy</button>
+                    </div>
+                    <pre><code id="g7-cmd-1">node scripts/test.mjs packages/cli/tests/cli.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Control SPA Serving, Auth Status, SSE Live Trace, Providers CRUD/SSRF &amp; Sample Suite</strong>
+                    </div>
+                    <span class="expect-note">Expect: 7 / 7 portal/SPA pass · 65 / 65 Control pass (17 documented non-MCP routes · exfil &amp; SSRF/DNS blocked · SSE race &amp; 400 regressions)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Control portal/SPA tests and full Control package suite</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g7-cmd-2">Copy</button>
+                    </div>
+                    <pre><code id="g7-cmd-2">node scripts/test.mjs packages/control/tests/portal.test.ts
+node scripts/test.mjs packages/control/tests/*.test.ts</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Build Both Magnesium Bundles (<code>/</code> &amp; <code>/docs</code>) &amp; Verify Design-System Boundaries</strong>
+                    </div>
+                    <span class="expect-note">Expect: dist/index.html + dist/docs.html built cleanly · check-design ok (boundaries + light/dark token parity)</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Build packages/ui and run design-system boundary &amp; token parity checks</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g7-cmd-3">Copy</button>
+                    </div>
+                    <pre><code id="g7-cmd-3">npm run build:ui &amp;&amp; npm run check:design</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">04</span>
+                      <strong>Full Workspace Fast Check Pipeline (Typecheck, Biome, Public, Design, All Tests, UI Build)</strong>
+                    </div>
+                    <span class="expect-note">Expect: &lt; 60s · 0 typecheck/Biome errors · 0 check:public hits · 157 / 157 workspace tests green</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Complete v1 pre-commit verification across all 7 workspace packages</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g7-cmd-4">Copy</button>
+                    </div>
+                    <pre><code id="g7-cmd-4">npm run check -- --all</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. "Go Look Here in the Code" Walkthrough Table -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 7 · Step 2 of 4</p>
+                  <h3>"Go Look Here in the Code" Walkthrough</h3>
+                  <p style="font-size:13px;margin-top:4px;">Every path below is relative to repository root for direct review against Goal 7, zero UI-only backdoors, clean white/black Magnesium tokens, tight <code>&lt;= 8px</code> radii, and zero active/stored token display.</p>
+                </div>
+                <span class="quiet-meta mono">707 CLI LOC · 2,768 UI LOC · +514 Control net LOC</span>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style="width:190px;">Subsystem</th>
+                      <th>Relative Paths &amp; Size</th>
+                      <th>What to Check Against Your Vision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Control SPA, SSE &amp; Providers</strong></td>
+                      <td class="path-cell">
+                        <code>packages/control/src/door/rest.ts</code> (595 LOC · +377)<br>
+                        <code>packages/control/src/door/portal.ts</code> (644 LOC · +94)<br>
+                        <code>packages/control/src/server.ts</code> (177 LOC · +43)<br>
+                        <span class="quiet-meta">+514 net LOC · 17 non-MCP routes · 65/65 Control tests</span>
+                      </td>
+                      <td><code>GET /</code> &amp; <code>/index.html</code> SPA serving + hash-route <code>302</code> redirects (<code>/onboarding</code>, <code>/home</code>, <code>/compute</code>, <code>/knowledge</code>, <code>/campaigns</code>, <code>/setup</code>, <code>/runs/:id</code>, <code>/plugins/:id</code>; protocol-relative <code>//</code> rejected), public <code>GET /v1/auth/status</code>, policy-scoped SSE <code>GET /v1/runs/:runId/live</code> (early-event buffered + NATS token guard + 15s keepalive + cleanup), <code>/v1/providers/*</code> (strict Zod validation, sealed store CRUD, no stored-cred <code>baseUrl</code> override, IPv4/IPv6 + DNS SSRF guard + <code>redirect: "manual"</code>), and <code>GET /v1/samples/matmul-cpu</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Auto-Generated Unified CLI</strong></td>
+                      <td class="path-cell">
+                        <code>packages/cli/src/ergonomic.ts</code> (291 LOC)<br>
+                        <code>packages/cli/src/generated.ts</code> (182 LOC)<br>
+                        <code>packages/cli/src/index.ts</code> (137 LOC)<br>
+                        <code>packages/cli/src/format.ts</code> (92 LOC)<br>
+                        <code>packages/cli/src/bin.ts</code> (5 LOC)<br>
+                        <span class="quiet-meta">707 raw LOC across 5 files · 5/5 E2E tests</span>
+                      </td>
+                      <td>Auto-registers <code>35/35</code> <code>CORE_ACTIONS</code> dynamically via <code>cliCommandPath</code> + <code>actionToJsonSchema</code> (<code>--camelCase</code>/<code>--kebab-case</code>/<code>--snake_case</code>, <code>@file</code> loading with <code>\@</code> escape, positional path-param IDs, <code>--json</code> purity, exit codes <code>0/1/2</code>, token + URL-credential redaction), plus ergonomic <code>init</code>, <code>run [--dry-run]</code>, <code>status</code>, <code>pull</code> (loopback-only <code>.bundle</code> local copy guard), <code>machine token</code>, <code>join</code>, <code>leave</code>, and Compose lifecycle commands <code>up/down/logs/update/backup/restore</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Magnesium Shell &amp; 3-Step Onboarding</strong></td>
+                      <td class="path-cell">
+                        <code>packages/ui/src/App.tsx</code> (310 LOC)<br>
+                        <code>packages/ui/src/app/Onboarding.tsx</code> (217 LOC)<br>
+                        <code>packages/ui/src/app/ui.tsx</code> (205 LOC)<br>
+                        <code>packages/ui/src/app/api.ts</code> (161 LOC)<br>
+                        <code>packages/ui/src/app/ProviderPanel.tsx</code> (149 LOC)
+                      </td>
+                      <td>Thin Magnesium React 19 shell built alongside <code>/docs</code> into <code>dist/index.html</code> + <code>dist/docs.html</code>: 5 core nav slots + dynamic plugin tabs + Light/Dark switcher + <code>/docs</code> link, safe-decoded hash routes, resumable 3-step onboarding (Account -&gt; Provider connect/test -&gt; 1-click <code>matmul-cpu</code> run), hand-drawn <code>&lt;Mark /&gt;</code> / <code>&lt;Thermy /&gt;</code> SVGs, and zero active/stored token display anywhere.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Core Operator Screens &amp; Run Workspace</strong></td>
+                      <td class="path-cell">
+                        <code>packages/ui/src/app/SetupView.tsx</code> (497 LOC)<br>
+                        <code>packages/ui/src/app/RunView.tsx</code> (380 LOC)<br>
+                        <code>packages/ui/src/app/KnowledgeView.tsx</code> (267 LOC)<br>
+                        <code>packages/ui/src/app/ComputeView.tsx</code> (204 LOC)<br>
+                        <code>packages/ui/src/app/HomeView.tsx</code> (139 LOC)<br>
+                        <code>packages/ui/src/app/CampaignsView.tsx</code> (118 LOC)
+                      </td>
+                      <td><strong>Home / Needs you</strong> (auto-clearing readiness strip + <code>NeedCard</code>), <strong>Compute</strong> (<code>machine &gt; device</code> + one-time copy-only <code>SecretValue</code> join token), <strong>Knowledge</strong> (collections + PG 18 FTS search with Decision #13 <code>Include transcripts</code> toggle), <strong>Campaigns + Run</strong> (sticky creator + Summary / Live SSE trace / Attempts / Results), and <strong>Setup</strong> (<code>SettingsShell</code>: Providers, Git, Policy tokens, Plugins, System with <strong>Restart onboarding</strong> and explicit failure states).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Plugin UI Runtime Bridge</strong></td>
+                      <td class="path-cell">
+                        <code>packages/ui/src/app/plugin-bridge.ts</code> (121 LOC)<br>
+                        <span class="quiet-meta">2,768 raw UI LOC across 12 files</span>
+                      </td>
+                      <td>Frozen, non-configurable <code>window.__THERMITE_PLUGIN_RUNTIME__</code> exposing <code>React</code>, <code>ReactDOM</code>, <code>magnesium</code> (<code>parts</code>, <code>primitives</code>), <code>client</code>, <code>registerTab</code>/<code>unregisterTab</code>, and same-origin <code>/v1/plugins/</code> &amp; <code>/assets/</code>-locked <code>loadModule</code>, rendered inside <code>PluginErrorBoundary</code> in <code>App.tsx</code> so a crashing UI plugin never takes down the core shell.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Dev Playground Integration</strong></td>
+                      <td class="path-cell">
+                        <code>scripts/dev-portal.mjs</code>
+                      </td>
+                      <td>Seeds <code>onboarding: { completed: true, step: 3 }</code> so signing into <code>/</code> opens straight onto the seeded Home / Needs you screen (with <strong>Restart onboarding</strong> in Setup -&gt; System), stubs instant <code>{ ok: true, latencyMs: 12, models: [...] }</code> for the seeded Ollama &amp; llama.cpp demo providers while passing other URLs through SSRF-hardened probing, and displays both <code>/</code> and <code>/docs</code> in the banner.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 3. Live Hands-On Exploration -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 7 · Step 3 of 4</p>
+                  <h3>Live Hands-On Exploration (Web UI <code>/</code>, Portal <code>/docs</code> &amp; Unified CLI)</h3>
+                  <p style="font-size:13px;margin-top:4px;">Start <code>npm run dev:portal</code> to explore the full Magnesium Web UI at <code>/</code> and the Interactive Portal at <code>/docs</code> against the same live Control server, then drive the exact same endpoints from <code>packages/cli</code> or <code>curl</code>.</p>
+                </div>
+                <span class="quiet-meta mono">BASE = <code data-portal-base-display>http://127.0.0.1:8800</code></span>
+              </div>
+
+              <div class="launcher-surface" style="margin-bottom:18px;">
+                <div class="launcher-block">
+                  <div class="panel-header" style="margin-bottom:8px;">
+                    <h4 style="margin:0;font-size:15px;">Live Magnesium Web UI (<code>/</code>) &amp; Interactive Portal (<code>/docs</code>)</h4>
+                    <span class="quiet-meta">Seeded Home / Needs you · Stubbed demo providers · Restart onboarding in Setup -&gt; System</span>
+                  </div>
+                  <p style="font-size:13px;">
+                    Open <code>/</code> and sign in as <code>owner</code> / <code>thermite-dev</code> (or click the dev sign-in helper) to land directly on <strong>Home / Needs you</strong> with the seeded <code>matmul-cpu-demo</code> run, open approval <code>NeedCard</code>, <code>local-workstation</code>, PG 18 KB notes, and testable Ollama / llama.cpp demo providers. Visit <strong>Setup -&gt; System -&gt; Restart onboarding</strong> anytime to walk the full 3-step onboarding wizard from scratch.
+                  </p>
+                  <div class="launcher-actions" style="margin-bottom:0;">
+                    <a class="btn btn-primary btn-sm" href="http://127.0.0.1:8800/" data-portal-path="/" target="_blank" rel="noopener">Open Web UI (/)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/docs" data-portal-path="/docs" target="_blank" rel="noopener">Interactive Portal (/docs)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/auth/status" data-portal-path="/v1/auth/status" target="_blank" rel="noopener">Auth Status (/v1/auth/status)</a>
+                    <a class="btn btn-sm" href="http://127.0.0.1:8800/v1/catalog.json" data-portal-path="/v1/catalog.json" target="_blank" rel="noopener">Catalog JSON (37+17)</a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="playbook-list">
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">01</span>
+                      <strong>Build Both Bundles &amp; Boot the Live Dev Playground (<code>/</code> and <code>/docs</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: banner prints both Web UI (Magnesium) / and Interactive Portal /docs + UI Bundles ready</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Build packages/ui and launch the pre-seeded Control playground</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g7-live-1">Copy</button>
+                    </div>
+                    <pre><code id="g7-live-1"># Build both packages/ui/dist/index.html (/) and packages/ui/dist/docs.html (/docs)
+npm run build:ui
+
+# Start live Control playground on http://127.0.0.1:8800 (set THERMITE_HOST=0.0.0.0 for LAN/remote)
+npm run dev:portal</code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">02</span>
+                      <strong>Drive the Live Playground with the Auto-Generated Unified CLI (<code>packages/cli</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: root help lists ergonomic + 35 CORE_ACTIONS groups · pure --json output · Decision #13 default 1 hit vs opt-in 2 hits</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Inspect CLI help, status, runs, Decision #13 KB search, and join-token minting against ${BASE}</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g7-live-2">Copy</button>
+                    </div>
+                    <pre><code id="g7-live-2" data-tpl='# Inspect unified CLI root help and version
+node packages/cli/src/bin.ts --version
+node packages/cli/src/bin.ts --help
+
+# Fetch the dev owner bearer token from the playground into THERMITE_TOKEN
+export THERMITE_TOKEN="$(curl -sS "${BASE}/v1/dev/demo-tokens" | node -e "const d=JSON.parse(require(&apos;fs&apos;).readFileSync(0,&apos;utf8&apos;));process.stdout.write(d.tokens.owner)")"
+
+# Ergonomic status + auto-generated CORE_ACTIONS against ${BASE}
+node packages/cli/src/bin.ts --url "${BASE}" status
+node packages/cli/src/bin.ts --url "${BASE}" runs list --json
+node packages/cli/src/bin.ts --url "${BASE}" kb search --query "SIMD L1 cache" --json
+node packages/cli/src/bin.ts --url "${BASE}" kb search --query "SIMD L1 cache" --include-transcripts --json
+node packages/cli/src/bin.ts --url "${BASE}" machine token --label demo-runner --json'></code></pre>
+                  </div>
+                </div>
+
+                <div class="playbook-row">
+                  <div class="playbook-head">
+                    <div class="playbook-title">
+                      <span class="step-num">03</span>
+                      <strong>Probe Goal 7 Control Routes Directly (<code>auth/status</code>, <code>providers</code>, <code>providers/test</code>, <code>samples/matmul-cpu</code>)</strong>
+                    </div>
+                    <span class="expect-note">Expect: hasOwner: true · 2 seeded providers · dev-ollama-local returns ok: true, latencyMs: 12 · matmul-cpu YAML returned</span>
+                  </div>
+                  <div class="code-card">
+                    <div class="code-card-head">
+                      <span class="code-card-title">Verify Goal 7 HTTP routes over cookie auth against ${BASE}</span>
+                      <button type="button" class="btn btn-xs" data-copy-target="g7-live-3">Copy</button>
+                    </div>
+                    <pre><code id="g7-live-3" data-tpl='# Public auth bootstrap/session probe
+curl -sS "${BASE}/v1/auth/status" && echo
+
+# Sign in as dev owner and inspect seeded providers, instant demo test, and starter sample
+curl -sS -c /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"username":"owner","password":"thermite-dev"}&apos; "${BASE}/v1/auth/login" >/dev/null
+
+curl -sS -b /tmp/thermite.cookies "${BASE}/v1/providers" && echo
+curl -sS -b /tmp/thermite.cookies -H "content-type: application/json" \
+  -d &apos;{"providerId":"dev-ollama-local","kind":"ollama","baseUrl":"http://127.0.0.1:11434/v1"}&apos; \
+  "${BASE}/v1/providers/test" && echo
+curl -sS -b /tmp/thermite.cookies "${BASE}/v1/samples/matmul-cpu" && echo'></code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. Goal 7 Verification Scorecard & Next Step -->
+            <div class="panel-section">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker" style="margin-bottom:4px;">Goal 7 · Step 4 of 4</p>
+                  <h3>Goal 7 Verification Scorecard &amp; Browser Sweep</h3>
+                </div>
+                <span class="quiet-meta mono">157 / 157 Tests · 11 / 11 Audit Fixes · Desktop 1440x900 &amp; Mobile 390x844</span>
+              </div>
+
+              <div class="kpi-strip">
+                <div class="kpi-cell">
+                  <div class="kpi-label">CLI &amp; UI Footprint</div>
+                  <div class="kpi-val num">707 / 2,768</div>
+                  <div class="kpi-sub"><code>707</code> CLI (5 files) · <code>2,768</code> UI (12 files) · <code>+514</code> Control net LOC</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Workspace Tests</div>
+                  <div class="kpi-val is-good num">157 / 157</div>
+                  <div class="kpi-sub"><code>65/65</code> Control · <code>5/5</code> CLI-only E2E · <code>0</code> skipped</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Independent Audit</div>
+                  <div class="kpi-val is-good num">11 / 11 Fixed</div>
+                  <div class="kpi-sub"><code>3</code> HIGH · <code>5</code> MEDIUM · <code>3</code> LOW resolved &amp; regression-tested</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Browser Sweep</div>
+                  <div class="kpi-val is-good num">0px / &lt;= 8px</div>
+                  <div class="kpi-sub"><code>1440x900</code> &amp; <code>390x844</code> · Light &amp; Dark · <code>0</code> leaked tokens · <code>0</code> errors</div>
+                </div>
+              </div>
+
+              <div class="two-col" style="margin-bottom:18px;">
+                <div class="honest-box">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Verified For Real (Control, CLI E2E &amp; Headless Chromium)</h4>
+                  <ul class="clean-list">
+                    <li><strong>Control HTTP, SPA &amp; SSE Surface:</strong> <code>GET /</code> SPA serving + hash-route redirects, <code>GET /v1/auth/status</code>, policy-scoped SSE <code>GET /v1/runs/:runId/live</code>, <code>/v1/providers/*</code> (catalog, sealed store CRUD, SSRF-hardened live test), and <code>GET /v1/samples/matmul-cpu</code> — <code>17</code> documented non-MCP endpoints, <code>65/65</code> Control tests passing.</li>
+                    <li><strong>100% CLI-Only E2E Parity:</strong> <code>packages/cli</code> (<code>707</code> raw LOC across 5 files) auto-registers all <code>35/35</code> <code>CORE_ACTIONS</code> via <code>cliCommandPath</code> + <code>actionToJsonSchema</code> plus ergonomic <code>init</code>, <code>run [--dry-run]</code>, <code>status</code>, <code>pull</code>, <code>machine token</code>, <code>join</code>, <code>leave</code>, and <code>up/down/logs/update/backup/restore</code> (<code>5/5</code> real-server E2E &amp; regression tests pass).</li>
+                    <li><strong>Thin Magnesium React 19 UI + Browser Audit:</strong> Built cleanly alongside <code>/docs</code>; live Chromium verification across Desktop (<code>1440x900</code>) &amp; Mobile (<code>390x844</code>), Light &amp; Dark modes confirmed <code>0px</code> overflow, tight <code>&lt;= 8px</code> radii, zero active/stored token display, zero console/page errors, resumable 3-step onboarding -&gt; 1-click <code>matmul-cpu</code> run, live SSE trace, Decision #13 KB toggle, sticky Campaigns creator, one-time copy-only <code>SecretValue</code> join tokens, and frozen same-origin <code>window.__THERMITE_PLUGIN_RUNTIME__</code> + <code>PluginErrorBoundary</code> crash isolation.</li>
+                  </ul>
+                </div>
+
+                <div class="honest-box is-warn">
+                  <h4 style="margin:0;font-size:14px;color:var(--ink);">Honest Scope &amp; Goal 8 Handoff Boundaries</h4>
+                  <ul class="clean-list">
+                    <li><strong>Production Packaging &amp; Hardening (Goal 8):</strong> One-liner <code>setup.sh</code> / <code>join.sh</code> installers, production <code>systemd</code>/<code>launchd</code>/3-service <code>docker-compose</code> templates, backup/restore automation, zero-downtime update workflow, real multi-container compose CI, and v1.0 documentation ship in Goal 8.</li>
+                    <li><strong>Playground Demo Provider Stubbing:</strong> <code>scripts/dev-portal.mjs</code> stubs deterministic <code>{ ok: true, latencyMs: 12, models: [...] }</code> responses for the two seeded local playground providers (<code>dev-ollama-local</code> / <code>dev-llamacpp-local</code>) so testing works without a local Ollama daemon; any other URL passes through SSRF-hardened live probing with matching stored-credential protection.</li>
+                    <li><strong>Optional UI Plugin Modules (Goals 9–14):</strong> The frozen <code>window.__THERMITE_PLUGIN_RUNTIME__</code> bridge and <code>PluginErrorBoundary</code> host are live and verified; optional UI tabs (remote pairing, live publishing, SQL explorer, copilot) land as plugins in Goals 9–14 with zero core edits.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span class="code-card-title">Next Step — Goal 8 (Packaging, One-Liner Install &amp; Production Hardening)</span>
+                  <button type="button" class="btn btn-xs" data-copy-target="g7-next-goal-cmd">Copy command</button>
+                </div>
+                <pre><code id="g7-next-goal-cmd">/swarm /goal Execute Goal 8 from docs/plan/v1/roadmap.md on branch v1 (packaging, one-liner install, and production hardening: setup.sh, systemd/launchd/docker-compose, backup/restore, zero-downtime update, and docs)</code></pre>
+              </div>
+
+              <details class="audit-details">
+                <summary>View all 11 security &amp; reliability findings (3 HIGH, 5 MEDIUM, 3 LOW) caught &amp; fixed during Goal 7 independent verification</summary>
+                <ol class="clean-list" style="margin-top:10px;">
+                  <li><strong>[HIGH] Stored provider secret exfiltration (<code>control/src/door/rest.ts</code> &amp; <code>scripts/dev-portal.mjs</code>):</strong> locked <code>POST /v1/providers/test</code> to <code>saved.baseUrl ?? entry.baseUrl</code> when loading sealed credentials by <code>providerId</code>, rejecting mismatched <code>input.baseUrl</code> overrides with <code>400 VALIDATION_ERROR</code> before <code>resolveCredentials</code> or <code>fetch</code>.</li>
+                  <li><strong>[HIGH] Plugin runtime <code>loadModule</code> XSS (<code>ui/src/app/plugin-bridge.ts</code>):</strong> restricted <code>loadModule</code> strictly to same-origin <code>http:</code>/<code>https:</code> paths under <code>/v1/plugins/</code> or <code>/assets/</code> with traversal/percent-decode guards (blocking <code>data:</code>, <code>javascript:</code>, <code>blob:</code>, and remote hosts), and locked <code>window.__THERMITE_PLUGIN_RUNTIME__</code> with <code>configurable: false</code>.</li>
+                  <li><strong>[HIGH] SSE early-event race (<code>control/src/door/rest.ts</code>):</strong> buffered live frames behind a <code>ready</code> flag until <code>res.writeHead(200, ...)</code> and <code>event: connected</code> flush cleanly, eliminating implicit header flush and <code>ERR_HTTP_HEADERS_SENT</code> stream drops.</li>
+                  <li><strong>[MEDIUM] Expanded SSRF &amp; DNS validation (<code>control/src/door/rest.ts</code> &amp; <code>scripts/dev-portal.mjs</code>):</strong> blocked <code>0.0.0.0/8</code>, <code>::</code>, <code>fe80::/10</code>, cloud IMDS ranges (link-local &amp; carrier-grade), IPv4-mapped/translated/compatible/NAT64 IPv6 forms, <code>metadata</code>/<code>instance-data</code>, and pre-connect <code>dns.lookup(..., { all: true })</code> resolutions while preserving local <code>127.0.0.1</code>/<code>localhost</code>/<code>[::1]</code>.</li>
+                  <li><strong>[MEDIUM] Malformed provider payloads &amp; invalid percent-encoding (<code>control/src/door/rest.ts</code> &amp; <code>server.ts</code>):</strong> enforced strict Zod schemas on <code>POST /v1/providers</code> and <code>/v1/providers/test</code> and mapped <code>URIError</code> in <code>matchPath</code> / WebSocket upgrades to <code>400 VALIDATION_ERROR</code> instead of <code>500 INTERNAL</code>.</li>
+                  <li><strong>[MEDIUM] <code>thermite pull --out</code> local copy confinement (<code>cli/src/ergonomic.ts</code>):</strong> restricted local bundle copy strictly to loopback <code>baseUrl</code>, <code>.bundle</code> suffix, and regular files, failing cleanly on remote or non-bundle paths.</li>
+                  <li><strong>[MEDIUM] Malformed hash routes (<code>ui/src/App.tsx</code>, <code>ui.tsx</code>, <code>SetupView.tsx</code>, <code>Onboarding.tsx</code>, <code>CampaignsView.tsx</code>):</strong> added <code>safeDecode</code> fallback for malformed <code>#/runs/%ZZ</code> / <code>#/plugins/%ZZ</code> hashes and applied <code>encodeURIComponent</code> to dynamic route links.</li>
+                  <li><strong>[MEDIUM] Protocol-relative path handling (<code>control/src/door/rest.ts</code> &amp; <code>server.ts</code>):</strong> rejected <code>//</code> and <code>/\</code> request targets instead of resolving them as <code>/</code>.</li>
+                  <li><strong>[LOW] Explicit Setup error surfaces (<code>ui/src/app/SetupView.tsx</code>):</strong> rendered Magnesium <code>&lt;Failure&gt;</code> retry alerts across <code>SystemTab</code> (<code>/v1/health</code>), <code>TokensTab</code>, <code>PluginsTab</code>, <code>GitTab</code>, and <code>ProvidersTab</code>.</li>
+                  <li><strong>[LOW] CLI <code>@</code> escaping &amp; URL credential redaction (<code>cli/src/generated.ts</code> &amp; <code>format.ts</code>):</strong> supported literal <code>\@</code> escape, ignored whitespace strings when resolving <code>@file</code>, and redacted embedded <code>://user:pass@</code> URL credentials in error output.</li>
+                  <li><strong>[LOW] Run Results winner count (<code>ui/src/app/RunView.tsx</code>):</strong> synced the Results section header count to <code>winners.length</code>.</li>
+                </ol>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===================================================================
+             TAB PANEL: GOAL 6
+             =================================================================== -->
+        <div id="panel-goal-6" class="tab-panel" role="tabpanel" aria-labelledby="tab-goal-6" hidden>
           <div class="panel-stack">
 
             <!-- 1. Run the Goal 6 Benchmark & KB Verification Suites -->
@@ -3596,7 +3968,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       <div class="footer-inner">
         <div>
           <div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Thermite v1 — Goal Handoffs Hub</div>
-          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–6 verified.</div>
+          <div>Offline-ready single-file hub styled with <code>@iammrduncan/magnesium</code> tokens. Branch <code>v1</code> · Goals 0–7 verified.</div>
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture</a>
@@ -3718,10 +4090,10 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
          ===================================================================== */
       const tabBtns = Array.from(document.querySelectorAll("[data-goal-tab]"));
       const milestoneBtns = Array.from(document.querySelectorAll("[data-select-goal]"));
-      const goalIds = ["goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
+      const goalIds = ["goal-7", "goal-6", "goal-5", "goal-4", "goal-3", "goal-2", "goal-1"];
 
       function selectGoal(goalId, scrollToGuide) {
-        const id = goalIds.includes(goalId) ? goalId : "goal-6";
+        const id = goalIds.includes(goalId) ? goalId : "goal-7";
         tabBtns.forEach((btn) => {
           const active = btn.dataset.goalTab === id;
           btn.setAttribute("aria-selected", String(active));
@@ -3766,7 +4138,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
       });
 
       const initialHash = window.location.hash.replace(/^#/, "");
-      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-6", false);
+      selectGoal(goalIds.includes(initialHash) ? initialHash : "goal-7", false);
 
       /* =====================================================================
          4. Dynamic Origin Helper (Portal :8800 & Magnesium Gallery :5174)
@@ -3840,7 +4212,7 @@ node scripts/test.mjs packages/harness-libfx/tests/*.test.ts</code></pre>
           healthBar.classList.add("is-ok");
           healthChip.className = "chip chip-good";
           healthChip.textContent = `Online · ${ms} ms`;
-          healthText.innerHTML = `<strong>Control reachable:</strong> v${esc(data.version || "1.0")} · NATS <code>${esc(data.natsUrl || "configured")}</code> · Ready to launch <code>/docs</code>.`;
+          healthText.innerHTML = `<strong>Control reachable:</strong> v${esc(data.version || "1.0")} · NATS <code>${esc(data.natsUrl || "configured")}</code> · Ready to launch <code>/</code> or <code>/docs</code>.`;
         } catch (err) {
           healthBar.classList.add("is-warn");
           healthChip.className = "chip chip-needs";

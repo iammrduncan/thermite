@@ -1,64 +1,310 @@
-import { Chip, Empty, Frame, NavLine, Screen, Section } from "@iammrduncan/magnesium/parts";
-import { Badge, Button } from "@iammrduncan/magnesium/primitives";
-import { THERMITE_VERSION } from "@thermite/core";
-import { BookOpenIcon, CpuIcon, FlaskConicalIcon, HomeIcon, SettingsIcon } from "lucide-react";
-import { useState } from "react";
-import { Mark, Thermy } from "./brand/index.ts";
+import * as M from "@iammrduncan/magnesium/parts";
+import type { ThermiteClient } from "@thermite/core/client";
+import {
+  BookMarkedIcon,
+  BookOpenIcon,
+  CpuIcon,
+  FlaskConicalIcon,
+  HomeIcon,
+  type LucideIcon,
+  MoonIcon,
+  PuzzleIcon,
+  SettingsIcon,
+  SunIcon,
+} from "lucide-react";
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import * as Api from "./app/api.ts";
+import { CampaignsView } from "./app/CampaignsView.tsx";
+import { ComputeView } from "./app/ComputeView.tsx";
+import { HomeView } from "./app/HomeView.tsx";
+import { KnowledgeView } from "./app/KnowledgeView.tsx";
+import { Onboarding } from "./app/Onboarding.tsx";
+import {
+  installPluginRuntimeBridge,
+  type PluginTabSpec,
+  usePluginTabs,
+} from "./app/plugin-bridge.ts";
+import { RunView } from "./app/RunView.tsx";
+import { SetupView } from "./app/SetupView.tsx";
+import { Mark } from "./brand/index.ts";
+import "./portal/theme.css";
 
-const NAV_ITEMS = [
-  { id: "home", label: "Home", icon: HomeIcon },
-  { id: "compute", label: "Compute", icon: CpuIcon },
-  { id: "knowledge", label: "Knowledge", icon: BookOpenIcon },
-  { id: "campaigns", label: "Campaigns", icon: FlaskConicalIcon },
-  { id: "setup", label: "Setup", icon: SettingsIcon },
+const THEME_KEY = "thermite-theme";
+const SIMPLE = new Set(["onboarding", "compute", "knowledge", "campaigns", "setup"]);
+const CORE_NAV = [
+  ["home", "Home", HomeIcon],
+  ["compute", "Compute", CpuIcon],
+  ["knowledge", "Knowledge", BookOpenIcon],
+  ["campaigns", "Campaigns", FlaskConicalIcon],
+  ["setup", "Setup", SettingsIcon],
 ] as const;
 
-type NavId = (typeof NAV_ITEMS)[number]["id"];
+type Route =
+  | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" | "setup" }
+  | { kind: "run"; runId: string }
+  | { kind: "plugin"; pluginId: string };
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parseHash(raw: string): Route {
+  const path = raw.replace(/^#\/?/, "").replace(/\/+$/, "");
+  if (SIMPLE.has(path))
+    return { kind: path as "onboarding" | "compute" | "knowledge" | "campaigns" | "setup" };
+  if (path.startsWith("runs/") && path.length > 5)
+    return { kind: "run", runId: safeDecode(path.slice(5)) };
+  if (path.startsWith("plugins/") && path.length > 8)
+    return { kind: "plugin", pluginId: safeDecode(path.slice(8)) };
+  return { kind: "home" };
+}
+
+function readTheme(): { mode: "system" | "light" | "dark"; isDark: boolean } {
+  const prefersDark =
+    typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const saved = typeof window !== "undefined" ? window.localStorage.getItem(THEME_KEY) : null;
+  return saved === "light" || saved === "dark"
+    ? { mode: saved, isDark: saved === "dark" }
+    : { mode: "system", isDark: prefersDark };
+}
+
+class PluginErrorBoundary extends Component<
+  { pluginName: string; children: ReactNode },
+  { error: string }
+> {
+  override state = { error: "" };
+  static getDerivedStateFromError(error: unknown) {
+    return { error: Api.errMsg(error) };
+  }
+  override render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <M.Wrong said={`Plugin "${this.props.pluginName}" crashed: ${this.state.error}`}>
+        <M.Act onClick={() => this.setState({ error: "" })}>Retry plugin</M.Act>
+      </M.Wrong>
+    );
+  }
+}
+
+function PluginBody({ tab, client }: { tab: PluginTabSpec; client: ThermiteClient }) {
+  return <>{tab.render({ client, pluginId: tab.id })}</>;
+}
+
+function PluginTabHost({
+  tab,
+  client,
+}: {
+  tab: PluginTabSpec | undefined;
+  client: ThermiteClient;
+}) {
+  if (!tab)
+    return (
+      <M.Screen kind="tool" title="Plugin">
+        <M.Empty
+          action={
+            <M.Act look="main" href="#/setup">
+              Open setup
+            </M.Act>
+          }
+        >
+          No UI plugin tab is registered under this route.
+        </M.Empty>
+      </M.Screen>
+    );
+  return (
+    <M.Screen kind="tool" title={tab.label} sentence={`Provided by ${tab.pluginName}.`}>
+      <PluginErrorBoundary key={tab.id} pluginName={tab.pluginName}>
+        <PluginBody tab={tab} client={client} />
+      </PluginErrorBoundary>
+    </M.Screen>
+  );
+}
 
 export function App() {
-  const [active, setActive] = useState<NavId>("home");
+  const client = useMemo(() => Api.createAppClient(), []);
+  const pluginTabs = usePluginTabs();
+  const [theme, setTheme] = useState(readTheme);
+  const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
+  const [auth, setAuth] = useState<Api.AuthStatus | null>(null);
+  const [onboarding, setOnboarding] = useState<Api.OnboardingState>({});
+  const [bootErr, setBootErr] = useState("");
+  const [openNeeds, setOpenNeeds] = useState(0);
+
+  useEffect(() => {
+    installPluginRuntimeBridge(client);
+  }, [client]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute("data-theme-switching", "");
+    root.classList.toggle("light", theme.mode === "light");
+    root.classList.toggle(
+      "dark",
+      theme.mode === "dark" || (theme.mode === "system" && theme.isDark),
+    );
+    void root.offsetHeight;
+    root.removeAttribute("data-theme-switching");
+    if (theme.mode !== "system") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) =>
+      setTheme((p) => (p.mode === "system" ? { mode: "system", isDark: e.matches } : p));
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [theme.mode, theme.isDark]);
+
+  useEffect(() => {
+    const sync = () => setRoute(parseHash(window.location.hash));
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+
+  const navigate = useCallback((hash: string) => {
+    window.location.hash = hash;
+    setRoute(parseHash(hash));
+  }, []);
+
+  const loadSession = useCallback(
+    async (fromAuth = false) => {
+      setBootErr("");
+      try {
+        const status = await Api.getAuthStatus();
+        setAuth(status);
+        if (!status.authenticated) {
+          setOnboarding({});
+          return;
+        }
+        const [setRes, needsRes] = await Promise.all([
+          client
+            .call("settings.get", { section: "onboarding" })
+            .catch(() => ({ settings: {} as Record<string, unknown> })),
+          client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
+        ]);
+        const ob = (setRes.settings.onboarding ?? {}) as Api.OnboardingState;
+        setOnboarding(ob);
+        setOpenNeeds(needsRes.needs.length);
+        if (fromAuth) navigate(ob.completed ? "#/home" : "#/onboarding");
+        else if (
+          ob.completed === false ||
+          (ob.completed === undefined &&
+            !status.noAuthLoopback &&
+            (!window.location.hash || window.location.hash === "#/"))
+        ) {
+          navigate("#/onboarding");
+        }
+      } catch (e) {
+        setBootErr(Api.errMsg(e));
+      }
+    },
+    [client, navigate],
+  );
+
+  useEffect(() => void loadSession(false), [loadSession]);
+
+  const toggleTheme = () => {
+    const nextDark = !theme.isDark;
+    const nextMode = nextDark ? "dark" : "light";
+    window.localStorage.setItem(THEME_KEY, nextMode);
+    setTheme({ mode: nextMode, isDark: nextDark });
+  };
+  const signOut = () =>
+    void Api.logoutOwner()
+      .catch(() => {})
+      .then(() => loadSession(false))
+      .then(() => navigate("#/onboarding"));
+  const restartOnboarding = async () => {
+    const next: Api.OnboardingState = { step: 2, completed: false };
+    await client.call("settings.update", { patch: { onboarding: next } });
+    setOnboarding(next);
+    navigate("#/onboarding");
+  };
+
+  if (bootErr)
+    return (
+      <M.Alone>
+        <M.Failure said={bootErr} again={() => void loadSession(false)} />
+      </M.Alone>
+    );
+  if (!auth)
+    return (
+      <M.Alone>
+        <M.Loading what="Connecting to Thermite Control" />
+      </M.Alone>
+    );
+  if (!auth.authenticated || route.kind === "onboarding") {
+    return (
+      <Onboarding
+        auth={auth}
+        onboarding={onboarding}
+        client={client}
+        onAuthenticated={() => loadSession(true)}
+        onOnboardingChange={setOnboarding}
+        onComplete={navigate}
+      />
+    );
+  }
 
   return (
-    <Frame
+    <M.Frame
       name="Thermite"
       brand={<Mark />}
-      home="#home"
-      onHome={(e) => {
-        e.preventDefault();
-        setActive("home");
-      }}
-      nav={NAV_ITEMS.map((item) => (
-        <NavLine
-          key={item.id}
-          href={`#${item.id}`}
-          icon={item.icon}
-          label={item.label}
-          chosen={active === item.id}
-          onClick={(e) => {
-            e.preventDefault();
-            setActive(item.id);
-          }}
-        />
-      ))}
+      home="#/home"
+      nav={
+        <>
+          {CORE_NAV.map(([id, label, icon]) => (
+            <M.NavLine
+              key={id}
+              href={`#/${id}`}
+              icon={icon}
+              label={label}
+              chosen={route.kind === id || (id === "campaigns" && route.kind === "run")}
+              end={id === "home" && openNeeds > 0 ? <M.Count>{openNeeds}</M.Count> : undefined}
+            />
+          ))}
+          {pluginTabs.map((t) => (
+            <M.NavLine
+              key={`p-${t.id}`}
+              href={`#/plugins/${encodeURIComponent(t.id)}`}
+              icon={(t.icon as LucideIcon | undefined) ?? PuzzleIcon}
+              label={t.label}
+              chosen={route.kind === "plugin" && route.pluginId === t.id}
+            />
+          ))}
+        </>
+      }
+      foot={
+        <>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="flex h-(--control-h) w-full items-center gap-2 rounded-md px-2 text-left text-sm outline-none hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="inline-flex w-5 flex-none justify-center text-quiet">
+              {theme.isDark ? <SunIcon className="size-4" /> : <MoonIcon className="size-4" />}
+            </span>
+            <span className="min-w-0 flex-1 truncate">
+              {theme.isDark ? "Light theme" : "Dark theme"}
+            </span>
+          </button>
+          <M.NavLine out icon={BookMarkedIcon} label="API & MCP Portal" href="/docs" />
+          <M.NavAccount name={auth.username ?? auth.principalId ?? "Owner"} onSignOut={signOut} />
+        </>
+      }
     >
-      <Screen
-        kind="home"
-        title="Thermite"
-        state={<Chip tone="good">Ready</Chip>}
-        sentence="Agents propose changes; code they cannot touch measures and promotes them."
-      >
-        <Section title="Workspace">
-          <div className="flex flex-wrap items-center gap-3">
-            <Badge variant="secondary">v{THERMITE_VERSION}</Badge>
-            <Button type="button" onClick={() => setActive("campaigns")}>
-              Open campaigns
-            </Button>
-          </div>
-          <Empty art={<Thermy size="medium" />}>
-            No active runs yet. Start a campaign once Control is connected.
-          </Empty>
-        </Section>
-      </Screen>
-    </Frame>
+      {route.kind === "home" && <HomeView client={client} onNeedsCount={setOpenNeeds} />}
+      {route.kind === "compute" && <ComputeView client={client} />}
+      {route.kind === "knowledge" && <KnowledgeView client={client} />}
+      {route.kind === "campaigns" && <CampaignsView client={client} onNavigate={navigate} />}
+      {route.kind === "run" && <RunView runId={route.runId} client={client} />}
+      {route.kind === "setup" && (
+        <SetupView client={client} onRestartOnboarding={restartOnboarding} />
+      )}
+      {route.kind === "plugin" && (
+        <PluginTabHost tab={pluginTabs.find((t) => t.id === route.pluginId)} client={client} />
+      )}
+    </M.Frame>
   );
 }

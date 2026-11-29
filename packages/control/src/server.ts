@@ -7,8 +7,17 @@ import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import { WebSocketServer } from "ws";
 import { assertNotInternalCaller } from "./auth/index.ts";
 import type * as B from "./bus/index.ts";
-import { createControlDoor, createRestHandler, flatHeaders, matchPath } from "./door/index.ts";
+import {
+  createControlDoor,
+  createRestHandler,
+  flatHeaders,
+  matchPath,
+  type ResolveProviderHost,
+  type TestProviderInput,
+  type TestProviderResult,
+} from "./door/index.ts";
 import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
+import { createProviderStore, type ProviderStore } from "./providers/index.ts";
 import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
 import { createSecretsStore, type SecretsStore } from "./secrets.ts";
 import { attachNatsWsProxy } from "./ws-proxy.ts";
@@ -25,11 +34,20 @@ type O5 = {
   now?: () => number;
   onEffect?: Fx;
   devDemoTokens?: () => Record<string, unknown>;
+  portalDistDir?: S;
+  providerStore?: ProviderStore;
+  testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
+  resolveProviderHost?: ResolveProviderHost;
 };
 export type ControlServerOptions = Readonly<O1 & O2 & O3 & O4 & O5>;
 type S1 = { server: Server; url: S; port: number; natsUrl: S; wsFallbackUrl: S };
 type S2 = { door: DoorExecutor; record: ControlRecord; sql: PluginSql; bus?: B.ControlBus };
-type S3 = { secrets?: SecretsStore; jobTokens: JobTokenStore; pluginHost?: PluginHost };
+type S3 = {
+  secrets?: SecretsStore;
+  providerStore?: ProviderStore;
+  jobTokens: JobTokenStore;
+  pluginHost?: PluginHost;
+};
 export type ControlServer = Readonly<S1 & S2 & S3 & { close(): Promise<void> }>;
 
 const writeErr = (res: ServerResponse, status: number, code: S, message: S) => {
@@ -40,7 +58,15 @@ const endWs = (s: Duplex, st: S) => void s.end(`HTTP/1.1 ${st}\r\n\r\n`);
 function attachPluginWs(server: Server, host: PluginHost | undefined, wsPath: S, proxied: boolean) {
   const wss = new WebSocketServer({ noServer: true });
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    const p = new URL(req.url ?? "/", "http://localhost").pathname;
+    const rawUrl = req.url ?? "/";
+    if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.startsWith("/\\"))
+      return endWs(socket, "400 Bad Request");
+    let p: S;
+    try {
+      p = new URL(rawUrl, "http://localhost").pathname;
+    } catch {
+      return endWs(socket, "400 Bad Request");
+    }
     if (proxied && p === wsPath) return;
     if (!host || !p.startsWith("/v1/plugins/")) return endWs(socket, "404 Not Found");
     try {
@@ -48,7 +74,14 @@ function attachPluginWs(server: Server, host: PluginHost | undefined, wsPath: S,
     } catch {
       return endWs(socket, "403 Forbidden");
     }
-    const ep = [...host.sockets.values()].find((e) => matchPath(e.fullPath, p));
+    let ep: ReturnType<PluginHost["sockets"]["values"]> extends Iterable<infer V>
+      ? V | undefined
+      : never;
+    try {
+      ep = [...host.sockets.values()].find((e) => matchPath(e.fullPath, p));
+    } catch {
+      return endWs(socket, "400 Bad Request");
+    }
     if (!ep) return endWs(socket, "404 Not Found");
     wss.handleUpgrade(req, socket, head, (ws) => {
       const ac = new AbortController();
@@ -76,6 +109,8 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   if (!opts.skipMigrate) await migrateControlDb(sql);
   const kp = opts.secretKeyPath;
   const secrets = opts.secrets ?? (kp ? await createSecretsStore(sql, kp) : undefined);
+  const providerStore =
+    opts.providerStore ?? (secrets ? createProviderStore(sql, secrets) : undefined);
   const record =
     opts.record ?? (await createControlRecord({ sql, bus, now, onEffect: opts.onEffect }));
   const jobTokens = opts.jobTokens ?? createJobTokenStore({ now });
@@ -119,10 +154,18 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const url = `http://${host}:${port}`;
   const wsFallbackUrl = opts.wsFallbackUrl ?? `ws://${host}:${port}${wsPath}`;
   const noAuthLoopback = opts.noAuthLoopback ?? process.env.THERMITE_NO_AUTH_LOOPBACK === "1";
-  const r1 = { door, sql, pluginHost, natsUrl, wsFallbackUrl, busCaPem };
-  rest = createRestHandler({ ...r1, noAuthLoopback, now, devDemoTokens: opts.devDemoTokens });
+  const r1 = { door, sql, bus, pluginHost, providerStore, natsUrl, wsFallbackUrl, busCaPem };
+  rest = createRestHandler({
+    ...r1,
+    noAuthLoopback,
+    now,
+    devDemoTokens: opts.devDemoTokens,
+    portalDistDir: opts.portalDistDir,
+    testProvider: opts.testProvider,
+    resolveProviderHost: opts.resolveProviderHost,
+  });
   const c1 = { server, url, port, natsUrl, wsFallbackUrl, door, record };
-  const c2 = { sql, bus, secrets, jobTokens, pluginHost };
+  const c2 = { sql, bus, secrets, providerStore, jobTokens, pluginHost };
   const close = async () => {
     for (const s of subs) s.unsubscribe();
     await wsProxy?.close();

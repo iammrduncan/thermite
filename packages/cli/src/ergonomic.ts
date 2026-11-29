@@ -1,0 +1,291 @@
+import { existsSync } from "node:fs";
+import { copyFile, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { createThermiteClient } from "@thermite/core/client";
+import * as Err from "@thermite/core/errors";
+import { type CliContext, formatKeyValue, formatTable, isObj, usageErr } from "./format.ts";
+import { parseFlags, renderFlagsHelp, type SchemaProp } from "./generated.ts";
+
+type S = string;
+type V = Record<S, unknown>;
+type EC = Err.ThermiteErrorCode;
+type Flags = Readonly<Record<S, SchemaProp>>;
+type Mode = "hill_climb" | "goal" | "research";
+type Life = "up" | "down" | "logs" | "update" | "backup" | "restore";
+type Fn = (v: V, pos: readonly S[], ctx: CliContext) => Promise<ErgonomicResult>;
+export type ErgonomicResult = Readonly<{ data: unknown; text?: S }>;
+type EC1 = { path: readonly S[]; usage: S; summary: S; flags: Flags; required?: readonly S[] };
+type EC2 = { run: (args: readonly S[], ctx: CliContext) => Promise<ErgonomicResult> };
+export type ErgonomicCommand = Readonly<EC1 & EC2>;
+
+const clientFor = (ctx: CliContext, baseUrl = ctx.baseUrl) =>
+  createThermiteClient({ baseUrl, token: ctx.token, fetch: ctx.io.fetch });
+const runnerDir = (ctx: CliContext) =>
+  ctx.io.env.THERMITE_RUNNER_DIR || join(homedir(), ".config", "thermite", "runner");
+const opt = <K extends S, T>(k: K, v: T | undefined) => (v !== undefined ? { [k]: v } : {});
+function spec(raw: S): Flags {
+  const out: Record<S, SchemaProp> = {};
+  for (const tok of raw.split(/\s+/).filter(Boolean)) {
+    const [k = "", t] = tok.split(":");
+    if (t === "b") out[k] = { type: "boolean" };
+    else if (t === "i") out[k] = { type: "integer" };
+    else if (t === "a") out[k] = { type: "array", items: { type: "string" } };
+    else out[k] = t?.includes("|") ? { type: "string", enum: t.split("|") } : { type: "string" };
+  }
+  return out;
+}
+type DefRow = readonly [S, S, number, Fn, (readonly S[])?];
+function defCmd([hdr, flagStr, maxPos, fn, req]: DefRow): ErgonomicCommand {
+  const [pStr = "", posUse = "", summary = ""] = hdr.split("|");
+  const [path, flags] = [pStr.split(" "), spec(flagStr)];
+  const usage = `thermite ${pStr}${posUse ? ` ${posUse}` : ""}${flagStr ? " [flags]" : ""}`;
+  const run = async (args: readonly S[], ctx: CliContext) => {
+    const { values, positionals } = await parseFlags(args, flags, ctx.io.cwd, `thermite ${pStr}`);
+    if (positionals.length > maxPos) usageErr(`Unexpected argument "${positionals[maxPos]}".`);
+    return fn(values, positionals, ctx);
+  };
+  return { path, usage, summary, flags, ...opt("required", req), run };
+}
+function renderTemplate(mode: Mode, name: S): S {
+  const n = /^[A-Za-z0-9._-]+$/.test(name) ? name : JSON.stringify(name);
+  const tail = "git: { onChampion: none }\nlimits: { maxAttempts: 20, timeoutMs: 300000 }\n";
+  const body: Record<Mode, S> = {
+    hill_climb: `name: ${n}\nmode: hill_climb\nrepo: .\ndevice: cpu\nrun: npm run bench -- --out {out}/result.json\ncheck: npm run check -- {out}/result.json\nscore: { metric: time_ms, direction: min }\n${tail}`,
+    goal: `name: ${n}\nmode: goal\nrepo: .\ndevice: cpu\ngoals:\n  - { id: primary, run: "npm test", metric: pass_rate, op: ">=", value: 1 }\n${tail}`,
+    research: `name: ${n}\nmode: research\nrepo: .\ntopic: ${n}\nquestions:\n  - What changes deliver the largest measurable improvement?\nseeds:\n  - https://example.com\nlimits: { maxAttempts: 12, timeoutMs: 300000 }\n`,
+  };
+  return body[mode];
+}
+function extractYamlName(yaml: S): S | undefined {
+  const raw = /^\s*name\s*:\s*([^\r\n#]+)/m.exec(yaml)?.[1]?.trim();
+  if (!raw) return undefined;
+  const q = (raw[0] === '"' && raw.at(-1) === '"') || (raw[0] === "'" && raw.at(-1) === "'");
+  return (q ? raw.slice(1, -1).trim() : raw) || undefined;
+}
+async function fetchJson(ctx: CliContext, url: S, init: RequestInit, label: S): Promise<V> {
+  const res = await ctx.io.fetch(url, init);
+  const text = await res.text();
+  let body: unknown = {};
+  try {
+    if (text) body = JSON.parse(text);
+  } catch {
+    body = { message: text };
+  }
+  if (!res.ok) {
+    const err = isObj(body) && isObj(body.error) ? body.error : isObj(body) ? body : {};
+    const hit = Object.entries(Err.ERROR_HTTP_STATUS).find(([, n]) => n === res.status)?.[0];
+    const fb: EC = res.status === 422 ? "VALIDATION_ERROR" : ((hit as EC) ?? "INTERNAL");
+    const code = Err.isThermiteErrorCode(err.code) ? err.code : fb;
+    const em = typeof err.message === "string" && err.message ? err.message : "";
+    throw new Err.ThermiteError(code, em || `HTTP ${res.status} (${label}).`, err.details);
+  }
+  return isObj(body) ? body : { value: body };
+}
+const COMPOSE = "composeFile runtime:docker|podman dryRun:b";
+const DB = "dbService dbUser dbName";
+const LIFE: readonly [Life, S, S][] = [
+  ["up", "up||Start Compose stack.", "detach:b"],
+  ["down", "down||Stop Compose stack.", "volumes:b"],
+  ["logs", "logs|[service]|Show Compose logs.", "follow:b tail:i service"],
+  ["update", "update||Pull and recreate Compose stack.", ""],
+  ["backup", "backup||Dump PostgreSQL to SQL.", `out ${DB}`],
+  ["restore", "restore|--in <file>|Restore PostgreSQL from SQL.", `in ${DB}`],
+];
+function makeLifecycle([action, hdr, extra]: readonly [Life, S, S]): ErgonomicCommand {
+  const [maxPos, req] = [
+    action === "logs" || action === "restore" ? 1 : 0,
+    action === "restore" ? ["in"] : undefined,
+  ];
+  const fn: Fn = async (v, pos, ctx) => {
+    const { cwd, env } = ctx.io;
+    const rt = String(v.runtime ?? env.THERMITE_RUNTIME ?? "docker");
+    if (rt !== "docker" && rt !== "podman") usageErr(`Invalid --runtime "${rt}".`);
+    const yml = "deploy/compose.yaml";
+    const def = existsSync(resolve(cwd, yml)) ? yml : "deploy/compose.dev.yaml";
+    const composeFile = String(v.composeFile ?? env.THERMITE_COMPOSE_FILE ?? def);
+    const [base, svc] = [["compose", "-f", composeFile], String(v.dbService ?? "db")];
+    const [usr, db] = [String(v.dbUser ?? "thermite"), String(v.dbName ?? "thermite")];
+    const isBk = action === "backup";
+    const outPath = isBk ? resolve(cwd, String(v.out ?? "thermite-backup.sql")) : undefined;
+    const inVal = (v.in as S | undefined) ?? pos[0];
+    const inP = action === "restore" ? resolve(cwd, inVal ?? usageErr("Missing --in.")) : undefined;
+    const tail = v.tail as number | undefined;
+    if (action === "logs" && (tail ?? 0) < 0) usageErr('Flag "--tail" must be >= 0.');
+    const t = (v.service as S | undefined) ?? pos[0];
+    const logFl = v.follow === true ? ["-f"] : [];
+    if (tail !== undefined) logFl.push("--tail", `${tail}`);
+    const map: Record<Life, S[]> = {
+      up: [...base, "up", ...(v.detach === false ? [] : ["-d"])],
+      down: [...base, "down", ...(v.volumes === true ? ["-v"] : [])],
+      update: [...base, "up", "-d", "--pull", "always"],
+      logs: [...base, "logs", ...logFl, ...(t ? [t] : [])],
+      backup: [...base, "exec", "-T", svc, "pg_dump", "-U", usr, db],
+      restore: [...base, "exec", "-T", svc, "psql", "-v", "ON_ERROR_STOP=1", "-U", usr, "-d", db],
+    };
+    const args = map[action];
+    const m = { action, runtime: rt, composeFile, file: rt, args };
+    const meta = {
+      ...m,
+      command: [rt, ...args].join(" "),
+      ...opt("outPath", outPath),
+      ...opt("inPath", inP),
+    };
+    if (v.dryRun === true) return { data: { ...meta, dryRun: true } };
+    const input = inP ? await readFile(inP, "utf8") : undefined;
+    const res = await ctx.io.execCommand({ file: rt, args, cwd, ...opt("input", input) });
+    const errMsg = (res.stderr || res.stdout).trim() || `exit ${res.exitCode}`;
+    if (res.exitCode !== 0) throw new Error(`${rt} compose ${action} failed: ${errMsg}`);
+    if (outPath) {
+      await mkdir(dirname(outPath), { recursive: true });
+      await writeFile(outPath, res.stdout, "utf8");
+    }
+    const out = res.stdout.trim() || undefined;
+    const ext = outPath ? { bytes: Buffer.byteLength(res.stdout) } : opt("output", out);
+    return { data: { ...meta, dryRun: false, exitCode: res.exitCode, ...ext } };
+  };
+  return defCmd([hdr, `${extra} ${COMPOSE}`, maxPos, fn, req]);
+}
+const initCmd: Fn = async (v, _p, ctx) => {
+  const { cwd } = ctx.io;
+  const mode = (v.mode as Mode | undefined) ?? "hill_climb";
+  const def = basename(cwd).replace(/[^A-Za-z0-9._-]/g, "-") || "campaign";
+  const name = String(v.name ?? def).trim() || usageErr("Campaign --name must not be empty.");
+  const outPath = resolve(cwd, String(v.out ?? "thermite.yaml"));
+  const overwritten = existsSync(outPath);
+  if (overwritten && v.force !== true) throw new Error(`File exists: ${outPath} (use --force).`);
+  await mkdir(dirname(outPath), { recursive: true });
+  await writeFile(outPath, renderTemplate(mode, name), "utf8");
+  return { data: { path: outPath, name, mode, overwritten } };
+};
+const runCmd: Fn = async (v, pos, ctx) => {
+  const filePath = resolve(ctx.io.cwd, pos[0] ?? "thermite.yaml");
+  const [yaml, c] = [await readFile(filePath, "utf8"), clientFor(ctx)];
+  const ids = (v.machineIds as S[] | undefined) ?? [];
+  const dInp = { yaml, ...(ids.length ? { machineIds: ids } : {}) };
+  if (v.dryRun === true) return { data: await c.call("campaigns.dry_run", dInp) };
+  const repo = typeof v.repoUrl === "string" ? { repoUrl: v.repoUrl } : {};
+  const check = await c.call("campaigns.validate", { yaml, ...repo });
+  if (!check.valid) usageErr(`Invalid campaign YAML: ${check.errors.join("; ")}`);
+  const fb = basename(filePath, extname(filePath)) || "campaign";
+  const name = String(v.name ?? extractYamlName(yaml) ?? fb);
+  const campaign = await c.call("campaigns.create", { name, yaml, ...repo });
+  const sInp = { campaignId: campaign.campaignId, live: v.live !== false };
+  return { data: { campaign, run: await c.call("runs.start", sInp) } };
+};
+const statusCmd: Fn = async (_v, _p, ctx) => {
+  const c = clientFor(ctx);
+  const hInit = { method: "GET", headers: { accept: "application/json" } };
+  const [health, rRes, nRes, mRes] = await Promise.all([
+    fetchJson(ctx, `${ctx.baseUrl}/v1/health`, hInit, "health"),
+    c.call("runs.list", {}),
+    c.call("needs.list", { status: "open" }),
+    c.call("machines.list", {}),
+  ]);
+  const [runs, openNeeds, machines] = [rRes.runs, nRes.needs, mRes.machines];
+  const sec = (t: S, rows: readonly V[], cols: S) =>
+    rows.length ? [`\n${t}:\n${formatTable(rows, cols.split(" "))}`] : [];
+  const h1 = { control: ctx.baseUrl, healthy: health.ok, version: health.version };
+  const h2 = { runs: runs.length, openNeeds: openNeeds.length, machines: machines.length };
+  const r = sec("Runs", runs, "runId campaignId mode status live");
+  const n = sec("Open Needs", openNeeds, "needId runId kind summary");
+  const m = sec("Machines", machines, "machineId name status wallPlugin wallPassed");
+  const top = formatKeyValue(Object.entries({ ...h1, ...h2 }));
+  const text = `${[top, ...r, ...n, ...m].join("\n")}\n`;
+  return { data: { health, runs, openNeeds, machines }, text };
+};
+const LOOP = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const isLoopback = (u: S) => {
+  try {
+    return LOOP.has(new URL(u).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+};
+const pullCmd: Fn = async (v, pos, ctx) => {
+  const runId = (v.runId as S | undefined) ?? pos[0] ?? usageErr("Missing required <runId>.");
+  const since = (v.since as S | undefined) ?? (v.sinceCommit as S | undefined);
+  const safe = runId.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^[-.]+/, "") || "run";
+  const headers: Record<S, S> = { accept: "application/json", "content-type": "application/json" };
+  if (ctx.token) headers.authorization = `Bearer ${ctx.token}`;
+  const outName = `${safe}-${Date.now()}.bundle`;
+  const reqBody = { runId, outputPath: outName, ...opt("sinceCommit", since) };
+  const init = { method: "POST", headers, body: JSON.stringify(reqBody) };
+  const res = await fetchJson(ctx, `${ctx.baseUrl}/v1/plugins/git-sync/pull`, init, "git-sync");
+  let copiedTo: S | undefined;
+  if (typeof v.out === "string") {
+    const bp = typeof res.bundlePath === "string" ? res.bundlePath : "";
+    if (!isLoopback(ctx.baseUrl))
+      throw new Error("Cannot copy bundle to --out from a non-loopback Control URL.");
+    if (!bp.toLowerCase().endsWith(".bundle"))
+      throw new Error(`Refusing to copy non-.bundle path "${bp || "(missing)"}" to --out.`);
+    const st = await lstat(bp).catch(() => undefined);
+    if (!st?.isFile())
+      throw new Error(`Cannot copy bundle "${bp}" to --out: not a regular local file.`);
+    copiedTo = resolve(ctx.io.cwd, v.out);
+    if (resolve(bp) !== copiedTo) {
+      await mkdir(dirname(copiedTo), { recursive: true });
+      await copyFile(bp, copiedTo);
+    }
+  }
+  return { data: { ...res, ...opt("copiedTo", copiedTo) } };
+};
+const mtokCmd: Fn = async (v, pos, ctx) => {
+  const label = (v.label as S | undefined) ?? pos[0] ?? usageErr("Missing required flag: --label.");
+  const ttl = (v.ttl as number | undefined) ?? (v.ttlSeconds as number | undefined);
+  const inp = { label, ...opt("ttlSeconds", ttl) };
+  const res = await clientFor(ctx).call("machines.token_create", inp);
+  const joinCommand = `thermite join ${ctx.baseUrl} --token ${res.token}`;
+  return { data: { ...res, controlUrl: ctx.baseUrl, joinCommand } };
+};
+const joinCmd: Fn = async (v, pos, ctx) => {
+  const controlUrl = pos[0] ?? (ctx.explicitUrl ? ctx.baseUrl : usageErr("Missing <controlUrl>."));
+  const token = ctx.cliTokens.at(-1) ?? usageErr("Missing required flag: --token.");
+  const configDir = resolve(ctx.io.cwd, String(v.configDir ?? runnerDir(ctx)));
+  const n = typeof v.name === "string" ? { name: v.name } : {};
+  const b = { controlUrl, token, configDir, skipService: v.skipService === true, ...n };
+  const { config, service, ...rest } = await ctx.io.joinMachine({ ...b, fetchImpl: ctx.io.fetch });
+  const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };
+  return { data: { ...rest, ...net, ...opt("servicePath", service?.path) } };
+};
+const leaveCmd: Fn = async (v, _p, ctx) => {
+  const configDir = resolve(ctx.io.cwd, String(v.configDir ?? runnerDir(ctx)));
+  const files = [join(configDir, "runner.json"), join(configDir, "runner.nk")] as const;
+  const raw = existsSync(files[0]) ? await readFile(files[0], "utf8") : "";
+  const cfg = raw ? (JSON.parse(raw) as { machineId?: S; controlUrl?: S }) : undefined;
+  const machineId = (v.machineId as S | undefined) ?? cfg?.machineId;
+  const retire = v.retire === true;
+  if (retire) {
+    if (!machineId) usageErr("Cannot retire without --machine-id or runner.json.");
+    const url = ctx.explicitUrl ? ctx.baseUrl : (cfg?.controlUrl ?? ctx.baseUrl);
+    await clientFor(ctx, url).call("machines.retire", { machineId });
+  }
+  const removed = files.filter((f) => existsSync(f));
+  await Promise.all(removed.map((f) => rm(f, { force: true })));
+  return { data: { machineId: machineId ?? null, configDir, retired: retire, removed } };
+};
+const M_HDR = "machine token|--label <l>|Mint runner join token.";
+const ROWS: readonly DefRow[] = [
+  ["init||Scaffold thermite.yaml.", "mode:hill_climb|goal|research name out force:b", 0, initCmd],
+  ["run|[file]|Dry-run or start campaign.", "name repoUrl dryRun:b live:b machineIds:a", 1, runCmd],
+  ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
+  ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
+  [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],
+  ["join|<url> --token <tok>|Enroll compute runner.", "name configDir skipService:b", 1, joinCmd],
+  ["leave||Remove runner files / retire.", "configDir machineId retire:b", 0, leaveCmd],
+];
+export const ERGONOMIC_COMMANDS: readonly ErgonomicCommand[] = [
+  ...ROWS.map(defCmd),
+  ...LIFE.map(makeLifecycle),
+];
+export const findErgonomicCommand = (tokens: readonly S[]) => {
+  const hit = (c: ErgonomicCommand) =>
+    tokens.length >= c.path.length && c.path.every((s, i) => tokens[i] === s);
+  const cmd = ERGONOMIC_COMMANDS.find(hit);
+  return cmd ? { cmd, rest: tokens.slice(cmd.path.length) } : undefined;
+};
+export function renderErgonomicHelp(cmd: ErgonomicCommand): S {
+  const fl = renderFlagsHelp(cmd.flags, new Set(cmd.required ?? []));
+  const f = fl.length ? `\n\nFlags:\n${fl.join("\n")}` : "";
+  return `Usage: ${cmd.usage}\n\n  ${cmd.summary}${f}\n`;
+}

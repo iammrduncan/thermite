@@ -30,11 +30,12 @@ export type CatalogActionEntry = Readonly<{
   exampleInput: Obj;
   policyCoverage: PolicyCoverageMap;
 }>;
+export type SpecialEndpointGroup = "auth" | "system" | "machines" | "runs" | "settings";
 export type SpecialEndpointEntry = Readonly<{
   id: S;
   method: S;
   path: S;
-  group: "auth" | "system" | "machines";
+  group: SpecialEndpointGroup;
   summary: S;
   auth: S;
   mcpCovered: false;
@@ -66,8 +67,18 @@ const strip = ({ $schema: _, ...rest }: Schema): Schema => rest;
 const pParams = (p: S) => Array.from(p.matchAll(PARAM_RE), (m) => m[1] ?? "").filter(Boolean);
 const oaPath = (p: S) => p.replace(PARAM_RE, "{$1}");
 const groupOf = (d: Api.ActionDef) => d.name.split(".")[0] || "plugins";
+const BOOL_K = new Set(["ok", "valid", "hasOwner", "authenticated", "noAuthLoopback", "removed"]);
 const strObj = (keys: S, req = keys): Schema => {
-  const prop = (k: S) => (k === "ok" || k === "valid" ? { type: "boolean" } : { type: "string" });
+  const prop = (k: S) =>
+    BOOL_K.has(k)
+      ? { type: "boolean" }
+      : k === "latencyMs"
+        ? { type: "number" }
+        : k === "providers" || k === "models"
+          ? { type: "array", items: { type: "object" } }
+          : k === "provider"
+            ? { type: "object" }
+            : { type: "string" };
   return {
     type: "object",
     properties: Object.fromEntries(keys.split(" ").map((k) => [k, prop(k)])),
@@ -87,20 +98,14 @@ const MCP_IN: Schema = {
   required: ["jsonrpc", "method"],
 };
 const sp = (
-  spec: `${S}|${S}|${S}|${"auth" | "system" | "machines"}|${S}`,
+  spec: `${S}|${S}|${S}|${SpecialEndpointGroup}|${S}`,
   summary: S,
   reason: S,
   extra?: Partial<
     Pick<SpecialEndpointEntry, "tryable" | "exampleInput" | "inputSchema" | "outputSchema">
   >,
 ): SpecialEndpointEntry => {
-  const [id, method, path, group, auth] = spec.split("|") as [
-    S,
-    S,
-    S,
-    "auth" | "system" | "machines",
-    S,
-  ];
+  const [id, method, path, group, auth] = spec.split("|") as [S, S, S, SpecialEndpointGroup, S];
   return {
     id,
     method,
@@ -115,6 +120,7 @@ const sp = (
   };
 };
 
+const PROV_EX = { kind: "ollama", baseUrl: "http://127.0.0.1:11434/v1" };
 const SPECIAL: readonly SpecialEndpointEntry[] = [
   sp(
     "system.health|GET|/v1/health|system|none",
@@ -124,6 +130,17 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
       outputSchema: strObj(
         "ok version natsUrl wsFallbackUrl busCaPem",
         "ok version natsUrl wsFallbackUrl",
+      ),
+    },
+  ),
+  sp(
+    "auth.status|GET|/v1/auth/status|auth|none",
+    "Check whether an owner exists and whether the current request is authenticated.",
+    "Public bootstrap and session probe used by web UIs to resume onboarding or sign-in cleanly.",
+    {
+      outputSchema: strObj(
+        "hasOwner authenticated username principalId noAuthLoopback",
+        "hasOwner authenticated noAuthLoopback",
       ),
     },
   ),
@@ -174,6 +191,56 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
       inputSchema: strObj("token"),
       outputSchema: strObj("valid label expiresAt"),
     },
+  ),
+  sp(
+    "runs.live|GET|/v1/runs/:runId/live|runs|runs:read",
+    "Stream live run events over Server-Sent Events (SSE).",
+    "Long-lived SSE event stream forwarding NATS live subjects to browsers, not an RPC MCP tool.",
+    { tryable: false },
+  ),
+  sp(
+    "providers.catalog|GET|/v1/providers/catalog|settings|settings:read",
+    "List bundled model provider catalog definitions.",
+    "Static provider catalog metadata powering onboarding and Setup forms outside MCP.",
+    { outputSchema: strObj("providers") },
+  ),
+  sp(
+    "providers.list|GET|/v1/providers|settings|settings:read",
+    "List connected model providers without exposing sealed credentials.",
+    "Credentialed provider inventory managed by Control; raw secrets never leave Control.",
+    { outputSchema: strObj("providers") },
+  ),
+  sp(
+    "providers.connect|POST|/v1/providers|settings|settings:write",
+    "Connect or update a model provider and seal its credentials at rest.",
+    "Ingests raw provider credentials directly into Control's encrypted secrets store outside MCP.",
+    {
+      exampleInput: { ...PROV_EX, name: "Local Ollama" },
+      inputSchema: strObj("kind name baseUrl apiKey accessToken", "kind"),
+      outputSchema: strObj("provider"),
+    },
+  ),
+  sp(
+    "providers.test|POST|/v1/providers/test|settings|settings:write",
+    "Run an SSRF-hardened live connectivity check against a model provider.",
+    "Credentialed outbound connectivity probe for Setup and onboarding outside MCP.",
+    {
+      exampleInput: PROV_EX,
+      inputSchema: strObj("providerId kind baseUrl apiKey accessToken", "kind"),
+      outputSchema: strObj("ok latencyMs models error", "ok latencyMs"),
+    },
+  ),
+  sp(
+    "providers.remove|DELETE|/v1/providers/:providerId|settings|settings:write",
+    "Remove a connected model provider and delete its sealed credentials.",
+    "Credentialed provider removal route managed by Control outside MCP.",
+    { outputSchema: strObj("providerId removed") },
+  ),
+  sp(
+    "samples.matmul_cpu|GET|/v1/samples/matmul-cpu|runs|runs:read",
+    "Fetch the bundled matmul-cpu starter campaign YAML.",
+    "Bundled starter campaign manifest helper for onboarding and quick-start flows.",
+    { outputSchema: strObj("name yaml") },
   ),
   sp(
     "system.mcp|POST|/mcp|system|bearer_or_session",
@@ -399,10 +466,17 @@ export function buildOpenApiSpec(
   };
   for (const ep of SPECIAL) {
     if (!ep.tryable) continue;
+    const params = pParams(ep.path).map((name) => ({
+      name,
+      in: "path",
+      required: true,
+      schema: { type: "string" },
+    }));
     put(oaPath(ep.path), ep.method, {
       operationId: ep.id,
       summary: ep.summary,
       tags: [ep.group],
+      ...(params.length ? { parameters: params } : {}),
       ...(ep.auth === "none" || ep.auth === "join_token" ? { security: [] } : {}),
       ...(ep.inputSchema
         ? {
@@ -469,33 +543,45 @@ const ASSET_MIMES: Readonly<Record<S, S>> = {
   ".map": "application/json; charset=utf-8",
 };
 
-const MISSING_PORTAL_HTML = `<!doctype html>
+const missingHtml = (title: S, heading: S, bundle: S): S => `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Thermite API &amp; MCP Portal — Build Required</title>
+    <title>${title}</title>
   </head>
-  <body style="margin:0;padding:32px;font-family:ui-sans-serif,system-ui,sans-serif;background:#ffffff;color:#1c1917;">
+  <body style="margin:0;padding:32px;font-family:ui-sans-serif,system-ui,sans-serif;background:#ffffff;color:#0a0a0a;">
     <main style="max-width:560px;margin:40px auto;">
-      <h1 style="font-size:18px;margin:0 0 8px;">Thermite API &amp; MCP Portal is not built yet</h1>
-      <p style="margin:0 0 12px;color:#44403c;line-height:1.5;">
-        The Magnesium-built portal bundle (<code>packages/ui/dist/docs.html</code>) was not found.
+      <h1 style="font-size:18px;margin:0 0 8px;">${heading}</h1>
+      <p style="margin:0 0 12px;color:#525252;line-height:1.5;">
+        The Magnesium-built bundle (<code>${bundle}</code>) was not found.
         Build the UI workspace and reload this page:
       </p>
-      <pre style="margin:0;padding:12px 14px;border:1px solid #e7e5e4;border-radius:8px;background:#faf9f7;font-family:ui-monospace,monospace;font-size:13px;">npm run build:ui</pre>
+      <pre style="margin:0;padding:12px 14px;border:1px solid #e5e5e5;border-radius:6px;background:#fafafa;color:#0a0a0a;font-family:ui-monospace,monospace;font-size:13px;">npm run build:ui</pre>
     </main>
   </body>
 </html>`;
 
-export function renderApiPortalPage(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse {
-  const target = join(distDir, "docs.html");
+const MISSING_PORTAL_HTML = missingHtml(
+  "Thermite API &amp; MCP Portal — Build Required",
+  "Thermite API &amp; MCP Portal is not built yet",
+  "packages/ui/dist/docs.html",
+);
+
+const MISSING_APP_HTML = missingHtml(
+  "Thermite — Build Required",
+  "Thermite Web UI is not built yet",
+  "packages/ui/dist/index.html",
+);
+
+function renderDistHtml(distDir: S, filename: S, fallback: S): PortalResponse {
+  const target = join(distDir, filename);
   if (!existsSync(target)) {
     return {
       status: 503,
       contentType: "text/html; charset=utf-8",
       cacheControl: "no-store",
-      body: MISSING_PORTAL_HTML,
+      body: fallback,
     };
   }
   return {
@@ -504,6 +590,14 @@ export function renderApiPortalPage(distDir: S = DEFAULT_PORTAL_DIST_DIR): Porta
     cacheControl: "no-cache",
     body: readFileSync(target, "utf8"),
   };
+}
+
+export function renderAppPage(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse {
+  return renderDistHtml(distDir, "index.html", MISSING_APP_HTML);
+}
+
+export function renderApiPortalPage(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse {
+  return renderDistHtml(distDir, "docs.html", MISSING_PORTAL_HTML);
 }
 
 export function renderApiPortalHtml(distDir: S = DEFAULT_PORTAL_DIST_DIR): S {
