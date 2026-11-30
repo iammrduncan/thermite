@@ -164,7 +164,7 @@ Inspecting `packages/core/src/plugin/types.ts:1-72` and `packages/core/src/plugi
   - `t.route(...)` & `t.socket(...)` (mounted under `/v1/plugins/<name>/*` with `assertNotInternalCaller` already enforced);
   - `t.onEvent("machine.status_changed", ...)` (automatically revoking P2P peer access when a machine is retired).
 - **Required additive `viaWebPairing?: boolean` Door seam (~15 LOC across `auth/index.ts`, `door/rest.ts`, `core/api/{types,door}.ts`):**
-  - Currently, `authenticateRequest()` (`packages/control/src/auth/index.ts:134-164`), REST/MCP dispatch (`packages/control/src/door/rest.ts:537-562`), and `createDoorExecutor()` (`packages/core/src/api/door.ts:94-101`, `packages/core/src/api/types.ts:24-36`) never forward HTTP headers into `DoorAuth` or `DoorContext`. Because `p2p.create_pair_token`, `p2p.revoke_peer`, and `p2p.configure_signaling` register via `PluginApi.registerActions(...)` (exposing REST + MCP + CLI parity), they need `viaWebPairing?: boolean` populated in `authenticateRequest()` / `rest.ts` (for both REST actions and `POST /mcp`) from `req.headers["x-thermite-web-pairing"]` and forwarded onto `DoorContext` in `door.ts:94-101` so pairing admin actions reject proxied browser calls with `403 FORBIDDEN`.
+  - Currently, `authenticateRequest()` (`packages/control/src/auth/index.ts:134-164`), REST/MCP dispatch (`packages/control/src/door/rest.ts:537-562`), and `createDoorExecutor()` (`packages/core/src/api/door.ts:94-101`, `packages/core/src/api/types.ts:24-36`) never forward HTTP headers into `DoorAuth` or `DoorContext`. Because `p2p.create_pair_token`, `p2p.revoke_peer`, and `p2p.configure_network` register via `PluginApi.registerActions(...)` (exposing REST + MCP + CLI parity), they need `viaWebPairing?: boolean` populated in `authenticateRequest()` / `rest.ts` (for both REST actions and `POST /mcp`) from `req.headers["x-thermite-web-pairing"]` and forwarded onto `DoorContext` in `door.ts:94-101` so pairing admin actions reject proxied browser calls with `403 FORBIDDEN`.
   - Defense-in-depth: `plugins/p2p-webrtc`'s `control-bridge.ts` ALSO blocks pairing admin paths and MCP pairing admin tools before forwarding any browser request to `t.localUrl`.
 - **Opaque ephemeral `transport?: string` heartbeat telemetry (~10 LOC across `packages/runner/src/nats.ts`, `packages/control/src/server.ts`, zero `packages/core/src/machine/` edits):**
   - `RunnerHeartbeat` (`packages/runner/src/nats.ts:26-27`) adds an **opaque `transport?: string`** field (never a core union enumerating optional plugin names, honoring `process.md` Red Line #7).
@@ -213,7 +213,29 @@ Node.js 22 LTS does not ship built-in `RTCPeerConnection` / `RTCDataChannel` glo
 
 ## §4 Protocol & Pairing Token Design (`thm_pair_v1_...`)
 
-### 4.1 Pairing Token Payload & Lifecycle
+### 4.1 Pairing Token Payload, Setup Endpoint Assembly & Lifecycle
+
+Operators configure Control's reachable addresses **once** in **Setup › P2P & Pairing** (`p2p.configure_network`, persisted in `plugin_p2p_webrtc.config` with zero core schema edits), seeded via live local interface auto-detection returned by `p2p.status` (`detectedEndpoints`):
+
+```ts
+export type ControlNetworkConfig = Readonly<{
+  endpoints: Readonly<{
+    lanUrl?: string;            // e.g. "http://203.0.113.10:8800" (auto-detected via os.networkInterfaces())
+    publicUrl?: string;         // e.g. "https://control.example" (optional reverse proxy / public URL)
+    tailscaleUrl?: string;      // e.g. "http://control-wg.example:8800" (optional tailnet MagicDNS / IP)
+    wireguardUrl?: string;      // e.g. "http://198.51.100.1:8800" (optional WireGuard /32 tunnel address)
+    includeLocalhost?: boolean; // when enabled, adds "http://127.0.0.1:<port>" for same-machine runners
+  }>;
+  signalingUrl: string;         // default "wss://signal.usethermite.com" or user self-hosted override
+  turnUrl?: string;             // optional strictly user-owned TURN override (disabled by default)
+}>;
+```
+
+- **Local interface auto-detection (`p2p.status` → `detectedEndpoints`):** `p2p.status` returns both the saved `ControlNetworkConfig` and live-probed `detectedEndpoints` gathered from `os.networkInterfaces()` (non-internal LAN interfaces paired with Control's bound port + any `THERMITE_PUBLIC_URL`), plus read-only `tailscale status --json` (MagicDNS hostname / tailnet IP, `execFile`, `shell: false`) and `wg show` (tunnel `/32` address / listening endpoint) when installed on the Control host. Clicking **Detect local interfaces** in **Setup › P2P & Pairing** populates those fields in one click without adding an extra API action.
+- **Zero-typing token assembly on Compute › Add machine (`p2p.create_pair_token`):** Clicking **Add machine** automatically assembles `PairTokenPayloadV1` from Control's saved `ControlNetworkConfig` so the operator simply copies and pastes `thermite join --pair thm_pair_v1_<base64url>` on the target machine and goes:
+  - `directUrls[]` is populated automatically from the enabled Setup endpoints in deterministic probe order: `lanUrl` (deriving direct TLS `:4222` / HTTP+WSS base URLs), `publicUrl` (deriving `wss://<public>/nats` + HTTPS control URL), and — when `includeLocalhost` is enabled — `http://127.0.0.1:<port>`.
+  - `wgHint` is populated automatically from the saved `tailscaleUrl` / `wireguardUrl` (and Control's WireGuard Curve25519 public key / `/32` `allowedIp` / MagicDNS hostname when configured).
+  - `signalUrl`, pinned `controlPubKey`, `controlId`, single-use `enrollToken` (`thm_join_*`), and `expiresAt` are baked into the same one-time token automatically.
 
 One copyable command (`thermite join --pair thm_pair_v1_<base64url>`) carries everything needed to auto-negotiate Direct, WireGuard/Tailscale, or WebRTC P2P without leaking long-lived secrets or trusting the signaling server:
 
@@ -222,13 +244,13 @@ export type PairTokenPayloadV1 = Readonly<{
   v: 1;
   controlId: string;           // opaque ID, e.g. "ctrl_9f8e7d6c5b4a" (never a private hostname)
   controlPubKey: string;       // base64url 32-byte static Ed25519 key (pinned against signaling MITM)
-  directUrls: readonly string[]; // e.g. ["tls://203.0.113.10:4222", "wss://control.example/nats"] (may be [])
-  wgHint?: Readonly<{          // optional Phase B hint when Control has WireGuard/Tailscale configured
+  directUrls: readonly string[]; // auto-filled from Setup (lanUrl, publicUrl, optional localhost), e.g. ["tls://203.0.113.10:4222", "wss://control.example/nats"] (may be [])
+  wgHint?: Readonly<{          // auto-filled from Setup tailscaleUrl / wireguardUrl when configured
     kind: "wireguard" | "tailscale";
     endpoint?: string;         // e.g. "203.0.113.10:51820"
     allowedIp?: string;        // e.g. "198.51.100.1/32" (Control tunnel /32 only)
     pubKey?: string;           // Control WireGuard Curve25519 public key
-    tailscaleDns?: string;     // MagicDNS hostname on user's tailnet
+    tailscaleDns?: string;     // MagicDNS hostname on user's tailnet (e.g. "control-wg.example")
   }>;
   signalUrl: string;           // default "wss://signal.usethermite.com" or user self-hosted override
   enrollToken: string;         // existing single-use `thm_join_*` token (15-min TTL)
@@ -238,7 +260,7 @@ export type PairTokenPayloadV1 = Readonly<{
 
 - **Verified size budget (§7 Probe C):** `371` ASCII chars compact (`directUrls` with 1 URL, no `wgHint`) to `576` chars with 2 `directUrls` + full `wgHint`. Fits comfortably in one terminal line, clipboard copy, or a single QR code (`< 1 KiB`).
 - **Single-use & non-destructive preflight:** `enrollToken` is an existing `thm_join_*` token minted via `createJoinToken()` (`packages/control/src/auth/index.ts:103-108`, 900 s default TTL, SHA-256 hash stored in `thermite_join_tokens`). `POST /v1/machines/preflight` checks validity via `peekJoinToken()` (`auth/index.ts:109-115`) *without* burning the token. Only `POST /v1/machines/enroll` (`consumeJoinToken()`, `auth/index.ts:116-123`) atomically consumes it once transport, hardware probes, wall self-test, and local Ed25519 NKey creation have all succeeded.
-- **UI token hygiene:** Raw pairing tokens are shown once in the copy box with an expiry countdown (`"One-time · expires in 15:00 · never shown again"`) and are never listed in any table or API response after creation.
+- **UI token & slim modal hygiene:** Raw pairing tokens are shown once in the copy box with an expiry countdown (`"One-time · expires in 15:00 · never shown again"`) and are never listed in any table or API response after creation. The real **Compute › Add machine** dialog stays ultra-slim: Easy (default) / Advanced toggle, a compact read-only summary bar of the Setup-configured Control endpoints baked into the token (with an `Edit hostnames →` link to **Setup › P2P & Pairing**), the single copy-and-paste command box, and one compact live status line (`Waiting for machine to connect…` → live connected state, or symmetric-NAT fallback only if a real runner hits ICE failure) — with **no** in-modal auto-probe simulator (the 3-step auto-probe runs in the runner CLI terminal).
 
 ### 4.2 `thermite join` Auto-Probe Waterfall
 
@@ -458,7 +480,7 @@ To separate verified evidence from assumptions, the following have **NOT** been 
 | **Compromised or malicious signaling relay (MITM / eavesdropping / logging)** | `wss://signal.usethermite.com` (or third-party relay) sees WebSocket frames during handshake. | `controlPubKey` is cryptographically pinned inside the out-of-band `thm_pair_v1_...` token (and persisted in `runner.json`). SDP/ICE envelopes are AEAD-encrypted to `controlPubKey`. After DTLS opens, peers run mutual Noise/Ed25519 auth binding both static Ed25519 keys to the DTLS `a=fingerprint` hashes. A compromised relay **cannot** MITM DTLS/Noise, **cannot** inject unauthenticated candidates, and receives `0` bytes after ICE completes. | A hostile relay can DoS new handshakes (availability only). Operator switches to self-hosted signaling in **Setup › P2P & Pairing** or falls back to Direct / Phase B. |
 | **Stolen, shoulder-surfed, or replayed pairing token** | `thm_pair_v1_...` copied from screen or chat. | `15 min` TTL (`expiresAt`); single-use atomic consumption via `consumeJoinToken()` (`packages/control/src/auth/index.ts:116-123`, SHA-256 hash stored in `thermite_join_tokens`); raw tokens are never displayed in any list after creation. | If intercepted *before* the real runner enrolls within 15 min, attacker could enroll a rogue runner. Mitigated by immediate visibility in **Compute** + one-click **Retire** (revokes NATS NKey + P2P peer key immediately). Browser pairing additionally requires 6-digit SAS verification. |
 | **Compromised enrolled runner (lateral movement / code or secret theft)** | Attacker gains root on a remote GPU runner connected over P2P. | P2P DTLS + Noise sits **strictly beneath** Thermite's existing isolation boundaries: (1) Control's NATS server still verifies `runner:<m>` NKey ACLs (`packages/core/src/bus/principals.ts:57-71` — zero access to `EVENTS`, other machines, or model keys); (2) `git-http` DC only forwards allowlisted `/git/:repoId.git/{info/refs,git-upload-pack}` to `createGitHttpHandler()` (`git-http.ts:85-183`), enforcing short-lived repo-scoped `thm_git_*` tokens (revoked at `runtime.ts:1063`) and blocking `git-receive-pack`; (3) `control-rpc` on enrolled runners is closed post-enrollment and never exposes Control's Door admin API. | Compromised runner can still tamper with jobs dispatched *to itself* — mitigated by Control's judge snapshots, wall `selfTest()`, and multi-block verification. |
-| **Compromised browser `web-pairing` session attempting admin escalation** | Paired phone/browser calls pairing admin endpoints over `control-rpc` (REST or `POST /mcp`). | Every HTTP/SSE/WS request bridged from a browser peer to `t.localUrl` injects `x-thermite-web-pairing: 1` (matching `fxbot/plugins/web-pairing`, `sansio-nats-contract.md:297`), AND `control-bridge.ts` blocks pairing admin routes/tools before forwarding. On Control, `authenticateRequest()` / `rest.ts:537-562` set `DoorAuth.viaWebPairing = true`, forwarded to `DoorContext.viaWebPairing` (`core/api/door.ts:94-101`), so `p2p.create_pair_token`, `p2p.revoke_peer`, and `p2p.configure_signaling` reject proxied browser calls with `403 FORBIDDEN`. | Browser can still perform whatever `PolicyGrant` / owner session actions it authenticated for — identical to direct login, while preventing remote takeover of pairing keys or signaling config. |
+| **Compromised browser `web-pairing` session attempting admin escalation** | Paired phone/browser calls pairing admin endpoints over `control-rpc` (REST or `POST /mcp`). | Every HTTP/SSE/WS request bridged from a browser peer to `t.localUrl` injects `x-thermite-web-pairing: 1` (matching `fxbot/plugins/web-pairing`, `sansio-nats-contract.md:297`), AND `control-bridge.ts` blocks pairing admin routes/tools before forwarding. On Control, `authenticateRequest()` / `rest.ts:537-562` set `DoorAuth.viaWebPairing = true`, forwarded to `DoorContext.viaWebPairing` (`core/api/door.ts:94-101`), so `p2p.create_pair_token`, `p2p.revoke_peer`, and `p2p.configure_network` reject proxied browser calls with `403 FORBIDDEN`. | Browser can still perform whatever `PolicyGrant` / owner session actions it authenticated for — identical to direct login, while preventing remote takeover of pairing keys, Control addresses, or signaling config. |
 | **Internal `run_worker` / `run_advisor` escaping to mint pair tokens** | Agent inside a run calls `/v1/plugins/p2p-webrtc/*` or Door actions. | `assertNotInternalCaller()` (`auth/index.ts:130-133`, enforced at `rest.ts:564` and `server.ts:73`) + Door `PolicyGrant` capability checks (`p2p-webrtc:pair` / `p2p-webrtc:manage` / `compute:manage`, enforcing `assertPluginCapability("p2p-webrtc", ...)` in `packages/core/src/api/door.ts:39-48`) structurally block internal run agents. | None; enforced at Door + plugin router edge. |
 | **Abuse of signaling relay as a free data tunnel / DoS** | Clients attempt to stream arbitrary data or flood rooms on `signal.usethermite.com`. | Hard `4,096 B` max frame size (`1009`), `<= 32` messages per peer handshake, `60 s` RAM TTL, per-IP rate limits (`20`/min), and Ed25519 signature required on `register` (`roomId = sha256(controlPubKey)` prevents room squatting). | Standard public WebSocket DDoS handled at edge proxy / Cloudflare rate limits. |
 | **Phase B credential or routing leak** | Tailscale authkey in `ps aux`; WireGuard hijacking default route or silent `sudo`. | Tailscale uses `--auth-key=file:<path>` (`0600`, never `argv`); WireGuard keys stored `0600`; `AllowedIPs` strictly scoped to Control's `/32` (never `0.0.0.0/0`); explicit `geteuid`/`CAP_NET_ADMIN` check prints `sudo` command instead of escalating silently. | Operator must still protect their own Tailscale account / WireGuard endpoint firewall. |

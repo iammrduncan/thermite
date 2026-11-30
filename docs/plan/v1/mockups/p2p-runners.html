@@ -183,7 +183,7 @@ a { color: inherit; text-decoration: none; }
   align-items: center;
   gap: 5px;
   min-height: 44px;
-  padding: 0 10px;
+  padding: 0 8px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
@@ -215,6 +215,23 @@ a { color: inherit; text-decoration: none; }
   flex-wrap: nowrap;
   max-width: 100%;
   padding: 5px 0;
+}
+.review-state-wrap {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 5px 0;
+}
+.review-state-wrap.visible {
+  display: inline-flex;
+}
+.review-state-lbl {
+  display: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--chrome-quiet);
+  white-space: nowrap;
 }
 .seg-dark {
   display: inline-flex;
@@ -261,7 +278,7 @@ a { color: inherit; text-decoration: none; }
 .chrome-link:hover { background: #262626; border-color: var(--chrome-flame); color: var(--chrome-flame); }
 
 @media (max-width: 1320px) {
-  .review-sub, .review-brand-suffix { display: none; }
+  .review-sub, .review-brand-suffix, .review-state-lbl { display: none; }
   .review-bar { gap: 4px; padding: 0 8px; }
   .review-tab { padding: 0 7px; }
   .chrome-btn { padding: 0 7px; font-size: 11px; }
@@ -978,7 +995,7 @@ a { color: inherit; text-decoration: none; }
 }
 
 /* ==========================================================================
-   View 2: Add Machine Modal & Auto-Probe Waterfall Simulator
+   View 2: Add Machine Modal & Live Status Strip
    ========================================================================== */
 .modal-scrim {
   position: absolute;
@@ -988,30 +1005,34 @@ a { color: inherit; text-decoration: none; }
   display: none;
   align-items: center;
   justify-content: center;
-  padding: 8px 14px;
+  padding: 12px 14px;
 }
 .modal-scrim.open { display: flex; }
 .modal-box {
   width: 100%;
-  max-width: 736px;
-  max-height: 98%;
+  max-width: 756px;
+  max-height: 96%;
   overflow-y: auto;
   background: var(--background);
   border: 1px solid var(--border);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-dialog);
-  padding: 12px 16px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 .modal-box .cmd-box {
-  padding: 7px 10px;
-  line-height: 1.4;
+  padding: 9px 11px;
+  line-height: 1.45;
 }
 .modal-box .callout-strip {
-  padding: 7px 10px;
-  gap: 4px;
+  padding: 9px 12px;
+  gap: 6px;
+}
+.modal-box .callout-strip .status,
+.live-status-strip .status {
+  white-space: normal;
 }
 .viewport-mobile .modal-scrim { padding: 0; align-items: flex-end; }
 .viewport-mobile .modal-box {
@@ -1022,102 +1043,91 @@ a { color: inherit; text-decoration: none; }
   border-right: 0;
   border-bottom: 0;
   padding: 15px 14px;
+  gap: 11px;
 }
 
-.topo-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
-}
-.viewport-mobile .topo-grid { grid-template-columns: 1fr; }
-.topo-btn {
+.autofill-bar {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 6px 9px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--background);
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 100ms ease, background 100ms ease;
-  min-width: 0;
-}
-.topo-btn:hover { background: var(--muted); }
-.topo-btn[aria-pressed="true"] {
-  border-color: var(--flame);
-  background: var(--flame-tint);
-}
-.topo-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--foreground);
-}
-.topo-sub {
-  font-size: 11px;
-  color: var(--quiet);
-  line-height: 1.3;
-}
-
-.probe-list {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--card);
-  overflow: hidden;
-}
-.probe-step {
-  display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 5px 10px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-}
-.probe-step:first-child { border-top: 0; }
-.probe-step-left {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-.probe-step-num {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--quiet);
-  flex-shrink: 0;
-  padding-top: 1px;
-}
-.probe-step-body {
-  min-width: 0;
-  flex: 1;
-}
-.probe-step-detail {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--quiet);
-  margin-top: 1px;
-  overflow-wrap: anywhere;
-}
-.probe-step-res {
-  flex-shrink: 0;
-  text-align: right;
-  font-family: var(--font-mono);
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
   font-size: 11.5px;
 }
-.viewport-mobile .probe-step {
-  flex-direction: column;
-  gap: 4px;
+.autofill-text {
+  min-width: 0;
+  flex: 1 1 260px;
+  color: var(--soft);
+  line-height: 1.45;
 }
-.viewport-mobile .probe-step-res { text-align: left; padding-left: 22px; }
+.autofill-label {
+  font-weight: 600;
+  color: var(--foreground);
+  white-space: nowrap;
+  margin-right: 5px;
+}
+.autofill-values {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--soft);
+}
+.autofill-seg {
+  white-space: nowrap;
+}
+.autofill-sep {
+  margin: 0 3px;
+  color: var(--quiet);
+}
+.autofill-link {
+  color: var(--flame);
+  font-weight: 600;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.autofill-link:hover {
+  color: var(--primary-hover);
+}
+
+.live-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+  font-size: 12.5px;
+}
+.live-status-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+@keyframes dotPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.dot-pulse {
+  animation: dotPulse 1.8s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot-pulse { animation: none; }
+}
 
 .diag-next-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 3px;
+  gap: 5px;
+  margin-top: 2px;
 }
 .diag-next-row {
   display: flex;
@@ -1125,7 +1135,7 @@ a { color: inherit; text-decoration: none; }
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 4px 8px;
+  padding: 5px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--background);
@@ -1136,14 +1146,70 @@ a { color: inherit; text-decoration: none; }
   overflow-wrap: anywhere;
 }
 
-.order-footnote {
-  padding-top: 6px;
+/* Control Addresses & Hostnames rows (Setup > P2P & Pairing) */
+.addr-list {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--card);
+}
+.addr-row {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 10px 12px;
   border-top: 1px solid var(--border);
+  transition: background 90ms ease;
+}
+.addr-row:first-child { border-top: 0; }
+.addr-row.is-off {
+  background: var(--sidebar);
+}
+.addr-row.is-off .addr-title {
+  color: var(--quiet);
+}
+.addr-row.is-off .input {
+  opacity: 0.6;
+  background: var(--sidebar);
+  color: var(--quiet);
+}
+.addr-meta {
+  min-width: 0;
+}
+.addr-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--foreground);
+  line-height: 1.3;
+}
+.addr-hint {
   font-size: 11.5px;
   color: var(--quiet);
-  line-height: 1.4;
+  margin-top: 1px;
 }
-.order-footnote strong { color: var(--soft); }
+.addr-field {
+  min-width: 0;
+}
+.addr-toggle {
+  justify-self: end;
+}
+.addr-toggle .switch-btn {
+  min-width: 68px;
+  justify-content: space-between;
+}
+.viewport-mobile .addr-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 10px;
+  padding: 10px;
+}
+.viewport-mobile .addr-meta { grid-column: 1; grid-row: 1; }
+.viewport-mobile .addr-toggle { grid-column: 2; grid-row: 1; }
+.viewport-mobile .addr-field { grid-column: 1 / -1; grid-row: 2; }
+.card-highlight {
+  border-color: var(--flame);
+  box-shadow: 0 0 0 1px var(--flame);
+}
 
 /* ==========================================================================
    View 3: Setup > P2P & Pairing (setup.section Plugin Slot)
@@ -1270,6 +1336,14 @@ a { color: inherit; text-decoration: none; }
   .review-vp-group { display: none; }
   .review-controls { margin-left: auto; flex-wrap: wrap; }
   .review-screens { order: 3; flex: 1 0 100%; border-top: 1px solid var(--chrome-border); }
+  .review-state-wrap.visible {
+    order: 4;
+    flex: 1 0 100%;
+    border-top: 1px solid var(--chrome-border);
+    padding: 5px 0;
+    justify-content: space-between;
+  }
+  .review-state-wrap.visible .review-state-lbl { display: inline; }
   .review-tab { min-height: 36px; }
   .preview-stage { padding: 8px; }
   .mobile-bar { display: flex; }
@@ -1323,14 +1397,14 @@ a { color: inherit; text-decoration: none; }
   .lbl-short { display: inline; }
   .app-sidebar {
     position: fixed;
-    top: 76px;
+    top: var(--review-bar-h, 76px);
     bottom: 0;
     left: 0;
     z-index: 82;
   }
   .sidebar-scrim {
     position: fixed;
-    top: 76px;
+    top: var(--review-bar-h, 76px);
     right: 0;
     bottom: 0;
     left: 0;
@@ -1342,13 +1416,14 @@ a { color: inherit; text-decoration: none; }
   .machine-row { flex-direction: column; align-items: stretch; gap: 8px; padding: 12px; }
   .machine-row-main { flex: 0 0 auto; }
   .machine-row-right { align-items: flex-start; text-align: left; padding-top: 6px; border-top: 1px solid var(--border); }
-  .topo-grid { grid-template-columns: 1fr; }
-  .probe-step { flex-direction: column; gap: 4px; }
-  .probe-step-res { text-align: left; padding-left: 22px; }
+  .addr-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 10px; padding: 10px; }
+  .addr-meta { grid-column: 1; grid-row: 1; }
+  .addr-toggle { grid-column: 2; grid-row: 1; }
+  .addr-field { grid-column: 1 / -1; grid-row: 2; }
   .col-hide-sm { display: none; }
-  .modal-scrim { position: fixed; top: 76px; right: 0; bottom: 0; left: 0; padding: 0; align-items: flex-end; z-index: 80; }
+  .modal-scrim { position: fixed; top: var(--review-bar-h, 76px); right: 0; bottom: 0; left: 0; padding: 0; align-items: flex-end; z-index: 80; }
   .modal-box { max-width: 100%; max-height: 100%; border-radius: var(--radius-xl) var(--radius-xl) 0 0; padding: 15px 14px; }
-  .drawer-scrim { position: fixed; top: 76px; right: 0; bottom: 0; left: 0; z-index: 78; }
+  .drawer-scrim { position: fixed; top: var(--review-bar-h, 76px); right: 0; bottom: 0; left: 0; z-index: 78; }
   .toast { position: fixed; bottom: 12px; right: 12px; left: 12px; max-width: none; z-index: 110; }
   .input, .select { font-size: 16px; }
 }
@@ -1359,7 +1434,7 @@ a { color: inherit; text-decoration: none; }
 <!-- ======================================================================
      TOP PROTOTYPE REVIEW CHROME (Matches mockups/index.html)
      ====================================================================== -->
-<header class="review-bar" aria-label="P2P Runners mockup review controls">
+<header class="review-bar" id="reviewBar" aria-label="P2P Runners mockup review controls">
   <div class="review-brand">
     <span class="mark" aria-hidden="true">
       <svg viewBox="0 0 64 64" width="24" height="24">
@@ -1386,8 +1461,18 @@ a { color: inherit; text-decoration: none; }
     <button type="button" class="review-tab" role="tab" data-view="setup-p2p" aria-selected="false"><span class="num">3</span><span class="lbl-long">Setup › P2P &amp; Pairing</span><span class="lbl-short">Setup › P2P</span></button>
   </nav>
 
+  <div class="review-state-wrap" id="reviewAddStateWrap" aria-label="Add machine preview state controls">
+    <span class="review-state-lbl">State</span>
+    <div class="seg-dark" role="group" aria-label="Add machine preview state">
+      <button type="button" data-add-state="waiting" aria-pressed="true">Waiting</button>
+      <button type="button" data-add-state="direct" aria-pressed="false">Direct</button>
+      <button type="button" data-add-state="webrtc" aria-pressed="false">WebRTC</button>
+      <button type="button" data-add-state="symnat" aria-pressed="false">SymNAT</button>
+    </div>
+  </div>
+
   <div class="review-controls">
-    <div class="seg-dark" role="group" aria-label="Pool scenario">
+    <div class="seg-dark" id="reviewPoolGroup" role="group" aria-label="Pool scenario">
       <button type="button" data-scenario="dense" aria-pressed="true"><span class="lbl-long">Dense Pool</span><span class="lbl-short">Dense</span></button>
       <button type="button" data-scenario="empty" aria-pressed="false"><span class="lbl-long">Empty Pool</span><span class="lbl-short">Empty</span></button>
     </div>
@@ -1577,99 +1662,34 @@ a { color: inherit; text-decoration: none; }
     { id: 'owner-phone-pwa', name: 'owner-phone-pwa', type: 'Browser', fingerprint: 'ed25519:1e77b3…9a04', lastTransport: 'WebRTC P2P (SAS) · 29 ms', lastSeen: '18m ago' }
   ];
 
-  const TOPOLOGIES = {
-    direct: {
-      id: 'direct',
-      label: 'Topology A: Same LAN / Direct',
-      sub: 'Direct NATS port reachable',
-      steps: [
-        {
-          n: '01',
-          name: 'Direct NATS probe',
-          detail: '203.0.113.10:4222 / wss://control.example/nats',
-          tone: 'good',
-          result: 'PASS · 1.2 ms'
-        },
-        {
-          n: '02',
-          name: 'Tailscale / WireGuard overlay',
-          detail: 'Bypassed — direct NATS already connected',
-          tone: 'idle',
-          result: 'Skipped'
-        },
-        {
-          n: '03',
-          name: 'WebRTC DataChannel P2P',
-          detail: 'Bypassed — avoids WebRTC framing overhead',
-          tone: 'idle',
-          result: 'Skipped'
-        }
-      ],
-      outcomeTone: 'good',
-      outcomeTitle: 'Auto-selected: Direct NATS',
-      outcomeBody: 'Skips WebRTC overhead — honors Runtime Preference (Direct > WireGuard/Tailscale > WebRTC). 0 B sent via signaling.'
+  const DEFAULT_CONTROL_ADDRESSES = {
+    lan: {
+      label: 'Local network (LAN)',
+      hint: 'auto-detected',
+      enabled: true,
+      value: 'http://203.0.113.10:8800',
+      placeholder: 'http://203.0.113.10:8800'
     },
-    nat: {
-      id: 'nat',
-      label: 'Topology B: Home / Cloud NAT',
-      sub: 'No inbound ports or VPN',
-      steps: [
-        {
-          n: '01',
-          name: 'Direct NATS probe',
-          detail: '203.0.113.10:4222 / wss://control.example/nats',
-          tone: 'idle',
-          result: 'Timeout · 1.5s'
-        },
-        {
-          n: '02',
-          name: 'Tailscale / WireGuard overlay',
-          detail: 'Inspecting tailscale status & wg interfaces',
-          tone: 'idle',
-          result: 'Not detected'
-        },
-        {
-          n: '03',
-          name: 'Stateless Signaling + Direct ICE',
-          detail: '1.8 KB SDP/ICE exchange -> UDP hole-punch -> DTLS + Noise_IK',
-          tone: 'good',
-          result: 'Connected · 19 ms'
-        }
-      ],
-      outcomeTone: 'good',
-      outcomeTitle: 'Auto-selected: WebRTC DataChannel P2P',
-      outcomeBody: 'Direct P2P UDP/DTLS connected (19 ms). Signaling socket closed immediately after handshake; 0 B user data relayed.'
+    public: {
+      label: 'Public / Reverse Proxy URL',
+      hint: 'optional',
+      enabled: true,
+      value: 'https://control.example',
+      placeholder: 'https://control.example'
     },
-    symnat: {
-      id: 'symnat',
-      label: 'Topology C: Strict Symmetric NAT',
-      sub: 'Direct UDP blocked (error state)',
-      steps: [
-        {
-          n: '01',
-          name: 'Direct NATS probe',
-          detail: '203.0.113.10:4222 / wss://control.example/nats',
-          tone: 'idle',
-          result: 'Timeout · 1.5s'
-        },
-        {
-          n: '02',
-          name: 'Tailscale / WireGuard overlay',
-          detail: 'No active overlay interface found',
-          tone: 'idle',
-          result: 'None'
-        },
-        {
-          n: '03',
-          name: 'WebRTC ICE negotiation',
-          detail: 'Symmetric NAT — direct UDP blocked on both peers',
-          tone: 'wrong',
-          result: 'Blocked'
-        }
-      ],
-      outcomeTone: 'wrong',
-      outcomeTitle: 'Direct UDP blocked — Zero Cloud Data Relay',
-      outcomeBody: 'Thermite never relays your code or traffic through our servers. Pick one of the private paths below:'
+    overlay: {
+      label: 'Tailscale / WireGuard',
+      hint: 'tailnet / thermite0',
+      enabled: true,
+      value: 'http://control-wg.example:8800',
+      placeholder: 'http://control-wg.example:8800'
+    },
+    localhost: {
+      label: 'Localhost (same machine)',
+      hint: 'loopback',
+      enabled: false,
+      value: 'http://127.0.0.1:8800',
+      placeholder: 'http://127.0.0.1:8800'
     }
   };
 
@@ -1689,17 +1709,22 @@ a { color: inherit; text-decoration: none; }
     // Add Machine Dialog state
     modalOpen: false,
     addMode: 'easy', // 'easy' | 'advanced'
+    addPreviewState: 'waiting', // 'waiting' | 'direct' | 'webrtc' | 'symnat'
     advSubMode: 'direct', // 'direct' | 'tailscale' | 'wireguard'
-    directEndpointMode: 'tls', // 'tls' | 'wss'
+    directEndpointMode: 'tls', // 'tls' | 'wss' | 'localhost'
     tsUseAuthKeyFile: false,
     tsUserspace: false,
     pairTokenVersion: 1,
     pairTokenMasked: false,
     pairSecondsLeft: 14 * 60 + 52, // 14:52
-    probeTopology: 'nat', // 'direct' | 'nat' | 'symnat'
 
     // Setup > P2P & Pairing state
-    setupTab: 'p2p', // 'providers' | 'policy' | 'plugins' | 'p2p'
+    setupTab: 'p2p', // 'providers' | 'git' | 'policy' | 'plugins' | 'system' | 'p2p'
+    controlAddresses: Object.fromEntries(
+      Object.entries(DEFAULT_CONTROL_ADDRESSES).map(([k, v]) => [k, { ...v }])
+    ),
+    interfacesDetected: false,
+    highlightAddresses: false,
     signalingMode: 'default', // 'default' | 'self-hosted'
     customSignalingUrl: 'wss://signal.your-domain.example',
     selfHostedTurnEnabled: false,
@@ -1710,8 +1735,59 @@ a { color: inherit; text-decoration: none; }
   };
 
   /* ========================================================================
-     Helpers: Pairing Command, Countdown, Copy, Toast
+     Helpers: Control Address Auto-Fill, Pairing Command, Countdown, Copy, Toast
      ======================================================================== */
+  function stripScheme(url) {
+    return String(url || '').trim().replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/\/+$/, '');
+  }
+
+  function extractHost(url, fallback = '203.0.113.10') {
+    const cleaned = stripScheme(url);
+    if (!cleaned) return fallback;
+    const hostPort = cleaned.split('/')[0];
+    return hostPort.split(':')[0] || fallback;
+  }
+
+  function buildAutoFilledSummaryItems() {
+    const addrs = state.controlAddresses;
+    const items = [];
+    if (addrs.lan.enabled && addrs.lan.value.trim()) {
+      items.push(`LAN (${stripScheme(addrs.lan.value)})`);
+    }
+    if (addrs.public.enabled && addrs.public.value.trim()) {
+      items.push(`Public (${stripScheme(addrs.public.value)})`);
+    }
+    if (addrs.overlay.enabled && addrs.overlay.value.trim()) {
+      const overlayHost = stripScheme(addrs.overlay.value);
+      items.push(
+        overlayHost === stripScheme(DEFAULT_CONTROL_ADDRESSES.overlay.value)
+          ? 'Tailscale/WG'
+          : `Tailscale/WG (${overlayHost})`
+      );
+    }
+    if (addrs.localhost.enabled && addrs.localhost.value.trim()) {
+      items.push(`Localhost (${stripScheme(addrs.localhost.value)})`);
+    }
+    const sigLabel = state.signalingMode === 'self-hosted' && state.customSignalingUrl.trim()
+      ? `WebRTC P2P (${stripScheme(state.customSignalingUrl)})`
+      : 'WebRTC P2P';
+    items.push(sigLabel);
+    return items;
+  }
+
+  function buildAutoFilledSummary() {
+    return buildAutoFilledSummaryItems().join(' · ');
+  }
+
+  function buildAutoFilledSummaryHtml() {
+    return buildAutoFilledSummaryItems()
+      .map(item => `<span class="autofill-seg">${esc(item)}</span>`)
+      .join(' <span class="autofill-sep">·</span> ');
+  }
+
+  function countEnabledControlAddresses() {
+    return Object.values(state.controlAddresses).filter(a => a.enabled && a.value.trim()).length;
+  }
   function currentPairPlaceholder() {
     return state.pairTokenVersion === 1
       ? 'thm_pair_v1_<sample_placeholder>'
@@ -2014,23 +2090,84 @@ a { color: inherit; text-decoration: none; }
   }
 
   /* ========================================================================
-     VIEW 2: Add Machine Dialog (Easy Default vs Advanced + Auto-Probe)
+     VIEW 2: Add Machine Dialog (Easy Default vs Advanced)
      ======================================================================== */
+  function renderAddMachineStatusStrip(pairToken) {
+    if (state.addPreviewState === 'direct') {
+      return `
+        <div class="callout-strip" id="addMachineStatusStrip" role="status" aria-live="polite">
+          <div class="live-status-main">
+            ${statusHtml('good', 'Connected: gpu-box-2 via Direct NATS')}
+            <span class="mono text-quiet" style="font-size:11.5px;">(1.2 ms · TLS :4222 · 0 B via signaling)</span>
+          </div>
+        </div>`;
+    }
+    if (state.addPreviewState === 'webrtc') {
+      return `
+        <div class="callout-strip" id="addMachineStatusStrip" role="status" aria-live="polite">
+          <div class="live-status-main">
+            ${statusHtml('good', 'Connected: mac-mini-home via WebRTC P2P')}
+            <span class="mono text-quiet" style="font-size:11.5px;">(19 ms · DTLS + Noise · 0 B user data via signaling)</span>
+          </div>
+        </div>`;
+    }
+    if (state.addPreviewState === 'symnat') {
+      return `
+        <div class="callout-strip tone-wrong" id="addMachineStatusStrip" style="flex-direction:column;align-items:stretch;gap:6px;" role="alert">
+          <div class="live-status-main">
+            ${statusHtml('wrong', 'Direct UDP blocked')}
+            <span style="color:var(--foreground);font-size:12px;">— Thermite never relays your code or traffic through our servers</span>
+          </div>
+          <div class="diag-next-list">
+            <div class="diag-next-row">
+              <span><strong>(a)</strong> <code>thermite join --via tailscale --pair ${esc(pairToken)}</code></span>
+              <button type="button" class="btn btn-xs" data-copy-literal="${esc(`thermite join --via tailscale --pair ${pairToken}`)}">Copy</button>
+            </div>
+            <div class="diag-next-row">
+              <span><strong>(b)</strong> <code>thermite join --via wireguard --pair ${esc(pairToken)}</code></span>
+              <button type="button" class="btn btn-xs" data-copy-literal="${esc(`thermite join --via wireguard --pair ${pairToken}`)}">Copy</button>
+            </div>
+            <div class="diag-next-row">
+              <span><strong>(c)</strong> Configure self-hosted TURN / WSS URL</span>
+              <button type="button" class="btn btn-xs" id="jumpSetupTurnBtn">Open Setup › P2P</button>
+            </div>
+          </div>
+        </div>`;
+    }
+    return `
+      <div class="live-status-strip" id="addMachineStatusStrip" role="status" aria-live="polite">
+        <div class="live-status-main">
+          <span class="status status-working">
+            <span class="dot dot-working dot-pulse"></span>
+            <span>Waiting for machine to connect…</span>
+          </span>
+          <span class="text-quiet" style="font-size:12px;">· auto-negotiation runs on the runner</span>
+        </div>
+      </div>`;
+  }
+
   function renderEasyModalBody() {
     const pairToken = currentPairPlaceholder();
     const rawCmd = `thermite join --pair ${pairToken}`;
     const shownCmd = state.pairTokenMasked
       ? 'thermite join --pair thm_pair_v1_••••••••••••'
       : rawCmd;
-    const topo = TOPOLOGIES[state.probeTopology] || TOPOLOGIES.nat;
+    const summaryHtml = buildAutoFilledSummaryHtml();
 
     return `
       <p class="text-soft" style="margin:0;font-size:12.5px;">
-        Works behind NAT with zero ports or VPN. Auto-picks Direct NATS if reachable, else direct P2P WebRTC DataChannel. <strong>Zero user data ever touches Thermite's servers.</strong>
+        Paste this command on any Linux or macOS machine. It tries your configured Control addresses first, then falls back to direct P2P WebRTC — <strong>zero user data touches Thermite's servers.</strong>
       </p>
 
+      <div class="autofill-bar" id="easyAutofillSummary" aria-label="Auto-filled Control addresses from Setup">
+        <div class="autofill-text">
+          <span class="autofill-label">Auto-filled from Setup:</span> <span class="autofill-values">${summaryHtml}</span>
+        </div>
+        <button type="button" class="text-action autofill-link" data-edit-hostnames>Edit hostnames &rarr;</button>
+      </div>
+
       <div>
-        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:5px;">
           <span class="field-label" style="margin:0;">One-time pairing command</span>
           <span class="mono tabular text-quiet" style="font-size:11.5px;">
             One-time · expires in <strong id="pairCountdown" style="color:var(--foreground);">${fmtCountdown(state.pairSecondsLeft)}</strong> · never shown again
@@ -2039,8 +2176,8 @@ a { color: inherit; text-decoration: none; }
 
         <div class="cmd-box" id="easyPairCmdBox">${esc(shownCmd)}</div>
 
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;">
-          <span class="text-quiet" style="font-size:12px;">Not stored — copy once · Ed25519 NKey stays on runner</span>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <span class="text-quiet" style="font-size:11.5px;">Not stored — copy once · encodes configured addresses, key &amp; token</span>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <button type="button" class="btn btn-xs" id="togglePairMaskBtn" aria-label="${state.pairTokenMasked ? 'Show command token' : 'Mask command token'}">
               ${ico(state.pairTokenMasked ? 'eye' : 'eyeOff', 'icon icon-sm')}
@@ -2056,98 +2193,60 @@ a { color: inherit; text-decoration: none; }
         </div>
       </div>
 
-      <!-- Interactive Auto-Probe Simulator -->
-      <div style="border-top:1px solid var(--border);padding-top:9px;display:flex;flex-direction:column;gap:8px;">
-        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <strong style="font-size:13px;">Interactive auto-probe simulator</strong>
-          <span class="text-quiet" style="font-size:12px;">Click a network topology to inspect CLI auto-negotiation</span>
-        </div>
-
-        <div class="topo-grid" role="group" aria-label="Network topology scenarios">
-          ${Object.values(TOPOLOGIES).map(t => `
-            <button type="button" class="topo-btn" data-topo="${t.id}" aria-pressed="${state.probeTopology === t.id}">
-              <span class="topo-title">${esc(t.label)}</span>
-              <span class="topo-sub">${esc(t.sub)}</span>
-            </button>
-          `).join('')}
-        </div>
-
-        <div class="probe-list" aria-label="Auto-probe waterfall steps">
-          ${topo.steps.map(st => `
-            <div class="probe-step">
-              <div class="probe-step-left">
-                <span class="probe-step-num">${st.n}</span>
-                <div class="probe-step-body">
-                  <div style="font-weight:600;color:var(--foreground);">${esc(st.name)}</div>
-                  <div class="probe-step-detail">${esc(st.detail)}</div>
-                </div>
-              </div>
-              <div class="probe-step-res">${statusHtml(st.tone, st.result)}</div>
-            </div>
-          `).join('')}
-        </div>
-
-        ${topo.id === 'symnat' ? `
-          <div class="callout-strip tone-wrong" style="flex-direction:column;align-items:stretch;" role="alert">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              ${statusHtml('wrong', topo.outcomeTitle)}
-            </div>
-            <div style="color:var(--foreground);font-size:12px;">
-              <strong>Thermite never relays your code or traffic through our servers.</strong> Choose one of these private transport paths instead:
-            </div>
-            <div class="diag-next-list">
-              <div class="diag-next-row">
-                <span><strong>(a)</strong> <code>thermite join --via tailscale --pair ${esc(pairToken)}</code></span>
-                <button type="button" class="btn btn-xs" data-copy-literal="${esc(`thermite join --via tailscale --pair ${pairToken}`)}">Copy</button>
-              </div>
-              <div class="diag-next-row">
-                <span><strong>(b)</strong> <code>thermite join --via wireguard --pair ${esc(pairToken)}</code></span>
-                <button type="button" class="btn btn-xs" data-copy-literal="${esc(`thermite join --via wireguard --pair ${pairToken}`)}">Copy</button>
-              </div>
-              <div class="diag-next-row">
-                <span><strong>(c)</strong> Configure self-hosted TURN / WSS URL</span>
-                <button type="button" class="btn btn-xs" id="jumpSetupTurnBtn">Open Setup › P2P</button>
-              </div>
-            </div>
-          </div>
-        ` : `
-          <div class="callout-strip" style="flex-direction:column;align-items:flex-start;gap:4px;">
-            ${statusHtml('good', topo.outcomeTitle)}
-            <div class="text-soft" style="font-size:12px;">${esc(topo.outcomeBody)}</div>
-          </div>
-        `}
-      </div>
-
-      <div class="order-footnote">
-        <strong>Easiness default:</strong> <span class="mono">WebRTC P2P → Direct → WireGuard/Tailscale</span>
-        <span style="margin:0 6px;">·</span>
-        <strong>Auto-selected priority:</strong> <span class="mono">Direct NATS → WireGuard/Tailscale → WebRTC P2P</span>
-      </div>`;
+      ${renderAddMachineStatusStrip(pairToken)}`;
   }
 
   function renderAdvancedModalBody() {
+    const addrs = state.controlAddresses;
+    const lanUrl = addrs.lan.value.trim() || DEFAULT_CONTROL_ADDRESSES.lan.value;
+    const publicUrl = addrs.public.value.trim() || DEFAULT_CONTROL_ADDRESSES.public.value;
+    const overlayUrl = addrs.overlay.value.trim() || DEFAULT_CONTROL_ADDRESSES.overlay.value;
+    const localhostUrl = addrs.localhost.value.trim() || DEFAULT_CONTROL_ADDRESSES.localhost.value;
+    const publicHost = stripScheme(publicUrl);
+
     let subBody = '';
     if (state.advSubMode === 'direct') {
-      const cmd = state.directEndpointMode === 'tls'
-        ? `thermite join http://203.0.113.10:8800 --token ${currentDirectTokenPlaceholder()}`
-        : `thermite join https://control.example --token ${currentDirectTokenPlaceholder()} --prefer-ws`;
+      const selectedAddr = state.directEndpointMode === 'wss'
+        ? { label: 'Public / Reverse Proxy', url: publicUrl, enabled: addrs.public.enabled }
+        : state.directEndpointMode === 'localhost'
+          ? { label: 'Localhost', url: localhostUrl, enabled: addrs.localhost.enabled }
+          : { label: 'Local network (LAN)', url: lanUrl, enabled: addrs.lan.enabled };
+      const cmd = state.directEndpointMode === 'wss'
+        ? `thermite join ${publicUrl} --token ${currentDirectTokenPlaceholder()} --prefer-ws`
+        : state.directEndpointMode === 'localhost'
+          ? `thermite join ${localhostUrl} --token ${currentDirectTokenPlaceholder()}`
+          : `thermite join ${lanUrl} --token ${currentDirectTokenPlaceholder()}`;
+      const hint = state.directEndpointMode === 'wss'
+        ? `Proxies NATS over <span class="mono">wss://${esc(publicHost)}/nats</span> via <span class="mono">--prefer-ws</span> (or <span class="mono">THERMITE_NATS_PREFER_WS=1</span>) through your reverse proxy.`
+        : state.directEndpointMode === 'localhost'
+          ? `Same-machine runner connects directly to <span class="mono">${esc(localhostUrl)}</span> over loopback with zero network hop.`
+          : `Runner fetches <span class="mono">/v1/health</span> from <span class="mono">${esc(lanUrl)}</span> and connects directly over NATS TLS <span class="mono">:4222</span> (zero WebRTC overhead).`;
+
       subBody = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <span class="field-label" style="margin:0;">Direct NATS path</span>
           <div class="seg" role="group" aria-label="Direct endpoint protocol">
-            <button type="button" data-direct-proto="tls" aria-pressed="${state.directEndpointMode === 'tls'}">Direct TLS (:4222)</button>
-            <button type="button" data-direct-proto="wss" aria-pressed="${state.directEndpointMode === 'wss'}">WSS (wss://control.example/nats)</button>
+            <button type="button" data-direct-proto="tls" aria-pressed="${state.directEndpointMode === 'tls'}">LAN · TLS (:4222)</button>
+            <button type="button" data-direct-proto="wss" aria-pressed="${state.directEndpointMode === 'wss'}">Public · WSS</button>
+            <button type="button" data-direct-proto="localhost" aria-pressed="${state.directEndpointMode === 'localhost'}">Localhost</button>
           </div>
         </div>
+
+        <div class="autofill-bar" aria-label="Auto-filled Direct address from Setup">
+          <div class="autofill-text">
+            <span class="autofill-label">Auto-filled from Setup:</span>
+            <span class="autofill-values">${esc(selectedAddr.label)} (${esc(selectedAddr.url)})${selectedAddr.enabled ? '' : ' · off in Easy tokens'}</span>
+          </div>
+          <button type="button" class="text-action autofill-link" data-edit-hostnames>Edit hostnames &rarr;</button>
+        </div>
+
         <div>
           <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px;gap:8px;flex-wrap:wrap;">
             <span class="field-label" style="margin:0;">Classic join command</span>
             <span class="mono tabular text-quiet" style="font-size:11.5px;">One-time · expires in <strong id="pairCountdown" style="color:var(--foreground);">${fmtCountdown(state.pairSecondsLeft)}</strong> · Not stored</span>
           </div>
-          <div class="cmd-box">${esc(cmd)}</div>
-          <div class="field-hint">${state.directEndpointMode === 'tls'
-            ? 'Runner fetches <span class="mono">/v1/health</span> from Control and auto-connects directly over NATS TLS <span class="mono">:4222</span> (zero WebRTC overhead).'
-            : 'Proxies NATS over <span class="mono">wss://control.example/nats</span> via <span class="mono">--prefer-ws</span> (or <span class="mono">THERMITE_NATS_PREFER_WS=1</span>) through your reverse proxy.'}</div>
+          <div class="cmd-box" id="advDirectCmdBox">${esc(cmd)}</div>
+          <div class="field-hint">${hint}</div>
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn btn-sm" id="regenPairBtn">${ico('refresh', 'icon icon-sm')} New token</button>
@@ -2161,6 +2260,13 @@ a { color: inherit; text-decoration: none; }
         <p class="text-soft" style="margin:0;font-size:12.5px;">
           Auto-inspects <span class="mono">tailscale status --json</span> to resolve peer reachability over your tailnet. Supports headless <span class="mono">--tailscale-auth-key-file</span> for unattended VMs.
         </p>
+        <div class="autofill-bar" aria-label="Auto-filled Tailscale address from Setup">
+          <div class="autofill-text">
+            <span class="autofill-label">Overlay from Setup:</span>
+            <span class="autofill-values">${esc(overlayUrl)}${addrs.overlay.enabled ? '' : ' · off in Easy tokens'}</span>
+          </div>
+          <button type="button" class="text-action autofill-link" data-edit-hostnames>Edit hostnames &rarr;</button>
+        </div>
         <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--soft);">
           <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
             <input type="checkbox" id="tsAuthKeyChk" ${state.tsUseAuthKeyFile ? 'checked' : ''} /> Headless <span class="mono">--tailscale-auth-key-file</span>
@@ -2189,13 +2295,14 @@ a { color: inherit; text-decoration: none; }
           <button type="button" class="btn btn-main btn-sm" data-copy-literal="${esc(cmd)}">${ico('copy', 'icon icon-sm')} Copy command</button>
         </div>`;
     } else {
+      const wgEndpointHost = extractHost(addrs.lan.value || addrs.public.value, '203.0.113.10');
       const wgConf = `[Interface]
 PrivateKey = <RUN: umask 077 && wg genkey>
 Address = 198.51.100.2/32
 
 [Peer]
 PublicKey = <CONTROL_WG_PUBLIC_KEY>
-Endpoint = 203.0.113.10:51820
+Endpoint = ${wgEndpointHost}:51820
 AllowedIPs = 198.51.100.1/32
 PersistentKeepalive = 25`;
       subBody = `
@@ -2275,10 +2382,20 @@ PersistentKeepalive = 25`;
         renderAddMachineModal();
       };
     });
-    document.querySelectorAll('[data-topo]').forEach(btn => {
+    document.querySelectorAll('[data-edit-hostnames]').forEach(btn => {
       btn.onclick = () => {
-        state.probeTopology = btn.dataset.topo;
-        renderAddMachineModal();
+        state.modalOpen = false;
+        state.view = 'setup-p2p';
+        state.setupTab = 'p2p';
+        state.highlightAddresses = true;
+        render();
+        const card = document.getElementById('controlAddressesCard');
+        if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        setTimeout(() => {
+          state.highlightAddresses = false;
+          const c = document.getElementById('controlAddressesCard');
+          if (c) c.classList.remove('card-highlight');
+        }, 1800);
       };
     });
 
@@ -2350,6 +2467,63 @@ PersistentKeepalive = 25`;
           </div>
           <span class="mono text-good" style="font-size:12px;font-weight:600;flex-shrink:0;">0 B user data relayed</span>
         </div>
+
+        <!-- Control Addresses & Hostnames (Auto-filled into Easy & Direct pairing commands) -->
+        <section id="controlAddressesCard" class="card card-pad ${state.highlightAddresses ? 'card-highlight' : ''}" style="display:flex;flex-direction:column;gap:12px;" aria-label="Control addresses and hostnames">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div style="flex:1 1 280px;min-width:0;">
+              <strong style="font-size:13.5px;">Control Addresses &amp; Hostnames</strong>
+              <div class="text-quiet" style="font-size:12px;margin-top:2px;">
+                Baked automatically into every Easy pairing token so runners auto-negotiate the fastest private path.
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm" id="detectIfacesBtn" style="flex-shrink:0;">
+              ${ico('refresh', 'icon icon-sm')} Detect local interfaces
+            </button>
+          </div>
+
+          <div class="addr-list">
+            ${Object.entries(state.controlAddresses).map(([key, addr]) => `
+              <div class="addr-row ${addr.enabled ? '' : 'is-off'}" data-addr-row="${key}">
+                <div class="addr-meta">
+                  <div class="addr-title">${esc(addr.label)}</div>
+                  <div class="addr-hint">${key === 'overlay' ? 'tailnet / <span class="mono">thermite0</span>' : esc(addr.hint)}</div>
+                </div>
+                <div class="addr-field">
+                  <input
+                    type="text"
+                    class="input mono"
+                    data-addr-input="${key}"
+                    value="${esc(addr.value)}"
+                    placeholder="${esc(addr.placeholder)}"
+                    aria-label="${esc(addr.label)}"
+                  />
+                </div>
+                <div class="addr-toggle">
+                  <button
+                    type="button"
+                    class="switch-btn"
+                    role="switch"
+                    aria-checked="${addr.enabled}"
+                    aria-label="Toggle ${esc(addr.label)}"
+                    data-addr-toggle="${key}"
+                  >
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                    <span>${addr.enabled ? 'On' : 'Off'}</span>
+                  </button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div class="text-quiet" style="font-size:12px;min-width:0;flex:1 1 260px;">
+              <span>Baked into Easy tokens: </span>
+              <span class="mono text-soft" id="setupBakedPreview">${esc(buildAutoFilledSummary())}</span>
+            </div>
+            <button type="button" class="btn btn-main btn-sm" id="saveAddressesBtn" style="flex-shrink:0;">Save addresses</button>
+          </div>
+        </section>
 
         <!-- Signaling Endpoint & Optional Self-Hosted TURN -->
         <section class="card card-pad" style="display:flex;flex-direction:column;gap:14px;" aria-label="Signaling endpoint settings">
@@ -2509,7 +2683,15 @@ PersistentKeepalive = 25`;
   /* ========================================================================
      Master Render & Event Wiring
      ======================================================================== */
+  function syncReviewBarHeight() {
+    const bar = document.getElementById('reviewBar');
+    if (bar) {
+      document.documentElement.style.setProperty('--review-bar-h', `${Math.ceil(bar.getBoundingClientRect().height)}px`);
+    }
+  }
+
   function syncReviewBar() {
+    const onAddMachine = state.view === 'add-machine' || state.modalOpen;
     document.querySelectorAll('.review-tab').forEach(btn => {
       const isSelected = btn.dataset.view === state.view;
       btn.setAttribute('aria-selected', String(isSelected));
@@ -2520,6 +2702,14 @@ PersistentKeepalive = 25`;
     document.querySelectorAll('[data-vp]').forEach(btn => {
       btn.setAttribute('aria-pressed', String(btn.dataset.vp === state.viewport));
     });
+    document.querySelectorAll('[data-add-state]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.addState === state.addPreviewState));
+    });
+    const addStateWrap = document.getElementById('reviewAddStateWrap');
+    if (addStateWrap) addStateWrap.classList.toggle('visible', onAddMachine);
+    const poolGroup = document.getElementById('reviewPoolGroup');
+    if (poolGroup) poolGroup.style.display = onAddMachine ? 'none' : '';
+    syncReviewBarHeight();
   }
 
   function render() {
@@ -2536,6 +2726,7 @@ PersistentKeepalive = 25`;
     }
     bindAppEvents();
     renderAddMachineModal();
+    requestAnimationFrame(syncReviewBarHeight);
   }
 
   function bindAppEvents() {
@@ -2598,11 +2789,54 @@ PersistentKeepalive = 25`;
         render();
       };
     }
+    const detectIfacesBtn = document.getElementById('detectIfacesBtn');
+    if (detectIfacesBtn) {
+      detectIfacesBtn.onclick = () => {
+        state.controlAddresses.lan.value = DEFAULT_CONTROL_ADDRESSES.lan.value;
+        state.controlAddresses.lan.enabled = true;
+        state.controlAddresses.overlay.value = DEFAULT_CONTROL_ADDRESSES.overlay.value;
+        state.controlAddresses.overlay.enabled = true;
+        state.controlAddresses.localhost.value = DEFAULT_CONTROL_ADDRESSES.localhost.value;
+        state.interfacesDetected = true;
+        render();
+        showToast('Detected local interfaces: LAN (203.0.113.10:8800), Tailscale/WG (control-wg.example:8800), Localhost (127.0.0.1:8800)');
+      };
+    }
+    document.querySelectorAll('[data-addr-toggle]').forEach(btn => {
+      btn.onclick = () => {
+        const key = btn.dataset.addrToggle;
+        if (!state.controlAddresses[key]) return;
+        state.controlAddresses[key].enabled = !state.controlAddresses[key].enabled;
+        render();
+      };
+    });
+    document.querySelectorAll('[data-addr-input]').forEach(input => {
+      input.oninput = (e) => {
+        const key = input.dataset.addrInput;
+        if (!state.controlAddresses[key]) return;
+        state.controlAddresses[key].value = e.target.value;
+        const preview = document.getElementById('setupBakedPreview');
+        if (preview) preview.textContent = buildAutoFilledSummary();
+      };
+    });
+    const saveAddressesBtn = document.getElementById('saveAddressesBtn');
+    if (saveAddressesBtn) {
+      saveAddressesBtn.onclick = () => {
+        const n = countEnabledControlAddresses();
+        showToast(`Saved Control addresses (${n} active ${n === 1 ? 'path' : 'paths'} baked into Easy pairing tokens)`);
+      };
+    }
     document.querySelectorAll('[data-sig-mode]').forEach(btn => {
       btn.onclick = () => { state.signalingMode = btn.dataset.sigMode; state.signalingTested = false; render(); };
     });
     const customSig = document.getElementById('customSigInput');
-    if (customSig) customSig.oninput = (e) => { state.customSignalingUrl = e.target.value; };
+    if (customSig) {
+      customSig.oninput = (e) => {
+        state.customSignalingUrl = e.target.value;
+        const preview = document.getElementById('setupBakedPreview');
+        if (preview) preview.textContent = buildAutoFilledSummary();
+      };
+    }
     const turnToggle = document.getElementById('turnToggleBtn');
     if (turnToggle) turnToggle.onclick = () => { state.selfHostedTurnEnabled = !state.selfHostedTurnEnabled; render(); };
     const customTurn = document.getElementById('customTurnInput');
@@ -2656,6 +2890,17 @@ PersistentKeepalive = 25`;
     });
   });
 
+  document.querySelectorAll('[data-add-state]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.addPreviewState = btn.dataset.addState;
+      state.view = 'add-machine';
+      state.modalOpen = true;
+      state.addMode = 'easy';
+      closeMachineDrawer();
+      render();
+    });
+  });
+
   document.querySelectorAll('[data-scenario]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.scenario = btn.dataset.scenario;
@@ -2677,6 +2922,8 @@ PersistentKeepalive = 25`;
       render();
     });
   });
+
+  window.addEventListener('resize', syncReviewBarHeight);
 
   function setTheme(next) {
     state.theme = next;
