@@ -16,7 +16,13 @@ type TelFn = () => Promise<readonly M.DeviceTelemetry[]>;
 export type RunnerDevicePlugin = P.DevicePlugin & { telemetry?: TelFn };
 type WP = { passed: boolean; proofDigest: string; detail: string; report: P.WallSelfTestReport };
 export type WallCheckProof = R<WP>;
-type W1 = { machineId: string; bus: N.RunnerBus; wall?: P.WallPlugin; workRoot: string };
+type W1 = {
+  machineId: string;
+  controlUrl?: string;
+  bus: N.RunnerBus;
+  wall?: P.WallPlugin;
+  workRoot: string;
+};
 type W2 = { devicePlugins?: readonly RunnerDevicePlugin[]; dedupStatePath?: string };
 type W3 = { selfTestTargets?: P.WallSelfTestTargets; heartbeatIntervalMs?: number };
 type W4 = { pollTimeoutMs?: number; now?: () => number; onError?: (e: unknown, c: string) => void };
@@ -32,6 +38,46 @@ export type RunnerWorker = {
 
 type StreamExec = (argv: string[], opts?: ContainerExecOptions) => Promise<P.ZoneExecResult>;
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+const normalizeHost = (h: string): string =>
+  h
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+const isWildcardHost = (h: string): boolean => h === "0.0.0.0" || h === "::";
+const isLoopbackHost = (h: string): boolean =>
+  h === "127.0.0.1" ||
+  h.startsWith("127.") ||
+  h === "localhost" ||
+  h.endsWith(".localhost") ||
+  h === "::1";
+const isSingleLabelHost = (h: string): boolean =>
+  h.length > 0 && !h.includes(".") && !h.includes(":");
+
+export function resolveJobRepoUrl(repoUrl: string, controlUrl?: string): string {
+  const trimmedCtrl = controlUrl?.trim();
+  if (!trimmedCtrl) return repoUrl;
+  const repo = URL.parse(repoUrl.trim());
+  const ctrl = URL.parse(trimmedCtrl);
+  if (
+    !repo ||
+    !ctrl ||
+    (repo.protocol !== "http:" && repo.protocol !== "https:") ||
+    (ctrl.protocol !== "http:" && ctrl.protocol !== "https:")
+  ) {
+    return repoUrl;
+  }
+  if (!repo.pathname.startsWith("/git/")) return repoUrl;
+  const repoHost = normalizeHost(repo.hostname);
+  const ctrlHost = normalizeHost(ctrl.hostname);
+  const isInternalRepoHost =
+    isWildcardHost(repoHost) || isLoopbackHost(repoHost) || isSingleLabelHost(repoHost);
+  if (!isInternalRepoHost || isWildcardHost(ctrlHost)) return repoUrl;
+
+  const ctrlBase = ctrl.pathname.replace(/\/+$/, "");
+  if (repo.origin === ctrl.origin && !ctrlBase) return repoUrl;
+  return `${ctrl.origin}${ctrlBase}${repo.pathname}${repo.search}`;
+}
 
 export async function runActiveWallSelfTest(
   wall: P.WallPlugin,
@@ -164,7 +210,14 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       await mkdir(scratchDir, { recursive: true });
       let sha = commitRef;
       if (repoUrl && commitRef && jobToken) {
-        const f = { repoUrl, commitRef, jobToken, targetDir: workspaceDir, signal: ac.signal };
+        const resolvedRepoUrl = resolveJobRepoUrl(repoUrl, opts.controlUrl);
+        const f = {
+          repoUrl: resolvedRepoUrl,
+          commitRef,
+          jobToken,
+          targetDir: workspaceDir,
+          signal: ac.signal,
+        };
         sha = (await fetchCommitFromControl(f)).commitSha;
       }
       alloc = await allocDevices(job.deviceIds, jobId);

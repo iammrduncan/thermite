@@ -8,7 +8,7 @@ services:
       dockerfile: deploy/Dockerfile
     user: "${THERMITE_UID:-1000}:${THERMITE_GID:-1000}"
     ports:
-      - "127.0.0.1:${THERMITE_PORT:-8800}:8800"
+      - "${THERMITE_CONTROL_BIND:-127.0.0.1}:${THERMITE_PORT:-8800}:8800"
     environment:
       THERMITE_DATABASE_URL: postgres://thermite:${THERMITE_PG_PASSWORD:?required}@db:5432/thermite
       THERMITE_NATS_URL: nats://nats:4222
@@ -19,6 +19,7 @@ services:
       THERMITE_DATA_DIR: /var/lib/thermite/data
       THERMITE_HOST: 0.0.0.0
       THERMITE_PORT: "8800"
+      THERMITE_PUBLIC_URL: ${THERMITE_PUBLIC_URL:-}
       THERMITE_NO_AUTH_LOOPBACK: ${THERMITE_NO_AUTH_LOOPBACK:-0}
     volumes:
       - /etc/thermite/secret.key:/etc/thermite/secret.key:ro

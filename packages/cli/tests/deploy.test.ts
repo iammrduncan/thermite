@@ -166,7 +166,10 @@ test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback bind
     controlBlock,
     /image:\s*\$\{THERMITE_IMAGE:-ghcr\.io\/iammrduncan\/thermite:v1\.0\.0\}/,
   );
-  assert.match(controlBlock, /"127\.0\.0\.1:\$\{THERMITE_PORT:-8800\}:8800"/);
+  assert.match(
+    controlBlock,
+    /"\$\{THERMITE_CONTROL_BIND:-127\.0\.0\.1\}:\$\{THERMITE_PORT:-8800\}:8800"/,
+  );
   assert.ok(controlBlock.includes("/etc/thermite/secret.key:/etc/thermite/secret.key:ro"));
   assert.ok(controlBlock.includes("/var/lib/thermite/data:/var/lib/thermite/data"));
   assert.ok(controlBlock.includes("/var/lib/thermite/nats:/var/lib/thermite/nats"));
@@ -180,6 +183,7 @@ test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback bind
   assert.ok(controlBlock.includes('THERMITE_NATS_OMIT_JETSTREAM: "1"'));
   assert.ok(controlBlock.includes("THERMITE_SECRET_KEY_PATH: /etc/thermite/secret.key"));
   assert.ok(controlBlock.includes("THERMITE_DATA_DIR: /var/lib/thermite/data"));
+  assert.match(controlBlock, /THERMITE_PUBLIC_URL:\s*\$\{THERMITE_PUBLIC_URL:-\}/);
   assert.ok(controlBlock.includes("http://127.0.0.1:8800/v1/health"));
 
   assert.ok(natsBlock.includes(natsDigest));

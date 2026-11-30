@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { createUser } from "@nats-io/nkeys";
 import type { HarnessEvent, HarnessPlugin } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
+import { WebSocketServer } from "ws";
 import {
   bootControlRuntime,
   MATMUL_CPU_OPTIMIZED_KERNEL,
@@ -18,6 +20,7 @@ import {
   createBuiltinDevicePlugins,
   createHostTestWallPlugin,
   joinMachine,
+  resolveJobRepoUrl,
 } from "../src/index.ts";
 
 async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 5_000): Promise<void> {
@@ -457,6 +460,222 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
     } finally {
       await bus.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveJobRepoUrl rewrites internal/loopback /git/ URLs, preserves external URLs, and bootRunnerDaemon wires controlUrl and THERMITE_NATS_PREFER_WS=1", async () => {
+    // Pure helper unit assertions
+    assert.equal(
+      resolveJobRepoUrl("http://127.0.0.1:8800/git/matmul-cpu.git", "https://thermite.example"),
+      "https://thermite.example/git/matmul-cpu.git",
+    );
+    assert.equal(
+      resolveJobRepoUrl(
+        "http://127.0.0.1:8800/git/matmul-cpu.git?depth=1",
+        "https://thermite.example/app/",
+      ),
+      "https://thermite.example/app/git/matmul-cpu.git?depth=1",
+    );
+    for (const internalRepo of [
+      "http://0.0.0.0:8800/git/matmul-cpu.git",
+      "http://localhost:8800/git/matmul-cpu.git",
+      "http://[::1]:8800/git/matmul-cpu.git",
+      "http://[::]:8800/git/matmul-cpu.git",
+      "http://control:8800/git/matmul-cpu.git",
+    ]) {
+      assert.equal(
+        resolveJobRepoUrl(internalRepo, "http://203.0.113.10:8800"),
+        "http://203.0.113.10:8800/git/matmul-cpu.git",
+        `expected rewrite for ${internalRepo}`,
+      );
+    }
+
+    // Never touches external Git URLs, non-/git/ paths, or when controlUrl is missing/wildcard
+    assert.equal(
+      resolveJobRepoUrl("https://github.com/org/repo.git", "https://thermite.example"),
+      "https://github.com/org/repo.git",
+    );
+    assert.equal(
+      resolveJobRepoUrl("https://github.com/git/repo.git", "https://thermite.example"),
+      "https://github.com/git/repo.git",
+    );
+    assert.equal(
+      resolveJobRepoUrl("http://127.0.0.1:8800/api/repo.git", "https://thermite.example"),
+      "http://127.0.0.1:8800/api/repo.git",
+    );
+    assert.equal(
+      resolveJobRepoUrl("http://127.0.0.1:8800/git/matmul-cpu.git"),
+      "http://127.0.0.1:8800/git/matmul-cpu.git",
+    );
+    assert.equal(
+      resolveJobRepoUrl("http://127.0.0.1:8800/git/matmul-cpu.git", "http://0.0.0.0:8800"),
+      "http://127.0.0.1:8800/git/matmul-cpu.git",
+    );
+    assert.equal(
+      resolveJobRepoUrl("http://127.0.0.1:8800/git/matmul-cpu.git", "http://127.0.0.1:8800"),
+      "http://127.0.0.1:8800/git/matmul-cpu.git",
+    );
+
+    // Integration: bootRunnerDaemon forwards THERMITE_NATS_PREFER_WS=1 to createNatsRunnerBus
+    // so it connects directly to wsFallbackUrl WITHOUT touching the TCP natsUrl listener.
+    const dir = await mkdtemp(join(tmpdir(), "thermite-runner-prefer-ws-"));
+    let tcpConnections = 0;
+    let wsConnections = 0;
+    const wsFrames: string[] = [];
+
+    const tcpTrap = createServer((sock) => {
+      tcpConnections += 1;
+      sock.destroy();
+    });
+    await new Promise<void>((r) => tcpTrap.listen(0, "127.0.0.1", r));
+    const tcpPort = (tcpTrap.address() as AddressInfo).port;
+
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/nats" });
+    await new Promise<void>((r) => wss.once("listening", r));
+    const wsPort = (wss.address() as AddressInfo).port;
+    wss.on("connection", (sock) => {
+      wsConnections += 1;
+      let inboxSid = "1";
+      const info = JSON.stringify({
+        server_id: "prefer-ws-test",
+        version: "2.11.0",
+        proto: 1,
+        max_payload: 1048576,
+        headers: true,
+        nonce: "prefer-ws-nonce-1",
+      });
+      sock.send(Buffer.from(`INFO ${info}\r\n`));
+      sock.on("message", (raw) => {
+        const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+        wsFrames.push(text);
+        const subMatch = /SUB\s+_INBOX\.[^\s]+\s+(\S+)/.exec(text);
+        if (subMatch?.[1]) inboxSid = subMatch[1];
+        const jsMatch = /PUB\s+\$JS\.API\.[^\s]+\s+(\S+)\s+\d+/.exec(text);
+        if (jsMatch?.[1]) {
+          const body = JSON.stringify({
+            error: { code: 404, err_code: 10014, description: "consumer not found" },
+          });
+          sock.send(
+            Buffer.from(`MSG ${jsMatch[1]} ${inboxSid} ${Buffer.byteLength(body)}\r\n${body}\r\n`),
+          );
+        }
+        if (text.includes("PING\r\n")) sock.send(Buffer.from("PONG\r\n"));
+      });
+    });
+
+    const prevPreferWs = process.env.THERMITE_NATS_PREFER_WS;
+    process.env.THERMITE_NATS_PREFER_WS = "1";
+    try {
+      const cfgDir = join(dir, "cfg");
+      const { machineId } = await seedRunnerConfig(cfgDir, { machineId: "m_prefer_ws" });
+      await writeFile(
+        join(cfgDir, "runner.json"),
+        `${JSON.stringify(
+          {
+            machineId,
+            controlUrl: "https://thermite.example",
+            natsUrl: `nats://127.0.0.1:${tcpPort}`,
+            wsFallbackUrl: `ws://127.0.0.1:${wsPort}/nats`,
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+          },
+          null,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+
+      const handle = await bootRunnerDaemon({
+        configDir: cfgDir,
+        wall: createHostTestWallPlugin(),
+        devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1, 0.1, 0.1] } }),
+        heartbeatIntervalMs: 60_000,
+      });
+      try {
+        await waitFor(() => wsFrames.some((f) => f.includes(`PUB t.machine.${machineId}.hb`)));
+        assert.equal(wsConnections, 1, "THERMITE_NATS_PREFER_WS=1 must connect over WebSocket");
+        assert.equal(tcpConnections, 0, "THERMITE_NATS_PREFER_WS=1 must bypass TCP NATS");
+      } finally {
+        await handle.stop();
+      }
+    } finally {
+      if (prevPreferWs === undefined) delete process.env.THERMITE_NATS_PREFER_WS;
+      else process.env.THERMITE_NATS_PREFER_WS = prevPreferWs;
+      await new Promise<void>((r) => wss.close(() => r()));
+      await new Promise<void>((r) => tcpTrap.close(() => r()));
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    // Integration: bootRunnerDaemon passes cfg.controlUrl to worker so an unroutable
+    // /git/matmul-cpu.git URL is rewritten to cfg.controlUrl before fetching from Control.
+    const repoDir = await mkdtemp(join(tmpdir(), "thermite-runner-repo-rewrite-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const ctl = await bootControlRuntime({
+      dataDir: join(repoDir, "ctl"),
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      connectRetries: 1,
+      retryDelayMs: 10,
+    });
+    let daemon: Awaited<ReturnType<typeof bootRunnerDaemon>> | null = null;
+    try {
+      const cfgDir = join(repoDir, "runner-cfg");
+      const { machineId } = await seedRunnerConfig(cfgDir, { machineId: "m_repo_rewrite" });
+      await writeFile(
+        join(cfgDir, "runner.json"),
+        `${JSON.stringify(
+          {
+            machineId,
+            controlUrl: ctl.url,
+            natsUrl: "nats://127.0.0.1:4222",
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+          },
+          null,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+      await bus.ensureRunnerConsumer(machineId);
+      daemon = await bootRunnerDaemon({
+        configDir: cfgDir,
+        bus: bus.createRunnerPort(machineId),
+        wall: createHostTestWallPlugin(),
+        devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1, 0.1, 0.1] } }),
+        heartbeatIntervalMs: 60_000,
+      });
+
+      const jobId = "job-repo-rewrite-1";
+      const jobToken = ctl.server.jobTokens.issue({ jobId, machineId, repoId: "matmul-cpu" });
+      await bus.dispatchJob(machineId, {
+        jobId,
+        runId: "run-rewrite-1",
+        kind: "measure",
+        deviceIds: ["cpu-0"],
+        deadlineAt: Date.now() + 10_000,
+        repoUrl: "http://0.0.0.0:8800/git/matmul-cpu.git",
+        commitRef: "HEAD",
+        jobToken,
+        command: [
+          process.execPath,
+          "-e",
+          'const fs=require("node:fs"); if(!fs.existsSync("src/matmul.mjs")) process.exit(2); console.log(JSON.stringify({ ok: 1 }));',
+        ],
+      });
+
+      await waitFor(() => bus.jobResults.some((r) => r.jobId === jobId));
+      const res = bus.jobResults.find((r) => r.jobId === jobId);
+      assert.ok(res);
+      assert.equal(res.outcome, "ok", JSON.stringify(res));
+    } finally {
+      if (daemon) await daemon.stop();
+      await ctl.close();
+      await bus.close();
+      await sql.end();
+      await rm(repoDir, { recursive: true, force: true });
     }
   });
 });

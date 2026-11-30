@@ -196,6 +196,20 @@ function parseWallMode(raw: string | undefined): ControlWallMode {
   }
   return val;
 }
+export function deriveWsFallbackUrl(publicUrl: string, wsPath = "/nats"): string {
+  const raw = publicUrl.trim();
+  const parsed = raw ? URL.parse(raw) : null;
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Invalid THERMITE_PUBLIC_URL "${publicUrl}": expected an http:// or https:// URL.`,
+    );
+  }
+  const scheme = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  const suffix = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
+  return `${scheme}//${parsed.host}${basePath}${suffix}`;
+}
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise<void>((res) => {
@@ -454,6 +468,9 @@ export async function bootControlRuntime(
   }
   const port = opts.port !== undefined ? opts.port : parsePort(process.env.THERMITE_PORT, 8800);
   const wallMode = opts.wallMode ?? parseWallMode(process.env.THERMITE_WALL);
+  const publicControlUrl =
+    (opts.publicControlUrl ?? process.env.THERMITE_PUBLIC_URL)?.trim() || undefined;
+  const wsFallbackUrl = publicControlUrl ? deriveWsFallbackUrl(publicControlUrl) : undefined;
 
   const dataDir = opts.dataDir ? resolve(opts.dataDir) : defaultDataDir();
   const [reposDir, bundlesDir, worktreesDir, scratchDir, snapshotsDir, natsDir] = [
@@ -479,8 +496,6 @@ export async function bootControlRuntime(
   const host = opts.host ?? (process.env.THERMITE_HOST?.trim() || "127.0.0.1");
   const noAuthLoopback = opts.noAuthLoopback ?? process.env.THERMITE_NO_AUTH_LOOPBACK === "1";
   const busCaPemPath = opts.busCaPemPath ?? (process.env.THERMITE_BUS_CA_PATH?.trim() || undefined);
-  const publicControlUrl =
-    opts.publicControlUrl ?? (process.env.THERMITE_PUBLIC_URL?.trim() || undefined);
   const [connectRetries, retryDelayMs] = [opts.connectRetries ?? 30, opts.retryDelayMs ?? 1_000];
   const log = opts.onLog ?? (() => {});
 
@@ -605,7 +620,15 @@ export async function bootControlRuntime(
         return typeof val === "function" ? val.bind(realPluginHost) : val;
       },
     });
-    let serverUrl = `http://${host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host}:${port}`;
+    let serverUrl = `http://${
+      host === "0.0.0.0"
+        ? "127.0.0.1"
+        : host === "::" || host === "[::]"
+          ? "[::1]"
+          : host.includes(":") && !host.startsWith("[")
+            ? `[${host}]`
+            : host
+    }:${port}`;
 
     const gitBaseUrl = () => (publicControlUrl ? publicControlUrl.replace(/\/+$/, "") : serverUrl);
     const publishLive = (runId: string, payload: Record<string, unknown>) => {
@@ -1251,6 +1274,7 @@ export async function bootControlRuntime(
       host,
       port,
       natsUrl,
+      ...(wsFallbackUrl ? { wsFallbackUrl } : {}),
       natsWsUpstreamUrl,
       busCaPem,
       reposDir,
@@ -1268,7 +1292,11 @@ export async function bootControlRuntime(
     doorRef = server.door;
     recordRef = server.record;
     serverUrl =
-      host === "0.0.0.0" || host === "::" ? `http://127.0.0.1:${server.port}` : server.url;
+      host === "0.0.0.0"
+        ? `http://127.0.0.1:${server.port}`
+        : host === "::" || host === "[::]"
+          ? `http://[::1]:${server.port}`
+          : server.url;
 
     // 11. Create PluginHost with bound localUrl & register default statistical judge
     const pluginHost = createPluginHost({

@@ -11,6 +11,8 @@ import type { HarnessEvent, HarnessPlugin } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
 import {
   bootControlRuntime,
+  createControlServer,
+  deriveWsFallbackUrl,
   initNatsAuthConfig,
   MATMUL_CPU_OPTIMIZED_KERNEL,
   MATMUL_CPU_SAMPLE_YAML,
@@ -958,6 +960,176 @@ describe("Control production runtime (bootControlRuntime)", () => {
       await rt.close();
       await baseBus.close();
       await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("deriveWsFallbackUrl, wildcard bind host substitution, and THERMITE_PUBLIC_URL propagation to wsFallbackUrl and job repoUrl", async () => {
+    // Pure helper unit assertions
+    assert.equal(deriveWsFallbackUrl("https://thermite.example"), "wss://thermite.example/nats");
+    assert.equal(deriveWsFallbackUrl("https://thermite.example/"), "wss://thermite.example/nats");
+    assert.equal(
+      deriveWsFallbackUrl("https://thermite.example/app/"),
+      "wss://thermite.example/app/nats",
+    );
+    assert.equal(
+      deriveWsFallbackUrl("https://thermite.example:8443/app"),
+      "wss://thermite.example:8443/app/nats",
+    );
+    assert.equal(deriveWsFallbackUrl("http://203.0.113.10:8800"), "ws://203.0.113.10:8800/nats");
+    assert.equal(
+      deriveWsFallbackUrl("https://thermite.example/app/", "/custom-ws"),
+      "wss://thermite.example/app/custom-ws",
+    );
+    for (const bad of ["ftp://thermite.example", "ws://thermite.example/nats", "not-a-url", ""]) {
+      assert.throws(() => deriveWsFallbackUrl(bad), /http:\/\/ or https:\/\//i);
+    }
+
+    const dir = await mkdtemp(join(tmpdir(), "thermite-ctl-public-url-"));
+    const sqlWild = await createTestPgSql();
+    const busWild = createTestBus();
+    const sqlPub = await createTestPgSql();
+    const busPub = createTestBus();
+    const sqlV6 = await createTestPgSql();
+
+    try {
+      // Invalid publicControlUrl fails closed before creating dataDir
+      const badDir = join(dir, "bad-public-url");
+      await assert.rejects(
+        bootControlRuntime({
+          dataDir: badDir,
+          sql: sqlWild,
+          bus: busWild,
+          port: 0,
+          publicControlUrl: "ftp://thermite.example",
+        }),
+        /THERMITE_PUBLIC_URL/i,
+      );
+      await assert.rejects(stat(badDir), /ENOENT/);
+
+      // 1. Control booted with host: "0.0.0.0" NEVER returns 0.0.0.0 in wsFallbackUrl
+      const rtWild = await bootControlRuntime({
+        dataDir: join(dir, "wild"),
+        sql: sqlWild,
+        bus: busWild,
+        host: "0.0.0.0",
+        port: 0,
+        noAuthLoopback: true,
+        connectRetries: 1,
+        retryDelayMs: 10,
+      });
+      try {
+        assert.equal(rtWild.server.wsFallbackUrl, `ws://127.0.0.1:${rtWild.port}/nats`);
+        assert.equal(rtWild.server.wsFallbackUrl.includes("0.0.0.0"), false);
+        const healthRes = await fetch(`http://127.0.0.1:${rtWild.port}/v1/health`);
+        assert.equal(healthRes.status, 200);
+        const health = (await healthRes.json()) as { ok: boolean; wsFallbackUrl: string };
+        assert.equal(health.ok, true);
+        assert.equal(health.wsFallbackUrl, `ws://127.0.0.1:${rtWild.port}/nats`);
+      } finally {
+        await rtWild.close();
+      }
+
+      // 1b. Control server bound on wildcard IPv6 "::" substitutes "[::1]" (when IPv6 is available)
+      try {
+        const ctlV6 = await createControlServer({ sql: sqlV6, host: "::", port: 0 });
+        try {
+          assert.equal(ctlV6.wsFallbackUrl, `ws://[::1]:${ctlV6.port}/nats`);
+          assert.equal(ctlV6.wsFallbackUrl.includes("[::]:"), false);
+        } finally {
+          await ctlV6.close();
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EAFNOSUPPORT" && code !== "EADDRNOTAVAIL") throw err;
+      }
+
+      // 2. Control booted with publicControlUrl advertises derived wss:// wsFallbackUrl
+      //    on /v1/health + /v1/machines/enroll AND uses publicControlUrl in dispatched job.repoUrl
+      const rtPub = await bootControlRuntime({
+        dataDir: join(dir, "pub"),
+        sql: sqlPub,
+        bus: busPub,
+        host: "0.0.0.0",
+        port: 0,
+        publicControlUrl: "https://thermite.example",
+        noAuthLoopback: true,
+        harness: createScriptedMatmulHarness(),
+        maxAttemptsPerRun: 1,
+        hillClimbBlocks: 1,
+        trialPollMs: 10,
+        connectRetries: 1,
+        retryDelayMs: 10,
+      });
+      try {
+        assert.equal(rtPub.server.wsFallbackUrl, "wss://thermite.example/nats");
+        const health = (await (await fetch(`http://127.0.0.1:${rtPub.port}/v1/health`)).json()) as {
+          wsFallbackUrl: string;
+        };
+        assert.equal(health.wsFallbackUrl, "wss://thermite.example/nats");
+
+        const auth = ownerAuth();
+        assert.ok(rtPub.server.providerStore);
+        await rtPub.server.providerStore.connectProvider({
+          kind: "ollama",
+          name: "Local Ollama",
+          baseUrl: "http://127.0.0.1:11434/v1",
+        });
+        const { token } = await rtPub.server.door.execute(
+          "machines.token_create",
+          { label: "remote-vm", ttlSeconds: 300 },
+          auth,
+        );
+        const enrollRes = await fetch(`http://127.0.0.1:${rtPub.port}/v1/machines/enroll`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            token,
+            publicKey: createUser().getPublicKey(),
+            name: "remote-vm",
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+            devices: [{ id: "cpu-0", kind: "cpu", name: "CPU", capabilities: ["cpu"] }],
+          }),
+        });
+        assert.equal(enrollRes.status, 200);
+        const enrolled = (await enrollRes.json()) as { machineId: string; wsFallbackUrl: string };
+        assert.equal(enrolled.wsFallbackUrl, "wss://thermite.example/nats");
+
+        await rtPub.server.record.dispatch({
+          type: "machine.wall_checked",
+          machineId: enrolled.machineId,
+          passed: true,
+          proofDigest: createHash("sha256").update("ok").digest("hex"),
+        });
+
+        const cmp = await rtPub.server.door.execute(
+          "campaigns.create",
+          { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+          auth,
+        );
+        const { runId } = await rtPub.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId },
+          auth,
+        );
+
+        const runnerPort = busPub.createRunnerPort(enrolled.machineId);
+        const pulled = await runnerPort.pullJob(3_000);
+        assert.ok(pulled, "expected dispatched measurement job");
+        assert.equal(pulled.job.repoUrl, "https://thermite.example/git/matmul-cpu.git");
+        await rtPub.server.door.execute("runs.pause", { runId, reason: "test_done" }, auth);
+        await pulled.ack();
+        await runnerPort.close();
+      } finally {
+        await rtPub.close();
+      }
+    } finally {
+      await busWild.close();
+      await busPub.close();
+      await sqlWild.end();
+      await sqlPub.end();
+      await sqlV6.end();
       await rm(dir, { recursive: true, force: true });
     }
   });

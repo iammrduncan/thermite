@@ -139,6 +139,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
       wsFallbackUrl: cfg.wsFallbackUrl,
       seed,
       caPem,
+      preferWs: process.env.THERMITE_NATS_PREFER_WS === "1",
     }));
 
   let workerRef: ReturnType<typeof createRunnerWorker> | null = null;
@@ -157,6 +158,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
 
   const worker = createRunnerWorker({
     machineId: cfg.machineId,
+    controlUrl: cfg.controlUrl,
     bus: workerBus,
     wall,
     workRoot: opts.workRoot ?? join(configDir, "work"),

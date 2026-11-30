@@ -19,6 +19,7 @@ import {
   type RunnerLiveChunk,
   renderLaunchdPlist,
   renderSystemdUnit,
+  resolveRunnerWsFallbackUrl,
   writeServiceFile,
 } from "../src/index.ts";
 
@@ -452,6 +453,133 @@ test("worker edge cases: non-streaming stdout+stderr LIVE, alloc rollback, fresh
     });
     await stopPromise;
     assert.equal(nakCount, 1, "pulled job after running=false MUST be nacked immediately");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveRunnerWsFallbackUrl rewrites unroutable/internal WS URLs and joinMachine persists reachable WSS URL", async () => {
+  // Rewrites wildcard, loopback, single-label internal, and missing WS URLs for remote controlUrl
+  for (const reported of [
+    undefined,
+    "",
+    "ws://0.0.0.0:8800/nats",
+    "ws://[::]:8800/nats",
+    "ws://127.0.0.1:8800/nats",
+    "ws://localhost:8800/nats",
+    "ws://[::1]:8800/nats",
+    "ws://control:8800/nats",
+  ]) {
+    assert.equal(
+      resolveRunnerWsFallbackUrl("https://thermite.example", reported),
+      "wss://thermite.example/nats",
+      `expected rewrite for reported=${String(reported)}`,
+    );
+  }
+
+  // Preserves HTTP -> WS with explicit port and IPv4 documentation address
+  assert.equal(
+    resolveRunnerWsFallbackUrl("http://203.0.113.10:8800", "ws://0.0.0.0:8800/nats"),
+    "ws://203.0.113.10:8800/nats",
+  );
+
+  // Preserves base pathname and custom WS pathname
+  assert.equal(
+    resolveRunnerWsFallbackUrl("https://thermite.example/app/", "ws://0.0.0.0:8800/nats"),
+    "wss://thermite.example/app/nats",
+  );
+  assert.equal(
+    resolveRunnerWsFallbackUrl("https://thermite.example/app/", "ws://127.0.0.1:8800/custom-ws"),
+    "wss://thermite.example/app/custom-ws",
+  );
+  assert.equal(
+    resolveRunnerWsFallbackUrl("https://thermite.example/app/", "ws://0.0.0.0:8800/app/nats"),
+    "wss://thermite.example/app/nats",
+  );
+
+  // Preserves explicit non-loopback reportedWsUrl
+  assert.equal(
+    resolveRunnerWsFallbackUrl("https://thermite.example", "wss://bus.thermite.example/nats"),
+    "wss://bus.thermite.example/nats",
+  );
+  assert.equal(
+    resolveRunnerWsFallbackUrl("http://127.0.0.1:8800", "wss://control.example.test/nats"),
+    "wss://control.example.test/nats",
+  );
+
+  // Preserves loopback in local dev, but still fixes wildcard 0.0.0.0 / ::
+  assert.equal(
+    resolveRunnerWsFallbackUrl("http://127.0.0.1:8800", "ws://127.0.0.1:8800/nats"),
+    "ws://127.0.0.1:8800/nats",
+  );
+  assert.equal(
+    resolveRunnerWsFallbackUrl("http://127.0.0.1:8800", "ws://localhost:9222/nats"),
+    "ws://localhost:9222/nats",
+  );
+  assert.equal(
+    resolveRunnerWsFallbackUrl("http://localhost:8800", "ws://127.0.0.1:8800/nats"),
+    "ws://127.0.0.1:8800/nats",
+  );
+  assert.equal(
+    resolveRunnerWsFallbackUrl("http://127.0.0.1:8800", "ws://0.0.0.0:8800/nats"),
+    "ws://127.0.0.1:8800/nats",
+  );
+
+  // Preserves single-label internal host when joining that exact host
+  assert.equal(
+    resolveRunnerWsFallbackUrl("http://control:8800", "ws://control:8800/nats"),
+    "ws://control:8800/nats",
+  );
+
+  // End-to-end joinMachine against a remote URL where Control reported ws://0.0.0.0:8800/nats
+  const dir = await mkdtemp(join(tmpdir(), "thermite-join-remote-ws-"));
+  try {
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://thermite.example/v1/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            natsUrl: "nats://nats:4222",
+            wsFallbackUrl: "ws://0.0.0.0:8800/nats",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://thermite.example/v1/machines/preflight") {
+        return new Response(JSON.stringify({ valid: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url === "https://thermite.example/v1/machines/enroll") {
+        return new Response(
+          JSON.stringify({
+            machineId: "m-remote-01",
+            natsUrl: "nats://nats:4222",
+            wsFallbackUrl: "ws://0.0.0.0:8800/nats",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const joined = await joinMachine({
+      controlUrl: "https://thermite.example",
+      token: "thm_join_remote_ws",
+      configDir: join(dir, "cfg"),
+      name: "remote-vm",
+      wall: createHostTestWallPlugin(),
+      devicePlugins: createBuiltinDevicePlugins(),
+      fetchImpl: fakeFetch,
+      skipService: true,
+    });
+    assert.equal(joined.config.wsFallbackUrl, "wss://thermite.example/nats");
+    const persisted = JSON.parse(await readFile(joined.configPath, "utf8")) as {
+      wsFallbackUrl?: string;
+    };
+    assert.equal(persisted.wsFallbackUrl, "wss://thermite.example/nats");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

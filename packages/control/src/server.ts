@@ -151,8 +151,11 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     });
   });
   const port = (server.address() as AddressInfo).port;
-  const url = `http://${host}:${port}`;
-  const wsFallbackUrl = opts.wsFallbackUrl ?? `ws://${host}:${port}${wsPath}`;
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const url = `http://${urlHost}:${port}`;
+  const wsHost =
+    host === "0.0.0.0" ? "127.0.0.1" : host === "::" || host === "[::]" ? "[::1]" : urlHost;
+  const wsFallbackUrl = opts.wsFallbackUrl?.trim() || `ws://${wsHost}:${port}${wsPath}`;
   const noAuthLoopback = opts.noAuthLoopback ?? process.env.THERMITE_NO_AUTH_LOOPBACK === "1";
   const r1 = { door, sql, bus, pluginHost, providerStore, natsUrl, wsFallbackUrl, busCaPem };
   rest = createRestHandler({

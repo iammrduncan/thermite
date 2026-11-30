@@ -41,6 +41,56 @@ const writeSecret = async (path: string, content: string) => {
   await writeFile(path, content, { encoding: "utf8", mode: 0o600 });
   await chmod(path, 0o600);
 };
+const normalizeHost = (h: string): string =>
+  h
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+const isWildcardHost = (h: string): boolean => h === "0.0.0.0" || h === "::";
+const isLoopbackHost = (h: string): boolean =>
+  h === "127.0.0.1" ||
+  h.startsWith("127.") ||
+  h === "localhost" ||
+  h.endsWith(".localhost") ||
+  h === "::1";
+const isSingleLabelHost = (h: string): boolean =>
+  h.length > 0 && !h.includes(".") && !h.includes(":");
+
+export function resolveRunnerWsFallbackUrl(
+  controlUrl: string,
+  reportedWsUrl?: string,
+): string | undefined {
+  const trimmedReported = reportedWsUrl?.trim() || undefined;
+  const ctrl = URL.parse(controlUrl.trim());
+  if (!ctrl || (ctrl.protocol !== "http:" && ctrl.protocol !== "https:")) {
+    return trimmedReported;
+  }
+  const ctrlHost = normalizeHost(ctrl.hostname);
+  const rep = trimmedReported ? URL.parse(trimmedReported) : null;
+  const validRep = rep && (rep.protocol === "ws:" || rep.protocol === "wss:") ? rep : null;
+
+  const ctrlBase = ctrl.pathname.replace(/\/+$/, "");
+  const repPath =
+    validRep?.pathname.startsWith("/") && validRep.pathname !== "/" ? validRep.pathname : "/nats";
+  const derivedPath =
+    ctrlBase && (repPath === ctrlBase || repPath.startsWith(`${ctrlBase}/`))
+      ? repPath
+      : `${ctrlBase}${repPath}`;
+  const derived = `${ctrl.protocol === "https:" ? "wss" : "ws"}://${ctrl.host}${derivedPath}`;
+
+  if (!validRep) return derived;
+
+  const repHost = normalizeHost(validRep.hostname);
+  if (isWildcardHost(repHost)) return derived;
+  if (isLoopbackHost(repHost)) {
+    return !isLoopbackHost(ctrlHost) && !isWildcardHost(ctrlHost) ? derived : trimmedReported;
+  }
+  if (isSingleLabelHost(repHost) && repHost !== ctrlHost && !isWildcardHost(ctrlHost)) {
+    return derived;
+  }
+  return trimmedReported;
+}
 
 export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   const fetchFn = opts.fetchImpl ?? fetch;
@@ -90,7 +140,10 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   if (!machineId) throw new Error("Machine enroll returned no machineId");
 
   // Step 4: Persist config, optional CA bundle, and OS service definition.
-  const ws = en.wsFallbackUrl ?? health.wsFallbackUrl;
+  const ws = resolveRunnerWsFallbackUrl(
+    controlUrl,
+    en.wsFallbackUrl?.trim() || health.wsFallbackUrl?.trim(),
+  );
   const caPem = en.busCaPem ?? health.busCaPem;
   const natsUrl = en.natsUrl ?? health.natsUrl ?? "nats://127.0.0.1:4222";
   const wsPart = ws ? { wsFallbackUrl: ws } : {};
