@@ -1,0 +1,2737 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z' fill='%23f0712a' stroke='%23111315' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z' fill='%23ffcf94'/%3E%3Cpath d='M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z' fill='%23fff6da'/%3E%3Cellipse cx='20.4' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='43.6' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='25' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='23.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cellipse cx='39' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='37.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cpath d='M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z' fill='%23642d24' stroke='%23111315' stroke-width='1.4' stroke-linejoin='round'/%3E%3Cpath d='M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z' fill='%23df482e'/%3E%3C/svg%3E" />
+<title>Thermite v1 — P2P Runners Interactive UX Mockup (Magnesium)</title>
+<style>
+/* ==========================================================================
+   @iammrduncan/magnesium — Tight 4px/6px/8px Precision (fxbot.sh + Thermite Flame)
+   100% self-contained offline HTML · Zero CDNs · Zero pill soup · Zero warm-paper
+   ========================================================================== */
+:root {
+  --font-sans: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-xl: 8px;
+
+  /* Review chrome backdrop (outside simulated app frame) */
+  --stage-bg: #f0f0f0;
+  --chrome-bg: #0a0a0a;
+  --chrome-surface: #171717;
+  --chrome-border: #262626;
+  --chrome-text: #fafafa;
+  --chrome-quiet: #a3a3a3;
+  --chrome-flame: #fb923c;
+
+  /* App tokens — Light (Magnesium Clean White & Black + Thermite Flame) */
+  --background: #ffffff;
+  --foreground: #0a0a0a;
+  --card: #ffffff;
+  --sidebar: #fafafa;
+  --muted: #f5f5f5;
+  --soft: #404040;
+  --quiet: #737373;
+  --border: #e5e5e5;
+  --input: #d4d4d4;
+  --primary: #c2410c;
+  --primary-hover: #a8370a;
+  --primary-foreground: #ffffff;
+  --flame: #c2410c;
+  --flame-tint: #fff7ed;
+
+  --good: #15803d;
+  --good-tint: #eefaf2;
+  --good-edge: #bbf7d0;
+  --working: #1d4ed8;
+  --working-tint: #e8effe;
+  --working-edge: #bfdbfe;
+  --needs: #b45309;
+  --needs-tint: #fdf3e2;
+  --needs-edge: #e5e5e5;
+  --wrong: #b91c1c;
+  --wrong-tint: #fdecec;
+  --wrong-edge: #f3caca;
+  --idle: #525252;
+  --idle-mark: #a3a3a3;
+
+  --code-bg: #fafafa;
+  --toast-bg: #0a0a0a;
+  --toast-fg: #ffffff;
+  --shadow-dialog: 0 12px 28px rgb(0 0 0 / 0.14);
+  --shadow-frame: 0 4px 20px rgb(0 0 0 / 0.07);
+  --scrim: rgb(0 0 0 / 0.36);
+}
+
+html[data-theme="dark"] {
+  --stage-bg: #050505;
+  --background: #0a0a0a;
+  --foreground: #fafafa;
+  --card: #171717;
+  --sidebar: #171717;
+  --muted: #262626;
+  --soft: #d4d4d4;
+  --quiet: #a3a3a3;
+  --border: #262626;
+  --input: #404040;
+  --primary: #c2410c;
+  --primary-hover: #d84b10;
+  --primary-foreground: #ffffff;
+  --flame: #fb923c;
+  --flame-tint: #2a180d;
+
+  --good: #4ade80;
+  --good-tint: #12281a;
+  --good-edge: #1e462d;
+  --working: #60a5fa;
+  --working-tint: #16223b;
+  --working-edge: #243b6b;
+  --needs: #fbbf24;
+  --needs-tint: #2e2110;
+  --needs-edge: #404040;
+  --wrong: #f87171;
+  --wrong-tint: #2f1717;
+  --wrong-edge: #5c2626;
+  --idle: #a3a3a3;
+  --idle-mark: #737373;
+
+  --code-bg: #121212;
+  --toast-bg: #fafafa;
+  --toast-fg: #0a0a0a;
+  --shadow-dialog: 0 16px 36px rgb(0 0 0 / 0.55);
+  --shadow-frame: 0 6px 24px rgb(0 0 0 / 0.45);
+  --scrim: rgb(0 0 0 / 0.56);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--foreground);
+  background: var(--stage-bg);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: inherit; text-decoration: none; }
+.mono { font-family: var(--font-mono); }
+.tabular { font-variant-numeric: tabular-nums; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.text-good { color: var(--good); }
+.text-working { color: var(--working); }
+.text-needs { color: var(--needs); }
+.text-wrong { color: var(--wrong); }
+.text-quiet { color: var(--quiet); }
+.text-soft { color: var(--soft); }
+.text-flame { color: var(--flame); }
+
+/* ==========================================================================
+   Prototype Review Chrome (Top Bar — Matches mockups/index.html)
+   ========================================================================== */
+.review-bar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 10px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--chrome-border);
+  color: var(--chrome-text);
+  flex-wrap: nowrap;
+}
+.lbl-short { display: none; }
+.review-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 6px 0;
+}
+.review-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--chrome-quiet);
+}
+.review-screens {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-self: stretch;
+}
+.review-screens::-webkit-scrollbar { display: none; }
+.review-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--chrome-quiet);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.review-tab:hover { background: var(--chrome-surface); color: var(--chrome-text); }
+.review-tab[aria-selected="true"] {
+  background: var(--chrome-surface);
+  border-bottom-color: var(--chrome-flame);
+  color: var(--chrome-text);
+  font-weight: 600;
+}
+.review-tab .num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--chrome-quiet);
+}
+.review-tab[aria-selected="true"] .num { color: var(--chrome-flame); }
+
+.review-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  max-width: 100%;
+  padding: 5px 0;
+}
+.seg-dark {
+  display: inline-flex;
+  background: var(--chrome-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: var(--radius-md);
+  padding: 2px;
+  gap: 2px;
+}
+.seg-dark button {
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--chrome-quiet);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.seg-dark button:hover { color: var(--chrome-text); }
+.seg-dark button[aria-pressed="true"] {
+  background: #262626;
+  color: var(--chrome-text);
+  font-weight: 600;
+}
+.chrome-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-surface);
+  color: var(--chrome-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.chrome-btn:hover { border-color: #525252; background: #262626; }
+.chrome-link:hover { background: #262626; border-color: var(--chrome-flame); color: var(--chrome-flame); }
+
+@media (max-width: 1320px) {
+  .review-sub, .review-brand-suffix { display: none; }
+  .review-bar { gap: 4px; padding: 0 8px; }
+  .review-tab { padding: 0 7px; }
+  .chrome-btn { padding: 0 7px; font-size: 11px; }
+  .seg-dark button { padding: 0 6px; font-size: 10.5px; }
+}
+
+/* ==========================================================================
+   Preview Stage & Device Frame
+   ========================================================================== */
+.preview-stage {
+  display: flex;
+  justify-content: center;
+  padding: 10px;
+  min-height: calc(100dvh - 46px);
+}
+.device-frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1440px;
+  min-height: calc(100dvh - 66px);
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-frame);
+  overflow: hidden;
+  transition: width 180ms ease;
+}
+@media (min-width: 961px) {
+  .device-frame.viewport-desktop {
+    height: calc(100dvh - 66px);
+  }
+}
+.device-frame.viewport-mobile {
+  width: 390px;
+  max-width: 100%;
+  height: 820px;
+  min-height: 680px;
+  max-height: calc(100dvh - 68px);
+  border-radius: var(--radius-xl);
+}
+
+/* ==========================================================================
+   Brand Mark & Icons
+   ========================================================================== */
+.mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+.icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.icon-sm { width: 14px; height: 14px; }
+
+/* ==========================================================================
+   5-Slot App Shell (Home, Compute, Knowledge, Campaigns, Setup)
+   ========================================================================== */
+.app-shell {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+.app-sidebar {
+  width: 232px;
+  flex: 0 0 232px;
+  display: flex;
+  flex-direction: column;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  min-height: 0;
+  z-index: 20;
+}
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: -0.015em;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.sidebar-nav {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-foot {
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.nav-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 34px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 13.5px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+  transition: background 100ms ease, color 100ms ease;
+}
+.nav-line:hover { background: var(--muted); color: var(--foreground); }
+.nav-line .icon { color: var(--quiet); }
+.nav-line.active {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.nav-line.active .icon { color: var(--flame); }
+.nav-count {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+.nav-group-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 8px 4px;
+}
+.nav-list {
+  list-style: none;
+  margin: 2px 0 0 14px;
+  padding: 0 0 0 8px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-item:hover { background: var(--muted); color: var(--foreground); }
+.nav-delta {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.avatar-square {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-sm);
+  background: var(--foreground);
+  color: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.mobile-bar {
+  display: none;
+  height: 44px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 25;
+}
+.viewport-mobile .mobile-bar { display: flex; }
+.viewport-mobile .app-sidebar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  transform: translateX(-100%);
+  transition: transform 180ms ease;
+  box-shadow: var(--shadow-dialog);
+  z-index: 30;
+}
+.viewport-mobile .app-shell.drawer-open .app-sidebar { transform: translateX(0); }
+.viewport-mobile .app-shell.drawer-open .sidebar-scrim { display: block; }
+
+.app-main-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+.app-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
+}
+.page-pad {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 22px 26px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.viewport-mobile .page-pad { padding: 14px 14px 30px; gap: 16px; }
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.page-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+/* ==========================================================================
+   Shared Magnesium Controls (4px/6px/8px Geometry, Natural 6px Dots)
+   ========================================================================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+.btn:hover { background: var(--muted); border-color: var(--soft); }
+.btn:focus-visible, .nav-line:focus-visible, input:focus-visible, select:focus-visible, button:focus-visible {
+  outline: 2px solid var(--flame);
+  outline-offset: 1px;
+}
+.btn-sm { height: 28px; padding: 0 10px; font-size: 12.5px; gap: 5px; }
+.btn-xs { height: 24px; padding: 0 8px; font-size: 12px; gap: 4px; border-radius: var(--radius-sm); }
+.btn-icon { width: 30px; height: 30px; padding: 0; }
+.btn-main {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+}
+.btn-main:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+.btn-ghost { border-color: transparent; background: transparent; color: var(--soft); }
+.btn-ghost:hover { background: var(--muted); border-color: transparent; color: var(--foreground); }
+.btn-danger {
+  border-color: var(--wrong-edge);
+  color: var(--wrong);
+  background: var(--background);
+}
+.btn-danger:hover { background: var(--wrong-tint); }
+.text-action {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  height: auto;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--quiet);
+  cursor: pointer;
+}
+.text-action:hover { color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; }
+.text-action.text-wrong { color: var(--wrong); }
+
+/* Typographic inline status: 6px circular dot + semantic ink on transparent bg */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.status-good { color: var(--good); }
+.status-working { color: var(--working); }
+.status-needs { color: var(--needs); }
+.status-wrong { color: var(--wrong); }
+.status-idle { color: var(--quiet); }
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.dot-good { background: var(--good); }
+.dot-working { background: var(--working); }
+.dot-needs { background: var(--needs); }
+.dot-wrong { background: var(--wrong); }
+.dot-idle { background: var(--idle-mark); }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.card-pad { padding: 16px; }
+
+.callout-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--good);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+  font-size: 12.5px;
+}
+.callout-strip.tone-wrong {
+  border-left-color: var(--wrong);
+  background: var(--wrong-tint);
+  border-color: var(--wrong-edge);
+  border-left-width: 2px;
+}
+.callout-strip.tone-needs {
+  border-left-color: var(--needs);
+}
+
+.field-label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--foreground);
+  margin-bottom: 5px;
+}
+.field-hint {
+  font-size: 12px;
+  color: var(--quiet);
+  margin-top: 5px;
+  line-height: 1.45;
+}
+.input, .select {
+  width: 100%;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  color: var(--foreground);
+  padding: 0 10px;
+  height: 34px;
+  font-size: 13px;
+}
+.viewport-mobile .input, .viewport-mobile .select { font-size: 16px; }
+
+.seg {
+  display: inline-flex;
+  align-items: center;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 2px;
+  gap: 2px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.seg:not(.seg-full) {
+  align-self: flex-start;
+}
+.seg.seg-full {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+}
+.seg button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--quiet);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  white-space: nowrap;
+}
+.seg.seg-full button {
+  white-space: normal;
+  line-height: 1.3;
+  padding: 6px 10px;
+}
+.seg button:hover { color: var(--foreground); }
+.seg button[aria-pressed="true"] {
+  background: var(--background);
+  color: var(--foreground);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+/* Switch toggle (natural rounded track/thumb only) */
+.switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--input);
+  background: var(--background);
+  border-radius: var(--radius-md);
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.switch-btn:hover { background: var(--muted); color: var(--foreground); }
+.switch-track {
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--input);
+  position: relative;
+  transition: background 110ms ease;
+  flex-shrink: 0;
+}
+.switch-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  transition: transform 110ms ease;
+}
+.switch-btn[aria-checked="true"] .switch-track { background: var(--good); }
+.switch-btn[aria-checked="true"] .switch-thumb { transform: translateX(12px); }
+.switch-btn[aria-checked="true"] { color: var(--foreground); }
+
+/* Flat underline tabs */
+.filter-tabs {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.filter-tabs::-webkit-scrollbar { display: none; }
+.filter-tab {
+  height: 34px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 0 2px;
+  cursor: pointer;
+  white-space: nowrap;
+  margin-bottom: -1px;
+}
+.filter-tab:hover { color: var(--foreground); }
+.filter-tab[aria-pressed="true"] {
+  color: var(--foreground);
+  font-weight: 600;
+  border-bottom-color: var(--flame);
+}
+
+.meta-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--quiet);
+}
+.cmd-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+  max-width: 100%;
+  line-height: 1.55;
+  color: var(--foreground);
+}
+
+/* ==========================================================================
+   View 1: Compute Pool (Machine Rows + Detail Drawer + Empty State)
+   ========================================================================== */
+.pool-table-wrap {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card);
+  overflow: hidden;
+}
+.machine-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+  border-top: 1px solid var(--border);
+  cursor: pointer;
+  transition: background 90ms ease;
+  text-align: left;
+  width: 100%;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  background: transparent;
+}
+.machine-row:first-child { border-top: 0; }
+.machine-row:hover { background: var(--muted); }
+.machine-row.selected {
+  background: var(--muted);
+  box-shadow: inset 2px 0 0 var(--flame);
+}
+.machine-row-main {
+  flex: 1 1 320px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.machine-row-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.machine-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--quiet);
+}
+.machine-row-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+  text-align: right;
+}
+.viewport-mobile .machine-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 12px 13px;
+}
+.viewport-mobile .machine-row-main {
+  flex: 0 0 auto;
+}
+.viewport-mobile .machine-row-right {
+  align-items: flex-start;
+  text-align: left;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.viewport-mobile .filter-tabs {
+  gap: 11px;
+}
+
+.empty-pool-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+  padding: 34px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.empty-pool-box p {
+  margin: 0;
+  max-width: 480px;
+  font-size: 13.5px;
+  color: var(--soft);
+}
+
+/* Slide-over machine detail drawer */
+.drawer-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 35;
+  display: none;
+  justify-content: flex-end;
+}
+.drawer-scrim.open { display: flex; }
+.slide-drawer {
+  width: 452px;
+  max-width: 100%;
+  height: 100%;
+  background: var(--background);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow-dialog);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  flex-shrink: 0;
+}
+.drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.kv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.kv-table tr { border-top: 1px solid var(--border); }
+.kv-table tr:first-child { border-top: 0; }
+.kv-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--quiet);
+  padding: 8px 8px 8px 0;
+  width: 38%;
+  vertical-align: top;
+}
+.kv-table td {
+  padding: 8px 0;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+/* ==========================================================================
+   View 2: Add Machine Modal & Auto-Probe Waterfall Simulator
+   ========================================================================== */
+.modal-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 45;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 14px;
+}
+.modal-scrim.open { display: flex; }
+.modal-box {
+  width: 100%;
+  max-width: 736px;
+  max-height: 98%;
+  overflow-y: auto;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-dialog);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.modal-box .cmd-box {
+  padding: 7px 10px;
+  line-height: 1.4;
+}
+.modal-box .callout-strip {
+  padding: 7px 10px;
+  gap: 4px;
+}
+.viewport-mobile .modal-scrim { padding: 0; align-items: flex-end; }
+.viewport-mobile .modal-box {
+  max-width: 100%;
+  max-height: 94%;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  padding: 15px 14px;
+}
+
+.topo-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.viewport-mobile .topo-grid { grid-template-columns: 1fr; }
+.topo-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--background);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 100ms ease, background 100ms ease;
+  min-width: 0;
+}
+.topo-btn:hover { background: var(--muted); }
+.topo-btn[aria-pressed="true"] {
+  border-color: var(--flame);
+  background: var(--flame-tint);
+}
+.topo-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.topo-sub {
+  font-size: 11px;
+  color: var(--quiet);
+  line-height: 1.3;
+}
+
+.probe-list {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card);
+  overflow: hidden;
+}
+.probe-step {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.probe-step:first-child { border-top: 0; }
+.probe-step-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.probe-step-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--quiet);
+  flex-shrink: 0;
+  padding-top: 1px;
+}
+.probe-step-body {
+  min-width: 0;
+  flex: 1;
+}
+.probe-step-detail {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--quiet);
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+}
+.probe-step-res {
+  flex-shrink: 0;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.viewport-mobile .probe-step {
+  flex-direction: column;
+  gap: 4px;
+}
+.viewport-mobile .probe-step-res { text-align: left; padding-left: 22px; }
+
+.diag-next-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 3px;
+}
+.diag-next-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--background);
+  font-size: 11.5px;
+}
+.diag-next-row code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.order-footnote {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--quiet);
+  line-height: 1.4;
+}
+.order-footnote strong { color: var(--soft); }
+
+/* ==========================================================================
+   View 3: Setup > P2P & Pairing (setup.section Plugin Slot)
+   ========================================================================== */
+.settings-shell {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+.viewport-mobile .settings-shell { grid-template-columns: 1fr; gap: 14px; }
+.settings-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.settings-rail::-webkit-scrollbar { display: none; }
+.viewport-mobile .settings-rail {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.settings-rail button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: left;
+  flex-shrink: 0;
+}
+.settings-rail button:hover { background: var(--muted); color: var(--foreground); }
+.settings-rail button[aria-selected="true"] {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.viewport-mobile .settings-rail button {
+  height: 34px;
+  padding: 0 2px;
+  margin-bottom: -1px;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  font-size: 12.5px;
+  gap: 6px;
+}
+.viewport-mobile .settings-rail button[aria-selected="true"] {
+  background: transparent;
+  border-bottom-color: var(--flame);
+}
+
+.data-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.data-table th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--quiet);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  white-space: nowrap;
+}
+.data-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.data-table tbody tr:last-child td { border-bottom: 0; }
+.data-table tbody tr:hover { background: var(--muted); }
+.viewport-mobile .col-hide-sm { display: none; }
+
+/* Toast with Undo */
+.toast {
+  position: absolute;
+  bottom: 16px;
+  right: 16px;
+  z-index: 55;
+  display: none;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border);
+  background: var(--toast-bg);
+  color: var(--toast-fg);
+  font-size: 12.5px;
+  box-shadow: var(--shadow-dialog);
+  max-width: calc(100% - 32px);
+}
+.toast.show { display: flex; }
+.toast button {
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--chrome-flame);
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+/* Native narrow-viewport mirror */
+@media (max-width: 960px) {
+  .review-bar { flex-wrap: wrap; padding: 0 8px; gap: 5px; }
+  .review-vp-group { display: none; }
+  .review-controls { margin-left: auto; flex-wrap: wrap; }
+  .review-screens { order: 3; flex: 1 0 100%; border-top: 1px solid var(--chrome-border); }
+  .review-tab { min-height: 36px; }
+  .preview-stage { padding: 8px; }
+  .mobile-bar { display: flex; }
+  .app-sidebar {
+    position: absolute;
+    top: 0; bottom: 0; left: 0;
+    transform: translateX(-100%);
+    transition: transform 180ms ease;
+    box-shadow: var(--shadow-dialog);
+    z-index: 30;
+  }
+  .app-shell.drawer-open .app-sidebar { transform: translateX(0); }
+  .app-shell.drawer-open .sidebar-scrim { display: block; }
+  .settings-shell { grid-template-columns: 1fr; gap: 14px; }
+  .settings-rail {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-rail button {
+    height: 34px;
+    padding: 0 2px;
+    margin-bottom: -1px;
+    border-radius: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    font-size: 12.5px;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .settings-rail button[aria-selected="true"] {
+    background: transparent;
+    border-bottom-color: var(--flame);
+  }
+}
+
+@media (max-width: 600px) {
+  .preview-stage { padding: 0; }
+  .device-frame { border-left: 0; border-right: 0; border-radius: 0; }
+  .review-bar { padding: 0 6px; gap: 4px; }
+  .review-brand { padding: 4px 0; }
+  .review-brand > span:not(.mark) { display: none; }
+  .review-controls { gap: 4px; padding: 4px 0; }
+  .review-tab { padding: 0 7px; font-size: 11px; min-height: 34px; }
+  .chrome-btn { height: 26px; padding: 0 6px; font-size: 10.5px; }
+  .seg-dark button { padding: 0 6px; font-size: 10.5px; }
+  .lbl-long { display: none; }
+  .lbl-short { display: inline; }
+  .app-sidebar {
+    position: fixed;
+    top: 76px;
+    bottom: 0;
+    left: 0;
+    z-index: 82;
+  }
+  .sidebar-scrim {
+    position: fixed;
+    top: 76px;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 79;
+  }
+  .page-pad { padding: 14px 12px 30px; gap: 16px; }
+  .filter-tabs { gap: 11px; }
+  .filter-tab { font-size: 12px; }
+  .machine-row { flex-direction: column; align-items: stretch; gap: 8px; padding: 12px; }
+  .machine-row-main { flex: 0 0 auto; }
+  .machine-row-right { align-items: flex-start; text-align: left; padding-top: 6px; border-top: 1px solid var(--border); }
+  .topo-grid { grid-template-columns: 1fr; }
+  .probe-step { flex-direction: column; gap: 4px; }
+  .probe-step-res { text-align: left; padding-left: 22px; }
+  .col-hide-sm { display: none; }
+  .modal-scrim { position: fixed; top: 76px; right: 0; bottom: 0; left: 0; padding: 0; align-items: flex-end; z-index: 80; }
+  .modal-box { max-width: 100%; max-height: 100%; border-radius: var(--radius-xl) var(--radius-xl) 0 0; padding: 15px 14px; }
+  .drawer-scrim { position: fixed; top: 76px; right: 0; bottom: 0; left: 0; z-index: 78; }
+  .toast { position: fixed; bottom: 12px; right: 12px; left: 12px; max-width: none; z-index: 110; }
+  .input, .select { font-size: 16px; }
+}
+</style>
+</head>
+<body>
+
+<!-- ======================================================================
+     TOP PROTOTYPE REVIEW CHROME (Matches mockups/index.html)
+     ====================================================================== -->
+<header class="review-bar" aria-label="P2P Runners mockup review controls">
+  <div class="review-brand">
+    <span class="mark" aria-hidden="true">
+      <svg viewBox="0 0 64 64" width="24" height="24">
+        <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="#111315" stroke-width="3" stroke-linejoin="round"/>
+        <path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/>
+        <path d="M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z" fill="#fff6da"/>
+        <ellipse cx="20.4" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/>
+        <ellipse cx="43.6" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/>
+        <ellipse cx="25" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/>
+        <circle cx="23.63" cy="39.26" r="1.05" fill="#fdfdfd"/>
+        <ellipse cx="39" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/>
+        <circle cx="37.63" cy="39.26" r="1.05" fill="#fdfdfd"/>
+        <path d="M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z" fill="#642d24" stroke="#111315" stroke-width="1.4" stroke-linejoin="round"/>
+        <path d="M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z" fill="#df482e"/>
+      </svg>
+    </span>
+    <span>P2P Runners<span class="review-brand-suffix"> · Gate 4 Mockup</span></span>
+    <span class="review-sub">· Magnesium</span>
+  </div>
+
+  <nav class="review-screens" role="tablist" aria-label="P2P Runners views">
+    <button type="button" class="review-tab" role="tab" data-view="compute" aria-selected="true"><span class="num">1</span><span class="lbl-long">Compute Pool</span><span class="lbl-short">Compute</span></button>
+    <button type="button" class="review-tab" role="tab" data-view="add-machine" aria-selected="false"><span class="num">2</span><span class="lbl-long">Add machine dialog</span><span class="lbl-short">Add machine</span></button>
+    <button type="button" class="review-tab" role="tab" data-view="setup-p2p" aria-selected="false"><span class="num">3</span><span class="lbl-long">Setup › P2P &amp; Pairing</span><span class="lbl-short">Setup › P2P</span></button>
+  </nav>
+
+  <div class="review-controls">
+    <div class="seg-dark" role="group" aria-label="Pool scenario">
+      <button type="button" data-scenario="dense" aria-pressed="true"><span class="lbl-long">Dense Pool</span><span class="lbl-short">Dense</span></button>
+      <button type="button" data-scenario="empty" aria-pressed="false"><span class="lbl-long">Empty Pool</span><span class="lbl-short">Empty</span></button>
+    </div>
+    <div class="seg-dark review-vp-group" role="group" aria-label="Viewport size">
+      <button type="button" data-vp="desktop" aria-pressed="true">Desktop 1440</button>
+      <button type="button" data-vp="mobile" aria-pressed="false">Mobile 390</button>
+    </div>
+    <button type="button" id="themeToggle" class="chrome-btn" title="Toggle light/dark theme (T)">
+      <svg class="icon icon-sm" id="themeIcon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      <span id="themeLabel">Dark</span>
+    </button>
+    <a class="chrome-btn chrome-link" href="./index.html" title="Back to 7-screen v1 mockup">
+      <span>Mockups</span>
+    </a>
+    <a class="chrome-btn chrome-link" href="../site/handoffs.html" title="Back to Goal Handoffs Hub">
+      <span>Handoffs</span>
+    </a>
+  </div>
+</header>
+
+<!-- ======================================================================
+     DEVICE PREVIEW STAGE
+     ====================================================================== -->
+<div class="preview-stage">
+  <div id="deviceFrame" class="device-frame viewport-desktop">
+    <div id="appRoot" style="display:flex;flex:1 1 auto;min-height:0;flex-direction:column;"></div>
+
+    <!-- Machine Detail Drawer -->
+    <div id="drawerScrim" class="drawer-scrim" role="dialog" aria-modal="true" aria-label="Machine transport details">
+      <div class="slide-drawer">
+        <div class="drawer-head">
+          <div style="min-width:0;">
+            <strong id="drawerTitle" class="mono" style="font-size:14px;">Machine</strong>
+            <div id="drawerSub" class="text-quiet" style="font-size:12px;"></div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" id="closeDrawerBtn" aria-label="Close details">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
+        </div>
+        <div id="drawerBody" class="drawer-body"></div>
+      </div>
+    </div>
+
+    <!-- Add Machine Modal -->
+    <div id="machineModal" class="modal-scrim" role="dialog" aria-modal="true" aria-label="Add machine">
+      <div class="modal-box" id="machineModalBody"></div>
+    </div>
+
+    <!-- Toast with Undo -->
+    <div id="toast" class="toast" role="status" aria-live="polite">
+      <span id="toastText"></span>
+      <button type="button" id="toastUndo" style="display:none;">Undo</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  /* ========================================================================
+     Inline SVG Icons & Authentic Thermy Mark
+     ======================================================================== */
+  const ICONS = {
+    home: '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>',
+    book: '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/>',
+    flask: '<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/><path d="M6.453 15h11.094"/><path d="M8.5 2h7"/>',
+    settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+    plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    menu: '<line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/>',
+    x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+    shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+    key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
+    git: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/>',
+    plug: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
+    server: '<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+    radio: '<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>',
+    eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>'
+  };
+  const ico = (name, cls = 'icon') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+  const statusHtml = (tone, label) => `<span class="status status-${tone}"><span class="dot dot-${tone}"></span><span>${esc(label)}</span></span>`;
+  const markHtml = () => `<span class="mark" aria-hidden="true"><svg viewBox="0 0 64 64" width="24" height="24"><path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="#111315" stroke-width="3" stroke-linejoin="round"/><path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/><path d="M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z" fill="#fff6da"/><ellipse cx="20.4" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/><ellipse cx="43.6" cy="48.2" rx="3.6" ry="2.1" fill="#ffad7c" opacity="0.9"/><ellipse cx="25" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/><circle cx="23.63" cy="39.26" r="1.05" fill="#fdfdfd"/><ellipse cx="39" cy="41.5" rx="3.8" ry="5.1" fill="#111315"/><circle cx="37.63" cy="39.26" r="1.05" fill="#fdfdfd"/><path d="M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z" fill="#642d24" stroke="#111315" stroke-width="1.4" stroke-linejoin="round"/><path d="M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z" fill="#df482e"/></svg></span>`;
+
+  function esc(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  /* ========================================================================
+     Public-Safe Fixture Data (RFC 5737 & .example ONLY — Zero Private Hosts)
+     ======================================================================== */
+  const INITIAL_MACHINES = [
+    {
+      id: 'gpu-box-1',
+      name: 'gpu-box-1',
+      devicesSummary: '2× RTX 4090',
+      os: 'Linux x86_64 · systemd',
+      transportKind: 'direct',
+      transportLabel: 'Direct NATS',
+      transportTone: 'good',
+      rtt: '0.6 ms',
+      transportDetail: 'TLS :4222',
+      wallProof: 'wall-container verified',
+      hb: '1s ago',
+      negotiatedPath: 'Direct NATS over TLS :4222 (203.0.113.10:4222) — Auto-probe Step 1 PASS',
+      handshake: 'Ed25519 NKey + Noise / TLS 1.3 · 0 bytes user data via signaling',
+      signalingBytes: '0 B (direct path — signaling bypassed)',
+      gitFetchPath: 'Direct git-http (https://control.example/git/llama-prefill-cuda.git)',
+      fingerprint: 'ed25519:7c4e1b…90a2',
+      devices: [
+        { name: 'RTX 4090 #0 · 24 GB CUDA', run: 'llama-prefill-cuda / run-04 (shared turns)', util: '82%' },
+        { name: 'RTX 4090 #1 · 24 GB CUDA', run: 'Idle · ready for allocation', util: '4%' }
+      ]
+    },
+    {
+      id: 'mac-studio-home',
+      name: 'mac-studio-home',
+      devicesSummary: 'Apple M3 Ultra · Metal',
+      os: 'macOS arm64 · launchd native',
+      transportKind: 'webrtc',
+      transportLabel: 'WebRTC P2P',
+      transportTone: 'good',
+      rtt: '18 ms',
+      transportDetail: 'DTLS + Noise · direct UDP · 0 B via signaling',
+      wallProof: 'wall-os verified',
+      hb: '2s ago',
+      negotiatedPath: 'WebRTC DataChannel P2P (ICE srflx <-> srflx direct UDP) — Auto-probe Step 3 PASS',
+      handshake: 'Ed25519 + Noise_IK + DTLS 1.2 · 0 bytes user data via signaling',
+      signalingBytes: '1.8 KiB SDP/ICE handshake only (signaling socket closed · 0 B user data)',
+      gitFetchPath: 'git-http DataChannel (muxed over P2P DataChannel · 0 B via signaling)',
+      fingerprint: 'ed25519:3a91df…e41b',
+      devices: [
+        { name: 'Apple M3 Ultra · 192 GB Unified (Metal)', run: 'mlx-quant-bench / run-02 (dedicated)', util: '64%' }
+      ]
+    },
+    {
+      id: 'lab-a100-02',
+      name: 'lab-a100-02',
+      devicesSummary: '1× A100 80GB',
+      os: 'Linux x86_64 · systemd',
+      transportKind: 'tailscale',
+      transportLabel: 'Tailscale',
+      transportTone: 'good',
+      rtt: '9 ms',
+      transportDetail: 'tailnet direct',
+      wallProof: 'wall-container verified',
+      hb: '2s ago',
+      negotiatedPath: 'Tailscale tailnet direct peer (tailscale status --json verified) — Auto-probe Step 2 PASS',
+      handshake: 'Ed25519 + Noise (NKey over WireGuard tailnet) · 0 bytes user data via signaling',
+      signalingBytes: '0 B (tailnet direct — signaling bypassed)',
+      gitFetchPath: 'Direct git-http over tailnet (https://control.example/git/...)',
+      fingerprint: 'ed25519:b2804c…51f7',
+      devices: [
+        { name: 'NVIDIA A100 · 80 GB CUDA', run: 'flash-decode-a100 / run-07 (dedicated)', util: '91%' }
+      ]
+    },
+    {
+      id: 'edge-box-west',
+      name: 'edge-box-west',
+      devicesSummary: '1× RTX 3090',
+      os: 'Linux x86_64 · systemd',
+      transportKind: 'wireguard',
+      transportLabel: 'WireGuard',
+      transportTone: 'good',
+      rtt: '14 ms',
+      transportDetail: 'thermite0 /32 peer',
+      wallProof: 'wall-container verified',
+      hb: '3s ago',
+      negotiatedPath: 'WireGuard thermite0 host route (AllowedIPs = 198.51.100.1/32) — Auto-probe Step 2 PASS',
+      handshake: 'Ed25519 + Noise (NKey over Curve25519 thermite0 tunnel) · 0 bytes user data via signaling',
+      signalingBytes: '0 B (WireGuard tunnel — signaling bypassed)',
+      gitFetchPath: 'Direct git-http over thermite0 (http://198.51.100.1:8800/git/...)',
+      fingerprint: 'ed25519:5f12a8…7d03',
+      devices: [
+        { name: 'NVIDIA RTX 3090 · 24 GB CUDA', run: 'Idle · ready for allocation', util: '6%' }
+      ]
+    }
+  ];
+
+  const INITIAL_PEERS = [
+    { id: 'gpu-box-1', name: 'gpu-box-1', type: 'Runner', fingerprint: 'ed25519:7c4e1b…90a2', lastTransport: 'Direct NATS · 0.6 ms', lastSeen: '1s ago' },
+    { id: 'mac-studio-home', name: 'mac-studio-home', type: 'Runner', fingerprint: 'ed25519:3a91df…e41b', lastTransport: 'WebRTC P2P · 18 ms', lastSeen: '2s ago' },
+    { id: 'lab-a100-02', name: 'lab-a100-02', type: 'Runner', fingerprint: 'ed25519:b2804c…51f7', lastTransport: 'Tailscale · 9 ms', lastSeen: '2s ago' },
+    { id: 'edge-box-west', name: 'edge-box-west', type: 'Runner', fingerprint: 'ed25519:5f12a8…7d03', lastTransport: 'WireGuard · 14 ms', lastSeen: '3s ago' },
+    { id: 'owner-laptop-web', name: 'owner-laptop-browser', type: 'Browser', fingerprint: 'ed25519:8d04ae…c12f', lastTransport: 'WebRTC P2P (SAS) · 21 ms', lastSeen: '4m ago' },
+    { id: 'owner-phone-pwa', name: 'owner-phone-pwa', type: 'Browser', fingerprint: 'ed25519:1e77b3…9a04', lastTransport: 'WebRTC P2P (SAS) · 29 ms', lastSeen: '18m ago' }
+  ];
+
+  const TOPOLOGIES = {
+    direct: {
+      id: 'direct',
+      label: 'Topology A: Same LAN / Direct',
+      sub: 'Direct NATS port reachable',
+      steps: [
+        {
+          n: '01',
+          name: 'Direct NATS probe',
+          detail: '203.0.113.10:4222 / wss://control.example/nats',
+          tone: 'good',
+          result: 'PASS · 1.2 ms'
+        },
+        {
+          n: '02',
+          name: 'Tailscale / WireGuard overlay',
+          detail: 'Bypassed — direct NATS already connected',
+          tone: 'idle',
+          result: 'Skipped'
+        },
+        {
+          n: '03',
+          name: 'WebRTC DataChannel P2P',
+          detail: 'Bypassed — avoids WebRTC framing overhead',
+          tone: 'idle',
+          result: 'Skipped'
+        }
+      ],
+      outcomeTone: 'good',
+      outcomeTitle: 'Auto-selected: Direct NATS',
+      outcomeBody: 'Skips WebRTC overhead — honors Runtime Preference (Direct > WireGuard/Tailscale > WebRTC). 0 B sent via signaling.'
+    },
+    nat: {
+      id: 'nat',
+      label: 'Topology B: Home / Cloud NAT',
+      sub: 'No inbound ports or VPN',
+      steps: [
+        {
+          n: '01',
+          name: 'Direct NATS probe',
+          detail: '203.0.113.10:4222 / wss://control.example/nats',
+          tone: 'idle',
+          result: 'Timeout · 1.5s'
+        },
+        {
+          n: '02',
+          name: 'Tailscale / WireGuard overlay',
+          detail: 'Inspecting tailscale status & wg interfaces',
+          tone: 'idle',
+          result: 'Not detected'
+        },
+        {
+          n: '03',
+          name: 'Stateless Signaling + Direct ICE',
+          detail: '1.8 KB SDP/ICE exchange -> UDP hole-punch -> DTLS + Noise_IK',
+          tone: 'good',
+          result: 'Connected · 19 ms'
+        }
+      ],
+      outcomeTone: 'good',
+      outcomeTitle: 'Auto-selected: WebRTC DataChannel P2P',
+      outcomeBody: 'Direct P2P UDP/DTLS connected (19 ms). Signaling socket closed immediately after handshake; 0 B user data relayed.'
+    },
+    symnat: {
+      id: 'symnat',
+      label: 'Topology C: Strict Symmetric NAT',
+      sub: 'Direct UDP blocked (error state)',
+      steps: [
+        {
+          n: '01',
+          name: 'Direct NATS probe',
+          detail: '203.0.113.10:4222 / wss://control.example/nats',
+          tone: 'idle',
+          result: 'Timeout · 1.5s'
+        },
+        {
+          n: '02',
+          name: 'Tailscale / WireGuard overlay',
+          detail: 'No active overlay interface found',
+          tone: 'idle',
+          result: 'None'
+        },
+        {
+          n: '03',
+          name: 'WebRTC ICE negotiation',
+          detail: 'Symmetric NAT — direct UDP blocked on both peers',
+          tone: 'wrong',
+          result: 'Blocked'
+        }
+      ],
+      outcomeTone: 'wrong',
+      outcomeTitle: 'Direct UDP blocked — Zero Cloud Data Relay',
+      outcomeBody: 'Thermite never relays your code or traffic through our servers. Pick one of the private paths below:'
+    }
+  };
+
+  /* ========================================================================
+     Reactive Prototype State
+     ======================================================================== */
+  const state = {
+    view: 'compute', // 'compute' | 'add-machine' | 'setup-p2p'
+    scenario: 'dense', // 'dense' | 'empty'
+    viewport: 'desktop', // 'desktop' | 'mobile'
+    theme: 'light',
+    drawerOpen: false, // mobile sidebar drawer
+    transportFilter: 'all', // 'all' | 'direct' | 'webrtc' | 'tailscale' | 'wireguard'
+    selectedMachineId: null,
+    machines: INITIAL_MACHINES.map(m => ({ ...m, devices: m.devices.map(d => ({ ...d })) })),
+
+    // Add Machine Dialog state
+    modalOpen: false,
+    addMode: 'easy', // 'easy' | 'advanced'
+    advSubMode: 'direct', // 'direct' | 'tailscale' | 'wireguard'
+    directEndpointMode: 'tls', // 'tls' | 'wss'
+    tsUseAuthKeyFile: false,
+    tsUserspace: false,
+    pairTokenVersion: 1,
+    pairTokenMasked: false,
+    pairSecondsLeft: 14 * 60 + 52, // 14:52
+    probeTopology: 'nat', // 'direct' | 'nat' | 'symnat'
+
+    // Setup > P2P & Pairing state
+    setupTab: 'p2p', // 'providers' | 'policy' | 'plugins' | 'p2p'
+    signalingMode: 'default', // 'default' | 'self-hosted'
+    customSignalingUrl: 'wss://signal.your-domain.example',
+    selfHostedTurnEnabled: false,
+    selfHostedTurnUrl: 'turns:turn.your-domain.example:5349',
+    signalingTested: false,
+    peerFilter: 'all', // 'all' | 'Runner' | 'Browser'
+    peers: INITIAL_PEERS.map(p => ({ ...p }))
+  };
+
+  /* ========================================================================
+     Helpers: Pairing Command, Countdown, Copy, Toast
+     ======================================================================== */
+  function currentPairPlaceholder() {
+    return state.pairTokenVersion === 1
+      ? 'thm_pair_v1_<sample_placeholder>'
+      : `thm_pair_v1_<sample_placeholder_${state.pairTokenVersion}>`;
+  }
+
+  function currentDirectTokenPlaceholder() {
+    return state.pairTokenVersion === 1
+      ? 'thm_join_<one_time_token>'
+      : `thm_join_<one_time_token_${state.pairTokenVersion}>`;
+  }
+
+  function fmtCountdown(sec) {
+    const clamped = Math.max(0, sec);
+    const m = Math.floor(clamped / 60);
+    const s = clamped % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  let toastTimer = null;
+  let toastUndoCb = null;
+  function showToast(msg, undoCb = null) {
+    const el = document.getElementById('toast');
+    const txt = document.getElementById('toastText');
+    const undo = document.getElementById('toastUndo');
+    txt.textContent = msg;
+    toastUndoCb = undoCb;
+    undo.style.display = undoCb ? 'inline-block' : 'none';
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 4500);
+  }
+  document.getElementById('toastUndo').addEventListener('click', () => {
+    if (toastUndoCb) {
+      const cb = toastUndoCb;
+      toastUndoCb = null;
+      document.getElementById('toast').classList.remove('show');
+      cb();
+    }
+  });
+
+  function copyText(text, label) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    showToast(`Copied ${label}`);
+  }
+
+  /* ========================================================================
+     5-Slot App Shell Wrapper (Home, Compute, Knowledge, Campaigns, Setup)
+     ======================================================================== */
+  function wrapShell(activeNav, mainHtml) {
+    const activeMachines = state.scenario === 'empty' ? [] : state.machines;
+    return `
+      <div class="app-shell ${state.drawerOpen ? 'drawer-open' : ''}">
+        <aside class="app-sidebar" aria-label="Main navigation">
+          <div class="sidebar-head">
+            <button type="button" class="sidebar-brand" data-nav="compute">
+              ${markHtml()}
+              <span>Thermite</span>
+            </button>
+          </div>
+
+          <nav class="sidebar-nav" aria-label="Primary 5-slot navigation">
+            <button type="button" class="nav-line ${activeNav === 'home' ? 'active' : ''}" data-nav="home">
+              ${ico('home')} <span class="truncate">Home</span>
+            </button>
+            <button type="button" class="nav-line ${activeNav === 'compute' ? 'active' : ''}" data-nav="compute">
+              ${ico('cpu')} <span class="truncate">Compute</span>
+              <span class="nav-count">${activeMachines.length}</span>
+            </button>
+            <button type="button" class="nav-line ${activeNav === 'knowledge' ? 'active' : ''}" data-nav="knowledge">
+              ${ico('book')} <span class="truncate">Knowledge</span>
+            </button>
+
+            <div class="nav-group-sep"></div>
+
+            <div class="nav-row">
+              <button type="button" class="nav-line ${activeNav === 'campaigns' ? 'active' : ''}" data-nav="campaigns">
+                ${ico('flask')} <span class="truncate">Campaigns</span>
+              </button>
+            </div>
+            <ul class="nav-list">
+              <li>
+                <button type="button" class="nav-item" data-nav="campaigns">
+                  <span class="dot dot-working"></span>
+                  <span class="truncate">llama-prefill-cuda</span>
+                  <span class="nav-delta text-good">+18.4%</span>
+                </button>
+              </li>
+              <li>
+                <button type="button" class="nav-item" data-nav="campaigns">
+                  <span class="dot dot-good"></span>
+                  <span class="truncate">mlx-quant-bench</span>
+                  <span class="nav-delta text-good">4/5</span>
+                </button>
+              </li>
+            </ul>
+          </nav>
+
+          <div class="sidebar-foot">
+            <button type="button" class="nav-line ${activeNav === 'setup' ? 'active' : ''}" data-nav="setup">
+              ${ico('settings')} <span class="truncate">Setup</span>
+            </button>
+            <div class="nav-line" style="cursor:default;pointer-events:none;">
+              <span class="avatar-square">O</span>
+              <span class="truncate">owner</span>
+              <span class="text-quiet mono" style="margin-left:auto;font-size:11px;">v1.0</span>
+            </div>
+          </div>
+        </aside>
+
+        <div class="sidebar-scrim" id="sidebarScrim"></div>
+
+        <div class="app-main-wrap">
+          <div class="mobile-bar">
+            <button type="button" class="btn btn-ghost btn-icon" id="openSidebarBtn" aria-label="Open menu">
+              ${ico('menu')}
+            </button>
+            ${markHtml()}
+            <strong class="truncate" style="font-size:14px;">${activeNav === 'setup' ? 'Setup › P2P & Pairing' : 'Compute'}</strong>
+          </div>
+          ${mainHtml}
+        </div>
+      </div>`;
+  }
+
+  /* ========================================================================
+     VIEW 1: Compute — Machine Pool + Live Transport Status
+     ======================================================================== */
+  function renderComputeView() {
+    const activeMachines = state.scenario === 'empty' ? [] : state.machines;
+    const totalDevices = activeMachines.reduce((sum, m) => sum + m.devices.length, 0);
+    const filtered = activeMachines.filter(m => state.transportFilter === 'all' || m.transportKind === state.transportFilter);
+
+    const stateSentence = activeMachines.length === 0
+      ? '0 enrolled machines · Easy P2P connects remote GPUs behind NAT with zero port forwarding or VPN.'
+      : `${activeMachines.length} enrolled machines · ${totalDevices} hardware devices · Direct NATS, WebRTC P2P, Tailscale, and WireGuard online.`;
+
+    const main = `
+      <div class="app-scroll">
+        <div class="page-pad">
+          <div class="page-head">
+            <div style="min-width:0;flex:1;">
+              <h1 class="page-title">Compute</h1>
+              <div class="text-quiet" style="font-size:13px;margin-top:3px;">${esc(stateSentence)}</div>
+            </div>
+            <button type="button" class="btn btn-main" id="openAddMachineBtn">
+              ${ico('plus', 'icon icon-sm')} Add machine
+            </button>
+          </div>
+
+          ${activeMachines.length === 0 ? `
+            <section class="empty-pool-box" aria-label="Empty machine pool">
+              <strong style="font-size:15px;">No machines in pool</strong>
+              <p>Easy P2P works behind NAT with zero port forwarding or VPN — user code and artifacts travel directly peer-to-peer and never touch Thermite's servers.</p>
+              <div style="padding-top:6px;">
+                <button type="button" class="btn btn-main" id="emptyAddMachineBtn">
+                  ${ico('plus', 'icon icon-sm')} Add machine
+                </button>
+              </div>
+            </section>
+          ` : `
+            <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--border);">
+              <div class="filter-tabs" style="border-bottom:0;" role="tablist" aria-label="Filter by transport mode">
+                ${[
+                  ['all', `All (${activeMachines.length})`],
+                  ['direct', 'Direct NATS'],
+                  ['webrtc', 'WebRTC P2P'],
+                  ['tailscale', 'Tailscale'],
+                  ['wireguard', 'WireGuard']
+                ].map(([k, lbl]) => `
+                  <button type="button" class="filter-tab" data-transport-filter="${k}" aria-pressed="${state.transportFilter === k}">${lbl}</button>
+                `).join('')}
+              </div>
+              <span class="meta-mono" style="padding-bottom:7px;">Click any machine to inspect transport &amp; handshake proof</span>
+            </div>
+
+            <section class="pool-table-wrap" aria-label="Enrolled machines">
+              ${filtered.length === 0 ? `
+                <div style="padding:18px 16px;font-size:13px;color:var(--quiet);">
+                  No machines match this transport filter. <button type="button" class="text-action" data-transport-filter="all" style="color:var(--flame);">Show all</button>
+                </div>
+              ` : filtered.map(m => `
+                <button type="button" class="machine-row ${state.selectedMachineId === m.id ? 'selected' : ''}" data-open-machine="${esc(m.id)}">
+                  <div class="machine-row-main">
+                    <div class="machine-row-top">
+                      <strong class="mono" style="font-size:14px;">${esc(m.name)}</strong>
+                      <span class="text-soft" style="font-size:13px;font-weight:500;">${esc(m.devicesSummary)}</span>
+                      <span class="meta-mono">· ${esc(m.os)}</span>
+                    </div>
+                    <div class="machine-row-sub">
+                      ${statusHtml(m.transportTone, m.transportLabel)}
+                      <span class="mono tabular">${esc(m.rtt)}</span>
+                      <span>·</span>
+                      <span class="mono">${esc(m.transportDetail)}</span>
+                    </div>
+                  </div>
+
+                  <div class="machine-row-right">
+                    <span class="mono text-good" style="font-size:12px;font-weight:600;">${esc(m.wallProof)}</span>
+                    <span class="meta-mono">hb ${esc(m.hb)} · ${m.devices.length} device${m.devices.length === 1 ? '' : 's'}</span>
+                  </div>
+                </button>
+              `).join('')}
+            </section>
+          `}
+        </div>
+      </div>`;
+
+    return wrapShell('compute', main);
+  }
+
+  /* ========================================================================
+     Machine Detail Drawer (Right Slide-Over)
+     ======================================================================== */
+  function openMachineDrawer(machineId) {
+    const m = state.machines.find(x => x.id === machineId);
+    if (!m) return;
+    state.selectedMachineId = m.id;
+    document.getElementById('drawerTitle').textContent = m.name;
+    document.getElementById('drawerSub').textContent = `${m.devicesSummary} · ${m.os}`;
+
+    document.getElementById('drawerBody').innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        ${statusHtml(m.transportTone, `${m.transportLabel} · ${m.rtt}`)}
+        <span class="mono text-good" style="font-size:12px;font-weight:600;">${esc(m.wallProof)}</span>
+      </div>
+
+      <div class="callout-strip">
+        <span style="min-width:0;"><strong>Zero-data-relay verified:</strong> <span class="mono">${esc(m.signalingBytes)}</span></span>
+      </div>
+
+      <section class="card card-pad" style="padding:12px 14px;" aria-label="Transport and handshake proof">
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">Transport &amp; handshake proof</div>
+        <table class="kv-table">
+          <tbody>
+            <tr><th>Negotiated path</th><td class="mono" style="font-size:12px;">${esc(m.negotiatedPath)}</td></tr>
+            <tr><th>Handshake</th><td class="mono" style="font-size:12px;">${esc(m.handshake)}</td></tr>
+            <tr><th>Peer fingerprint</th><td class="mono" style="font-size:12px;">${esc(m.fingerprint)}</td></tr>
+            <tr><th>Git fetch path</th><td class="mono" style="font-size:12px;">${esc(m.gitFetchPath)}</td></tr>
+            <tr><th>Isolation wall</th><td class="mono" style="font-size:12px;">${esc(m.wallProof)}</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="card" style="overflow:hidden;" aria-label="Attached devices">
+        <div style="padding:9px 14px;border-bottom:1px solid var(--border);background:var(--sidebar);font-size:12.5px;font-weight:600;">
+          Hardware devices (${m.devices.length})
+        </div>
+        ${m.devices.map((d, idx) => `
+          <div style="padding:10px 14px;${idx ? 'border-top:1px solid var(--border);' : ''}display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div style="min-width:0;">
+              <div style="font-size:13px;font-weight:600;">${esc(d.name)}</div>
+              <div class="text-quiet" style="font-size:12px;margin-top:2px;">${esc(d.run)}</div>
+            </div>
+            <span class="mono tabular text-soft" style="font-size:12px;flex-shrink:0;">${esc(d.util)}</span>
+          </div>
+        `).join('')}
+      </section>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;margin-top:auto;border-top:1px solid var(--border);">
+        <button type="button" class="btn btn-sm" id="drawerSelfTestBtn">Wall self-test</button>
+        <button type="button" class="btn btn-danger btn-sm" id="drawerRevokeBtn">Revoke peer</button>
+        <button type="button" class="btn btn-danger btn-sm" id="drawerRemoveBtn" style="margin-left:auto;">Remove machine</button>
+      </div>`;
+
+    document.getElementById('drawerScrim').classList.add('open');
+
+    document.getElementById('drawerSelfTestBtn').onclick = () => {
+      showToast(`${m.name}: ${m.wallProof} (0.4s)`);
+    };
+    document.getElementById('drawerRevokeBtn').onclick = () => {
+      const removedPeer = state.peers.find(p => p.id === m.id);
+      state.peers = state.peers.filter(p => p.id !== m.id);
+      closeMachineDrawer();
+      render();
+      showToast(`Revoked peer key for ${m.name}`, () => {
+        if (removedPeer) state.peers.unshift(removedPeer);
+        render();
+      });
+    };
+    document.getElementById('drawerRemoveBtn').onclick = () => {
+      const idx = state.machines.findIndex(x => x.id === m.id);
+      const removed = state.machines[idx];
+      state.machines = state.machines.filter(x => x.id !== m.id);
+      closeMachineDrawer();
+      render();
+      showToast(`Removed ${m.name} from compute pool`, () => {
+        if (removed) state.machines.splice(Math.max(0, idx), 0, removed);
+        render();
+      });
+    };
+  }
+
+  function closeMachineDrawer() {
+    state.selectedMachineId = null;
+    document.getElementById('drawerScrim').classList.remove('open');
+    document.querySelectorAll('.machine-row.selected').forEach(el => el.classList.remove('selected'));
+  }
+
+  /* ========================================================================
+     VIEW 2: Add Machine Dialog (Easy Default vs Advanced + Auto-Probe)
+     ======================================================================== */
+  function renderEasyModalBody() {
+    const pairToken = currentPairPlaceholder();
+    const rawCmd = `thermite join --pair ${pairToken}`;
+    const shownCmd = state.pairTokenMasked
+      ? 'thermite join --pair thm_pair_v1_••••••••••••'
+      : rawCmd;
+    const topo = TOPOLOGIES[state.probeTopology] || TOPOLOGIES.nat;
+
+    return `
+      <p class="text-soft" style="margin:0;font-size:12.5px;">
+        Works behind NAT with zero ports or VPN. Auto-picks Direct NATS if reachable, else direct P2P WebRTC DataChannel. <strong>Zero user data ever touches Thermite's servers.</strong>
+      </p>
+
+      <div>
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <span class="field-label" style="margin:0;">One-time pairing command</span>
+          <span class="mono tabular text-quiet" style="font-size:11.5px;">
+            One-time · expires in <strong id="pairCountdown" style="color:var(--foreground);">${fmtCountdown(state.pairSecondsLeft)}</strong> · never shown again
+          </span>
+        </div>
+
+        <div class="cmd-box" id="easyPairCmdBox">${esc(shownCmd)}</div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;">
+          <span class="text-quiet" style="font-size:12px;">Not stored — copy once · Ed25519 NKey stays on runner</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs" id="togglePairMaskBtn" aria-label="${state.pairTokenMasked ? 'Show command token' : 'Mask command token'}">
+              ${ico(state.pairTokenMasked ? 'eye' : 'eyeOff', 'icon icon-sm')}
+              <span>${state.pairTokenMasked ? 'Show' : 'Mask'}</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="regenPairBtn">
+              ${ico('refresh', 'icon icon-sm')} New token
+            </button>
+            <button type="button" class="btn btn-main btn-sm" id="copyEasyCmdBtn">
+              ${ico('copy', 'icon icon-sm')} Copy command
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Auto-Probe Simulator -->
+      <div style="border-top:1px solid var(--border);padding-top:9px;display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;">Interactive auto-probe simulator</strong>
+          <span class="text-quiet" style="font-size:12px;">Click a network topology to inspect CLI auto-negotiation</span>
+        </div>
+
+        <div class="topo-grid" role="group" aria-label="Network topology scenarios">
+          ${Object.values(TOPOLOGIES).map(t => `
+            <button type="button" class="topo-btn" data-topo="${t.id}" aria-pressed="${state.probeTopology === t.id}">
+              <span class="topo-title">${esc(t.label)}</span>
+              <span class="topo-sub">${esc(t.sub)}</span>
+            </button>
+          `).join('')}
+        </div>
+
+        <div class="probe-list" aria-label="Auto-probe waterfall steps">
+          ${topo.steps.map(st => `
+            <div class="probe-step">
+              <div class="probe-step-left">
+                <span class="probe-step-num">${st.n}</span>
+                <div class="probe-step-body">
+                  <div style="font-weight:600;color:var(--foreground);">${esc(st.name)}</div>
+                  <div class="probe-step-detail">${esc(st.detail)}</div>
+                </div>
+              </div>
+              <div class="probe-step-res">${statusHtml(st.tone, st.result)}</div>
+            </div>
+          `).join('')}
+        </div>
+
+        ${topo.id === 'symnat' ? `
+          <div class="callout-strip tone-wrong" style="flex-direction:column;align-items:stretch;" role="alert">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              ${statusHtml('wrong', topo.outcomeTitle)}
+            </div>
+            <div style="color:var(--foreground);font-size:12px;">
+              <strong>Thermite never relays your code or traffic through our servers.</strong> Choose one of these private transport paths instead:
+            </div>
+            <div class="diag-next-list">
+              <div class="diag-next-row">
+                <span><strong>(a)</strong> <code>thermite join --via tailscale --pair ${esc(pairToken)}</code></span>
+                <button type="button" class="btn btn-xs" data-copy-literal="${esc(`thermite join --via tailscale --pair ${pairToken}`)}">Copy</button>
+              </div>
+              <div class="diag-next-row">
+                <span><strong>(b)</strong> <code>thermite join --via wireguard --pair ${esc(pairToken)}</code></span>
+                <button type="button" class="btn btn-xs" data-copy-literal="${esc(`thermite join --via wireguard --pair ${pairToken}`)}">Copy</button>
+              </div>
+              <div class="diag-next-row">
+                <span><strong>(c)</strong> Configure self-hosted TURN / WSS URL</span>
+                <button type="button" class="btn btn-xs" id="jumpSetupTurnBtn">Open Setup › P2P</button>
+              </div>
+            </div>
+          </div>
+        ` : `
+          <div class="callout-strip" style="flex-direction:column;align-items:flex-start;gap:4px;">
+            ${statusHtml('good', topo.outcomeTitle)}
+            <div class="text-soft" style="font-size:12px;">${esc(topo.outcomeBody)}</div>
+          </div>
+        `}
+      </div>
+
+      <div class="order-footnote">
+        <strong>Easiness default:</strong> <span class="mono">WebRTC P2P → Direct → WireGuard/Tailscale</span>
+        <span style="margin:0 6px;">·</span>
+        <strong>Auto-selected priority:</strong> <span class="mono">Direct NATS → WireGuard/Tailscale → WebRTC P2P</span>
+      </div>`;
+  }
+
+  function renderAdvancedModalBody() {
+    let subBody = '';
+    if (state.advSubMode === 'direct') {
+      const cmd = state.directEndpointMode === 'tls'
+        ? `thermite join http://203.0.113.10:8800 --token ${currentDirectTokenPlaceholder()}`
+        : `thermite join https://control.example --token ${currentDirectTokenPlaceholder()} --prefer-ws`;
+      subBody = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span class="field-label" style="margin:0;">Direct NATS path</span>
+          <div class="seg" role="group" aria-label="Direct endpoint protocol">
+            <button type="button" data-direct-proto="tls" aria-pressed="${state.directEndpointMode === 'tls'}">Direct TLS (:4222)</button>
+            <button type="button" data-direct-proto="wss" aria-pressed="${state.directEndpointMode === 'wss'}">WSS (wss://control.example/nats)</button>
+          </div>
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px;gap:8px;flex-wrap:wrap;">
+            <span class="field-label" style="margin:0;">Classic join command</span>
+            <span class="mono tabular text-quiet" style="font-size:11.5px;">One-time · expires in <strong id="pairCountdown" style="color:var(--foreground);">${fmtCountdown(state.pairSecondsLeft)}</strong> · Not stored</span>
+          </div>
+          <div class="cmd-box">${esc(cmd)}</div>
+          <div class="field-hint">${state.directEndpointMode === 'tls'
+            ? 'Runner fetches <span class="mono">/v1/health</span> from Control and auto-connects directly over NATS TLS <span class="mono">:4222</span> (zero WebRTC overhead).'
+            : 'Proxies NATS over <span class="mono">wss://control.example/nats</span> via <span class="mono">--prefer-ws</span> (or <span class="mono">THERMITE_NATS_PREFER_WS=1</span>) through your reverse proxy.'}</div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="regenPairBtn">${ico('refresh', 'icon icon-sm')} New token</button>
+          <button type="button" class="btn btn-main btn-sm" data-copy-literal="${esc(cmd)}">${ico('copy', 'icon icon-sm')} Copy command</button>
+        </div>`;
+    } else if (state.advSubMode === 'tailscale') {
+      const flags = [];
+      if (state.tsUseAuthKeyFile) flags.push('--tailscale-auth-key-file /run/secrets/ts-authkey');
+      const cmd = `thermite join --via tailscale --pair ${currentPairPlaceholder()}${flags.length ? ' ' + flags.join(' ') : ''}`;
+      subBody = `
+        <p class="text-soft" style="margin:0;font-size:12.5px;">
+          Auto-inspects <span class="mono">tailscale status --json</span> to resolve peer reachability over your tailnet. Supports headless <span class="mono">--tailscale-auth-key-file</span> for unattended VMs.
+        </p>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--soft);">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="tsAuthKeyChk" ${state.tsUseAuthKeyFile ? 'checked' : ''} /> Headless <span class="mono">--tailscale-auth-key-file</span>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="tsUserspaceChk" ${state.tsUserspace ? 'checked' : ''} /> Show non-root <span class="mono">tailscaled</span> helper
+          </label>
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px;gap:8px;flex-wrap:wrap;">
+            <span class="field-label" style="margin:0;">Tailscale join command</span>
+            <span class="mono tabular text-quiet" style="font-size:11.5px;">One-time · expires in <strong id="pairCountdown" style="color:var(--foreground);">${fmtCountdown(state.pairSecondsLeft)}</strong> · Not stored</span>
+          </div>
+          <div class="cmd-box">${esc(cmd)}</div>
+        </div>
+        ${state.tsUserspace ? `
+          <div class="callout-strip tone-needs" style="flex-direction:column;align-items:flex-start;gap:4px;">
+            <strong style="color:var(--foreground);font-size:12px;">Non-root userspace Tailscale helper</strong>
+            <span class="text-soft" style="font-size:12px;">
+              On containers or hosts without <span class="mono">/dev/net/tun</span>, start <span class="mono">tailscaled -tun=userspace-networking --socks5-server=127.0.0.1:1055</span> before running <span class="mono">thermite join --via tailscale</span>.
+            </span>
+          </div>
+        ` : ''}
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="regenPairBtn">${ico('refresh', 'icon icon-sm')} New token</button>
+          <button type="button" class="btn btn-main btn-sm" data-copy-literal="${esc(cmd)}">${ico('copy', 'icon icon-sm')} Copy command</button>
+        </div>`;
+    } else {
+      const wgConf = `[Interface]
+PrivateKey = <RUN: umask 077 && wg genkey>
+Address = 198.51.100.2/32
+
+[Peer]
+PublicKey = <CONTROL_WG_PUBLIC_KEY>
+Endpoint = 203.0.113.10:51820
+AllowedIPs = 198.51.100.1/32
+PersistentKeepalive = 25`;
+      subBody = `
+        <p class="text-soft" style="margin:0;font-size:12.5px;">
+          Scoped least-privilege <span class="mono">/32</span> host route — only Thermite Control (<span class="mono">198.51.100.1/32</span>) is routed over <span class="mono">thermite0</span>. Generate keys locally with <span class="mono">wg genkey</span>; private keys never leave the host.
+        </p>
+        <div>
+          <span class="field-label">Least-privilege peer snippet (<span class="mono">/etc/wireguard/thermite0.conf</span>)</span>
+          <div class="cmd-box">${esc(wgConf)}</div>
+        </div>
+        <div class="callout-strip tone-needs" style="flex-direction:column;align-items:flex-start;gap:4px;">
+          <strong style="color:var(--foreground);font-size:12.5px;">Non-root privilege diagnostic</strong>
+          <span class="text-soft" style="font-size:12px;">
+            Bringing up a kernel WireGuard interface requires <span class="mono">CAP_NET_ADMIN</span>. Run <span class="mono">sudo wg-quick up thermite0</span> once before <span class="mono">thermite join --via wireguard --pair ${esc(currentPairPlaceholder())}</span>.
+          </span>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" data-copy-literal="sudo wg-quick up thermite0">${ico('copy', 'icon icon-sm')} Copy wg-quick</button>
+          <button type="button" class="btn btn-main btn-sm" data-copy-literal="${esc(wgConf)}">${ico('copy', 'icon icon-sm')} Copy config</button>
+        </div>`;
+    }
+
+    return `
+      <div class="seg" role="group" aria-label="Advanced transport mode">
+        <button type="button" data-adv-sub="direct" aria-pressed="${state.advSubMode === 'direct'}">Direct Network</button>
+        <button type="button" data-adv-sub="tailscale" aria-pressed="${state.advSubMode === 'tailscale'}">Tailscale</button>
+        <button type="button" data-adv-sub="wireguard" aria-pressed="${state.advSubMode === 'wireguard'}">WireGuard</button>
+      </div>
+      ${subBody}`;
+  }
+
+  function renderAddMachineModal() {
+    const scrim = document.getElementById('machineModal');
+    if (!state.modalOpen) {
+      scrim.classList.remove('open');
+      return;
+    }
+
+    document.getElementById('machineModalBody').innerHTML = `
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;">
+        <div>
+          <strong style="font-size:16px;">Add machine</strong>
+          <div class="text-quiet" style="font-size:12.5px;">Connect any GPU or CPU runner — zero user data through Thermite servers.</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-icon" id="closeModalBtn" aria-label="Close dialog">${ico('x')}</button>
+      </div>
+
+      <div class="seg seg-full" role="group" aria-label="Connection mode">
+        <button type="button" data-add-mode="easy" aria-pressed="${state.addMode === 'easy'}">Easy · Auto / WebRTC P2P (Default)</button>
+        <button type="button" data-add-mode="advanced" aria-pressed="${state.addMode === 'advanced'}">Advanced · Direct / Tailscale / WireGuard</button>
+      </div>
+
+      ${state.addMode === 'easy' ? renderEasyModalBody() : renderAdvancedModalBody()}`;
+
+    scrim.classList.add('open');
+
+    document.getElementById('closeModalBtn').onclick = () => {
+      state.modalOpen = false;
+      if (state.view === 'add-machine') state.view = 'compute';
+      render();
+    };
+    document.querySelectorAll('[data-add-mode]').forEach(btn => {
+      btn.onclick = () => {
+        state.addMode = btn.dataset.addMode;
+        renderAddMachineModal();
+      };
+    });
+    document.querySelectorAll('[data-adv-sub]').forEach(btn => {
+      btn.onclick = () => {
+        state.advSubMode = btn.dataset.advSub;
+        renderAddMachineModal();
+      };
+    });
+    document.querySelectorAll('[data-direct-proto]').forEach(btn => {
+      btn.onclick = () => {
+        state.directEndpointMode = btn.dataset.directProto;
+        renderAddMachineModal();
+      };
+    });
+    document.querySelectorAll('[data-topo]').forEach(btn => {
+      btn.onclick = () => {
+        state.probeTopology = btn.dataset.topo;
+        renderAddMachineModal();
+      };
+    });
+
+    const maskBtn = document.getElementById('togglePairMaskBtn');
+    if (maskBtn) {
+      maskBtn.onclick = () => {
+        state.pairTokenMasked = !state.pairTokenMasked;
+        renderAddMachineModal();
+      };
+    }
+    const regenBtn = document.getElementById('regenPairBtn');
+    if (regenBtn) {
+      regenBtn.onclick = () => {
+        state.pairTokenVersion += 1;
+        state.pairSecondsLeft = 15 * 60;
+        renderAddMachineModal();
+        showToast('Generated new one-time pairing token (previous invalidated)');
+      };
+    }
+    const copyEasyBtn = document.getElementById('copyEasyCmdBtn');
+    if (copyEasyBtn) {
+      copyEasyBtn.onclick = () => {
+        copyText(`thermite join --pair ${currentPairPlaceholder()}`, 'one-time pairing command');
+      };
+    }
+    document.querySelectorAll('[data-copy-literal]').forEach(btn => {
+      btn.onclick = () => copyText(btn.dataset.copyLiteral, 'snippet');
+    });
+    const jumpSetupBtn = document.getElementById('jumpSetupTurnBtn');
+    if (jumpSetupBtn) {
+      jumpSetupBtn.onclick = () => {
+        state.modalOpen = false;
+        state.view = 'setup-p2p';
+        state.setupTab = 'p2p';
+        state.selfHostedTurnEnabled = true;
+        render();
+        showToast('Opened Setup › P2P & Pairing (self-hosted TURN section)');
+      };
+    }
+    const tsAuth = document.getElementById('tsAuthKeyChk');
+    if (tsAuth) tsAuth.onchange = (e) => { state.tsUseAuthKeyFile = e.target.checked; renderAddMachineModal(); };
+    const tsUser = document.getElementById('tsUserspaceChk');
+    if (tsUser) tsUser.onchange = (e) => { state.tsUserspace = e.target.checked; renderAddMachineModal(); };
+  }
+
+  /* ========================================================================
+     VIEW 3: Setup > P2P & Pairing (setup.section Plugin Slot)
+     ======================================================================== */
+  function renderSetupP2PContent() {
+    const filteredPeers = state.peers.filter(p => state.peerFilter === 'all' || p.type === state.peerFilter);
+
+    return `
+      <div style="display:flex;flex-direction:column;gap:16px;min-width:0;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div style="flex:1 1 320px;min-width:0;">
+            <h2 style="margin:0;font-size:15.5px;font-weight:600;letter-spacing:-0.01em;">P2P &amp; Pairing</h2>
+            <div class="text-quiet" style="font-size:12.5px;margin-top:2px;">
+              Single Setup home for runner P2P transport and web pairing (<span class="mono">plugin_p2p_webrtc</span> · slot <span class="mono">setup.section</span> · recommended unified default).
+            </div>
+          </div>
+          <button type="button" class="btn btn-main btn-sm" id="setupPairMachineBtn" style="flex-shrink:0;">${ico('plus', 'icon icon-sm')} Pair machine</button>
+        </div>
+
+        <!-- Zero-Data-Relay Guarantee Summary Bar -->
+        <div class="callout-strip" aria-label="Zero-Data-Relay Guarantee">
+          <div style="min-width:0;flex:1;">
+            <strong style="color:var(--foreground);">Zero-Data-Relay Guarantee:</strong>
+            <span class="text-soft">Signaling exchanges &lt;= 4 KiB ICE/SDP handshakes only · Zero TURN hosted on Thermite servers.</span>
+          </div>
+          <span class="mono text-good" style="font-size:12px;font-weight:600;flex-shrink:0;">0 B user data relayed</span>
+        </div>
+
+        <!-- Signaling Endpoint & Optional Self-Hosted TURN -->
+        <section class="card card-pad" style="display:flex;flex-direction:column;gap:14px;" aria-label="Signaling endpoint settings">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13.5px;">Signaling Endpoint</strong>
+            ${state.signalingTested ? statusHtml('good', 'Handshake verified · 38 ms') : '<span class="meta-mono">Stateless rendezvous only</span>'}
+          </div>
+
+          <div class="seg" role="group" aria-label="Signaling mode">
+            <button type="button" data-sig-mode="default" aria-pressed="${state.signalingMode === 'default'}">Default stateless</button>
+            <button type="button" data-sig-mode="self-hosted" aria-pressed="${state.signalingMode === 'self-hosted'}">Self-hosted override</button>
+          </div>
+
+          ${state.signalingMode === 'default' ? `
+            <div class="cmd-box" style="padding:8px 10px;">wss://signal.usethermite.com</div>
+            <div class="field-hint" style="margin-top:-6px;">Exchanges encrypted SDP/ICE candidates (&lt;= 4 KiB) during pairing/reconnect, then closes immediately. Never sees code, prompts, or artifacts.</div>
+          ` : `
+            <div>
+              <label class="field-label" for="customSigInput">Self-hosted signaling WebSocket URL</label>
+              <input id="customSigInput" class="input mono" value="${esc(state.customSignalingUrl)}" placeholder="wss://signal.your-domain.example" />
+              <div class="field-hint">Point both Control and runners at your own stateless signaling container.</div>
+            </div>
+          `}
+
+          <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:10px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+              <div style="min-width:0;flex:1;">
+                <div style="font-size:13px;font-weight:600;">Self-hosted TURN URL (optional, user-owned)</div>
+                <div class="text-quiet" style="font-size:12px;">Disabled by default. Only used if you operate your own TURN relay for strict Symmetric NAT networks.</div>
+              </div>
+              <button type="button" class="switch-btn" id="turnToggleBtn" role="switch" aria-checked="${state.selfHostedTurnEnabled}">
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+                <span>${state.selfHostedTurnEnabled ? 'Enabled' : 'Disabled'}</span>
+              </button>
+            </div>
+
+            ${state.selfHostedTurnEnabled ? `
+              <div>
+                <label class="field-label" for="customTurnInput">Your self-hosted TURN server URL</label>
+                <input id="customTurnInput" class="input mono" value="${esc(state.selfHostedTurnUrl)}" placeholder="turns:turn.your-domain.example:5349" />
+                <div class="field-hint">Thermite never hosts or proxies TURN. All packets stay on your own server and remain end-to-end encrypted via DTLS + Noise.</div>
+              </div>
+            ` : ''}
+          </div>
+
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" id="testSigBtn">Test signaling</button>
+            <button type="button" class="btn btn-main btn-sm" id="saveSigBtn">Save settings</button>
+          </div>
+        </section>
+
+        <!-- Unified Paired Peers Table (Runners + Browsers/Phones — ZERO raw tokens) -->
+        <section class="card" style="overflow:hidden;" aria-label="Paired peers">
+          <div style="padding:11px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:13.5px;">Paired peers (${state.peers.length})</strong>
+              <span class="meta-mono" style="margin-left:6px;">Runners &amp; Browsers · plugin_p2p_webrtc</span>
+            </div>
+            <div class="seg" role="group" aria-label="Filter paired peers">
+              ${['all', 'Runner', 'Browser'].map(f => `
+                <button type="button" data-peer-filter="${f}" aria-pressed="${state.peerFilter === f}">${f === 'all' ? 'All' : f + 's'}</button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Peer name</th>
+                  <th>Type</th>
+                  <th class="col-hide-sm">Verified fingerprint</th>
+                  <th>Last transport</th>
+                  <th style="text-align:right;">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filteredPeers.length === 0 ? `
+                  <tr><td colspan="5" class="text-quiet" style="padding:16px 12px;">No paired peers in this filter.</td></tr>
+                ` : filteredPeers.map(p => `
+                  <tr>
+                    <td>
+                      <strong class="mono" style="font-size:12.5px;">${esc(p.name)}</strong>
+                      <div class="text-quiet" style="font-size:11.5px;">Seen ${esc(p.lastSeen)}</div>
+                    </td>
+                    <td class="text-soft">${esc(p.type)}</td>
+                    <td class="mono text-quiet col-hide-sm" style="font-size:12px;">${esc(p.fingerprint)}</td>
+                    <td class="mono" style="font-size:12px;">${esc(p.lastTransport)}</td>
+                    <td style="text-align:right;">
+                      <button type="button" class="text-action text-wrong" data-revoke-peer="${esc(p.id)}">Revoke</button>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+
+          <div style="padding:9px 14px;border-top:1px solid var(--border);background:var(--sidebar);font-size:12px;color:var(--quiet);">
+            One-time pairing tokens are never stored or listed here. Only verified Ed25519 peer public keys are persisted.
+          </div>
+        </section>
+      </div>`;
+  }
+
+  function renderSetupView() {
+    let rightPane = '';
+    if (state.setupTab === 'p2p') {
+      rightPane = renderSetupP2PContent();
+    } else {
+      const labelMap = {
+        providers: 'Model Providers',
+        git: 'Git Credentials & Auto-Sync',
+        policy: 'Policy & Grants',
+        plugins: 'Plugins',
+        system: 'System & Runtime'
+      };
+      rightPane = `
+        <div class="card card-pad" style="display:flex;flex-direction:column;gap:10px;">
+          <strong style="font-size:14.5px;">${labelMap[state.setupTab]}</strong>
+          <p class="text-soft" style="margin:0;font-size:13px;">
+            This Gate 4 mockup focuses on the <span class="mono">P2P &amp; Pairing</span> (<span class="mono">setup.section</span>) plugin slot. Inspect full Setup screens in the 7-screen v1 mockup.
+          </p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-main btn-sm" data-setup-tab="p2p">Back to P2P &amp; Pairing</button>
+            <a class="btn btn-sm" href="./index.html">Open 7-Screen Mockup</a>
+          </div>
+        </div>`;
+    }
+
+    const main = `
+      <div class="app-scroll">
+        <div class="page-pad" style="max-width:1100px;">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Setup</h1>
+              <div class="text-quiet" style="font-size:13px;margin-top:2px;">Providers, Git credentials, PolicyGrant tokens, plugins, system, and P2P runner &amp; web pairing.</div>
+            </div>
+          </div>
+
+          <div class="settings-shell">
+            <nav class="settings-rail" role="tablist" aria-label="Setup sections">
+              <button type="button" role="tab" data-setup-tab="providers" aria-selected="${state.setupTab === 'providers'}">${ico('key', 'icon icon-sm')} Providers</button>
+              <button type="button" role="tab" data-setup-tab="git" aria-selected="${state.setupTab === 'git'}">${ico('git', 'icon icon-sm')} Git</button>
+              <button type="button" role="tab" data-setup-tab="policy" aria-selected="${state.setupTab === 'policy'}">${ico('shield', 'icon icon-sm')} Policy &amp; Grants</button>
+              <button type="button" role="tab" data-setup-tab="plugins" aria-selected="${state.setupTab === 'plugins'}">${ico('plug', 'icon icon-sm')} Plugins</button>
+              <button type="button" role="tab" data-setup-tab="system" aria-selected="${state.setupTab === 'system'}">${ico('server', 'icon icon-sm')} System</button>
+              <button type="button" role="tab" data-setup-tab="p2p" aria-selected="${state.setupTab === 'p2p'}">${ico('radio', 'icon icon-sm')} P2P &amp; Pairing</button>
+            </nav>
+            <div style="min-width:0;">${rightPane}</div>
+          </div>
+        </div>
+      </div>`;
+
+    return wrapShell('setup', main);
+  }
+
+  /* ========================================================================
+     Master Render & Event Wiring
+     ======================================================================== */
+  function syncReviewBar() {
+    document.querySelectorAll('.review-tab').forEach(btn => {
+      const isSelected = btn.dataset.view === state.view;
+      btn.setAttribute('aria-selected', String(isSelected));
+    });
+    document.querySelectorAll('[data-scenario]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.scenario === state.scenario));
+    });
+    document.querySelectorAll('[data-vp]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.vp === state.viewport));
+    });
+  }
+
+  function render() {
+    syncReviewBar();
+    const root = document.getElementById('appRoot');
+    if (state.view === 'setup-p2p') {
+      root.innerHTML = renderSetupView();
+      const activeTab = root.querySelector('.settings-rail button[aria-selected="true"]');
+      if (activeTab && activeTab.scrollIntoView) {
+        activeTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    } else {
+      root.innerHTML = renderComputeView();
+    }
+    bindAppEvents();
+    renderAddMachineModal();
+  }
+
+  function bindAppEvents() {
+    const openSb = document.getElementById('openSidebarBtn');
+    if (openSb) openSb.onclick = () => { state.drawerOpen = true; render(); };
+    const sbScrim = document.getElementById('sidebarScrim');
+    if (sbScrim) sbScrim.onclick = () => { state.drawerOpen = false; render(); };
+
+    document.querySelectorAll('[data-nav]').forEach(btn => {
+      btn.onclick = () => {
+        const dest = btn.dataset.nav;
+        state.drawerOpen = false;
+        closeMachineDrawer();
+        if (dest === 'compute') {
+          state.view = 'compute';
+          state.modalOpen = false;
+          render();
+        } else if (dest === 'setup') {
+          state.view = 'setup-p2p';
+          state.setupTab = 'p2p';
+          state.modalOpen = false;
+          render();
+        } else {
+          render();
+          showToast(`P2P Runners mockup covers Compute & Setup — open Mockups for ${dest}`);
+        }
+      };
+    });
+
+    const openAdd = document.getElementById('openAddMachineBtn');
+    if (openAdd) openAdd.onclick = () => { state.view = 'add-machine'; state.modalOpen = true; render(); };
+    const emptyAdd = document.getElementById('emptyAddMachineBtn');
+    if (emptyAdd) emptyAdd.onclick = () => { state.view = 'add-machine'; state.modalOpen = true; render(); };
+
+    document.querySelectorAll('[data-transport-filter]').forEach(btn => {
+      btn.onclick = () => {
+        state.transportFilter = btn.dataset.transportFilter;
+        render();
+      };
+    });
+
+    document.querySelectorAll('[data-open-machine]').forEach(btn => {
+      btn.onclick = () => {
+        openMachineDrawer(btn.dataset.openMachine);
+        document.querySelectorAll('.machine-row').forEach(r => {
+          r.classList.toggle('selected', r.dataset.openMachine === btn.dataset.openMachine);
+        });
+      };
+    });
+
+    // Setup view handlers
+    document.querySelectorAll('[data-setup-tab]').forEach(btn => {
+      btn.onclick = () => { state.setupTab = btn.dataset.setupTab; render(); };
+    });
+    const setupPair = document.getElementById('setupPairMachineBtn');
+    if (setupPair) {
+      setupPair.onclick = () => {
+        state.view = 'add-machine';
+        state.modalOpen = true;
+        render();
+      };
+    }
+    document.querySelectorAll('[data-sig-mode]').forEach(btn => {
+      btn.onclick = () => { state.signalingMode = btn.dataset.sigMode; state.signalingTested = false; render(); };
+    });
+    const customSig = document.getElementById('customSigInput');
+    if (customSig) customSig.oninput = (e) => { state.customSignalingUrl = e.target.value; };
+    const turnToggle = document.getElementById('turnToggleBtn');
+    if (turnToggle) turnToggle.onclick = () => { state.selfHostedTurnEnabled = !state.selfHostedTurnEnabled; render(); };
+    const customTurn = document.getElementById('customTurnInput');
+    if (customTurn) customTurn.oninput = (e) => { state.selfHostedTurnUrl = e.target.value; };
+    const testSig = document.getElementById('testSigBtn');
+    if (testSig) {
+      testSig.onclick = () => {
+        state.signalingTested = true;
+        render();
+        showToast('Signaling handshake passed (38 ms · <= 4 KiB ICE/SDP only)');
+      };
+    }
+    const saveSig = document.getElementById('saveSigBtn');
+    if (saveSig) {
+      saveSig.onclick = () => {
+        const ep = state.signalingMode === 'default' ? 'wss://signal.usethermite.com' : (state.customSignalingUrl || 'self-hosted');
+        showToast(`Saved signaling endpoint (${ep})`);
+      };
+    }
+    document.querySelectorAll('[data-peer-filter]').forEach(btn => {
+      btn.onclick = () => { state.peerFilter = btn.dataset.peerFilter; render(); };
+    });
+    document.querySelectorAll('[data-revoke-peer]').forEach(btn => {
+      btn.onclick = () => {
+        const id = btn.dataset.revokePeer;
+        const idx = state.peers.findIndex(p => p.id === id);
+        if (idx < 0) return;
+        const removed = state.peers[idx];
+        state.peers.splice(idx, 1);
+        render();
+        showToast(`Revoked peer ${removed.name}`, () => {
+          state.peers.splice(idx, 0, removed);
+          render();
+        });
+      };
+    });
+  }
+
+  /* ========================================================================
+     Review Bar Listeners, Drawer/Modal Scrims, Countdown & Shortcuts
+     ======================================================================== */
+  document.querySelectorAll('.review-tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.view;
+      state.view = next;
+      state.drawerOpen = false;
+      closeMachineDrawer();
+      state.modalOpen = next === 'add-machine';
+      if (next === 'setup-p2p') state.setupTab = 'p2p';
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-scenario]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.scenario = btn.dataset.scenario;
+      closeMachineDrawer();
+      if (state.view === 'setup-p2p') {
+        state.view = 'compute';
+        state.modalOpen = false;
+      }
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-vp]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.viewport = btn.dataset.vp;
+      const frame = document.getElementById('deviceFrame');
+      frame.className = `device-frame viewport-${state.viewport}`;
+      state.drawerOpen = false;
+      render();
+    });
+  });
+
+  function setTheme(next) {
+    state.theme = next;
+    document.documentElement.setAttribute('data-theme', next);
+    document.getElementById('themeLabel').textContent = next === 'dark' ? 'Light' : 'Dark';
+    document.getElementById('themeIcon').innerHTML = next === 'dark'
+      ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>'
+      : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+  }
+  document.getElementById('themeToggle').addEventListener('click', () => {
+    setTheme(state.theme === 'light' ? 'dark' : 'light');
+  });
+
+  document.getElementById('closeDrawerBtn').addEventListener('click', closeMachineDrawer);
+  document.getElementById('drawerScrim').addEventListener('click', (e) => {
+    if (e.target.id === 'drawerScrim') closeMachineDrawer();
+  });
+  document.getElementById('machineModal').addEventListener('click', (e) => {
+    if (e.target.id === 'machineModal') {
+      state.modalOpen = false;
+      if (state.view === 'add-machine') state.view = 'compute';
+      render();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === 'Escape') {
+      closeMachineDrawer();
+      if (state.modalOpen) {
+        state.modalOpen = false;
+        if (state.view === 'add-machine') state.view = 'compute';
+      }
+      state.drawerOpen = false;
+      render();
+      return;
+    }
+    if (e.key === '1') { state.view = 'compute'; state.modalOpen = false; closeMachineDrawer(); render(); }
+    else if (e.key === '2') { state.view = 'add-machine'; state.modalOpen = true; closeMachineDrawer(); render(); }
+    else if (e.key === '3') { state.view = 'setup-p2p'; state.setupTab = 'p2p'; state.modalOpen = false; closeMachineDrawer(); render(); }
+    else if (e.key.toLowerCase() === 't') { setTheme(state.theme === 'light' ? 'dark' : 'light'); }
+  });
+
+  // Live TTL countdown for the ephemeral one-time pairing token
+  setInterval(() => {
+    if (state.pairSecondsLeft > 0) {
+      state.pairSecondsLeft -= 1;
+      const el = document.getElementById('pairCountdown');
+      if (el) el.textContent = fmtCountdown(state.pairSecondsLeft);
+    }
+  }, 1000);
+
+  render();
+})();
+</script>
+</body>
+</html>

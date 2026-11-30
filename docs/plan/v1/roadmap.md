@@ -11,7 +11,7 @@
 | --- | --- | --- | --- |
 | **`v1.0` MVP** | Goals 1–8 | Cleanroom `v1` workspace + `@iammrduncan/magnesium`, NATS + Sans-I/O core, Control + thin runner (`device-cpu`/`cuda`/`metal` + `launchd`), `harness-libfx` + `wall-tools` (w/ virtual bash) / `wall-os` / `wall-microsandbox`, hill-climb/goal/research + `git-sync` (`push`/`pr`/`tag`/`none`), PG 18 FTS Knowledge, CLI + UI, `setup.sh` + `v1.0.0` cutover | **~12.0k–16.2k** |
 | **`v1.1` Plugins** | Goals 9–10 | `harness-claude`, `harness-agy`, `harness-codex`/`pi`, `device-vulkan`/`rocm`, `compute-ssh`/`k8s`/`runpod`, `git-sync` GitLab/Gitea PRs | ~2.0k–3.1k *(plugins)* |
-| **`v1.2` Plugins** | Goals 11–13 | `web-pairing` (`web.usethermite.com`) + PWA, `live-publish` (`thermite live`), `distill-jsonl`, `knowledge-semantic` (`pgvector`) + optional `knowledge-bm25`/`ingest-pdf` | ~2.6k–3.9k *(plugins)* |
+| **`v1.2` Plugins** | Goals 11–13 | P2P Runners (`p2p-webrtc` Phase A Easy + `net-wireguard` Phase B Advanced) & `web-pairing` (`web.usethermite.com`) + PWA, `live-publish` (`thermite live`), `distill-jsonl`, `knowledge-semantic` (`pgvector`) + optional `knowledge-bm25`/`ingest-pdf` | ~3.4k–4.8k *(plugins)* |
 | **`v1.3` Plugins** | Goal 14 | `thermy` operator copilot, read-only `sql-explorer`, `⌘K` search & custom advisor/judge packs | ~1.2k–1.8k *(plugins)* |
 
 ---
@@ -112,15 +112,16 @@
 
 ---
 
-## Wave 3: `v1.2` Plugins — Remote Pairing, Live Publishing, Distillation & Semantic Knowledge
+## Wave 3: `v1.2` Plugins — P2P Runners, Remote Pairing, Live Publishing, Distillation & Semantic Knowledge
 
-### Goal 11 — Remote WebRTC Pairing (`web-pairing` / `web.usethermite.com`) & PWA
-- **Depends on:** Goal 7 (`PluginApi.route`/`socket`/`localUrl` + `@iammrduncan/magnesium` plugin bridge)
-- **Est. LOC / Size:** ~800–1,200 LOC *(plugin; ported from `fxbot/plugins/web-pairing`)*
+### Goal 11 — P2P Runners (Phase A: Easy WebRTC DataChannel · Phase B: Advanced WireGuard/Tailscale) & Remote Web Pairing (`web-pairing` + PWA)
+- **Depends on:** Goal 3 (`RunnerBus` `wsFactory` + `git-http`), Goal 7 (`PluginApi.route`/`socket`/`localUrl` + `@iammrduncan/magnesium` plugin bridge) · **Gate 2 Research:** [`goal-0/p2p-runners-research.md`](goal-0/p2p-runners-research.md) · **Gate 5 Phase Plan:** [`phases/p2p-runners.md`](phases/p2p-runners.md) · **Mockup:** [`mockups/p2p-runners.html`](mockups/p2p-runners.html)
+- **Est. LOC / Size:** `<= 1,100 LOC` Phase A (`plugins/p2p-webrtc` + stateless `<= 120 LOC` signaling relay + runner transport adapter) + `<= 550 LOC` Phase B (`plugins/net-wireguard`) + `~350–500 LOC` browser `web-pairing`/PWA delta + `<= 80 LOC` runner/CLI seam + `<= 80 LOC` generic Control/Door/UI host seams
 - **Scope:**
-  - `web-pairing` plugin owning `plugin_web_pairing` (`devices`, `passkeys`), Noise + Ed25519 keys, QR + 6-digit SAS pairing tab, on-demand signaling relay WebSocket, and encrypted WebRTC data-channel HTTP/SSE/WS bridge to `t.localUrl` (`x-thermite-web-pairing` block on pairing admin routes).
-  - Enable `VitePWA` (`registerType: "prompt"`) in `packages/ui` for installable mobile access via `web.usethermite.com` with zero VPN or port forwarding.
-- **Done when:** A mobile browser pairs via QR + SAS over `web.usethermite.com`, monitors a live run, and resolves a `need`; pairing admin routes reject proxied requests; uninstalling the plugin leaves zero core tables or routes.
+  - **Phase A (Easy — Default): `plugins/p2p-webrtc` & stateless signaling relay:** One-command `thermite join --pair thm_pair_v1_...` (Easy UI default: `WebRTC P2P (Auto) > Direct > WireGuard/Tailscale`; Runtime auto-select preference: `Direct NATS > WireGuard/Tailscale > WebRTC P2P`). Stateless in-memory signaling (`<= 4 KiB` ICE/SDP frames, `60s` TTL, drops out once ICE connects — **zero user data and zero TURN on Thermite servers**), mutual Noise/Ed25519 peer identity, NATS-over-DataChannel via `packages/runner/src/nats.ts` `wsFactory`, `git-http` DataChannel via local `127.0.0.1` loopback bridge, first-class self-hosted signaling/TURN override in **Setup › P2P & Pairing**, and actionable symmetric-NAT diagnostics (`REQ-047`, `REQ-048`, `REQ-050`).
+  - **Phase B (Advanced): `plugins/net-wireguard`:** CLI-assisted Tailscale (`tailscale status --json`, file-backed `tailscale up --auth-key=file:...`, non-root userspace detection) and least-privilege `/32` WireGuard peer config generation with explicit root/non-root `wg-quick` diagnostics (`REQ-049`).
+  - **Remote Web Pairing (`web-pairing` / `web.usethermite.com`) & PWA:** Unified on Phase A's Noise + Ed25519 + WebRTC stack (`plugin_p2p_webrtc` recommended unified peer registry pending Gate 5 Q3 sign-off — or standalone `plugin_web_pairing` if kept separate — with QR + 6-digit SAS pairing and encrypted WebRTC HTTP/SSE/WS bridge to `t.localUrl` rejecting `x-thermite-web-pairing` on pairing admin actions) plus `VitePWA` (`registerType: "prompt"`) in `packages/ui` (`REQ-041`).
+- **Done when:** A NAT-separated runner joins via `thermite join --pair` with zero open ports and runs a full job over WebRTC P2P while `0 B` of NATS/Git traffic hits signaling after ICE open; a LAN runner auto-selects Direct NATS; symmetric-NAT failures surface actionable user-owned fallbacks; Tailscale and `/32` WireGuard joins pass; a mobile browser pairs via QR + SAS over `web.usethermite.com` and resolves a `need` (with pairing admin routes blocking proxied requests); uninstalling the plugins leaves zero core tables, routes, or UI chrome.
 
 ### Goal 12 — Built-in Live Publishing (`live-publish` / `thermite live`) & JSONL Distillation (`distill-jsonl`)
 - **Depends on:** Goal 5, Goal 7

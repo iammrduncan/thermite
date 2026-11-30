@@ -121,3 +121,19 @@ All 27 open questions across the 6 spikes were deduplicated into **16 decisions*
 
 16. **`[Decided]` PWA (`VitePWA`) timing & gallery deployment** ([`design-system-sync.md`](goal-0/design-system-sync.md#5-open-owner-calls))
     - *Decision:* **Inline splash + safe-area insets + `interactive-widget=resizes-content` in `v1.0`**, **`VitePWA` with `web-pairing` (`v1.2`)**, and **dev-only Magnesium gallery (`npm run design:dev`, not served by production Control)**.
+
+---
+
+## 4. Post-Goal-0 Owner Direction: P2P Runners (`2026-11-30`)
+
+Owner direction expanding Goal 11 beyond browser-only `web-pairing` to full **P2P Runners**, captured in [`goal-0/p2p-runners-research.md`](goal-0/p2p-runners-research.md), [`phases/p2p-runners.md`](phases/p2p-runners.md), and [`mockups/p2p-runners.html`](mockups/p2p-runners.html) (`REQ-047`–`REQ-050`):
+
+- **Zero user data through Thermite's servers (hard boundary):** The signaling relay exchanges only ephemeral `<= 4 KiB` ICE/SDP handshake offers (`60s` in-memory TTL) and drops out of the path as soon as direct P2P ICE connects. **Zero TURN or media/data relay** is ever hosted on Thermite infrastructure. On strict symmetric NATs where direct UDP hole-punching fails, runners fall back strictly to user-controlled paths (Direct Network / WSS, Tailscale / WireGuard, or an optional user-self-hosted TURN/signaling URL).
+- **Two supported runner transport phases (both supported, Easy = default):**
+  - **Phase A (Easy — Default):** `plugins/p2p-webrtc` + stateless signaling relay (`<= 120 LOC`) running NATS over a WebRTC DataChannel (via `packages/runner/src/nats.ts` `wsFactory`) and Git-HTTP over a `git-http` DataChannel loopback bridge (reusing `packages/control/src/git-http.ts`), unified on one Noise/Ed25519 + WebRTC stack with Goal 11's browser `web-pairing` (`web.usethermite.com`).
+  - **Phase B (Advanced):** `plugins/net-wireguard` CLI-assisted Tailscale (`tailscale status --json`, `tailscale up --auth-key=file:...`, non-root userspace detection) and least-privilege `/32` WireGuard peer config generation with explicit root/non-root diagnostics.
+- **Two distinct transport orderings (never conflated):**
+  1. **Runtime / Auto-Selected Transport Preference (when connecting):** `Direct NATS over network (TLS :4222 / WSS :8800/nats)` **>** `NATS over WireGuard / Tailscale` **>** `NATS over WebRTC DataChannel (P2P)`.
+  2. **Onboarding "Easiness" Default (UI "Add machine" Easy Button):** `NATS over WebRTC DataChannel (Auto / P2P, default)` **>** `Direct NATS over network` **>** `NATS over WireGuard / Tailscale (Advanced)`.
+- **Auto-negotiating `thermite join --pair` / `pair` waterfall:** Accepts a one-time `thm_pair_v1_*` token carrying signaling URL + Control public key fingerprint, auto-picks Direct NATS when Control is reachable on the network, else picks an active WireGuard/Tailscale overlay, else connects P2P over WebRTC DataChannels, and surfaces actionable user-owned fallback steps on symmetric NAT.
+- **Gate 5 Open Technical Calls (awaiting `/grill-me` sign-off — not locked yet):** See [`phases/p2p-runners.md`](phases/p2p-runners.md) §5 for the 6 open technical calls (Node 22 WebRTC library benchmark gate `werift` vs. `node-datachannel`, hosted signaling default vs. opt-in, `p2p-webrtc` + `web-pairing` unification, `git-http` loopback bridge vs. chunked `git bundle`, optional user-supplied `TURN_URL`, and WireGuard non-root behavior).
