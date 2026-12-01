@@ -27,12 +27,15 @@ export type DoorContext = {
   readonly audit: P.PolicyAudit;
   readonly grant: P.PolicyGrant;
   readonly nowMs: number;
+  readonly viaWebPairing?: boolean;
+  readonly auth: DoorAuth;
 };
 export type DoorAuth = {
   readonly principalId: string;
   readonly grant: P.PolicyGrant | null;
   readonly callerKind?: P.PrincipalKind | P.InternalPrincipalKind;
   readonly nowMs: number;
+  readonly viaWebPairing?: boolean;
 };
 export type ActionHandler<I extends Z = Z, O extends Z = Z> = (
   input: z.output<I>,

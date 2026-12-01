@@ -1,0 +1,33 @@
+{
+  "name": "net-wireguard",
+  "version": "1.0.0",
+  "description": "CLI-assisted Tailscale inspection and least-privilege /32 WireGuard peer configuration (zero bundled VPN binaries).",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./src/index.ts",
+      "runner": "./src/runner-adapter.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/net-wireguard/ui.js",
+      "migrations": "./migrations",
+      "uiSlots": ["setup.section", "compute.add_machine"],
+      "settings": [
+        {
+          "name": "controlEndpoint",
+          "description": "Control WireGuard UDP endpoint host:port (e.g. 203.0.113.10:51820)"
+        },
+        {
+          "name": "controlTunnelIp",
+          "description": "Control WireGuard /32 tunnel IPv4 CIDR (e.g. 198.51.100.1/32)",
+          "default": "198.51.100.1/32"
+        },
+        {
+          "name": "interfaceName",
+          "description": "WireGuard interface name used by wg-quick",
+          "default": "thermite0"
+        }
+      ]
+    }
+  }
+}

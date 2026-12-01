@@ -1,0 +1,23 @@
+# Thermite stateless WebRTC signaling relay (Cloudflare Worker + Durable Object, Free Tier).
+# Public-safe template: zero account IDs, zone IDs, custom private routes, or secrets.
+# Bind a custom domain (for example, signal.example) in the Cloudflare dashboard or a local
+# untracked override file during deployment.
+
+name = "thermite-signal-relay"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "SIGNAL_ROOMS"
+class_name = "SignalRoomDO"
+
+# Cloudflare Workers Free Tier enables Durable Objects via new_sqlite_classes.
+# SignalRoomDO keeps all room state strictly in ephemeral RAM and never writes to
+# SQLite, KV, R2, D1, or Durable Object storage.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalRoomDO"]
+
+[observability]
+enabled = false

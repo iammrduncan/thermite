@@ -47,6 +47,7 @@ type S3 = {
   providerStore?: ProviderStore;
   jobTokens: JobTokenStore;
   pluginHost?: PluginHost;
+  machineTransports: ReadonlyMap<S, S>;
 };
 export type ControlServer = Readonly<S1 & S2 & S3 & { close(): Promise<void> }>;
 
@@ -117,7 +118,8 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const git = reposDir && createGitHttpHandler({ reposDir, validateToken: jobTokens.validate });
   const natsUrl = opts.natsUrl ?? "nats://127.0.0.1:4222";
   const [wsPath, host] = [opts.natsWsPath ?? "/nats", opts.host ?? "127.0.0.1"];
-  const d1 = { record, sql, bus, pluginHost, natsUrl };
+  const mt = new Map<S, S>();
+  const d1 = { record, sql, bus, pluginHost, natsUrl, machineTransports: mt };
   const door = createControlDoor({ ...d1, natsUsersConfig: opts.natsUsersConfig });
   let rest: ReturnType<typeof createRestHandler> | null = null;
   const server = createServer((req, res) => {
@@ -138,7 +140,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     const onJob = async ({ exitCode: _e, ...m }: B.JobResultMessage) => {
       await record.dispatch({ type: "job.finished", ...m });
     };
-    const onHb = async ({ at: _a, ...m }: B.MachineHeartbeatMessage) => {
+    const onHb = async ({ at: _a, transport, ...m }: B.MachineHeartbeatMessage) => {
+      const t = typeof transport === "string" ? transport.trim() : "";
+      if (t && t.length <= 64) mt.set(m.machineId, t);
+      else mt.delete(m.machineId);
       await record.dispatch({ type: "machine.heartbeat", ...m });
     };
     subs.push(await bus.subscribeJobResults(onJob), await bus.subscribeHeartbeats(onHb));
@@ -168,7 +173,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     resolveProviderHost: opts.resolveProviderHost,
   });
   const c1 = { server, url, port, natsUrl, wsFallbackUrl, door, record };
-  const c2 = { sql, bus, secrets, providerStore, jobTokens, pluginHost };
+  const c2 = { sql, bus, secrets, providerStore, jobTokens, pluginHost, machineTransports: mt };
   const close = async () => {
     for (const s of subs) s.unsubscribe();
     await wsProxy?.close();

@@ -5,6 +5,7 @@ import { CheckIcon, CopyIcon, PlusIcon } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Thermy } from "../brand/index.ts";
 import * as Api from "./api.ts";
+import { goPluginHash, usePluginSlots } from "./plugin-bridge.ts";
 import { FieldInput, Row, Rows, useAsync, useForm } from "./ui.tsx";
 
 export function ComputeView({ client }: { client: ThermiteClient }) {
@@ -13,6 +14,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
   const [open, setOpenState] = useState(false);
   const [mint, setMint] = useState({ busy: false, err: "", token: "", copied: false });
   const form = useForm({ label: "", ttl: "900" });
+  const addSlots = usePluginSlots("compute.add_machine");
 
   const view = useAsync(async () => (await client.call("machines.list", {})).machines);
   const machines = view.data ?? [];
@@ -54,6 +56,12 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
       setTimeout(() => setMint((m) => ({ ...m, copied: false })), 2000);
     });
 
+  const [onClose, onRefresh] = [() => setOpen(false), () => void view.reload()];
+  const navigate = (h: string) => {
+    setOpen(false);
+    goPluginHash(h);
+  };
+  const slotCtx = (pluginId: string) => ({ client, pluginId, navigate, onClose, onRefresh });
   const online = machines.filter((m) => m.status === "online").length;
 
   return (
@@ -106,6 +114,12 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                         <span>
                           {m.wallPlugin} {m.wallVersion}
                         </span>
+                        {m.transport && (
+                          <span className="inline-flex items-center gap-1.5 text-soft">
+                            <M.Dot tone={Api.machineTone(m.status)} className="size-1.5" />
+                            {m.transport}
+                          </span>
+                        )}
                       </>
                     }
                     actions={
@@ -162,7 +176,13 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
         title="Add compute machine"
         description="Mint a one-time join token to enroll a runner with this Control server."
       >
-        {!mint.token ? (
+        {addSlots.length > 0 ? (
+          <div className="flex flex-col gap-4">
+            {addSlots.map((s) => (
+              <div key={s.id}>{s.render(slotCtx(s.id))}</div>
+            ))}
+          </div>
+        ) : !mint.token ? (
           <M.Form onSubmit={onMint}>
             <FieldInput f={form.bind("label", "Machine label")} req ph="gpu-node-01" />
             <FieldInput

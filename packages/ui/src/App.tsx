@@ -12,7 +12,15 @@ import {
   SettingsIcon,
   SunIcon,
 } from "lucide-react";
-import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Component,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import * as Api from "./app/api.ts";
 import { CampaignsView } from "./app/CampaignsView.tsx";
 import { ComputeView } from "./app/ComputeView.tsx";
@@ -21,6 +29,7 @@ import { KnowledgeView } from "./app/KnowledgeView.tsx";
 import { Onboarding } from "./app/Onboarding.tsx";
 import {
   installPluginRuntimeBridge,
+  loadModule,
   type PluginTabSpec,
   usePluginTabs,
 } from "./app/plugin-bridge.ts";
@@ -40,7 +49,8 @@ const CORE_NAV = [
 ] as const;
 
 type Route =
-  | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" | "setup" }
+  | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" }
+  | { kind: "setup"; section?: string }
   | { kind: "run"; runId: string }
   | { kind: "plugin"; pluginId: string };
 
@@ -53,9 +63,14 @@ function safeDecode(raw: string): string {
 }
 
 function parseHash(raw: string): Route {
-  const path = raw.replace(/^#\/?/, "").replace(/\/+$/, "");
+  const clean = raw.replace(/^#\/?/, "").split(/[?#]/, 1)[0] ?? "";
+  const path = clean.replace(/\/+$/, "");
   if (SIMPLE.has(path))
     return { kind: path as "onboarding" | "compute" | "knowledge" | "campaigns" | "setup" };
+  if (path.startsWith("setup/") && path.length > 6) {
+    const seg = path.slice(6).split("/", 1)[0] ?? "";
+    return seg ? { kind: "setup", section: safeDecode(seg) } : { kind: "setup" };
+  }
   if (path.startsWith("runs/") && path.length > 5)
     return { kind: "run", runId: safeDecode(path.slice(5)) };
   if (path.startsWith("plugins/") && path.length > 8)
@@ -134,9 +149,38 @@ export function App() {
   const [bootErr, setBootErr] = useState("");
   const [openNeeds, setOpenNeeds] = useState(0);
 
+  const loadedPluginUi = useRef(new Set<string>());
+
   useEffect(() => {
     installPluginRuntimeBridge(client);
   }, [client]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    installPluginRuntimeBridge(client);
+    let cancelled = false;
+    void client
+      .call("plugins.list", {})
+      .then(({ plugins }) => {
+        if (cancelled) return;
+        for (const p of plugins) {
+          const entry = p.uiEntry;
+          if (!p.enabled || !entry?.startsWith("/v1/plugins/")) continue;
+          if (loadedPluginUi.current.has(entry)) continue;
+          loadedPluginUi.current.add(entry);
+          void loadModule(entry).catch((err) => {
+            loadedPluginUi.current.delete(entry);
+            console.error(`Failed to load plugin UI "${p.name}" (${entry}):`, err);
+          });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) console.error("Failed to list plugins:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, auth?.authenticated]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -300,7 +344,11 @@ export function App() {
       {route.kind === "campaigns" && <CampaignsView client={client} onNavigate={navigate} />}
       {route.kind === "run" && <RunView runId={route.runId} client={client} />}
       {route.kind === "setup" && (
-        <SetupView client={client} onRestartOnboarding={restartOnboarding} />
+        <SetupView
+          key={route.section ?? "setup"}
+          client={client}
+          onRestartOnboarding={restartOnboarding}
+        />
       )}
       {route.kind === "plugin" && (
         <PluginTabHost tab={pluginTabs.find((t) => t.id === route.pluginId)} client={client} />

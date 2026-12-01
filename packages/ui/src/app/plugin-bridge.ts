@@ -13,6 +13,12 @@ export type PluginTabSpec = {
   icon?: ComponentType<{ className?: string }>;
   render: (ctx: PluginTabContext) => ReactNode;
 };
+export type PluginSlotName = "setup.section" | "compute.add_machine";
+type SlotCbs = { navigate?: (hash: string) => void; onClose?: () => void; onRefresh?: () => void };
+export type PluginSlotContext = PluginTabContext & SlotCbs;
+type SlotMeta = { slot: PluginSlotName; label?: string; order?: number };
+export type PluginSlotSpec = Omit<PluginTabSpec, "label" | "render"> &
+  SlotMeta & { render: (ctx: PluginSlotContext) => ReactNode };
 export interface ThermitePluginRuntime {
   readonly version: string;
   readonly React: typeof React;
@@ -25,6 +31,10 @@ export interface ThermitePluginRuntime {
   registerTab(spec: PluginTabSpec): () => void;
   unregisterTab(id: string): void;
   getTabs(): readonly PluginTabSpec[];
+  registerSlot(spec: PluginSlotSpec): () => void;
+  unregisterSlot(id: string): void;
+  getSlots(slot?: PluginSlotName): readonly PluginSlotSpec[];
+  usePluginSlots(slot: PluginSlotName): readonly PluginSlotSpec[];
   subscribe(listener: () => void): () => void;
   loadModule(url: string): Promise<unknown>;
 }
@@ -36,10 +46,20 @@ declare global {
 }
 
 const tabMap = new Map<string, PluginTabSpec>();
+const slotMap = new Map<string, PluginSlotSpec>();
 const listeners = new Set<() => void>();
+const emptySlots: readonly PluginSlotSpec[] = Object.freeze([]);
 let snapshot: readonly PluginTabSpec[] = Object.freeze([]);
+let slotSnaps: Record<string, readonly PluginSlotSpec[]> = { "": emptySlots };
+const nextSetup: string[] = [];
 const emit = () => {
   snapshot = Object.freeze([...tabMap.values()]);
+  const all = Object.freeze(
+    [...slotMap.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
+  );
+  slotSnaps = { "": all };
+  for (const k of ["setup.section", "compute.add_machine"] as const)
+    slotSnaps[k] = Object.freeze(all.filter((s) => s.slot === k));
   for (const fn of listeners) fn();
 };
 
@@ -52,6 +72,13 @@ export function unregisterTab(id: string): void {
   if (tabMap.delete(id)) emit();
 }
 export const getTabs = (): readonly PluginTabSpec[] => snapshot;
+export function registerSlot(spec: PluginSlotSpec): () => void {
+  slotMap.set(spec.id, spec);
+  emit();
+  return () => unregisterSlot(spec.id);
+}
+export const unregisterSlot = (id: string) => void (slotMap.delete(id) && emit());
+export const getSlots = (s?: PluginSlotName) => slotSnaps[s ?? ""] ?? emptySlots;
 export function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => void listeners.delete(listener);
@@ -95,6 +122,29 @@ export async function loadModule(url: string): Promise<unknown> {
   return import(/* @vite-ignore */ parsed.href);
 }
 export const usePluginTabs = () => useSyncExternalStore(subscribe, getTabs, getTabs);
+const setupSeg = (h: string) => {
+  const seg = /^#\/setup\/([^/?#]+)/.exec(h)?.[1];
+  try {
+    return seg ? decodeURIComponent(seg) : null;
+  } catch {
+    return seg ?? null;
+  }
+};
+export const usePluginSlots = (s: PluginSlotName) => {
+  const snap = () => getSlots(s);
+  return useSyncExternalStore(subscribe, snap, snap);
+};
+export const readSetupTab = () => {
+  const tab = nextSetup[0] ?? setupSeg(window.location.hash);
+  if (nextSetup.length) queueMicrotask(() => void nextSetup.splice(0));
+  return tab;
+};
+export const goPluginHash = (h: string, onSetup?: (id: string) => void) => {
+  const seg = setupSeg(h);
+  if (seg && onSetup) return onSetup(seg);
+  nextSetup.splice(0, 1, ...(seg ? [seg] : []));
+  window.location.hash = seg ? "#/setup" : h;
+};
 
 export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePluginRuntime {
   const existing = Object.getOwnPropertyDescriptor(window, "__THERMITE_PLUGIN_RUNTIME__");
@@ -108,6 +158,10 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     registerTab,
     unregisterTab,
     getTabs,
+    registerSlot,
+    unregisterSlot,
+    getSlots,
+    usePluginSlots,
     subscribe,
     loadModule,
   });

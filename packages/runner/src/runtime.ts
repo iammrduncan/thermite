@@ -1,10 +1,12 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { fromSeed } from "@nats-io/nkeys";
 import type { WallPlugin } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins } from "./devices/index.ts";
 import type { RunnerConfigFile } from "./join.ts";
-import { createNatsRunnerBus, type RunnerBus } from "./nats.ts";
+import { createNatsRunnerBus, type RunnerBus, type RunnerTransportFactory } from "./nats.ts";
 import { createHostTestWallPlugin, createWallContainerPlugin } from "./wall/index.ts";
 import { createRunnerWorker, type RunnerDevicePlugin } from "./worker.ts";
 
@@ -15,6 +17,7 @@ export type RunnerDaemonOptions = Readonly<{
   heartbeatIntervalMs?: number;
   signal?: AbortSignal;
   onReady?: (info: { machineId: string; wallProofDigest: string; devicesCount: number }) => void;
+  transportFactory?: RunnerTransportFactory;
   // optional test injection hooks:
   bus?: RunnerBus;
   wall?: WallPlugin;
@@ -55,14 +58,44 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     typeof obj.wsFallbackUrl === "string" && obj.wsFallbackUrl.trim()
       ? obj.wsFallbackUrl.trim()
       : undefined;
+  const rawT = obj.transport;
+  if (rawT !== undefined && (!rawT || typeof rawT !== "object" || Array.isArray(rawT)))
+    throw new Error(`Runner config at ${path} has invalid "transport" field`);
+  const transport = rawT ? (rawT as RunnerConfigFile["transport"]) : undefined;
   return {
     machineId,
     controlUrl,
     natsUrl,
     ...(wsFallbackUrl ? { wsFallbackUrl } : {}),
+    ...(transport ? { transport } : {}),
     wallPlugin: wallPlugin || "wall-container",
     wallVersion: wallVersion || "1.0.0",
   };
+}
+
+const PLUGIN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export async function loadRunnerPluginModule(
+  slug: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<Record<string, unknown> | undefined> {
+  if (!PLUGIN_RE.test(slug)) throw new Error(`Invalid runner plugin "${slug}".`);
+  const f = ["src/runner-adapter.ts", "dist/runner-adapter.js"];
+  const explicitDir = env.THERMITE_PLUGINS_DIR?.trim();
+  if (explicitDir) {
+    const p = f.map((x) => join(explicitDir, slug, x)).find(existsSync);
+    return p ? ((await import(pathToFileURL(p).href)) as Record<string, unknown>) : undefined;
+  }
+  const base = resolve(dirname(fileURLToPath(import.meta.url)), "../../../plugins");
+  const p = f.map((x) => join(base, slug, x)).find(existsSync);
+  try {
+    return (await import(p ? pathToFileURL(p).href : `@thermite/plugin-${slug}/runner`)) as Record<
+      string,
+      unknown
+    >;
+  } catch (err) {
+    if (p) throw err;
+    return undefined;
+  }
 }
 
 async function readRunnerSeed(nkeyPath: string): Promise<string> {
@@ -130,19 +163,42 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
 
   const devicePlugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
   const wall = selectRunnerWall(opts, cfg);
+  const slug =
+    !opts.transportFactory && typeof cfg.transport?.plugin === "string"
+      ? cfg.transport.plugin.trim()
+      : undefined;
+  const mod = slug ? await loadRunnerPluginModule(slug) : undefined;
+  const loaded = mod?.createRunnerTransport ?? mod?.runnerTransportFactory ?? mod?.default;
+  if (slug && typeof loaded !== "function")
+    throw new Error(`Runner transport plugin "${slug}" is not installed.`);
+  const tf = opts.transportFactory ?? (loaded as RunnerTransportFactory | undefined);
+  const active = tf
+    ? await tf({
+        controlUrl: cfg.controlUrl,
+        machineId: cfg.machineId,
+        ...(cfg.transport?.config ? { config: cfg.transport.config } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      })
+    : undefined;
   const ownsBus = !opts.bus;
   const bus =
     opts.bus ??
     (await createNatsRunnerBus({
       machineId: cfg.machineId,
-      natsUrl: cfg.natsUrl,
+      natsUrl: active?.natsUrlOverride ?? cfg.natsUrl,
       wsFallbackUrl: cfg.wsFallbackUrl,
       seed,
       caPem,
       preferWs: process.env.THERMITE_NATS_PREFER_WS === "1",
+      ...(active?.wsFactory ? { wsFactory: active.wsFactory } : {}),
+      ...(active?.transportLabel ? { transportLabel: active.transportLabel } : {}),
+    }).catch(async (err) => {
+      await active?.close().catch(() => {});
+      throw err;
     }));
 
   let workerRef: ReturnType<typeof createRunnerWorker> | null = null;
+  const tLabel = active?.transportLabel;
   const workerBus: RunnerBus = {
     transport: bus.transport,
     pullJob: (t) => bus.pullJob(t),
@@ -151,14 +207,16 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
       return bus.publishJobResult(result, msgId);
     },
     publishLive: (jobId, chunk) => bus.publishLive(jobId, chunk),
-    publishHeartbeat: (hb) => bus.publishHeartbeat(hb),
+    publishHeartbeat: (hb) =>
+      bus.publishHeartbeat(!hb.transport && tLabel ? { ...hb, transport: tLabel } : hb),
     subscribeCancel: (fn) => bus.subscribeCancel(fn),
     close: () => bus.close(),
   };
 
   const worker = createRunnerWorker({
     machineId: cfg.machineId,
-    controlUrl: cfg.controlUrl,
+    controlUrl: active?.loopbackControlUrl ?? cfg.controlUrl,
+    ...(active?.forceControlGitProxy ? { forceControlGitProxy: true } : {}),
     bus: workerBus,
     wall,
     workRoot: opts.workRoot ?? join(configDir, "work"),
@@ -174,6 +232,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     proofDigest = proof.proofDigest;
   } catch (err) {
     if (ownsBus) await bus.close().catch(() => {});
+    await active?.close().catch(() => {});
     throw err;
   }
 
@@ -192,8 +251,12 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     if (!stopPromise) {
       stopPromise = (async () => {
         if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
-        await worker.stop();
-        if (ownsBus) await bus.close();
+        try {
+          await worker.stop();
+          if (ownsBus) await bus.close();
+        } finally {
+          await active?.close();
+        }
       })();
     }
     return stopPromise;

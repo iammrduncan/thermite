@@ -44,6 +44,7 @@ export type MachineHeartbeatMessage = R<{
   devices: readonly DeviceTelemetry[];
   activeJobs: readonly string[];
   at: number;
+  transport?: string;
 }>;
 export type LiveMessage = R<{ subject: string; data: unknown; at: number }>;
 export type PublishEventOptions = R<{ msgId?: string; headers?: R<Record<string, string>> }>;
@@ -76,6 +77,11 @@ export type ControlBus = {
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const toSeed = (s: string | Uint8Array) => (typeof s === "string" ? enc.encode(s.trim()) : s);
+export const parseHeartbeatMessage = (raw: unknown): MachineHeartbeatMessage => {
+  const { transport: tr, ...r } = (raw ?? {}) as Record<string, unknown>;
+  const t = typeof tr === "string" ? tr.trim() : "";
+  return (t && t.length <= 64 ? { ...r, transport: t } : r) as MachineHeartbeatMessage;
+};
 
 export function encodeJobPayload(job: JobDispatchPayload): Uint8Array {
   const data = enc.encode(JSON.stringify(job));
@@ -251,7 +257,7 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
     },
     async subscribeHeartbeats(handler) {
       return trackSub(nc.subscribe(B.CORE_NATS_SUBJECTS.heartbeat), async (_s, data) => {
-        await handler(JSON.parse(dec.decode(data)) as MachineHeartbeatMessage);
+        await handler(parseHeartbeatMessage(JSON.parse(dec.decode(data))));
       });
     },
     async subscribeLive(pat, handler) {

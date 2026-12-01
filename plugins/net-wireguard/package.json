@@ -1,0 +1,23 @@
+{
+  "name": "@thermite/plugin-net-wireguard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Thermite CLI-assisted Tailscale inspection and least-privilege /32 WireGuard overlay network plugin (zero bundled VPN binaries).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./runner": "./src/runner-adapter.ts",
+    "./ui": "./ui/client.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@thermite/core": "*",
+    "zod": "^4.6.7"
+  }
+}

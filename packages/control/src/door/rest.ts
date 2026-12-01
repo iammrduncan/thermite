@@ -530,7 +530,8 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       if (key === "POST /v1/machines/enroll") {
         const [a, b] = [await A.authenticateRequest(req, sql, authOpts()), await readObj(req)];
-        const auth = a.grant ? a : (await peekJoin(sql, b, a.nowMs)).auth;
+        const base = a.grant ? a : (await peekJoin(sql, b, a.nowMs)).auth;
+        const auth = a.viaWebPairing ? { ...base, viaWebPairing: true } : base;
         const out = await door.execute("machines.enroll", b, auth);
         return send(200, { ...out, wsFallbackUrl, ...ca });
       }

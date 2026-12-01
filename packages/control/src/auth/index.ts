@@ -133,10 +133,14 @@ export function assertNotInternalCaller(req: RequestLike): void {
 }
 export async function authenticateRequest(req: RequestLike, q: Q, o?: AuthenticateOptions) {
   const nowMs = o?.nowMs ?? Date.now();
+  const wp = [req.headers["x-thermite-web-pairing"]]
+    .flat()
+    .some((v) => typeof v === "string" && v.trim() !== "");
   const ret = (principalId: S, grant: P.PolicyGrant | null): DoorAuth => ({
     principalId,
     grant,
     nowMs,
+    ...(wp ? { viaWebPairing: true } : {}),
   });
   assertNotInternalCaller(req);
   const auth = hdr(req, "authorization")?.trim();

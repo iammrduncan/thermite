@@ -11,8 +11,11 @@ import { createWallContainerPlugin } from "./wall/index.ts";
 import { runActiveWallSelfTest, type WallCheckProof } from "./worker.ts";
 
 type R<T> = Readonly<T>;
+type TC = { plugin?: string; mode?: string; config?: Record<string, unknown> };
+export type RunnerTransportConfig = R<TC>;
 type C1 = { machineId: string; controlUrl: string; natsUrl: string; wsFallbackUrl?: string };
-export type RunnerConfigFile = R<C1 & { wallPlugin: string; wallVersion: string }>;
+type C2 = { wallPlugin: string; wallVersion: string; transport?: RunnerTransportConfig };
+export type RunnerConfigFile = R<C1 & C2>;
 type J1 = { controlUrl: string; token: string; configDir: string; name?: string };
 type J2 = {
   devicePlugins?: readonly DevicePlugin[];
@@ -24,6 +27,7 @@ type J3 = {
   selfTestTargets?: WallSelfTestTargets;
   platform?: NodeJS.Platform;
   serviceDir?: string;
+  transport?: RunnerTransportConfig;
 };
 type J4 = { execStart?: string; programArguments?: readonly string[]; logDir?: string };
 export type JoinOptions = R<J1 & J2 & J3 & J4 & { user?: string; skipService?: boolean }>;
@@ -152,6 +156,7 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     controlUrl,
     natsUrl,
     ...wsPart,
+    ...(opts.transport ? { transport: opts.transport } : {}),
     wallPlugin,
     wallVersion,
   };

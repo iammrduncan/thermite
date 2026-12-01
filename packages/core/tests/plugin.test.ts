@@ -60,6 +60,7 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
         page: "./thermite/page.js",
         css: "./thermite/page.css",
         migrations: "./thermite/migrations",
+        uiEntry: "/v1/plugins/web-pairing/ui.js",
         settings: [
           { name: "relay", description: "Signaling relay URL", default: "wss://example.test" },
         ],
@@ -75,11 +76,13 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
 
   assert.equal(dual.name, "web-pairing");
   assert.equal(dual.extensions["com.usethermite"].minThermite, "1.0.0-alpha.0");
+  assert.equal(dual.extensions["com.usethermite"].uiEntry, "/v1/plugins/web-pairing/ui.js");
   assert.deepEqual(dual.extensions["sh.fxbot"], {
     minFxbot: "0.12.0",
     server: "./fxbot/server.ts",
   });
-  assert.equal(PLUGIN_UI_SLOTS.length, 6);
+  assert.equal(PLUGIN_UI_SLOTS.length, 7);
+  assert.equal(PLUGIN_UI_SLOTS.includes("compute.add_machine"), true);
   assert.equal(pluginSchemaName("web-pairing"), "plugin_web_pairing");
   assert.equal(pluginSchemaName("knowledge-semantic"), "plugin_knowledge_semantic");
 
@@ -95,7 +98,7 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
     );
   }
 
-  // Reject disallowed UI slots outside the 6 bounded slots
+  // Reject disallowed UI slots outside the 7 bounded slots
   assert.throws(
     () =>
       parsePluginManifest(
@@ -110,6 +113,28 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
       ),
     (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
   );
+
+  // Reject invalid or cross-plugin uiEntry routes
+  for (const badUiEntry of [
+    "/v1/plugins/other-plugin/ui.js",
+    "https://evil.example/ui.js",
+    "/v1/plugins/git-sync/../other/ui.js",
+    "/v1/plugins/git-sync//ui.js",
+    "/v1/plugins/git-sync/ui.js?x=1",
+    "/v1/plugins/git-sync/ui.js\r\n",
+  ]) {
+    assert.throws(
+      () =>
+        parsePluginManifest(
+          makeManifest({
+            extensions: {
+              "com.usethermite": { minThermite: "1.0.0", uiEntry: badUiEntry },
+            },
+          }),
+        ),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+  }
 
   // Reject absolute or parent-traversal paths
   for (const badPath of ["/etc/passwd", "../escape.ts", "./a/../../b.ts"]) {

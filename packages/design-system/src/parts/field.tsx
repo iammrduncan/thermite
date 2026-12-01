@@ -145,14 +145,14 @@ export function Group({
   children: ReactNode;
 }) {
   return (
-    <fieldset className="flex flex-col gap-4 border-t pt-6 first:border-t-0 first:pt-0">
+    <fieldset className="flex min-w-0 flex-col gap-4 border-t pt-6 first:border-t-0 first:pt-0">
       <legend className="contents">
         <span className="flex flex-col gap-1">
           <span className="font-semibold text-foreground">{title}</span>
           <span className="text-soft">{about}</span>
         </span>
       </legend>
-      <div className="flex flex-col gap-6">{children}</div>
+      <div className="flex min-w-0 flex-col gap-6">{children}</div>
     </fieldset>
   );
 }

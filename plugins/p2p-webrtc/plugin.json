@@ -1,0 +1,37 @@
+{
+  "name": "p2p-webrtc",
+  "version": "1.0.0",
+  "description": "Runner-only WebRTC DataChannel P2P transport with stateless zero-data-relay signaling and mutual Noise/Ed25519 authentication.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./src/index.ts",
+      "runner": "./src/runner-adapter.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/p2p-webrtc/ui.js",
+      "migrations": "./migrations",
+      "uiSlots": ["setup.section", "compute.add_machine"],
+      "settings": [
+        {
+          "name": "signalingUrl",
+          "description": "Stateless WebRTC signaling WebSocket URL (default hosted Cloudflare Worker relay or self-hosted override)",
+          "default": "wss://signal.usethermite.com"
+        },
+        {
+          "name": "turnUrl",
+          "description": "Optional strictly user-owned TURN server URL (disabled by default; Thermite never hosts TURN)"
+        },
+        {
+          "name": "stunServers",
+          "description": "Comma-separated STUN server URLs used solely for ICE reflexive address discovery",
+          "default": "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478"
+        },
+        {
+          "name": "bindAddress",
+          "description": "Optional ICE bind address override (for loopback-only environments)"
+        }
+      ]
+    }
+  }
+}

@@ -4,8 +4,10 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
+import { loadRunnerPluginModule } from "@thermite/runner";
 import {
   type CliContext,
+  CliUsageError,
   formatKeyValue,
   formatTable,
   isObj,
@@ -29,10 +31,11 @@ export type ErgonomicCommand = Readonly<EC1 & EC2>;
 
 const clientFor = (ctx: CliContext, baseUrl = ctx.baseUrl) =>
   createThermiteClient({ baseUrl, token: ctx.token, fetch: ctx.io.fetch });
-const runnerDir = (ctx: CliContext) =>
-  ctx.io.env.THERMITE_RUNNER_CONFIG_DIR?.trim() ||
-  ctx.io.env.THERMITE_RUNNER_DIR?.trim() ||
+const dirFor = (e: Readonly<Record<S, S | undefined>>) =>
+  e.THERMITE_RUNNER_CONFIG_DIR?.trim() ||
+  e.THERMITE_RUNNER_DIR?.trim() ||
   join(homedir(), ".config", "thermite", "runner");
+const runnerDir = (ctx: CliContext) => dirFor(ctx.io.env);
 function resolveWallMode(flagVal: unknown, envVal: S | undefined): WallMode | undefined {
   const raw = typeof flagVal === "string" ? flagVal : envVal?.trim() || undefined;
   if (raw === undefined) return undefined;
@@ -256,38 +259,112 @@ const mtokCmd: Fn = async (v, pos, ctx) => {
   const joinCommand = `thermite join ${ctx.baseUrl} --token ${res.token}`;
   return { data: { ...res, controlUrl: ctx.baseUrl, joinCommand } };
 };
-const joinCmd: Fn = async (v, pos, ctx) => {
-  const controlUrl = pos[0] ?? (ctx.explicitUrl ? ctx.baseUrl : usageErr("Missing <controlUrl>."));
-  const envJoinTok = ctx.io.env.THERMITE_JOIN_TOKEN?.trim() || undefined;
-  const token =
-    ctx.cliTokens.at(-1) ??
-    envJoinTok ??
-    usageErr("Missing required flag: --token (or THERMITE_JOIN_TOKEN).");
-  const configDir = resolve(ctx.io.cwd, String(v.configDir ?? runnerDir(ctx)));
-  const wallMode = resolveWallMode(v.wall, ctx.io.env.THERMITE_RUNNER_WALL);
-  const n = typeof v.name === "string" ? { name: v.name } : {};
-  const b = {
-    controlUrl,
-    token,
-    configDir,
+export type JoinViaMode = "auto" | "direct" | "tailscale" | "wireguard" | "webrtc";
+type JF1 = { pair?: S; via: JoinViaMode; signalUrl?: S; turn?: S; tailscaleAuthKeyFile?: S };
+type JF2 = { controlUrl?: S; token?: S; name?: S; configDir: S; wallMode?: WallMode };
+export type ParsedJoinFlags = Readonly<JF1 & JF2 & { skipService: boolean }>;
+export type RunnerPairHandler = (
+  o: ParsedJoinFlags & Readonly<{ pair: S; ctx: CliContext }>,
+) => Promise<ErgonomicResult>;
+type PJO1 = { isPairAlias?: boolean; env?: Readonly<Record<S, S | undefined>>; cwd?: S };
+type PJO = Readonly<PJO1 & { explicitUrl?: S; cliToken?: S }>;
+const J_FLG =
+  "name configDir wall:container|host skipService:b pair via:auto|direct|tailscale|wireguard|webrtc signalUrl turn tailscaleAuthKeyFile";
+const JOIN_FLAGS = spec(J_FLG);
+
+export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<ParsedJoinFlags> {
+  const isPair = o.isPairAlias ?? args[0] === "pair";
+  const a =
+    o.isPairAlias === undefined && (args[0] === "pair" || args[0] === "join")
+      ? args.slice(1)
+      : args;
+  const [cwd, env] = [o.cwd ?? process.cwd(), o.env ?? {}];
+  const lbl = `thermite ${isPair ? "pair" : "join"}`;
+  const { values: v, positionals: pos } = await parseFlags(a, JOIN_FLAGS, cwd, lbl);
+  if (pos.length > 1 || (isPair && v.pair !== undefined && pos.length > 0))
+    usageErr(`Unexpected argument "${pos[pos.length > 1 ? 1 : 0]}".`);
+  const rawPair = typeof v.pair === "string" ? v.pair.trim() : undefined;
+  if (v.pair !== undefined && !rawPair) usageErr('Flag "--pair" must not be empty.');
+  const controlUrl = isPair ? undefined : (pos[0] ?? o.explicitUrl);
+  const envPair = env.THERMITE_PAIR_TOKEN?.trim() || undefined;
+  const pair =
+    rawPair ??
+    (isPair ? pos[0]?.trim() || envPair : !controlUrl && !o.cliToken ? envPair : undefined);
+  if (isPair && !pair) usageErr("Missing required pairing token (--pair or THERMITE_PAIR_TOKEN).");
+  const s = (x: unknown) => (typeof x === "string" ? x : undefined);
+  return {
+    via: (v.via as JoinViaMode | undefined) ?? "auto",
+    configDir: resolve(cwd, String(v.configDir ?? dirFor(env))),
     skipService: v.skipService === true,
-    ...n,
-    ...opt("wallMode", wallMode),
+    ...opt("pair", pair),
+    ...opt("signalUrl", s(v.signalUrl)),
+    ...opt("turn", s(v.turn)),
+    ...opt("tailscaleAuthKeyFile", s(v.tailscaleAuthKeyFile)),
+    ...opt("controlUrl", controlUrl),
+    ...opt("token", o.cliToken ?? (env.THERMITE_JOIN_TOKEN?.trim() || undefined)),
+    ...opt("name", s(v.name)),
+    ...opt("wallMode", resolveWallMode(v.wall, env.THERMITE_RUNNER_WALL)),
   };
+}
+export async function runJoinCommand(
+  args: readonly S[],
+  ctx: CliContext,
+  opts?: Readonly<{ isPairAlias?: boolean; pairHandler?: RunnerPairHandler }>,
+): Promise<ErgonomicResult> {
+  const p = await parseJoinFlags(args, {
+    ...opt("isPairAlias", opts?.isPairAlias),
+    env: ctx.io.env,
+    cwd: ctx.io.cwd,
+    ...opt("explicitUrl", ctx.explicitUrl ? ctx.baseUrl : undefined),
+    ...opt("cliToken", ctx.cliTokens.at(-1)),
+  });
+  const turnSecrets = (u?: S): S[] => {
+    if (!u) return [];
+    const m = /^turns?:(?:\/\/)?([^/\s@]+)@/i.exec(u);
+    const cred = m?.[1];
+    const colon = cred ? cred.indexOf(":") : -1;
+    const pass = colon >= 0 ? cred?.slice(colon + 1) : undefined;
+    let decPass: S | undefined;
+    if (pass) {
+      try {
+        decPass = decodeURIComponent(pass);
+      } catch {}
+    }
+    return [u, cred, pass, decPass].filter((x): x is S => Boolean(x));
+  };
+  const secrets = [p.pair, p.token, ...turnSecrets(p.turn)];
+  if (!p.pair && !p.controlUrl) usageErr("Missing <controlUrl>.");
+  if (!p.pair && !p.token) usageErr("Missing required flag: --token (or THERMITE_JOIN_TOKEN).");
   try {
+    if (p.pair) {
+      const mod = opts?.pairHandler
+        ? undefined
+        : await loadRunnerPluginModule("p2p-webrtc", ctx.io.env);
+      const fn = opts?.pairHandler ?? mod?.pairRunner ?? mod?.joinWithPairToken ?? mod?.default;
+      if (typeof fn !== "function")
+        throw new Error(
+          'P2P pairing requires the "p2p-webrtc" plugin (not installed). Use: thermite join <url> --token <tok>',
+        );
+      return await (fn as RunnerPairHandler)({ ...p, pair: p.pair, ctx });
+    }
     const { config, service, ...rest } = await ctx.io.joinMachine({
-      ...b,
+      controlUrl: p.controlUrl as S,
+      token: p.token as S,
+      configDir: p.configDir,
+      skipService: p.skipService,
+      ...opt("name", p.name),
+      ...opt("wallMode", p.wallMode),
       fetchImpl: ctx.io.fetch,
     });
     const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };
     return { data: { ...rest, ...net, ...opt("servicePath", service?.path) } };
   } catch (err) {
-    if (Err.isThermiteError(err)) {
-      throw new Err.ThermiteError(err.code, redactAuth(err.message, [token]), err.details);
-    }
-    throw new Error(redactAuth(err instanceof Error ? err.message : String(err), [token]));
+    if (err instanceof CliUsageError) usageErr(redactAuth(err.message, secrets));
+    if (Err.isThermiteError(err))
+      throw new Err.ThermiteError(err.code, redactAuth(err.message, secrets), err.details);
+    throw new Error(redactAuth(err instanceof Error ? err.message : String(err), secrets));
   }
-};
+}
 const leaveCmd: Fn = async (v, _p, ctx) => {
   const configDir = resolve(ctx.io.cwd, String(v.configDir ?? runnerDir(ctx)));
   const files = [join(configDir, "runner.json"), join(configDir, "runner.nk")] as const;
@@ -380,20 +457,29 @@ const runnerCmd: Fn = async (v, _p, ctx) => {
   }
 };
 const M_HDR = "machine token|--label <l>|Mint runner join token.";
-const J_FLG = "name configDir wall:container|host skipService:b";
 const R_FLG = "configDir workDir wall:container|host heartbeatMs:i";
+const joinCmdSpec = (isPair: boolean): ErgonomicCommand => ({
+  path: [isPair ? "pair" : "join"],
+  usage: isPair
+    ? "thermite pair [<pairToken>] [flags]"
+    : "thermite join [<url> --token <tok> | --pair <tok>] [flags]",
+  summary: isPair ? "Pair compute runner via P2P." : "Enroll compute runner.",
+  flags: JOIN_FLAGS,
+  run: (args, ctx) => runJoinCommand(args, ctx, { isPairAlias: isPair }),
+});
 const ROWS: readonly DefRow[] = [
   ["init||Scaffold thermite.yaml.", "mode:hill_climb|goal|research name out force:b", 0, initCmd],
   ["run|[file]|Dry-run or start campaign.", "name repoUrl dryRun:b live:b machineIds:a", 1, runCmd],
   ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
   ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
   [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],
-  ["join|<url> --token <tok>|Enroll compute runner.", J_FLG, 1, joinCmd],
   ["leave||Remove runner files / retire.", "configDir machineId retire:b", 0, leaveCmd],
   ["runner||Run compute runner daemon.", R_FLG, 0, runnerCmd],
 ];
 export const ERGONOMIC_COMMANDS: readonly ErgonomicCommand[] = [
   ...ROWS.map(defCmd),
+  joinCmdSpec(false),
+  joinCmdSpec(true),
   ...LIFE.map(makeLifecycle),
 ];
 export const findErgonomicCommand = (tokens: readonly S[]) => {

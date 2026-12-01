@@ -13,7 +13,7 @@ import {
 import { type FormEvent, useState } from "react";
 import * as Api from "./api.ts";
 import { ProviderPanel } from "./ProviderPanel.tsx";
-import { usePluginTabs } from "./plugin-bridge.ts";
+import * as Bridge from "./plugin-bridge.ts";
 import { FieldInput, FieldSelect, Row, Rows, useAsync, useForm } from "./ui.tsx";
 
 const TABS = [
@@ -24,7 +24,6 @@ const TABS = [
   { id: "system", label: "System", icon: ServerIcon },
 ] as const;
 
-type TabId = (typeof TABS)[number]["id"];
 type GitMode = "push" | "pr" | "tag" | "none";
 type TokKind = "operator_token" | "delegated_agent" | "ci_token";
 type TokProf = "viewer" | "operator" | "autonomous_delegate" | "owner";
@@ -294,7 +293,7 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
 function PluginsTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
   const f = useForm({ source: "" });
   const [busy, setBusy] = useState(false);
-  const uiTabs = usePluginTabs();
+  const uiTabs = Bridge.usePluginTabs();
   const view = useAsync(async () => (await client.call("plugins.list", {})).plugins);
   const plugins = view.data ?? [];
 
@@ -458,12 +457,21 @@ export function SetupView({
   client: ThermiteClient;
   onRestartOnboarding: () => Promise<void>;
 }) {
-  const [tab, setTab] = useState<TabId>("providers");
+  const extra = Bridge.usePluginSlots("setup.section").filter(
+    (s) => !TABS.some((t) => t.id === s.id),
+  );
+  const [rawTab, setTab] = useState<string>(() => Bridge.readSetupTab() ?? "providers");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const fb: Feedback = { setErr: setError, setNote: setNotice };
+  const activeSlot = extra.find((s) => s.id === rawTab);
+  const tab = TABS.some((t) => t.id === rawTab) || activeSlot ? rawTab : "providers";
+  const items = [
+    ...TABS,
+    ...extra.map((s) => ({ id: s.id, label: s.label ?? s.pluginName, icon: s.icon ?? PuzzleIcon })),
+  ];
   const onSelect = (id: string) => {
-    setTab(id as TabId);
+    setTab(id);
     setError("");
     setNotice("");
   };
@@ -476,7 +484,7 @@ export function SetupView({
   return (
     <M.SettingsShell
       label="Setup"
-      items={TABS}
+      items={items}
       activeId={tab}
       onSelect={onSelect}
       error={error}
@@ -492,6 +500,11 @@ export function SetupView({
       {tab === "tokens" && <TokensTab client={client} {...fb} />}
       {tab === "plugins" && <PluginsTab client={client} {...fb} />}
       {tab === "system" && <SystemTab onRestart={onRestartOnboarding} {...fb} />}
+      {activeSlot?.render({
+        client,
+        pluginId: activeSlot.id,
+        navigate: (h) => Bridge.goPluginHash(h, onSelect),
+      })}
     </M.SettingsShell>
   );
 }

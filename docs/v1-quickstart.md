@@ -114,6 +114,91 @@ thermite leave --retire
 
 ---
 
+## Adding Remote Machines (P2P Runners — Easy WebRTC Default & Tailscale / WireGuard)
+
+When your runners live behind home routers, cloud VPC NATs, or different networks without open inbound ports on Control, enable the optional **`plugins/p2p-webrtc`** plugin (Phase A, Easy default) and, if you want managed overlay helpers, **`plugins/net-wireguard`** (Phase B, Advanced). When disabled, both plugins cost `0` processes, `0` timers, `0` tables, and `0` UI bytes.
+
+### Step 1: Configure Control's reachable addresses once (`Setup › P2P Runners`)
+
+Open **Setup › P2P Runners** in the Web UI (or call `PATCH /v1/p2p/network` / `p2p.configure_network`):
+
+1. Click **Detect local interfaces** to inspect live LAN, Tailscale, WireGuard, and localhost addresses reported by Control (`GET /v1/p2p/status`).
+2. Save whichever reachable Control endpoints apply to your lab — **Local network (LAN IP)** (e.g., `http://203.0.113.10:8800`), **Public / Reverse Proxy URL** (e.g., `https://control.example`), **Tailscale** / **WireGuard** address (e.g., `http://198.51.100.1:8800`), and **Localhost** — then click **Save addresses**.
+
+### Step 2: Copy-paste one Easy command from `Compute › Add machine`
+
+Open **Compute › Add machine**. Thermite automatically bakes your saved Setup addresses, signaling URL, `controlPubKey`, and a single-use expiring `enrollToken` into one `thm_pair_v1_...` pairing token, with a 2-way toggle above the command box:
+
+- **`Fresh machine (curl | bash)` [default]** — bootstraps the thin runner bundle if `thermite` is not installed yet, then delegates to `thermite join --pair`:
+
+  ```sh
+  curl -fsSL https://usethermite.com/join.sh | bash -s -- --pair thm_pair_v1_example
+  ```
+
+- **`CLI installed`** — when `thermite` is already installed on the machine (also accepts `thermite pair <token>`):
+
+  ```sh
+  thermite join --pair thm_pair_v1_example
+  ```
+
+Tokens expire automatically (with a live countdown and `Mask` / `New token` / `Copy command` controls) and are never listed again after creation.
+
+### Two distinct transport orderings
+
+Thermite intentionally separates the **UI onboarding default** from the **runtime connection priority**:
+
+1. **UI Easy onboarding default (`Compute › Add machine`):**  
+   `WebRTC P2P (Auto)` **>** `Direct NATS` **>** `WireGuard / Tailscale (Advanced)`  
+   The Easy button works across NATs with zero open ports or VPN configuration.
+2. **Runtime auto-selected priority (`--via auto`, default when the command runs):**  
+   `Direct NATS (TLS :4222 / WSS :8800/nats)` **>** `WireGuard / Tailscale` **>** `WebRTC P2P`  
+   If a joining machine can already reach Control directly on the LAN/network or over an existing WireGuard/Tailscale interface, it automatically picks that lower-overhead path and skips WebRTC.
+
+### Zero user data through Thermite servers (and self-hosted signaling)
+
+By default, WebRTC pairing uses `wss://signal.usethermite.com`, an auditable stateless Cloudflare Worker + Durable Object signaling relay ([`deploy/signal-relay/README.md`](../deploy/signal-relay/README.md)):
+
+- **Handshakes only, zero data relay:** Enforces a hard `<= 4 KiB` UTF-8 frame cap, `60s` in-memory room TTL, `32`-message per-session cap, zero disk/KV/D1/R2 persistence, zero payload/IP logging, and **zero Thermite-hosted TURN**.
+- **Direct encrypted tunnel after ICE:** Signaling closes as soon as ICE connects. NATS JetStream (`JOBS`/`LIVE`/heartbeats) and authenticated Git-HTTP fetches (`127.0.0.1` loopback bridge) flow directly between Control and the runner with mutual Noise/Ed25519 authentication pinned to `controlPubKey`, DTLS fingerprint binding, runner Ed25519 NKeys, and short-lived `thm_git_*` bearer tokens.
+- **Self-host signaling:** Run your own Node 22 relay or deploy to your own Cloudflare account from [`deploy/signal-relay/`](../deploy/signal-relay/README.md), then set your URL in **Setup › P2P Runners** or pass `--signal-url wss://signal.example/signal`:
+
+  ```sh
+  # Self-hosted Node 22 signaling relay (place TLS termination in front in production)
+  HOST=0.0.0.0 PORT=8787 node --experimental-strip-types deploy/signal-relay/src/node-relay.ts
+
+  # Or deploy to your own Cloudflare Workers account
+  cd deploy/signal-relay && npx wrangler deploy
+  ```
+
+- **Strict symmetric NAT / UDP-blocked networks:** Thermite never falls back to a Thermite-hosted relay. Instead, it fails loudly with private fallback commands under your control — Direct WSS, Tailscale, WireGuard, or an optional strictly **user-owned** TURN server configured in **Setup › P2P Runners** or via `--turn turns:turn.example:5349`.
+
+### Advanced overlays: Tailscale & WireGuard (Phase B, `plugins/net-wireguard`)
+
+Skip auto-probing with `--via direct | tailscale | wireguard | webrtc`, or use the Phase B CLI-assisted overlay helpers (zero bundled VPN binaries and zero silent `sudo`):
+
+- **Tailscale (`--via tailscale`):** Control exposes **Setup › WireGuard & Tailscale** (`GET /v1/net/tailscale/probe`) to inspect `tailscale status --json` and non-root `tailscaled -tun=userspace-networking` guidance. On a runner, join explicitly over Tailscale — optionally authenticating from a `0600` regular file so secrets never appear in `argv`:
+
+  ```sh
+  thermite join --pair thm_pair_v1_example --via tailscale --tailscale-auth-key-file /etc/thermite/tailscale.key
+  ```
+
+- **WireGuard (`--via wireguard`):** Generate a host-scoped `/32` peer config in **Setup › WireGuard & Tailscale** (or `POST /v1/net/wireguard/peer-config` — strictly rejects `0.0.0.0/0` and `::/0`), install your `0600` `thermite0.conf`, bring up the interface explicitly, and join:
+
+  ```sh
+  wg genkey | tee thermite0.key | wg pubkey
+  # Paste the public key into Setup › WireGuard & Tailscale (e.g. 198.51.100.2/32),
+  # insert your private key into thermite0.conf, then activate explicitly:
+  chmod 600 thermite0.key thermite0.conf
+  sudo install -m 600 thermite0.conf /etc/wireguard/thermite0.conf
+  sudo wg-quick up thermite0
+
+  thermite join --pair thm_pair_v1_example --via wireguard
+  ```
+
+On non-root hosts without `CAP_NET_ADMIN`, use Tailscale userspace mode or the Phase A WebRTC P2P default instead. See [`docs/plan/v1/phases/p2p-runners.md`](plan/v1/phases/p2p-runners.md) for architecture and benchmark details.
+
+---
+
 ## 3. Running Your Own Campaign
 
 ### Scaffold `thermite.yaml`

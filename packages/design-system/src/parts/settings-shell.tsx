@@ -99,7 +99,7 @@ export function SettingsShell({
           })}
         </nav>
         <div className="min-w-0 flex-1 overflow-y-auto px-4 py-6">
-          <div className="mx-auto grid max-w-xl gap-5">
+          <div className="mx-auto grid min-w-0 max-w-xl grid-cols-1 gap-5">
             {error && (
               <p
                 role="alert"

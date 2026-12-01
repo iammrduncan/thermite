@@ -7,6 +7,7 @@ set -eu
 
 CONTROL_URL=""
 JOIN_TOKEN=""
+PAIR_TOKEN="" VIA_MODE="" SIGNAL_URL="" TURN_URL="" TS_KEY_FILE=""
 RUNNER_NAME=""
 WALL_MODE=""
 CONFIG_DIR=""
@@ -22,11 +23,13 @@ usage() {
 Thermite v1 Machine Join Bootstrapper
 
 Usage:
+  curl -fsSL https://usethermite.com/join.sh | sh -s -- --pair <thm_pair_v1_...> [options]
   curl -fsSL https://usethermite.com/join.sh | sh -s -- <control-url> --token <tok> [options]
   sh join.sh <control-url> --token <tok> [options]
 
 Options:
-  --token <tok>         One-time join token minted by Control (required)
+  --pair <tok>          One-time P2P pairing token (or THERMITE_PAIR_TOKEN); optional --via, --signal-url, --turn, --tailscale-auth-key-file
+  --token <tok>         One-time join token minted by Control (required without --pair)
   --name <label>        Friendly machine label in Compute (default: hostname)
   --wall <mode>         Execution wall: container or host (default: container on Linux, host on macOS)
   --config-dir <dir>    Directory for runner.json and runner.nk (default: /var/lib/thermite/runner)
@@ -54,6 +57,14 @@ while [ $# -gt 0 ]; do
       DRY_RUN=1
       shift
       ;;
+    --pair|--via|--signal-url|--turn|--tailscale-auth-key-file)
+      [ $# -ge 2 ] || die "$1 requires a value."
+      case "$1" in --pair) PAIR_TOKEN="$2";; --via) VIA_MODE="$2";; --signal-url) SIGNAL_URL="$2";; --turn) TURN_URL="$2";; *) TS_KEY_FILE="$2";; esac
+      shift 2 ;;
+    --pair=*|--via=*|--signal-url=*|--turn=*|--tailscale-auth-key-file=*)
+      _v="${1#*=}"
+      case "$1" in --pair=*) PAIR_TOKEN="$_v";; --via=*) VIA_MODE="$_v";; --signal-url=*) SIGNAL_URL="$_v";; --turn=*) TURN_URL="$_v";; *) TS_KEY_FILE="$_v";; esac
+      shift ;;
     --token)
       [ $# -ge 2 ] || die "--token requires a value."
       JOIN_TOKEN="$2"
@@ -107,20 +118,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$CONTROL_URL" ] || die "Missing <control-url>. Run with --help for usage."
-[ -n "$JOIN_TOKEN" ] || die "Missing required --token <tok>."
-
-case "$CONTROL_URL" in
-  http://*|https://*) ;;
-  *) die "Invalid <control-url> '${CONTROL_URL}': must start with http:// or https://." ;;
-esac
-CONTROL_URL="${CONTROL_URL%/}"
-
-case "$JOIN_TOKEN" in
-  *[!A-Za-z0-9._:-]*)
-    die "Invalid characters in --token."
-    ;;
-esac
+[ -n "$PAIR_TOKEN$CONTROL_URL$JOIN_TOKEN" ] || PAIR_TOKEN="${THERMITE_PAIR_TOKEN:-}"
+case "$VIA_MODE" in ""|auto|direct|tailscale|wireguard|webrtc) ;; *) die "Invalid --via '${VIA_MODE}'." ;; esac
+case "$SIGNAL_URL" in ""|ws://*|wss://*) ;; *) die "Invalid --signal-url '${SIGNAL_URL}': must start with ws:// or wss://." ;; esac
+case "$TURN_URL" in ""|turn:*|turns:*) ;; *) die "Invalid --turn: must start with turn: or turns:." ;; esac
+if [ -n "$PAIR_TOKEN" ]; then
+  case "$PAIR_TOKEN" in *[!A-Za-z0-9._:-]*) die "Invalid characters in --pair." ;; esac
+else
+  [ -n "$CONTROL_URL" ] || die "Missing <control-url> (or --pair <tok>). Run with --help for usage."
+  [ -n "$JOIN_TOKEN" ] || die "Missing required --token <tok>."
+  case "$CONTROL_URL" in http://*|https://*) ;; *) die "Invalid <control-url> '${CONTROL_URL}': must start with http:// or https://." ;; esac
+  CONTROL_URL="${CONTROL_URL%/}"
+  case "$JOIN_TOKEN" in *[!A-Za-z0-9._:-]*) die "Invalid characters in --token." ;; esac
+fi
 
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
@@ -184,6 +194,8 @@ fi
 THERMITE_BIN="${THERMITE_BIN:-}"
 if [ -n "$THERMITE_BIN" ] && [ -x "$THERMITE_BIN" ]; then
   :
+elif [ -n "$THERMITE_SOURCE_DIR" ]; then
+  THERMITE_BIN=""
 elif command -v thermite >/dev/null 2>&1; then
   THERMITE_BIN="$(command -v thermite)"
 elif [ -x "$THERMITE_BIN_LINK" ]; then
@@ -193,50 +205,62 @@ else
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  NAME_FLAG=""
-  if [ -n "$RUNNER_NAME" ]; then
-    NAME_FLAG=" --name ${RUNNER_NAME}"
+  EXTRA=""
+  [ -z "$RUNNER_NAME" ] || EXTRA="${EXTRA} --name ${RUNNER_NAME}"
+  [ -z "$VIA_MODE" ] || EXTRA="${EXTRA} --via ${VIA_MODE}"
+  [ -z "$SIGNAL_URL" ] || EXTRA="${EXTRA} --signal-url ${SIGNAL_URL}"
+  [ -z "$TURN_URL" ] || EXTRA="${EXTRA} --turn <redacted>"
+  [ -z "$TS_KEY_FILE" ] || EXTRA="${EXTRA} --tailscale-auth-key-file ${TS_KEY_FILE}"
+  DRY_CTL="${CONTROL_URL}"
+  DRY_PRE="GET ${CONTROL_URL}/v1/health
+                 POST ${CONTROL_URL}/v1/machines/preflight"
+  DRY_CMD="thermite join ${CONTROL_URL} --token <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${EXTRA}"
+  if [ -n "$PAIR_TOKEN" ]; then
+    DRY_CTL="(auto-negotiated from --pair)"
+    DRY_PRE="skipped (auto-negotiated via --pair)"
+    DRY_CMD="thermite join --pair <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${EXTRA}"
   fi
   cat <<EOF
 Thermite join dry-run (no files modified, token not consumed):
   Platform:      ${OS_NAME} (${ARCH_NAME}, service: ${SERVICE_KIND})
   Node.js:       ${NODE_STATUS}
   CLI binary:    ${THERMITE_BIN:-will bootstrap runner bundle at ${THERMITE_RUNNER_APP_DIR}}
-  Control URL:   ${CONTROL_URL}
+  Control URL:   ${DRY_CTL}
   Wall mode:     ${WALL_MODE}
   Config dir:    ${CONFIG_DIR}
   Machine name:  ${RUNNER_NAME:-$(hostname)}
-  Preflight:     GET ${CONTROL_URL}/v1/health
-                 POST ${CONTROL_URL}/v1/machines/preflight
-  Enroll cmd:    thermite join ${CONTROL_URL} --token <redacted> --wall ${WALL_MODE} --config-dir ${CONFIG_DIR}${NAME_FLAG}
+  Preflight:     ${DRY_PRE}
+  Enroll cmd:    ${DRY_CMD}
 EOF
   exit 0
 fi
 
-command -v curl >/dev/null 2>&1 || die "curl is required."
+if [ -z "$PAIR_TOKEN" ]; then
+  command -v curl >/dev/null 2>&1 || die "curl is required."
 
-# Step 1: Non-destructive preflight BEFORE installing or burning the join token.
-info "checking Control health at ${CONTROL_URL}/v1/health"
-curl -fsS --max-time 10 "${CONTROL_URL}/v1/health" >/dev/null \
-  || die "Control is unreachable at ${CONTROL_URL}/v1/health."
+  # Step 1: Non-destructive preflight BEFORE installing or burning the join token.
+  info "checking Control health at ${CONTROL_URL}/v1/health"
+  curl -fsS --max-time 10 "${CONTROL_URL}/v1/health" >/dev/null \
+    || die "Control is unreachable at ${CONTROL_URL}/v1/health."
 
-info "running non-destructive token preflight (POST ${CONTROL_URL}/v1/machines/preflight)"
-PREFLIGHT_RESP="$(curl -fsS --max-time 10 \
-  -X POST \
-  -H "content-type: application/json" \
-  -d "{\"token\":\"${JOIN_TOKEN}\"}" \
-  "${CONTROL_URL}/v1/machines/preflight")" \
-  || die "Join preflight failed; token was not consumed."
+  info "running non-destructive token preflight (POST ${CONTROL_URL}/v1/machines/preflight)"
+  PREFLIGHT_RESP="$(curl -fsS --max-time 10 \
+    -X POST \
+    -H "content-type: application/json" \
+    -d "{\"token\":\"${JOIN_TOKEN}\"}" \
+    "${CONTROL_URL}/v1/machines/preflight")" \
+    || die "Join preflight failed; token was not consumed."
 
-PREFLIGHT_COMPACT="$(printf '%s' "$PREFLIGHT_RESP" | tr -d ' \t\r\n')"
-case "$PREFLIGHT_COMPACT" in
-  *'"valid":true'*)
-    info "preflight ok"
-    ;;
-  *)
-    die "Join preflight rejected token: ${PREFLIGHT_RESP}"
-    ;;
-esac
+  PREFLIGHT_COMPACT="$(printf '%s' "$PREFLIGHT_RESP" | tr -d ' \t\r\n')"
+  case "$PREFLIGHT_COMPACT" in
+    *'"valid":true'*)
+      info "preflight ok"
+      ;;
+    *)
+      die "Join preflight rejected token: ${PREFLIGHT_RESP}"
+      ;;
+  esac
+fi
 
 # Step 2: Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
 if ! check_node_version; then
@@ -264,6 +288,10 @@ install_thin_runner_bundle() {
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/core" "${_stage}/packages/core"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/runner" "${_stage}/packages/runner"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/cli" "${_stage}/packages/cli"
+    if [ -d "${THERMITE_SOURCE_DIR}/plugins/p2p-webrtc" ]; then
+      mkdir -p -- "${_stage}/plugins"
+      cp -R -- "${THERMITE_SOURCE_DIR}/plugins/p2p-webrtc" "${_stage}/plugins/p2p-webrtc"
+    fi
     if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then
       cp -a -- "${THERMITE_SOURCE_DIR}/node_modules" "${_stage}/node_modules"
     else
@@ -335,7 +363,15 @@ fi
 export THERMITE_RUNNER_WALL="$WALL_MODE"
 export THERMITE_RUNNER_CONFIG_DIR="$CONFIG_DIR"
 
-set -- join "$CONTROL_URL" --token "$JOIN_TOKEN" --wall "$WALL_MODE" --config-dir "$CONFIG_DIR"
+if [ -n "$PAIR_TOKEN" ]; then
+  set -- join --pair "$PAIR_TOKEN" --wall "$WALL_MODE" --config-dir "$CONFIG_DIR"
+  [ -z "$VIA_MODE" ] || set -- "$@" --via "$VIA_MODE"
+  [ -z "$SIGNAL_URL" ] || set -- "$@" --signal-url "$SIGNAL_URL"
+  [ -z "$TURN_URL" ] || set -- "$@" --turn "$TURN_URL"
+  [ -z "$TS_KEY_FILE" ] || set -- "$@" --tailscale-auth-key-file "$TS_KEY_FILE"
+else
+  set -- join "$CONTROL_URL" --token "$JOIN_TOKEN" --wall "$WALL_MODE" --config-dir "$CONFIG_DIR"
+fi
 if [ -n "$RUNNER_NAME" ]; then
   set -- "$@" --name "$RUNNER_NAME"
 fi

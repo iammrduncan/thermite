@@ -19,6 +19,7 @@ export type WallCheckProof = R<WP>;
 type W1 = {
   machineId: string;
   controlUrl?: string;
+  forceControlGitProxy?: boolean;
   bus: N.RunnerBus;
   wall?: P.WallPlugin;
   workRoot: string;
@@ -54,7 +55,7 @@ const isLoopbackHost = (h: string): boolean =>
 const isSingleLabelHost = (h: string): boolean =>
   h.length > 0 && !h.includes(".") && !h.includes(":");
 
-export function resolveJobRepoUrl(repoUrl: string, controlUrl?: string): string {
+export function resolveJobRepoUrl(repoUrl: string, controlUrl?: string, force = false): string {
   const trimmedCtrl = controlUrl?.trim();
   if (!trimmedCtrl) return repoUrl;
   const repo = URL.parse(repoUrl.trim());
@@ -72,7 +73,7 @@ export function resolveJobRepoUrl(repoUrl: string, controlUrl?: string): string 
   const ctrlHost = normalizeHost(ctrl.hostname);
   const isInternalRepoHost =
     isWildcardHost(repoHost) || isLoopbackHost(repoHost) || isSingleLabelHost(repoHost);
-  if (!isInternalRepoHost || isWildcardHost(ctrlHost)) return repoUrl;
+  if ((!force && !isInternalRepoHost) || isWildcardHost(ctrlHost)) return repoUrl;
 
   const ctrlBase = ctrl.pathname.replace(/\/+$/, "");
   if (repo.origin === ctrl.origin && !ctrlBase) return repoUrl;
@@ -210,9 +211,9 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       await mkdir(scratchDir, { recursive: true });
       let sha = commitRef;
       if (repoUrl && commitRef && jobToken) {
-        const resolvedRepoUrl = resolveJobRepoUrl(repoUrl, opts.controlUrl);
+        const resolved = resolveJobRepoUrl(repoUrl, opts.controlUrl, opts.forceControlGitProxy);
         const f = {
-          repoUrl: resolvedRepoUrl,
+          repoUrl: resolved,
           commitRef,
           jobToken,
           targetDir: workspaceDir,

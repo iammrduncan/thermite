@@ -1,7 +1,7 @@
 # P2P Runners & Transport Modes (Phase A: WebRTC DataChannel · Phase B: WireGuard / Tailscale)
 
 **Track:** `Phase / Architecture` · `Feature / Plugin`  
-**Status:** `Approved (Gate 5 signed off 2026-12-01)`  
+**Status:** `Built (2026-12-01 — awaiting owner human checks)`  
 **Intake (Gate 1):** Owner directive (`2026-11-30`), Gate 5 sign-off (`2026-12-01`) & `#48` · Requirements `REQ-047`–`REQ-050` ([`requirements.md`](../requirements.md); `REQ-041` browser remote access ships separately in `plugins/web-pairing` sharing only the external stateless signaling protocol) · Wave / Goal `v1.2 / Goal 11 (Phase A first, then Phase B back-to-back)`  
 **UX Mockup (Gate 4):** [`mockups/p2p-runners.html`](../mockups/p2p-runners.html) · **LOC bound:** Phase A `<= 1,100` (`plugins/p2p-webrtc` runner-only + Cloudflare Worker stateless signaling relay & self-hostable reference `<= 120` + runner transport adapter); Phase B `<= 550` (`plugins/net-wireguard` + CLI helpers); runner/CLI seam `<= 100` (`~90` incl. `join.sh --pair`); generic Control/Door/UI host seams `<= 80`
 
@@ -196,16 +196,16 @@ Per `packages/core/src/api/door.ts:39-48` (`assertPluginCapability`), every plug
 ## 4. Checklist (Gate 6)
 
 **M1. Core logic / contract**
-- [ ] Pre-build 1-day Node 22 WebRTC benchmark (`werift` vs. `node-datachannel`) executed and recorded (`>= 10 MiB/s` LAN Git packfile throughput, `< 100 ms` heartbeat jitter, `< 64 MiB` RSS/peer, `0` dropped NATS messages across ICE restart, cross-OS portability).
-- [ ] Pure Sans-I/O & CLI tests pass in `< 1s`: `thm_pair_v1_*` encode/decode/expiry/tamper rejection and automatic `directUrls[]`/`wgHint` assembly from saved `plugin_p2p_webrtc.config` endpoints, Noise/Ed25519 fingerprint mismatch refusal, auto-negotiation waterfall ordering (`Direct > WireGuard/Tailscale > WebRTC`), `join.sh --pair` / `THERMITE_PAIR_TOKEN` parsing & dry-run passthrough, signaling `> 4 KiB` frame rejection & `60s` room TTL eviction, WireGuard `/32` `AllowedIPs` validation (rejecting `0.0.0.0/0` and malformed keys), and `tailscale status --json` parsing.
-- [ ] Unified `core/api` parity verified across REST, policy-filtered MCP, typed client, and CLI for all 7 plugin actions (`p2p.*` incl. `p2p.configure_network` & `p2p.status` `detectedEndpoints`, `net.*`) plus `machines.list`/`machines.get` `transport`; `PolicyGrant` tests prove `run_worker`/`run_advisor` receive `403 FORBIDDEN` and `viaWebPairing` (`x-thermite-web-pairing`) proxied requests receive `403 FORBIDDEN` on `p2p.create_pair_token`, `p2p.revoke_peer`, and `p2p.configure_network` (both REST and `POST /mcp`).
+- [x] Pre-build 1-day Node 22 WebRTC benchmark (`werift` vs. `node-datachannel`) executed and recorded (`>= 10 MiB/s` LAN Git packfile throughput, `< 100 ms` heartbeat jitter, `< 64 MiB` RSS/peer, `0` dropped NATS messages across ICE restart, cross-OS portability) — **`WINNER: node-datachannel@0.33.7`** (details below).
+- [x] Pure Sans-I/O & CLI tests pass in `< 1s`: `thm_pair_v1_*` encode/decode/expiry/tamper rejection and automatic `directUrls[]`/`wgHint` assembly from saved `plugin_p2p_webrtc.config` endpoints, Noise/Ed25519 fingerprint mismatch refusal, auto-negotiation waterfall ordering (`Direct > WireGuard/Tailscale > WebRTC`), `join.sh --pair` / `THERMITE_PAIR_TOKEN` parsing & dry-run passthrough, signaling `> 4 KiB` frame rejection & `60s` room TTL eviction, WireGuard `/32` `AllowedIPs` validation (rejecting `0.0.0.0/0` and malformed keys), and `tailscale status --json` parsing.
+- [x] Unified `core/api` parity verified across REST, policy-filtered MCP, typed client, and CLI for all 7 plugin actions (`p2p.*` incl. `p2p.configure_network` & `p2p.status` `detectedEndpoints`, `net.*`) plus `machines.list`/`machines.get` `transport`; `PolicyGrant` tests prove `run_worker`/`run_advisor` receive `403 FORBIDDEN` and `viaWebPairing` (`x-thermite-web-pairing`) proxied requests receive `403 FORBIDDEN` on `p2p.create_pair_token`, `p2p.revoke_peer`, `p2p.configure_network`, and `net.wireguard_peer_config` (both REST and `POST /mcp`).
 
 **M2. Integration, UI & docs**
-- [ ] Integration tests prove end-to-end runner enrollment and job execution over WebRTC P2P (`nats` + `git-http` DataChannels), live `JOBS`/`LIVE` streaming, simulated ICE drop + reconnect with zero duplicate job execution, and `0 B` of NATS/Git traffic hitting the signaling relay after ICE open.
-- [ ] Plugin unload/uninstall tests verify `0` residual routes, actions, sockets, timers, or UI chrome when `p2p-webrtc` and `net-wireguard` are disabled.
-- [ ] Real browser check at `1440px` & `390px` in Light and Dark: `0` console errors, `0px` horizontal overflow, **Setup › P2P Runners** (**Control Addresses & Hostnames** + Cloudflare Worker Signaling/TURN + Paired runners) live-updating the slim **Compute › Add machine** dialog (`Fresh machine (curl | bash)` [default] vs. `CLI installed` toggle with `Mask`/`New token`/`Copy` in both modes, Easy auto-filled default, Advanced modes, quiet live status & symmetric-NAT fallback, zero in-modal simulator) verified.
-- [ ] `< 2 min` checks pass: `npm run typecheck`, `npm run lint`, `npm test`, `npm run build:ui`, `node scripts/checks/public.mjs --untracked` (`0` hits).
-- [ ] Docs (`docs/_site/`), generated REST/MCP/CLI reference, `CREDITS.md`, and `REQ-047`–`REQ-050` in [`requirements.md`](../requirements.md) updated to `Verified` in the close-out commit.
+- [x] Integration tests prove end-to-end runner enrollment and job execution over WebRTC P2P (`nats` + `git-http` DataChannels), live `JOBS`/`LIVE` streaming, simulated ICE drop + fresh-`PeerConnection` reconnect with zero duplicate job execution, live CF Worker `SignalRoomDO` E2E, and `0 B` of NATS/Git traffic hitting the signaling relay after ICE open.
+- [x] Plugin unload/uninstall tests verify `0` residual routes, actions, sockets, timers, or UI chrome when `p2p-webrtc` and `net-wireguard` are disabled.
+- [x] Real browser check at `1440px` & `390px` in Light and Dark: `0` console errors, `0px` horizontal overflow, **Setup › P2P Runners** (**Control Addresses & Hostnames** + Cloudflare Worker Signaling/TURN + Paired runners) live-updating the slim **Compute › Add machine** dialog (`Fresh machine (curl | bash)` [default] vs. `CLI installed` toggle with `Mask`/`New token`/`Copy` in both modes, Easy auto-filled default, Advanced modes, quiet live status & symmetric-NAT fallback, zero in-modal simulator) verified.
+- [x] `< 2 min` checks pass: `npm run typecheck`, `npm run lint`, `npm test`, `npm run build:ui`, `node scripts/checks/public.mjs --untracked` (`0` hits in all Phase A + Phase B files).
+- [ ] Docs (`docs/v1-quickstart.md`), generated REST/MCP/CLI reference (`docs/reference/api-mcp-cli.md`), `CREDITS.md`, and `REQ-047`–`REQ-050` in [`requirements.md`](../requirements.md) updated to `Verified` in the close-out commit *(docs, generated reference, `CREDITS.md`, this phase doc, and `site/handoffs.html` updated `2026-12-01`; `REQ-047`–`REQ-050` remain `Accepted` until owner human checks pass)*.
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Configure Control addresses once in **Setup › P2P Runners** (using `Detect local interfaces` + custom hostname/tailnet as needed), click **Compute › Add machine**, and confirm both **`Fresh machine (curl | bash)` [default]** (`join.sh --pair`) and **`CLI installed`** (`thermite join --pair`) auto-fill everything cleanly ("copy and paste and go").
@@ -236,7 +236,53 @@ All 8 Gate 5 calls were locked by the owner via `/grill-me` on `2026-12-01`:
 
 ## What the build changed
 
-*Fill during Gate 6 close-out before `git mv` to `docs/plan/v1/phases/_completed/p2p-runners.md`.*
-- **Plan vs. built deltas:** `<pending Phase A + Phase B build>`
-- **Actual LOC vs. bound:** `<pending>`
-- **Not tested / follow-ups:** `<pending>`
+*Automated Gate 6 checks, Phase A (`23/23` audit findings closed), Phase B (`plugins/net-wireguard`, `8/8` audit findings closed — `31/31` total), combined dual-plugin browser audit, and docs completed `2026-12-01`. Kept in `docs/plan/v1/phases/` (with `REQ-047`–`REQ-050` at `Accepted`) until the owner completes the real-VM human checks above.*
+
+### Gate 5 Q3 Node 22 WebRTC Benchmark Result — **`WINNER: node-datachannel@0.33.7`**
+
+Executed on Node `v22.23.4` (Linux x86_64 6.12, 12 vCPU, separate Control & Runner child processes over real loopback UDP `127.0.0.1`, `50 MiB` bulk transfer in `16 KiB` chunks at `64 KiB` low / `256 KiB` high water with concurrent `50 ms` heartbeats, `1%` random UDP loss, and mid-stream teardown reconnect, `0 B` signaling traffic during transfer):
+
+| Gate / Metric | `werift@0.29.1` (MIT, pure TS) | `node-datachannel@0.33.7` (MPL-2.0, `setSctpSettings` tuned) |
+| --- | --- | --- |
+| **50 MiB bulk throughput** (`>= 10 MiB/s`, SHA-256) | `43.29 MiB/s` median lossless (`15.83–46.89`); **drops to `7.96 MiB/s` @ 1% loss** | **`159.6 MiB/s` median** (`139.92–183.31`), **`91.72 MiB/s` @ 1% loss** |
+| **Concurrent `50 ms` heartbeat latency** (`< 100 ms`) | **FAIL:** `800–1,007 ms` spikes (`SCTP_RTO_MIN = 1s` + single-FIFO `outboundQueue`; `p95 = 852–887 ms` @ 1% loss) | **PASS:** `p95 = 5.74–14.80 ms` (`bulk50`); **`p95 = 7.64 ms` (`max = 20.67 ms`) during `906 MiB` 5s blast** (`0` UDP `RcvbufErrors` across `1.52M` datagrams) |
+| **Total incremental RSS (incl. import)** (`< 64 MiB`) | **FAIL:** Control `68.5–76.1 MiB`, Runner `43.3–52.5 MiB` | **PASS:** Control **`27.8–28.3 MiB`**, Runner **`57.2–60.5 MiB`** |
+| **Mid-stream drop & reconnect (`seq 1..200`)** | `200/200`, `0` dropped, `136–139 ms` | `200/200`, `0` dropped, **`4.5–5.6 ms`** (`~5 ms`, `~22×` faster) |
+| **Disk footprint & runtime deps** | `32 MiB` (`10` packages) | **`14 MiB`** (`2` runtime deps: `detect-libc` + platform prebuild) |
+
+`plugins/p2p-webrtc` therefore uses native `node-datachannel@0.33.7` (`optionalDependencies` in root `package.json`, `libdatachannel 0.24.6`, `disableAutoNegotiation: true`, `setSctpSettings` tuned to `256 KiB` buffers, `initLogger("Fatal", () => {})`, fresh-`PeerConnection` reconnect avoiding native `SIGABRT` on in-place ICE restart, and `cleanup()` on unload/zero peers).
+
+### Plan vs. built deltas
+
+- **Library swap per Gate 5 rule:** Chose `node-datachannel@0.33.7` (MPL-2.0, `optionalDependencies`) over `werift` based on the empirical benchmark above.
+- **Browser-executable plugin UI & manifest `uiEntry` seam (`C3`, `L4`):** Added `"compute.add_machine"` and validated `uiEntry` to `packages/core/src/plugin/manifest.ts`, surfaced `uiEntry` on `plugins.list`, added generic dynamic ESM `loadModule` auto-loading and `#/setup/<subtab>` routing to `packages/ui/src/App.tsx`, and shipped zero-bare-import `ui/client.mjs` modules served at `/v1/plugins/{p2p-webrtc,net-wireguard}/ui.js` (`text/javascript; charset=utf-8`, `cache-control: no-store`, `x-content-type-options: nosniff`). Zero optional plugin names exist in `packages/{core,control,runner,ui}`, and `packages/core/src/machine/*` reducer/SQL stayed 100% untouched.
+- **Upstream `@nats-io/nats-core@3.5.0` deadlock guard:** Caught and guarded a real upstream hang in `packages/runner/src/nats.ts` where a rejecting `wsFactory` left `WsTransport._closed()` waiting forever before `socket` assignment.
+- **Phase A `23/23` independent security/systems/browser audit closure:** Resolved all `3` Critical (`C1`–`C3`), `9` High (`H1`–`H9`), `7` Medium (`M1`–`M7`), and `4` Low (`L1`–`L4`) findings — including CF Worker `/signal/<roomId>` URL routing + live `SignalRoomDO` E2E, atomic single-use `pair_tokens` consumption bound into Noise/Ed25519 transcripts, bounded `pendingOffers` anti-DoS isolation (`max 32`, `15s` TTL), fresh-`PeerConnection` reconnect + proxy `502` abort, strict `REQ_HEAD` validation, bounded stream (`16` / `16 MiB`) and NATS (`256` / `4 MiB`) queues, `> 16 KiB` chunked HTTP-over-DC reassembly, explicit `null`/`""` endpoint clearing, `node-relay` upgrade pre-validation & `controlSecret` takeover guard, TURN credential redaction, and `join.sh` `THERMITE_SOURCE_DIR` plugin bootstrap.
+- **Phase B (`plugins/net-wireguard`):** Built strictly CLI-assisted (`execFile` with `shell: false`, `<= 5s` timeout, macOS `.app` fallback, `lstat` regular-file + `0600` check for `--auth-key=file:<path>`, Node 22 `x25519` keygen, strict IPv4 `/32` `AllowedIPs` rejecting `0.0.0.0/0` & `::/0`, CRLF/INI injection guards across all fields, `viaWebPairing` `403` guard on `net.wireguard_peer_config`, zero silent `sudo`, zero bundled VPN binaries).
+
+### Actual LOC vs. bound (Biome 100-col formatted, exact working tree counts)
+
+| Component | Original bound | Actual production LOC | Tests LOC | Why over/under bound |
+| --- | ---: | ---: | ---: | --- |
+| **Generic Control / Core / Door / UI host seams** (13 files) | `<= 80` | **`+200` net** (`229` ins / `29` del: Core/Control/Door/Manifest `+65`, UI slots + `App.tsx` loader `+135`) | `528` (`p2p-host-seams.test.ts` `503` + `plugin.test.ts` `+25` net) | Phase A `C3`/`L4` added plugin-agnostic `uiEntry` manifest + `App.tsx` dynamic ESM loader + React 19 `useSyncExternalStore` caching (`0` plugin names in host code). |
+| **Runner / CLI / `join.sh` seams** (6 files) | `<= 100` | **`+248` net** (`359` ins / `111` del: Runner `+126`, CLI `+86`, `join.sh` `+36`) | `740` (`transport-seam.test.ts` `599` + `deploy.test.ts` `+141`) | Biome multi-line formatting, upstream `@nats-io/nats-core` rejection deadlock guard, strict `loadRunnerPluginModule` slug/dir isolation, TURN password redaction, and `join.sh` scheme/charset validation. |
+| **Phase A — `deploy/signal-relay/`** (`src/*.ts`) | `~120` | **`1,407`** (`protocol.ts` `756`, `worker.ts` `331`, `node-relay.ts` `320`) | `1,166` | Ships zero-I/O shared `protocol.ts` (sliding-window per-IP rate limits, 32-msg cap, `60s` TTL, `controlSecret` guard) plus both Cloudflare Worker `SignalRoomDO` and self-hosted Node 22 runtimes hardened after `H8`/`M3`. |
+| **Phase A — `plugins/p2p-webrtc/`** (`migrations`, `src`, `ui`) | `~960` *(Phase A `<= 1,100`)* | **`3,229`** (`src/*.ts` `2,576`: `crypto` `327`, `control-bridge` `349`, `webrtc-session` `513`, `runner-adapter` `684`, `index` `703`; `001_init.sql` `27`; `ui/client.mjs` `597`; `ui/index.tsx` `29`) | `1,128` | Biome formatting + native `node-datachannel` SCTP/chunked-HTTP/reconnect adapter + full `23/23` security/DoS audit hardening + standalone zero-bare-import browser ESM `ui/client.mjs`. |
+| **Phase B — `plugins/net-wireguard/`** (`migrations`, `src`, `ui`) | `<= 550` | **`643` core+SQL** (`src/*.ts` `628`: `tailscale` `164`, `wireguard` `182`, `index` `211`, `runner-adapter` `71`; `001_init.sql` `15`) · **`868` incl. `ui/client.mjs`** (`225`) | `920` | Hardened across all `8/8` Phase B audit fixes (revoked-key `403` guard, partial unique active CIDR index `409`, raw pre-trim INI validation, `/32` reserved-range rejection, leading-`-` guard, mobile `min-w-0` scroll); standalone zero-bare-import `ui/client.mjs` adds `225` LOC. |
+
+### Automated verification & test counts
+
+- **Phase A independent audit (`PASS`, `23/23` findings closed) + Phase B & combined dual-plugin independent audit (`PASS`, `8/8` findings closed — `31/31` total):**
+  - `npm run typecheck` (`17/17` configs), `tsc` on `deploy/signal-relay` & `plugins/p2p-webrtc/ui`, `npm run lint` (`0` errors), `npm run build:ui`, `npm run check:design`, `sh -n` / `dash -n join.sh`, `node --experimental-strip-types scripts/generate-api-docs.mjs --check` (`api-docs: ok`).
+  - `npm test`: **`237/237` pass** (`19` suites, `0` fail — incl. `plugins/p2p-webrtc/tests/p2p-webrtc.test.ts` `5/5`, `plugins/net-wireguard/tests/net-wireguard.test.ts` `10/10`, `packages/control/tests/p2p-host-seams.test.ts`, `packages/runner/tests/transport-seam.test.ts`), plus `deploy/signal-relay/tests/signal-relay.test.ts` **`11/11` pass** (`248/248` total).
+  - Live headless Chromium (Playwright) against real `createControlServer` + `packages/ui/dist` with **both** `plugins/p2p-webrtc` and `plugins/net-wireguard` auto-loaded via `loadModule`: `1440×900` & `390×844` in Light and Dark (`0` console/page/HTTP errors, `0px` horizontal overflow across **Compute › Add machine**, **Setup › P2P Runners**, and **Setup › WireGuard & Tailscale**).
+  - `npm run check:public`: `0` hits across all tracked + staged files.
+
+### Not tested / left to owner human checks
+
+- **Two real NAT-separated VMs / machines** (zero forwarded ports) running an end-to-end campaign job over WebRTC P2P (`git-http` fetch + NATS `JOBS`/`LIVE` + verdict).
+- **Packet-capture (`tcpdump`) / relay byte-counter proof** on real hosts confirming `0 B` of NATS or Git traffic hits the signaling server after ICE connects.
+- **Same-LAN host check** confirming `join.sh --pair` / `thermite join --pair` automatically selects `Direct NATS` and skips WebRTC.
+- **Real strict symmetric NAT / UDP-blocked network** confirming the plain-English zero-data-relay diagnostic and copyable fallback commands.
+- **Real Tailscale tailnet & real WireGuard host** (`thermite join --via tailscale`, `thermite net wireguard-peer` + `sudo wg-quick up thermite0`) confirming `/32` scoping and non-root diagnostics.
+- Moving this file to `docs/plan/v1/phases/_completed/` and flipping `REQ-047`–`REQ-050` in [`requirements.md`](../requirements.md) from `Accepted` to `Verified` wait on the owner's real-VM human checks above.

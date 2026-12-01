@@ -24,9 +24,19 @@ export type RunnerJobResult = R<R1 & R2 & R3>;
 type C1 = { jobId: string; machineId: string; stream: "stdout" | "stderr"; data: string };
 export type RunnerLiveChunk = R<C1 & { atMs: number; seq: number }>;
 type H1 = { machineId: string; devices: readonly M.DeviceTelemetry[]; at: number };
-export type RunnerHeartbeat = R<H1 & { activeJobs: readonly string[] }>;
+export type RunnerHeartbeat = R<H1 & { activeJobs: readonly string[]; transport?: string }>;
 export type RunnerCancelMessage = R<{ jobId: string; reason?: string }>;
 type CancelFn = (msg: RunnerCancelMessage) => void | Promise<void>;
+type T1 = { transportLabel: string; wsFactory?: NC.WsSocketFactory; natsUrlOverride?: string };
+type T2 = { loopbackControlUrl?: string; forceControlGitProxy?: boolean; close(): Promise<void> };
+export type ActiveRunnerTransport = R<T1 & T2>;
+type TF1 = R<{
+  controlUrl: string;
+  machineId?: string;
+  config?: Record<string, unknown>;
+  signal?: AbortSignal;
+}>;
+export type RunnerTransportFactory = (opts: TF1) => Promise<ActiveRunnerTransport>;
 export type RunnerBus = {
   readonly transport: RunnerTransport;
   pullJob(timeoutMs?: number): Promise<PulledJob | null>;
@@ -37,11 +47,17 @@ export type RunnerBus = {
   close(): Promise<void>;
 };
 type N1 = { machineId: string; natsUrl: string; wsFallbackUrl?: string; seed: string };
-type N2 = { caPem?: string; preferWs?: boolean; connectTimeoutMs?: number };
+type N2 = { caPem?: string; preferWs?: boolean; connectTimeoutMs?: number; controlUrl?: string };
 type TlsFn = (opts: NodeConnectionOptions) => Promise<NC.NatsConnection>;
 type WsFn = (opts: NC.WsConnectionOptions) => Promise<NC.NatsConnection>;
 type N3 = { onError?: (e: unknown, c: string) => void; tlsConnect?: TlsFn; wsConnect?: WsFn };
-export type NatsRunnerBusOptions = R<N1 & N2 & N3>;
+type N4 = { transportFactory?: RunnerTransportFactory; wsFactory?: NC.WsSocketFactory };
+type N5 = {
+  transportLabel?: string;
+  transportConfig?: Record<string, unknown>;
+  signal?: AbortSignal;
+};
+export type NatsRunnerBusOptions = R<N1 & N2 & N3 & N4 & N5>;
 
 const [enc, dec] = [new TextEncoder(), new TextDecoder()];
 const encodeJson = (data: unknown, max?: number) => {
@@ -60,29 +76,68 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
     inboxPrefix: `_INBOX.m.${mid}`,
     timeout: opts.connectTimeoutMs ?? 3_000,
   };
-  const tls = opts.caPem ? { ca: opts.caPem } : opts.natsUrl.startsWith("tls://") ? {} : undefined;
+  const active = opts.transportFactory
+    ? await opts.transportFactory({
+        controlUrl: opts.controlUrl ?? opts.wsFallbackUrl ?? opts.natsUrl,
+        machineId: mid,
+        ...(opts.transportConfig ? { config: opts.transportConfig } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      })
+    : undefined;
+  const natsUrl = active?.natsUrlOverride ?? opts.natsUrl;
+  const [customWs, tLabel] = [
+    opts.wsFactory ?? active?.wsFactory,
+    opts.transportLabel ?? active?.transportLabel,
+  ];
+  const tls = opts.caPem ? { ca: opts.caPem } : natsUrl.startsWith("tls://") ? {} : undefined;
   const tryTls = () =>
-    (opts.tlsConnect ?? connect)({ ...base, servers: [opts.natsUrl], ...(tls ? { tls } : {}) });
-  const tryWs = (url: string) => {
+    (opts.tlsConnect ?? connect)({ ...base, servers: [natsUrl], ...(tls ? { tls } : {}) });
+  const tryWs = (url: string, factory?: NC.WsSocketFactory) => {
     const wsOpts = opts.caPem ? { ca: opts.caPem } : undefined;
-    const wsFactory: NC.WsSocketFactory = async (u) => ({
-      // Safety: `ws` implements the DOM WebSocket surface (`binaryType`, `on*`, `send`, `close`) expected by `@nats-io/nats-core`.
-      socket: new WsWebSocket(u, wsOpts) as unknown as globalThis.WebSocket,
+    // Safety: `ws` implements the DOM WebSocket surface (`binaryType`, `on*`, `send`, `close`) expected by `@nats-io/nats-core`.
+    const inner: NC.WsSocketFactory =
+      factory ??
+      (async (u) => ({ socket: new WsWebSocket(u, wsOpts) as unknown as globalThis.WebSocket }));
+    let factoryErr: unknown;
+    const wsFactory: NC.WsSocketFactory = async (u, o) => {
+      try {
+        return await inner(u, o);
+      } catch (err) {
+        factoryErr = err;
+        // Prevent @nats-io/nats-core WsTransport.close() deadlock when wsFactory rejects before socket assignment.
+        const dead = {
+          url: u,
+          binaryType: "arraybuffer",
+          bufferedAmount: 0,
+          send() {},
+          close() {},
+          set onerror(fn: ((e: { message: string }) => void) | null) {
+            if (fn) queueMicrotask(() => fn({ message: "wsFactory failed" }));
+          },
+        };
+        return { socket: dead as unknown as globalThis.WebSocket };
+      }
+    };
+    return (opts.wsConnect ?? wsconnect)({ ...base, servers: [url], wsFactory }).catch((err) => {
+      throw factoryErr ?? err;
     });
-    return (opts.wsConnect ?? wsconnect)({ ...base, servers: [url], wsFactory });
   };
-  let nc: NC.NatsConnection;
-  let transport: "tls" | "wss";
-  if (opts.preferWs && opts.wsFallbackUrl)
-    [nc, transport] = [await tryWs(opts.wsFallbackUrl), "wss"];
-  else {
-    try {
-      [nc, transport] = [await tryTls(), "tls"];
-    } catch (err) {
-      if (!opts.wsFallbackUrl) throw err;
-      [nc, transport] = [await tryWs(opts.wsFallbackUrl), "wss"];
-    }
-  }
+  const wsUrl =
+    opts.wsFallbackUrl ?? (natsUrl.startsWith("ws") ? natsUrl : "wss://thermite.local/nats");
+  const dial = async (): Promise<[NC.NatsConnection, "tls" | "wss"]> => {
+    if (customWs) return [await tryWs(wsUrl, customWs), "wss"];
+    if (opts.preferWs && opts.wsFallbackUrl) return [await tryWs(opts.wsFallbackUrl), "wss"];
+    return tryTls()
+      .then((c): [NC.NatsConnection, "tls"] => [c, "tls"])
+      .catch(async (err) => {
+        if (!opts.wsFallbackUrl) throw err;
+        return [await tryWs(opts.wsFallbackUrl), "wss"];
+      });
+  };
+  const [nc, transport] = await dial().catch(async (err) => {
+    await active?.close().catch(() => {});
+    throw err;
+  });
   const js = jetstream(nc);
   const subs = new Set<NC.Subscription>();
   let consumer: Consumer | null = null;
@@ -107,8 +162,10 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
     },
     publishLive: (jobId, chunk) =>
       js.publish(Bus.jobLiveSubject(mid, jobId), encodeJson(chunk)).then(() => {}),
-    publishHeartbeat: async (hb) =>
-      void nc.publish(Bus.machineHeartbeatSubject(mid), encodeJson(hb)),
+    publishHeartbeat: async (hb) => {
+      const payload = !hb.transport && tLabel ? { ...hb, transport: tLabel } : hb;
+      nc.publish(Bus.machineHeartbeatSubject(mid), encodeJson(payload));
+    },
     async subscribeCancel(handler) {
       const sub = nc.subscribe(Bus.machineCancelSubject(mid));
       subs.add(sub);
@@ -131,7 +188,7 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
     async close() {
       for (const sub of subs) sub.unsubscribe();
       subs.clear();
-      await nc.drain();
+      await nc.drain().finally(() => active?.close());
     },
   };
 }

@@ -21,8 +21,9 @@ type Row = Record<S, unknown>;
 type D1 = { record: ControlRecord; sql: PluginSql; bus?: ControlBus };
 type D2 = { pluginHost?: PluginHost; natsUrl: S; installedPluginPrefixes?: readonly S[] };
 type NUC = Omit<SyncUsersConfigOptions, "runners">;
-export type DoorHandlerDeps = Readonly<D1 & D2 & { natsUsersConfig?: NUC }>;
-type PR = { name: S; version: S; description: S; enabled: boolean };
+type D3 = { natsUsersConfig?: NUC; machineTransports?: ReadonlyMap<S, S> };
+export type DoorHandlerDeps = Readonly<D1 & D2 & D3>;
+type PR = { name: S; version: S; description: S; enabled: boolean; uiEntry?: S };
 const toKbCol = ({ collectionId, name, kind, campaignId, description }: KbCollection) => ({
   collectionId,
   name,
@@ -82,7 +83,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const wallVersion = l?.wallVersion ?? str(r.wall_version);
     const status = l?.status ?? (r.status as M.MachineStatus);
     const wallPassed = l?.wallPassed ?? Boolean(r.wall_passed);
-    return { machineId, name, status, wallPlugin, wallVersion, wallPassed, devices };
+    const transport = deps.machineTransports?.get(machineId);
+    const base = { machineId, name, status, wallPlugin, wallVersion, wallPassed, devices };
+    return transport ? { ...base, transport } : base;
   };
   const toRun = (r: M.RunState) => {
     const { runId, campaignId, mode, status } = r;
@@ -345,10 +348,35 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { grant: toG(grant), token };
     },
     "tokens.revoke": (i) => A.revokeGrant(q, i.grantId),
-    "plugins.list": async () => ({
-      plugins:
-        await q<PR>`SELECT name,version,description,enabled FROM thermite_plugins ORDER BY name`,
-    }),
+    "plugins.list": async () => {
+      const rows =
+        await q<PR>`SELECT name,version,description,enabled FROM thermite_plugins ORDER BY name`;
+      const uiOf = (name: S): S | undefined => {
+        const u = pluginHost?.getPlugin(name)?.extensions["com.usethermite"].uiEntry;
+        return u?.startsWith(`/v1/plugins/${name}/`) ? u : undefined;
+      };
+      const byName = new Map<S, PR>();
+      for (const r of rows) {
+        const uiEntry = r.enabled ? uiOf(r.name) : undefined;
+        byName.set(r.name, uiEntry ? { ...r, uiEntry } : r);
+      }
+      if (pluginHost) {
+        for (const ep of pluginHost.routes.values()) {
+          if (byName.has(ep.pluginName)) continue;
+          const m = pluginHost.getPlugin(ep.pluginName);
+          const uiEntry = m ? uiOf(m.name) : undefined;
+          if (!m || !uiEntry) continue;
+          byName.set(m.name, {
+            name: m.name,
+            version: m.version,
+            description: m.description,
+            enabled: true,
+            uiEntry,
+          });
+        }
+      }
+      return { plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+    },
     "plugins.install": async ({ source, settings }) => {
       const tail = source.split("/").pop() ?? "";
       const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");

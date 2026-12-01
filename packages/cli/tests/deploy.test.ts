@@ -448,10 +448,16 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
     await mkdir(join(mockSrc, "packages", "core"), { recursive: true });
     await mkdir(join(mockSrc, "packages", "runner"), { recursive: true });
     await mkdir(join(mockSrc, "packages", "cli", "src"), { recursive: true });
+    await mkdir(join(mockSrc, "plugins", "p2p-webrtc", "src"), { recursive: true });
     await mkdir(join(mockSrc, "node_modules"), { recursive: true });
     await mkdir(binDir, { recursive: true });
     await writeFile(join(mockSrc, "package.json"), '{"name":"thermite","type":"module"}\n', "utf8");
     await writeFile(join(mockSrc, "package-lock.json"), "{}\n", "utf8");
+    await writeFile(
+      join(mockSrc, "plugins", "p2p-webrtc", "src", "runner-adapter.ts"),
+      "export const ok = true;\n",
+      "utf8",
+    );
     await writeFile(
       join(mockSrc, "packages", "cli", "src", "bin.ts"),
       `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(wrapLog)}, process.argv.slice(2).join(" ") + "\\n");\n`,
@@ -484,6 +490,11 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
     const wrapperPath = join(appDir, "bin", "thermite");
     assert.equal((await stat(wrapperPath)).mode & 0o777, 0o755);
     assert.equal((await lstat(binLink)).isSymbolicLink(), true);
+    assert.equal(
+      existsSync(join(appDir, "plugins", "p2p-webrtc", "src", "runner-adapter.ts")),
+      true,
+      "H9: local source bootstrap must copy plugins/p2p-webrtc when present",
+    );
     const wrapLogged = await readFile(wrapLog, "utf8");
     assert.ok(wrapLogged.includes(`join ${url} --token thm_join_standalone --wall host`));
 
@@ -491,6 +502,136 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
     const runViaLink = await runCmd(binLink, ["runner"]);
     assert.equal(runViaLink.status, 0, runViaLink.stderr);
     assert.ok((await readFile(wrapLog, "utf8")).includes("runner\n"));
+
+    // Verify join.sh --pair / THERMITE_PAIR_TOKEN dry-run, validation, preflight skip, and flag forwarding.
+    const pairDry = await runCmd("sh", [
+      repoFile("join.sh"),
+      "--pair",
+      "thm_pair_v1_test",
+      "--dry-run",
+    ]);
+    assert.equal(pairDry.status, 0, pairDry.stderr);
+    assert.ok(pairDry.stdout.includes("thermite join --pair <redacted>"));
+    assert.ok(pairDry.stdout.includes("skipped (auto-negotiated via --pair)"));
+    assert.equal(pairDry.stdout.includes("thm_pair_v1_test"), false);
+
+    const pairFullDry = await runCmd("sh", [
+      repoFile("join.sh"),
+      "--pair=thm_pair_v1_eq_secret",
+      "--via",
+      "webrtc",
+      "--signal-url=wss://signal.example/signal",
+      "--turn",
+      "turns://user:pass@turn.example:5349",
+      "--tailscale-auth-key-file",
+      "/etc/thermite/ts.key",
+      "--name",
+      "nat-box",
+      "--wall",
+      "host",
+      "--dry-run",
+    ]);
+    assert.equal(pairFullDry.status, 0, pairFullDry.stderr);
+    assert.ok(pairFullDry.stdout.includes("thermite join --pair <redacted>"));
+    assert.ok(pairFullDry.stdout.includes("--via webrtc"));
+    assert.ok(pairFullDry.stdout.includes("--signal-url wss://signal.example/signal"));
+    assert.ok(pairFullDry.stdout.includes("--turn <redacted>"));
+    assert.ok(pairFullDry.stdout.includes("--tailscale-auth-key-file /etc/thermite/ts.key"));
+    assert.equal(pairFullDry.stdout.includes("thm_pair_v1_eq_secret"), false);
+    assert.equal(pairFullDry.stdout.includes("user:pass"), false);
+
+    const pairEnvDry = await runCmd("sh", [repoFile("join.sh"), "--dry-run"], {
+      env: { ...process.env, THERMITE_PAIR_TOKEN: "thm_pair_v1_env_secret" },
+    });
+    assert.equal(pairEnvDry.status, 0, pairEnvDry.stderr);
+    assert.ok(pairEnvDry.stdout.includes("thermite join --pair <redacted>"));
+    assert.equal(pairEnvDry.stdout.includes("thm_pair_v1_env_secret"), false);
+
+    const pairBadChar = await runCmd("sh", [
+      repoFile("join.sh"),
+      "--pair",
+      "thm_pair_v1_bad;id",
+      "--dry-run",
+    ]);
+    assert.notEqual(pairBadChar.status, 0);
+
+    const pairBadVia = await runCmd("sh", [
+      repoFile("join.sh"),
+      "--pair",
+      "thm_pair_v1_test",
+      "--via",
+      "invalid",
+      "--dry-run",
+    ]);
+    assert.notEqual(pairBadVia.status, 0);
+
+    // L4: --signal-url must start with ws:// or wss://, and --turn must start with turn: or turns:.
+    const pairBadSignal = await runCmd("sh", [
+      repoFile("join.sh"),
+      "--pair",
+      "thm_pair_v1_test",
+      "--signal-url",
+      "http://signal.example/signal",
+      "--dry-run",
+    ]);
+    assert.notEqual(pairBadSignal.status, 0);
+
+    const pairBadTurn = await runCmd("sh", [
+      repoFile("join.sh"),
+      "--pair",
+      "thm_pair_v1_test",
+      "--turn",
+      "https://user:secret_turn_leak@turn.example:5349",
+      "--dry-run",
+    ]);
+    assert.notEqual(pairBadTurn.status, 0);
+    assert.equal(pairBadTurn.stderr.includes("secret_turn_leak"), false);
+
+    const pairWsTurnDry = await runCmd("sh", [
+      repoFile("join.sh"),
+      "--pair",
+      "thm_pair_v1_test",
+      "--signal-url",
+      "ws://127.0.0.1:8787/signal",
+      "--turn",
+      "turn:turn.example:3478",
+      "--dry-run",
+    ]);
+    assert.equal(pairWsTurnDry.status, 0, pairWsTurnDry.stderr);
+
+    // Live --pair delegates directly to `thermite join --pair ...` without HTTP /v1/health preflight.
+    const callsBeforePair = preflightCalls;
+    const pairLive = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_live",
+        "--via",
+        "webrtc",
+        "--signal-url",
+        "wss://signal.example/signal",
+        "--turn",
+        "turns://turn.example:5349",
+        "--tailscale-auth-key-file",
+        "/etc/thermite/ts.key",
+        "--name",
+        "nat-runner",
+        "--wall",
+        "host",
+        "--config-dir",
+        join(dir, "pair-cfg"),
+      ],
+      { env },
+    );
+    assert.equal(pairLive.status, 0, pairLive.stderr);
+    assert.equal(preflightCalls, callsBeforePair, "--pair must skip direct HTTP preflight");
+    const pairLogged = await readFile(joinLog, "utf8");
+    assert.ok(
+      pairLogged.includes(
+        `join --pair thm_pair_v1_live --wall host --config-dir ${join(dir, "pair-cfg")} --via webrtc --signal-url wss://signal.example/signal --turn turns://turn.example:5349 --tailscale-auth-key-file /etc/thermite/ts.key --name nat-runner`,
+      ),
+    );
   } finally {
     await new Promise<void>((res) => server.close(() => res()));
     await rm(dir, { recursive: true, force: true });

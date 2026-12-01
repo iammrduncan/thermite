@@ -91,12 +91,14 @@ export function createDoorExecutor(opts: DoorExecutorOptions): DoorExecutor {
     const dec = evaluatePolicy(pre.grant, req, auth.nowMs, mOpts);
     if (!dec.ok) fail(dec.code, dec.reason);
     if (!handler) fail("INTERNAL", `No handler for "${name}".`);
-    const ctx = {
+    const ctx: A.DoorContext = {
       action: name,
       actor: dec.actor,
       audit: dec.audit,
       grant: pre.grant,
       nowMs: auth.nowMs,
+      ...(auth.viaWebPairing ? { viaWebPairing: true } : {}),
+      auth,
     };
     const pOut = def.output.safeParse(await handler(pIn.data, ctx));
     if (!pOut.success) fail("INTERNAL", `Invalid output: "${name}".`, pOut.error.issues);
