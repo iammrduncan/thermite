@@ -1146,7 +1146,7 @@ a { color: inherit; text-decoration: none; }
   overflow-wrap: anywhere;
 }
 
-/* Control Addresses & Hostnames rows (Setup > P2P & Pairing) */
+/* Control Addresses & Hostnames rows (Setup > P2P Runners) */
 .addr-list {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1212,7 +1212,7 @@ a { color: inherit; text-decoration: none; }
 }
 
 /* ==========================================================================
-   View 3: Setup > P2P & Pairing (setup.section Plugin Slot)
+   View 3: Setup > P2P Runners (setup.section Plugin Slot)
    ========================================================================== */
 .settings-shell {
   display: grid;
@@ -1451,14 +1451,14 @@ a { color: inherit; text-decoration: none; }
         <path d="M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z" fill="#df482e"/>
       </svg>
     </span>
-    <span>P2P Runners<span class="review-brand-suffix"> · Gate 4 Mockup</span></span>
+    <span>P2P Runners<span class="review-brand-suffix"> · Gate 5 Approved</span></span>
     <span class="review-sub">· Magnesium</span>
   </div>
 
   <nav class="review-screens" role="tablist" aria-label="P2P Runners views">
     <button type="button" class="review-tab" role="tab" data-view="compute" aria-selected="true"><span class="num">1</span><span class="lbl-long">Compute Pool</span><span class="lbl-short">Compute</span></button>
     <button type="button" class="review-tab" role="tab" data-view="add-machine" aria-selected="false"><span class="num">2</span><span class="lbl-long">Add machine dialog</span><span class="lbl-short">Add machine</span></button>
-    <button type="button" class="review-tab" role="tab" data-view="setup-p2p" aria-selected="false"><span class="num">3</span><span class="lbl-long">Setup › P2P &amp; Pairing</span><span class="lbl-short">Setup › P2P</span></button>
+    <button type="button" class="review-tab" role="tab" data-view="setup-p2p" aria-selected="false"><span class="num">3</span><span class="lbl-long">Setup › P2P Runners</span><span class="lbl-short">Setup › P2P</span></button>
   </nav>
 
   <div class="review-state-wrap" id="reviewAddStateWrap" aria-label="Add machine preview state controls">
@@ -1654,12 +1654,10 @@ a { color: inherit; text-decoration: none; }
   ];
 
   const INITIAL_PEERS = [
-    { id: 'gpu-box-1', name: 'gpu-box-1', type: 'Runner', fingerprint: 'ed25519:7c4e1b…90a2', lastTransport: 'Direct NATS · 0.6 ms', lastSeen: '1s ago' },
-    { id: 'mac-studio-home', name: 'mac-studio-home', type: 'Runner', fingerprint: 'ed25519:3a91df…e41b', lastTransport: 'WebRTC P2P · 18 ms', lastSeen: '2s ago' },
-    { id: 'lab-a100-02', name: 'lab-a100-02', type: 'Runner', fingerprint: 'ed25519:b2804c…51f7', lastTransport: 'Tailscale · 9 ms', lastSeen: '2s ago' },
-    { id: 'edge-box-west', name: 'edge-box-west', type: 'Runner', fingerprint: 'ed25519:5f12a8…7d03', lastTransport: 'WireGuard · 14 ms', lastSeen: '3s ago' },
-    { id: 'owner-laptop-web', name: 'owner-laptop-browser', type: 'Browser', fingerprint: 'ed25519:8d04ae…c12f', lastTransport: 'WebRTC P2P (SAS) · 21 ms', lastSeen: '4m ago' },
-    { id: 'owner-phone-pwa', name: 'owner-phone-pwa', type: 'Browser', fingerprint: 'ed25519:1e77b3…9a04', lastTransport: 'WebRTC P2P (SAS) · 29 ms', lastSeen: '18m ago' }
+    { id: 'gpu-box-1', name: 'gpu-box-1', fingerprint: 'ed25519:7c4e1b…90a2', lastTransport: 'Direct NATS · 0.6 ms', lastSeen: '1s ago' },
+    { id: 'mac-studio-home', name: 'mac-studio-home', fingerprint: 'ed25519:3a91df…e41b', lastTransport: 'WebRTC P2P · 18 ms', lastSeen: '2s ago' },
+    { id: 'lab-a100-02', name: 'lab-a100-02', fingerprint: 'ed25519:b2804c…51f7', lastTransport: 'Tailscale · 9 ms', lastSeen: '2s ago' },
+    { id: 'edge-box-west', name: 'edge-box-west', fingerprint: 'ed25519:5f12a8…7d03', lastTransport: 'WireGuard · 14 ms', lastSeen: '3s ago' }
   ];
 
   const DEFAULT_CONTROL_ADDRESSES = {
@@ -1709,6 +1707,7 @@ a { color: inherit; text-decoration: none; }
     // Add Machine Dialog state
     modalOpen: false,
     addMode: 'easy', // 'easy' | 'advanced'
+    easyInstallMode: 'fresh', // 'fresh' | 'cli'
     addPreviewState: 'waiting', // 'waiting' | 'direct' | 'webrtc' | 'symnat'
     advSubMode: 'direct', // 'direct' | 'tailscale' | 'wireguard'
     directEndpointMode: 'tls', // 'tls' | 'wss' | 'localhost'
@@ -1718,7 +1717,7 @@ a { color: inherit; text-decoration: none; }
     pairTokenMasked: false,
     pairSecondsLeft: 14 * 60 + 52, // 14:52
 
-    // Setup > P2P & Pairing state
+    // Setup > P2P Runners state
     setupTab: 'p2p', // 'providers' | 'git' | 'policy' | 'plugins' | 'system' | 'p2p'
     controlAddresses: Object.fromEntries(
       Object.entries(DEFAULT_CONTROL_ADDRESSES).map(([k, v]) => [k, { ...v }])
@@ -1730,7 +1729,6 @@ a { color: inherit; text-decoration: none; }
     selfHostedTurnEnabled: false,
     selfHostedTurnUrl: 'turns:turn.your-domain.example:5349',
     signalingTested: false,
-    peerFilter: 'all', // 'all' | 'Runner' | 'Browser'
     peers: INITIAL_PEERS.map(p => ({ ...p }))
   };
 
@@ -1792,6 +1790,13 @@ a { color: inherit; text-decoration: none; }
     return state.pairTokenVersion === 1
       ? 'thm_pair_v1_<sample_placeholder>'
       : `thm_pair_v1_<sample_placeholder_${state.pairTokenVersion}>`;
+  }
+
+  function buildEasyJoinCommand(masked = false) {
+    const token = masked ? 'thm_pair_v1_••••••••••••' : currentPairPlaceholder();
+    return state.easyInstallMode === 'cli'
+      ? `thermite join --pair ${token}`
+      : `curl -fsSL https://usethermite.com/join.sh | bash -s -- --pair ${token}`;
   }
 
   function currentDirectTokenPlaceholder() {
@@ -1908,7 +1913,7 @@ a { color: inherit; text-decoration: none; }
               ${ico('menu')}
             </button>
             ${markHtml()}
-            <strong class="truncate" style="font-size:14px;">${activeNav === 'setup' ? 'Setup › P2P & Pairing' : 'Compute'}</strong>
+            <strong class="truncate" style="font-size:14px;">${activeNav === 'setup' ? 'Setup › P2P Runners' : 'Compute'}</strong>
           </div>
           ${mainHtml}
         </div>
@@ -2129,7 +2134,7 @@ a { color: inherit; text-decoration: none; }
             </div>
             <div class="diag-next-row">
               <span><strong>(c)</strong> Configure self-hosted TURN / WSS URL</span>
-              <button type="button" class="btn btn-xs" id="jumpSetupTurnBtn">Open Setup › P2P</button>
+              <button type="button" class="btn btn-xs" id="jumpSetupTurnBtn">Open Setup › P2P Runners</button>
             </div>
           </div>
         </div>`;
@@ -2148,10 +2153,7 @@ a { color: inherit; text-decoration: none; }
 
   function renderEasyModalBody() {
     const pairToken = currentPairPlaceholder();
-    const rawCmd = `thermite join --pair ${pairToken}`;
-    const shownCmd = state.pairTokenMasked
-      ? 'thermite join --pair thm_pair_v1_••••••••••••'
-      : rawCmd;
+    const shownCmd = buildEasyJoinCommand(state.pairTokenMasked);
     const summaryHtml = buildAutoFilledSummaryHtml();
 
     return `
@@ -2166,17 +2168,22 @@ a { color: inherit; text-decoration: none; }
         <button type="button" class="text-action autofill-link" data-edit-hostnames>Edit hostnames &rarr;</button>
       </div>
 
-      <div>
-        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:5px;">
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <span class="field-label" style="margin:0;">One-time pairing command</span>
           <span class="mono tabular text-quiet" style="font-size:11.5px;">
             One-time · expires in <strong id="pairCountdown" style="color:var(--foreground);">${fmtCountdown(state.pairSecondsLeft)}</strong> · never shown again
           </span>
         </div>
 
+        <div class="seg" id="easyInstallModeSeg" role="group" aria-label="Target machine install mode">
+          <button type="button" data-easy-install="fresh" aria-pressed="${state.easyInstallMode === 'fresh'}">Fresh machine (curl | bash)</button>
+          <button type="button" data-easy-install="cli" aria-pressed="${state.easyInstallMode === 'cli'}">CLI installed</button>
+        </div>
+
         <div class="cmd-box" id="easyPairCmdBox">${esc(shownCmd)}</div>
 
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <span class="text-quiet" style="font-size:11.5px;">Not stored — copy once · encodes configured addresses, key &amp; token</span>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <button type="button" class="btn btn-xs" id="togglePairMaskBtn" aria-label="${state.pairTokenMasked ? 'Show command token' : 'Mask command token'}">
@@ -2370,6 +2377,12 @@ PersistentKeepalive = 25`;
         renderAddMachineModal();
       };
     });
+    document.querySelectorAll('[data-easy-install]').forEach(btn => {
+      btn.onclick = () => {
+        state.easyInstallMode = btn.dataset.easyInstall;
+        renderAddMachineModal();
+      };
+    });
     document.querySelectorAll('[data-adv-sub]').forEach(btn => {
       btn.onclick = () => {
         state.advSubMode = btn.dataset.advSub;
@@ -2418,7 +2431,10 @@ PersistentKeepalive = 25`;
     const copyEasyBtn = document.getElementById('copyEasyCmdBtn');
     if (copyEasyBtn) {
       copyEasyBtn.onclick = () => {
-        copyText(`thermite join --pair ${currentPairPlaceholder()}`, 'one-time pairing command');
+        copyText(
+          buildEasyJoinCommand(false),
+          state.easyInstallMode === 'cli' ? 'CLI pairing command' : 'install & pair command'
+        );
       };
     }
     document.querySelectorAll('[data-copy-literal]').forEach(btn => {
@@ -2432,7 +2448,7 @@ PersistentKeepalive = 25`;
         state.setupTab = 'p2p';
         state.selfHostedTurnEnabled = true;
         render();
-        showToast('Opened Setup › P2P & Pairing (self-hosted TURN section)');
+        showToast('Opened Setup › P2P Runners (self-hosted TURN section)');
       };
     }
     const tsAuth = document.getElementById('tsAuthKeyChk');
@@ -2442,18 +2458,16 @@ PersistentKeepalive = 25`;
   }
 
   /* ========================================================================
-     VIEW 3: Setup > P2P & Pairing (setup.section Plugin Slot)
+     VIEW 3: Setup > P2P Runners (setup.section Plugin Slot)
      ======================================================================== */
   function renderSetupP2PContent() {
-    const filteredPeers = state.peers.filter(p => state.peerFilter === 'all' || p.type === state.peerFilter);
-
     return `
       <div style="display:flex;flex-direction:column;gap:16px;min-width:0;">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div style="flex:1 1 320px;min-width:0;">
-            <h2 style="margin:0;font-size:15.5px;font-weight:600;letter-spacing:-0.01em;">P2P &amp; Pairing</h2>
+            <h2 style="margin:0;font-size:15.5px;font-weight:600;letter-spacing:-0.01em;">P2P Runners</h2>
             <div class="text-quiet" style="font-size:12.5px;margin-top:2px;">
-              Single Setup home for runner P2P transport and web pairing (<span class="mono">plugin_p2p_webrtc</span> · slot <span class="mono">setup.section</span> · recommended unified default).
+              Runner P2P transport &amp; Control reachability (<span class="mono">plugin_p2p_webrtc</span> · slot <span class="mono">setup.section</span>). Browser remote access ships separately in <span class="mono">web-pairing</span> sharing the same stateless signaling protocol.
             </div>
           </div>
           <button type="button" class="btn btn-main btn-sm" id="setupPairMachineBtn" style="flex-shrink:0;">${ico('plus', 'icon icon-sm')} Pair machine</button>
@@ -2463,7 +2477,7 @@ PersistentKeepalive = 25`;
         <div class="callout-strip" aria-label="Zero-Data-Relay Guarantee">
           <div style="min-width:0;flex:1;">
             <strong style="color:var(--foreground);">Zero-Data-Relay Guarantee:</strong>
-            <span class="text-soft">Signaling exchanges &lt;= 4 KiB ICE/SDP handshakes only · Zero TURN hosted on Thermite servers.</span>
+            <span class="text-soft">Cloudflare Worker stateless relay (fxbot pattern) · &lt;= 4 KiB ICE/SDP handshakes only · 60s RAM TTL · Zero TURN hosted on Thermite servers.</span>
           </div>
           <span class="mono text-good" style="font-size:12px;font-weight:600;flex-shrink:0;">0 B user data relayed</span>
         </div>
@@ -2529,7 +2543,7 @@ PersistentKeepalive = 25`;
         <section class="card card-pad" style="display:flex;flex-direction:column;gap:14px;" aria-label="Signaling endpoint settings">
           <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <strong style="font-size:13.5px;">Signaling Endpoint</strong>
-            ${state.signalingTested ? statusHtml('good', 'Handshake verified · 38 ms') : '<span class="meta-mono">Stateless rendezvous only</span>'}
+            ${state.signalingTested ? statusHtml('good', 'Handshake verified · 38 ms') : '<span class="meta-mono">Cloudflare Worker · 60s RAM TTL</span>'}
           </div>
 
           <div class="seg" role="group" aria-label="Signaling mode">
@@ -2539,12 +2553,12 @@ PersistentKeepalive = 25`;
 
           ${state.signalingMode === 'default' ? `
             <div class="cmd-box" style="padding:8px 10px;">wss://signal.usethermite.com</div>
-            <div class="field-hint" style="margin-top:-6px;">Exchanges encrypted SDP/ICE candidates (&lt;= 4 KiB) during pairing/reconnect, then closes immediately. Never sees code, prompts, or artifacts.</div>
+            <div class="field-hint" style="margin-top:-6px;">Cloudflare Worker stateless relay (fxbot pattern) · &lt;= 4 KiB ICE/SDP handshakes only · 60s RAM TTL · Zero TURN hosted on Thermite servers.</div>
           ` : `
             <div>
               <label class="field-label" for="customSigInput">Self-hosted signaling WebSocket URL</label>
               <input id="customSigInput" class="input mono" value="${esc(state.customSignalingUrl)}" placeholder="wss://signal.your-domain.example" />
-              <div class="field-hint">Point both Control and runners at your own stateless signaling container.</div>
+              <div class="field-hint">Point both Control and runners at your own stateless signaling Worker or container (same &lt;= 4 KiB ICE/SDP protocol · 60s RAM TTL).</div>
             </div>
           `}
 
@@ -2575,17 +2589,12 @@ PersistentKeepalive = 25`;
           </div>
         </section>
 
-        <!-- Unified Paired Peers Table (Runners + Browsers/Phones — ZERO raw tokens) -->
-        <section class="card" style="overflow:hidden;" aria-label="Paired peers">
+        <!-- Paired Runners Table (Runners only — ZERO raw tokens; web-pairing ships separately) -->
+        <section class="card" style="overflow:hidden;" aria-label="Paired runners">
           <div style="padding:11px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <div>
-              <strong style="font-size:13.5px;">Paired peers (${state.peers.length})</strong>
-              <span class="meta-mono" style="margin-left:6px;">Runners &amp; Browsers · plugin_p2p_webrtc</span>
-            </div>
-            <div class="seg" role="group" aria-label="Filter paired peers">
-              ${['all', 'Runner', 'Browser'].map(f => `
-                <button type="button" data-peer-filter="${f}" aria-pressed="${state.peerFilter === f}">${f === 'all' ? 'All' : f + 's'}</button>
-              `).join('')}
+              <strong style="font-size:13.5px;">Paired runners (${state.peers.length})</strong>
+              <span class="meta-mono" style="margin-left:6px;">plugin_p2p_webrtc · Ed25519 keys</span>
             </div>
           </div>
 
@@ -2593,23 +2602,21 @@ PersistentKeepalive = 25`;
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Peer name</th>
-                  <th>Type</th>
+                  <th>Runner</th>
                   <th class="col-hide-sm">Verified fingerprint</th>
                   <th>Last transport</th>
                   <th style="text-align:right;">Action</th>
                 </tr>
               </thead>
               <tbody>
-                ${filteredPeers.length === 0 ? `
-                  <tr><td colspan="5" class="text-quiet" style="padding:16px 12px;">No paired peers in this filter.</td></tr>
-                ` : filteredPeers.map(p => `
+                ${state.peers.length === 0 ? `
+                  <tr><td colspan="4" class="text-quiet" style="padding:16px 12px;">No paired runners. Click <strong>Pair machine</strong> above to enroll a runner.</td></tr>
+                ` : state.peers.map(p => `
                   <tr>
                     <td>
                       <strong class="mono" style="font-size:12.5px;">${esc(p.name)}</strong>
                       <div class="text-quiet" style="font-size:11.5px;">Seen ${esc(p.lastSeen)}</div>
                     </td>
-                    <td class="text-soft">${esc(p.type)}</td>
                     <td class="mono text-quiet col-hide-sm" style="font-size:12px;">${esc(p.fingerprint)}</td>
                     <td class="mono" style="font-size:12px;">${esc(p.lastTransport)}</td>
                     <td style="text-align:right;">
@@ -2622,7 +2629,7 @@ PersistentKeepalive = 25`;
           </div>
 
           <div style="padding:9px 14px;border-top:1px solid var(--border);background:var(--sidebar);font-size:12px;color:var(--quiet);">
-            One-time pairing tokens are never stored or listed here. Only verified Ed25519 peer public keys are persisted.
+            One-time pairing tokens are never stored or listed here. Only verified runner Ed25519 public keys are persisted.
           </div>
         </section>
       </div>`;
@@ -2644,10 +2651,10 @@ PersistentKeepalive = 25`;
         <div class="card card-pad" style="display:flex;flex-direction:column;gap:10px;">
           <strong style="font-size:14.5px;">${labelMap[state.setupTab]}</strong>
           <p class="text-soft" style="margin:0;font-size:13px;">
-            This Gate 4 mockup focuses on the <span class="mono">P2P &amp; Pairing</span> (<span class="mono">setup.section</span>) plugin slot. Inspect full Setup screens in the 7-screen v1 mockup.
+            This Gate 5 approved mockup focuses on the <span class="mono">P2P Runners</span> (<span class="mono">setup.section</span>) plugin slot. Inspect full Setup screens in the 7-screen v1 mockup.
           </p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="btn btn-main btn-sm" data-setup-tab="p2p">Back to P2P &amp; Pairing</button>
+            <button type="button" class="btn btn-main btn-sm" data-setup-tab="p2p">Back to P2P Runners</button>
             <a class="btn btn-sm" href="./index.html">Open 7-Screen Mockup</a>
           </div>
         </div>`;
@@ -2659,7 +2666,7 @@ PersistentKeepalive = 25`;
           <div class="page-head">
             <div>
               <h1 class="page-title">Setup</h1>
-              <div class="text-quiet" style="font-size:13px;margin-top:2px;">Providers, Git credentials, PolicyGrant tokens, plugins, system, and P2P runner &amp; web pairing.</div>
+              <div class="text-quiet" style="font-size:13px;margin-top:2px;">Providers, Git credentials, PolicyGrant tokens, plugins, system, and P2P runners.</div>
             </div>
           </div>
 
@@ -2670,7 +2677,7 @@ PersistentKeepalive = 25`;
               <button type="button" role="tab" data-setup-tab="policy" aria-selected="${state.setupTab === 'policy'}">${ico('shield', 'icon icon-sm')} Policy &amp; Grants</button>
               <button type="button" role="tab" data-setup-tab="plugins" aria-selected="${state.setupTab === 'plugins'}">${ico('plug', 'icon icon-sm')} Plugins</button>
               <button type="button" role="tab" data-setup-tab="system" aria-selected="${state.setupTab === 'system'}">${ico('server', 'icon icon-sm')} System</button>
-              <button type="button" role="tab" data-setup-tab="p2p" aria-selected="${state.setupTab === 'p2p'}">${ico('radio', 'icon icon-sm')} P2P &amp; Pairing</button>
+              <button type="button" role="tab" data-setup-tab="p2p" aria-selected="${state.setupTab === 'p2p'}">${ico('radio', 'icon icon-sm')} P2P Runners</button>
             </nav>
             <div style="min-width:0;">${rightPane}</div>
           </div>
@@ -2846,7 +2853,7 @@ PersistentKeepalive = 25`;
       testSig.onclick = () => {
         state.signalingTested = true;
         render();
-        showToast('Signaling handshake passed (38 ms · <= 4 KiB ICE/SDP only)');
+        showToast('Signaling handshake passed (38 ms · Cloudflare Worker stateless · <= 4 KiB ICE/SDP · 60s RAM TTL)');
       };
     }
     const saveSig = document.getElementById('saveSigBtn');
@@ -2856,9 +2863,6 @@ PersistentKeepalive = 25`;
         showToast(`Saved signaling endpoint (${ep})`);
       };
     }
-    document.querySelectorAll('[data-peer-filter]').forEach(btn => {
-      btn.onclick = () => { state.peerFilter = btn.dataset.peerFilter; render(); };
-    });
     document.querySelectorAll('[data-revoke-peer]').forEach(btn => {
       btn.onclick = () => {
         const id = btn.dataset.revokePeer;
@@ -2867,7 +2871,7 @@ PersistentKeepalive = 25`;
         const removed = state.peers[idx];
         state.peers.splice(idx, 1);
         render();
-        showToast(`Revoked peer ${removed.name}`, () => {
+        showToast(`Revoked runner ${removed.name}`, () => {
           state.peers.splice(idx, 0, removed);
           render();
         });
