@@ -16,11 +16,16 @@ Supported hosts: Linux (`x86_64` or `arm64`) with `systemd` and `apt`, `dnf`, `z
 curl -fsSL https://usethermite.com/setup.sh | sudo bash
 ```
 
+Before downloading anything or modifying the host, `setup.sh` runs preflight checks, lists only the missing packages/runtimes/images and host files it will install, and prompts `[y/N]` to proceed. Pass `-y` / `--yes` (or `THERMITE_YES=1`) for unattended/non-interactive installs.
+
 Optional overrides:
 
 ```sh
 # Pin a release version or choose port / container engine:
 curl -fsSL https://usethermite.com/setup.sh | sudo THERMITE_PORT=8800 bash -s -- --engine podman v1.0.0
+
+# Unattended install (skip interactive [y/N] confirmation):
+curl -fsSL https://usethermite.com/setup.sh | sudo bash -s -- --yes
 
 # Inspect preflight checks without mutating the host:
 curl -fsSL https://usethermite.com/setup.sh | bash -s -- --check-only
@@ -97,7 +102,7 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
 ```
 
 What happens automatically during join:
-1. **Non-destructive preflight:** Calls `GET <control>/v1/health` and `POST <control>/v1/machines/preflight` before installing anything or burning the token.
+1. **Non-destructive preflight & confirmation:** Calls `GET <control>/v1/health` and `POST <control>/v1/machines/preflight` before installing anything or burning the token, then lists missing downloads (Node.js `>= 22.19`, thin runner bundle) and the enrollment target and prompts `[y/N]` before making changes. Pass `-y` / `--yes` (or `THERMITE_YES=1`) for unattended/non-interactive joins, or `--dry-run` to inspect without prompting.
 2. **Thin runner bootstrap:** When `thermite` is not yet installed on the machine, `join.sh` verifies Node.js `>= 22.19` and installs only the thin runner bundle (`core`, `runner`, `cli`) to `THERMITE_RUNNER_APP_DIR` (defaults to `/var/lib/thermite/runner` config dir on macOS to match `deploy/launchd/com.usethermite.runner.plist`).
 3. **Hardware device probe:**
    - **Linux:** `device-cpu` (cores/RAM/arch) and `device-cuda` (`nvidia-smi` GPUs, VRAM, driver, CDI readiness); defaults to `--wall container`.

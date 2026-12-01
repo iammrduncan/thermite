@@ -8,6 +8,7 @@ ENGINE="${THERMITE_ENGINE:-}"
 DRY_RUN=0
 CHECK_ONLY=0
 NO_RUNNER=0
+ASSUME_YES="${THERMITE_YES:-0}"
 
 THERMITE_HOME="${THERMITE_HOME:-/opt/thermite}"
 THERMITE_DATA="${THERMITE_DATA:-/var/lib/thermite}"
@@ -46,6 +47,7 @@ Usage:
 Options:
   --dry-run             Run preflight checks and print planned steps without modifying the host
   --check-only          Run non-destructive preflight checks and exit
+  -y, --yes             Auto-approve the install plan without prompting (or THERMITE_YES=1)
   --port <port>         Loopback HTTP port for Control UI/API/MCP (default: 8800)
   --engine <engine>     Container engine: docker or podman (default: auto-detect)
   --no-runner           Do not install or configure the local host runner service
@@ -79,6 +81,10 @@ parse_args() {
         ;;
       --no-runner)
         NO_RUNNER=1
+        shift
+        ;;
+      -y|--yes)
+        ASSUME_YES=1
         shift
         ;;
       --port)
@@ -314,6 +320,136 @@ resolve_local_build_dir() {
     fi
   fi
   return 1
+}
+
+resolve_app_source_dir() {
+  local script_dir=""
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    script_dir="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+  if [[ -n "$THERMITE_SOURCE_DIR" && -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]]; then
+    printf '%s\n' "$THERMITE_SOURCE_DIR"
+    return 0
+  elif [[ -n "$script_dir" && -f "${script_dir}/packages/cli/src/bin.ts" ]]; then
+    printf '%s\n' "$script_dir"
+    return 0
+  fi
+  return 1
+}
+
+is_truthy_yes() {
+  case "${1:-}" in
+    1|true|TRUE|True|yes|YES|Yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+engine_needs_install() {
+  if [[ "$DETECTED_ENGINE" == "docker" ]]; then
+    return 1
+  fi
+  if command -v podman >/dev/null 2>&1 && (podman compose version >/dev/null 2>&1 || command -v podman-compose >/dev/null 2>&1); then
+    return 1
+  fi
+  return 0
+}
+
+print_install_summary() {
+  local pkg_line
+  if engine_needs_install; then
+    pkg_line="install podman podman-compose openssl curl tar (via ${DETECTED_PKG_MGR:-package manager})"
+  else
+    pkg_line="none (reusing ${DETECTED_ENGINE})"
+  fi
+
+  local node_line
+  if check_node_ge_22_19; then
+    node_line="already installed ($(node -v))"
+  else
+    local node_ver="${THERMITE_NODE_VERSION#v}"
+    local arch node_arch
+    arch="$(uname -m)"
+    case "$arch" in
+      x86_64|amd64) node_arch="x64" ;;
+      aarch64|arm64) node_arch="arm64" ;;
+      *) node_arch="$arch" ;;
+    esac
+    local dist_url="${THERMITE_NODE_DIST_URL%/}"
+    local tarball_url="${dist_url}/v${node_ver}/node-v${node_ver}-linux-${node_arch}.tar.gz"
+    local link_dir="${THERMITE_NODE_BIN_LINK_DIR:-/usr/local/bin}"
+    node_line="download ${tarball_url} (SHA-256 verified) -> ${THERMITE_HOME%/}/node + non-clobbering ${link_dir} symlinks"
+  fi
+
+  local app_src="" app_line
+  if app_src="$(resolve_app_source_dir)"; then
+    if [[ -d "${app_src}/node_modules" ]]; then
+      app_line="copy from ${app_src} -> ${THERMITE_HOME%/}/app"
+    else
+      app_line="copy from ${app_src} + npm ci --omit=dev -> ${THERMITE_HOME%/}/app"
+    fi
+  else
+    local app_tarball="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
+    app_line="download ${app_tarball} + npm ci --omit=dev -> ${THERMITE_HOME%/}/app"
+  fi
+
+  local image="${THERMITE_IMAGE_REPO}:${VERSION}"
+  local build_dir="" control_image_line
+  if build_dir="$(resolve_local_build_dir)"; then
+    control_image_line="build locally from ${build_dir}/deploy/Dockerfile (${image})"
+  else
+    control_image_line="pull ${image}"
+  fi
+
+  local user_note=""
+  if ! id -u thermite >/dev/null 2>&1; then
+    user_note="create user 'thermite', "
+  fi
+  local units="thermite.service, thermite-control.{path,service}"
+  if [[ "$NO_RUNNER" -eq 0 ]]; then
+    units="${units}, thermite-runner.service"
+  fi
+
+  cat <<EOF
+
+Install plan (changes to be made on this host):
+  System packages: ${pkg_line}
+  Node.js: ${node_line}
+  Host CLI/runner bundle: ${app_line}
+  Control image: ${control_image_line}
+  Compose images: nats:2.15.1-alpine, pgvector/pgvector:0.8.7-pg18-trixie
+  Host files & services: ${user_note}directories (${THERMITE_ETC}, ${THERMITE_HOME}, ${THERMITE_DATA}), ${THERMITE_BIN_LINK}, systemd units (${units})
+EOF
+}
+
+confirm_install_plan() {
+  print_install_summary
+  printf '\n'
+  if is_truthy_yes "$ASSUME_YES"; then
+    printf 'Auto-approved (--yes); proceeding.\n'
+    return 0
+  fi
+
+  local reply=""
+  if [[ -t 0 || "${THERMITE_CONFIRM_STDIN:-0}" == "1" ]]; then
+    printf 'Proceed with downloading and installing the items above? [y/N] '
+    IFS= read -r reply || reply=""
+  elif [[ -r /dev/tty && -w /dev/tty ]] && (: </dev/tty >/dev/tty) 2>/dev/null; then
+    printf 'Proceed with downloading and installing the items above? [y/N] ' >/dev/tty
+    IFS= read -r reply </dev/tty || reply=""
+  else
+    printf 'setup.sh: non-interactive shell detected; re-run with --yes (-y) to approve the install plan above, or --dry-run to inspect.\n' >&2
+    exit 1
+  fi
+
+  case "$reply" in
+    y|Y|[Yy][Ee][Ss])
+      return 0
+      ;;
+    *)
+      printf 'setup.sh: cancelled by user; no changes were made.\n' >&2
+      exit 1
+      ;;
+  esac
 }
 
 print_dry_run_plan() {
@@ -596,16 +732,7 @@ install_asset() {
 install_app_bundle() {
   local app_dir="${THERMITE_HOME}/app"
   local src_dir=""
-  local script_dir=""
-  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
-    script_dir="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  fi
-
-  if [[ -n "$THERMITE_SOURCE_DIR" && -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]]; then
-    src_dir="$THERMITE_SOURCE_DIR"
-  elif [[ -n "$script_dir" && -f "${script_dir}/packages/cli/src/bin.ts" ]]; then
-    src_dir="$script_dir"
-  fi
+  src_dir="$(resolve_app_source_dir || true)"
 
   local stage_dir tmp_tar=""
   stage_dir="$(mktemp -d "${THERMITE_HOME}/.app-stage.XXXXXX")"
@@ -877,6 +1004,7 @@ main() {
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     print_dry_run_plan
+    print_install_summary
     exit 0
   fi
 
@@ -897,6 +1025,7 @@ main() {
     die "Preflight failed with ${PREFLIGHT_FAILURES} issue(s); no changes were made."
   fi
 
+  confirm_install_plan
   ensure_engine
   ensure_node
   setup_layout_and_secrets

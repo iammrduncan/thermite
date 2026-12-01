@@ -12,6 +12,7 @@ RUNNER_NAME=""
 WALL_MODE=""
 CONFIG_DIR=""
 DRY_RUN=0
+ASSUME_YES="${THERMITE_YES:-0}"
 VERSION="${THERMITE_VERSION:-v1.0.0}"
 THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_RUNNER_APP_DIR="${THERMITE_RUNNER_APP_DIR:-}"
@@ -36,6 +37,7 @@ Options:
   --wall <mode>         Execution wall: container or host (default: container on Linux, host on macOS)
   --config-dir <dir>    Directory for runner.json and runner.nk (default: /var/lib/thermite/runner)
   --dry-run             Print preflight and join plan without mutating disk or burning the token
+  -y, --yes             Auto-approve the join plan without prompting (or THERMITE_YES=1)
   -h, --help            Show this help message
 EOF
 }
@@ -49,6 +51,13 @@ info() {
   printf 'join.sh: %s\n' "$*"
 }
 
+is_yes_flag() {
+  case "${1:-}" in
+    1|true|TRUE|True|yes|YES|Yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)
@@ -57,6 +66,10 @@ while [ $# -gt 0 ]; do
       ;;
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    -y|--yes)
+      ASSUME_YES=1
       shift
       ;;
     --pair|--via|--signal-url|--turn|--tailscale-auth-key-file)
@@ -216,6 +229,91 @@ else
   THERMITE_BIN=""
 fi
 
+print_join_plan() {
+  _plan_node_ver="${THERMITE_NODE_VERSION#v}"
+  _plan_dist_url="${THERMITE_NODE_DIST_URL%/}"
+  case "$OS_NAME" in
+    Linux) _plan_node_os="linux" ;;
+    Darwin) _plan_node_os="darwin" ;;
+    *) _plan_node_os="$OS_NAME" ;;
+  esac
+  case "$ARCH_NAME" in
+    x86_64|amd64) _plan_node_arch="x64" ;;
+    aarch64|arm64) _plan_node_arch="arm64" ;;
+    *) _plan_node_arch="$ARCH_NAME" ;;
+  esac
+  _plan_node_dest="${THERMITE_RUNNER_APP_DIR%/}/node"
+  _plan_node_url="${_plan_dist_url}/v${_plan_node_ver}/node-v${_plan_node_ver}-${_plan_node_os}-${_plan_node_arch}.tar.gz"
+
+  if check_node_version; then
+    _plan_node="already installed ($(node -v))"
+  elif [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    _plan_node="install node@22 via Homebrew (fallback: download ${_plan_node_url}, SHA-256 verified -> ${_plan_node_dest})"
+  else
+    _plan_node="download ${_plan_node_url} (SHA-256 verified) -> ${_plan_node_dest}"
+  fi
+
+  if [ -n "$THERMITE_BIN" ]; then
+    _plan_cli="reusing existing CLI: ${THERMITE_BIN}"
+  elif [ -f "${THERMITE_RUNNER_APP_DIR}/packages/cli/src/bin.ts" ]; then
+    _plan_cli="reusing bundle at ${THERMITE_RUNNER_APP_DIR}; write wrapper -> ${THERMITE_RUNNER_APP_DIR}/bin/thermite + ${THERMITE_BIN_LINK}"
+  elif [ -n "$THERMITE_SOURCE_DIR" ] && [ -f "${THERMITE_SOURCE_DIR}/packages/cli/src/bin.ts" ]; then
+    if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then
+      _plan_cli="copy from ${THERMITE_SOURCE_DIR} -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+    else
+      _plan_cli="copy from ${THERMITE_SOURCE_DIR} + npm ci --omit=dev -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+    fi
+  else
+    _plan_tar_url="${THERMITE_APP_TARBALL_URL:-https://github.com/iammrduncan/thermite/archive/refs/tags/${VERSION}.tar.gz}"
+    _plan_cli="download ${_plan_tar_url} + npm ci --omit=dev -> ${THERMITE_RUNNER_APP_DIR} + ${THERMITE_BIN_LINK}"
+  fi
+
+  if [ -n "$PAIR_TOKEN" ]; then
+    _plan_target="auto-negotiated via --pair"
+  else
+    _plan_target="${CONTROL_URL}"
+  fi
+
+  cat <<EOF
+
+Join plan (changes to be made on this machine):
+  Node.js: ${_plan_node}
+  Thermite runner CLI: ${_plan_cli}
+  Enrollment target: ${CONFIG_DIR} (wall: ${WALL_MODE}, service: ${SERVICE_KIND}, control: ${_plan_target})
+EOF
+}
+
+confirm_join_plan() {
+  print_join_plan
+  printf '\n'
+  if is_yes_flag "$ASSUME_YES"; then
+    printf 'Auto-approved (--yes); proceeding.\n'
+    return 0
+  fi
+
+  _reply=""
+  if [ -t 0 ] || [ "${THERMITE_CONFIRM_STDIN:-0}" = "1" ]; then
+    printf 'Proceed with downloading and installing the items above? [y/N] '
+    IFS= read -r _reply || _reply=""
+  elif [ -r /dev/tty ] && [ -w /dev/tty ] && (: </dev/tty >/dev/tty) 2>/dev/null; then
+    printf 'Proceed with downloading and installing the items above? [y/N] ' >/dev/tty
+    IFS= read -r _reply </dev/tty || _reply=""
+  else
+    printf 'join.sh: non-interactive shell detected; re-run with --yes (-y) to approve the join plan above, or --dry-run to inspect.\n' >&2
+    exit 1
+  fi
+
+  case "$_reply" in
+    y|Y|[Yy][Ee][Ss])
+      return 0
+      ;;
+    *)
+      printf 'join.sh: cancelled by user; no changes were made.\n' >&2
+      exit 1
+      ;;
+  esac
+}
+
 if [ "$DRY_RUN" -eq 1 ]; then
   EXTRA=""
   [ -z "$RUNNER_NAME" ] || EXTRA="${EXTRA} --name ${RUNNER_NAME}"
@@ -244,6 +342,7 @@ Thermite join dry-run (no files modified, token not consumed):
   Preflight:     ${DRY_PRE}
   Enroll cmd:    ${DRY_CMD}
 EOF
+  print_join_plan
   exit 0
 fi
 
@@ -413,7 +512,10 @@ install_official_node22() {
   hash -r 2>/dev/null || true
 }
 
-# Step 2: Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
+# Step 2: Confirm join/install plan before downloading runtimes, writing files, or burning the token.
+confirm_join_plan
+
+# Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
 if ! check_node_version; then
   if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
     info "installing Node.js 22 via Homebrew"

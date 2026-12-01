@@ -31,14 +31,26 @@ type CmdResult = Readonly<{ status: number | null; stdout: string; stderr: strin
 function runCmd(
   file: string,
   args: readonly string[],
-  opts?: { cwd?: string; env?: NodeJS.ProcessEnv },
+  opts?: { cwd?: string; env?: NodeJS.ProcessEnv; stdin?: string; detached?: boolean },
 ): Promise<CmdResult> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(file, [...args], {
-      cwd: opts?.cwd ?? ROOT,
-      env: opts?.env ?? process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child =
+      opts?.stdin !== undefined
+        ? spawn(file, [...args], {
+            cwd: opts.cwd ?? ROOT,
+            env: opts.env ?? process.env,
+            detached: opts.detached ?? false,
+            stdio: ["pipe", "pipe", "pipe"],
+          })
+        : spawn(file, [...args], {
+            cwd: opts?.cwd ?? ROOT,
+            env: opts?.env ?? process.env,
+            detached: opts?.detached ?? false,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+    if (opts?.stdin !== undefined && child.stdin) {
+      child.stdin.end(opts.stdin);
+    }
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
@@ -353,6 +365,7 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
   assert.equal(setupHelp.status, 0, setupHelp.stderr);
   assert.ok(setupHelp.stdout.includes("--dry-run"));
   assert.ok(setupHelp.stdout.includes("--check-only"));
+  assert.ok(setupHelp.stdout.includes("-y, --yes"));
   assert.ok(setupHelp.stdout.includes("--port"));
   assert.ok(setupHelp.stdout.includes("--engine"));
   assert.ok(setupHelp.stdout.includes("--no-runner"));
@@ -401,6 +414,7 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
   assert.ok(joinHelp.stdout.includes("--token"));
   assert.ok(joinHelp.stdout.includes("--wall"));
   assert.ok(joinHelp.stdout.includes("--dry-run"));
+  assert.ok(joinHelp.stdout.includes("-y, --yes"));
 
   const joinDryNoName = await runCmd("sh", [
     repoFile("join.sh"),
@@ -503,6 +517,7 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
         "host",
         "--config-dir",
         join(dir, "cfg"),
+        "--yes",
       ],
       { env },
     );
@@ -548,6 +563,7 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
         "host",
         "--config-dir",
         join(dir, "standalone-cfg"),
+        "--yes",
       ],
       {
         env: {
@@ -694,6 +710,7 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
         "host",
         "--config-dir",
         join(dir, "pair-cfg"),
+        "--yes",
       ],
       { env },
     );
@@ -1361,6 +1378,7 @@ exit 0
         "host",
         "--config-dir",
         join(dir, "join-cfg-bad"),
+        "--yes",
       ],
       { env: joinEnv },
     );
@@ -1380,6 +1398,7 @@ exit 0
         "host",
         "--config-dir",
         join(dir, "join-cfg"),
+        "--yes",
       ],
       { env: joinEnv },
     );
@@ -1410,6 +1429,530 @@ exit 0
     const wrapOut = await readFile(joinWrapLog, "utf8");
     assert.ok(wrapOut.includes(`join ${baseUrl} --token thm_join_node22 --wall host`));
     assert.ok(wrapOut.includes("runner\n"));
+  } finally {
+    await new Promise<void>((res) => server.close(() => res()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("setup.sh and join.sh list missing downloads/installs and require [y/N] confirmation or --yes before any mutation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-confirm-test-"));
+  const nodeArch = process.arch === "arm64" ? "arm64" : "x64";
+  const nodeOs = process.platform === "darwin" ? "darwin" : "linux";
+  const nodeVer = "22.22.0";
+  const linuxTarName = `node-v${nodeVer}-linux-${nodeArch}.tar.gz`;
+  const darwinTarName = `node-v${nodeVer}-darwin-${nodeArch}.tar.gz`;
+  const hostTarName = `node-v${nodeVer}-${nodeOs}-${nodeArch}.tar.gz`;
+
+  // Build a real .tar.gz containing a Node 22 wrapper that delegates to the real Node binary.
+  const tarRoot = join(dir, "tar-root");
+  const pkgTop = join(tarRoot, `node-v${nodeVer}-${nodeOs}-${nodeArch}`);
+  const pkgBin = join(pkgTop, "bin");
+  await mkdir(pkgBin, { recursive: true });
+  await writeFile(
+    join(pkgBin, "node"),
+    `#!/bin/sh
+if [ "\${1:-}" = "-v" ]; then
+  printf 'v%s\\n' '${nodeVer}'
+  exit 0
+fi
+exec '${process.execPath.replaceAll("'", "'\\''")}' "$@"
+`,
+    "utf8",
+  );
+  await writeFile(join(pkgBin, "npm"), "#!/bin/sh\nmkdir -p node_modules\nexit 0\n", "utf8");
+  await writeFile(join(pkgBin, "npx"), "#!/bin/sh\nexit 0\n", "utf8");
+  await chmod(join(pkgBin, "node"), 0o755);
+  await chmod(join(pkgBin, "npm"), 0o755);
+  await chmod(join(pkgBin, "npx"), 0o755);
+
+  const tarballPath = join(dir, hostTarName);
+  const tarBuild = await runCmd("tar", [
+    "-czf",
+    tarballPath,
+    "-C",
+    tarRoot,
+    `node-v${nodeVer}-${nodeOs}-${nodeArch}`,
+  ]);
+  assert.equal(tarBuild.status, 0, tarBuild.stderr);
+  const tarballBytes = await readFile(tarballPath);
+  const validSha = createHash("sha256").update(tarballBytes).digest("hex");
+
+  // Fake old distro Node v20.19.2 ahead of PATH (plus failing brew on macOS).
+  const oldNodeDir = join(dir, "old-node-bin");
+  await mkdir(oldNodeDir, { recursive: true });
+  await writeFile(
+    join(oldNodeDir, "node"),
+    `#!/bin/sh\nif [ "\${1:-}" = "-v" ]; then printf 'v20.19.2\\n'; exit 0; fi\nexit 99\n`,
+    "utf8",
+  );
+  await writeFile(join(oldNodeDir, "brew"), "#!/bin/sh\nexit 1\n", "utf8");
+  await chmod(join(oldNodeDir, "node"), 0o755);
+  await chmod(join(oldNodeDir, "brew"), 0o755);
+  const oldNodePath = `${oldNodeDir}:${process.env.PATH ?? ""}`;
+
+  // Fake docker + compose binary directory so setup.sh summary sees a working engine cleanly.
+  const fakeDockerDir = join(dir, "fake-docker-bin");
+  await mkdir(fakeDockerDir, { recursive: true });
+  await writeFile(join(fakeDockerDir, "docker"), "#!/bin/sh\nexit 0\n", "utf8");
+  await chmod(join(fakeDockerDir, "docker"), 0o755);
+
+  // Standalone copy of setup.sh outside the repo checkout so remote tarball listing is tested too.
+  const standaloneSetupSh = join(dir, "setup.sh");
+  await writeFile(standaloneSetupSh, await readFile(repoFile("setup.sh"), "utf8"), "utf8");
+  await chmod(standaloneSetupSh, 0o755);
+
+  // Mock source checkout without node_modules to verify local copy + npm ci summary lines.
+  const mockSrcNoNm = join(dir, "mock-src-no-nm");
+  await mkdir(join(mockSrcNoNm, "packages", "cli", "src"), { recursive: true });
+  await mkdir(join(mockSrcNoNm, "deploy"), { recursive: true });
+  await writeFile(join(mockSrcNoNm, "packages", "cli", "src", "bin.ts"), "export {};\n", "utf8");
+  await writeFile(join(mockSrcNoNm, "deploy", "Dockerfile"), "FROM node:22\n", "utf8");
+
+  let nodeDownloads = 0;
+  let preflightCalls = 0;
+  const server = createServer((req, res) => {
+    if (req.url === `/v${nodeVer}/SHASUMS256.txt`) {
+      nodeDownloads += 1;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`${validSha}  ${linuxTarName}\n${validSha}  ${darwinTarName}\n`);
+      return;
+    }
+    if (req.url === `/v${nodeVer}/${linuxTarName}` || req.url === `/v${nodeVer}/${darwinTarName}`) {
+      nodeDownloads += 1;
+      res.writeHead(200, { "content-type": "application/gzip" });
+      res.end(tarballBytes);
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v1/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v1/machines/preflight") {
+      preflightCalls += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ valid: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // --- Part 1: setup.sh install plan & confirmation ---
+    const setupHome = join(dir, "setup-home");
+    const setupEtc = join(dir, "setup-etc");
+    const setupData = join(dir, "setup-data");
+    const setupBinLink = join(dir, "setup-bin", "thermite");
+    const setupNodeLinkDir = join(dir, "setup-node-links");
+    const setupMutationLog = join(dir, "setup-mutations.log");
+    await mkdir(setupNodeLinkDir, { recursive: true });
+
+    // Harness runs real setup.sh main() with real preflight + real confirm_install_plan + real ensure_node,
+    // while stubbing root-only system mutations (engine/layout/systemd) into setupMutationLog.
+    const setupHarness = `
+source "$1"
+shift
+id() {
+  if [[ "$#" -eq 1 && "$1" == "-u" ]]; then
+    printf '0\\n'
+    return 0
+  fi
+  command id "$@"
+}
+eval "orig_run_preflight() $(declare -f run_preflight | sed '1d')"
+run_preflight() {
+  orig_run_preflight
+  PREFLIGHT_FAILURES=0
+}
+ensure_engine() { printf 'ensure_engine\\n' >> "${setupMutationLog}"; }
+setup_layout_and_secrets() { printf 'setup_layout_and_secrets\\n' >> "${setupMutationLog}"; }
+build_local_image_if_needed() { printf 'build_local_image_if_needed\\n' >> "${setupMutationLog}"; }
+start_and_verify() { printf 'start_and_verify\\n' >> "${setupMutationLog}"; }
+print_finish() { printf 'print_finish\\n' >> "${setupMutationLog}"; }
+main "$@"
+`;
+    const setupBaseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${fakeDockerDir}:${oldNodePath}`,
+      THERMITE_HOME: setupHome,
+      THERMITE_ETC: setupEtc,
+      THERMITE_DATA: setupData,
+      THERMITE_BIN_LINK: setupBinLink,
+      THERMITE_NODE_VERSION: nodeVer,
+      THERMITE_NODE_DIST_URL: baseUrl,
+      THERMITE_NODE_BIN_LINK_DIR: setupNodeLinkDir,
+    };
+    const runSetup = (
+      setupPath: string,
+      args: readonly string[],
+      opts?: { env?: NodeJS.ProcessEnv; stdin?: string; detached?: boolean },
+    ) =>
+      runCmd("bash", ["-c", setupHarness, "_", setupPath, ...args], {
+        env: { ...setupBaseEnv, ...opts?.env },
+        stdin: opts?.stdin,
+        detached: opts?.detached,
+      });
+
+    // 1a. Answering 'n' lists exact missing downloads/installs, exits 1, and makes ZERO mutations/downloads.
+    const expectedLinuxNodeUrl = `${baseUrl}/v${nodeVer}/${linuxTarName}`;
+    const setupDeclineN = await runSetup(standaloneSetupSh, [], {
+      env: { THERMITE_CONFIRM_STDIN: "1" },
+      stdin: "n\n",
+      detached: true,
+    });
+    assert.equal(setupDeclineN.status, 1);
+    assert.ok(setupDeclineN.stdout.includes("System packages: none (reusing docker)"));
+    assert.ok(setupDeclineN.stdout.includes(expectedLinuxNodeUrl));
+    assert.ok(setupDeclineN.stdout.includes(`${setupHome}/node`));
+    assert.ok(setupDeclineN.stdout.includes("SHA-256"));
+    assert.ok(
+      setupDeclineN.stdout.includes(
+        "https://github.com/iammrduncan/thermite/archive/refs/tags/v1.0.0.tar.gz",
+      ),
+    );
+    assert.ok(
+      setupDeclineN.stdout.includes("Control image: pull ghcr.io/iammrduncan/thermite:v1.0.0"),
+    );
+    assert.ok(
+      setupDeclineN.stdout.includes(
+        "Compose images: nats:2.15.1-alpine, pgvector/pgvector:0.8.7-pg18-trixie",
+      ),
+    );
+    assert.ok(setupDeclineN.stdout.includes("thermite-runner.service"));
+    assert.ok(
+      setupDeclineN.stdout.includes(
+        "Proceed with downloading and installing the items above? [y/N]",
+      ),
+    );
+    assert.ok(setupDeclineN.stderr.includes("setup.sh: cancelled by user; no changes were made."));
+    assert.equal(nodeDownloads, 0, "Declining setup.sh must perform zero downloads");
+    assert.equal(existsSync(setupHome), false, "Declining setup.sh must create no directories");
+    assert.equal(existsSync(setupMutationLog), false, "Declining setup.sh must run no mutations");
+
+    // 1b. Answering empty Enter (default No) also cancels cleanly with zero mutations.
+    const setupDeclineEmpty = await runSetup(standaloneSetupSh, ["--no-runner"], {
+      env: { THERMITE_CONFIRM_STDIN: "1", THERMITE_SOURCE_DIR: mockSrcNoNm },
+      stdin: "\n",
+      detached: true,
+    });
+    assert.equal(setupDeclineEmpty.status, 1);
+    assert.ok(
+      setupDeclineEmpty.stdout.includes(
+        `copy from ${mockSrcNoNm} + npm ci --omit=dev -> ${setupHome}/app`,
+      ),
+    );
+    assert.ok(
+      setupDeclineEmpty.stdout.includes(`build locally from ${mockSrcNoNm}/deploy/Dockerfile`),
+    );
+    assert.equal(setupDeclineEmpty.stdout.includes("thermite-runner.service"), false);
+    assert.ok(
+      setupDeclineEmpty.stderr.includes("setup.sh: cancelled by user; no changes were made."),
+    );
+    assert.equal(nodeDownloads, 0);
+    assert.equal(existsSync(setupHome), false);
+    assert.equal(existsSync(setupMutationLog), false);
+
+    // 1c. Non-interactive shell without TTY and without --yes refuses cleanly with exit 1 and mentions --yes.
+    const setupNonInteractive = await runSetup(standaloneSetupSh, [], {
+      detached: true,
+    });
+    assert.equal(setupNonInteractive.status, 1);
+    assert.ok(setupNonInteractive.stderr.includes("setup.sh: non-interactive shell detected"));
+    assert.ok(setupNonInteractive.stderr.includes("--yes"));
+    assert.equal(nodeDownloads, 0);
+    assert.equal(existsSync(setupHome), false);
+    assert.equal(existsSync(setupMutationLog), false);
+
+    // 1d. Answering 'y' via THERMITE_CONFIRM_STDIN=1 proceeds and installs Node 22 cleanly.
+    const setupAcceptY = await runSetup(standaloneSetupSh, [], {
+      env: { THERMITE_CONFIRM_STDIN: "1" },
+      stdin: "y\n",
+      detached: true,
+    });
+    assert.equal(setupAcceptY.status, 0, setupAcceptY.stderr);
+    assert.ok(nodeDownloads >= 2, "Approving setup.sh should download SHASUMS256 and Node tarball");
+    assert.equal(existsSync(join(setupHome, "node", "bin", "node")), true);
+    const setupMutLog = await readFile(setupMutationLog, "utf8");
+    assert.ok(setupMutLog.includes("ensure_engine"));
+    assert.ok(setupMutLog.includes("setup_layout_and_secrets"));
+
+    // 1e. Passing --yes non-interactively proceeds without prompting and reports Node.js as already installed.
+    await rm(setupMutationLog, { force: true });
+    const downloadsBeforeYes = nodeDownloads;
+    const setupAutoYes = await runSetup(standaloneSetupSh, ["--yes"], {
+      detached: true,
+    });
+    assert.equal(setupAutoYes.status, 0, setupAutoYes.stderr);
+    assert.ok(setupAutoYes.stdout.includes(`Node.js: already installed (v${nodeVer})`));
+    assert.equal(setupAutoYes.stdout.includes(expectedLinuxNodeUrl), false);
+    assert.ok(setupAutoYes.stdout.includes("Auto-approved (--yes); proceeding."));
+    assert.equal(nodeDownloads, downloadsBeforeYes, "Already-installed Node must not re-download");
+    assert.ok((await readFile(setupMutationLog, "utf8")).includes("setup_layout_and_secrets"));
+
+    // 1f. THERMITE_YES=true also auto-approves without prompting.
+    const setupEnvYes = await runSetup(standaloneSetupSh, [], {
+      env: { THERMITE_YES: "true" },
+      detached: true,
+    });
+    assert.equal(setupEnvYes.status, 0, setupEnvYes.stderr);
+    assert.ok(setupEnvYes.stdout.includes("Auto-approved (--yes); proceeding."));
+
+    // 1g. When no container engine is present, setup.sh lists the exact missing system packages to install.
+    const setupMissingEngine = await runCmd(
+      "bash",
+      [
+        "-c",
+        `
+source "$1"
+DETECTED_ENGINE="podman"
+DETECTED_PKG_MGR="apt-get"
+engine_needs_install() { return 0; }
+print_install_summary
+`,
+        "_",
+        standaloneSetupSh,
+      ],
+      { env: { ...setupBaseEnv, PATH: oldNodePath } },
+    );
+    assert.equal(setupMissingEngine.status, 0, setupMissingEngine.stderr);
+    assert.ok(
+      setupMissingEngine.stdout.includes(
+        "System packages: install podman podman-compose openssl curl tar (via apt-get)",
+      ),
+    );
+
+    // --- Part 2: join.sh (under dash when available, else sh) join plan & confirmation ---
+    const joinShell =
+      (await runCmd("sh", ["-c", "command -v dash >/dev/null 2>&1"])).status === 0 ? "dash" : "sh";
+    const joinAppDir = join(dir, "join-app");
+    const joinCfgDir = join(dir, "join-cfg");
+    const joinBinDir = join(dir, "join-bin");
+    const joinBinLink = join(joinBinDir, "thermite");
+    const joinLog = join(dir, "join-confirm.log");
+    const fakeCli = join(dir, "fake-thermite-confirm");
+    await mkdir(joinBinDir, { recursive: true });
+    await writeFile(fakeCli, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${joinLog}"\nexit 0\n`, "utf8");
+    await chmod(fakeCli, 0o755);
+
+    const joinBaseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: oldNodePath,
+      THERMITE_BIN: fakeCli,
+      THERMITE_RUNNER_APP_DIR: joinAppDir,
+      THERMITE_BIN_LINK: joinBinLink,
+      THERMITE_NODE_VERSION: nodeVer,
+      THERMITE_NODE_DIST_URL: baseUrl,
+    };
+    const expectedHostNodeUrl = `${baseUrl}/v${nodeVer}/${hostTarName}`;
+    const expectedService = process.platform === "darwin" ? "launchd" : "systemd";
+
+    // 2a. --dry-run exits 0 cleanly without prompting even in a detached non-interactive shell,
+    //     and accurately lists missing Node URL + missing CLI bundle source.
+    const joinDryBundle = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_dry_plan",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+        "--dry-run",
+      ],
+      {
+        env: { ...joinBaseEnv, THERMITE_BIN: "", THERMITE_SOURCE_DIR: mockSrcNoNm },
+        detached: true,
+      },
+    );
+    assert.equal(joinDryBundle.status, 0, joinDryBundle.stderr);
+    assert.ok(joinDryBundle.stdout.includes(expectedHostNodeUrl));
+    assert.ok(joinDryBundle.stdout.includes(`${joinAppDir}/node`));
+    assert.ok(
+      joinDryBundle.stdout.includes(
+        `copy from ${mockSrcNoNm} + npm ci --omit=dev -> ${joinAppDir} + ${joinBinLink}`,
+      ),
+    );
+    assert.ok(joinDryBundle.stdout.includes(joinCfgDir));
+    assert.ok(joinDryBundle.stdout.includes(`service: ${expectedService}`));
+
+    // Also verify remote release tarball listing when neither CLI nor THERMITE_SOURCE_DIR is present.
+    const joinDryRemote = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_dry_remote",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+        "--dry-run",
+      ],
+      {
+        env: { ...joinBaseEnv, THERMITE_BIN: "", THERMITE_SOURCE_DIR: "" },
+        detached: true,
+      },
+    );
+    assert.equal(joinDryRemote.status, 0, joinDryRemote.stderr);
+    assert.ok(
+      joinDryRemote.stdout.includes(
+        `download https://github.com/iammrduncan/thermite/archive/refs/tags/v1.0.0.tar.gz + npm ci --omit=dev -> ${joinAppDir} + ${joinBinLink}`,
+      ),
+    );
+
+    // 2b. Non-interactive join.sh (detached, no TTY, no --yes) refuses with exit 1, mentions --yes,
+    //     makes ZERO downloads, writes ZERO files, and does NOT invoke thermite join!
+    const downloadsBeforeJoin = nodeDownloads;
+    const joinNonInteractive = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_nonint",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+      ],
+      { env: joinBaseEnv, detached: true },
+    );
+    assert.equal(joinNonInteractive.status, 1);
+    assert.ok(joinNonInteractive.stdout.includes(expectedHostNodeUrl));
+    assert.ok(joinNonInteractive.stdout.includes(`reusing existing CLI: ${fakeCli}`));
+    assert.ok(joinNonInteractive.stderr.includes("join.sh: non-interactive shell detected"));
+    assert.ok(joinNonInteractive.stderr.includes("--yes"));
+    assert.equal(nodeDownloads, downloadsBeforeJoin);
+    assert.equal(existsSync(joinAppDir), false);
+    assert.equal(existsSync(joinCfgDir), false);
+    assert.equal(existsSync(joinLog), false);
+    assert.ok(preflightCalls >= 1);
+
+    // 2c. Answering 'n' via THERMITE_CONFIRM_STDIN=1 cancels cleanly with exit 1 and zero mutations.
+    const joinDeclineN = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_decline_n",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+      ],
+      {
+        env: { ...joinBaseEnv, THERMITE_CONFIRM_STDIN: "1" },
+        stdin: "n\n",
+        detached: true,
+      },
+    );
+    assert.equal(joinDeclineN.status, 1);
+    assert.ok(joinDeclineN.stderr.includes("join.sh: cancelled by user; no changes were made."));
+    assert.equal(nodeDownloads, downloadsBeforeJoin);
+    assert.equal(existsSync(joinAppDir), false);
+    assert.equal(existsSync(joinLog), false);
+
+    // 2d. Answering empty Enter via THERMITE_CONFIRM_STDIN=1 cancels cleanly with exit 1 and zero mutations.
+    const joinDeclineEmpty = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_decline_empty",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+      ],
+      {
+        env: { ...joinBaseEnv, THERMITE_CONFIRM_STDIN: "1" },
+        stdin: "\n",
+        detached: true,
+      },
+    );
+    assert.equal(joinDeclineEmpty.status, 1);
+    assert.ok(
+      joinDeclineEmpty.stderr.includes("join.sh: cancelled by user; no changes were made."),
+    );
+    assert.equal(nodeDownloads, downloadsBeforeJoin);
+    assert.equal(existsSync(joinAppDir), false);
+    assert.equal(existsSync(joinLog), false);
+
+    // 2e. Answering 'y' via THERMITE_CONFIRM_STDIN=1 proceeds: downloads Node 22 and runs thermite join!
+    const joinAcceptY = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_accept_y",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+      ],
+      {
+        env: { ...joinBaseEnv, THERMITE_CONFIRM_STDIN: "1" },
+        stdin: "y\n",
+        detached: true,
+      },
+    );
+    assert.equal(joinAcceptY.status, 0, joinAcceptY.stderr);
+    assert.ok(nodeDownloads > downloadsBeforeJoin);
+    assert.equal(existsSync(join(joinAppDir, "node", "bin", "node")), true);
+    assert.ok((await readFile(joinLog, "utf8")).includes("thm_join_accept_y"));
+
+    // 2f. Passing --yes (and -y) non-interactively proceeds without prompting and reports Node as installed.
+    const downloadsAfterJoinY = nodeDownloads;
+    const joinAutoYes = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_autoyes",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+        "--yes",
+      ],
+      { env: joinBaseEnv, detached: true },
+    );
+    assert.equal(joinAutoYes.status, 0, joinAutoYes.stderr);
+    assert.ok(joinAutoYes.stdout.includes(`Node.js: already installed (v${nodeVer})`));
+    assert.ok(joinAutoYes.stdout.includes("Auto-approved (--yes); proceeding."));
+    assert.equal(nodeDownloads, downloadsAfterJoinY);
+    assert.ok((await readFile(joinLog, "utf8")).includes("thm_join_autoyes"));
+
+    const joinShortY = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_short_y",
+        "--wall",
+        "host",
+        "--config-dir",
+        joinCfgDir,
+        "-y",
+      ],
+      { env: joinBaseEnv, detached: true },
+    );
+    assert.equal(joinShortY.status, 0, joinShortY.stderr);
+    assert.ok(joinShortY.stdout.includes("Auto-approved (--yes); proceeding."));
+    assert.ok((await readFile(joinLog, "utf8")).includes("thm_pair_v1_short_y"));
   } finally {
     await new Promise<void>((res) => server.close(() => res()));
     await rm(dir, { recursive: true, force: true });
