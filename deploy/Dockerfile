@@ -16,6 +16,7 @@ COPY packages/design-system/package.json ./packages/design-system/
 RUN npm ci
 
 COPY packages ./packages
+COPY plugins ./plugins
 
 RUN npm run build:ui && npm prune --omit=dev
 
@@ -36,11 +37,13 @@ ENV NODE_ENV=production \
     THERMITE_PORT=8800 \
     THERMITE_DATA_DIR=/var/lib/thermite/data \
     THERMITE_SECRET_KEY_PATH=/etc/thermite/secret.key \
-    THERMITE_NATS_CONFIG_PATH=/var/lib/thermite/nats/users.conf
+    THERMITE_NATS_CONFIG_PATH=/var/lib/thermite/nats/users.conf \
+    THERMITE_PLUGINS_DIR=/app/plugins
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/packages ./packages
+COPY --from=builder /app/plugins ./plugins
 
 USER thermite
 

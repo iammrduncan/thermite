@@ -18,10 +18,21 @@ import type { ControlRecord } from "../record/index.ts";
 
 type S = string;
 type Row = Record<S, unknown>;
+export type PluginInstallHookResult = Readonly<{ name: S; version: S; description: S }>;
+export type OnPluginInstall = (input: {
+  source: S;
+  settings?: Readonly<Record<S, S>>;
+}) => Promise<PluginInstallHookResult | null | undefined>;
+export type OnPluginUninstall = (pluginName: S) => Promise<void>;
 type D1 = { record: ControlRecord; sql: PluginSql; bus?: ControlBus };
 type D2 = { pluginHost?: PluginHost; natsUrl: S; installedPluginPrefixes?: readonly S[] };
 type NUC = Omit<SyncUsersConfigOptions, "runners">;
-type D3 = { natsUsersConfig?: NUC; machineTransports?: ReadonlyMap<S, S> };
+type D3 = {
+  natsUsersConfig?: NUC;
+  machineTransports?: ReadonlyMap<S, S>;
+  onPluginInstall?: OnPluginInstall;
+  onPluginUninstall?: OnPluginUninstall;
+};
 export type DoorHandlerDeps = Readonly<D1 & D2 & D3>;
 type PR = { name: S; version: S; description: S; enabled: boolean; uiEntry?: S };
 const toKbCol = ({ collectionId, name, kind, campaignId, description }: KbCollection) => ({
@@ -378,15 +389,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)) };
     },
     "plugins.install": async ({ source, settings }) => {
+      const loaded = deps.onPluginInstall ? await deps.onPluginInstall({ source, settings }) : null;
+      if (loaded) {
+        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${loaded.name},${loaded.version},${loaded.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+        return { name: loaded.name, version: loaded.version, installed: true };
+      }
       const tail = source.split("/").pop() ?? "";
       const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");
       await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
       return { name, version: "1.0.0", installed: true };
     },
     "plugins.uninstall": async ({ pluginName }) => {
-      if (pluginHost?.getPlugin(pluginName)) await pluginHost.unload(pluginName);
-      const r = await q`DELETE FROM thermite_plugins WHERE name=${pluginName} RETURNING name`;
-      check(r.length, "NOT_FOUND", `Plugin "${pluginName}" not found.`);
+      const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${pluginName}`;
+      check(row, "NOT_FOUND", `Plugin "${pluginName}" not found.`);
+      if (deps.onPluginUninstall) {
+        await deps.onPluginUninstall(pluginName);
+      } else if (pluginHost?.getPlugin(pluginName)) {
+        await pluginHost.unload(pluginName);
+      }
+      await q`DELETE FROM thermite_plugins WHERE name=${pluginName}`;
       return { name: pluginName, uninstalled: true };
     },
     "terminal.input": async ({ runId, laneId, data }, { actor }) => {

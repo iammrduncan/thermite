@@ -184,6 +184,11 @@ test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback bind
   assert.ok(controlBlock.includes("THERMITE_SECRET_KEY_PATH: /etc/thermite/secret.key"));
   assert.ok(controlBlock.includes("THERMITE_DATA_DIR: /var/lib/thermite/data"));
   assert.match(controlBlock, /THERMITE_PUBLIC_URL:\s*\$\{THERMITE_PUBLIC_URL:-\}/);
+  assert.ok(controlBlock.includes("THERMITE_PLUGINS_DIR: /app/plugins"));
+  assert.match(
+    controlBlock,
+    /THERMITE_ENABLE_PLUGINS:\s*\$\{THERMITE_ENABLE_PLUGINS:-p2p-webrtc,net-wireguard\}/,
+  );
   assert.ok(controlBlock.includes("http://127.0.0.1:8800/v1/health"));
 
   assert.ok(natsBlock.includes(natsDigest));
@@ -206,6 +211,9 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   );
   assert.ok(dockerfile.includes("npm ci"));
   assert.ok(dockerfile.includes("npm run build:ui"));
+  assert.match(dockerfile, /^COPY\s+plugins\s+\.\/plugins$/m);
+  assert.match(dockerfile, /^COPY\s+--from=builder\s+\/app\/plugins\s+\.\/plugins$/m);
+  assert.ok(dockerfile.includes("THERMITE_PLUGINS_DIR=/app/plugins"));
   assert.match(dockerfile, /\bgit\b[\s\S]*\bca-certificates\b[\s\S]*\bcurl\b/);
   assert.match(dockerfile, /^USER\s+thermite$/m);
   assert.match(dockerfile, /^EXPOSE\s+8800$/m);
@@ -274,6 +282,8 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   );
   assert.ok(setupSh.includes("install_app_bundle"));
   assert.ok(setupSh.includes("ensure_node"));
+  assert.ok(setupSh.includes("p2p-webrtc net-wireguard"));
+  assert.ok(setupSh.includes("build_local_image_if_needed"));
   assert.ok(setupSh.includes('rm -f -- "$tmp"'));
   assert.equal(
     setupSh.includes("--workspaces=false"),
@@ -319,6 +329,28 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
   assert.ok(setupDry.stdout.includes("http://127.0.0.1:8899"));
   assert.ok(setupDry.stdout.includes("v1.0.1"));
   assert.ok(setupDry.stdout.includes("/opt/thermite/app"));
+  assert.equal(setupDry.stdout.includes("build locally"), false);
+
+  const setupLocalDry = await runCmd("bash", [repoFile("setup.sh"), "--dry-run"], {
+    env: { ...process.env, THERMITE_SOURCE_DIR: ROOT },
+  });
+  assert.equal(setupLocalDry.status, 0, setupLocalDry.stderr);
+  assert.ok(
+    setupLocalDry.stdout.includes(`(build locally from ${ROOT}/deploy/Dockerfile)`),
+    "THERMITE_SOURCE_DIR with deploy/Dockerfile must plan a local Control image build",
+  );
+
+  const setupLocalOptOut = await runCmd("bash", [repoFile("setup.sh"), "--dry-run"], {
+    env: { ...process.env, THERMITE_SOURCE_DIR: ROOT, THERMITE_BUILD_LOCAL: "0" },
+  });
+  assert.equal(setupLocalOptOut.status, 0, setupLocalOptOut.stderr);
+  assert.equal(setupLocalOptOut.stdout.includes("build locally"), false);
+
+  const setupBuildFlagDry = await runCmd("bash", [repoFile("setup.sh"), "--dry-run"], {
+    env: { ...process.env, THERMITE_BUILD_LOCAL: "1" },
+  });
+  assert.equal(setupBuildFlagDry.status, 0, setupBuildFlagDry.stderr);
+  assert.ok(setupBuildFlagDry.stdout.includes(`(build locally from ${ROOT}/deploy/Dockerfile)`));
 
   const setupBadPort = await runCmd("bash", [repoFile("setup.sh"), "--port", "70000", "--dry-run"]);
   assert.notEqual(setupBadPort.status, 0);

@@ -17,6 +17,7 @@ THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
 THERMITE_IMAGE_REPO="${THERMITE_IMAGE_REPO:-ghcr.io/iammrduncan/thermite}"
 THERMITE_RELEASE_BASE_URL="${THERMITE_RELEASE_BASE_URL:-https://raw.githubusercontent.com/iammrduncan/thermite}"
 THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
+THERMITE_BUILD_LOCAL="${THERMITE_BUILD_LOCAL:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
 
 VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
@@ -24,6 +25,7 @@ PREFLIGHT_FAILURES=0
 DETECTED_PKG_MGR=""
 DETECTED_ENGINE=""
 NODE_STATUS="missing"
+LOCAL_IMAGE_BUILT=0
 INSTALLED_PACKAGES=()
 
 usage() {
@@ -285,8 +287,33 @@ run_preflight() {
   fi
 }
 
+resolve_local_build_dir() {
+  if [[ "$THERMITE_BUILD_LOCAL" == "0" ]]; then
+    return 1
+  fi
+  if [[ -n "$THERMITE_SOURCE_DIR" && -f "${THERMITE_SOURCE_DIR}/deploy/Dockerfile" ]]; then
+    printf '%s\n' "$THERMITE_SOURCE_DIR"
+    return 0
+  fi
+  if [[ "$THERMITE_BUILD_LOCAL" == "1" ]]; then
+    local script_dir=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+      script_dir="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    fi
+    if [[ -n "$script_dir" && -f "${script_dir}/deploy/Dockerfile" ]]; then
+      printf '%s\n' "$script_dir"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 print_dry_run_plan() {
   local image="${THERMITE_IMAGE_REPO}:${VERSION}"
+  local build_dir="" image_plan="${image}"
+  if build_dir="$(resolve_local_build_dir)"; then
+    image_plan="${image} (build locally from ${build_dir}/deploy/Dockerfile)"
+  fi
   local runner_plan="thermite-runner.service"
   if [[ "$NO_RUNNER" -eq 1 ]]; then
     runner_plan="disabled (--no-runner)"
@@ -295,7 +322,7 @@ print_dry_run_plan() {
 
 Dry-run plan (no files or services modified):
   Version:         ${VERSION}
-  Control image:   ${image}
+  Control image:   ${image_plan}
   Container stack: ${DETECTED_ENGINE} compose (3 services: control, nats, db; zero host socket mounts)
   Host Node.js:    ${NODE_STATUS}
   Host CLI bundle: ${THERMITE_HOME}/app (powers thermite join/runner/init/run/pull)
@@ -451,9 +478,25 @@ install_app_bundle() {
     for pkg in core runner cli; do
       cp -R -- "${src_dir}/packages/${pkg}" "${stage_dir}/packages/${pkg}"
     done
+    local plugin
+    for plugin in p2p-webrtc net-wireguard; do
+      if [[ -d "${src_dir}/plugins/${plugin}" ]]; then
+        mkdir -p -- "${stage_dir}/plugins"
+        cp -R -- "${src_dir}/plugins/${plugin}" "${stage_dir}/plugins/${plugin}"
+      fi
+    done
     if [[ -d "${src_dir}/node_modules" ]]; then
       cp -a -- "${src_dir}/node_modules" "${stage_dir}/node_modules"
     else
+      local pkg_json pkg_name
+      for pkg_json in "${src_dir}"/packages/*/package.json; do
+        [[ -f "$pkg_json" ]] || continue
+        pkg_name="$(basename -- "$(dirname -- "$pkg_json")")"
+        if [[ ! -f "${stage_dir}/packages/${pkg_name}/package.json" ]]; then
+          mkdir -p -- "${stage_dir}/packages/${pkg_name}"
+          cp -- "$pkg_json" "${stage_dir}/packages/${pkg_name}/package.json"
+        fi
+      done
       if ! (cd "$stage_dir" && npm ci --omit=dev >/dev/null 2>&1); then
         cleanup_stage
         die "Failed to install runtime dependencies for ${app_dir}"
@@ -602,11 +645,34 @@ EOF
   fi
 }
 
+build_local_image_if_needed() {
+  local build_dir=""
+  if build_dir="$(resolve_local_build_dir)"; then
+    local image="${THERMITE_IMAGE_REPO}:${VERSION}"
+    printf 'Building local Control image %s from %s/deploy/Dockerfile...\n' "$image" "$build_dir"
+    if [[ "$DETECTED_ENGINE" == "docker" ]]; then
+      docker build -f "${build_dir}/deploy/Dockerfile" -t "$image" "$build_dir"
+    else
+      podman build -f "${build_dir}/deploy/Dockerfile" -t "$image" "$build_dir"
+    fi
+    LOCAL_IMAGE_BUILT=1
+  elif [[ "$THERMITE_BUILD_LOCAL" == "1" ]]; then
+    die "THERMITE_BUILD_LOCAL=1 requires THERMITE_SOURCE_DIR (or a local checkout) containing deploy/Dockerfile."
+  fi
+}
+
 start_and_verify() {
+  local was_active=0
+  if systemctl is-active --quiet thermite.service; then
+    was_active=1
+  fi
   systemctl daemon-reload
   # thermite.service runs `/usr/local/bin/thermite up`, which bootstraps authenticated
   # NATS NKeys + users.conf BEFORE starting NATS (zero unauthenticated boot window).
   systemctl enable --now thermite.service thermite-control.path
+  if [[ "$was_active" -eq 1 && "$LOCAL_IMAGE_BUILT" -eq 1 ]]; then
+    "$THERMITE_BIN_LINK" up
+  fi
 
   local health_url="http://127.0.0.1:${PORT}/v1/health"
   printf 'Waiting for Control health at %s...\n' "$health_url"
@@ -691,6 +757,7 @@ main() {
   ensure_engine
   ensure_node
   setup_layout_and_secrets
+  build_local_image_if_needed
   start_and_verify
   print_finish
 }

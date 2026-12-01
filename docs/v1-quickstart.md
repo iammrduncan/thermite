@@ -328,6 +328,59 @@ node packages/cli/src/bin.ts join http://127.0.0.1:8800 --token <token> --skip-s
 npm run runner
 ```
 
+### Installing `v1` from a Git Checkout (Pre-Release VM Dogfooding)
+
+Before `v1.0.0` images and release tarballs are published to `ghcr.io`, install Control, remote runners, and the signaling relay directly from a `v1` checkout:
+
+#### Control VM
+
+Full `systemd` install (provisions `/etc/thermite/secret.key`, `/var/lib/thermite/*`, `/opt/thermite/app` with `plugins/p2p-webrtc` and `plugins/net-wireguard`, builds the Control image locally from `deploy/Dockerfile`, and boots with `THERMITE_PLUGINS_DIR=/app/plugins` and `THERMITE_ENABLE_PLUGINS=p2p-webrtc,net-wireguard`):
+
+```sh
+git clone -b v1 https://github.com/iammrduncan/thermite.git
+cd thermite
+THERMITE_SOURCE_DIR="$PWD" sudo -E bash setup.sh
+```
+
+Or run Compose directly from the checkout after `/etc/thermite/secret.key`, `/var/lib/thermite/{data,nats,control/requests}`, and `THERMITE_PG_PASSWORD` (for example via `/opt/thermite/.env`) are provisioned:
+
+```sh
+docker compose -f deploy/compose.yaml build control
+docker compose -f deploy/compose.yaml run --rm --no-deps control \
+  node --experimental-strip-types --disable-warning=ExperimentalWarning \
+  packages/control/src/bin.ts --init-nats-config
+docker compose -f deploy/compose.yaml up -d --build
+```
+
+#### Signaling relay (`deploy/signal-relay/`)
+
+Deploy the stateless signaling relay to your own Cloudflare Workers account (Free Tier Durable Object), or self-host it with Node 22:
+
+```sh
+# Option 1: Cloudflare Workers (attach your custom domain such as signal.example in Cloudflare)
+cd deploy/signal-relay
+npx wrangler deploy
+
+# Option 2: Self-hosted Node 22 relay (terminate TLS in front for wss://signal.example/signal)
+HOST=0.0.0.0 PORT=8787 node --experimental-strip-types --disable-warning=ExperimentalWarning \
+  deploy/signal-relay/src/node-relay.ts
+```
+
+Point Control at your relay URL in **Setup › P2P Runners**, or pass `--signal-url wss://signal.example/signal` when joining runners.
+
+#### Remote Runner VM (Linux or macOS Apple Silicon)
+
+Create a pairing token in Control (**Compute › Add machine**), then join from a `v1` checkout (copies `plugins/p2p-webrtc` and `node_modules` with `node-datachannel` into the local runner bundle):
+
+```sh
+git clone -b v1 https://github.com/iammrduncan/thermite.git
+cd thermite
+npm ci
+THERMITE_SOURCE_DIR="$PWD" sh join.sh --pair thm_pair_v1_example
+```
+
+Append `--signal-url wss://signal.example/signal` when using a self-hosted relay, `--name runner-vm` for a custom label, or `--wall host` when running without container isolation.
+
 ### Useful dev scripts
 
 ```sh

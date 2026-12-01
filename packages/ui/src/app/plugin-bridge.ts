@@ -33,6 +33,7 @@ export interface ThermitePluginRuntime {
   getTabs(): readonly PluginTabSpec[];
   registerSlot(spec: PluginSlotSpec): () => void;
   unregisterSlot(id: string): void;
+  unregisterPlugin(pluginName: string): void;
   getSlots(slot?: PluginSlotName): readonly PluginSlotSpec[];
   usePluginSlots(slot: PluginSlotName): readonly PluginSlotSpec[];
   subscribe(listener: () => void): () => void;
@@ -78,6 +79,22 @@ export function registerSlot(spec: PluginSlotSpec): () => void {
   return () => unregisterSlot(spec.id);
 }
 export const unregisterSlot = (id: string) => void (slotMap.delete(id) && emit());
+export function unregisterPlugin(pluginName: string): void {
+  let changed = false;
+  for (const [id, spec] of [...tabMap.entries()]) {
+    if (spec.pluginName === pluginName) {
+      tabMap.delete(id);
+      changed = true;
+    }
+  }
+  for (const [id, spec] of [...slotMap.entries()]) {
+    if (spec.pluginName === pluginName) {
+      slotMap.delete(id);
+      changed = true;
+    }
+  }
+  if (changed) emit();
+}
 export const getSlots = (s?: PluginSlotName) => slotSnaps[s ?? ""] ?? emptySlots;
 export function subscribe(listener: () => void): () => void {
   listeners.add(listener);
@@ -160,6 +177,7 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     getTabs,
     registerSlot,
     unregisterSlot,
+    unregisterPlugin,
     getSlots,
     usePluginSlots,
     subscribe,

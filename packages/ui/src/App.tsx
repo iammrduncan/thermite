@@ -31,6 +31,7 @@ import {
   installPluginRuntimeBridge,
   loadModule,
   type PluginTabSpec,
+  unregisterPlugin,
   usePluginTabs,
 } from "./app/plugin-bridge.ts";
 import { RunView } from "./app/RunView.tsx";
@@ -149,7 +150,9 @@ export function App() {
   const [bootErr, setBootErr] = useState("");
   const [openNeeds, setOpenNeeds] = useState(0);
 
-  const loadedPluginUi = useRef(new Set<string>());
+  const activePluginUi = useRef(new Map<string, string>());
+  const everLoadedEntries = useRef(new Set<string>());
+  const pluginLoadGen = useRef(0);
 
   useEffect(() => {
     installPluginRuntimeBridge(client);
@@ -159,26 +162,53 @@ export function App() {
     if (!auth?.authenticated) return;
     installPluginRuntimeBridge(client);
     let cancelled = false;
-    void client
-      .call("plugins.list", {})
-      .then(({ plugins }) => {
-        if (cancelled) return;
-        for (const p of plugins) {
-          const entry = p.uiEntry;
-          if (!p.enabled || !entry?.startsWith("/v1/plugins/")) continue;
-          if (loadedPluginUi.current.has(entry)) continue;
-          loadedPluginUi.current.add(entry);
-          void loadModule(entry).catch((err) => {
-            loadedPluginUi.current.delete(entry);
-            console.error(`Failed to load plugin UI "${p.name}" (${entry}):`, err);
-          });
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) console.error("Failed to list plugins:", err);
-      });
+    let syncSeq = 0;
+
+    const syncPluginUi = () => {
+      const seq = ++syncSeq;
+      void client
+        .call("plugins.list", {})
+        .then(({ plugins }) => {
+          if (cancelled || seq !== syncSeq) return;
+          const enabled = new Map<string, string>();
+          for (const p of plugins) {
+            const entry = p.uiEntry;
+            if (p.enabled && entry?.startsWith("/v1/plugins/")) {
+              enabled.set(p.name, entry);
+            }
+          }
+          for (const [name, prevEntry] of [...activePluginUi.current.entries()]) {
+            if (enabled.get(name) !== prevEntry) {
+              unregisterPlugin(name);
+              activePluginUi.current.delete(name);
+            }
+          }
+          for (const [name, entry] of enabled) {
+            if (activePluginUi.current.get(name) === entry) continue;
+            activePluginUi.current.set(name, entry);
+            const sep = entry.includes("?") ? "&" : "?";
+            const moduleUrl = everLoadedEntries.current.has(entry)
+              ? `${entry}${sep}reload=${++pluginLoadGen.current}`
+              : entry;
+            everLoadedEntries.current.add(entry);
+            void loadModule(moduleUrl).catch((err) => {
+              if (activePluginUi.current.get(name) === entry) {
+                activePluginUi.current.delete(name);
+              }
+              console.error(`Failed to load plugin UI "${name}" (${moduleUrl}):`, err);
+            });
+          }
+        })
+        .catch((err) => {
+          if (!cancelled && seq === syncSeq) console.error("Failed to list plugins:", err);
+        });
+    };
+
+    syncPluginUi();
+    window.addEventListener("thermite:plugins-changed", syncPluginUi);
     return () => {
       cancelled = true;
+      window.removeEventListener("thermite:plugins-changed", syncPluginUi);
     };
   }, [client, auth?.authenticated]);
 

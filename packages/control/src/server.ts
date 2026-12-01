@@ -12,6 +12,8 @@ import {
   createRestHandler,
   flatHeaders,
   matchPath,
+  type OnPluginInstall,
+  type OnPluginUninstall,
   type ResolveProviderHost,
   type TestProviderInput,
   type TestProviderResult,
@@ -38,6 +40,8 @@ type O5 = {
   providerStore?: ProviderStore;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
+  onPluginInstall?: OnPluginInstall;
+  onPluginUninstall?: OnPluginUninstall;
 };
 export type ControlServerOptions = Readonly<O1 & O2 & O3 & O4 & O5>;
 type S1 = { server: Server; url: S; port: number; natsUrl: S; wsFallbackUrl: S };
@@ -120,7 +124,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const [wsPath, host] = [opts.natsWsPath ?? "/nats", opts.host ?? "127.0.0.1"];
   const mt = new Map<S, S>();
   const d1 = { record, sql, bus, pluginHost, natsUrl, machineTransports: mt };
-  const door = createControlDoor({ ...d1, natsUsersConfig: opts.natsUsersConfig });
+  const door = createControlDoor({
+    ...d1,
+    natsUsersConfig: opts.natsUsersConfig,
+    onPluginInstall: opts.onPluginInstall,
+    onPluginUninstall: opts.onPluginUninstall,
+  });
   let rest: ReturnType<typeof createRestHandler> | null = null;
   const server = createServer((req, res) => {
     void (async () => {

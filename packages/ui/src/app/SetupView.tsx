@@ -309,6 +309,7 @@ function PluginsTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
         async () => {
           f.reset();
           await view.reload();
+          window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
         },
         (er) => setErr(Api.errMsg(er)),
       )
@@ -317,7 +318,11 @@ function PluginsTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
   const onUninstall = (pluginName: string) => () => {
     setErr("");
     void client.call("plugins.uninstall", { pluginName }).then(
-      () => view.reload(),
+      async () => {
+        Bridge.unregisterPlugin(pluginName);
+        window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+        await view.reload();
+      },
       (e) => setErr(Api.errMsg(e)),
     );
   };

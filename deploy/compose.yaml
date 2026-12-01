@@ -21,6 +21,8 @@ services:
       THERMITE_PORT: "8800"
       THERMITE_PUBLIC_URL: ${THERMITE_PUBLIC_URL:-}
       THERMITE_NO_AUTH_LOOPBACK: ${THERMITE_NO_AUTH_LOOPBACK:-0}
+      THERMITE_PLUGINS_DIR: /app/plugins
+      THERMITE_ENABLE_PLUGINS: ${THERMITE_ENABLE_PLUGINS:-p2p-webrtc,net-wireguard}
     volumes:
       - /etc/thermite/secret.key:/etc/thermite/secret.key:ro
       - /var/lib/thermite/data:/var/lib/thermite/data
