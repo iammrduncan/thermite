@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   chmod,
@@ -8,6 +9,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  readlink,
   rm,
   stat,
   symlink,
@@ -131,6 +133,12 @@ test("shell syntax checks and executable permissions on deploy scripts", async (
 
   const shJoin = await runCmd("sh", ["-n", repoFile("join.sh")]);
   assert.equal(shJoin.status, 0, shJoin.stderr);
+
+  const hasDash = await runCmd("sh", ["-c", "command -v dash >/dev/null 2>&1"]);
+  if (hasDash.status === 0) {
+    const dashJoin = await runCmd("dash", ["-n", repoFile("join.sh")]);
+    assert.equal(dashJoin.status, 0, dashJoin.stderr);
+  }
 });
 
 test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback binds, and zero socket mounts", async () => {
@@ -254,10 +262,19 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   }
 
   const runnerSvc = await readFile(repoFile("deploy/systemd/thermite-runner.service"), "utf8");
+  assert.ok(
+    runnerSvc.includes(
+      'Environment="PATH=/opt/thermite/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
+    ),
+  );
   assert.ok(runnerSvc.includes("ExecStart=/usr/local/bin/thermite runner"));
   assert.ok(runnerSvc.includes("KillMode=control-group"));
   assert.ok(runnerSvc.includes("NoNewPrivileges=yes"));
   assert.ok(runnerSvc.includes("Restart=always"));
+
+  const deployThermite = await readFile(repoFile("deploy/thermite"), "utf8");
+  assert.match(deployThermite, /if \[\[ -x "\$\{THERMITE_HOME\}\/node\/bin\/node" \]\]; then/);
+  assert.match(deployThermite, /PATH="\$\{THERMITE_HOME\}\/node\/bin:\$\{PATH\}"/);
 
   const plist = await readFile(repoFile("deploy/launchd/com.usethermite.runner.plist"), "utf8");
   assertValidPlistXml(plist);
@@ -268,7 +285,7 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   assert.ok(plist.includes("<string>/var/lib/thermite/runner</string>"));
 
   // setup.sh security invariants: no comment-only NATS placeholder, root-owned receipts/processed,
-  // Node + app bundle install, and tmp cleanup on curl failure.
+  // official SHA-256-verified Node 22 + app bundle install, and tmp cleanup on curl failure.
   const setupSh = await readFile(repoFile("setup.sh"), "utf8");
   assert.equal(setupSh.includes("Populated automatically on boot"), false);
   assert.match(setupSh, /chmod 0755 "\$\{THERMITE_DATA\}\/nats"/);
@@ -282,6 +299,19 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   );
   assert.ok(setupSh.includes("install_app_bundle"));
   assert.ok(setupSh.includes("ensure_node"));
+  assert.equal(
+    /(?:apt-get|dnf|zypper|pacman)[^\n]*\bnodejs\b/.test(setupSh),
+    false,
+    "setup.sh must not install distro nodejs packages (installs official Node 22 binary instead)",
+  );
+  assert.match(setupSh, /THERMITE_NODE_VERSION="\$\{THERMITE_NODE_VERSION:-22\.22\.0\}"/);
+  assert.match(
+    setupSh,
+    /THERMITE_NODE_DIST_URL="\$\{THERMITE_NODE_DIST_URL:-https:\/\/nodejs\.org\/dist\}"/,
+  );
+  assert.ok(setupSh.includes("SHASUMS256.txt"));
+  assert.ok(setupSh.includes(".tar.gz"));
+  assert.match(setupSh, /if \[\[ -x "\$\{THERMITE_HOME\}\/node\/bin\/node" \]\]; then/);
   assert.ok(setupSh.includes("p2p-webrtc net-wireguard"));
   assert.ok(setupSh.includes("build_local_image_if_needed"));
   assert.ok(setupSh.includes('rm -f -- "$tmp"'));
@@ -292,10 +322,21 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   );
   assert.ok(setupSh.includes("npm ci --omit=dev"));
 
-  // join.sh macOS default config dir aligns with launchd plist (/var/lib/thermite/runner).
+  // join.sh macOS default config dir aligns with launchd plist (/var/lib/thermite/runner),
+  // includes official Node 22 SHA-256 bootstrap, workspace manifests, net-wireguard, and wrapper PATH.
   const joinSh = await readFile(repoFile("join.sh"), "utf8");
   assert.equal(joinSh.includes("$HOME/.config/thermite/runner"), false);
   assert.ok(joinSh.includes("THERMITE_RUNNER_CONFIG_DIR:-/var/lib/thermite/runner"));
+  assert.match(joinSh, /THERMITE_NODE_VERSION="\$\{THERMITE_NODE_VERSION:-22\.22\.0\}"/);
+  assert.match(
+    joinSh,
+    /THERMITE_NODE_DIST_URL="\$\{THERMITE_NODE_DIST_URL:-https:\/\/nodejs\.org\/dist\}"/,
+  );
+  assert.ok(joinSh.includes("install_official_node22"));
+  assert.ok(joinSh.includes("SHASUMS256.txt"));
+  assert.ok(joinSh.includes("p2p-webrtc net-wireguard"));
+  assert.ok(joinSh.includes("packages/*/package.json"));
+  assert.ok(joinSh.includes("/opt/thermite/node/bin"));
   assert.ok(joinSh.includes("install_runner_wrapper"));
   assert.ok(joinSh.includes("sudo ln -sf"));
 
@@ -1025,6 +1066,350 @@ exit 0
     assert.equal(existsSync(dataDir), false);
     assert.equal(existsSync(etcDir), false);
     assert.equal(existsSync(safeBin), false);
+  } finally {
+    await new Promise<void>((res) => server.close(() => res()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("official Node 22 SHA-256 install, checksum rejection, symlink preservation, PATH override, and join.sh manifest copy", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-node22-test-"));
+  const nodeArch = process.arch === "arm64" ? "arm64" : "x64";
+  const nodeVer = "22.22.0";
+  const linuxTarName = `node-v${nodeVer}-linux-${nodeArch}.tar.gz`;
+  const darwinTarName = `node-v${nodeVer}-darwin-${nodeArch}.tar.gz`;
+
+  // Build a real .tar.gz containing a Node 22 wrapper that delegates to the real Node binary
+  // and a fake npm that verifies workspace package.json manifests exist during `npm ci --omit=dev`.
+  const tarRoot = join(dir, "tar-root");
+  const pkgTop = join(tarRoot, `node-v${nodeVer}-linux-${nodeArch}`);
+  const pkgBin = join(pkgTop, "bin");
+  const npmReceipt = join(dir, "npm-ci-receipt.txt");
+  await mkdir(pkgBin, { recursive: true });
+  await writeFile(
+    join(pkgBin, "node"),
+    `#!/bin/sh
+if [ "\${1:-}" = "-v" ]; then
+  printf 'v%s\\n' '${nodeVer}'
+  exit 0
+fi
+exec '${process.execPath.replaceAll("'", "'\\''")}' "$@"
+`,
+    "utf8",
+  );
+  await writeFile(
+    join(pkgBin, "npm"),
+    `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" > '${npmReceipt}'
+ls packages/*/package.json >> '${npmReceipt}'
+mkdir -p node_modules
+exit 0
+`,
+    "utf8",
+  );
+  await writeFile(join(pkgBin, "npx"), "#!/bin/sh\nexit 0\n", "utf8");
+  await chmod(join(pkgBin, "node"), 0o755);
+  await chmod(join(pkgBin, "npm"), 0o755);
+  await chmod(join(pkgBin, "npx"), 0o755);
+
+  const tarballPath = join(dir, linuxTarName);
+  const tarBuild = await runCmd("tar", [
+    "-czf",
+    tarballPath,
+    "-C",
+    tarRoot,
+    `node-v${nodeVer}-linux-${nodeArch}`,
+  ]);
+  assert.equal(tarBuild.status, 0, tarBuild.stderr);
+  const tarballBytes = await readFile(tarballPath);
+  const validSha = createHash("sha256").update(tarballBytes).digest("hex");
+  const badSha = "0".repeat(64);
+
+  // Fake old distro Node v20.19.2 placed ahead of system PATH (simulates Debian 13 /usr/bin/node).
+  const oldNodeDir = join(dir, "old-node-bin");
+  await mkdir(oldNodeDir, { recursive: true });
+  await writeFile(
+    join(oldNodeDir, "node"),
+    `#!/bin/sh\nif [ "\${1:-}" = "-v" ]; then printf 'v20.19.2\\n'; exit 0; fi\nexit 99\n`,
+    "utf8",
+  );
+  await writeFile(join(oldNodeDir, "brew"), "#!/bin/sh\nexit 1\n", "utf8");
+  await chmod(join(oldNodeDir, "node"), 0o755);
+  await chmod(join(oldNodeDir, "brew"), 0o755);
+  const oldNodePath = `${oldNodeDir}:${process.env.PATH ?? ""}`;
+
+  let shasumMode: "valid" | "bad" | "missing" = "valid";
+  const server = createServer((req, res) => {
+    if (req.url === `/v${nodeVer}/SHASUMS256.txt`) {
+      res.writeHead(200, { "content-type": "text/plain" });
+      if (shasumMode === "missing") {
+        res.end(`${validSha}  node-v${nodeVer}-other.tar.gz\n`);
+      } else {
+        const hash = shasumMode === "valid" ? validSha : badSha;
+        res.end(`${hash}  ${linuxTarName}\n${hash}  ${darwinTarName}\n`);
+      }
+      return;
+    }
+    if (req.url === `/v${nodeVer}/${linuxTarName}` || req.url === `/v${nodeVer}/${darwinTarName}`) {
+      res.writeHead(200, { "content-type": "application/gzip" });
+      res.end(tarballBytes);
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v1/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v1/machines/preflight") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ valid: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. setup.sh --dry-run with distro v20.19.2 plans official Node 22 install into THERMITE_HOME/node.
+    const setupHome = join(dir, "setup-thermite");
+    const linkDir = join(dir, "usr-local-bin");
+    await mkdir(linkDir, { recursive: true });
+    const dryOld = await runCmd("bash", [repoFile("setup.sh"), "--dry-run"], {
+      env: {
+        ...process.env,
+        PATH: oldNodePath,
+        THERMITE_HOME: setupHome,
+        THERMITE_NODE_VERSION: nodeVer,
+        THERMITE_NODE_DIST_URL: baseUrl,
+      },
+    });
+    assert.equal(dryOld.status, 0, dryOld.stderr);
+    assert.ok(
+      dryOld.stdout.includes(`will install official Node.js v${nodeVer} into ${setupHome}/node`),
+    );
+
+    const runEnsureNode = (extraEnv: NodeJS.ProcessEnv) =>
+      runCmd("bash", ["-c", 'source "$1"; ensure_node', "_", repoFile("setup.sh")], {
+        env: {
+          ...process.env,
+          PATH: oldNodePath,
+          THERMITE_HOME: setupHome,
+          THERMITE_NODE_VERSION: nodeVer,
+          THERMITE_NODE_DIST_URL: baseUrl,
+          THERMITE_NODE_BIN_LINK_DIR: linkDir,
+          ...extraEnv,
+        },
+      });
+
+    // 2. setup.sh ensure_node rejects bad SHA-256 and missing SHASUMS256 entry without installing.
+    shasumMode = "bad";
+    const badRes = await runEnsureNode({});
+    assert.notEqual(badRes.status, 0);
+    assert.match(badRes.stderr, /SHA-256 checksum mismatch/i);
+    assert.equal(existsSync(join(setupHome, "node")), false);
+
+    shasumMode = "missing";
+    const missingRes = await runEnsureNode({});
+    assert.notEqual(missingRes.status, 0);
+    assert.match(missingRes.stderr, /Missing or invalid SHA-256/i);
+    assert.equal(existsSync(join(setupHome, "node")), false);
+
+    // 3. setup.sh ensure_node succeeds with matching SHA-256 and symlinks node/npm/npx into linkDir.
+    shasumMode = "valid";
+    const okRes = await runEnsureNode({});
+    assert.equal(okRes.status, 0, okRes.stderr);
+    assert.equal(existsSync(join(setupHome, "node", "bin", "node")), true);
+    for (const binName of ["node", "npm", "npx"]) {
+      const target = await readlink(join(linkDir, binName));
+      assert.equal(target, join(setupHome, "node", "bin", binName));
+    }
+
+    // 4. Re-running setup.sh --dry-run finds THERMITE_HOME/node/bin/node ahead of v20.19.2.
+    const dryAfter = await runCmd("bash", [repoFile("setup.sh"), "--dry-run"], {
+      env: {
+        ...process.env,
+        PATH: oldNodePath,
+        THERMITE_HOME: setupHome,
+        THERMITE_NODE_VERSION: nodeVer,
+      },
+    });
+    assert.equal(dryAfter.status, 0, dryAfter.stderr);
+    assert.ok(dryAfter.stdout.includes(`[ok]   Node.js: v${nodeVer} (>= 22.19)`));
+
+    // 5. ensure_node NEVER clobbers an existing user-installed /usr/local/bin/node.
+    const setupHome2 = join(dir, "setup-thermite-2");
+    const userBinDir = join(dir, "user-local-bin");
+    await mkdir(userBinDir, { recursive: true });
+    const userNode = join(userBinDir, "node");
+    await writeFile(userNode, "#!/bin/sh\necho user-custom-node\n", "utf8");
+    await chmod(userNode, 0o755);
+    const keepUser = await runEnsureNode({
+      THERMITE_HOME: setupHome2,
+      THERMITE_NODE_BIN_LINK_DIR: userBinDir,
+    });
+    assert.equal(keepUser.status, 0, keepUser.stderr);
+    assert.equal((await lstat(userNode)).isSymbolicLink(), false);
+    assert.ok((await readFile(userNode, "utf8")).includes("user-custom-node"));
+
+    // 6. deploy/thermite prepends THERMITE_HOME/node/bin so CLI passthrough uses Node 22 over v20.19.2.
+    const cliLog = join(dir, "deploy-cli.log");
+    await mkdir(join(setupHome, "app", "packages", "cli", "src"), { recursive: true });
+    await writeFile(
+      join(setupHome, "app", "packages", "cli", "src", "bin.ts"),
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(cliLog)}, process.argv.slice(2).join(" "));\n`,
+      "utf8",
+    );
+    const thermiteCli = await runCmd(repoFile("deploy/thermite"), ["runner", "--check"], {
+      env: {
+        ...process.env,
+        PATH: oldNodePath,
+        THERMITE_HOME: setupHome,
+      },
+    });
+    assert.equal(thermiteCli.status, 0, thermiteCli.stderr);
+    assert.equal(await readFile(cliLog, "utf8"), "runner --check");
+
+    // 7. join.sh rejects bad SHA-256 and succeeds with valid SHA-256, preserving node/ across bundle
+    //    install, copying workspace packages/*/package.json + plugins/net-wireguard, and writing PATH in wrapper.
+    const mockSrcNoNm = join(dir, "mock-src-no-nm");
+    const joinAppDir = join(dir, "join-app");
+    const joinBinDir = join(dir, "join-bin");
+    const joinBinLink = join(joinBinDir, "thermite");
+    const joinWrapLog = join(dir, "join-wrap.log");
+    await mkdir(join(mockSrcNoNm, "packages", "core"), { recursive: true });
+    await mkdir(join(mockSrcNoNm, "packages", "runner"), { recursive: true });
+    await mkdir(join(mockSrcNoNm, "packages", "cli", "src"), { recursive: true });
+    await mkdir(join(mockSrcNoNm, "packages", "control"), { recursive: true });
+    await mkdir(join(mockSrcNoNm, "packages", "ui"), { recursive: true });
+    await mkdir(join(mockSrcNoNm, "plugins", "p2p-webrtc", "src"), { recursive: true });
+    await mkdir(join(mockSrcNoNm, "plugins", "net-wireguard", "src"), { recursive: true });
+    await mkdir(joinBinDir, { recursive: true });
+    await writeFile(
+      join(mockSrcNoNm, "package.json"),
+      '{"name":"thermite","type":"module"}\n',
+      "utf8",
+    );
+    await writeFile(join(mockSrcNoNm, "package-lock.json"), "{}\n", "utf8");
+    await writeFile(
+      join(mockSrcNoNm, "packages", "core", "package.json"),
+      '{"name":"@thermite/core"}\n',
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "packages", "runner", "package.json"),
+      '{"name":"@thermite/runner"}\n',
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "packages", "cli", "package.json"),
+      '{"name":"@thermite/cli"}\n',
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "packages", "control", "package.json"),
+      '{"name":"@thermite/control"}\n',
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "packages", "ui", "package.json"),
+      '{"name":"@thermite/ui"}\n',
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "plugins", "p2p-webrtc", "src", "runner-adapter.ts"),
+      "export const webrtc = true;\n",
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "plugins", "net-wireguard", "src", "index.ts"),
+      "export const wg = true;\n",
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "packages", "cli", "src", "bin.ts"),
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(joinWrapLog)}, process.argv.slice(2).join(" ") + "\\n");\n`,
+      "utf8",
+    );
+
+    const joinShell =
+      (await runCmd("sh", ["-c", "command -v dash >/dev/null 2>&1"])).status === 0 ? "dash" : "sh";
+    const joinEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: oldNodePath,
+      THERMITE_BIN: "",
+      THERMITE_SOURCE_DIR: mockSrcNoNm,
+      THERMITE_RUNNER_APP_DIR: joinAppDir,
+      THERMITE_BIN_LINK: joinBinLink,
+      THERMITE_NODE_VERSION: nodeVer,
+      THERMITE_NODE_DIST_URL: baseUrl,
+    };
+
+    shasumMode = "bad";
+    const joinBadSha = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_badsha",
+        "--wall",
+        "host",
+        "--config-dir",
+        join(dir, "join-cfg-bad"),
+      ],
+      { env: joinEnv },
+    );
+    assert.notEqual(joinBadSha.status, 0);
+    assert.match(joinBadSha.stderr, /SHA-256 checksum mismatch/i);
+    assert.equal(existsSync(join(joinAppDir, "node")), false);
+
+    shasumMode = "valid";
+    const joinOk = await runCmd(
+      joinShell,
+      [
+        repoFile("join.sh"),
+        baseUrl,
+        "--token",
+        "thm_join_node22",
+        "--wall",
+        "host",
+        "--config-dir",
+        join(dir, "join-cfg"),
+      ],
+      { env: joinEnv },
+    );
+    assert.equal(joinOk.status, 0, joinOk.stderr);
+
+    // Installed Node 22 must survive install_thin_runner_bundle swap!
+    assert.equal(existsSync(join(joinAppDir, "node", "bin", "node")), true);
+    // All workspace package.json manifests and both plugins must be present.
+    const receipt = await readFile(npmReceipt, "utf8");
+    assert.ok(receipt.includes("ci --omit=dev"));
+    assert.ok(receipt.includes("packages/control/package.json"));
+    assert.ok(receipt.includes("packages/ui/package.json"));
+    assert.equal(
+      existsSync(join(joinAppDir, "plugins", "p2p-webrtc", "src", "runner-adapter.ts")),
+      true,
+    );
+    assert.equal(existsSync(join(joinAppDir, "plugins", "net-wireguard", "src", "index.ts")), true);
+
+    // Wrapper includes PATH with app/node/bin + /opt/thermite/node/bin and works even when oldNodeDir is first in PATH.
+    const wrapperSrc = await readFile(join(joinAppDir, "bin", "thermite"), "utf8");
+    assert.ok(wrapperSrc.includes(`${joinAppDir}/node/bin:/opt/thermite/node/bin`));
+    assert.ok(wrapperSrc.includes("export PATH"));
+
+    const runWrapped = await runCmd(joinBinLink, ["runner"], {
+      env: { ...process.env, PATH: oldNodePath },
+    });
+    assert.equal(runWrapped.status, 0, runWrapped.stderr);
+    const wrapOut = await readFile(joinWrapLog, "utf8");
+    assert.ok(wrapOut.includes(`join ${baseUrl} --token thm_join_node22 --wall host`));
+    assert.ok(wrapOut.includes("runner\n"));
   } finally {
     await new Promise<void>((res) => server.close(() => res()));
     await rm(dir, { recursive: true, force: true });

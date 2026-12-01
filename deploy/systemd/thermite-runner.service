@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=thermite
 WorkingDirectory=/var/lib/thermite/runner
+Environment="PATH=/opt/thermite/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment="THERMITE_RUNNER_CONFIG_DIR=/var/lib/thermite/runner"
 EnvironmentFile=-/etc/thermite/thermite.env
 ExecStart=/usr/local/bin/thermite runner

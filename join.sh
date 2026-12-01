@@ -17,6 +17,8 @@ THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_RUNNER_APP_DIR="${THERMITE_RUNNER_APP_DIR:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
 THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
+THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
+THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
 
 usage() {
   cat <<'EOF'
@@ -164,6 +166,15 @@ case "$WALL_MODE" in
   *) die "Invalid --wall '${WALL_MODE}': expected 'container' or 'host'." ;;
 esac
 
+if [ -x "/opt/thermite/node/bin/node" ]; then
+  PATH="/opt/thermite/node/bin:${PATH}"
+  export PATH
+fi
+if [ -x "${THERMITE_RUNNER_APP_DIR}/node/bin/node" ]; then
+  PATH="${THERMITE_RUNNER_APP_DIR}/node/bin:${PATH}"
+  export PATH
+fi
+
 check_node_version() {
   if ! command -v node >/dev/null 2>&1; then
     return 1
@@ -184,11 +195,12 @@ check_node_version() {
   return 1
 }
 
-NODE_STATUS="missing"
+_node_ver_label="${THERMITE_NODE_VERSION#v}"
+NODE_STATUS="missing (will install official Node.js v${_node_ver_label} into ${THERMITE_RUNNER_APP_DIR}/node)"
 if check_node_version; then
   NODE_STATUS="$(node -v)"
 elif command -v node >/dev/null 2>&1; then
-  NODE_STATUS="$(node -v) (needs >= 22.19)"
+  NODE_STATUS="$(node -v) (needs >= 22.19; will install official Node.js v${_node_ver_label} into ${THERMITE_RUNNER_APP_DIR}/node)"
 fi
 
 THERMITE_BIN="${THERMITE_BIN:-}"
@@ -262,6 +274,145 @@ if [ -z "$PAIR_TOKEN" ]; then
   esac
 fi
 
+is_sha256_hex() {
+  case "$1" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#1}" -eq 64 ]
+}
+
+compute_sha256() {
+  _sha_file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$_sha_file" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$_sha_file" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 < "$_sha_file" | awk '{print tolower($NF)}'
+  else
+    return 1
+  fi
+}
+
+_NODE_DL_DIR=""
+_NODE_STAGE_DIR=""
+_NODE_OLD_DIR=""
+
+cleanup_node_tmp() {
+  if [ -n "${_NODE_DL_DIR:-}" ]; then
+    rm -rf -- "$_NODE_DL_DIR"
+    _NODE_DL_DIR=""
+  fi
+  if [ -n "${_NODE_STAGE_DIR:-}" ]; then
+    rm -rf -- "$_NODE_STAGE_DIR"
+    _NODE_STAGE_DIR=""
+  fi
+  if [ -n "${_NODE_OLD_DIR:-}" ]; then
+    rm -rf -- "$_NODE_OLD_DIR"
+    _NODE_OLD_DIR=""
+  fi
+}
+
+install_official_node22() {
+  _node_ver="${THERMITE_NODE_VERSION#v}"
+  case "$_node_ver" in
+    *[!0-9.]*|''|.*|*.|*..*|*.*.*.*)
+      die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.22.0)."
+      ;;
+    *.*.*) ;;
+    *)
+      die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.22.0)."
+      ;;
+  esac
+
+  case "$OS_NAME" in
+    Linux) _node_os="linux" ;;
+    Darwin) _node_os="darwin" ;;
+    *) die "Unsupported OS '${OS_NAME}' for official Node.js binary install." ;;
+  esac
+
+  case "$ARCH_NAME" in
+    x86_64|amd64) _node_arch="x64" ;;
+    aarch64|arm64) _node_arch="arm64" ;;
+    *) die "Unsupported architecture '${ARCH_NAME}' for official Node.js binary install." ;;
+  esac
+
+  command -v curl >/dev/null 2>&1 || die "curl is required to install Node.js v${_node_ver}."
+  command -v tar >/dev/null 2>&1 || die "tar is required to install Node.js v${_node_ver}."
+
+  _app_dir="${THERMITE_RUNNER_APP_DIR%/}"
+  _node_dir="${_app_dir}/node"
+  [ ! -L "$_app_dir" ] || die "Refusing symlinked path: ${_app_dir}"
+  [ ! -L "$_node_dir" ] || die "Refusing symlinked path: ${_node_dir}"
+  mkdir -p -- "$_app_dir"
+
+  _dist_url="${THERMITE_NODE_DIST_URL%/}"
+  _tarball_name="node-v${_node_ver}-${_node_os}-${_node_arch}.tar.gz"
+  _shasums_url="${_dist_url}/v${_node_ver}/SHASUMS256.txt"
+  _tarball_url="${_dist_url}/v${_node_ver}/${_tarball_name}"
+
+  _tmp_root="${TMPDIR:-/tmp}"
+  _tmp_root="${_tmp_root%/}"
+  _NODE_DL_DIR="$(mktemp -d "${_tmp_root}/thermite-node-dl.XXXXXX")"
+  _NODE_STAGE_DIR="$(mktemp -d "${_app_dir}/.node-stage.XXXXXX")"
+  _NODE_OLD_DIR=""
+  trap 'cleanup_node_tmp' EXIT
+  trap 'cleanup_node_tmp; exit 130' INT
+  trap 'cleanup_node_tmp; exit 143' TERM
+
+  info "installing official Node.js v${_node_ver} (${_node_os}-${_node_arch}) into ${_node_dir}"
+  _shasums_file="${_NODE_DL_DIR}/SHASUMS256.txt"
+  _tarball_file="${_NODE_DL_DIR}/${_tarball_name}"
+  curl -fsSL "$_shasums_url" -o "$_shasums_file" \
+    || die "Failed to download Node.js checksums from ${_shasums_url}."
+  curl -fsSL "$_tarball_url" -o "$_tarball_file" \
+    || die "Failed to download Node.js tarball from ${_tarball_url}."
+
+  _expected_sha="$(awk -v f="$_tarball_name" '
+    {
+      sub(/\r$/, "")
+      name = $2
+      sub(/^\*/, "", name)
+      if (name == f) {
+        print tolower($1)
+        exit
+      }
+    }
+  ' "$_shasums_file")"
+  is_sha256_hex "$_expected_sha" \
+    || die "Missing or invalid SHA-256 entry for ${_tarball_name} in SHASUMS256.txt."
+
+  _actual_sha="$(compute_sha256 "$_tarball_file")" \
+    || die "No SHA-256 verification tool found (sha256sum, shasum, or openssl required)."
+  is_sha256_hex "$_actual_sha" \
+    || die "Failed to compute SHA-256 checksum for ${_tarball_name}."
+  if [ "$_actual_sha" != "$_expected_sha" ]; then
+    die "SHA-256 checksum mismatch for ${_tarball_name} (expected ${_expected_sha}, got ${_actual_sha})."
+  fi
+
+  tar -xzf "$_tarball_file" --strip-components=1 -C "$_NODE_STAGE_DIR" \
+    || die "Failed to extract ${_tarball_name}."
+  chmod -R a+rX "$_NODE_STAGE_DIR"
+
+  if [ -e "$_node_dir" ]; then
+    _NODE_OLD_DIR="$(mktemp -d "${_app_dir}/.node-old.XXXXXX")"
+    mv -f -- "$_node_dir" "${_NODE_OLD_DIR}/node"
+  fi
+  if ! mv -f -- "$_NODE_STAGE_DIR" "$_node_dir"; then
+    if [ -n "$_NODE_OLD_DIR" ] && [ -d "${_NODE_OLD_DIR}/node" ]; then
+      mv -f -- "${_NODE_OLD_DIR}/node" "$_node_dir" || true
+    fi
+    die "Failed to install Node.js into ${_node_dir}."
+  fi
+  _NODE_STAGE_DIR=""
+  cleanup_node_tmp
+  trap - EXIT INT TERM
+
+  PATH="${_node_dir}/bin:${PATH}"
+  export PATH
+  hash -r 2>/dev/null || true
+}
+
 # Step 2: Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
 if ! check_node_version; then
   if [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
@@ -269,11 +420,20 @@ if ! check_node_version; then
     brew install node@22 >/dev/null 2>&1 || brew install node >/dev/null 2>&1 || true
     PATH="/opt/homebrew/opt/node@22/bin:/usr/local/opt/node@22/bin:$PATH"
     export PATH
+    hash -r 2>/dev/null || true
   fi
 fi
 
 if ! check_node_version; then
-  die "Node.js >= 22.19 is required (found: ${NODE_STATUS}). Install Node 22 LTS and re-run join.sh."
+  install_official_node22
+fi
+
+if ! check_node_version; then
+  _found="none"
+  if command -v node >/dev/null 2>&1; then
+    _found="$(node -v 2>/dev/null || printf 'unknown')"
+  fi
+  die "Node.js >= 22.19 is required (found: ${_found}). Install Node 22 LTS and re-run join.sh."
 fi
 
 install_thin_runner_bundle() {
@@ -288,13 +448,23 @@ install_thin_runner_bundle() {
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/core" "${_stage}/packages/core"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/runner" "${_stage}/packages/runner"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/cli" "${_stage}/packages/cli"
-    if [ -d "${THERMITE_SOURCE_DIR}/plugins/p2p-webrtc" ]; then
-      mkdir -p -- "${_stage}/plugins"
-      cp -R -- "${THERMITE_SOURCE_DIR}/plugins/p2p-webrtc" "${_stage}/plugins/p2p-webrtc"
-    fi
+    for _plugin in p2p-webrtc net-wireguard; do
+      if [ -d "${THERMITE_SOURCE_DIR}/plugins/${_plugin}" ]; then
+        mkdir -p -- "${_stage}/plugins"
+        cp -R -- "${THERMITE_SOURCE_DIR}/plugins/${_plugin}" "${_stage}/plugins/${_plugin}"
+      fi
+    done
     if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then
       cp -a -- "${THERMITE_SOURCE_DIR}/node_modules" "${_stage}/node_modules"
     else
+      for _pkg_json in "${THERMITE_SOURCE_DIR}"/packages/*/package.json; do
+        [ -f "$_pkg_json" ] || continue
+        _pkg_name="$(basename -- "$(dirname -- "$_pkg_json")")"
+        if [ ! -f "${_stage}/packages/${_pkg_name}/package.json" ]; then
+          mkdir -p -- "${_stage}/packages/${_pkg_name}"
+          cp -- "$_pkg_json" "${_stage}/packages/${_pkg_name}/package.json"
+        fi
+      done
       if ! (cd "$_stage" && npm ci --omit=dev); then
         rm -rf -- "$_stage"
         die "Failed to install thin runner dependencies."
@@ -319,6 +489,9 @@ install_thin_runner_bundle() {
     die "Thin runner bundle missing packages/cli/src/bin.ts."
   fi
 
+  if [ ! -L "${THERMITE_RUNNER_APP_DIR}/node" ] && [ -d "${THERMITE_RUNNER_APP_DIR}/node" ] && [ ! -e "${_stage}/node" ]; then
+    mv -f -- "${THERMITE_RUNNER_APP_DIR}/node" "${_stage}/node"
+  fi
   rm -rf -- "$THERMITE_RUNNER_APP_DIR"
   mv -f -- "$_stage" "$THERMITE_RUNNER_APP_DIR"
 }
@@ -332,6 +505,8 @@ install_runner_wrapper() {
   cat > "$_w_tmp" <<EOF
 #!/bin/sh
 set -eu
+PATH='${_escaped_app}/node/bin:/opt/thermite/node/bin':"\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+export PATH
 exec node --experimental-strip-types --disable-warning=ExperimentalWarning '${_escaped_app}/packages/cli/src/bin.ts' "\$@"
 EOF
   chmod 0755 "$_w_tmp"

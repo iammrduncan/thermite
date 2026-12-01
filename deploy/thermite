@@ -2,6 +2,10 @@
 set -euo pipefail
 
 THERMITE_HOME="${THERMITE_HOME:-/opt/thermite}"
+if [[ -x "${THERMITE_HOME}/node/bin/node" ]]; then
+  PATH="${THERMITE_HOME}/node/bin:${PATH}"
+  export PATH
+fi
 THERMITE_DATA="${THERMITE_DATA:-/var/lib/thermite}"
 THERMITE_ETC="${THERMITE_ETC:-/etc/thermite}"
 THERMITE_SYSTEMD_DIR="${THERMITE_SYSTEMD_DIR:-/etc/systemd/system}"

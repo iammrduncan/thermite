@@ -19,6 +19,13 @@ THERMITE_RELEASE_BASE_URL="${THERMITE_RELEASE_BASE_URL:-https://raw.githubuserco
 THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_BUILD_LOCAL="${THERMITE_BUILD_LOCAL:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
+THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
+THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
+
+if [[ -x "${THERMITE_HOME}/node/bin/node" ]]; then
+  PATH="${THERMITE_HOME}/node/bin:${PATH}"
+  export PATH
+fi
 
 VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
 PREFLIGHT_FAILURES=0
@@ -247,15 +254,16 @@ run_preflight() {
   fi
 
   # 6. Host Node.js >= 22.19 (for native host CLI and thermite-runner.service)
+  local node_ver="${THERMITE_NODE_VERSION#v}"
   if check_node_ge_22_19; then
     NODE_STATUS="$(node -v)"
     log_ok "Node.js: ${NODE_STATUS} (>= 22.19)"
   elif command -v node >/dev/null 2>&1; then
-    NODE_STATUS="$(node -v) (will upgrade to >= 22.19)"
-    log_warn "Node.js: $(node -v) (< 22.19; host CLI/runner requires Node >= 22.19)"
+    NODE_STATUS="$(node -v) (will install official Node.js v${node_ver} into ${THERMITE_HOME}/node)"
+    log_warn "Node.js: $(node -v) (< 22.19; will install official Node.js v${node_ver} into ${THERMITE_HOME}/node)"
   else
-    NODE_STATUS="missing (will install Node >= 22.19)"
-    log_ok "Node.js: not present yet (will install >= 22.19 for host CLI and runner)"
+    NODE_STATUS="missing (will install official Node.js v${node_ver} into ${THERMITE_HOME}/node)"
+    log_ok "Node.js: not present yet (will install official Node.js v${node_ver} into ${THERMITE_HOME}/node)"
   fi
 
   # 7. Ports (Control HTTP + NATS)
@@ -391,31 +399,166 @@ ensure_engine() {
   record_packages "${INSTALLED_PACKAGES[@]}"
 }
 
+_NODE_DL_DIR=""
+_NODE_STAGE_DIR=""
+_NODE_OLD_DIR=""
+
+cleanup_node_tmp() {
+  if [[ -n "${_NODE_DL_DIR:-}" ]]; then
+    rm -rf -- "$_NODE_DL_DIR"
+    _NODE_DL_DIR=""
+  fi
+  if [[ -n "${_NODE_STAGE_DIR:-}" ]]; then
+    rm -rf -- "$_NODE_STAGE_DIR"
+    _NODE_STAGE_DIR=""
+  fi
+  if [[ -n "${_NODE_OLD_DIR:-}" ]]; then
+    rm -rf -- "$_NODE_OLD_DIR"
+    _NODE_OLD_DIR=""
+  fi
+}
+
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 < "$file" | awk '{print tolower($NF)}'
+  else
+    return 1
+  fi
+}
+
 ensure_node() {
   if check_node_ge_22_19; then
     return 0
   fi
 
-  if [[ -n "$DETECTED_PKG_MGR" ]]; then
-    printf 'Installing Node.js via %s...\n' "$DETECTED_PKG_MGR"
-    case "$DETECTED_PKG_MGR" in
-      apt-get)
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm || true
-        record_packages nodejs npm
-        ;;
-      dnf)
-        dnf install -y -q nodejs npm || true
-        record_packages nodejs npm
-        ;;
-      zypper)
-        zypper --non-interactive install nodejs22 npm22 || zypper --non-interactive install nodejs npm || true
-        record_packages nodejs npm
-        ;;
-      pacman)
-        pacman -Sy --noconfirm --needed nodejs npm || true
-        record_packages nodejs npm
-        ;;
-    esac
+  local node_ver="${THERMITE_NODE_VERSION#v}"
+  if [[ ! "$node_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    die "Invalid THERMITE_NODE_VERSION '${THERMITE_NODE_VERSION}' (expected major.minor.patch, e.g. 22.22.0)."
+  fi
+
+  local arch node_arch
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64)
+      node_arch="x64"
+      ;;
+    aarch64|arm64)
+      node_arch="arm64"
+      ;;
+    *)
+      die "Unsupported architecture '${arch}' for official Node.js binary install (expected x86_64 or aarch64)."
+      ;;
+  esac
+
+  command -v curl >/dev/null 2>&1 || die "curl is required to install official Node.js v${node_ver}."
+  command -v tar >/dev/null 2>&1 || die "tar is required to install official Node.js v${node_ver}."
+
+  local home_dir="${THERMITE_HOME%/}"
+  local node_dir="${home_dir}/node"
+  [[ ! -L "$home_dir" ]] || die "Refusing symlinked path: ${home_dir}"
+  [[ ! -L "$node_dir" ]] || die "Refusing symlinked path: ${node_dir}"
+  mkdir -p -- "$home_dir"
+
+  local dist_url="${THERMITE_NODE_DIST_URL%/}"
+  local tarball_name="node-v${node_ver}-linux-${node_arch}.tar.gz"
+  local shasums_url="${dist_url}/v${node_ver}/SHASUMS256.txt"
+  local tarball_url="${dist_url}/v${node_ver}/${tarball_name}"
+
+  _NODE_DL_DIR="$(mktemp -d)"
+  _NODE_STAGE_DIR="$(mktemp -d "${home_dir}/.node-stage.XXXXXX")"
+  _NODE_OLD_DIR=""
+  trap cleanup_node_tmp EXIT
+  trap 'cleanup_node_tmp; exit 130' INT
+  trap 'cleanup_node_tmp; exit 143' TERM
+
+  printf 'Installing official Node.js v%s (linux-%s) into %s...\n' "$node_ver" "$node_arch" "$node_dir"
+  local shasums_file="${_NODE_DL_DIR}/SHASUMS256.txt"
+  local tarball_file="${_NODE_DL_DIR}/${tarball_name}"
+  curl -fsSL "$shasums_url" -o "$shasums_file" \
+    || die "Failed to download Node.js checksums from ${shasums_url}."
+  curl -fsSL "$tarball_url" -o "$tarball_file" \
+    || die "Failed to download Node.js tarball from ${tarball_url}."
+
+  local expected_sha actual_sha
+  expected_sha="$(awk -v f="$tarball_name" '
+    {
+      sub(/\r$/, "")
+      name = $2
+      sub(/^\*/, "", name)
+      if (name == f) {
+        print tolower($1)
+        exit
+      }
+    }
+  ' "$shasums_file")"
+  if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    die "Missing or invalid SHA-256 entry for ${tarball_name} in SHASUMS256.txt."
+  fi
+
+  actual_sha="$(compute_sha256 "$tarball_file")" \
+    || die "No SHA-256 verification tool found (sha256sum, shasum, or openssl required)."
+  if [[ ! "$actual_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    die "Failed to compute SHA-256 checksum for ${tarball_name}."
+  fi
+  if [[ "$actual_sha" != "$expected_sha" ]]; then
+    die "SHA-256 checksum mismatch for ${tarball_name} (expected ${expected_sha}, got ${actual_sha})."
+  fi
+
+  tar -xzf "$tarball_file" --strip-components=1 -C "$_NODE_STAGE_DIR" \
+    || die "Failed to extract ${tarball_name}."
+  chmod -R a+rX "$_NODE_STAGE_DIR"
+
+  if [[ -e "$node_dir" ]]; then
+    _NODE_OLD_DIR="$(mktemp -d "${home_dir}/.node-old.XXXXXX")"
+    mv -f -- "$node_dir" "${_NODE_OLD_DIR}/node"
+  fi
+  if ! mv -f -- "$_NODE_STAGE_DIR" "$node_dir"; then
+    if [[ -n "$_NODE_OLD_DIR" && -d "${_NODE_OLD_DIR}/node" ]]; then
+      mv -f -- "${_NODE_OLD_DIR}/node" "$node_dir" || true
+    fi
+    die "Failed to install Node.js into ${node_dir}."
+  fi
+  _NODE_STAGE_DIR=""
+  cleanup_node_tmp
+  trap - EXIT INT TERM
+
+  PATH="${node_dir}/bin:${PATH}"
+  export PATH
+  hash -r 2>/dev/null || true
+
+  local link_dir="${THERMITE_NODE_BIN_LINK_DIR:-/usr/local/bin}"
+  if [[ -d "$link_dir" && -w "$link_dir" ]]; then
+    local link_node="${link_dir}/node"
+    local should_link=0
+    if [[ ! -e "$link_node" && ! -L "$link_node" ]]; then
+      should_link=1
+    elif [[ -L "$link_node" ]]; then
+      local link_target
+      link_target="$(readlink "$link_node" 2>/dev/null || true)"
+      case "$link_target" in
+        "${node_dir}/"*) should_link=1 ;;
+      esac
+    fi
+    if [[ "$should_link" -eq 1 ]]; then
+      local bin_name dest_link dest_target
+      for bin_name in node npm npx; do
+        [[ -x "${node_dir}/bin/${bin_name}" ]] || continue
+        dest_link="${link_dir}/${bin_name}"
+        if [[ ! -e "$dest_link" && ! -L "$dest_link" ]]; then
+          ln -sfn "${node_dir}/bin/${bin_name}" "$dest_link"
+        elif [[ -L "$dest_link" ]]; then
+          dest_target="$(readlink "$dest_link" 2>/dev/null || true)"
+          case "$dest_target" in
+            "${node_dir}/"*) ln -sfn "${node_dir}/bin/${bin_name}" "$dest_link" ;;
+          esac
+        fi
+      done
+    fi
   fi
 
   if ! check_node_ge_22_19; then
@@ -762,4 +905,6 @@ main() {
   print_finish
 }
 
-main "$@"
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
