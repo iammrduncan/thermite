@@ -22,6 +22,7 @@ DEFAULT_IMAGE_REPO="ghcr.io/iammrduncan/thermite"
 DEFAULT_IMAGE="${DEFAULT_IMAGE_REPO}:${THERMITE_VERSION_DEFAULT}"
 
 COMPOSE_CMD=()
+ENGINE_BIN=""
 
 die() {
   printf 'thermite: %s\n' "$*" >&2
@@ -176,14 +177,63 @@ detect_compose() {
   die "No container Compose tool found (install docker compose or podman compose)."
 }
 
+detect_engine() {
+  ENGINE_BIN=""
+  if [[ -n "${THERMITE_ENGINE_BIN:-}" ]]; then
+    if [[ -f "$THERMITE_ENGINE_BIN" && -x "$THERMITE_ENGINE_BIN" ]] || command -v "$THERMITE_ENGINE_BIN" >/dev/null 2>&1; then
+      ENGINE_BIN="$THERMITE_ENGINE_BIN"
+      return 0
+    fi
+    die "Configured container engine not found: ${THERMITE_ENGINE_BIN}"
+  fi
+
+  detect_compose
+  local base
+  base="$(basename -- "${COMPOSE_CMD[0]}")"
+  case "$base" in
+    podman-compose)
+      if command -v podman >/dev/null 2>&1; then
+        ENGINE_BIN="podman"
+        return 0
+      fi
+      return 1
+      ;;
+    docker-compose)
+      if command -v docker >/dev/null 2>&1; then
+        ENGINE_BIN="docker"
+        return 0
+      fi
+      return 1
+      ;;
+    *-compose)
+      return 1
+      ;;
+    *)
+      ENGINE_BIN="${COMPOSE_CMD[0]}"
+      return 0
+      ;;
+  esac
+}
+
 run_compose() {
   detect_compose
   [[ -f "$COMPOSE_FILE" ]] || die "Compose file not found: ${COMPOSE_FILE}"
-  local args=(-f "$COMPOSE_FILE")
+  local compose_dir compose_file env_dir env_file
+  compose_dir="$(cd -- "$(dirname -- "$COMPOSE_FILE")" && pwd)"
+  compose_file="${compose_dir}/$(basename -- "$COMPOSE_FILE")"
+  local args=(-f "$compose_file")
   if [[ -f "$ENV_FILE" ]]; then
-    args+=(--env-file "$ENV_FILE")
+    env_dir="$(cd -- "$(dirname -- "$ENV_FILE")" && pwd)"
+    env_file="${env_dir}/$(basename -- "$ENV_FILE")"
+    args+=(--env-file "$env_file")
   fi
-  "${COMPOSE_CMD[@]}" "${args[@]}" "$@"
+  local cmd=("${COMPOSE_CMD[@]}")
+  if [[ "${cmd[0]}" == */* && "${cmd[0]}" != /* ]]; then
+    local cmd_dir
+    cmd_dir="$(cd -- "$(dirname -- "${cmd[0]}")" && pwd)"
+    cmd[0]="${cmd_dir}/$(basename -- "${cmd[0]}")"
+  fi
+  (cd -- "$compose_dir" && "${cmd[@]}" "${args[@]}" "$@")
 }
 
 is_nats_auth_config_valid() {
@@ -199,13 +249,14 @@ ensure_nats_auth_config() {
   local users_conf="${nats_dir}/users.conf"
 
   [[ ! -L "$THERMITE_DATA" ]] || die "Refusing symlinked data directory: ${THERMITE_DATA}"
+  [[ ! -L "${THERMITE_DATA}/data" ]] || die "Refusing symlinked data directory: ${THERMITE_DATA}/data"
   [[ ! -L "$nats_dir" ]] || die "Refusing symlinked NATS directory: ${nats_dir}"
   [[ ! -L "$users_conf" ]] || die "Refusing symlinked NATS users config: ${users_conf}"
 
-  mkdir -p -- "$nats_dir" || return 1
+  mkdir -p -- "${THERMITE_DATA}/data" "$nats_dir" || return 1
   chmod 0755 "$nats_dir" || return 1
   if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
-    chown thermite:thermite "$nats_dir" || return 1
+    chown thermite:thermite "${THERMITE_DATA}/data" "$nats_dir" || return 1
   fi
 
   if is_nats_auth_config_valid "$users_conf"; then
@@ -217,8 +268,32 @@ ensure_nats_auth_config() {
   if [[ -n "${THERMITE_INIT_NATS_CMD:-}" ]]; then
     [[ -x "$THERMITE_INIT_NATS_CMD" ]] || die "THERMITE_INIT_NATS_CMD is not executable: ${THERMITE_INIT_NATS_CMD}"
     "$THERMITE_INIT_NATS_CMD" "$users_conf" || return 1
+  elif detect_engine; then
+    local init_image t_uid t_gid
+    init_image="${THERMITE_IMAGE:-$(env_get "$ENV_FILE" THERMITE_IMAGE)}"
+    init_image="${init_image:-$DEFAULT_IMAGE}"
+    t_uid="${THERMITE_UID:-$(env_get "$ENV_FILE" THERMITE_UID)}"
+    if [[ -z "$t_uid" ]]; then
+      t_uid="$(id -u thermite 2>/dev/null || printf '1000')"
+    fi
+    t_uid="${t_uid:-1000}"
+    t_gid="${THERMITE_GID:-$(env_get "$ENV_FILE" THERMITE_GID)}"
+    if [[ -z "$t_gid" ]]; then
+      t_gid="$(id -g thermite 2>/dev/null || printf '1000')"
+    fi
+    t_gid="${t_gid:-1000}"
+    "$ENGINE_BIN" run --rm --network none \
+      --user "${t_uid}:${t_gid}" \
+      -e THERMITE_DATA_DIR=/var/lib/thermite/data \
+      -e THERMITE_NATS_CONFIG_PATH=/var/lib/thermite/nats/users.conf \
+      -e THERMITE_NATS_OMIT_JETSTREAM=1 \
+      -v "${THERMITE_DATA}/data:/var/lib/thermite/data" \
+      -v "${THERMITE_DATA}/nats:/var/lib/thermite/nats" \
+      "$init_image" \
+      node --experimental-strip-types --disable-warning=ExperimentalWarning \
+      packages/control/src/bin.ts --init-nats-config || return 1
   else
-    run_compose run --rm --no-deps control \
+    run_compose run --rm -T --no-deps control \
       node --experimental-strip-types --disable-warning=ExperimentalWarning \
       packages/control/src/bin.ts --init-nats-config || return 1
   fi
@@ -266,7 +341,20 @@ wait_for_health() {
 
 cmd_up() {
   ensure_nats_auth_config
-  run_compose up -d "$@"
+  local arg has_build_flag=0
+  for arg in "$@"; do
+    case "$arg" in
+      --build|--no-build)
+        has_build_flag=1
+        break
+        ;;
+    esac
+  done
+  if [[ "$has_build_flag" -eq 0 ]]; then
+    run_compose up -d --no-build "$@"
+  else
+    run_compose up -d "$@"
+  fi
 }
 
 cmd_down() {
@@ -472,10 +560,10 @@ cmd_update() {
     return 1
   fi
 
-  if ! run_compose up -d; then
+  if ! run_compose up -d --no-build; then
     printf 'thermite: compose up failed for %s; rolling back to %s\n' "$target_image" "$prev_image" >&2
     env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
-    run_compose up -d || true
+    run_compose up -d --no-build || true
     return 1
   fi
 
@@ -484,7 +572,7 @@ cmd_update() {
     printf 'thermite: health check failed at %s after updating to %s; rolling back to %s\n' \
       "$health_url" "$target_image" "$prev_image" >&2
     env_set_atomic "$ENV_FILE" THERMITE_IMAGE "$prev_image" || true
-    run_compose up -d || true
+    run_compose up -d --no-build || true
     return 1
   fi
 

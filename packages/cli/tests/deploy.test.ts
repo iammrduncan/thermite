@@ -326,6 +326,9 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   assert.match(setupSh, /if \[\[ -x "\$\{THERMITE_HOME\}\/node\/bin\/node" \]\]; then/);
   assert.ok(setupSh.includes("p2p-webrtc net-wireguard"));
   assert.ok(setupSh.includes("build_local_image_if_needed"));
+  assert.ok(setupSh.includes("podman build --format docker"));
+  assert.ok(setupSh.includes("journalctl -u thermite.service"));
+  assert.ok(setupSh.includes('"$THERMITE_BIN_LINK" logs --tail 40 control'));
   assert.ok(setupSh.includes('rm -f -- "$tmp"'));
   assert.equal(
     setupSh.includes("--workspaces=false"),
@@ -734,6 +737,7 @@ test("deploy/thermite E2E: NATS auth bootstrap, backup/restore flags, status --j
   const dataDir = join(dir, "thermite-data");
   const etcDir = join(dir, "thermite-etc");
   const dockerLog = join(dir, "docker.log");
+  const dockerCwdLog = join(dir, "docker-cwd.log");
   const restoredSql = join(dir, "restored.sql");
   const fakeDocker = join(dir, "docker");
 
@@ -760,6 +764,9 @@ test("deploy/thermite E2E: NATS auth bootstrap, backup/restore flags, status --j
     `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${dockerLog}"
+if [[ "\${1:-}" == "compose" ]]; then
+  printf '%s\\n' "$(pwd)" >> "${dockerCwdLog}"
+fi
 if [[ "$*" == *"--init-nats-config"* ]]; then
   if [[ -n "\${FAKE_BROKEN_NATS_INIT:-}" ]]; then
     exit 0
@@ -844,16 +851,46 @@ exit 0
     assert.notEqual(upBroken.status, 0);
     assert.equal((await readFile(dockerLog, "utf8")).includes(" up -d"), false);
 
-    // Real bootstrap populates authenticated users.conf (0644) BEFORE `compose up -d`.
+    // Real bootstrap populates authenticated users.conf (0644) BEFORE `compose up -d --no-build`.
+    // Must use direct container engine `run --rm --network none` (NOT `compose ... run --rm --no-deps`)
+    // and execute `compose ... up -d --no-build` from $(dirname "$COMPOSE_FILE").
     await writeFile(dockerLog, "", "utf8");
+    await writeFile(dockerCwdLog, "", "utf8");
     const upOk = await thermite(["up"]);
     assert.equal(upOk.status, 0, upOk.stderr);
     const upLogLines = (await readFile(dockerLog, "utf8")).trim().split("\n");
     const initIdx = upLogLines.findIndex((l) => l.includes("--init-nats-config"));
     const upIdx = upLogLines.findIndex((l) => l.includes(" up -d"));
     assert.ok(initIdx >= 0 && upIdx > initIdx, "NATS auth init must run BEFORE compose up -d");
+    const initLine = upLogLines[initIdx] ?? "";
+    const upLine = upLogLines[upIdx] ?? "";
+    assert.match(initLine, /^run --rm --network none --user \d+:\d+ /);
+    assert.equal(initLine.includes("compose"), false, "NATS init must not invoke compose");
+    assert.equal(initLine.includes("--no-deps"), false, "NATS init must not use compose --no-deps");
+    assert.ok(initLine.includes("-e THERMITE_DATA_DIR=/var/lib/thermite/data"));
+    assert.ok(initLine.includes("-e THERMITE_NATS_CONFIG_PATH=/var/lib/thermite/nats/users.conf"));
+    assert.ok(initLine.includes("-e THERMITE_NATS_OMIT_JETSTREAM=1"));
+    assert.ok(initLine.includes(`-v ${dataDir}/data:/var/lib/thermite/data`));
+    assert.ok(initLine.includes(`-v ${dataDir}/nats:/var/lib/thermite/nats`));
+    assert.ok(initLine.includes("ghcr.io/iammrduncan/thermite:v1.0.0"));
+    assert.ok(upLine.startsWith("compose "), "Stack start must invoke compose");
+    assert.ok(upLine.includes(" up -d --no-build"), "thermite up must pass --no-build by default");
+    const composeCwds = (await readFile(dockerCwdLog, "utf8")).trim().split("\n");
+    assert.equal(
+      composeCwds[0],
+      homeDir,
+      'run_compose must execute from $(dirname "$COMPOSE_FILE") so ./nats.conf resolves',
+    );
     assert.equal((await stat(join(dataDir, "nats", "users.conf"))).mode & 0o777, 0o644);
     assert.equal((await stat(join(dataDir, "nats"))).mode & 0o777, 0o755);
+
+    // Passing `thermite up --build` omits `--no-build`.
+    await writeFile(dockerLog, "", "utf8");
+    const upBuild = await thermite(["up", "--build"]);
+    assert.equal(upBuild.status, 0, upBuild.stderr);
+    const upBuildLog = await readFile(dockerLog, "utf8");
+    assert.ok(upBuildLog.includes(" up -d --build"));
+    assert.equal(upBuildLog.includes("--no-build"), false);
 
     // 2. HIGH #4: backup positional + --out / --out=, restore positional + --in / --in=, status --json.
     const sqlOut = join(dir, "manual.sql");
@@ -939,8 +976,12 @@ exit 0
       "Expected .env rolled back to v1.0.1",
     );
     const rollbackLog = (await readFile(dockerLog, "utf8")).trim().split("\n");
-    const upCalls = rollbackLog.filter((l) => l.includes(" up -d"));
-    assert.equal(upCalls.length, 2, "Expected initial up -d plus rollback up -d");
+    const upCalls = rollbackLog.filter((l) => l.includes(" up -d --no-build"));
+    assert.equal(
+      upCalls.length,
+      2,
+      "Expected initial up -d --no-build plus rollback up -d --no-build",
+    );
 
     // 5. CRITICAL #2: Symlink-in-receipts attack MUST leave secret.key untouched!
     healthStatus = 200;
@@ -1955,6 +1996,221 @@ print_install_summary
     assert.ok((await readFile(joinLog, "utf8")).includes("thm_pair_v1_short_y"));
   } finally {
     await new Promise<void>((res) => server.close(() => res()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deploy/thermite Debian 13 podman-compose regression: direct podman NATS init, compose cwd, --no-build, and --build override", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-podman-compose-test-"));
+  const homeDir = join(dir, "thermite-home");
+  const dataDir = join(dir, "thermite-data");
+  const etcDir = join(dir, "thermite-etc");
+  const fakeBinDir = join(dir, "fake-bin");
+  const callerCwd = join(dir, "caller-cwd");
+  const podmanLog = join(dir, "podman.log");
+  const composeLog = join(dir, "podman-compose.log");
+  const customEngineLog = join(dir, "custom-engine.log");
+  const customComposeLog = join(dir, "custom-compose.log");
+
+  await mkdir(homeDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(etcDir, { recursive: true });
+  await mkdir(fakeBinDir, { recursive: true });
+  await mkdir(callerCwd, { recursive: true });
+
+  await writeFile(join(homeDir, "compose.yaml"), "name: thermite\nservices: {}\n", "utf8");
+  await writeFile(join(homeDir, "nats.conf"), "port: 4222\n", "utf8");
+  await writeFile(
+    join(homeDir, ".env"),
+    "THERMITE_IMAGE=ghcr.io/iammrduncan/thermite:v1.0.0\nTHERMITE_UID=1042\nTHERMITE_GID=1043\n",
+    "utf8",
+  );
+
+  // Stub mimicking Debian 13 podman-compose 1.3.0: crashes exit 125 if ever called with `run` or `--no-deps`,
+  // and verifies `./nats.conf` resolves in the working directory on `up`.
+  const fakePodmanCompose = join(fakeBinDir, "podman-compose");
+  await writeFile(
+    fakePodmanCompose,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s|%s\\n' "$(pwd)" "$*" >> "${composeLog}"
+if [[ " $* " == *" run "* || " $* " == *" --no-deps "* ]]; then
+  printf 'Error: "thermite_db_1" is not a valid container, cannot be used as a dependency: no container with name or ID "thermite_db_1" found\\n' >&2
+  exit 125
+fi
+if [[ " $* " == *" up "* && ! -f ./nats.conf ]]; then
+  printf 'Error: relative ./nats.conf missing in cwd %s\\n' "$(pwd)" >&2
+  exit 1
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakePodmanCompose, 0o755);
+
+  const fakePodman = join(fakeBinDir, "podman");
+  await writeFile(
+    fakePodman,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${podmanLog}"
+if [[ "$*" == *"--init-nats-config"* ]]; then
+  [[ -d "${dataDir}/data" ]] || { printf 'missing data dir\\n' >&2; exit 1; }
+  cat > "${dataDir}/nats/users.conf" <<'CONF'
+system_account: SYS
+accounts {
+  THERMITE { jetstream: enabled }
+  SYS {}
+}
+CONF
+  chmod 0644 "${dataDir}/nats/users.conf"
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakePodman, 0o755);
+
+  const customEngine = join(dir, "custom-engine");
+  await writeFile(
+    customEngine,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${customEngineLog}"
+if [[ "$*" == *"--init-nats-config"* ]]; then
+  cat > "${dataDir}/nats/users.conf" <<'CONF'
+system_account: SYS
+accounts {
+  THERMITE { jetstream: enabled }
+  SYS {}
+}
+CONF
+  chmod 0644 "${dataDir}/nats/users.conf"
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(customEngine, 0o755);
+
+  const customCompose = join(dir, "custom-compose");
+  await writeFile(
+    customCompose,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${customComposeLog}"
+if [[ "$*" == *"--init-nats-config"* ]]; then
+  cat > "${dataDir}/nats/users.conf" <<'CONF'
+system_account: SYS
+accounts {
+  THERMITE { jetstream: enabled }
+  SYS {}
+}
+CONF
+  chmod 0644 "${dataDir}/nats/users.conf"
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(customCompose, 0o755);
+
+  try {
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+      THERMITE_HOME: homeDir,
+      THERMITE_DATA: dataDir,
+      THERMITE_ETC: etcDir,
+      THERMITE_COMPOSE_BIN: fakePodmanCompose,
+    };
+
+    // 1. Refuse symlinked `${THERMITE_DATA}/data` before running engine.
+    await symlink(join(dir, "dangling-data"), join(dataDir, "data"));
+    const dataSymlinkRes = await runCmd(repoFile("deploy/thermite"), ["up"], {
+      cwd: callerCwd,
+      env: baseEnv,
+    });
+    assert.notEqual(dataSymlinkRes.status, 0);
+    assert.match(dataSymlinkRes.stderr, /symlink/i);
+    await rm(join(dataDir, "data"));
+
+    // 2. With THERMITE_COMPOSE_BIN=podman-compose (failing 125 on `run --no-deps`) and fake `podman` on PATH,
+    //    `thermite up` runs `podman run --rm --network none ... --init-nats-config` first,
+    //    then calls `podman-compose` ONLY for `up -d --no-build` from $(dirname "$COMPOSE_FILE").
+    const upRes = await runCmd(repoFile("deploy/thermite"), ["up"], {
+      cwd: callerCwd,
+      env: baseEnv,
+    });
+    assert.equal(upRes.status, 0, upRes.stderr);
+
+    const podmanLines = (await readFile(podmanLog, "utf8")).trim().split("\n");
+    assert.equal(podmanLines.length, 1);
+    const podmanInit = podmanLines[0] ?? "";
+    assert.ok(podmanInit.startsWith("run --rm --network none --user 1042:1043 "));
+    assert.ok(podmanInit.includes("-e THERMITE_DATA_DIR=/var/lib/thermite/data"));
+    assert.ok(
+      podmanInit.includes("-e THERMITE_NATS_CONFIG_PATH=/var/lib/thermite/nats/users.conf"),
+    );
+    assert.ok(podmanInit.includes("-e THERMITE_NATS_OMIT_JETSTREAM=1"));
+    assert.ok(podmanInit.includes(`-v ${dataDir}/data:/var/lib/thermite/data`));
+    assert.ok(podmanInit.includes(`-v ${dataDir}/nats:/var/lib/thermite/nats`));
+    assert.ok(podmanInit.includes("ghcr.io/iammrduncan/thermite:v1.0.0"));
+    assert.ok(podmanInit.includes("packages/control/src/bin.ts --init-nats-config"));
+
+    const composeLines = (await readFile(composeLog, "utf8")).trim().split("\n");
+    assert.equal(composeLines.length, 1);
+    const [loggedCwd = "", loggedArgs = ""] = (composeLines[0] ?? "").split("|");
+    assert.equal(loggedCwd, homeDir);
+    assert.ok(loggedArgs.includes(`-f ${join(homeDir, "compose.yaml")}`));
+    assert.ok(loggedArgs.includes(`--env-file ${join(homeDir, ".env")}`));
+    assert.ok(loggedArgs.includes("up -d --no-build"));
+    assert.equal(loggedArgs.includes(" run "), false);
+    assert.equal(loggedArgs.includes("--no-deps"), false);
+    assert.equal((await stat(join(dataDir, "nats", "users.conf"))).mode & 0o777, 0o644);
+
+    // 3. Passing `thermite up --build` omits `--no-build`.
+    await writeFile(composeLog, "", "utf8");
+    const upBuildRes = await runCmd(repoFile("deploy/thermite"), ["up", "--build"], {
+      cwd: callerCwd,
+      env: baseEnv,
+    });
+    assert.equal(upBuildRes.status, 0, upBuildRes.stderr);
+    const buildLine = (await readFile(composeLog, "utf8")).trim();
+    assert.ok(buildLine.includes("up -d --build"));
+    assert.equal(buildLine.includes("--no-build"), false);
+
+    // 4. THERMITE_ENGINE_BIN override takes precedence for direct NATS auth init.
+    await rm(join(dataDir, "nats", "users.conf"));
+    await writeFile(composeLog, "", "utf8");
+    const engineOverrideRes = await runCmd(repoFile("deploy/thermite"), ["up"], {
+      cwd: callerCwd,
+      env: { ...baseEnv, THERMITE_ENGINE_BIN: customEngine },
+    });
+    assert.equal(engineOverrideRes.status, 0, engineOverrideRes.stderr);
+    const customEngineOut = await readFile(customEngineLog, "utf8");
+    assert.ok(customEngineOut.includes("run --rm --network none --user 1042:1043 "));
+    assert.ok(customEngineOut.includes("--init-nats-config"));
+    const composeAfterOverride = (await readFile(composeLog, "utf8")).trim();
+    assert.ok(composeAfterOverride.includes("up -d --no-build"));
+    assert.equal(composeAfterOverride.includes(" run "), false);
+
+    // 5. Unmapped `*-compose` stub falls back to `run --rm -T --no-deps control ... --init-nats-config`.
+    await rm(join(dataDir, "nats", "users.conf"));
+    const fallbackRes = await runCmd(repoFile("deploy/thermite"), ["up"], {
+      cwd: callerCwd,
+      env: {
+        ...baseEnv,
+        THERMITE_COMPOSE_BIN: customCompose,
+      },
+    });
+    assert.equal(fallbackRes.status, 0, fallbackRes.stderr);
+    const fallbackLines = (await readFile(customComposeLog, "utf8")).trim().split("\n");
+    assert.equal(fallbackLines.length, 2);
+    assert.ok(fallbackLines[0]?.includes("run --rm -T --no-deps control "));
+    assert.ok(fallbackLines[0]?.includes("--init-nats-config"));
+    assert.ok(fallbackLines[1]?.includes("up -d --no-build"));
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

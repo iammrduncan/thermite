@@ -923,7 +923,7 @@ build_local_image_if_needed() {
     if [[ "$DETECTED_ENGINE" == "docker" ]]; then
       docker build -f "${build_dir}/deploy/Dockerfile" -t "$image" "$build_dir"
     else
-      podman build -f "${build_dir}/deploy/Dockerfile" -t "$image" "$build_dir"
+      podman build --format docker -f "${build_dir}/deploy/Dockerfile" -t "$image" "$build_dir"
     fi
     LOCAL_IMAGE_BUILT=1
   elif [[ "$THERMITE_BUILD_LOCAL" == "1" ]]; then
@@ -939,7 +939,13 @@ start_and_verify() {
   systemctl daemon-reload
   # thermite.service runs `/usr/local/bin/thermite up`, which bootstraps authenticated
   # NATS NKeys + users.conf BEFORE starting NATS (zero unauthenticated boot window).
-  systemctl enable --now thermite.service thermite-control.path
+  if ! systemctl enable --now thermite.service thermite-control.path; then
+    if command -v journalctl >/dev/null 2>&1; then
+      printf '\nRecent thermite.service journal:\n' >&2
+      journalctl -u thermite.service -n 40 --no-pager >&2 || true
+    fi
+    die "Failed to start thermite.service."
+  fi
   if [[ "$was_active" -eq 1 && "$LOCAL_IMAGE_BUILT" -eq 1 ]]; then
     "$THERMITE_BIN_LINK" up
   fi
@@ -953,6 +959,8 @@ start_and_verify() {
       break
     fi
     if [[ "$i" -eq 60 ]]; then
+      printf '\nRecent control container logs:\n' >&2
+      "$THERMITE_BIN_LINK" logs --tail 40 control >&2 || true
       die "Control did not become healthy within 60s. Check 'thermite logs control'."
     fi
     sleep 1
