@@ -50,8 +50,23 @@ type Metrics = { primary?: number; unit?: string; values?: readonly number[]; ex
 export type MetricSamples = R<Metrics>;
 type Verd = { outcome: VerdictOutcome; score?: number; metricDelta?: number; summary?: string };
 export type Verdict = R<Verd & { metrics?: MetricSamples }>;
-type Dev = { id: string; kind: string; name: string; memoryBytes?: number; capabilities?: Strs };
+type Dev = {
+  id: string;
+  kind: string;
+  name: string;
+  cpuCores?: number;
+  memoryBytes?: number;
+  capabilities?: Strs;
+};
 export type DeviceInfo = R<Dev>;
+type ResAlloc = {
+  cpuCores?: number;
+  memoryMb?: number;
+  gpuCount?: number;
+  gpuMemoryMb?: number;
+  machineId?: string;
+};
+export type ResourceAllocation = R<ResAlloc>;
 type Tel = { id: string; utilizationPct?: number; memoryUsedBytes?: number; temperatureC?: number };
 export type DeviceTelemetry = R<Tel & { drained: boolean }>;
 type Round = { decision: ResearchDecision; certainty: Certainty; summary: string };
@@ -76,5 +91,10 @@ type Cfg1 = { mode: RunMode; live: boolean; gitPolicy: GitChampionPolicy; harnes
 type Cfg2 = { plannerModel?: string; plannerFallbackModel?: string; infraCrashLimit?: number };
 type Cfg3 = { identicalBuildLimit?: number; plannerInvalidEpochLimit?: number };
 type Cfg4 = { oscillationRounds?: number; auditTimeoutMs?: number; advisorCooldownMs?: number };
-type Cfg5 = { onAuditTimeout?: AuditTimeoutAction; defaultJobTimeoutMs?: number; caps?: RunCaps };
+type Cfg5 = {
+  onAuditTimeout?: AuditTimeoutAction;
+  defaultJobTimeoutMs?: number;
+  caps?: RunCaps;
+  resources?: ResourceAllocation;
+};
 export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4 & Cfg5>;

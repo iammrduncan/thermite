@@ -19,6 +19,7 @@ const LOCAL_HOST_DEVICE_SCHEMA = z.object({
   id: z.string().min(1).max(64),
   kind: z.string().min(1).max(64),
   name: z.string().min(1).max(200),
+  cpuCores: z.number().positive().max(1024).optional(),
   memoryBytes: z.number().int().nonnegative().optional(),
   capabilities: z.array(z.string().min(1).max(64)).optional(),
 });

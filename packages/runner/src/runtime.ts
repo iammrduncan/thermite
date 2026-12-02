@@ -18,6 +18,7 @@ export type RunnerDaemonOptions = Readonly<{
   heartbeatIntervalMs?: number;
   signal?: AbortSignal;
   onReady?: (info: { machineId: string; wallProofDigest: string; devicesCount: number }) => void;
+  onError?: (err: unknown, ctx: string) => void;
   transportFactory?: RunnerTransportFactory;
   // optional test injection hooks:
   bus?: RunnerBus;
@@ -33,6 +34,28 @@ export type RunnerDaemonHandle = Readonly<{
 
 const isEnoent = (err: unknown): boolean =>
   Boolean(err && typeof err === "object" && "code" in err && err.code === "ENOENT");
+
+const ERROR_LOG_WINDOW_MS = 10_000;
+
+function createStderrErrorLogger(
+  windowMs = ERROR_LOG_WINDOW_MS,
+): (err: unknown, ctx: string) => void {
+  const recent = new Map<string, { msg: string; at: number; suppressed: number }>();
+  return (err, ctx) => {
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = raw.replace(/\s+/g, " ").trim() || "unknown error";
+    const now = Date.now();
+    const prev = recent.get(ctx);
+    if (prev && prev.msg === msg && now - prev.at < windowMs) {
+      prev.suppressed += 1;
+      return;
+    }
+    const suffix =
+      prev && prev.msg === msg && prev.suppressed > 0 ? ` (${prev.suppressed} suppressed)` : "";
+    recent.set(ctx, { msg, at: now, suppressed: 0 });
+    process.stderr.write(`[thermite-runner] ${ctx}: ${msg}${suffix}\n`);
+  };
+}
 
 function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
   let parsed: unknown;
@@ -197,6 +220,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
         ...(opts.signal ? { signal: opts.signal } : {}),
       })
     : undefined;
+  const onError = opts.onError ?? createStderrErrorLogger();
   const ownsBus = !opts.bus;
   const bus =
     opts.bus ??
@@ -207,6 +231,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
       seed,
       caPem,
       preferWs: process.env.THERMITE_NATS_PREFER_WS === "1",
+      onError,
       ...(active?.wsFactory ? { wsFactory: active.wsFactory } : {}),
       ...(active?.transportLabel ? { transportLabel: active.transportLabel } : {}),
     }).catch(async (err) => {
@@ -220,7 +245,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     transport: bus.transport,
     pullJob: (t) => bus.pullJob(t),
     async publishJobResult(result, msgId) {
-      await workerRef?.emitHeartbeat().catch(() => {});
+      await workerRef?.emitHeartbeat().catch((err) => onError(err, "hb"));
       return bus.publishJobResult(result, msgId);
     },
     publishLive: (jobId, chunk) => bus.publishLive(jobId, chunk),
@@ -240,6 +265,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     devicePlugins,
     dedupStatePath: join(configDir, "dedup.json"),
     heartbeatIntervalMs: opts.heartbeatIntervalMs ?? 5_000,
+    onError,
   });
   workerRef = worker;
 

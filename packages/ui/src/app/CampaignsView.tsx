@@ -1,7 +1,12 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import type { ThermiteClient } from "@thermite/core/client";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import * as Api from "./api.ts";
+import {
+  clampResourceAllocation,
+  defaultResourceAllocation,
+  ResourceAllocationPicker,
+} from "./ResourceAllocationPicker.tsx";
 import { FieldInput, RunList, useAsync, useForm } from "./ui.tsx";
 
 export function CampaignsView({
@@ -15,7 +20,35 @@ export function CampaignsView({
   const [dryRun, setDryRun] = useState<Api.DryRunOut | null>(null);
   const [formErr, setFormErr] = useState("");
   const [busy, setBusy] = useState<"sample" | "dry" | "create" | null>(null);
+  const [allocation, setAllocation] = useState<Api.ResourceAllocation>(() =>
+    defaultResourceAllocation([]),
+  );
+  const allocTouched = useRef(false);
+
   const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
+  const compute = useAsync(async () => {
+    const [m, localHost] = await Promise.all([
+      client.call("machines.list", {}).catch(() => ({ machines: [] })),
+      Api.getLocalHost().catch(() => null),
+    ]);
+    return { machines: m.machines, localHost };
+  });
+
+  useEffect(() => {
+    if (!compute.data) return;
+    const machines = compute.data.machines;
+    const fallback = compute.data.localHost?.host?.devices;
+    if (!allocTouched.current) {
+      setAllocation(defaultResourceAllocation(machines, fallback));
+    } else {
+      setAllocation((prev) => clampResourceAllocation(prev, machines, fallback));
+    }
+  }, [compute.data]);
+
+  const onAllocationChange = (next: Api.ResourceAllocation) => {
+    allocTouched.current = true;
+    setAllocation(next);
+  };
 
   const act = (mode: "sample" | "dry" | "create", fn: () => Promise<void>) => {
     setBusy(mode);
@@ -33,7 +66,12 @@ export function CampaignsView({
     });
   const onDry = () =>
     act("dry", async () =>
-      setDryRun(await client.call("campaigns.dry_run", { yaml: f.values.yaml })),
+      setDryRun(
+        await client.call("campaigns.dry_run", {
+          yaml: f.values.yaml,
+          ...(allocation.machineId ? { machineIds: [allocation.machineId] } : {}),
+        }),
+      ),
     );
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -44,7 +82,11 @@ export function CampaignsView({
         yaml: f.values.yaml,
         ...(repo ? { repoUrl: repo } : {}),
       });
-      const run = await client.call("runs.start", { campaignId: cmp.campaignId, live: true });
+      const run = await client.call("runs.start", {
+        campaignId: cmp.campaignId,
+        live: true,
+        resources: allocation,
+      });
       onNavigate(`#/runs/${encodeURIComponent(run.runId)}`);
     });
   };
@@ -70,6 +112,13 @@ export function CampaignsView({
             ph="https://github.com/org/repo"
           />
           <FieldInput f={f.bind("yaml", "Campaign YAML")} req rows={8} mono ph="name: matmul-cpu" />
+          <ResourceAllocationPicker
+            machines={compute.data?.machines ?? []}
+            fallbackDevices={compute.data?.localHost?.host?.devices}
+            value={allocation}
+            onChange={onAllocationChange}
+            disabled={busy !== null}
+          />
           {dryRun && (
             <div className="flex flex-col gap-2 rounded-lg border border-border bg-sidebar p-4 text-sm">
               <div className="flex flex-wrap items-center gap-2">

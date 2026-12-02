@@ -9,6 +9,57 @@ import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
 import { goPluginHash, usePluginSlots } from "./plugin-bridge.ts";
 import { FieldInput, Row, Rows, useAsync, useForm } from "./ui.tsx";
 
+function formatDedicatedSummary(
+  runs: readonly Api.RunSummary[],
+  pool: Api.MachineResourceSummary,
+): string {
+  let cpuCores = 0;
+  let memoryMb = 0;
+  let gpuCount = 0;
+  let gpuMemoryMb = 0;
+  for (const r of runs) {
+    const res = r.resources;
+    if (!res) continue;
+    if (res.cpuCores && res.cpuCores > 0) cpuCores += res.cpuCores;
+    if (res.memoryMb && res.memoryMb > 0) memoryMb += res.memoryMb;
+    if (res.gpuCount && res.gpuCount > 0) gpuCount += res.gpuCount;
+    if (res.gpuMemoryMb && res.gpuMemoryMb > 0) gpuMemoryMb += res.gpuMemoryMb;
+  }
+
+  const parts: string[] = [];
+  if (cpuCores > 0 || pool.cpuCores > 0) {
+    const used = Number.isInteger(cpuCores) ? cpuCores : Number(cpuCores.toFixed(1));
+    parts.push(
+      pool.cpuCores > 0
+        ? `${used} / ${pool.cpuCores} CPU cores`
+        : `${used} ${used === 1 ? "CPU core" : "CPU cores"}`,
+    );
+  }
+  if (memoryMb > 0 || pool.ramBytes > 0) {
+    const usedRam = memoryMb > 0 ? Api.formatMemoryMb(memoryMb) : "0 MiB";
+    parts.push(
+      pool.ramBytes > 0 ? `${usedRam} / ${Api.formatBytes(pool.ramBytes)} RAM` : `${usedRam} RAM`,
+    );
+  }
+  if (gpuCount > 0 || pool.gpus.length > 0) {
+    const base =
+      pool.gpus.length > 0
+        ? `${gpuCount} / ${pool.gpus.length} ${pool.gpus.length === 1 ? "GPU" : "GPUs"}`
+        : `${gpuCount} ${gpuCount === 1 ? "GPU" : "GPUs"}`;
+    if (gpuMemoryMb > 0) {
+      const usedVram = Api.formatMemoryMb(gpuMemoryMb);
+      const totalVram =
+        pool.totalGpuVramBytes > 0 ? Api.formatMemoryMb(pool.totalGpuVramBytes / 1024 ** 2) : "";
+      parts.push(
+        totalVram ? `${base} (${usedVram} / ${totalVram} VRAM)` : `${base} (${usedVram} VRAM)`,
+      );
+    } else {
+      parts.push(base);
+    }
+  }
+  return parts.join(" · ");
+}
+
 export function ComputeView({ client }: { client: ThermiteClient }) {
   const [actErr, setActErr] = useState("");
   const [busyId, setBusyId] = useState("");
@@ -19,14 +70,16 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
   const addSlots = usePluginSlots("compute.add_machine");
 
   const view = useAsync(async () => {
-    const [m, localHost] = await Promise.all([
+    const [m, localHost, activeRuns] = await Promise.all([
       client.call("machines.list", {}),
       Api.getLocalHost().catch(() => null),
+      client.call("runs.list", { status: "running" }).catch(() => ({ runs: [] })),
     ]);
-    return { machines: m.machines, localHost };
+    return { machines: m.machines, localHost, activeRuns: activeRuns.runs };
   });
   const machines = view.data?.machines ?? [];
   const localHost = view.data?.localHost ?? null;
+  const activeRuns = view.data?.activeRuns ?? [];
   const attachedLocal =
     localHost?.machine && localHost.machine.status !== "retired" ? localHost.machine : null;
   const naturalSlot: "top" | "fold" | null = localHost?.available
@@ -79,7 +132,25 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
     goPluginHash(h);
   };
   const slotCtx = (pluginId: string) => ({ client, pluginId, navigate, onClose, onRefresh });
-  const online = machines.filter((m) => m.status === "online").length;
+  const onlineMachines = machines.filter((m) => m.status === "online");
+  const online = onlineMachines.length;
+  const pool: Api.MachineResourceSummary = onlineMachines.reduce(
+    (acc, m) => {
+      const s = Api.summarizeMachineResources(m.devices);
+      return {
+        cpuCores: acc.cpuCores + s.cpuCores,
+        ramBytes: acc.ramBytes + s.ramBytes,
+        gpus: [...acc.gpus, ...s.gpus],
+        totalGpuVramBytes: acc.totalGpuVramBytes + s.totalGpuVramBytes,
+      };
+    },
+    { cpuCores: 0, ramBytes: 0, gpus: [] as Api.GpuDeviceSummary[], totalGpuVramBytes: 0 },
+  );
+  const poolHint = Api.formatMachineResources(pool) || undefined;
+  const allocatedRuns = activeRuns.filter((r) =>
+    Boolean(Api.formatResourceAllocation(r.resources)),
+  );
+  const dedicatedSummary = allocatedRuns.length ? formatDedicatedSummary(allocatedRuns, pool) : "";
 
   return (
     <M.Screen
@@ -117,7 +188,19 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
               />
             </M.Fold>
           )}
-          <M.Section title="Machines" count={machines.length}>
+          <M.Section title="Machines" count={machines.length} hint={poolHint}>
+            {dedicatedSummary && (
+              <section
+                aria-label="Dedicated pool allocation"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-sidebar px-3.5 py-2.5 text-xs"
+              >
+                <span className="font-semibold text-foreground">
+                  Dedicated ({allocatedRuns.length} running{" "}
+                  {allocatedRuns.length === 1 ? "run" : "runs"})
+                </span>
+                <span className="font-mono text-soft tabular-nums">{dedicatedSummary}</span>
+              </section>
+            )}
             {!machines.length ? (
               <M.Empty
                 art={<Thermy size="medium" />}
@@ -136,6 +219,9 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                   const wall: [M.Tone, string] = m.wallPassed
                     ? ["good", "Wall verified"]
                     : ["needs", "Wall unverified"];
+                  const resourceSummary = Api.formatMachineResources(
+                    Api.summarizeMachineResources(m.devices),
+                  );
                   return (
                     <Row
                       key={m.machineId}
@@ -144,6 +230,11 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                       badges={<M.Chip tone={wall[0]}>{wall[1]}</M.Chip>}
                       meta={
                         <>
+                          {resourceSummary && (
+                            <span className="font-mono text-soft tabular-nums">
+                              {resourceSummary}
+                            </span>
+                          )}
                           <M.CopyId id={m.machineId} label="machine ID" />
                           <span>
                             {m.wallPlugin} {m.wallVersion}
@@ -183,6 +274,14 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                               >
                                 <P.Badge variant="outline">{d.kind}</P.Badge>
                                 <span className="font-semibold text-foreground">{d.name}</span>
+                                {d.kind === "cpu" &&
+                                d.cpuCores &&
+                                d.cpuCores > 0 &&
+                                !/\bcores?\b/i.test(d.name) ? (
+                                  <span className="font-mono text-quiet tabular-nums">
+                                    {d.cpuCores} {d.cpuCores === 1 ? "core" : "cores"}
+                                  </span>
+                                ) : null}
                                 {d.memoryBytes ? (
                                   <span className="font-mono text-quiet tabular-nums">
                                     {Api.formatBytes(d.memoryBytes)}

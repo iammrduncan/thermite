@@ -1,10 +1,15 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import type { ThermiteClient } from "@thermite/core/client";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Mark } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
 import { ProviderPanel } from "./ProviderPanel.tsx";
+import {
+  clampResourceAllocation,
+  defaultResourceAllocation,
+  ResourceAllocationPicker,
+} from "./ResourceAllocationPicker.tsx";
 import { FieldInput, useAsync, useForm } from "./ui.tsx";
 
 type Props = {
@@ -30,6 +35,10 @@ export function Onboarding({
   const [demo, setDemo] = useState<Api.DemoLoginInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [allocation, setAllocation] = useState<Api.ResourceAllocation>(() =>
+    defaultResourceAllocation([]),
+  );
+  const allocTouched = useRef(false);
 
   useEffect(() => {
     if (auth.hasOwner && !auth.authenticated) void Api.getDevDemoLogin().then(setDemo);
@@ -50,6 +59,22 @@ export function Onboarding({
     return { localHost, machines: m.machines };
   }, `${step}:${auth.authenticated}`);
 
+  useEffect(() => {
+    if (!compute.data) return;
+    const machines = compute.data.machines;
+    const fallback = compute.data.localHost?.host?.devices;
+    if (!allocTouched.current) {
+      setAllocation(defaultResourceAllocation(machines, fallback));
+    } else {
+      setAllocation((prev) => clampResourceAllocation(prev, machines, fallback));
+    }
+  }, [compute.data]);
+
+  const onAllocationChange = (next: Api.ResourceAllocation) => {
+    allocTouched.current = true;
+    setAllocation(next);
+  };
+
   const run = (fn: () => Promise<void>) => {
     setBusy(true);
     setErr("");
@@ -67,7 +92,11 @@ export function Onboarding({
       yaml,
       ...(repoUrl ? { repoUrl } : {}),
     });
-    const r = await client.call("runs.start", { campaignId: cmp.campaignId, live: true });
+    const r = await client.call("runs.start", {
+      campaignId: cmp.campaignId,
+      live: true,
+      resources: allocation,
+    });
     await save({ step: 3, completed: true, skippedProvider: skippedP, skippedCampaign: false });
     onComplete(`#/runs/${encodeURIComponent(r.runId)}`);
   };
@@ -216,6 +245,14 @@ export function Onboarding({
               {onlineMachines} compute {onlineMachines === 1 ? "machine" : "machines"} online.
             </p>
           ) : null}
+          <ResourceAllocationPicker
+            compact
+            machines={compute.data?.machines ?? []}
+            fallbackDevices={compute.data?.localHost?.host?.devices}
+            value={allocation}
+            onChange={onAllocationChange}
+            disabled={busy}
+          />
           {err && <M.FormError>{err}</M.FormError>}
           <M.Acts>
             <M.Act look="main" type="button" disabled={busy} onClick={onSample}>

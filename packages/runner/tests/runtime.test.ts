@@ -797,4 +797,168 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("bootRunnerDaemon surfaces worker and NATS errors via onError and logs rate-limited diagnostics to stderr by default", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-runner-diag-"));
+    try {
+      // 1. Custom onError receives both NATS bus errors ("cancel") and worker errors ("pull_loop").
+      const cfgWs = join(dir, "cfg-ws");
+      const { machineId } = await seedRunnerConfig(cfgWs, { machineId: "m_diag_ws" });
+      const wss = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/nats" });
+      await new Promise<void>((r) => wss.once("listening", r));
+      const wsPort = (wss.address() as AddressInfo).port;
+      wss.on("connection", (sock) => {
+        let inboxSid = "1";
+        let sentBadCancel = false;
+        const info = JSON.stringify({
+          server_id: "diag-test",
+          version: "2.11.0",
+          proto: 1,
+          max_payload: 1048576,
+          headers: true,
+          nonce: "diag-nonce-1",
+        });
+        sock.send(Buffer.from(`INFO ${info}\r\n`));
+        sock.on("message", (raw) => {
+          const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+          const inboxSub = /SUB\s+_INBOX\.[^\s]+\s+(\S+)/.exec(text);
+          if (inboxSub?.[1]) inboxSid = inboxSub[1];
+          const cancelSub = new RegExp(`SUB\\s+t\\.machine\\.${machineId}\\.cancel\\s+(\\S+)`).exec(
+            text,
+          );
+          if (cancelSub?.[1] && !sentBadCancel) {
+            sentBadCancel = true;
+            const bad = "{not-json";
+            sock.send(
+              Buffer.from(
+                `MSG t.machine.${machineId}.cancel ${cancelSub[1]} ${Buffer.byteLength(bad)}\r\n${bad}\r\n`,
+              ),
+            );
+          }
+          const jsMatch = /PUB\s+\$JS\.API\.[^\s]+\s+(\S+)\s+\d+/.exec(text);
+          if (jsMatch?.[1]) {
+            const body = JSON.stringify({
+              error: { code: 404, err_code: 10014, description: "consumer not found" },
+            });
+            sock.send(
+              Buffer.from(
+                `MSG ${jsMatch[1]} ${inboxSid} ${Buffer.byteLength(body)}\r\n${body}\r\n`,
+              ),
+            );
+          }
+          if (text.includes("PING\r\n")) sock.send(Buffer.from("PONG\r\n"));
+        });
+      });
+
+      const prevPreferWs = process.env.THERMITE_NATS_PREFER_WS;
+      process.env.THERMITE_NATS_PREFER_WS = "1";
+      try {
+        await writeFile(
+          join(cfgWs, "runner.json"),
+          `${JSON.stringify(
+            {
+              machineId,
+              controlUrl: "http://127.0.0.1:8800",
+              natsUrl: "nats://127.0.0.1:1",
+              wsFallbackUrl: `ws://127.0.0.1:${wsPort}/nats`,
+              wallPlugin: "wall-host",
+              wallVersion: "1.0.0",
+            },
+            null,
+            2,
+          )}\n`,
+          { mode: 0o600 },
+        );
+
+        const captured: Array<{ ctx: string; msg: string }> = [];
+        const handle = await bootRunnerDaemon({
+          configDir: cfgWs,
+          wall: createHostTestWallPlugin(),
+          devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1] } }),
+          heartbeatIntervalMs: 60_000,
+          onError: (err, ctx) => {
+            captured.push({ ctx, msg: err instanceof Error ? err.message : String(err) });
+          },
+        });
+        try {
+          await waitFor(
+            () =>
+              captured.some((e) => e.ctx === "cancel") &&
+              captured.some((e) => e.ctx === "pull_loop"),
+          );
+          assert.ok(captured.some((e) => e.ctx === "cancel"));
+          assert.ok(captured.some((e) => e.ctx === "pull_loop"));
+        } finally {
+          await handle.stop();
+        }
+      } finally {
+        if (prevPreferWs === undefined) delete process.env.THERMITE_NATS_PREFER_WS;
+        else process.env.THERMITE_NATS_PREFER_WS = prevPreferWs;
+        await new Promise<void>((r) => wss.close(() => r()));
+      }
+
+      // 2. Default stderr logger writes "[thermite-runner] <ctx>: <message>\n" and rate-limits repeats.
+      const cfgStderr = join(dir, "cfg-stderr");
+      await seedRunnerConfig(cfgStderr, { machineId: "m_diag_stderr" });
+      let pullAttempts = 0;
+      let hbAttempts = 0;
+      const stderrLines: string[] = [];
+      const origWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+        const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        if (text.startsWith("[thermite-runner]")) {
+          stderrLines.push(text);
+          return true;
+        }
+        return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof process.stderr.write;
+
+      try {
+        const handle = await bootRunnerDaemon({
+          configDir: cfgStderr,
+          wall: createHostTestWallPlugin(),
+          devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1] } }),
+          heartbeatIntervalMs: 30,
+          bus: {
+            transport: "memory",
+            async pullJob() {
+              pullAttempts += 1;
+              await new Promise((r) => setTimeout(r, 10));
+              throw new Error("jetstream consumer offline");
+            },
+            publishJobResult: async () => {},
+            publishLive: async () => {},
+            async publishHeartbeat() {
+              hbAttempts += 1;
+              if (hbAttempts > 1) throw new Error("heartbeat publish failed");
+            },
+            subscribeCancel: async () => ({ unsubscribe() {} }),
+            close: async () => {},
+          },
+        });
+        try {
+          await waitFor(() => pullAttempts >= 5 && hbAttempts >= 3);
+        } finally {
+          await handle.stop();
+        }
+      } finally {
+        process.stderr.write = origWrite;
+      }
+
+      const pullLines = stderrLines.filter((l) =>
+        l.includes("[thermite-runner] pull_loop: jetstream consumer offline\n"),
+      );
+      const hbLines = stderrLines.filter((l) =>
+        l.includes("[thermite-runner] hb: heartbeat publish failed\n"),
+      );
+      assert.equal(
+        pullLines.length,
+        1,
+        `expected rate-limited pull_loop line, got: ${stderrLines}`,
+      );
+      assert.equal(hbLines.length, 1, `expected rate-limited hb line, got: ${stderrLines}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

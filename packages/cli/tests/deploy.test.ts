@@ -2796,13 +2796,25 @@ JSON
 fi
 if [[ "\${1:-}" == "mint-local-token" ]]; then
   if [[ "\${FAKE_FAIL_MINT:-0}" == "1" ]]; then
+    printf 'control container not ready for token mint\\n' >&2
     exit 1
   fi
   printf 'thm_join_auto_minted_123456\\n'
   exit 0
 fi
 if [[ "\${1:-}" == "join" ]]; then
+  if [[ "\${FAKE_FAIL_JOIN:-0}" == "1" ]]; then
+    mkdir -p "${dataDir}/runner"
+    printf 'SU_PARTIAL_SEED\\n' > "${dataDir}/runner/runner.nk"
+    printf 'join error: preflight rejected token thm_join_auto_minted_123456\\n' >&2
+    exit 1
+  fi
+  if [[ -e "${dataDir}/runner/runner.nk" ]]; then
+    printf 'stale runner.nk should have been cleared before join\\n' >&2
+    exit 1
+  fi
   mkdir -p "${dataDir}/runner"
+  printf 'SU_FRESH_SEED\\n' > "${dataDir}/runner/runner.nk"
   printf '{"machineId":"m_auto_1"}\\n' > "${dataDir}/runner/runner.json"
   exit 0
 fi
@@ -2818,6 +2830,12 @@ exit 0
     `#!/usr/bin/env bash
 printf 'systemctl %s\\n' "$*" >> "${actionLog}"
 if [[ "\${1:-}" == "is-active" ]]; then
+  if [[ "$*" == *"thermite-runner.service"* ]]; then
+    if [[ "\${FAKE_RUNNER_ACTIVE:-1}" == "1" ]]; then
+      exit 0
+    fi
+    exit 3
+  fi
   exit 1
 fi
 exit 0
@@ -2825,6 +2843,18 @@ exit 0
     "utf8",
   );
   await chmod(fakeSystemctl, 0o755);
+
+  const fakeJournalctl = join(fakeBinDir, "journalctl");
+  await writeFile(
+    fakeJournalctl,
+    `#!/usr/bin/env bash
+printf 'journalctl %s\\n' "$*" >> "${actionLog}"
+printf 'fake-runner-journal-line: runner crashed on startup\\n'
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeJournalctl, 0o755);
 
   const fakeCurl = join(fakeBinDir, "curl");
   await writeFile(fakeCurl, "#!/usr/bin/env bash\nexit 0\n", "utf8");
@@ -2836,6 +2866,7 @@ exit 0
     THERMITE_DATA: dataDir,
     THERMITE_BIN_LINK: fakeThermite,
     THERMITE_PORT: "8812",
+    THERMITE_RUNNER_VERIFY_INTERVAL: "0.01",
   };
   delete envBase.THERMITE_LOCAL_JOIN_TOKEN;
   delete envBase.THERMITE_LOCAL_WALL;
@@ -2863,7 +2894,8 @@ exit 0
       ["cpu-0"],
     );
 
-    // 2. start_and_verify with NO_RUNNER=0 and no runner.json auto-mints token, joins unconstrained, and enables/starts service.
+    // 2. start_and_verify with NO_RUNNER=0 and stale runner.nk (no runner.json) clears stale key, auto-mints token, joins unconstrained, and verifies active service.
+    await writeFile(join(dataDir, "runner", "runner.nk"), "STALE_KEY\n", { mode: 0o400 });
     await writeFile(actionLog, "", "utf8");
     const autoRes = await runCmd(
       "bash",
@@ -2890,8 +2922,9 @@ exit 0
       "setup.sh auto-enrollment must be unconstrained by default",
     );
     assert.ok(autoLines.includes("systemctl enable --now thermite-runner.service"));
+    assert.ok(autoLines.includes("systemctl is-active --quiet thermite-runner.service"));
 
-    // 3. Re-running start_and_verify when runner.json already exists restarts thermite-runner.service without minting/joining again.
+    // 3. Re-running start_and_verify when runner.json already exists restarts thermite-runner.service and verifies active without minting/joining again.
     await writeFile(actionLog, "", "utf8");
     const existingRes = await runCmd(
       "bash",
@@ -2899,17 +2932,41 @@ exit 0
       { env: envBase },
     );
     assert.equal(existingRes.status, 0, existingRes.stderr);
+    assert.ok(existingRes.stdout.includes("local host runner started (thermite-runner.service)"));
     const existingLines = (await readFile(actionLog, "utf8")).trim().split("\n");
     assert.ok(existingLines.includes("systemctl enable thermite-runner.service"));
     assert.ok(existingLines.includes("systemctl restart thermite-runner.service"));
+    assert.ok(existingLines.includes("systemctl is-active --quiet thermite-runner.service"));
     assert.equal(existingLines.includes("thermite mint-local-token"), false);
     assert.equal(
       existingLines.some((l) => l.startsWith("thermite join ")),
       false,
     );
 
-    // 4. Non-fatal fallback when mint-local-token fails logs a clear warning instead of failing setup.sh.
+    // 3b. When thermite-runner.service fails to stay active after restart, polls 5 times, warns, and prints journalctl tail.
+    await writeFile(actionLog, "", "utf8");
+    const inactiveRestartRes = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: { ...envBase, FAKE_RUNNER_ACTIVE: "0" } },
+    );
+    assert.equal(inactiveRestartRes.status, 0, inactiveRestartRes.stderr);
+    assert.match(inactiveRestartRes.stdout, /\[warn\].*failed to stay active/);
+    assert.ok(inactiveRestartRes.stderr.includes("fake-runner-journal-line"));
+    const inactiveRestartLines = (await readFile(actionLog, "utf8")).trim().split("\n");
+    assert.equal(
+      inactiveRestartLines.filter(
+        (l) => l === "systemctl is-active --quiet thermite-runner.service",
+      ).length,
+      5,
+    );
+    assert.ok(
+      inactiveRestartLines.includes("journalctl -u thermite-runner.service -n 20 --no-pager"),
+    );
+
+    // 4. Non-fatal fallback when mint-local-token fails logs a clear warning + stderr detail instead of failing setup.sh.
     await rm(join(dataDir, "runner", "runner.json"), { force: true });
+    await rm(join(dataDir, "runner", "runner.nk"), { force: true });
     await writeFile(actionLog, "", "utf8");
     const fallbackRes = await runCmd(
       "bash",
@@ -2918,6 +2975,48 @@ exit 0
     );
     assert.equal(fallbackRes.status, 0, fallbackRes.stderr);
     assert.match(fallbackRes.stdout, /\[warn\].*Setup or Compute/);
+    assert.ok(fallbackRes.stderr.includes("control container not ready for token mint"));
+
+    // 5. Failed thermite join logs warning + captured stderr with join token redacted and cleans partial runner.nk.
+    await writeFile(actionLog, "", "utf8");
+    const failJoinRes = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: { ...envBase, FAKE_FAIL_JOIN: "1" } },
+    );
+    assert.equal(failJoinRes.status, 0, failJoinRes.stderr);
+    assert.match(failJoinRes.stdout, /\[warn\].*auto-enrollment failed/);
+    assert.ok(failJoinRes.stderr.includes("join error: preflight rejected token [redacted]"));
+    assert.equal(
+      failJoinRes.stderr.includes("thm_join_auto_minted_123456"),
+      false,
+      "join token must be redacted from failure output",
+    );
+    assert.equal(
+      existsSync(join(dataDir, "runner", "runner.nk")),
+      false,
+      "partial runner.nk must be cleaned up when join fails without writing runner.json",
+    );
+
+    // 6. Fresh enrollment where thermite-runner.service fails to stay active prints journalctl -n 20 warning.
+    await writeFile(actionLog, "", "utf8");
+    const inactiveEnrollRes = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: { ...envBase, FAKE_RUNNER_ACTIVE: "0" } },
+    );
+    assert.equal(inactiveEnrollRes.status, 0, inactiveEnrollRes.stderr);
+    assert.match(inactiveEnrollRes.stdout, /\[warn\].*failed to stay active/);
+    assert.ok(inactiveEnrollRes.stderr.includes("fake-runner-journal-line"));
+    const inactiveEnrollLines = (await readFile(actionLog, "utf8")).trim().split("\n");
+    assert.equal(
+      inactiveEnrollLines.filter((l) => l === "systemctl is-active --quiet thermite-runner.service")
+        .length,
+      5,
+    );
+    assert.ok(
+      inactiveEnrollLines.includes("journalctl -u thermite-runner.service -n 20 --no-pager"),
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

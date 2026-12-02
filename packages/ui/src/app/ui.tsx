@@ -190,6 +190,7 @@ export function RunList({
     <M.Things>
       {runs.map((r) => {
         const isBlocked = Boolean(blockedRunIds?.has(r.runId));
+        const alloc = Api.formatResourceAllocation(r.resources);
         return (
           <M.Thing
             key={r.runId}
@@ -198,7 +199,7 @@ export function RunList({
                 {r.runId}
               </a>
             }
-            sub={`${r.mode} · ${r.campaignId}`}
+            sub={alloc ? `${r.mode} · ${r.campaignId} · ${alloc}` : `${r.mode} · ${r.campaignId}`}
             end={
               isBlocked ? (
                 <M.Dot tone="needs" label="Blocked" />

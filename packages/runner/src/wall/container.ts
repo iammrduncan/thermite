@@ -36,7 +36,15 @@ const inside = (r: string, p: string) => {
 export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<B1>): string[] {
   const a = ["run", "--rm", "--name", o.containerName, "--network=none", "--read-only"];
   a.push("--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit");
-  a.push(String(s.limits.maxProcs ?? 256), "--memory", `${s.limits.memoryMb}m`, "-w", "/workspace");
+  a.push(String(s.limits.maxProcs ?? 256), "--memory", `${s.limits.memoryMb}m`);
+  if (
+    typeof s.limits.cpuCores === "number" &&
+    Number.isFinite(s.limits.cpuCores) &&
+    s.limits.cpuCores > 0
+  ) {
+    a.push("--cpus", String(s.limits.cpuCores));
+  }
+  a.push("-w", "/workspace");
   a.push("--tmpfs=/tmp:rw,noexec,nosuid,size=64m", "-v", `${s.workspaceDir}:/workspace:rw`);
   for (const ro of s.readOnlyMounts ?? []) a.push("-v", `${ro}:${ro}:ro`);
   for (const [k, v] of Object.entries(o.env ?? {})) a.push("-e", `${k}=${v}`);

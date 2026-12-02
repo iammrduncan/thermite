@@ -13,6 +13,43 @@ const RUN_TABS = [
 
 type RunTab = (typeof RUN_TABS)[number]["id"];
 
+function readRunResources(run: Api.RunDetail): Api.ResourceAllocation | null {
+  const raw =
+    run.config &&
+    typeof run.config === "object" &&
+    "resources" in run.config &&
+    run.config.resources &&
+    typeof run.config.resources === "object"
+      ? (run.config.resources as Record<string, unknown>)
+      : run.resources && typeof run.resources === "object"
+        ? (run.resources as Record<string, unknown>)
+        : null;
+  if (!raw) return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const cpuCores = num(raw.cpuCores);
+  const memoryMb = num(raw.memoryMb);
+  const gpuCount = num(raw.gpuCount);
+  const gpuMemoryMb = num(raw.gpuMemoryMb);
+  const machineId = str(raw.machineId);
+  if (
+    cpuCores === undefined &&
+    memoryMb === undefined &&
+    gpuCount === undefined &&
+    gpuMemoryMb === undefined &&
+    machineId === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(cpuCores !== undefined ? { cpuCores } : {}),
+    ...(memoryMb !== undefined ? { memoryMb } : {}),
+    ...(gpuCount !== undefined ? { gpuCount } : {}),
+    ...(gpuMemoryMb !== undefined ? { gpuMemoryMb } : {}),
+    ...(machineId !== undefined ? { machineId } : {}),
+  };
+}
+
 function SummaryTab({
   run,
   attempts,
@@ -29,6 +66,9 @@ function SummaryTab({
   ) : (
     "None yet"
   );
+  const resources = readRunResources(run);
+  const allocated = Api.formatResourceAllocation(resources);
+  const targetMachineId = resources?.machineId ?? "";
   return (
     <>
       <M.Stats>
@@ -48,6 +88,22 @@ function SummaryTab({
             { label: "Campaign ID", value: <M.CopyId id={run.campaignId} label="campaign ID" /> },
             { label: "Live stream", value: run.live ? "Enabled" : "Disabled" },
             { label: "Champion", value: champ },
+            {
+              label: "Allocated compute",
+              value: allocated ? (
+                <span className="font-mono text-xs tabular-nums">{allocated}</span>
+              ) : (
+                "Auto (host proportional)"
+              ),
+            },
+            ...(targetMachineId
+              ? [
+                  {
+                    label: "Target machine",
+                    value: <M.CopyId id={targetMachineId} label="target machine ID" />,
+                  },
+                ]
+              : []),
           ]}
         />
         <M.Fold title="Run configuration">

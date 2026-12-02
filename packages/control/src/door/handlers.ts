@@ -15,6 +15,7 @@ import {
 } from "../campaigns/index.ts";
 import { createKnowledgeStore, type KbCollection } from "../kb/index.ts";
 import type { ControlRecord } from "../record/index.ts";
+import { formatMachineResourcesSummary } from "../resources.ts";
 
 type S = string;
 type Row = Record<S, unknown>;
@@ -72,6 +73,75 @@ function assertNKey(pk: S): void {
     fail("VALIDATION_ERROR", "Invalid Ed25519 NKey public key.");
   }
 }
+function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ThermiteError("VALIDATION_ERROR", "resources must be an object.");
+  }
+  const src = raw as Record<S, unknown>;
+  const out: {
+    cpuCores?: number;
+    memoryMb?: number;
+    gpuCount?: number;
+    gpuMemoryMb?: number;
+    machineId?: S;
+  } = {};
+  if (src.cpuCores !== undefined) {
+    if (
+      typeof src.cpuCores !== "number" ||
+      !Number.isFinite(src.cpuCores) ||
+      src.cpuCores <= 0 ||
+      src.cpuCores > 1024
+    ) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        "resources.cpuCores must be a positive number (<= 1024).",
+      );
+    }
+    out.cpuCores = src.cpuCores;
+  }
+  if (src.memoryMb !== undefined) {
+    if (typeof src.memoryMb !== "number" || !Number.isInteger(src.memoryMb) || src.memoryMb <= 0) {
+      throw new ThermiteError("VALIDATION_ERROR", "resources.memoryMb must be a positive integer.");
+    }
+    out.memoryMb = src.memoryMb;
+  }
+  if (src.gpuCount !== undefined) {
+    if (
+      typeof src.gpuCount !== "number" ||
+      !Number.isInteger(src.gpuCount) ||
+      src.gpuCount < 0 ||
+      src.gpuCount > 64
+    ) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        "resources.gpuCount must be a non-negative integer (<= 64).",
+      );
+    }
+    out.gpuCount = src.gpuCount;
+  }
+  if (src.gpuMemoryMb !== undefined) {
+    if (
+      typeof src.gpuMemoryMb !== "number" ||
+      !Number.isInteger(src.gpuMemoryMb) ||
+      src.gpuMemoryMb <= 0
+    ) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        "resources.gpuMemoryMb must be a positive integer.",
+      );
+    }
+    out.gpuMemoryMb = src.gpuMemoryMb;
+  }
+  if (src.machineId !== undefined) {
+    if (typeof src.machineId !== "string") {
+      throw new ThermiteError("VALIDATION_ERROR", "resources.machineId must be a string.");
+    }
+    const trimmed = src.machineId.trim();
+    if (trimmed) out.machineId = trimmed;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const { record, sql: q, bus, pluginHost, natsUrl } = deps;
   const st = () => record.getState();
@@ -107,6 +177,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       status,
       live: r.config.live,
       createdAt: runAt.get(runId) ?? iso(0),
+      ...(r.config.resources ? { resources: { ...r.config.resources } } : {}),
     };
   };
   const reqRun = (id: S) => must(st().runs[id], `Run "${id}" not found.`);
@@ -158,7 +229,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...p.errors,
         ...(p.valid && !matched.length ? [`No online machines match device "${dev}".`] : []),
       ];
-      const planSummary = `${p.mode} on ${dev} (${matchedMachines.length} machines; limits: ${lim.memoryMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
+      const hwSummary = formatMachineResourcesSummary(matched);
+      const effectiveMemMb = p.manifest?.resources?.memoryMb ?? lim.memoryMb;
+      const hwPart = hwSummary ? `; ${hwSummary}` : "";
+      const planSummary = `${p.mode} on ${dev} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
       return { valid: p.valid, mode: p.mode, matchedMachines, planSummary, warnings };
     },
     "campaigns.create": async ({ name, yaml, repoUrl }, { nowMs }) => {
@@ -176,18 +250,36 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const r = reqRun(runId);
       return { ...toRun(r), config: { ...r.config }, championAttemptId: r.championAttemptId };
     },
-    "runs.start": async ({ campaignId, live, configOverrides }, { nowMs }) => {
+    "runs.start": async ({ campaignId, live, resources, configOverrides }, { nowMs }) => {
       const [cmp] =
         await q`SELECT mode,yaml FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
       const row = must(cmp, `Campaign "${campaignId}" not found.`);
       const mode = row.mode as M.RunMode;
       const parsed = parseCampaignYaml(str(row.yaml ?? ""));
       const ov = configOverrides as Partial<M.RunConfig> | undefined;
-      const patch: Partial<M.RunConfig> | undefined =
-        live !== undefined || ov ? { ...(live !== undefined ? { live } : {}), ...ov } : undefined;
+      const ovRes = sanitizeResources(ov?.resources);
+      const topRes = sanitizeResources(resources);
+      const mergedRes =
+        ovRes || topRes ? ({ ...ovRes, ...topRes } as M.ResourceAllocation) : undefined;
+      const { resources: _dropRes, ...ovRest } = ov ?? {};
+      const hasPatch =
+        live !== undefined || Object.keys(ovRest).length > 0 || mergedRes !== undefined;
+      const patch: Partial<M.RunConfig> | undefined = hasPatch
+        ? {
+            ...(live !== undefined ? { live } : {}),
+            ...ovRest,
+            ...(mergedRes ? { resources: mergedRes } : {}),
+          }
+        : undefined;
       const cfg = parsed.manifest
         ? manifestToRunConfig(parsed.manifest, patch)
-        : { mode, live: live ?? false, gitPolicy: { onChampion: "none" as const }, ...ov };
+        : {
+            mode,
+            live: live ?? false,
+            gitPolicy: { onChampion: "none" as const },
+            ...ovRest,
+            ...(mergedRes ? { resources: mergedRes } : {}),
+          };
       const runId = rnd("run");
       runAt.set(runId, iso(nowMs));
       await disp({ type: "run.created", runId, campaignId, mode: cfg.mode, config: cfg });
@@ -253,8 +345,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const machineId = rnd("m");
       await A.consumeJoinToken(q, i.token, machineId, nowMs);
       await q`INSERT INTO thermite_machines (machine_id,name,public_key,status,wall_plugin,wall_version,wall_passed,devices) VALUES (${machineId},${i.name},${i.publicKey},'online',${i.wallPlugin},${i.wallVersion},FALSE,${JSON.stringify(i.devices)}::jsonb)`;
-      await bus?.ensureRunnerConsumer(machineId);
-      await syncRunners();
+      try {
+        await bus?.ensureRunnerConsumer(machineId);
+        await syncRunners();
+      } catch (err) {
+        await q`DELETE FROM thermite_machines WHERE machine_id=${machineId}`.catch(() => {});
+        throw err;
+      }
       const { devices, wallPlugin, wallVersion } = i;
       await disp({ type: "machine.enrolled", machineId, devices, wallPlugin, wallVersion });
       return { machineId, natsUrl, status: "online" };

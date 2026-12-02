@@ -1061,6 +1061,26 @@ build_local_image_if_needed() {
   fi
 }
 
+warn_runner_journal() {
+  if command -v journalctl >/dev/null 2>&1; then
+    printf '\nRecent thermite-runner.service journal:\n' >&2
+    journalctl -u thermite-runner.service -n 20 --no-pager >&2 || true
+  fi
+}
+
+wait_runner_service_active() {
+  local tries="${THERMITE_RUNNER_VERIFY_SECS:-5}"
+  local interval="${THERMITE_RUNNER_VERIFY_INTERVAL:-1}"
+  local i
+  for i in $(seq 1 "$tries"); do
+    sleep "$interval"
+    if systemctl is-active --quiet thermite-runner.service; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 start_and_verify() {
   local was_active=0
   if systemctl is-active --quiet thermite.service; then
@@ -1114,36 +1134,56 @@ start_and_verify() {
     # and allows thermite-control.service to restart it under ProtectSystem=strict without calling enable).
     systemctl enable thermite-runner.service >/dev/null 2>&1 || true
     if [[ -f "${THERMITE_DATA}/runner/runner.json" ]]; then
-      if systemctl restart thermite-runner.service; then
+      if systemctl restart thermite-runner.service && wait_runner_service_active; then
         log_ok "local host runner started (thermite-runner.service)"
       else
-        log_warn "failed to restart thermite-runner.service (check 'journalctl -u thermite-runner.service')"
+        log_warn "thermite-runner.service failed to stay active (check 'journalctl -u thermite-runner.service')"
+        warn_runner_journal
       fi
     else
+      if [[ -e "${THERMITE_DATA}/runner/runner.nk" && ! -L "${THERMITE_DATA}/runner/runner.nk" ]]; then
+        rm -f -- "${THERMITE_DATA}/runner/runner.nk"
+      fi
       local local_token="${THERMITE_LOCAL_JOIN_TOKEN:-}"
+      local mint_err=""
       if [[ -z "$local_token" ]]; then
-        local_token="$("$THERMITE_BIN_LINK" mint-local-token 2>/dev/null || true)"
+        local mint_err_file
+        mint_err_file="$(umask 077 && mktemp)"
+        local_token="$("$THERMITE_BIN_LINK" mint-local-token 2>"$mint_err_file" || true)"
+        mint_err="$(cat "$mint_err_file" 2>/dev/null || true)"
+        rm -f -- "$mint_err_file"
       fi
       local local_wall="${THERMITE_LOCAL_WALL:-host}"
       if [[ "$local_token" =~ ^thm_join_[A-Za-z0-9_-]{8,128}$ ]]; then
-        if "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" \
+        local join_out=""
+        if join_out="$("$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" \
           --token "$local_token" \
           --config-dir "${THERMITE_DATA}/runner" \
           --wall "$local_wall" \
-          --skip-service; then
+          --skip-service 2>&1)"; then
           if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
             chown -R thermite:thermite "${THERMITE_DATA}/runner"
           fi
-          if systemctl enable --now thermite-runner.service; then
+          if systemctl enable --now thermite-runner.service && wait_runner_service_active; then
             log_ok "local host runner enrolled and started (thermite-runner.service; all detected devices available)"
           else
-            log_warn "local host runner enrolled, but thermite-runner.service failed to start (you can retry from Setup or Compute)"
+            log_warn "local host runner enrolled, but thermite-runner.service failed to stay active (you can retry from Setup or Compute)"
+            warn_runner_journal
           fi
         else
+          if [[ ! -f "${THERMITE_DATA}/runner/runner.json" && -e "${THERMITE_DATA}/runner/runner.nk" && ! -L "${THERMITE_DATA}/runner/runner.nk" ]]; then
+            rm -f -- "${THERMITE_DATA}/runner/runner.nk"
+          fi
           log_warn "local host runner auto-enrollment failed; you can attach this machine from Setup or Compute"
+          if [[ -n "$join_out" ]]; then
+            printf '%s\n' "${join_out//"$local_token"/[redacted]}" >&2
+          fi
         fi
       else
         log_warn "could not mint local runner join token; you can attach this machine from Setup or Compute"
+        if [[ -n "$mint_err" ]]; then
+          printf '%s\n' "$mint_err" >&2
+        fi
       fi
     fi
   fi

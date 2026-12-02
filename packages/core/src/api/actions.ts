@@ -29,10 +29,34 @@ const NeedSt = e(["open", "resolved"]);
 const ItemKind = e(["note", "finding", "source", "transcript"]).default("note");
 const aBase = { attemptId: s, runId: s };
 const wall = { wallPlugin: id, wallVersion: id };
-const Run = o({ runId: s, campaignId: s, mode: Mode, status: RunSt, live: b, createdAt: s });
+const pNum = z.number().positive().optional();
+const pInt = z.number().int().positive().optional();
+const ResAlloc = o({
+  cpuCores: z.number().positive().max(1024).optional(),
+  memoryMb: pInt,
+  gpuCount: z.number().int().nonnegative().max(64).optional(),
+  gpuMemoryMb: pInt,
+  machineId: opt,
+});
+const Run = o({
+  runId: s,
+  campaignId: s,
+  mode: Mode,
+  status: RunSt,
+  live: b,
+  createdAt: s,
+  resources: ResAlloc.optional(),
+});
 const Att = o({ ...aBase, laneId: s, commitRef: s, summary: s, status: s, promoted: b });
 const Need = o({ needId: s, runId: s, kind: s, summary: s, status: NeedSt });
-const Dev = o({ id, kind: id, name: id, memoryBytes: uInt, capabilities: oss });
+const Dev = o({
+  id,
+  kind: id,
+  name: id,
+  cpuCores: pNum,
+  memoryBytes: uInt,
+  capabilities: oss,
+});
 const devs = arr(Dev);
 const mBase = { machineId: s, name: s, status: MachSt, ...wall, wallPassed: b, devices: devs };
 const Mach = o({ ...mBase, transport: s.max(64).optional() });
@@ -51,7 +75,12 @@ const cI = o({ name: id, yaml: id, repoUrl: opt });
 const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s });
 const rlI = o({ campaignId: opt, status: RunSt.optional(), limit: lim });
 const rO = Run.extend({ config: rec, championAttemptId: opt });
-const stI = o({ campaignId: id, live: ob, configOverrides: rec.optional() });
+const stI = o({
+  campaignId: id,
+  live: ob,
+  resources: ResAlloc.optional(),
+  configOverrides: rec.optional(),
+});
 const stO = o({ runId: s, campaignId: s, status: RunSt });
 const rWhy = o({ runId: id, reason: opt });
 const rSt = o({ runId: s, status: RunSt });

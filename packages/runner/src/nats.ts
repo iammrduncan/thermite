@@ -8,7 +8,14 @@ import type * as M from "@thermite/core/machine";
 import WsWebSocket from "ws";
 
 type R<T> = Readonly<T>;
-type Limits = R<{ memoryMb?: number; diskMb?: number; maxProcs?: number }>;
+type Limits = R<{
+  cpuCores?: number;
+  memoryMb?: number;
+  diskMb?: number;
+  maxProcs?: number;
+  gpuCount?: number;
+  gpuMemoryMb?: number;
+}>;
 export type RunnerTransport = "tls" | "wss" | "memory";
 type Unsub = (() => void | Promise<void>) | { unsubscribe(): void | Promise<void> };
 export type RunnerUnsubscribe = Unsub;
@@ -141,6 +148,22 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   const js = jetstream(nc);
   const subs = new Set<NC.Subscription>();
   let consumer: Consumer | null = null;
+  let closing = false;
+  if (opts.onError && typeof nc.status === "function") {
+    void (async () => {
+      try {
+        for await (const s of nc.status()) {
+          if (s.type === "error") {
+            opts.onError?.(s.error, "nats");
+          } else if (!closing && s.type === "disconnect") {
+            opts.onError?.(new Error(`disconnected from ${s.server}`), "nats");
+          }
+        }
+      } catch {
+        // connection closed
+      }
+    })();
+  }
   return {
     transport,
     async pullJob(timeoutMs = 1_000) {
@@ -186,6 +209,7 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
       };
     },
     async close() {
+      closing = true;
       for (const sub of subs) sub.unsubscribe();
       subs.clear();
       await nc.drain().finally(() => active?.close());

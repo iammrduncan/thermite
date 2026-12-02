@@ -219,6 +219,13 @@ const G_ACT = en(["push", "pr", "tag", "none"]).default("none");
 const GitS = o({ onChampion: G_ACT, branch: opt, base: opt });
 const L1 = { memoryMb: pos, timeoutMs: pos, maxTurns: pi, maxAttempts: pi };
 const LimS = o({ ...L1, maxDurationMs: pos, maxSpendUsd: pos });
+const ResS = o({
+  cpuCores: n.positive().max(1024).optional(),
+  memoryMb: pi,
+  gpuCount: n.int().nonnegative().max(64).optional(),
+  gpuMemoryMb: pi,
+  machineId: opt,
+});
 const S1 = { metric: ne.default("time_s"), direction: en(["min", "max"]).default("min") };
 const ScoreS = o({ ...S1, minEffect: nn.default(0.03), equivalenceBand: nn.optional() });
 const G1 = { id: ne, run: ne, metric: opt, op: en(["<", "<=", ">", ">=", "=="]).optional() };
@@ -228,7 +235,12 @@ const DEF_SC = { metric: "time_s", direction: "min" as const, minEffect: 0.03 };
 const MODE = en(["hill_climb", "goal", "research"]).default("hill_climb");
 const M1 = { name: ne, mode: MODE, repo: opt, kit: opt, device: ne.default("cpu") };
 const M2 = { editable_paths: arr(ne).default(["**"]), live: b.default(false) };
-const M3 = { git: GitS.default({ onChampion: "none" }), limits: LimS.optional(), build: opt };
+const M3 = {
+  git: GitS.default({ onChampion: "none" }),
+  limits: LimS.optional(),
+  resources: ResS.optional(),
+  build: opt,
+};
 const M4 = { run: opt, check: opt, cases: z.record(ne, CaseS).optional() };
 const M5 = { score: ScoreS.default(DEF_SC), goals: arr(GoalS).optional() };
 const M6 = { reviewPanel: b.optional(), topic: opt, questions: arr(ne).optional() };
@@ -247,6 +259,15 @@ const normManifest = (i: unknown) => {
   if (isObj(o1.git)) o1.git = al(o1.git, "onChampion:on_champion");
   if (isObj(o1.score))
     o1.score = al(o1.score, "minEffect:min_effect", "equivalenceBand:equivalence_band");
+  if (isObj(o1.resources))
+    o1.resources = al(
+      o1.resources,
+      "cpuCores:cpu_cores",
+      "memoryMb:memory_mb",
+      "gpuCount:gpu_count",
+      "gpuMemoryMb:gpu_memory_mb",
+      "machineId:machine_id",
+    );
   return o1;
 };
 
@@ -372,16 +393,39 @@ export async function createJudgeSnapshot(
   const cleanup = () => unlock(dir).then(() => fs.rm(dir, { recursive: true, force: true }));
   return { snapshotId, digest, dir, manifest, hiddenCases, visibleCases, cleanup };
 }
+function cleanResources(r: RunConfig["resources"] | undefined): RunConfig["resources"] {
+  if (!r) return undefined;
+  const entries = Object.entries(r).filter(([, v]) => v !== undefined);
+  return entries.length ? (Object.fromEntries(entries) as RunConfig["resources"]) : undefined;
+}
 export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>): RunConfig {
   const lim = m.limits;
   const ks = ["maxTurns", "maxAttempts", "maxDurationMs", "maxSpendUsd"] as const;
   const rc = Object.fromEntries(ks.flatMap((k) => (lim?.[k] !== undefined ? [[k, lim[k]]] : [])));
   const to = lim?.timeoutMs !== undefined ? { defaultJobTimeoutMs: lim.timeoutMs } : {};
   const bc = Object.keys(rc).length ? { caps: rc } : {};
-  const base: RunConfig = { mode: m.mode, live: m.live, gitPolicy: { ...m.git }, ...to, ...bc };
+  const baseRes = cleanResources(m.resources);
+  const br = baseRes ? { resources: baseRes } : {};
+  const base: RunConfig = {
+    mode: m.mode,
+    live: m.live,
+    gitPolicy: { ...m.git },
+    ...to,
+    ...bc,
+    ...br,
+  };
   if (!ov) return base;
   const pairs = Object.entries(ov).filter(([, v]) => v !== undefined);
   const cl = Object.fromEntries(pairs) as Partial<RunConfig>;
+  const { resources: clResRaw, ...clRest } = cl;
   const caps = cl.caps || base.caps ? { caps: { ...base.caps, ...cl.caps } } : {};
-  return { ...base, ...cl, gitPolicy: cl.gitPolicy ?? base.gitPolicy, ...caps };
+  const ovRes = cleanResources(clResRaw);
+  const mergedRes = baseRes || ovRes ? { ...baseRes, ...ovRes } : undefined;
+  return {
+    ...base,
+    ...clRest,
+    gitPolicy: cl.gitPolicy ?? base.gitPolicy,
+    ...caps,
+    ...(mergedRes ? { resources: mergedRes } : {}),
+  };
 }

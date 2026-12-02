@@ -22,12 +22,21 @@ import { type NatsUsersConfigOptions, renderNatsUsersConfig } from "./nats-confi
 
 type R<T> = Readonly<T>;
 type Handler<T> = (msg: T) => void | Promise<void>;
+export type JobDispatchLimits = R<{
+  cpuCores?: number;
+  memoryMb?: number;
+  diskMb?: number;
+  maxProcs?: number;
+  gpuCount?: number;
+  gpuMemoryMb?: number;
+}>;
 export type JobDispatchPayload = JobSpec &
   R<{
     repoUrl?: string;
     jobToken?: string;
     command?: readonly string[];
     env?: R<Record<string, string>>;
+    limits?: JobDispatchLimits;
   }>;
 export type JobResultMessage = R<{
   jobId: string;
@@ -268,10 +277,37 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
     async reloadServer() {
       if (!opts.systemSeed)
         throw new ThermiteError("INTERNAL", "NATS systemSeed required for reload");
-      sysNc ??= await connect(buildConnOpts(opts, opts.systemSeed));
-      await sysNc.request("$SYS.REQ.SERVER.PING.RELOAD", undefined, {
+      if (!sysNc || sysNc.isClosed()) {
+        sysNc = await connect(buildConnOpts(opts, opts.systemSeed));
+      }
+      const serverId = sysNc.info?.server_id?.trim();
+      const subj = serverId ? `$SYS.REQ.SERVER.${serverId}.RELOAD` : "$SYS.REQ.SERVER.PING.RELOAD";
+      const reply = await sysNc.request(subj, undefined, {
         timeout: opts.timeoutMs ?? 5_000,
       });
+      if (reply.data.byteLength > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(dec.decode(reply.data));
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed === "object" && "error" in parsed && parsed.error) {
+          const errVal = (parsed as { error: unknown }).error;
+          let desc: string;
+          if (typeof errVal === "string") {
+            desc = errVal;
+          } else if (typeof errVal === "object" && errVal !== null) {
+            const rec = errVal as Record<string, unknown>;
+            if (typeof rec.description === "string" && rec.description) desc = rec.description;
+            else if (typeof rec.message === "string" && rec.message) desc = rec.message;
+            else desc = JSON.stringify(errVal);
+          } else {
+            desc = String(errVal);
+          }
+          throw new ThermiteError("INTERNAL", `NATS server reload failed: ${desc}`);
+        }
+      }
     },
     async syncUsersConfig(syncOpts) {
       await writeNatsConfigAtomic(

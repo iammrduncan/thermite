@@ -2,9 +2,9 @@ import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
 import type { OutputOf } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
-import type { DeviceInfo } from "@thermite/core/machine";
+import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
 
-export type { DeviceInfo };
+export type { DeviceInfo, ResourceAllocation };
 
 type S = string;
 type B = boolean;
@@ -252,3 +252,115 @@ export const formatBytes = (b?: number): S =>
     : b >= 1024 ** 3
       ? `${(b / 1024 ** 3).toFixed(1)} GiB`
       : `${Math.round(b / 1024 ** 2)} MiB`;
+
+export const formatMemoryMb = (mb?: number): S => {
+  if (!mb || !Number.isFinite(mb) || mb <= 0) return "";
+  if (mb >= 1024) {
+    const gib = mb / 1024;
+    const rounded = Math.round(gib);
+    return Math.abs(gib - rounded) < 0.05 ? `${rounded} GiB` : `${gib.toFixed(1)} GiB`;
+  }
+  return `${Math.round(mb)} MiB`;
+};
+
+export type GpuDeviceSummary = Readonly<{
+  id: S;
+  kind: S;
+  name: S;
+  memoryBytes: number;
+}>;
+
+export type MachineResourceSummary = Readonly<{
+  cpuCores: number;
+  ramBytes: number;
+  gpus: readonly GpuDeviceSummary[];
+  totalGpuVramBytes: number;
+}>;
+
+const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
+
+function extractCpuCores(device: DeviceInfo): number {
+  if (
+    typeof device.cpuCores === "number" &&
+    Number.isFinite(device.cpuCores) &&
+    device.cpuCores > 0
+  ) {
+    return Math.round(device.cpuCores);
+  }
+  const match = CPU_CORES_RE.exec(device.name);
+  if (!match?.[1]) return 0;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export function summarizeMachineResources(devices: readonly DeviceInfo[]): MachineResourceSummary {
+  let cpuCores = 0;
+  let ramBytes = 0;
+  const gpus: GpuDeviceSummary[] = [];
+  let totalGpuVramBytes = 0;
+
+  for (const d of devices) {
+    const isGpu = d.kind !== "cpu" || Boolean(d.capabilities?.includes("gpu"));
+    if (isGpu) {
+      const memoryBytes =
+        typeof d.memoryBytes === "number" && Number.isFinite(d.memoryBytes) && d.memoryBytes > 0
+          ? d.memoryBytes
+          : 0;
+      gpus.push({ id: d.id, kind: d.kind, name: d.name, memoryBytes });
+      totalGpuVramBytes += memoryBytes;
+    } else {
+      cpuCores += extractCpuCores(d);
+      const memoryBytes =
+        typeof d.memoryBytes === "number" && Number.isFinite(d.memoryBytes) && d.memoryBytes > 0
+          ? d.memoryBytes
+          : 0;
+      if (memoryBytes > ramBytes) ramBytes = memoryBytes;
+    }
+  }
+
+  return { cpuCores, ramBytes, gpus, totalGpuVramBytes };
+}
+
+export function formatMachineResources(summary: MachineResourceSummary): S {
+  const parts: S[] = [];
+  if (summary.cpuCores > 0) {
+    parts.push(`${summary.cpuCores} ${summary.cpuCores === 1 ? "CPU core" : "CPU cores"}`);
+  }
+  if (summary.ramBytes > 0) {
+    parts.push(`${formatBytes(summary.ramBytes)} RAM`);
+  }
+  if (summary.gpus.length > 0) {
+    const gpuLabel = `${summary.gpus.length} ${summary.gpus.length === 1 ? "GPU" : "GPUs"}`;
+    const vram =
+      summary.totalGpuVramBytes > 0 ? formatMemoryMb(summary.totalGpuVramBytes / 1024 ** 2) : "";
+    parts.push(vram ? `${gpuLabel} (${vram} VRAM)` : gpuLabel);
+  }
+  return parts.join(" · ");
+}
+
+export function formatResourceAllocation(res?: ResourceAllocation | null): S {
+  if (!res) return "";
+  const parts: S[] = [];
+  if (typeof res.cpuCores === "number" && Number.isFinite(res.cpuCores) && res.cpuCores > 0) {
+    const cores = Number.isInteger(res.cpuCores) ? res.cpuCores : Number(res.cpuCores.toFixed(1));
+    parts.push(`${cores} ${cores === 1 ? "CPU core" : "CPU cores"}`);
+  }
+  if (typeof res.memoryMb === "number" && Number.isFinite(res.memoryMb) && res.memoryMb > 0) {
+    parts.push(`${formatMemoryMb(res.memoryMb)} RAM`);
+  }
+  if (typeof res.gpuCount === "number" && Number.isFinite(res.gpuCount) && res.gpuCount > 0) {
+    const gpuLabel = `${res.gpuCount} ${res.gpuCount === 1 ? "GPU" : "GPUs"}`;
+    const vram =
+      typeof res.gpuMemoryMb === "number" && Number.isFinite(res.gpuMemoryMb) && res.gpuMemoryMb > 0
+        ? formatMemoryMb(res.gpuMemoryMb)
+        : "";
+    parts.push(vram ? `${gpuLabel} (${vram} VRAM)` : gpuLabel);
+  } else if (
+    typeof res.gpuMemoryMb === "number" &&
+    Number.isFinite(res.gpuMemoryMb) &&
+    res.gpuMemoryMb > 0
+  ) {
+    parts.push(`${formatMemoryMb(res.gpuMemoryMb)} VRAM`);
+  }
+  return parts.join(" · ");
+}

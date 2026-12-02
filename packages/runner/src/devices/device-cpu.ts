@@ -91,9 +91,12 @@ export function createCpuDevicePlugin(opts?: CpuDeviceOptions): DevicePluginWith
     version: "1.0.0",
     async probe() {
       const c = os.cpus();
-      const name = `${c[0]?.model.trim() || "CPU"} (${Math.max(1, c.length)} cores)`;
+      const cpuCores = Math.max(1, c.length);
+      const name = `${c[0]?.model.trim() || "CPU"} (${cpuCores} cores)`;
       const capabilities = ["cpu", os.arch()];
-      return [{ id: "cpu-0", kind: "cpu", name, memoryBytes: os.totalmem(), capabilities }];
+      return [
+        { id: "cpu-0", kind: "cpu", name, cpuCores, memoryBytes: os.totalmem(), capabilities },
+      ];
     },
     allocate,
     checkDrained: async (ids) => drain(ids),

@@ -6,11 +6,11 @@ import test from "node:test";
 import { createUser } from "@nats-io/nkeys";
 import { CORE_ACTIONS, definePluginAction } from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
-import { isThermiteError } from "@thermite/core/errors";
+import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import { createPluginHost } from "@thermite/core/plugin";
 import { WebSocket } from "ws";
 import { z } from "zod";
-import { createControlServer } from "../src/index.ts";
+import { createControlServer, manifestToRunConfig, parseCampaignYaml } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -512,5 +512,260 @@ test("mcp: classifies unexpected DB failures as HTTP 500 / JSON-RPC -32603", asy
     assert.equal(body.error.code, -32603);
   } finally {
     await ctl.close();
+  }
+});
+
+test("machines.enroll cleans up thermite_machines row when syncUsersConfig/reloadServer fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-door-enroll-rb-"));
+  const sql = await createTestPgSql();
+  const baseBus = createTestBus();
+  let failReload = true;
+  const flakyBus: typeof baseBus = {
+    ...baseBus,
+    async reloadServer() {
+      if (failReload) {
+        throw new ThermiteError("INTERNAL", "NATS server reload failed: simulated error");
+      }
+      return baseBus.reloadServer();
+    },
+    async syncUsersConfig(opts) {
+      await baseBus.syncUsersConfig(opts);
+      if (failReload) {
+        throw new ThermiteError("INTERNAL", "NATS server reload failed: simulated error");
+      }
+    },
+  };
+  const ctl = await createControlServer({
+    sql,
+    bus: flakyBus,
+    port: 0,
+    noAuthLoopback: true,
+    natsUsersConfig: {
+      configPath: join(dir, "nats-users.conf"),
+      controlPubKey: createUser().getPublicKey(),
+      systemPubKey: createUser().getPublicKey(),
+    },
+  });
+  try {
+    const client = createThermiteClient({ baseUrl: ctl.url });
+    const runnerKey = createUser().getPublicKey();
+    const jt1 = await client.call("machines.token_create", {
+      label: "flaky-node",
+      ttlSeconds: 300,
+    });
+    const failedEnroll = await postJson(`${ctl.url}/v1/machines/enroll`, {
+      token: jt1.token,
+      publicKey: runnerKey,
+      name: "flaky-node",
+      wallPlugin: "wall-host",
+      wallVersion: "1.0.0",
+      devices: [{ id: "cpu-0", kind: "cpu", name: "CPU (8 cores)", cpuCores: 8 }],
+    });
+    assert.equal(failedEnroll.status, 500);
+
+    // Zero phantom zombie machine rows in Postgres or in-memory state!
+    const rows = await sql`SELECT machine_id FROM thermite_machines`;
+    assert.equal(rows.length, 0);
+    assert.equal((await client.call("machines.list", {})).machines.length, 0);
+    assert.equal(Object.keys(ctl.record.getState().machines).length, 0);
+
+    // Once NATS reload recovers, re-enrolling with the same publicKey succeeds cleanly!
+    failReload = false;
+    const jt2 = await client.call("machines.token_create", {
+      label: "flaky-node",
+      ttlSeconds: 300,
+    });
+    const okEnroll = await postJson(`${ctl.url}/v1/machines/enroll`, {
+      token: jt2.token,
+      publicKey: runnerKey,
+      name: "flaky-node",
+      wallPlugin: "wall-host",
+      wallVersion: "1.0.0",
+      devices: [{ id: "cpu-0", kind: "cpu", name: "CPU (8 cores)", cpuCores: 8 }],
+    });
+    assert.equal(okEnroll.status, 200);
+    assert.equal((await client.call("machines.list", {})).machines.length, 1);
+  } finally {
+    await ctl.close();
+    await baseBus.close();
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resources support: parseCampaignYaml (camelCase + snake_case), manifestToRunConfig, campaigns.dry_run, runs.start/get/list", async () => {
+  // 1. parseCampaignYaml parses camelCase & snake_case resources
+  const camelParsed = parseCampaignYaml(
+    `name: res-camel
+mode: hill_climb
+run: ./bench
+resources:
+  cpuCores: 4
+  memoryMb: 8192
+  gpuCount: 1
+  gpuMemoryMb: 12288
+  machineId: m_pinned_1
+`,
+    { strict: true },
+  );
+  assert.equal(camelParsed.valid, true);
+  assert.deepEqual(camelParsed.manifest?.resources, {
+    cpuCores: 4,
+    memoryMb: 8192,
+    gpuCount: 1,
+    gpuMemoryMb: 12288,
+    machineId: "m_pinned_1",
+  });
+
+  const snakeParsed = parseCampaignYaml(
+    `name: res-snake
+mode: hill_climb
+run: ./bench
+resources:
+  cpu_cores: 2.5
+  memory_mb: 4096
+  gpu_count: 2
+  gpu_memory_mb: 16384
+  machine_id: m_pinned_2
+`,
+    { strict: true },
+  );
+  assert.equal(snakeParsed.valid, true);
+  assert.deepEqual(snakeParsed.manifest?.resources, {
+    cpuCores: 2.5,
+    memoryMb: 4096,
+    gpuCount: 2,
+    gpuMemoryMb: 16384,
+    machineId: "m_pinned_2",
+  });
+
+  // manifestToRunConfig carries & merges resources cleanly
+  assert.ok(camelParsed.manifest);
+  const cfgBase = manifestToRunConfig(camelParsed.manifest);
+  assert.deepEqual(cfgBase.resources, {
+    cpuCores: 4,
+    memoryMb: 8192,
+    gpuCount: 1,
+    gpuMemoryMb: 12288,
+    machineId: "m_pinned_1",
+  });
+  const cfgMerged = manifestToRunConfig(camelParsed.manifest, {
+    resources: { cpuCores: 8, memoryMb: 16384 },
+  });
+  assert.deepEqual(cfgMerged.resources, {
+    cpuCores: 8,
+    memoryMb: 16384,
+    gpuCount: 1,
+    gpuMemoryMb: 12288,
+    machineId: "m_pinned_1",
+  });
+
+  // 2. Door round-trip: runs.start persists resources in runs.get + runs.list, omits when unset, and dry_run summarizes HW
+  const sql = await createTestPgSql();
+  const ctl = await createControlServer({ sql, port: 0, noAuthLoopback: true });
+  try {
+    const client = createThermiteClient({ baseUrl: ctl.url });
+
+    // Enroll a machine with CPU cores, RAM, and GPU VRAM for dry_run summary
+    const jt = await client.call("machines.token_create", { label: "hw-box", ttlSeconds: 300 });
+    const enr = await postJson(`${ctl.url}/v1/machines/enroll`, {
+      token: jt.token,
+      publicKey: createUser().getPublicKey(),
+      name: "hw-box",
+      wallPlugin: "wall-host",
+      wallVersion: "1.0.0",
+      devices: [
+        {
+          id: "cpu-0",
+          kind: "cpu",
+          name: "EPYC CPU (12 cores)",
+          cpuCores: 12,
+          memoryBytes: 32 * 1024 * 1024 * 1024,
+          capabilities: ["cpu"],
+        },
+        {
+          id: "cuda-0",
+          kind: "cuda",
+          name: "RTX GPU",
+          memoryBytes: 24 * 1024 * 1024 * 1024,
+          capabilities: ["cuda", "gpu"],
+        },
+      ],
+    });
+    assert.equal(enr.status, 200);
+
+    const dry = await client.call("campaigns.dry_run", {
+      yaml: "name: hw-demo\nmode: hill_climb\ndevice: cpu\nrun: ./bench\n",
+    });
+    assert.equal(dry.valid, true);
+    assert.ok(dry.planSummary.includes("hill_climb on cpu"));
+    assert.ok(dry.planSummary.includes("1 machines"));
+    assert.ok(dry.planSummary.includes("12 CPU cores"));
+    assert.ok(dry.planSummary.includes("32 GiB RAM"));
+    assert.ok(dry.planSummary.includes("1 GPU (24 GiB VRAM)"));
+    assert.ok(dry.planSummary.includes("limits:"));
+
+    // Campaign without manifest resources
+    const cmpPlain = await client.call("campaigns.create", {
+      name: "plain-cmp",
+      yaml: "name: plain-cmp\nmode: hill_climb\nrun: ./bench\n",
+    });
+
+    // Run without resources keeps exact previous keys on runs.list (no `resources` key)
+    const runNoRes = await client.call("runs.start", { campaignId: cmpPlain.campaignId });
+    const listAfterPlain = await client.call("runs.list", { campaignId: cmpPlain.campaignId });
+    const plainItem = listAfterPlain.runs.find((r) => r.runId === runNoRes.runId);
+    assert.ok(plainItem);
+    assert.equal(Object.hasOwn(plainItem, "resources"), false);
+
+    // Run with top-level resources persists in runs.get (config.resources & resources) and runs.list (resources)
+    const runWithRes = await client.call("runs.start", {
+      campaignId: cmpPlain.campaignId,
+      resources: {
+        cpuCores: 6,
+        memoryMb: 12288,
+        gpuCount: 1,
+        gpuMemoryMb: 16384,
+        machineId: String(enr.body.machineId),
+      },
+    });
+    const expectedRes = {
+      cpuCores: 6,
+      memoryMb: 12288,
+      gpuCount: 1,
+      gpuMemoryMb: 16384,
+      machineId: String(enr.body.machineId),
+    };
+    const gotWithRes = await client.call("runs.get", { runId: runWithRes.runId });
+    assert.deepEqual(gotWithRes.config.resources, expectedRes);
+    assert.deepEqual(gotWithRes.resources, expectedRes);
+    const listAll = await client.call("runs.list", { campaignId: cmpPlain.campaignId });
+    const resItem = listAll.runs.find((r) => r.runId === runWithRes.runId);
+    assert.deepEqual(resItem?.resources, expectedRes);
+
+    // Campaign with snake_case manifest resources merged with partial top-level override
+    const cmpManifest = await client.call("campaigns.create", {
+      name: "manifest-res",
+      yaml: "name: manifest-res\nmode: hill_climb\nrun: ./bench\nresources:\n  cpu_cores: 4\n  memory_mb: 8192\n",
+    });
+    const runMerged = await client.call("runs.start", {
+      campaignId: cmpManifest.campaignId,
+      resources: { cpuCores: 8 },
+    });
+    const gotMerged = await client.call("runs.get", { runId: runMerged.runId });
+    assert.deepEqual(gotMerged.config.resources, { cpuCores: 8, memoryMb: 8192 });
+
+    // Invalid configOverrides.resources rejected with VALIDATION_ERROR
+    await assert.rejects(
+      () =>
+        client.call("runs.start", {
+          campaignId: cmpPlain.campaignId,
+          configOverrides: { resources: { cpuCores: -4 } },
+        }),
+      (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+    );
+  } finally {
+    await ctl.close();
+    await sql.end();
   }
 });

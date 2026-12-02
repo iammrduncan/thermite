@@ -118,6 +118,35 @@ const toMetrics = (stdout: string): M.MetricSamples | undefined => {
   const primary = extra ? (extra.primary ?? Object.values(extra)[0]) : undefined;
   return extra && primary !== undefined ? { primary, extra } : undefined;
 };
+function positiveFinite(v: number | undefined): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+}
+function buildResourceEnv(
+  limits: { memoryMb: number; cpuCores?: number },
+  raw?: N.RunnerJobDispatch["limits"],
+): Record<string, string> {
+  const env: Record<string, string> = {
+    THERMITE_MEMORY_LIMIT_MB: String(limits.memoryMb),
+    THERMITE_MEMORY_LIMIT_BYTES: String(Math.round(limits.memoryMb * 1024 * 1024)),
+  };
+  if (limits.cpuCores !== undefined) {
+    const threads = String(Math.max(1, Math.round(limits.cpuCores)));
+    env.THERMITE_CPU_CORES = String(limits.cpuCores);
+    env.OMP_NUM_THREADS = threads;
+    env.OPENBLAS_NUM_THREADS = threads;
+    env.MKL_NUM_THREADS = threads;
+    env.NUMEXPR_NUM_THREADS = threads;
+    env.RAYON_NUM_THREADS = threads;
+  }
+  if (typeof raw?.gpuCount === "number" && Number.isFinite(raw.gpuCount) && raw.gpuCount >= 0) {
+    env.THERMITE_GPU_COUNT = String(raw.gpuCount);
+  }
+  const gpuMemMb = positiveFinite(raw?.gpuMemoryMb);
+  if (gpuMemMb !== undefined) {
+    env.THERMITE_GPU_MEMORY_LIMIT_MB = String(gpuMemMb);
+  }
+  return env;
+}
 function outcomeOf(ex: P.ZoneExecResult, aborted: boolean): M.JobOutcome {
   if (ex.killedFor === "timeout") return "timeout";
   if (ex.killedFor === "cancelled" || aborted) return "cancelled";
@@ -224,7 +253,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       alloc = await allocDevices(job.deviceIds, jobId);
       const timeoutMs = Math.max(1, deadlineAt - now());
       const l = job.limits;
-      const lim = { memoryMb: l?.memoryMb ?? 1024, diskMb: l?.diskMb ?? 1024 };
+      const cpuCores = positiveFinite(l?.cpuCores);
+      const lim = {
+        memoryMb: l?.memoryMb ?? 1024,
+        diskMb: l?.diskMb ?? 1024,
+        ...(cpuCores !== undefined ? { cpuCores } : {}),
+      };
       const limits = { ...lim, maxProcs: l?.maxProcs ?? 64, timeoutMs };
       const laneId = job.laneId ?? "default";
       zone = await wall.createZone({ runId, laneId, workspaceDir, scratchDir, limits });
@@ -236,7 +270,8 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         const c = { jobId, machineId, stream, data, atMs, seq: ++seq };
         live = live.then(() => opts.bus.publishLive(jobId, c)).catch(onErr("live"));
       };
-      const env = { ...alloc.env, ...job.env };
+      const resourceEnv = buildResourceEnv(limits, l);
+      const env = { ...resourceEnv, ...alloc.env, ...job.env };
       const onChunk: ContainerExecOptions["onChunk"] = (c) => emit(c.stream, c.data, c.atMs);
       const exOpts = { timeoutMs, env, signal: ac.signal, onChunk };
       const ex = await (zone.exec as StreamExec)([...(job.command ?? ["true"])], exOpts);

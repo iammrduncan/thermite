@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createTcpServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,10 +11,11 @@ import { createUser } from "@nats-io/nkeys";
 
 const execFileAsync = promisify(execFile);
 
-import { JETSTREAM_STREAMS, MAX_JOB_PAYLOAD_BYTES } from "@thermite/core/bus";
+import { JETSTREAM_STREAMS, MAX_JOB_PAYLOAD_BYTES, matchesNatsSubject } from "@thermite/core/bus";
 import { isThermiteError } from "@thermite/core/errors";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  createNatsControlBus,
   encodeJobPayload,
   renderNatsUsersConfig,
   streamSpecToNatsConfig,
@@ -403,5 +404,185 @@ test("attachNatsWsProxy relays text/binary frames and close codes bidirectionall
     await proxy.close();
     await closeServer(proxyServer);
     await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+  }
+});
+
+test("NATS control bus reloadServer targets $SYS.REQ.SERVER.<server_id>.RELOAD and throws on JSON error replies", async () => {
+  const reloadSubjects: string[] = [];
+  let reloadReply = "";
+  const sockets = new Set<Socket>();
+
+  const startFakeNats = async (serverId: string) => {
+    const tcp = createTcpServer((sock) => {
+      sockets.add(sock);
+      sock.once("close", () => sockets.delete(sock));
+      const subs = new Map<string, string>();
+      const addr = tcp.address() as AddressInfo;
+      const info = {
+        server_id: serverId,
+        server_name: "fake-nats",
+        version: "2.15.1",
+        proto: 1,
+        host: "127.0.0.1",
+        port: addr.port,
+        headers: true,
+        max_payload: 1_048_576,
+        nonce: "test-nonce-123",
+      };
+      sock.write(`INFO ${JSON.stringify(info)}\r\n`);
+
+      let buf = Buffer.alloc(0);
+      const replyTo = (replySubj: string, body: string) => {
+        for (const [sid, pat] of subs) {
+          if (matchesNatsSubject(pat, replySubj)) {
+            const payload = Buffer.from(body, "utf8");
+            sock.write(`MSG ${replySubj} ${sid} ${payload.byteLength}\r\n`);
+            sock.write(payload);
+            sock.write("\r\n");
+            return;
+          }
+        }
+      };
+
+      sock.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          const nl = buf.indexOf("\r\n");
+          if (nl === -1) break;
+          const line = buf.subarray(0, nl).toString("utf8");
+          const parts = line.split(" ");
+          const op = parts[0]?.toUpperCase() ?? "";
+          if (op === "PUB" || op === "HPUB") {
+            const totalBytes = Number(parts.at(-1));
+            const end = nl + 2 + totalBytes + 2;
+            if (buf.byteLength < end) break;
+            buf = buf.subarray(end);
+            const subj = parts[1] ?? "";
+            const reply =
+              (op === "PUB" && parts.length === 4) || (op === "HPUB" && parts.length === 5)
+                ? (parts[2] ?? "")
+                : "";
+            if (subj === "$JS.API.INFO" && reply) {
+              replyTo(
+                reply,
+                JSON.stringify({
+                  memory: 0,
+                  storage: 0,
+                  streams: 0,
+                  consumers: 0,
+                  limits: { max_memory: -1, max_storage: -1, max_streams: -1, max_consumers: -1 },
+                }),
+              );
+            } else if (subj.startsWith("$SYS.REQ.SERVER.") && reply) {
+              reloadSubjects.push(subj);
+              replyTo(reply, reloadReply);
+            }
+            continue;
+          }
+          buf = buf.subarray(nl + 2);
+          if (op === "PING") {
+            sock.write("PONG\r\n");
+          } else if (op === "SUB") {
+            const subj = parts[1] ?? "";
+            const sid = parts.at(-1) ?? "";
+            if (subj && sid) subs.set(sid, subj);
+          } else if (op === "UNSUB") {
+            const sid = parts[1] ?? "";
+            if (sid) subs.delete(sid);
+          }
+        }
+      });
+    });
+
+    const port = await new Promise<number>((resolve, reject) => {
+      tcp.once("error", reject);
+      tcp.listen(0, "127.0.0.1", () => resolve((tcp.address() as AddressInfo).port));
+    });
+    return {
+      port,
+      close: async () => {
+        for (const s of sockets) s.destroy();
+        await new Promise<void>((resolve) => tcp.close(() => resolve()));
+      },
+    };
+  };
+
+  // encodeJobPayload preserves optional limits fields
+  const encoded = encodeJobPayload({
+    jobId: "j-lim",
+    runId: "r-1",
+    deviceIds: ["cuda-0"],
+    kind: "measure",
+    deadlineAt: 1000,
+    limits: {
+      cpuCores: 4,
+      memoryMb: 8192,
+      diskMb: 1024,
+      maxProcs: 64,
+      gpuCount: 1,
+      gpuMemoryMb: 16384,
+    },
+  });
+  const decoded = JSON.parse(new TextDecoder().decode(encoded)) as {
+    limits?: Record<string, number>;
+  };
+  assert.deepEqual(decoded.limits, {
+    cpuCores: 4,
+    memoryMb: 8192,
+    diskMb: 1024,
+    maxProcs: 64,
+    gpuCount: 1,
+    gpuMemoryMb: 16384,
+  });
+
+  const controlSeed = createUser().getSeed();
+  const systemSeed = createUser().getSeed();
+
+  const srv = await startFakeNats("ND2151REALSERVERID");
+  const bus = await createNatsControlBus({
+    servers: `nats://127.0.0.1:${srv.port}`,
+    controlSeed,
+    systemSeed,
+    timeoutMs: 2_000,
+  });
+  try {
+    // 1. Empty reply succeeds and targets exact server_id subject (NOT PING.RELOAD)
+    reloadReply = "";
+    await bus.reloadServer();
+    assert.deepEqual(reloadSubjects, ["$SYS.REQ.SERVER.ND2151REALSERVERID.RELOAD"]);
+
+    // 2. Non-error JSON reply succeeds
+    reloadReply = JSON.stringify({
+      server: { id: "ND2151REALSERVERID" },
+      data: { status: "reloaded" },
+    });
+    await bus.reloadServer();
+    assert.equal(reloadSubjects.length, 2);
+
+    // 3. Structured NATS JSON { error: { code, description } } throws ThermiteError("INTERNAL")
+    reloadReply = JSON.stringify({
+      server: { id: "ND2151REALSERVERID" },
+      error: { code: 500, description: "parse error in users.conf line 42" },
+    });
+    await assert.rejects(
+      () => bus.reloadServer(),
+      (err) =>
+        isThermiteError(err) &&
+        err.code === "INTERNAL" &&
+        /parse error in users\.conf line 42/.test(err.message),
+    );
+
+    // 4. String JSON { error: "..." } throws ThermiteError("INTERNAL")
+    reloadReply = JSON.stringify({ error: "reload permission denied" });
+    await assert.rejects(
+      () => bus.reloadServer(),
+      (err) =>
+        isThermiteError(err) &&
+        err.code === "INTERNAL" &&
+        /reload permission denied/.test(err.message),
+    );
+  } finally {
+    await bus.close();
+    await srv.close();
   }
 });

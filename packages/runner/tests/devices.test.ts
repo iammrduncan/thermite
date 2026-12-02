@@ -27,6 +27,7 @@ test("device-cpu probes real host CPU, enforces exclusive/shared allocation, che
   assert.ok(dev);
   assert.equal(dev.id, "cpu-0");
   assert.equal(dev.kind, "cpu");
+  assert.equal(dev.cpuCores, Math.max(1, os.cpus().length));
   assert.ok((dev.memoryBytes ?? 0) > 0);
   assert.ok(dev.capabilities?.includes("cpu"));
   assert.ok(dev.capabilities?.includes(os.arch()));
@@ -139,9 +140,11 @@ test("device-cuda parses nvidia-smi CSV, checks drained/busy states, sets CUDA_V
   assert.equal(devs[0]?.id, "cuda-0");
   assert.equal(devs[0]?.kind, "cuda");
   assert.equal(devs[0]?.name, "NVIDIA GeForce RTX 4090");
+  assert.equal(devs[0]?.cpuCores, undefined);
   assert.equal(devs[0]?.memoryBytes, 24564 * 1024 * 1024);
   assert.deepEqual(devs[0]?.capabilities, ["cuda", "gpu", "driver:550.54.14"]);
   assert.equal(devs[1]?.id, "cuda-1");
+  assert.equal(devs[1]?.cpuCores, undefined);
 
   assert.equal((await cuda.checkDrained(["cuda-0"])).drained, true);
   const busyUtil = await cuda.checkDrained(["cuda-1"]);
@@ -225,6 +228,7 @@ test("device-metal parses Apple Silicon M3 Max + MLX present/absent on darwin an
   assert.equal(devsMlx[0]?.id, "metal-0");
   assert.equal(devsMlx[0]?.kind, "metal");
   assert.equal(devsMlx[0]?.name, "Apple M3 Max (40-core GPU)");
+  assert.equal(devsMlx[0]?.cpuCores, undefined);
   assert.equal(devsMlx[0]?.memoryBytes, memBytes);
   assert.deepEqual(devsMlx[0]?.capabilities, ["metal", "gpu", "mlx"]);
 
@@ -331,8 +335,7 @@ test("detectHostHardware reports hostname, platform, arch, wallMode, timestamp, 
   assert.equal(hw.arch, process.arch);
   assert.equal(hw.wallMode, "host");
   assert.ok(!Number.isNaN(Date.parse(hw.detectedAt)), "detectedAt must be an ISO timestamp");
-  assert.ok(
-    hw.devices.some((d) => d.id === "cpu-0" && d.kind === "cpu"),
-    "real host detection must include cpu-0",
-  );
+  const cpuDev = hw.devices.find((d) => d.id === "cpu-0" && d.kind === "cpu");
+  assert.ok(cpuDev, "real host detection must include cpu-0");
+  assert.equal(cpuDev.cpuCores, Math.max(1, os.cpus().length));
 });

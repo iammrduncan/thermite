@@ -1198,4 +1198,220 @@ describe("Control production runtime (bootControlRuntime)", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("resource-aware scheduling: dispatches payload.limits, honors pinned machineId, slices GPU deviceIds, and blocks clearly when CPU/RAM exceeds eligible runners", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-ctl-resources-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    const rt = await bootControlRuntime({
+      dataDir: dir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      harness: createScriptedMatmulHarness(),
+      maxAttemptsPerRun: 1,
+      hillClimbBlocks: 1,
+      trialPollMs: 10,
+      connectRetries: 1,
+      retryDelayMs: 10,
+    });
+
+    try {
+      const auth = ownerAuth();
+      assert.ok(rt.server.providerStore);
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      });
+
+      const enrollAndVerify = async (
+        name: string,
+        devices: Array<{
+          id: string;
+          kind: string;
+          name: string;
+          cpuCores?: number;
+          memoryBytes?: number;
+          capabilities?: string[];
+        }>,
+      ) => {
+        const { token } = await rt.server.door.execute(
+          "machines.token_create",
+          { label: name, ttlSeconds: 300 },
+          auth,
+        );
+        const { machineId } = await rt.server.door.execute(
+          "machines.enroll",
+          {
+            token,
+            publicKey: createUser().getPublicKey(),
+            name,
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+            devices,
+          },
+          auth,
+        );
+        await rt.server.record.dispatch({
+          type: "machine.wall_checked",
+          machineId,
+          passed: true,
+          proofDigest: createHash("sha256").update(`verified-${name}`).digest("hex"),
+        });
+        return machineId;
+      };
+
+      // Small runner uses "(2 cores)" fallback in device name (no explicit cpuCores) + 4 GiB RAM
+      const smallId = await enrollAndVerify("small-cpu", [
+        {
+          id: "cpu-0",
+          kind: "cpu",
+          name: "Small CPU (2 cores)",
+          memoryBytes: 4 * 1024 * 1024 * 1024,
+          capabilities: ["cpu"],
+        },
+      ]);
+      // Big runner has 16 explicit CPU cores, 32 GiB RAM, and two 24 GiB CUDA GPUs
+      const bigId = await enrollAndVerify("big-gpu", [
+        {
+          id: "cpu-0",
+          kind: "cpu",
+          name: "Big CPU",
+          cpuCores: 16,
+          memoryBytes: 32 * 1024 * 1024 * 1024,
+          capabilities: ["cpu"],
+        },
+        {
+          id: "cuda-0",
+          kind: "cuda",
+          name: "GPU 0",
+          memoryBytes: 24 * 1024 * 1024 * 1024,
+          capabilities: ["cuda", "gpu"],
+        },
+        {
+          id: "cuda-1",
+          kind: "cuda",
+          name: "GPU 1",
+          memoryBytes: 24 * 1024 * 1024 * 1024,
+          capabilities: ["cuda", "gpu"],
+        },
+      ]);
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+
+      const smallPort = bus.createRunnerPort(smallId);
+      const bigPort = bus.createRunnerPort(bigId);
+      try {
+        // 1. Requesting more CPU/RAM than any eligible runner blocks with clear actionable need
+        const blockedRun = await rt.server.door.execute(
+          "runs.start",
+          {
+            campaignId: cmp.campaignId,
+            resources: { cpuCores: 64, memoryMb: 131072 },
+          },
+          auth,
+        );
+        await waitFor(
+          () =>
+            rt.server.record.getState().runs[blockedRun.runId]?.status === "paused" &&
+            Object.values(rt.server.record.getState().needs).some(
+              (n) => n.runId === blockedRun.runId && n.status === "open",
+            ),
+        );
+        const blockedNeed = Object.values(rt.server.record.getState().needs).find(
+          (n) => n.runId === blockedRun.runId,
+        );
+        assert.ok(blockedNeed);
+        assert.match(blockedNeed.summary, /cpuCores>=64/);
+        assert.match(blockedNeed.summary, /memoryMb>=131072/);
+        assert.match(blockedNeed.summary, /Available runners:/);
+
+        // 2. Pinning bigId with cpuCores, memoryMb, gpuCount: 1, gpuMemoryMb dispatches limits & slices GPU deviceIds
+        const pinnedBigRun = await rt.server.door.execute(
+          "runs.start",
+          {
+            campaignId: cmp.campaignId,
+            resources: {
+              machineId: bigId,
+              cpuCores: 8,
+              memoryMb: 12288,
+              gpuCount: 1,
+              gpuMemoryMb: 16384,
+            },
+          },
+          auth,
+        );
+        const bigJob = await bigPort.pullJob(3_000);
+        assert.ok(bigJob, "pinned run must dispatch to bigId");
+        assert.equal(await smallPort.pullJob(50), null, "pinned run must not dispatch to smallId");
+        assert.deepEqual(bigJob.job.limits, {
+          memoryMb: 12288,
+          cpuCores: 8,
+          gpuCount: 1,
+          gpuMemoryMb: 16384,
+        });
+        assert.deepEqual(bigJob.job.deviceIds, ["cuda-0"]);
+        await rt.server.door.execute(
+          "runs.pause",
+          { runId: pinnedBigRun.runId, reason: "test_done" },
+          auth,
+        );
+        await bigJob.ack();
+
+        // 3. Pinning smallId verifies "(2 cores)" name fallback & routes specifically to smallId
+        const pinnedSmallRun = await rt.server.door.execute(
+          "runs.start",
+          {
+            campaignId: cmp.campaignId,
+            resources: { machineId: smallId, cpuCores: 2, memoryMb: 2048 },
+          },
+          auth,
+        );
+        const smallJob = await smallPort.pullJob(3_000);
+        assert.ok(smallJob, "pinned run must dispatch to smallId via (2 cores) name fallback");
+        assert.deepEqual(smallJob.job.limits, { memoryMb: 2048, cpuCores: 2 });
+        await rt.server.door.execute(
+          "runs.pause",
+          { runId: pinnedSmallRun.runId, reason: "test_done" },
+          auth,
+        );
+        await smallJob.ack();
+
+        // 4. Unpinned run requesting 4 cores / 8192 MiB filters out smallId (2 cores / 4 GiB) and routes to bigId
+        const filteredRun = await rt.server.door.execute(
+          "runs.start",
+          {
+            campaignId: cmp.campaignId,
+            resources: { cpuCores: 4, memoryMb: 8192 },
+          },
+          auth,
+        );
+        const filteredJob = await bigPort.pullJob(3_000);
+        assert.ok(filteredJob, "resource filter must select bigId when smallId lacks CPU/RAM");
+        assert.equal(await smallPort.pullJob(50), null);
+        assert.deepEqual(filteredJob.job.limits, { memoryMb: 8192, cpuCores: 4 });
+        await rt.server.door.execute(
+          "runs.pause",
+          { runId: filteredRun.runId, reason: "test_done" },
+          auth,
+        );
+        await filteredJob.ack();
+      } finally {
+        await smallPort.close();
+        await bigPort.close();
+      }
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

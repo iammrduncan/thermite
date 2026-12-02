@@ -121,12 +121,45 @@ test("buildContainerArgs emits rootless hardened container flags, mounts, and en
   assert.ok(args.includes("128"));
   assert.ok(args.includes("--memory"));
   assert.ok(args.includes("1024m"));
+  assert.equal(args.includes("--cpus"), false, "--cpus must be omitted when cpuCores is unset");
   assert.ok(args.includes("--tmpfs=/tmp:rw,noexec,nosuid,size=64m"));
   assert.ok(args.includes("/var/tmp/ws:/workspace:rw"));
   assert.ok(args.includes("/workspace"));
   assert.ok(args.includes("/opt/datasets:/opt/datasets:ro"));
   assert.ok(args.includes("CUDA_VISIBLE_DEVICES=0"));
   assert.deepEqual(args.slice(-3), ["alpine:3.20", "make", "bench"]);
+
+  const withCpus = buildContainerArgs(
+    { ...spec, limits: { ...spec.limits, cpuCores: 3.5 } },
+    ["make", "bench"],
+    {
+      engine: "podman",
+      image: "alpine:3.20",
+      containerName: "thermite-test-cpus",
+    },
+  );
+  const cpusIdx = withCpus.indexOf("--cpus");
+  assert.ok(cpusIdx >= 0, "--cpus must be emitted when cpuCores is positive");
+  assert.equal(withCpus[cpusIdx + 1], "3.5");
+  const memIdx = withCpus.indexOf("--memory");
+  assert.ok(memIdx >= 0 && withCpus[memIdx + 1] === "1024m");
+
+  for (const invalid of [0, -2, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const invalidArgs = buildContainerArgs(
+      { ...spec, limits: { ...spec.limits, cpuCores: invalid } },
+      ["true"],
+      {
+        engine: "docker",
+        image: "alpine:3.20",
+        containerName: "thermite-test-invalid-cpus",
+      },
+    );
+    assert.equal(
+      invalidArgs.includes("--cpus"),
+      false,
+      `--cpus must be omitted for invalid cpuCores=${String(invalid)}`,
+    );
+  }
 });
 
 test("wall zone confines file operations to workspaceDir and blocks .., absolute, and symlink escapes", async () => {

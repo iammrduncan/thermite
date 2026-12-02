@@ -23,6 +23,7 @@ import {
   type JobSpec,
   type MachineState,
   type MetricSamples,
+  type ResourceAllocation,
   type RunState,
 } from "@thermite/core/machine";
 import {
@@ -39,6 +40,7 @@ import { createJoinToken } from "./auth/index.ts";
 import {
   type ControlBus,
   createNatsControlBus,
+  type JobDispatchLimits,
   type JobDispatchPayload,
   type JobResultMessage,
   type MachineHeartbeatMessage,
@@ -48,6 +50,7 @@ import {
 } from "./bus/index.ts";
 import {
   type CampaignManifest,
+  computeHostProportionalLimits,
   createJudgeSnapshot,
   createMatmulSampleBareRepo,
   MATMUL_CPU_JUDGE_FILES,
@@ -79,6 +82,13 @@ import {
   createPgSql,
   migrateControlDb,
 } from "./record/index.ts";
+import {
+  extractMachineResources,
+  formatMachineResourcesSummary,
+  formatRequestedResources,
+  getMatchingGpuDevices,
+  machineMatchesResources,
+} from "./resources.ts";
 import { createSecretsStore } from "./secrets.ts";
 import { type ControlServer, createControlServer } from "./server.ts";
 import {
@@ -346,12 +356,69 @@ const deviceMatches = (m: MachineState, dev: string) =>
   m.devices.length === 0
     ? dev === "cpu"
     : m.devices.some((d) => d.kind === dev || (d.capabilities?.includes(dev) ?? false));
-const selectMachineForDevice = (state: ControlState, device: string): MachineState | undefined =>
-  Object.values(state.machines)
-    .filter((m) => isMachineEligible(m) && deviceMatches(m, device))
+const selectMachineForDevice = (
+  state: ControlState,
+  device: string,
+  resources?: ResourceAllocation,
+): MachineState | undefined => {
+  if (resources?.machineId) {
+    const pinned = state.machines[resources.machineId];
+    return pinned &&
+      isMachineEligible(pinned) &&
+      deviceMatches(pinned, device) &&
+      machineMatchesResources(pinned, device, resources)
+      ? pinned
+      : undefined;
+  }
+  return Object.values(state.machines)
+    .filter(
+      (m) =>
+        isMachineEligible(m) &&
+        deviceMatches(m, device) &&
+        machineMatchesResources(m, device, resources),
+    )
     .sort(
       (a, b) => a.activeJobs.length - b.activeJobs.length || a.machineId.localeCompare(b.machineId),
     )[0];
+};
+function explainNoMachine(
+  state: ControlState,
+  device: string,
+  resources?: ResourceAllocation,
+  midRun = false,
+): string {
+  const reqDesc = resources ? formatRequestedResources(resources) : "";
+  if (resources?.machineId) {
+    const pinned = state.machines[resources.machineId];
+    if (!pinned) {
+      return `Pinned runner "${resources.machineId}" was not found. Join that runner or update run resources, then resume this run.`;
+    }
+    if (pinned.status !== "online" || !pinned.wallPassed || pinned.degraded) {
+      return `Pinned runner "${resources.machineId}" is not eligible (status=${pinned.status}, wallPassed=${pinned.wallPassed}, degraded=${pinned.degraded}).`;
+    }
+    if (!deviceMatches(pinned, device)) {
+      return `Pinned runner "${resources.machineId}" does not match device "${device}".`;
+    }
+    const avail = formatMachineResourcesSummary([pinned]) || "no hardware capacity reported";
+    return `Pinned runner "${resources.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`;
+  }
+  if (!reqDesc) {
+    return midRun
+      ? `Runner matching "${device}" went offline or became ineligible.`
+      : `No online, wall-verified runner matching "${device}" is available. Join and start a runner, then resume this run.`;
+  }
+  const eligible = Object.values(state.machines)
+    .filter((m) => isMachineEligible(m) && deviceMatches(m, device))
+    .sort((a, b) => a.machineId.localeCompare(b.machineId));
+  if (eligible.length === 0) {
+    return `No online, wall-verified runner matching "${device}" is available for requested resources (${reqDesc}). Join and start a matching runner, then resume this run.`;
+  }
+  const availList = eligible
+    .slice(0, 4)
+    .map((m) => `${m.machineId} (${formatMachineResourcesSummary([m]) || "no capacity reported"})`)
+    .join("; ");
+  return `No online, wall-verified runner matching "${device}" satisfies requested resources (${reqDesc}). Available runners: ${availList}. Adjust requested resources or join a larger runner, then resume this run.`;
+}
 
 function expandTemplate(tpl: string, vars: Readonly<Record<string, unknown>>): string {
   return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k: string) => {
@@ -1057,9 +1124,18 @@ export async function bootControlRuntime(
         return;
       }
 
-      const machine = selectMachineForDevice(rec.getState(), manifest.device);
+      const machine = selectMachineForDevice(
+        rec.getState(),
+        manifest.device,
+        initialRun.config.resources,
+      );
       if (!machine) {
-        const summary = `No online, wall-verified runner matching "${manifest.device}" is available. Join and start a runner, then resume this run.`;
+        const summary = explainNoMachine(
+          rec.getState(),
+          manifest.device,
+          initialRun.config.resources,
+          false,
+        );
         publishLive(runId, {
           type: "control.blocked",
           reason: "no_machine",
@@ -1104,7 +1180,50 @@ export async function bootControlRuntime(
         ): Promise<JobRunResult> => {
           if (signal.aborted || closed) return { outcome: "cancelled", passed: false };
           const jobId = scopeJobId(job.jobId);
-          const targetMid = rec.getState().jobs[jobId]?.machineId ?? machine.machineId;
+          const curState = rec.getState();
+          const targetMid = curState.jobs[jobId]?.machineId ?? machine.machineId;
+          const targetMachine = curState.machines[targetMid] ?? machine;
+          const curRun = curState.runs[runId];
+          const resources = curRun?.config.resources;
+          const targetRes = extractMachineResources(targetMachine.devices);
+          const runnerRamBytes =
+            targetRes.ramBytes > 0
+              ? targetRes.ramBytes
+              : targetMachine.devices.find(
+                  (d) =>
+                    (d.kind === manifest.device ||
+                      (d.capabilities?.includes(manifest.device) ?? false)) &&
+                    d.memoryBytes,
+                )?.memoryBytes;
+          const hostLim = computeHostProportionalLimits({
+            runnerRamBytes,
+            overrides: manifest.limits,
+          });
+          const limits: JobDispatchLimits = {
+            memoryMb: resources?.memoryMb ?? hostLim.memoryMb,
+            ...(resources?.cpuCores !== undefined ? { cpuCores: resources.cpuCores } : {}),
+            ...(resources?.gpuCount !== undefined ? { gpuCount: resources.gpuCount } : {}),
+            ...(resources?.gpuMemoryMb !== undefined ? { gpuMemoryMb: resources.gpuMemoryMb } : {}),
+          };
+          let deviceIds = job.deviceIds;
+          if (resources?.gpuCount && resources.gpuCount > 0) {
+            const gpus = getMatchingGpuDevices(targetMachine, manifest.device);
+            const gpuIds = (
+              resources.gpuMemoryMb
+                ? [...gpus].sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
+                : gpus
+            ).map((d) => d.id);
+            if (
+              gpuIds.length > 0 &&
+              (deviceIds.length === 0 || deviceIds.length > resources.gpuCount)
+            ) {
+              const matchedInJob = deviceIds.filter((id) => gpuIds.includes(id));
+              deviceIds = (matchedInJob.length > 0 ? matchedInJob : gpuIds).slice(
+                0,
+                resources.gpuCount,
+              );
+            }
+          }
           const commitRef = ctx.commitRef ?? job.commitRef;
           const timeoutMs = opts.jobTimeoutMs ?? Math.max(1_000, job.deadlineAt - Date.now());
           let jobToken = "";
@@ -1120,11 +1239,13 @@ export async function bootControlRuntime(
             const payload: JobDispatchPayload = {
               ...job,
               jobId,
+              deviceIds,
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
               jobToken,
               command,
               env,
+              limits,
             };
             const waiter = waitForJobResult(jobId, targetMid, timeoutMs, signal);
             // Attach rejection handler immediately so aborting while dispatchJob is awaiting
@@ -1141,7 +1262,7 @@ export async function bootControlRuntime(
               throw dispatchErr;
             }
             const r = await waiter;
-            await waitForDevicesDrained(targetMid, job.deviceIds, signal);
+            await waitForDevicesDrained(targetMid, deviceIds, signal);
             const metrics = normalizeMetrics(r.metrics, manifest.score.metric);
             return {
               outcome: r.outcome,
@@ -1209,20 +1330,46 @@ export async function bootControlRuntime(
             break;
           }
 
-          const curMachine = selectMachineForDevice(rec.getState(), manifest.device);
+          const curMachine = selectMachineForDevice(
+            rec.getState(),
+            manifest.device,
+            curRun.config.resources,
+          );
           if (!curMachine) {
-            const summary = `Runner matching "${manifest.device}" went offline or became ineligible.`;
+            const summary = explainNoMachine(
+              rec.getState(),
+              manifest.device,
+              curRun.config.resources,
+              true,
+            );
             publishLive(runId, { type: "control.blocked", reason: "no_machine", summary });
             await blockRun(runId, summary, "machine", "no_machine");
             break;
           }
-          const matching = curMachine.devices
-            .filter(
-              (d) =>
-                d.kind === manifest.device || (d.capabilities?.includes(manifest.device) ?? false),
-            )
-            .map((d) => d.id);
-          const deviceIds = matching.length ? [matching[0] ?? "cpu-0"] : [];
+          const curResources = curRun.config.resources;
+          const matchingDevs = curMachine.devices.filter(
+            (d) =>
+              d.kind === manifest.device || (d.capabilities?.includes(manifest.device) ?? false),
+          );
+          let deviceIds: string[];
+          if (curResources?.gpuCount && curResources.gpuCount > 0) {
+            const gpus = getMatchingGpuDevices(curMachine, manifest.device);
+            const orderedGpus = curResources.gpuMemoryMb
+              ? [...gpus].sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
+              : gpus;
+            deviceIds = orderedGpus.slice(0, curResources.gpuCount).map((d) => d.id);
+          } else if (curResources?.gpuMemoryMb && manifest.device !== "cpu") {
+            const gpus = [...getMatchingGpuDevices(curMachine, manifest.device)].sort(
+              (a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0),
+            );
+            deviceIds = gpus.length
+              ? [gpus[0]?.id ?? "cpu-0"]
+              : matchingDevs.length
+                ? [matchingDevs[0]?.id ?? "cpu-0"]
+                : [];
+          } else {
+            deviceIds = matchingDevs.length ? [matchingDevs[0]?.id ?? "cpu-0"] : [];
+          }
           await waitForDevicesDrained(curMachine.machineId, deviceIds, signal);
           if (signal.aborted || closed) break;
           attemptSeq += 1;
