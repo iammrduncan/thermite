@@ -1071,7 +1071,77 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
           ) : (
             <>
               <div className="flex flex-col gap-2">
-                <span className="text-xs font-semibold text-foreground">Target host platform</span>
+                <div className="flex items-center gap-1">
+                  <span className="text-xs font-semibold text-foreground">
+                    Target host platform
+                  </span>
+                  <P.Popover>
+                    <P.PopoverTrigger asChild>
+                      <P.Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="About target host platform options"
+                        className="size-5 rounded-xs text-quiet hover:text-foreground"
+                      >
+                        <HelpCircleIcon className="size-3.5" aria-hidden="true" />
+                      </P.Button>
+                    </P.PopoverTrigger>
+                    <P.PopoverContent
+                      align="start"
+                      className="w-80 space-y-2 p-3 text-xs leading-relaxed"
+                    >
+                      <p className="font-semibold text-foreground">How these 3 options differ</p>
+                      <dl className="space-y-2 text-soft">
+                        <div>
+                          <dt className="font-medium text-foreground">Linux (systemd)</dt>
+                          <dd>
+                            Uses{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">
+                              sudo thermite join --wall &lt;mode&gt;
+                            </code>{" "}
+                            for Linux CPU/CUDA hosts. Lets you choose container or host isolation
+                            and installs the{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">systemd</code>{" "}
+                            service.
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="font-medium text-foreground">macOS MLX (launchd)</dt>
+                          <dd>
+                            Non-sudo command pinned to{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">
+                              --wall host
+                            </code>{" "}
+                            so Apple Silicon Macs reach native Metal / MLX GPUs and register a{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">launchd</code>{" "}
+                            agent.
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="font-medium text-foreground">CLI Join</dt>
+                          <dd>
+                            Plain{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">
+                              thermite join
+                            </code>{" "}
+                            using CLI defaults (no{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">sudo</code> or
+                            forced wall). Ideal for custom setups or foreground runs with{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">
+                              --skip-service
+                            </code>
+                            .
+                          </dd>
+                        </div>
+                      </dl>
+                      <p className="border-t pt-2 text-[11px] text-quiet">
+                        All three mint the same one-time join token — this only changes the
+                        generated command template.
+                      </p>
+                    </P.PopoverContent>
+                  </P.Popover>
+                </div>
                 <M.Segmented
                   label="Target host platform"
                   options={PLATFORM_OPTIONS}
