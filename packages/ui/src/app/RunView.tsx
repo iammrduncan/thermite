@@ -214,13 +214,23 @@ function liveMessageToTrace(m: Api.LiveMessage): TraceRow {
             ? m.data
             : m.subject;
   const body = typeof m.data === "string" ? m.data : JSON.stringify(m.data, null, 2);
-  const atMs = Date.parse(m.at) || Date.now();
+  const rawAt: unknown = m.at;
+  const parsedMs =
+    typeof rawAt === "number"
+      ? rawAt
+      : typeof rawAt === "string"
+        ? /^\d+$/.test(rawAt.trim())
+          ? Number(rawAt.trim())
+          : Date.parse(rawAt)
+        : Number.NaN;
+  const atMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
+  const isoAt = new Date(atMs).toISOString();
   return {
     id: `live-${m.id}`,
     who,
     title: summaryStr,
     tone: "working",
-    meta: Api.formatRelativeAge(m.at) || m.at.slice(11, 19),
+    meta: Api.formatRelativeAge(atMs) || isoAt.slice(11, 19),
     badge: "live",
     body,
     atMs,

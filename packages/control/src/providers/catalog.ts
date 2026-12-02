@@ -54,14 +54,29 @@ export type ProviderCatalogEntry = z.output<typeof ProviderCatalogEntrySchema>;
 export type ProviderRegistry = z.output<typeof ProviderRegistrySchema>;
 export type ProviderModelInfo = R<{ id: S; name?: S; contextWindow?: number }>;
 type Ps1 = { kind?: S; authKind: AuthKind; apiShape: ProviderApiShape; baseUrl?: S };
-export type ProviderProbeSpec = R<Ps1 & { headers?: R<Record<S, S>>; apiKey?: S; accessToken?: S }>;
+export type ProviderProbeSpec = R<
+  Ps1 & { headers?: R<Record<S, S>>; apiKey?: S; accessToken?: S; accountId?: S }
+>;
 type Pr1 = { ok: boolean; models: readonly ProviderModelInfo[]; latencyMs: number };
 export type ProviderProbeResult = R<Pr1 & { status?: number; error?: S }>;
 export type ProbeOptions = R<{ fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number }>;
 const LOOP4 = /^127(?:\.\d{1,3}){3}$/;
+const CODEX_CLIENT_VERSION = "0.173.0";
+const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
 const bad = (m: S) => new ThermiteError("VALIDATION_ERROR", m);
 const isLoop = (h: S) => ["localhost", "::1", "[::1]"].includes(h.toLowerCase()) || LOOP4.test(h);
 const str = (v: unknown) => (typeof v === "string" ? v : "");
+function extractChatgptAccountId(token?: S): S {
+  const part = token?.split(".")[1];
+  if (!part) return "";
+  try {
+    const claims = JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as Rec;
+    const auth = claims[CHATGPT_AUTH_CLAIM];
+    return auth && typeof auth === "object" ? str((auth as Rec).chatgpt_account_id) : "";
+  } catch {
+    return "";
+  }
+}
 let cached: readonly ProviderCatalogEntry[] | null = null;
 export function loadProviderCatalog(): readonly ProviderCatalogEntry[] {
   if (!cached) {
@@ -85,21 +100,29 @@ export function normalizeProviderBaseUrl(rawUrl: S, opts?: R<{ allowHttpLan?: bo
 function parseModels(body: unknown): ProviderModelInfo[] {
   const r = body && typeof body === "object" ? (body as Rec) : null;
   const rows = Array.isArray(body) ? body : ((r?.data ?? r?.models) as unknown[]);
-  const [out, seen] = [[] as ProviderModelInfo[], new Set<S>()];
-  if (!Array.isArray(rows)) return out;
-  for (const item of rows) {
+  if (!Array.isArray(rows)) return [];
+  const ranked: Array<{ info: ProviderModelInfo; prio: number; idx: number }> = [];
+  const seen = new Set<S>();
+  for (let idx = 0; idx < rows.length; idx += 1) {
+    const item = rows[idx];
     if (!item || typeof item !== "object") continue;
     const m = item as Rec;
-    const id = str(m.id) || str(m.name);
+    if (m.visibility === "hide" || m.supported_in_api === false) continue;
+    const id = str(m.slug) || str(m.id) || str(m.name);
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const label = str(m.display_name) || str(m.name);
     const ctx = m.context_window ?? m.context_length ?? m.max_model_len;
     const cw = typeof ctx === "number" && Number.isFinite(ctx) ? ctx : 0;
     const nOpt = label && label !== id ? { name: label } : {};
-    out.push({ id, ...nOpt, ...(cw && { contextWindow: cw }) });
+    const prio =
+      typeof m.priority === "number" && Number.isFinite(m.priority)
+        ? m.priority
+        : Number.POSITIVE_INFINITY;
+    ranked.push({ info: { id, ...nOpt, ...(cw && { contextWindow: cw }) }, prio, idx });
   }
-  return out;
+  ranked.sort((a, b) => (a.prio !== b.prio ? a.prio - b.prio : a.idx - b.idx));
+  return ranked.map((x) => x.info);
 }
 async function probeModels(spec: ProviderProbeSpec, opts?: ProbeOptions) {
   const t0 = performance.now();
@@ -120,6 +143,13 @@ async function probeModels(spec: ProviderProbeSpec, opts?: ProbeOptions) {
       if (spec.apiKey) headers["x-api-key"] = spec.apiKey;
       else if (spec.accessToken) headers.authorization = `Bearer ${spec.accessToken}`;
       url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+    } else if (spec.authKind === "chatgpt_plan") {
+      if (!url.includes("client_version=")) {
+        url += `${url.includes("?") ? "&" : "?"}client_version=${CODEX_CLIENT_VERSION}`;
+      }
+      if (tok) headers.authorization = `Bearer ${tok}`;
+      const acct = spec.accountId?.trim() || extractChatgptAccountId(tok);
+      if (acct) headers["chatgpt-account-id"] = acct;
     } else if (tok) headers.authorization = `Bearer ${tok}`;
     const s1 = opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
     const signal = opts?.signal && s1 ? AbortSignal.any([opts.signal, s1]) : (opts?.signal ?? s1);

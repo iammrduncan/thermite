@@ -75,7 +75,11 @@ import {
   readLocalPluginManifest,
   resolvePluginsDir,
 } from "./plugins/loader.ts";
-import { createProviderStore, getProviderCatalogEntry } from "./providers/index.ts";
+import {
+  createProviderStore,
+  getProviderCatalogEntry,
+  listProviderModels,
+} from "./providers/index.ts";
 import {
   type CloseablePluginSql,
   type ControlRecord,
@@ -1102,14 +1106,31 @@ export async function bootControlRuntime(
         await blockRun(runId, summary, "provider", "no_provider");
         return;
       }
-      await providerStore.resolveCredentials(provider.id);
+      const initialCreds = await providerStore.resolveCredentials(provider.id);
       const cfgModel =
         (typeof provider.config.defaultModel === "string" && provider.config.defaultModel.trim()) ||
         (typeof provider.config.model === "string" && provider.config.model.trim()) ||
         "";
       const catModel = getProviderCatalogEntry(provider.kind)?.defaultModels?.[0] ?? "";
-      const modelId =
-        initialRun.config.plannerModel?.trim() || cfgModel || catModel || "gpt-4o-mini";
+      let probedModel = "";
+      const explicitModel = initialRun.config.plannerModel?.trim() || cfgModel;
+      if (!explicitModel && !opts.harness && (provider.authKind === "chatgpt_plan" || !catModel)) {
+        const liveModels = await listProviderModels(
+          {
+            kind: provider.kind,
+            authKind: provider.authKind,
+            apiShape: provider.apiShape,
+            ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+            ...(Object.keys(provider.headers).length ? { headers: provider.headers } : {}),
+            ...(initialCreds.apiKey ? { apiKey: initialCreds.apiKey } : {}),
+            ...(initialCreds.accessToken ? { accessToken: initialCreds.accessToken } : {}),
+            ...(initialCreds.accountId ? { accountId: initialCreds.accountId } : {}),
+          },
+          { timeoutMs: 4_000, ...(opts.fetch ? { fetch: opts.fetch } : {}) },
+        ).catch(() => []);
+        probedModel = liveModels[0]?.id ?? "";
+      }
+      const modelId = explicitModel || probedModel || catModel || "gpt-4o-mini";
       const modelConfig: HarnessModelConfig = {
         model: { id: modelId },
         provider: {
@@ -1520,6 +1541,7 @@ export async function bootControlRuntime(
             if (signal.aborted || closed) break;
             errStreak += 1;
             const message = errMsg(err);
+            log(`run ${runId} attempt ${attemptId} error (${errStreak}/3): ${message}`);
             publishLive(runId, { type: "control.trial_error", attemptId, message });
             if (errStreak >= 3) {
               await blockRun(

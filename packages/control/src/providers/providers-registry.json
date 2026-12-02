@@ -22,7 +22,7 @@
       "apiShape": "plan",
       "modelsDev": "chatgpt",
       "baseUrl": "https://chatgpt.com/backend-api/codex",
-      "defaultModels": ["gpt-5-codex", "o3"],
+      "defaultModels": ["gpt-6.2-sol", "gpt-6.1-sol"],
       "oauth": { "flow": "device", "preset": "openai-chatgpt" }
     },
     {

@@ -24,6 +24,7 @@ import {
   createMatmulSampleBareRepo,
   createWallToolsPlugin,
   createWorktreeManager,
+  listProviderModels,
   MATMUL_CPU_JUDGE_FILES,
   MATMUL_CPU_OPTIMIZED_KERNEL,
   MATMUL_CPU_SAMPLE_YAML,
@@ -864,4 +865,46 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
     await sql.end();
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("listProviderModels probes chatgpt_plan Codex catalog with client_version, chatgpt-account-id, slug parsing, and visibility/priority ordering", async () => {
+  let seenUrl = "";
+  let seenAuth = "";
+  let seenAccountId = "";
+  const fakeJwt = `eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.${Buffer.from(
+    JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_from_jwt" } }),
+  ).toString("base64url")}.sig`;
+  const fakeFetch: typeof fetch = async (input, init) => {
+    seenUrl = String(input);
+    const hdrs = new Headers(init?.headers);
+    seenAuth = hdrs.get("authorization") ?? "";
+    seenAccountId = hdrs.get("chatgpt-account-id") ?? "";
+    return new Response(
+      JSON.stringify({
+        models: [
+          { slug: "codex-auto-review", visibility: "hide", priority: 0, supported_in_api: true },
+          { slug: "gpt-6.1-sol", visibility: "list", priority: 5, supported_in_api: true },
+          { slug: "gpt-6.2-sol", visibility: "list", priority: 1, supported_in_api: true },
+          { slug: "gpt-disabled", visibility: "list", priority: 2, supported_in_api: false },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const models = await listProviderModels(
+    {
+      kind: "openai-chatgpt",
+      authKind: "chatgpt_plan",
+      apiShape: "plan",
+      accessToken: fakeJwt,
+    },
+    { fetch: fakeFetch },
+  );
+  assert.ok(seenUrl.includes("/backend-api/codex/models?client_version="));
+  assert.equal(seenAuth, `Bearer ${fakeJwt}`);
+  assert.equal(seenAccountId, "acct_from_jwt");
+  assert.deepEqual(
+    models.map((m) => m.id),
+    ["gpt-6.2-sol", "gpt-6.1-sol"],
+  );
 });

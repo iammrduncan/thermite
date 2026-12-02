@@ -250,9 +250,10 @@ async function defaultTestProvider(
     );
   }
   let { apiKey, accessToken } = input;
+  let accountId: S | undefined;
   if (usingStored && input.providerId && store) {
     const creds = await store.resolveCredentials(input.providerId);
-    [apiKey, accessToken] = [creds.apiKey, creds.accessToken];
+    [apiKey, accessToken, accountId] = [creds.apiKey, creds.accessToken, creds.accountId];
   }
   if (authKind === "api_key" && !apiKey && !accessToken)
     return { ok: false, latencyMs: 0, error: "API key is required to test this provider." };
@@ -280,7 +281,7 @@ async function defaultTestProvider(
   }
   const headers = usingStored ? saved?.headers : undefined;
   const probe = await Prov.testProviderConnection(
-    { kind: entry.id, authKind, apiShape, baseUrl, headers, apiKey, accessToken },
+    { kind: entry.id, authKind, apiShape, baseUrl, headers, apiKey, accessToken, accountId },
     { timeoutMs: 3_000, fetch: (u, init) => fetch(u, { ...init, redirect: "manual" }) },
   );
   return probe.ok

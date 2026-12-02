@@ -278,6 +278,22 @@ export const removeRunDirective = (runId: S, directiveId: S) =>
     { action: "remove", directiveId },
   );
 
+function normalizeIsoTimestamp(raw: unknown): S {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const d = new Date(raw);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const d = new Date(Number(trimmed));
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+    return trimmed;
+  }
+  return new Date().toISOString();
+}
+
 let liveSeq = 0;
 export function subscribeRunLive(
   runId: S,
@@ -290,8 +306,13 @@ export function subscribeRunLive(
   es.addEventListener("live", (ev) => {
     const raw = (ev as MessageEvent<S>).data;
     try {
-      const p = JSON.parse(raw) as Omit<LiveMessage, "id">;
-      onEvent({ id: ++liveSeq, subject: p.subject, data: p.data, at: p.at });
+      const p = JSON.parse(raw) as { subject?: unknown; data?: unknown; at?: unknown };
+      onEvent({
+        id: ++liveSeq,
+        subject: typeof p.subject === "string" ? p.subject : "live",
+        data: p.data,
+        at: normalizeIsoTimestamp(p.at),
+      });
     } catch {
       onEvent({ id: ++liveSeq, subject: "live", data: raw, at: new Date().toISOString() });
     }
@@ -307,9 +328,9 @@ export const runTone = (s: S): Tone =>
 export const machineTone = (s: S): Tone =>
   s === "online" ? "good" : s === "draining" ? "needs" : s === "offline" ? "wrong" : "none";
 
-export function formatRelativeAge(iso?: S): S {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
+export function formatRelativeAge(iso?: S | number): S {
+  if (iso === undefined || iso === null || iso === "") return "";
+  const ms = typeof iso === "number" ? iso : Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   const diffSec = Math.floor((Date.now() - ms) / 1000);
   if (diffSec < 5) return "just now";
