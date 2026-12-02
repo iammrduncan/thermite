@@ -245,7 +245,12 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   assert.match(natsConf, /^http_port:\s*8222$/m);
   assert.match(natsConf, /jetstream\s*\{[\s\S]*store_dir:\s*\/data[\s\S]*\}/);
   assert.match(natsConf, /websocket\s*\{[\s\S]*port:\s*9222[\s\S]*no_tls:\s*true[\s\S]*\}/);
-  assert.match(natsConf, /^include\s+\/etc\/nats\/dynamic\/users\.conf$/m);
+  assert.match(natsConf, /^include\s+\.\/dynamic\/users\.conf$/m);
+  assert.equal(
+    /^include\s+\//m.test(natsConf),
+    false,
+    "NATS resolves include paths relative to nats.conf; leading '/' breaks startup",
+  );
 
   const thermiteSvc = await readFile(repoFile("deploy/systemd/thermite.service"), "utf8");
   assert.ok(thermiteSvc.includes("RemainAfterExit=yes"));
@@ -328,6 +333,14 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   assert.ok(setupSh.includes("build_local_image_if_needed"));
   assert.ok(setupSh.includes("podman build --format docker"));
   assert.ok(setupSh.includes("journalctl -u thermite.service"));
+  assert.ok(setupSh.includes("Starting Thermite stack"));
+  assert.match(
+    setupSh,
+    /if \[\[ "\$was_active" -eq 0 \]\]; then[\s\S]*?"\$THERMITE_BIN_LINK" down(?![^\n]*-v\b)/,
+    "setup.sh must clear stale containers without -v when thermite.service is not active",
+  );
+  assert.ok(setupSh.includes("Restarting Thermite stack with rebuilt Control image..."));
+  assert.ok(setupSh.includes("systemctl restart thermite.service"));
   assert.ok(setupSh.includes('"$THERMITE_BIN_LINK" logs --tail 40 control'));
   assert.ok(setupSh.includes('rm -f -- "$tmp"'));
   assert.equal(
@@ -2210,6 +2223,132 @@ exit 0
     assert.ok(fallbackLines[0]?.includes("run --rm -T --no-deps control "));
     assert.ok(fallbackLines[0]?.includes("--init-nats-config"));
     assert.ok(fallbackLines[1]?.includes("up -d --no-build"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("setup.sh start_and_verify cleans stale containers when inactive, logs start progress, and restarts on active local rebuild", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-start-verify-test-"));
+  const fakeBinDir = join(dir, "bin");
+  const actionLog = join(dir, "actions.log");
+  await mkdir(fakeBinDir, { recursive: true });
+
+  const fakeThermite = join(fakeBinDir, "thermite");
+  await writeFile(
+    fakeThermite,
+    `#!/usr/bin/env bash
+printf 'thermite %s\\n' "$*" >> "${actionLog}"
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeThermite, 0o755);
+
+  const fakeSystemctl = join(fakeBinDir, "systemctl");
+  await writeFile(
+    fakeSystemctl,
+    `#!/usr/bin/env bash
+printf 'systemctl %s\\n' "$*" >> "${actionLog}"
+if [[ "\${1:-}" == "is-active" ]]; then
+  [[ "\${FAKE_WAS_ACTIVE:-0}" == "1" ]]
+  exit $?
+fi
+if [[ "\${1:-}" == "restart" && "\${FAKE_FAIL_RESTART:-0}" == "1" ]]; then
+  exit 1
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeSystemctl, 0o755);
+
+  const fakeJournalctl = join(fakeBinDir, "journalctl");
+  await writeFile(
+    fakeJournalctl,
+    `#!/usr/bin/env bash
+printf 'journalctl %s\\n' "$*" >> "${actionLog}"
+printf 'fake-journal-tail\\n'
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeJournalctl, 0o755);
+
+  const fakeCurl = join(fakeBinDir, "curl");
+  await writeFile(fakeCurl, "#!/usr/bin/env bash\nexit 0\n", "utf8");
+  await chmod(fakeCurl, 0o755);
+
+  const runStartAndVerify = (opts: {
+    wasActive: "0" | "1";
+    localBuilt: "0" | "1";
+    failRestart?: "0" | "1";
+  }) =>
+    runCmd(
+      "bash",
+      [
+        "-c",
+        `source "$1"; NO_RUNNER=1; LOCAL_IMAGE_BUILT=${opts.localBuilt}; start_and_verify`,
+        "_",
+        repoFile("setup.sh"),
+      ],
+      {
+        env: {
+          ...process.env,
+          PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+          THERMITE_BIN_LINK: fakeThermite,
+          FAKE_WAS_ACTIVE: opts.wasActive,
+          FAKE_FAIL_RESTART: opts.failRestart ?? "0",
+        },
+      },
+    );
+
+  try {
+    // 1. Inactive service (fresh boot or retry after failed boot): cleans stale containers without -v before enable --now.
+    await writeFile(actionLog, "", "utf8");
+    const inactiveRes = await runStartAndVerify({ wasActive: "0", localBuilt: "0" });
+    assert.equal(inactiveRes.status, 0, inactiveRes.stderr);
+    assert.ok(
+      inactiveRes.stdout.includes(
+        "Starting Thermite stack (first run pulls PostgreSQL + NATS images)...",
+      ),
+    );
+    const inactiveLines = (await readFile(actionLog, "utf8")).trim().split("\n");
+    const downIdx = inactiveLines.indexOf("thermite down");
+    const enableIdx = inactiveLines.indexOf(
+      "systemctl enable --now thermite.service thermite-control.path",
+    );
+    assert.ok(downIdx >= 0, "inactive start must invoke 'thermite down' to clear stale containers");
+    assert.ok(enableIdx > downIdx, "'thermite down' must run before 'systemctl enable --now'");
+    assert.equal(
+      inactiveLines.some((l) => l.includes(" -v")),
+      false,
+      "stale container cleanup must preserve volumes (never pass -v)",
+    );
+
+    // 2. Active service + locally rebuilt Control image: skips pre-down and runs systemctl restart.
+    await writeFile(actionLog, "", "utf8");
+    const activeRebuildRes = await runStartAndVerify({ wasActive: "1", localBuilt: "1" });
+    assert.equal(activeRebuildRes.status, 0, activeRebuildRes.stderr);
+    assert.ok(
+      activeRebuildRes.stdout.includes("Restarting Thermite stack with rebuilt Control image..."),
+    );
+    const activeLines = (await readFile(actionLog, "utf8")).trim().split("\n");
+    assert.equal(activeLines.includes("thermite down"), false);
+    assert.ok(activeLines.includes("systemctl restart thermite.service"));
+
+    // 3. Failed restart dumps journalctl tail and dies with clear error message.
+    await writeFile(actionLog, "", "utf8");
+    const failRestartRes = await runStartAndVerify({
+      wasActive: "1",
+      localBuilt: "1",
+      failRestart: "1",
+    });
+    assert.notEqual(failRestartRes.status, 0);
+    assert.ok(failRestartRes.stderr.includes("fake-journal-tail"));
+    assert.ok(failRestartRes.stderr.includes("Failed to restart thermite.service."));
+    const failLines = (await readFile(actionLog, "utf8")).trim().split("\n");
+    assert.ok(failLines.includes("journalctl -u thermite.service -n 40 --no-pager"));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

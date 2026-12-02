@@ -937,6 +937,12 @@ start_and_verify() {
     was_active=1
   fi
   systemctl daemon-reload
+  if [[ "$was_active" -eq 0 ]]; then
+    # Clear any stale containers from a prior failed boot (preserves volumes)
+    # so Compose binds newly installed config file inodes cleanly.
+    "$THERMITE_BIN_LINK" down >/dev/null 2>&1 || true
+  fi
+  printf 'Starting Thermite stack (first run pulls PostgreSQL + NATS images)...\n'
   # thermite.service runs `/usr/local/bin/thermite up`, which bootstraps authenticated
   # NATS NKeys + users.conf BEFORE starting NATS (zero unauthenticated boot window).
   if ! systemctl enable --now thermite.service thermite-control.path; then
@@ -947,7 +953,14 @@ start_and_verify() {
     die "Failed to start thermite.service."
   fi
   if [[ "$was_active" -eq 1 && "$LOCAL_IMAGE_BUILT" -eq 1 ]]; then
-    "$THERMITE_BIN_LINK" up
+    printf 'Restarting Thermite stack with rebuilt Control image...\n'
+    if ! systemctl restart thermite.service; then
+      if command -v journalctl >/dev/null 2>&1; then
+        printf '\nRecent thermite.service journal:\n' >&2
+        journalctl -u thermite.service -n 40 --no-pager >&2 || true
+      fi
+      die "Failed to restart thermite.service."
+    fi
   fi
 
   local health_url="http://127.0.0.1:${PORT}/v1/health"
