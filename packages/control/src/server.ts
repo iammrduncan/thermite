@@ -38,6 +38,7 @@ type O5 = {
   devDemoTokens?: () => Record<string, unknown>;
   portalDistDir?: S;
   providerStore?: ProviderStore;
+  oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
   onPluginInstall?: OnPluginInstall;
@@ -178,6 +179,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     now,
     devDemoTokens: opts.devDemoTokens,
     portalDistDir: opts.portalDistDir,
+    oauthFetch: opts.oauthFetch,
     testProvider: opts.testProvider,
     resolveProviderHost: opts.resolveProviderHost,
   });

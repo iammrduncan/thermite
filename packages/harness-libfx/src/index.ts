@@ -45,6 +45,8 @@ export function createInMemoryPersistence() {
 }
 
 export type InMemoryPersistence = ReturnType<typeof createInMemoryPersistence>;
+export * as chatgptSignIn from "libfx/chatgpt";
+export * as grokSignIn from "libfx/grok";
 export * from "./anthropic-shim.ts";
 export * from "./guards.ts";
 export * from "./harness.ts";

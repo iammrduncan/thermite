@@ -11,7 +11,7 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Schema / Core version | `1.0.0-alpha.0` |
 | Core actions (`CORE_ACTIONS`) | **35** |
 | MCP tool coverage | **35 / 35 (100%)** |
-| Special non-MCP endpoints | **17** |
+| Special non-MCP endpoints | **22** |
 | First-class ergonomic CLI commands | **15** |
 
 ## Policy Profile Coverage Matrix
@@ -164,9 +164,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`terminal.input`**<br>Send terminal input. | `POST /v1/runs/:runId/terminal` | `terminal_input` | `thermite terminal input` | `terminal:input`<br>mutating | `runId` (string, required)<br>`laneId` (string, optional)<br>`data` (string, required) |
 
-## Special Non-MCP Endpoints (17)
+## Special Non-MCP Endpoints (22)
 
-The Control server exposes 17 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
+The Control server exposes 22 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
 
 | Endpoint | Group | Auth | Summary | Why Non-MCP |
 | --- | --- | --- | --- | --- |
@@ -183,6 +183,11 @@ The Control server exposes 17 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `POST /v1/providers`<br>(`providers.connect`) | `settings` | `settings:write` | Connect or update a model provider and seal its credentials at rest. | Ingests raw provider credentials directly into Control's encrypted secrets store outside MCP. |
 | `POST /v1/providers/test`<br>(`providers.test`) | `settings` | `settings:write` | Run an SSRF-hardened live connectivity check against a model provider. | Credentialed outbound connectivity probe for Setup and onboarding outside MCP. |
 | `DELETE /v1/providers/:providerId`<br>(`providers.remove`) | `settings` | `settings:write` | Remove a connected model provider and delete its sealed credentials. | Credentialed provider removal route managed by Control outside MCP. |
+| `POST /v1/providers/signin/start`<br>(`providers.signin_start`) | `settings` | `settings:write` | Start an OAuth or device-code provider sign-in session. | Initiates interactive browser or device-code sign-in inside Control; OAuth secrets never leave Control. |
+| `GET /v1/providers/signin/:id`<br>(`providers.signin_poll`) | `settings` | `settings:write` | Poll an active provider sign-in session once without blocking. | Checks interactive OAuth or device-code completion inside Control without exposing tokens or device secrets. |
+| `POST /v1/providers/signin/:id/finish`<br>(`providers.signin_finish`) | `settings` | `settings:write` | Complete a paste-based provider sign-in with an authorization code or callback URL. | Exchanges pasted OAuth codes inside Control and seals credentials directly into the secrets store. |
+| `DELETE /v1/providers/signin/:id`<br>(`providers.signin_cancel`) | `settings` | `settings:write` | Cancel and discard an in-progress provider sign-in session. | Clears in-memory OAuth/device-code session secrets inside Control outside MCP. |
+| `GET /v1/providers/signin/callback`<br>(`providers.signin_callback`) | `settings` | `none` | Browser OAuth redirect callback completing a PKCE sign-in session. | Browser redirect target validated by single-use 192-bit session/state token; returns static CSP-locked HTML. |
 | `GET /v1/samples/matmul-cpu`<br>(`samples.matmul_cpu`) | `runs` | `runs:read` | Fetch the bundled matmul-cpu starter campaign YAML. | Bundled starter campaign manifest helper for onboarding and quick-start flows. |
 | `POST /mcp`<br>(`system.mcp`) | `system` | `bearer_or_session` | Streamable HTTP JSON-RPC 2.0 endpoint for policy-filtered MCP tools. | This endpoint is the MCP protocol transport itself, not a tool invoked inside MCP. |
 | `GET/POST /git/:repoId.git/*`<br>(`system.git`) | `system` | `job_token` | Read-only Git Smart HTTP fetch gated by short-lived job tokens. | Binary Git Smart HTTP wire transport for runner clones; pushes (git-receive-pack) are disabled. |

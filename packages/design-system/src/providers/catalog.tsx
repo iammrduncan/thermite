@@ -130,6 +130,7 @@ export function ProviderCatalog({
     ...shown.filter((e) => e.group !== "sign-in" && e.signIn).sort(byOrder),
   ];
   const custom = providers.find((e) => e.group === "custom");
+  const hasLocal = shown.some((e) => e.group === "local");
   const q = query.trim().toLowerCase();
   const matches = (e: ProviderCatalogEntry) =>
     e.name.toLowerCase().includes(q) ||
@@ -186,7 +187,7 @@ export function ProviderCatalog({
         </ProviderGroup>
       ) : (
         <>
-          {(signIns.length > 0 || custom) && (
+          {signIns.length > 0 && (
             <ProviderGroup
               title="Sign in"
               about={words?.signIn ?? "With an account you already have. Nothing to paste."}
@@ -194,11 +195,11 @@ export function ProviderCatalog({
               {signIns.map((e) => (
                 <ProviderTile key={`s-${e.id}`} entry={e} onPick={() => choose(e)} />
               ))}
-              {custom && <ProviderTile entry={custom} onPick={() => choose(custom)} />}
             </ProviderGroup>
           )}
           {GROUPS.map(([group, title, worded]) => {
             const entries = shown.filter((e) => e.group === group).sort(byOrder);
+            if (group === "local" && custom && entries.length > 0) entries.push(custom);
             if (entries.length === 0) return null;
             return (
               <ProviderGroup key={group} title={title} about={worded ? words?.[worded] : undefined}>
@@ -206,6 +207,7 @@ export function ProviderCatalog({
               </ProviderGroup>
             );
           })}
+          {!hasLocal && custom && <ProviderGroup title="Custom">{tile(custom)}</ProviderGroup>}
           {brought.map((plugin) => (
             <ProviderGroup
               key={`plugin-${plugin}`}
@@ -237,7 +239,9 @@ function ProviderGroup({
     <section className="grid gap-2" aria-label={title}>
       <h3 className="text-sm font-medium">{title}</h3>
       {about && <p className="-mt-1 text-sm text-muted-foreground">{about}</p>}
-      <div className="grid gap-2 sm:grid-cols-2">{children}</div>
+      <div className="grid gap-2 [grid-template-columns:repeat(auto-fill,minmax(min(100%,15rem),1fr))]">
+        {children}
+      </div>
     </section>
   );
 }
@@ -259,11 +263,13 @@ function ProviderTile({
     >
       <ProviderMark entry={entry} />
       <span className="min-w-0 flex-1">
-        <span className="flex items-baseline gap-2">
-          <span className="truncate font-medium">{entry.name}</span>
+        <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="font-medium leading-snug">{entry.name}</span>
           {found && <span className="shrink-0 text-xs text-brand-accent">Found here</span>}
         </span>
-        <span className="block truncate text-xs text-muted-foreground">{entry.about}</span>
+        <span className="line-clamp-2 text-xs leading-snug text-muted-foreground">
+          {entry.about}
+        </span>
       </span>
     </button>
   );
@@ -302,7 +308,8 @@ export function ProviderConnectCard({
     (entry.id === "ollama" ||
       entry.id === "lmstudio" ||
       entry.id === "llama-cpp" ||
-      entry.id === "llamacpp");
+      entry.id === "llamacpp" ||
+      entry.id === "vllm");
 
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState(found?.baseUrl ?? entry.baseUrl ?? "");

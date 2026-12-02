@@ -381,7 +381,7 @@ export function generateApiDocsMarkdown() {
   out.push(`## Special Non-MCP Endpoints (${summary.nonMcpEndpoints})`);
   out.push("");
   out.push(
-    "The Control server exposes 17 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.",
+    `The Control server exposes ${summary.nonMcpEndpoints} non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.`,
   );
   out.push("");
   out.push("| Endpoint | Group | Auth | Summary | Why Non-MCP |");

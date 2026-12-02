@@ -1,5 +1,5 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
-import type { ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
+import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
 import type { OutputOf } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
 
@@ -41,6 +41,28 @@ export type ProviderTestResult = {
   latencyMs: number;
   models?: Array<{ id: S; name?: S }>;
   error?: S;
+};
+export type ProviderSignInState = Readonly<
+  DeviceSignInState & {
+    kind: S;
+    intervalMs?: number;
+    supportsPasteFallback?: B;
+    supportsDeviceFallback?: B;
+  }
+>;
+export type ProviderSignInPollResult = Readonly<{
+  status: "pending" | "done" | "error";
+  signIn?: ProviderSignInState;
+  provider?: ProviderRecord;
+  error?: S;
+}>;
+export type ConnectProviderBody = {
+  kind: S;
+  name?: S;
+  baseUrl?: S;
+  apiKey?: S;
+  serviceAccount?: S;
+  config?: Record<S, unknown>;
 };
 export type OnboardingState = {
   step?: number;
@@ -117,8 +139,25 @@ export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
 export const getProviderCatalog = () =>
   reqJson<{ providers: ProviderCatalogEntry[] }>("/v1/providers/catalog");
 export const listProviders = () => reqJson<{ providers: ProviderRecord[] }>("/v1/providers");
-export const connectProvider = (body: Record<S, S | undefined>) =>
+export const connectProvider = (body: ConnectProviderBody) =>
   post<{ provider: ProviderRecord }>("/v1/providers", body);
+export const startProviderSignIn = (body: {
+  kind: S;
+  way?: "device" | "redirect" | "paste";
+  name?: S;
+  callbackOrigin?: S;
+}) => post<{ signIn: ProviderSignInState }>("/v1/providers/signin/start", body);
+export const pollProviderSignIn = (id: S) =>
+  reqJson<ProviderSignInPollResult>(`/v1/providers/signin/${encodeURIComponent(id)}`);
+export const finishProviderSignIn = (id: S, code: S) =>
+  post<{ status: "done"; provider: ProviderRecord }>(
+    `/v1/providers/signin/${encodeURIComponent(id)}/finish`,
+    { code },
+  );
+export const cancelProviderSignIn = (id: S) =>
+  reqJson<{ cancelled: true }>(`/v1/providers/signin/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
 export const testProvider = (body: { providerId?: S; kind: S; baseUrl?: S; apiKey?: S }) =>
   post<ProviderTestResult>("/v1/providers/test", body);
 export const removeProvider = (id: S) =>

@@ -67,7 +67,15 @@ const strip = ({ $schema: _, ...rest }: Schema): Schema => rest;
 const pParams = (p: S) => Array.from(p.matchAll(PARAM_RE), (m) => m[1] ?? "").filter(Boolean);
 const oaPath = (p: S) => p.replace(PARAM_RE, "{$1}");
 const groupOf = (d: Api.ActionDef) => d.name.split(".")[0] || "plugins";
-const BOOL_K = new Set(["ok", "valid", "hasOwner", "authenticated", "noAuthLoopback", "removed"]);
+const BOOL_K = new Set([
+  "ok",
+  "valid",
+  "hasOwner",
+  "authenticated",
+  "noAuthLoopback",
+  "removed",
+  "cancelled",
+]);
 const strObj = (keys: S, req = keys): Schema => {
   const prop = (k: S) =>
     BOOL_K.has(k)
@@ -76,7 +84,7 @@ const strObj = (keys: S, req = keys): Schema => {
         ? { type: "number" }
         : k === "providers" || k === "models"
           ? { type: "array", items: { type: "object" } }
-          : k === "provider"
+          : k === "provider" || k === "signIn"
             ? { type: "object" }
             : { type: "string" };
   return {
@@ -235,6 +243,44 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     "Remove a connected model provider and delete its sealed credentials.",
     "Credentialed provider removal route managed by Control outside MCP.",
     { outputSchema: strObj("providerId removed") },
+  ),
+  sp(
+    "providers.signin_start|POST|/v1/providers/signin/start|settings|settings:write",
+    "Start an OAuth or device-code provider sign-in session.",
+    "Initiates interactive browser or device-code sign-in inside Control; OAuth secrets never leave Control.",
+    {
+      exampleInput: { kind: "openai-chatgpt" },
+      inputSchema: strObj("kind way name callbackOrigin", "kind"),
+      outputSchema: strObj("signIn"),
+    },
+  ),
+  sp(
+    "providers.signin_poll|GET|/v1/providers/signin/:id|settings|settings:write",
+    "Poll an active provider sign-in session once without blocking.",
+    "Checks interactive OAuth or device-code completion inside Control without exposing tokens or device secrets.",
+    { outputSchema: strObj("status signIn provider error", "status") },
+  ),
+  sp(
+    "providers.signin_finish|POST|/v1/providers/signin/:id/finish|settings|settings:write",
+    "Complete a paste-based provider sign-in with an authorization code or callback URL.",
+    "Exchanges pasted OAuth codes inside Control and seals credentials directly into the secrets store.",
+    {
+      exampleInput: { code: "auth-code-example" },
+      inputSchema: strObj("code"),
+      outputSchema: strObj("status provider"),
+    },
+  ),
+  sp(
+    "providers.signin_cancel|DELETE|/v1/providers/signin/:id|settings|settings:write",
+    "Cancel and discard an in-progress provider sign-in session.",
+    "Clears in-memory OAuth/device-code session secrets inside Control outside MCP.",
+    { outputSchema: strObj("cancelled") },
+  ),
+  sp(
+    "providers.signin_callback|GET|/v1/providers/signin/callback|settings|none",
+    "Browser OAuth redirect callback completing a PKCE sign-in session.",
+    "Browser redirect target validated by single-use 192-bit session/state token; returns static CSP-locked HTML.",
+    { tryable: false },
   ),
   sp(
     "samples.matmul_cpu|GET|/v1/samples/matmul-cpu|runs|runs:read",

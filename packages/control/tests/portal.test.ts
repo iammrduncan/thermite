@@ -90,6 +90,10 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/providers", "post"],
       ["/v1/providers/test", "post"],
       ["/v1/providers/{providerId}", "delete"],
+      ["/v1/providers/signin/start", "post"],
+      ["/v1/providers/signin/{id}", "get"],
+      ["/v1/providers/signin/{id}/finish", "post"],
+      ["/v1/providers/signin/{id}", "delete"],
       ["/v1/samples/matmul-cpu", "get"],
       ["/mcp", "post"],
     ] as const) {
@@ -103,7 +107,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 17);
+    assert.equal(cat.summary.nonMcpEndpoints, 22);
     assert.equal(cat.summary.byProfile.owner, CORE_ACTIONS.length);
     assert.equal(cat.summary.byProfile.run_worker, 0);
     assert.equal(cat.summary.byProfile.run_advisor, 0);
@@ -169,6 +173,11 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/providers",
       "POST /v1/providers/test",
       "DELETE /v1/providers/:providerId",
+      "POST /v1/providers/signin/start",
+      "GET /v1/providers/signin/:id",
+      "POST /v1/providers/signin/:id/finish",
+      "DELETE /v1/providers/signin/:id",
+      "GET /v1/providers/signin/callback",
       "GET /v1/samples/matmul-cpu",
       "POST /mcp",
       "GET/POST /git/:repoId.git/*",

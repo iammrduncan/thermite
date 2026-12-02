@@ -6,6 +6,7 @@
       "name": "Vercel AI Gateway",
       "about": "Unified gateway across frontier models with caching and metering",
       "group": "sign-in",
+      "connect": "key",
       "authKind": "gateway",
       "apiShape": "gateway",
       "baseUrl": "https://ai-gateway.vercel.sh/v1",

@@ -89,6 +89,7 @@ export function DeviceCodePanel({
   onStart,
   onRetry,
   onSwitchToPaste,
+  onSwitchToDevice,
   onSubmitCode,
 }: {
   providerName: string;
@@ -100,11 +101,17 @@ export function DeviceCodePanel({
   onStart?: () => void;
   onRetry?: () => void;
   onSwitchToPaste?: () => void;
+  onSwitchToDevice?: () => void;
   onSubmitCode?: (code: string) => void | Promise<void>;
 }) {
   const [code, setCode] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const [submitting, setSubmitting] = useState(false);
+
+  const signInId = signIn?.id;
+  useEffect(() => {
+    if (signInId) setCode("");
+  }, [signInId]);
 
   useEffect(() => {
     if (!signIn) return;
@@ -212,20 +219,29 @@ export function DeviceCodePanel({
             </a>
             , and approve {appName}.
           </li>
-          <li>Copy the code it shows and paste it here.</li>
+          <li>Copy the code or callback URL it shows and paste it here.</li>
         </ol>
         <Input
-          aria-label="Code"
+          aria-label="Code or callback URL"
           autoComplete="off"
           required
           value={code}
           onChange={(e) => setCode(e.target.value)}
-          placeholder="The code"
+          placeholder="Paste the code or callback URL"
         />
         <Button type="submit" className="justify-self-start" disabled={submitting}>
           {submitting ? "Checking…" : "Finish"}
         </Button>
         {waiting}
+        {onSwitchToDevice && (
+          <button
+            type="button"
+            className="justify-self-start text-sm text-muted-foreground underline underline-offset-4"
+            onClick={onSwitchToDevice}
+          >
+            Use a device code instead
+          </button>
+        )}
       </form>
     );
   }
@@ -263,6 +279,15 @@ export function DeviceCodePanel({
         </div>
       </div>
       {waiting}
+      {onSwitchToPaste && (
+        <button
+          type="button"
+          className="justify-self-start text-sm text-muted-foreground underline underline-offset-4"
+          onClick={onSwitchToPaste}
+        >
+          Device code disabled? Sign in in your browser instead
+        </button>
+      )}
     </div>
   );
 }

@@ -43,7 +43,51 @@ const CONNECT_PROVIDER_SCHEMA = z.object({
   accountId: z.string().optional(),
   serviceAccount: z.string().optional(),
   expiresAt: z.number().finite().optional(),
+  fields: z.record(z.string(), z.string()).optional(),
+  modelIds: z.array(z.string()).optional(),
+  contextWindow: z.number().int().positive().nullable().optional(),
 });
+const START_SIGNIN_SCHEMA = z.object({
+  kind: z.string().trim().min(1),
+  way: z.enum(["device", "redirect", "paste"]).optional(),
+  name: z.string().max(200).optional(),
+  callbackOrigin: z.string().max(512).optional(),
+});
+const FINISH_SIGNIN_SCHEMA = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(1)
+    .max(16 * 1024),
+});
+const SIGNIN_CALLBACK_OK_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Connected to Thermite</title>
+  </head>
+  <body>
+    <main>
+      <h1>Connected to Thermite — you can close this tab.</h1>
+      <p>Return to Thermite to continue.</p>
+    </main>
+  </body>
+</html>`;
+const SIGNIN_CALLBACK_ERR_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign-in did not finish — Thermite</title>
+  </head>
+  <body>
+    <main>
+      <h1>Sign-in could not be completed.</h1>
+      <p>Return to Thermite and start the sign-in again, or close this tab.</p>
+    </main>
+  </body>
+</html>`;
 const TEST_PROVIDER_SCHEMA = z.object({
   providerId: z.string().optional(),
   kind: z.string().optional(),
@@ -78,6 +122,7 @@ type O2 = {
   devDemoTokens?: () => Obj;
   portalDistDir?: S;
   providerStore?: Prov.ProviderStore;
+  oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
 };
@@ -356,6 +401,13 @@ export function createRestHandler(opts: RestHandlerOptions) {
   const sec = (r: IncomingMessage) => r.headers["x-forwarded-proto"] === "https";
   const ca = opts.busCaPem ? { busCaPem: opts.busCaPem } : {};
   const health = { ok: true, version: THERMITE_VERSION, natsUrl, wsFallbackUrl, ...ca };
+  const providerSignIn = opts.providerStore
+    ? Prov.createProviderSignInManager({
+        providerStore: opts.providerStore,
+        fetch: opts.oauthFetch,
+        now,
+      })
+    : null;
   const readObj = async (req: IncomingMessage) => asObj(await readJson(req));
   const requirePolicy = async (
     req: IncomingMessage,
@@ -382,6 +434,17 @@ export function createRestHandler(opts: RestHandlerOptions) {
     const send = (st: number, body: unknown, h?: StrMap): true => {
       res.writeHead(st, body === null ? h : { "content-type": "application/json", ...h });
       res.end(body === null ? "" : JSON.stringify(body));
+      return true;
+    };
+    const sendSignInHtml = (st: number, html: S): true => {
+      res.writeHead(st, {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "default-src 'none'",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+      });
+      res.end(html);
       return true;
     };
     const sendPortal = (r: Ptl.PortalResponse): true => {
@@ -455,7 +518,13 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       if (key === "GET /v1/providers/catalog") {
         await requirePolicy(req, "settings:read");
-        return send(200, { providers: Prov.loadProviderCatalog() });
+        const hfSignInReady = Boolean(process.env.THERMITE_HF_OAUTH_CLIENT_ID?.trim());
+        const providers = Prov.loadProviderCatalog().map((entry) => {
+          if (entry.id !== "huggingface" || hfSignInReady) return entry;
+          const { signIn: _omit, ...rest } = entry;
+          return rest;
+        });
+        return send(200, { providers });
       }
       if (key === "GET /v1/providers") {
         await requirePolicy(req, "settings:read");
@@ -472,12 +541,80 @@ export function createRestHandler(opts: RestHandlerOptions) {
           throw new ThermiteError("VALIDATION_ERROR", "Invalid provider payload.", {
             issues: parsed.error.issues,
           });
-        const b = parsed.data;
+        const { fields, modelIds, contextWindow, config, ...b } = parsed.data;
+        const cleanModels = modelIds?.map((m) => m.trim()).filter(Boolean);
+        const hasExtraConfig =
+          config !== undefined ||
+          fields !== undefined ||
+          Boolean(cleanModels?.length) ||
+          typeof contextWindow === "number";
+        const mergedConfig = hasExtraConfig
+          ? {
+              ...(fields ? { ...fields } : {}),
+              ...(cleanModels?.length ? { modelIds: cleanModels } : {}),
+              ...(typeof contextWindow === "number" ? { contextWindow } : {}),
+              ...(config ?? {}),
+            }
+          : undefined;
         const entry = Prov.getProviderCatalogEntry(b.kind);
         if (entry && optStr(b.baseUrl))
           assertSafeProviderUrl(b.baseUrl ?? "", (b.authKind ?? entry.authKind) === "local_http");
-        const provider = await opts.providerStore.connectProvider(b);
+        const provider = await opts.providerStore.connectProvider({
+          ...b,
+          ...(mergedConfig ? { config: mergedConfig } : {}),
+        });
         return send(200, { provider });
+      }
+      if (key === "POST /v1/providers/signin/start") {
+        await requirePolicy(req, "settings:write");
+        if (!providerSignIn)
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        const parsed = START_SIGNIN_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid provider sign-in payload.", {
+            issues: parsed.error.issues,
+          });
+        const signIn = await providerSignIn.start(parsed.data);
+        return send(200, { signIn }, { "cache-control": "no-store" });
+      }
+      if (key === "GET /v1/providers/signin/callback") {
+        A.assertNotInternalCaller(req);
+        if (!providerSignIn) return sendSignInHtml(503, SIGNIN_CALLBACK_ERR_HTML);
+        const result = await providerSignIn.handleCallback(url.searchParams);
+        return sendSignInHtml(
+          result.ok ? 200 : 400,
+          result.ok ? SIGNIN_CALLBACK_OK_HTML : SIGNIN_CALLBACK_ERR_HTML,
+        );
+      }
+      const pollSignIn = method === "GET" ? matchPath("/v1/providers/signin/:id", p) : null;
+      if (pollSignIn) {
+        await requirePolicy(req, "settings:write");
+        if (!providerSignIn)
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        const out = await providerSignIn.poll(pollSignIn.id ?? "");
+        return send(200, out, { "cache-control": "no-store" });
+      }
+      const finishSignIn =
+        method === "POST" ? matchPath("/v1/providers/signin/:id/finish", p) : null;
+      if (finishSignIn) {
+        await requirePolicy(req, "settings:write");
+        if (!providerSignIn)
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        const parsed = FINISH_SIGNIN_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid provider sign-in finish payload.", {
+            issues: parsed.error.issues,
+          });
+        const out = await providerSignIn.finish(finishSignIn.id ?? "", parsed.data.code);
+        return send(200, out, { "cache-control": "no-store" });
+      }
+      const cancelSignIn = method === "DELETE" ? matchPath("/v1/providers/signin/:id", p) : null;
+      if (cancelSignIn) {
+        await requirePolicy(req, "settings:write");
+        if (!providerSignIn)
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        providerSignIn.cancel(cancelSignIn.id ?? "");
+        return send(200, { cancelled: true }, { "cache-control": "no-store" });
       }
       if (key === "POST /v1/providers/test") {
         await requirePolicy(req, "settings:write");

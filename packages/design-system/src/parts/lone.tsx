@@ -1,4 +1,5 @@
 import type { ComponentProps, ReactNode } from "react";
+import { cn } from "../lib/utils.ts";
 
 /**
  * A standalone centered card page (such as sign-in or first-run setup): optional artwork and
@@ -26,7 +27,10 @@ export function Lone({
     <main className="flex min-h-dvh items-center justify-center bg-sidebar px-6 py-10">
       <div
         data-screen={kind}
-        className="flex w-full max-w-[400px] flex-col gap-6 rounded-xl border bg-card p-6 shadow-page sm:p-10"
+        className={cn(
+          "flex w-full flex-col gap-6 rounded-xl border bg-card p-6 shadow-page sm:p-10",
+          kind === "detail" ? "max-w-[600px]" : "max-w-[400px]",
+        )}
       >
         <div className="flex flex-col items-center gap-4">
           {art}

@@ -1,13 +1,11 @@
-import * as M from "@iammrduncan/magnesium/parts";
 import {
+  DeviceCodePanel,
   ProviderCatalog,
   type ProviderCatalogEntry,
-  ProviderMark,
+  type ProviderConnectPayload,
 } from "@iammrduncan/magnesium/providers";
-import { ArrowLeftIcon } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as Api from "./api.ts";
-import { FieldInput, useForm } from "./ui.tsx";
 
 type Props = {
   catalog: readonly ProviderCatalogEntry[] | null;
@@ -17,133 +15,236 @@ type Props = {
   onConnected: (p: Api.ProviderRecord) => void | Promise<void>;
 };
 
-export function ProviderPanel({ catalog, loading, error, onRetry, onConnected }: Props) {
-  const [picked, setPicked] = useState<ProviderCatalogEntry | null>(null);
-  const f = useForm({ name: "", baseUrl: "", apiKey: "", sa: "" });
-  const [busy, setBusy] = useState<"test" | "save" | null>(null);
-  const [res, setRes] = useState<Api.ProviderTestResult | null>(null);
-  const [err, setErr] = useState("");
+type SignInWay = "device" | "redirect" | "paste";
+type SignInReq = { seq: number; way?: SignInWay };
 
-  const onPick = (entry: ProviderCatalogEntry) => {
-    setPicked(entry);
-    f.reset({ name: entry.name, baseUrl: entry.baseUrl ?? "" });
-    setRes(null);
-    setErr("");
+function ProviderSignInFlow({
+  entry,
+  onConnected,
+}: {
+  entry: ProviderCatalogEntry;
+  onConnected: (p: Api.ProviderRecord) => void | Promise<void>;
+}) {
+  const autoStart = entry.connect === "device";
+  const [req, setReq] = useState<SignInReq>(() => ({ seq: autoStart ? 1 : 0 }));
+  const [signIn, setSignIn] = useState<Api.ProviderSignInState | null>(null);
+  const [loading, setLoading] = useState(autoStart);
+  const [error, setError] = useState("");
+
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+
+  const settledRef = useRef(false);
+  const finishingRef = useRef(false);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const stopPollRef = useRef<(() => void) | null>(null);
+
+  const launch = (way?: SignInWay) => {
+    setError("");
+    setSignIn(null);
+    setLoading(true);
+    setReq((prev) => ({ seq: prev.seq + 1, ...(way ? { way } : {}) }));
   };
 
-  if (!picked) {
-    return (
-      <ProviderCatalog
-        providers={catalog}
-        loading={loading}
-        error={error}
-        onRetry={onRetry}
-        appName="Thermite"
-        onPick={onPick}
-      />
-    );
-  }
+  useEffect(() => {
+    if (req.seq === 0) return;
 
-  const [isSA, isUrl, keyless] = [
-    picked.connect === "service-account",
-    picked.connect === "url",
-    Boolean(picked.keyless),
-  ];
-  const [url, key] = [f.values.baseUrl.trim(), f.values.apiKey.trim()];
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let activeId: string | null = null;
+    settledRef.current = false;
+    finishingRef.current = false;
+    activeSessionIdRef.current = null;
 
-  const onTest = () => {
-    setBusy("test");
-    setErr("");
-    setRes(null);
-    void Api.testProvider({
-      kind: picked.id,
-      ...(url ? { baseUrl: url } : {}),
-      ...(key ? { apiKey: key } : {}),
-    })
-      .then(setRes, (e) => setErr(Api.errMsg(e)))
-      .finally(() => setBusy(null));
-  };
-
-  const onSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    setBusy("save");
-    setErr("");
-    const body = {
-      kind: picked.id,
-      name: f.values.name.trim() || picked.name,
-      ...(url ? { baseUrl: url } : {}),
-      ...(isSA ? { serviceAccount: f.values.sa.trim() } : key ? { apiKey: key } : {}),
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
     };
-    void Api.connectProvider(body)
-      .then(
-        async ({ provider }) => {
-          setPicked(null);
-          await onConnected(provider);
+    stopPollRef.current = clearTimer;
+
+    const cancelActive = () => {
+      if (activeId && !settledRef.current) {
+        const id = activeId;
+        activeId = null;
+        void Api.cancelProviderSignIn(id).catch(() => {});
+      }
+    };
+
+    const schedulePoll = (id: string, delayMs: number, expiresAt: number) => {
+      if (cancelled || settledRef.current) return;
+      if (Date.now() >= expiresAt + 5000) return;
+      clearTimer();
+      timer = setTimeout(
+        () => {
+          timer = undefined;
+          void poll(id, delayMs, expiresAt);
         },
-        (er) => setErr(Api.errMsg(er)),
-      )
-      .finally(() => setBusy(null));
+        Math.max(1000, delayMs),
+      );
+    };
+
+    const poll = async (id: string, delayMs: number, expiresAt: number) => {
+      if (cancelled || settledRef.current) return;
+      try {
+        const res = await Api.pollProviderSignIn(id);
+        if (cancelled || settledRef.current) return;
+        if (res.status === "done" && res.provider) {
+          settledRef.current = true;
+          activeId = null;
+          activeSessionIdRef.current = null;
+          clearTimer();
+          await onConnectedRef.current(res.provider);
+          return;
+        }
+        if (res.status === "error") {
+          if (finishingRef.current) return;
+          activeId = null;
+          clearTimer();
+          setError(res.error || "Sign-in failed.");
+          return;
+        }
+        const nextDelay = res.signIn?.intervalMs ?? delayMs;
+        const nextExpires = res.signIn?.expiresAt ?? expiresAt;
+        schedulePoll(id, nextDelay, nextExpires);
+      } catch (err) {
+        if (cancelled || settledRef.current || finishingRef.current) return;
+        clearTimer();
+        setError(Api.errMsg(err));
+      }
+    };
+
+    void (async () => {
+      try {
+        const { signIn: started } = await Api.startProviderSignIn({
+          kind: entry.id,
+          name: entry.name,
+          callbackOrigin: window.location.origin,
+          ...(req.way ? { way: req.way } : {}),
+        });
+        if (cancelled) {
+          void Api.cancelProviderSignIn(started.id).catch(() => {});
+          return;
+        }
+        activeId = started.id;
+        activeSessionIdRef.current = started.id;
+        setSignIn(started);
+        setLoading(false);
+        schedulePoll(started.id, started.intervalMs ?? 3000, started.expiresAt);
+      } catch (err) {
+        if (cancelled) return;
+        setLoading(false);
+        setError(Api.errMsg(err));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      if (stopPollRef.current === clearTimer) stopPollRef.current = null;
+      activeSessionIdRef.current = null;
+      cancelActive();
+    };
+  }, [entry.id, entry.name, req]);
+
+  const handleSubmitCode = async (code: string) => {
+    if (!signIn || settledRef.current) return;
+    const id = signIn.id;
+    finishingRef.current = true;
+    try {
+      const res = await Api.finishProviderSignIn(id, code);
+      if (settledRef.current) return;
+      settledRef.current = true;
+      activeSessionIdRef.current = null;
+      stopPollRef.current?.();
+      await onConnectedRef.current(res.provider);
+    } catch (err) {
+      if (activeSessionIdRef.current === id) {
+        stopPollRef.current?.();
+        setError(Api.errMsg(err));
+      }
+    } finally {
+      finishingRef.current = false;
+    }
   };
 
   return (
-    <div className="flex flex-col gap-4">
-      <button
-        type="button"
-        onClick={() => setPicked(null)}
-        className="inline-flex items-center gap-1 self-start text-sm text-quiet hover:text-foreground"
-      >
-        <ArrowLeftIcon className="size-4" /> All providers
-      </button>
-      <div className="flex items-center gap-3">
-        <ProviderMark entry={picked} size={36} />
-        <div className="min-w-0">
-          <p className="truncate font-semibold">{picked.name}</p>
-          <p className="truncate text-xs text-soft">{picked.about}</p>
-        </div>
-      </div>
-      <M.Form onSubmit={onSubmit}>
-        <FieldInput f={f.bind("name", "Display name")} ph={picked.name} />
-        {(isUrl || Boolean(picked.baseUrl)) && (
-          <FieldInput
-            f={f.bind("baseUrl", isUrl ? "Base URL" : "Base URL (optional)")}
-            req={isUrl}
-            ph={picked.baseUrl ?? "http://127.0.0.1:11434/v1"}
-          />
-        )}
-        {isSA ? (
-          <FieldInput f={f.bind("sa", "Service account JSON")} req rows={4} mono />
-        ) : (
-          <FieldInput
-            f={f.bind("apiKey", keyless ? "API key (optional)" : "API key")}
-            req={!keyless}
-            secret
-            ph={keyless ? "Optional for local servers" : "Paste provider key"}
-          />
-        )}
-        {res && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <M.Chip tone={res.ok ? "good" : "wrong"}>
-              {res.ok ? `Reachable · ${res.latencyMs} ms` : "Connection failed"}
-            </M.Chip>
-            <span className="text-soft">
-              {res.ok
-                ? `${res.models?.length ?? 0} models detected`
-                : (res.error ?? "Check credentials.")}
-            </span>
-          </div>
-        )}
-        {err && <M.FormError>{err}</M.FormError>}
-        <M.Acts>
-          {!isSA && (
-            <M.Act type="button" disabled={busy !== null} onClick={onTest}>
-              {busy === "test" ? "Testing..." : "Test connection"}
-            </M.Act>
-          )}
-          <M.Act type="submit" look="main" disabled={busy !== null}>
-            {busy === "save" ? "Connecting..." : "Connect provider"}
-          </M.Act>
-        </M.Acts>
-      </M.Form>
-    </div>
+    <DeviceCodePanel
+      providerName={entry.name}
+      appName="Thermite"
+      signIn={signIn}
+      started={req.seq > 0}
+      loading={loading}
+      error={error}
+      onStart={() => launch()}
+      onRetry={() => launch(signIn?.way)}
+      onSwitchToPaste={signIn?.supportsPasteFallback ? () => launch("paste") : undefined}
+      onSwitchToDevice={signIn?.supportsDeviceFallback ? () => launch("device") : undefined}
+      onSubmitCode={handleSubmitCode}
+    />
+  );
+}
+
+function buildConnectBody(
+  payload: ProviderConnectPayload,
+  entry: ProviderCatalogEntry,
+): Api.ConnectProviderBody {
+  const baseUrl = payload.baseUrl?.trim();
+  const apiKey = payload.apiKey?.trim();
+  const serviceAccount = payload.serviceAccount?.trim();
+  const config: Record<string, unknown> = {};
+  if (payload.fields) {
+    for (const [k, v] of Object.entries(payload.fields)) {
+      const trimmed = v.trim();
+      if (trimmed) config[k] = trimmed;
+    }
+  }
+  if (payload.modelIds?.length) config.modelIds = payload.modelIds;
+  if (
+    typeof payload.contextWindow === "number" &&
+    Number.isFinite(payload.contextWindow) &&
+    payload.contextWindow > 0
+  ) {
+    config.contextWindow = payload.contextWindow;
+  }
+
+  return {
+    kind: payload.kind,
+    name: payload.name.trim() || entry.name,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(serviceAccount ? { serviceAccount } : {}),
+    ...(Object.keys(config).length > 0 ? { config } : {}),
+  };
+}
+
+export function ProviderPanel({ catalog, loading, error, onRetry, onConnected }: Props) {
+  const [catalogKey, setCatalogKey] = useState(0);
+
+  const handleConnected = async (provider: Api.ProviderRecord) => {
+    await onConnected(provider);
+    setCatalogKey((k) => k + 1);
+  };
+
+  const handleConnect = async (payload: ProviderConnectPayload, entry: ProviderCatalogEntry) => {
+    const { provider } = await Api.connectProvider(buildConnectBody(payload, entry));
+    await handleConnected(provider);
+  };
+
+  return (
+    <ProviderCatalog
+      key={catalogKey}
+      providers={catalog}
+      loading={loading}
+      error={error}
+      onRetry={onRetry}
+      allowLanHttp={true}
+      appName="Thermite"
+      onConnect={handleConnect}
+      renderSignIn={(entry) => (
+        <ProviderSignInFlow key={entry.id} entry={entry} onConnected={handleConnected} />
+      )}
+    />
   );
 }

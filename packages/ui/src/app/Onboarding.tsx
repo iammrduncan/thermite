@@ -1,7 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import type { ThermiteClient } from "@thermite/core/client";
 import { type FormEvent, useEffect, useState } from "react";
-import { Mark, Thermy } from "../brand/index.ts";
+import { Mark } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import { ProviderPanel } from "./ProviderPanel.tsx";
 import { FieldInput, useAsync, useForm } from "./ui.tsx";
@@ -111,7 +111,7 @@ export function Onboarding({
     });
 
   return (
-    <M.Lone art={<Thermy size="small" />} brand={<Mark />} name="Thermite" sentence={title}>
+    <M.Lone kind={step === 1 ? "form" : "detail"} brand={<Mark />} name="Thermite" sentence={title}>
       <p className="text-center text-xs text-quiet tabular-nums">
         Step {step} of 3 · {step === 1 ? "Account" : step === 2 ? "Provider" : "Campaign"}
       </p>
@@ -166,7 +166,7 @@ export function Onboarding({
               Skip for now
             </M.Act>
             <M.Act
-              look="main"
+              look={provList.length > 0 ? "main" : undefined}
               type="button"
               disabled={busy}
               onClick={toStep(3, provList.length === 0)}
