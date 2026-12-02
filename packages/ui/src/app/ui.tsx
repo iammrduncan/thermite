@@ -1,5 +1,6 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
+import type { UsageTotals } from "@thermite/core/machine";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Thermy } from "../brand/index.ts";
 import * as Api from "./api.ts";
@@ -47,6 +48,70 @@ export function formatDeltaPct(delta: number | undefined): string {
   if (delta === undefined || !Number.isFinite(delta)) return "—";
   const sign = delta > 0 ? "+" : "";
   return `${sign}${delta.toFixed(1)}%`;
+}
+
+export function formatTokens(n: number): string {
+  if (!Number.isFinite(n)) return "—";
+  const v = Math.max(0, Math.round(n));
+  if (v < 1_000) return String(v);
+  if (v < 99_950) return `${Number((v / 1_000).toFixed(1))}k`;
+  if (v < 999_500) return `${Math.round(v / 1_000)}k`;
+  if (v < 9_995_000) return `${Number((v / 1_000_000).toFixed(2))}M`;
+  if (v < 99_950_000) return `${Number((v / 1_000_000).toFixed(1))}M`;
+  if (v < 999_500_000) return `${Math.round(v / 1_000_000)}M`;
+  return `${Number((v / 1_000_000_000).toFixed(2))}B`;
+}
+
+export function formatCostUsd(cost: number | null | undefined): string {
+  if (cost === null || cost === undefined || !Number.isFinite(cost) || cost < 0) return "—";
+  if (cost === 0) return "$0.00";
+  if (cost < 0.0001) return "<$0.0001";
+  if (cost < 0.01) return `$${cost.toFixed(4)}`;
+  if (cost >= 1_000) {
+    return `$${cost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  return `$${cost.toFixed(2)}`;
+}
+
+export function formatUsageCompact(usage?: UsageTotals): string | null {
+  if (!usage) return null;
+  const inTok = Math.max(0, usage.inputTokens);
+  const outTok = Math.max(0, usage.outputTokens);
+  const total = inTok + outTok;
+  if (usage.calls <= 0 && total <= 0) return null;
+  const parts = [`${formatTokens(total)} tok`];
+  if (usage.cacheReadTokens > 0) {
+    parts.push(`${formatTokens(usage.cacheReadTokens)} cached`);
+  }
+  if (usage.costUsd !== null && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) {
+    parts.push(formatCostUsd(usage.costUsd));
+  }
+  return parts.join(" · ");
+}
+
+export function formatUsageBreakdown(usage: UsageTotals): string {
+  return `${formatTokens(usage.inputTokens)} in (${formatTokens(usage.cacheReadTokens)} cached) · ${formatTokens(usage.outputTokens)} out`;
+}
+
+export function formatUsageTooltip(usage: UsageTotals): string {
+  const parts = [
+    `${Math.max(0, Math.round(usage.inputTokens)).toLocaleString()} input`,
+    `${Math.max(0, Math.round(usage.outputTokens)).toLocaleString()} output`,
+    `${Math.max(0, Math.round(usage.cacheReadTokens)).toLocaleString()} cache read`,
+  ];
+  if (usage.cacheWriteTokens > 0) {
+    parts.push(`${Math.round(usage.cacheWriteTokens).toLocaleString()} cache write`);
+  }
+  if (usage.reasoningTokens && usage.reasoningTokens > 0) {
+    parts.push(`${Math.round(usage.reasoningTokens).toLocaleString()} reasoning`);
+  }
+  parts.push(`${usage.calls.toLocaleString()} ${usage.calls === 1 ? "call" : "calls"}`);
+  parts.push(
+    usage.costUsd !== null && Number.isFinite(usage.costUsd)
+      ? formatCostUsd(usage.costUsd)
+      : "cost not reported",
+  );
+  return parts.join(" · ");
 }
 
 export function deltaTone(delta: number | undefined): M.Tone {
@@ -271,6 +336,21 @@ export function formatEventSummary(
       const summary = strField(p, "summary");
       return `${prefix}Research round${dec ? ` (${dec})` : ""}${summary ? `: ${summary}` : ""}`;
     }
+    case "usage.recorded": {
+      const u = objField(p, "usage");
+      const summary = u
+        ? formatUsageCompact({
+            inputTokens: numField(u, "inputTokens") ?? 0,
+            outputTokens: numField(u, "outputTokens") ?? 0,
+            cacheReadTokens: numField(u, "cacheReadTokens") ?? 0,
+            cacheWriteTokens: numField(u, "cacheWriteTokens") ?? 0,
+            costUsd: numField(u, "costUsd") ?? null,
+            calls: numField(u, "calls") ?? 0,
+          })
+        : null;
+      const who = strField(p, "laneId") || strField(p, "role");
+      return `${prefix}Model usage${who ? ` (${who})` : ""}${summary ? ` · ${summary}` : ""}`;
+    }
     default:
       return `${prefix}${ev.type}`;
   }
@@ -475,7 +555,8 @@ export function RunList({
   return (
     <M.HairlineList>
       {runs.map((r) => {
-        const isBlocked = Boolean(blockedRunIds?.has(r.runId) || (r.openNeedsCount ?? 0) > 0);
+        const isBlocked =
+          Api.isOpenRun(r) && Boolean(blockedRunIds?.has(r.runId) || (r.openNeedsCount ?? 0) > 0);
         const alloc = Api.formatResourceAllocation(r.resources);
         const machineText = `${r.assignedMachineName ?? "auto"}${r.assignedDeviceLabel ? ` > ${r.assignedDeviceLabel}` : ""}`;
         const subParts = [
@@ -495,6 +576,10 @@ export function RunList({
           dTone === "good" ? "text-good" : dTone === "wrong" ? "text-wrong" : "text-foreground";
         const attempts = r.attemptsCount ?? 0;
         const promoted = r.promotedCount ?? 0;
+        const usage = r.usage && r.usage.calls > 0 ? r.usage : undefined;
+        const usageTotal = usage
+          ? Math.max(0, usage.inputTokens) + Math.max(0, usage.outputTokens)
+          : 0;
 
         return (
           <M.HairlineRow
@@ -512,6 +597,19 @@ export function RunList({
                 </M.Status>
               </div>
               <div className="truncate font-mono text-xs text-quiet">{subParts.join(" · ")}</div>
+              {usage && (
+                <div
+                  className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11.5px] text-quiet tabular-nums"
+                  title={formatUsageTooltip(usage)}
+                >
+                  <span className="font-medium text-soft">
+                    {formatTokens(usageTotal)} tok
+                    {usage.costUsd !== null ? ` · ${formatCostUsd(usage.costUsd)}` : ""}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatUsageBreakdown(usage)}</span>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-none items-center justify-between gap-4 sm:justify-end">

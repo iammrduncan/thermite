@@ -14,14 +14,17 @@ import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { createUser } from "@nats-io/nkeys";
 import {
   bootstrapOwner,
+  commitTrialChanges,
   createControlServer,
   createGitSyncPlugin,
   createMatmulSampleBareRepo,
   createProviderStore,
   createWallToolsPlugin,
+  createWorktreeManager,
   encodeJobPayload,
   getProviderCatalogEntry,
   loadProviderCatalog,
+  MATMUL_CPU_OPTIMIZED_KERNEL,
   MATMUL_CPU_SAMPLE_YAML,
   normalizeProviderBaseUrl,
   registerDefaultJudge,
@@ -465,6 +468,53 @@ const reposDir = join(tempDir, "repos");
 const sampleRepo = await createMatmulSampleBareRepo(reposDir, "matmul-cpu-demo");
 const remoteRepo = await createMatmulSampleBareRepo(join(tempDir, "remotes"), "matmul-cpu-demo");
 const commitRef = sampleRepo.initialCommit;
+const seedWorktrees = createWorktreeManager({
+  mirrorsDir: reposDir,
+  worktreesDir: join(tempDir, "seed-worktrees"),
+});
+let optCommitRef = commitRef;
+let heldCommitRef = commitRef;
+{
+  const wt1 = await seedWorktrees.createTrialWorktree({
+    repoId: "matmul-cpu-demo",
+    trialId: "seed-opt",
+    ref: commitRef,
+  });
+  try {
+    await writeFile(join(wt1.worktreeDir, "src", "matmul.mjs"), MATMUL_CPU_OPTIMIZED_KERNEL);
+    const c1 = await commitTrialChanges(wt1.worktreeDir, {
+      editablePaths: ["src/matmul.mjs"],
+      message: "Cache-line aligned panel buffer reuse",
+    });
+    optCommitRef = c1.commitRef;
+  } finally {
+    await wt1.destroy();
+  }
+  const wt2 = await seedWorktrees.createTrialWorktree({
+    repoId: "matmul-cpu-demo",
+    trialId: "seed-held",
+    ref: optCommitRef,
+  });
+  try {
+    const heldKernel = MATMUL_CPU_OPTIMIZED_KERNEL.replace(
+      "export function matmul(",
+      "// 4x4 cache-blocked tile with FMA accumulator unroll\nexport function matmul(",
+    );
+    await writeFile(join(wt2.worktreeDir, "src", "matmul.mjs"), heldKernel);
+    const c2 = await commitTrialChanges(wt2.worktreeDir, {
+      editablePaths: ["src/matmul.mjs"],
+      message: "Cache-blocked 4x4 tile matmul kernel with FMA unroll",
+    });
+    heldCommitRef = c2.commitRef;
+  } finally {
+    await wt2.destroy();
+  }
+}
+
+const seedEndMs = Date.now();
+let seeding = true;
+let fakeNow = seedEndMs - 48 * 60_000;
+const clockNow = () => (seeding ? fakeNow : Date.now());
 
 const ctrlPubKey = createUser().getPublicKey();
 const sysPubKey = createUser().getPublicKey();
@@ -500,6 +550,7 @@ const ctl = await createControlServer({
   pluginHost,
   host,
   port,
+  now: clockNow,
   reposDir,
   secretKeyPath: join(tempDir, "secret.key"),
   natsUrl: "nats://127.0.0.1:4222",
@@ -517,51 +568,50 @@ providerStoreRef = ctl.providerStore;
 
 // 1. Bootstrap dev owner account
 await bootstrapOwner(sql, "owner", "thermite-dev");
-const nowMs = Date.now();
-const bootstrapAuth = {
+const authAt = (
+  /** @type {{ principalId: string; grant: import("@thermite/core/policy").PolicyGrant }} */ base,
+) => ({ ...base, nowMs: clockNow() });
+const bootstrapBase = {
   principalId: "owner:dev",
-  grant: {
+  grant: /** @type {import("@thermite/core/policy").PolicyGrant} */ ({
     id: "dev:bootstrap",
     label: "dev-bootstrap",
-    principalKind: /** @type {const} */ ("owner_session"),
-    capabilities: /** @type {const} */ (["*"]),
+    principalKind: "owner_session",
+    capabilities: ["*"],
     grantedBy: "dev-portal",
-  },
-  nowMs,
+  }),
 };
 
 // 2. Mint real PolicyGrant tokens for all 4 built-in profiles via Door
 const ownerTok = await ctl.door.execute(
   "tokens.create",
   { label: "dev-owner", principalKind: "owner_session", profile: "owner" },
-  bootstrapAuth,
+  authAt(bootstrapBase),
 );
 const delTok = await ctl.door.execute(
   "tokens.create",
   { label: "dev-delegate", principalKind: "delegated_agent", profile: "autonomous_delegate" },
-  bootstrapAuth,
+  authAt(bootstrapBase),
 );
 const opTok = await ctl.door.execute(
   "tokens.create",
   { label: "dev-operator", principalKind: "operator_token", profile: "operator" },
-  bootstrapAuth,
+  authAt(bootstrapBase),
 );
 const viewerTok = await ctl.door.execute(
   "tokens.create",
   { label: "dev-viewer", principalKind: "operator_token", profile: "viewer" },
-  bootstrapAuth,
+  authAt(bootstrapBase),
 );
 
 /** @typedef {import("@thermite/core/policy").PolicyGrant} PolicyGrant */
-const ownerAuth = {
+const ownerBase = {
   principalId: `token:${ownerTok.grant.id}`,
   grant: /** @type {PolicyGrant} */ (/** @type {unknown} */ (ownerTok.grant)),
-  nowMs,
 };
-const delAuth = {
+const delBase = {
   principalId: `token:${delTok.grant.id}`,
   grant: /** @type {PolicyGrant} */ (/** @type {unknown} */ (delTok.grant)),
-  nowMs,
 };
 
 // 3. Enroll real local machine with real device-cpu probe + wall-container proof
@@ -570,7 +620,7 @@ const probedDevices = await cpuPlugin.probe();
 const jt = await ctl.door.execute(
   "machines.token_create",
   { label: "local-workstation", ttlSeconds: 3600 },
-  ownerAuth,
+  authAt(ownerBase),
 );
 const runnerPubKey = createUser().getPublicKey();
 const enrolled = await ctl.door.execute(
@@ -586,7 +636,7 @@ const enrolled = await ctl.door.execute(
       capabilities: d.capabilities ? [...d.capabilities] : undefined,
     })),
   },
-  ownerAuth,
+  authAt(ownerBase),
 );
 await ctl.record.dispatch({
   type: "machine.wall_checked",
@@ -596,14 +646,9 @@ await ctl.record.dispatch({
 });
 await sql`UPDATE thermite_machines SET wall_passed=TRUE WHERE machine_id=${enrolled.machineId}`;
 const cpuTelemetry = await cpuPlugin.telemetry();
-await ctl.record.dispatch({
-  type: "machine.heartbeat",
-  machineId: enrolled.machineId,
-  devices: cpuTelemetry,
-  activeJobs: [],
-});
 
-// 4. Create sample campaign (real Goal 5 12-line matmul-cpu manifest), live run, attempt, open need, KB & settings
+// 4. Create sample campaign (real Goal 5 12-line matmul-cpu manifest), live run, 16-attempt progression, open need, KB & settings
+fakeNow = seedEndMs - 46 * 60_000;
 const campaign = await ctl.door.execute(
   "campaigns.create",
   {
@@ -611,31 +656,527 @@ const campaign = await ctl.door.execute(
     yaml: MATMUL_CPU_SAMPLE_YAML,
     repoUrl: `${ctl.url}/git/matmul-cpu-demo.git`,
   },
-  delAuth,
+  authAt(delBase),
 );
 const run = await ctl.door.execute(
   "runs.start",
-  { campaignId: campaign.campaignId, live: true },
-  delAuth,
+  {
+    campaignId: campaign.campaignId,
+    live: true,
+    models: {
+      default: { providerKind: "anthropic", modelId: "claude-sonnet-4-5", effort: "medium" },
+    },
+  },
+  authAt(delBase),
 );
+
+const demoActor = /** @type {const} */ ({
+  principalId: "owner:dev",
+  principalKind: "owner_session",
+});
+const modelPhase1 = /** @type {const} */ ({
+  providerKind: "anthropic",
+  providerName: "Anthropic",
+  modelId: "claude-sonnet-4-5",
+  effort: "medium",
+  harness: "libfx",
+});
+const modelPhase2 = /** @type {const} */ ({
+  providerKind: "openai",
+  providerName: "OpenAI",
+  modelId: "gpt-5.4",
+  effort: "high",
+  harness: "libfx",
+});
+
+/**
+ * @typedef {{
+ *   id: string;
+ *   minsAgo: number;
+ *   lane: string;
+ *   phase: 1 | 2;
+ *   summary: string;
+ *   outcome: "improve" | "regress" | "neutral" | "invalid";
+ *   baselineMs: number;
+ *   candidateMs: number | null;
+ *   deltaPct: number;
+ *   promoted?: boolean;
+ *   held?: boolean;
+ *   ref?: string;
+ *   usage: {
+ *     inputTokens: number;
+ *     outputTokens: number;
+ *     cacheReadTokens: number;
+ *     cacheWriteTokens: number;
+ *     reasoningTokens?: number;
+ *     costUsd: number;
+ *     calls: number;
+ *   };
+ * }} SeedAttemptSpec
+ */
+/** @type {readonly SeedAttemptSpec[]} */
+const seededAttempts = [
+  {
+    id: "att_seed_01",
+    minsAgo: 45,
+    lane: "lane-1",
+    phase: 1,
+    summary: "Reorder outer matmul loop to cache-friendly i-k-j order",
+    outcome: "improve",
+    baselineMs: 18.4,
+    candidateMs: 14.95,
+    deltaPct: 18.75,
+    promoted: true,
+    usage: {
+      inputTokens: 16400,
+      outputTokens: 2180,
+      cacheReadTokens: 7800,
+      cacheWriteTokens: 2400,
+      reasoningTokens: 480,
+      costUsd: 0.0362,
+      calls: 4,
+    },
+  },
+  {
+    id: "att_seed_02",
+    minsAgo: 42,
+    lane: "lane-2",
+    phase: 1,
+    summary: "Speculative row-major prefetch stride experiment",
+    outcome: "regress",
+    baselineMs: 14.95,
+    candidateMs: 15.62,
+    deltaPct: -4.48,
+    usage: {
+      inputTokens: 14200,
+      outputTokens: 1860,
+      cacheReadTokens: 9100,
+      cacheWriteTokens: 1100,
+      reasoningTokens: 410,
+      costUsd: 0.0289,
+      calls: 3,
+    },
+  },
+  {
+    id: "att_seed_03",
+    minsAgo: 39,
+    lane: "lane-1",
+    phase: 1,
+    summary: "Unroll inner k-loop with 2x2 scalar register accumulators",
+    outcome: "improve",
+    baselineMs: 14.95,
+    candidateMs: 13.4,
+    deltaPct: 10.37,
+    promoted: true,
+    usage: {
+      inputTokens: 17850,
+      outputTokens: 2420,
+      cacheReadTokens: 11200,
+      cacheWriteTokens: 1650,
+      reasoningTokens: 590,
+      costUsd: 0.0394,
+      calls: 4,
+    },
+  },
+  {
+    id: "att_seed_04",
+    minsAgo: 36,
+    lane: "lane-2",
+    phase: 1,
+    summary: "Local typed-array length hoisting without loop tiling",
+    outcome: "neutral",
+    baselineMs: 13.4,
+    candidateMs: 13.38,
+    deltaPct: 0.15,
+    usage: {
+      inputTokens: 13900,
+      outputTokens: 1640,
+      cacheReadTokens: 9400,
+      cacheWriteTokens: 800,
+      reasoningTokens: 320,
+      costUsd: 0.0264,
+      calls: 3,
+    },
+  },
+  {
+    id: "att_seed_05",
+    minsAgo: 34,
+    lane: "lane-1",
+    phase: 1,
+    summary: "Add 32x32 L1d cache tiling across i and j dimensions",
+    outcome: "improve",
+    baselineMs: 13.4,
+    candidateMs: 11.25,
+    deltaPct: 16.04,
+    promoted: true,
+    usage: {
+      inputTokens: 19600,
+      outputTokens: 2890,
+      cacheReadTokens: 12800,
+      cacheWriteTokens: 1900,
+      reasoningTokens: 740,
+      costUsd: 0.0446,
+      calls: 5,
+    },
+  },
+  {
+    id: "att_seed_06",
+    minsAgo: 31,
+    lane: "lane-2",
+    phase: 1,
+    summary: "Oversized 128x128 block tile evicting L1 cache lines",
+    outcome: "regress",
+    baselineMs: 11.25,
+    candidateMs: 12.9,
+    deltaPct: -14.67,
+    usage: {
+      inputTokens: 15800,
+      outputTokens: 1950,
+      cacheReadTokens: 10900,
+      cacheWriteTokens: 950,
+      reasoningTokens: 430,
+      costUsd: 0.0315,
+      calls: 3,
+    },
+  },
+  {
+    id: "att_seed_07",
+    minsAgo: 28,
+    lane: "lane-1",
+    phase: 1,
+    summary: "Pack transposed B micro-panel for contiguous stride-1 reads",
+    outcome: "improve",
+    baselineMs: 11.25,
+    candidateMs: 10.18,
+    deltaPct: 9.51,
+    promoted: true,
+    usage: {
+      inputTokens: 21400,
+      outputTokens: 3120,
+      cacheReadTokens: 14100,
+      cacheWriteTokens: 2100,
+      reasoningTokens: 860,
+      costUsd: 0.0492,
+      calls: 5,
+    },
+  },
+  {
+    id: "att_seed_08",
+    minsAgo: 25,
+    lane: "lane-2",
+    phase: 1,
+    summary: "Unguarded Float64Array subarray slice causing NaN on odd tail",
+    outcome: "invalid",
+    baselineMs: 10.18,
+    candidateMs: null,
+    deltaPct: 0,
+    usage: {
+      inputTokens: 16200,
+      outputTokens: 2210,
+      cacheReadTokens: 10600,
+      cacheWriteTokens: 1250,
+      reasoningTokens: 510,
+      costUsd: 0.0351,
+      calls: 4,
+    },
+  },
+  {
+    id: "att_seed_09",
+    minsAgo: 22,
+    lane: "lane-1",
+    phase: 2,
+    summary: "4x4 register-blocked micro-kernel with hoisted row pointers",
+    outcome: "improve",
+    baselineMs: 10.18,
+    candidateMs: 9.04,
+    deltaPct: 11.2,
+    promoted: true,
+    usage: {
+      inputTokens: 22800,
+      outputTokens: 3480,
+      cacheReadTokens: 13200,
+      cacheWriteTokens: 1850,
+      reasoningTokens: 1120,
+      costUsd: 0.0564,
+      calls: 5,
+    },
+  },
+  {
+    id: "att_seed_10",
+    minsAgo: 19,
+    lane: "lane-2",
+    phase: 2,
+    summary: "Branchless remainder tail mask on odd matrix dimensions",
+    outcome: "neutral",
+    baselineMs: 9.04,
+    candidateMs: 9.01,
+    deltaPct: 0.33,
+    usage: {
+      inputTokens: 17400,
+      outputTokens: 2340,
+      cacheReadTokens: 11800,
+      cacheWriteTokens: 920,
+      reasoningTokens: 760,
+      costUsd: 0.0398,
+      calls: 4,
+    },
+  },
+  {
+    id: "att_seed_11",
+    minsAgo: 16,
+    lane: "lane-1",
+    phase: 2,
+    summary: "Two-level 64x64 L2 and 16x16 L1 cache blocking hierarchy",
+    outcome: "improve",
+    baselineMs: 9.04,
+    candidateMs: 8.15,
+    deltaPct: 9.85,
+    promoted: true,
+    usage: {
+      inputTokens: 24900,
+      outputTokens: 3760,
+      cacheReadTokens: 15900,
+      cacheWriteTokens: 1740,
+      reasoningTokens: 1280,
+      costUsd: 0.0618,
+      calls: 5,
+    },
+  },
+  {
+    id: "att_seed_12",
+    minsAgo: 13,
+    lane: "lane-2",
+    phase: 2,
+    summary: "Aggressive 8-way loop peeling increases V8 register spills",
+    outcome: "regress",
+    baselineMs: 8.15,
+    candidateMs: 8.88,
+    deltaPct: -8.96,
+    usage: {
+      inputTokens: 18600,
+      outputTokens: 2510,
+      cacheReadTokens: 12700,
+      cacheWriteTokens: 980,
+      reasoningTokens: 840,
+      costUsd: 0.0432,
+      calls: 4,
+    },
+  },
+  {
+    id: "att_seed_13",
+    minsAgo: 10,
+    lane: "lane-1",
+    phase: 2,
+    summary: "4x8 accumulator micro-tile with packed A and B strips",
+    outcome: "improve",
+    baselineMs: 8.15,
+    candidateMs: 7.48,
+    deltaPct: 8.22,
+    promoted: true,
+    usage: {
+      inputTokens: 26300,
+      outputTokens: 3920,
+      cacheReadTokens: 17400,
+      cacheWriteTokens: 1620,
+      reasoningTokens: 1340,
+      costUsd: 0.0654,
+      calls: 6,
+    },
+  },
+  {
+    id: "att_seed_14",
+    minsAgo: 7,
+    lane: "lane-2",
+    phase: 2,
+    summary: "Precompute outer stride offsets outside inner tile loop",
+    outcome: "neutral",
+    baselineMs: 7.48,
+    candidateMs: 7.45,
+    deltaPct: 0.4,
+    usage: {
+      inputTokens: 16900,
+      outputTokens: 2150,
+      cacheReadTokens: 12100,
+      cacheWriteTokens: 740,
+      reasoningTokens: 680,
+      costUsd: 0.0376,
+      calls: 3,
+    },
+  },
+  {
+    id: "att_seed_15",
+    minsAgo: 4,
+    lane: "lane-1",
+    phase: 2,
+    summary: "Reuse cache-line aligned scratch panel across tiles",
+    outcome: "improve",
+    baselineMs: 7.48,
+    candidateMs: 7.12,
+    deltaPct: 4.81,
+    promoted: true,
+    ref: optCommitRef,
+    usage: {
+      inputTokens: 23700,
+      outputTokens: 3340,
+      cacheReadTokens: 16200,
+      cacheWriteTokens: 1320,
+      reasoningTokens: 1050,
+      costUsd: 0.0568,
+      calls: 5,
+    },
+  },
+  {
+    id: "att_demo_001",
+    minsAgo: 1,
+    lane: "lane-1",
+    phase: 2,
+    summary: "Cache-blocked 4x4 tile matmul kernel with FMA unroll",
+    outcome: "improve",
+    baselineMs: 7.12,
+    candidateMs: 6.11,
+    deltaPct: 14.19,
+    held: true,
+    ref: heldCommitRef,
+    usage: {
+      inputTokens: 27400,
+      outputTokens: 4080,
+      cacheReadTokens: 18600,
+      cacheWriteTokens: 1580,
+      reasoningTokens: 1390,
+      costUsd: 0.0684,
+      calls: 6,
+    },
+  },
+];
+
 const attemptId = "att_demo_001";
 const needId = "need_demo_001";
+/** @type {string | undefined} */
+let championId;
+let switchedModel = false;
+
+for (const item of seededAttempts) {
+  if (item.phase === 2 && !switchedModel) {
+    switchedModel = true;
+    fakeNow = seedEndMs - 23.5 * 60_000;
+    await ctl.record.dispatch({
+      type: "run.config_updated",
+      runId: run.runId,
+      applyMode: "apply_now",
+      patch: {
+        models: {
+          default: { providerKind: "openai", modelId: "gpt-5.4", effort: "high" },
+        },
+      },
+      actor: demoActor,
+    });
+    fakeNow += 5_000;
+    await ctl.record.dispatch({
+      type: "usage.recorded",
+      runId: run.runId,
+      laneId: "lane-1",
+      role: "worker",
+      model: modelPhase1,
+      usage: {
+        inputTokens: 6420,
+        outputTokens: 540,
+        cacheReadTokens: 3200,
+        cacheWriteTokens: 0,
+        reasoningTokens: 190,
+        costUsd: 0.0148,
+        calls: 1,
+      },
+    });
+  }
+
+  fakeNow = seedEndMs - item.minsAgo * 60_000;
+  const attRef = item.ref ?? commitRef;
+  const attModel = item.phase === 1 ? modelPhase1 : modelPhase2;
+  await ctl.record.dispatch({
+    type: "attempt.submitted",
+    runId: run.runId,
+    laneId: item.lane,
+    attemptId: item.id,
+    ...(championId ? { parentId: championId } : {}),
+    commitRef: attRef,
+    summary: item.summary,
+    model: attModel,
+    usage: item.usage,
+  });
+
+  fakeNow += 20_000;
+  const verdictSummary =
+    item.outcome === "invalid"
+      ? "invalid: numerical check failed (NaN on odd tail)"
+      : `${item.outcome}: ${item.candidateMs?.toFixed(2)} ms (${item.deltaPct >= 0 ? "+" : ""}${item.deltaPct.toFixed(2)}%)`;
+  await ctl.record.dispatch({
+    type: "attempt.judged",
+    runId: run.runId,
+    attemptId: item.id,
+    judgePlugin: "thermite-stat-judge",
+    judgeVersion: "1.0.0",
+    verdict: {
+      outcome: item.outcome,
+      metricDelta: item.deltaPct,
+      ...(item.candidateMs !== null ? { score: item.candidateMs } : {}),
+      summary: verdictSummary,
+      ...(item.candidateMs !== null
+        ? {
+            metrics: {
+              primary: item.candidateMs,
+              unit: "ms",
+              extra: { baselinePrimary: item.baselineMs, candidatePrimary: item.candidateMs },
+            },
+          }
+        : {}),
+    },
+  });
+
+  if (item.promoted) {
+    fakeNow += 10_000;
+    await ctl.record.dispatch({
+      type: "attempt.promoted",
+      runId: run.runId,
+      attemptId: item.id,
+      commitRef: attRef,
+      metricDelta: item.deltaPct,
+      actor: demoActor,
+    });
+    championId = item.id;
+    if (item.id === "att_seed_15") {
+      fakeNow += 5_000;
+      await ctl.record.dispatch({
+        type: "git.sync_finished",
+        runId: run.runId,
+        attemptId: item.id,
+        ok: true,
+        ref: "refs/heads/thermite/matmul-cpu-demo",
+      });
+    }
+  }
+
+  if (item.held) {
+    fakeNow += 10_000;
+    await ctl.record.dispatch({
+      type: "need.opened",
+      needId,
+      runId: run.runId,
+      kind: "approval",
+      scope: { attemptId: item.id },
+      summary: "Approve promotion for +14.2% throughput improvement on matmul-cpu-demo",
+    });
+  }
+}
+
+seeding = false;
 await ctl.record.dispatch({
-  type: "attempt.submitted",
-  runId: run.runId,
-  laneId: "lane-1",
-  attemptId,
-  commitRef,
-  summary: "Cache-blocked 4x4 tile matmul kernel on local CPU",
+  type: "machine.heartbeat",
+  machineId: enrolled.machineId,
+  devices: cpuTelemetry,
+  activeJobs: [],
 });
-await ctl.record.dispatch({
-  type: "need.opened",
-  needId,
-  runId: run.runId,
-  kind: "approval",
-  scope: { attemptId },
-  summary: "Approve promotion for +14.2% throughput improvement on matmul-cpu-demo",
-});
+
+const delAuth = authAt(delBase);
 
 const col = await ctl.door.execute(
   "kb.collection_create",

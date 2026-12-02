@@ -689,7 +689,14 @@ export function runHarnessConformanceSuite(
           prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 120 },
           completion_tokens_details: { reasoning_tokens: 40 },
         }),
-        { tokensIn: 1000, tokensOut: 150, cachedIn: 600, cacheWriteIn: 120, reasoning: 40 },
+        {
+          tokensIn: 1000,
+          tokensOut: 150,
+          cachedIn: 600,
+          cacheWriteIn: 120,
+          reasoning: 40,
+          costUsd: null,
+        },
       );
       assert.deepEqual(
         extractUsageObject({
@@ -697,7 +704,14 @@ export function runHarnessConformanceSuite(
           prompt_cache_hit_tokens: 700,
           prompt_cache_miss_tokens: 300,
         }),
-        { tokensIn: 1000, tokensOut: 55, cachedIn: 700, cacheWriteIn: null, reasoning: null },
+        {
+          tokensIn: 1000,
+          tokensOut: 55,
+          cachedIn: 700,
+          cacheWriteIn: null,
+          reasoning: null,
+          costUsd: null,
+        },
       );
       assert.deepEqual(
         extractUsageObject({
@@ -707,7 +721,14 @@ export function runHarnessConformanceSuite(
           cache_creation_input_tokens: 200,
           reasoning_tokens: 0,
         }),
-        { tokensIn: 900, tokensOut: 80, cachedIn: 400, cacheWriteIn: 200, reasoning: 0 },
+        {
+          tokensIn: 900,
+          tokensOut: 80,
+          cachedIn: 400,
+          cacheWriteIn: 200,
+          reasoning: 0,
+          costUsd: null,
+        },
       );
       assert.deepEqual(
         extractUsageObject({
@@ -716,7 +737,14 @@ export function runHarnessConformanceSuite(
           input_tokens_details: { cached_tokens: 0, cache_write_tokens: 100 },
           output_tokens_details: { reasoning_tokens: 15 },
         }),
-        { tokensIn: 800, tokensOut: 90, cachedIn: 0, cacheWriteIn: 100, reasoning: 15 },
+        {
+          tokensIn: 800,
+          tokensOut: 90,
+          cachedIn: 0,
+          cacheWriteIn: 100,
+          reasoning: 15,
+          costUsd: null,
+        },
       );
       assert.deepEqual(
         extractUsageObject({
@@ -725,7 +753,14 @@ export function runHarnessConformanceSuite(
           cache_read_tokens: 100,
           cache_write_tokens: 50,
         }),
-        { tokensIn: 300, tokensOut: 20, cachedIn: 100, cacheWriteIn: 50, reasoning: null },
+        {
+          tokensIn: 300,
+          tokensOut: 20,
+          cachedIn: 100,
+          cacheWriteIn: 50,
+          reasoning: null,
+          costUsd: null,
+        },
       );
       assert.deepEqual(extractUsageObject({ prompt_tokens: 250, completion_tokens: 10 }), {
         tokensIn: 250,
@@ -733,7 +768,42 @@ export function runHarnessConformanceSuite(
         cachedIn: null,
         cacheWriteIn: null,
         reasoning: null,
+        costUsd: null,
       });
+      // Provider-reported cost extraction: u.cost / u.total_cost / u.cost_usd (finite >= 0 only; null otherwise)
+      assert.equal(
+        extractUsageObject({ prompt_tokens: 100, completion_tokens: 20, cost: 0.0042 }).costUsd,
+        0.0042,
+      );
+      assert.equal(
+        extractUsageObject({ prompt_tokens: 100, completion_tokens: 20, total_cost: 0.015 })
+          .costUsd,
+        0.015,
+      );
+      assert.equal(
+        extractUsageObject({ prompt_tokens: 100, completion_tokens: 20, cost_usd: 0 }).costUsd,
+        0,
+      );
+      assert.equal(
+        extractUsageObject({
+          prompt_tokens: 100,
+          completion_tokens: 20,
+          cost: -0.05,
+          total_cost: Number.NaN,
+          cost_usd: 0.009,
+        }).costUsd,
+        0.009,
+      );
+      assert.equal(
+        extractUsageObject({
+          prompt_tokens: 100,
+          completion_tokens: 20,
+          cost: -1,
+          total_cost: Number.POSITIVE_INFINITY,
+          cost_usd: "0.02",
+        }).costUsd,
+        null,
+      );
 
       // End-to-end through HarnessSession with DeepSeek + explicit 0 vs null + TTFT/callMs timing.
       let call = 0;
@@ -1607,6 +1677,7 @@ export function runHarnessConformanceSuite(
         assert.equal(u.usage.providerId, "prv_openai_1");
         assert.equal(u.usage.modelId, "gpt-5.4");
         assert.equal(u.usage.effort, "high");
+        assert.equal(u.usage.costUsd, null, "unmetered hosted api_key must stay costUsd: null");
         assert.equal(capturedBodies[0]?.reasoning_effort, "high");
       } finally {
         await sHigh.close();
@@ -1630,9 +1701,40 @@ export function runHarnessConformanceSuite(
         assert.equal(u.usage.providerId, "prv_local_1");
         assert.equal(u.usage.modelId, "qwen3-coder:30b");
         assert.equal(u.usage.effort, "default");
+        assert.equal(u.usage.costUsd, 0, "local_http without reported cost sets costUsd: 0");
         assert.equal(capturedBodies[1]?.reasoning_effort, undefined);
       } finally {
         await sDef.close();
+      }
+
+      // Provider-reported cost on SSE usage is forwarded onto ModelCallTelemetry.costUsd verbatim
+      const meteredPlugin = makePlugin({
+        async fetch() {
+          return sseResponse(
+            textChunks("metered", {
+              usage: { prompt_tokens: 500, completion_tokens: 120, cost: 0.0175 },
+            }),
+          );
+        },
+      });
+      const sMetered = await meteredPlugin.openSession(
+        baseSpec({
+          provider: {
+            id: "prv_openrouter",
+            authKind: "api_key",
+            apiShape: "openai_chat",
+            baseUrl: "https://openrouter.ai/api/v1",
+          },
+          model: { id: "anthropic/claude-sonnet-4-5" },
+        }),
+      );
+      try {
+        const evs = await collectEvents(sMetered.runTurn("hi metered"));
+        const u = evs.find((e) => e.type === "model_usage");
+        assert.ok(u && u.type === "model_usage");
+        assert.equal(u.usage.costUsd, 0.0175);
+      } finally {
+        await sMetered.close();
       }
     });
 

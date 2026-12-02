@@ -2,6 +2,7 @@ import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
+  BarChart3Icon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -92,7 +93,6 @@ interface EnrichedEvent {
 interface TimeBucket extends M.HistogramBucket {
   startMs: number;
   endMs: number;
-  rangeLabel: string;
 }
 
 interface SqlPreset {
@@ -148,7 +148,8 @@ const INDEX_DEFS: readonly {
   {
     id: "jobs_metrics",
     label: "Jobs & Metrics",
-    match: (e) => e.type.startsWith("job.") || e.type === "attempt.judged",
+    match: (e) =>
+      e.type.startsWith("job.") || e.type === "attempt.judged" || e.type === "usage.recorded",
   },
   {
     id: "runs_compute",
@@ -303,6 +304,43 @@ const SECRET_STRING_RES: readonly RegExp[] = [
 const SQL_MUTATION_RE =
   /\b(?:insert|update|delete|drop|alter|truncate|create|grant|revoke|copy|replace|merge|vacuum|call|execute)\b/i;
 
+const CHARTS_STORAGE_KEY = "thermite:explorer-charts";
+
+function readChartsOpen(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const saved = window.localStorage.getItem(CHARTS_STORAGE_KEY);
+    return saved !== "false";
+  } catch {
+    // localStorage can throw in private/restricted browser modes; fall back to charts visible.
+    return true;
+  }
+}
+
+function writeChartsOpen(open: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CHARTS_STORAGE_KEY, open ? "true" : "false");
+  } catch {
+    // Ignore storage quota or restricted-storage failures; in-memory toggle state still applies.
+  }
+}
+
+function fmtCompactTokens(n: number): string {
+  const safe = Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  if (safe >= 1_000)
+    return `${(safe / 1_000).toFixed(safe >= 100_000 ? 0 : 1).replace(/\.0$/, "")}k`;
+  return String(safe);
+}
+
+function fmtUsd(cost: number): string {
+  if (!Number.isFinite(cost) || cost < 0) return "";
+  if (cost === 0) return "$0.00";
+  if (cost < 0.01) return `$${cost.toFixed(4)}`;
+  return `$${cost.toFixed(2)}`;
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
@@ -441,7 +479,9 @@ function enrichEvent(
   const attemptId = asStr(p.attemptId) ?? (scope ? asStr(scope.attemptId) : undefined) ?? null;
   const jobId = asStr(p.jobId) ?? null;
   const laneId = asStr(p.laneId) ?? (scope ? asStr(scope.laneId) : undefined) ?? null;
-  const directModel = isRecord(p.model) ? asStr(p.model.modelId) : undefined;
+  const directModel = isRecord(p.model)
+    ? asStr(p.model.modelId)
+    : (asStr(p.model) ?? asStr(p.modelId));
   const modelId = directModel ?? (attemptId ? modelByAttemptId.get(attemptId) : undefined) ?? null;
   const commitRef = asStr(p.commitRef) ?? asStr(p.ref) ?? null;
 
@@ -708,6 +748,40 @@ function enrichEvent(
       rightTone = tone;
       break;
     }
+    case "usage.recorded": {
+      const usage = isRecord(p.usage) ? p.usage : null;
+      const role = asStr(p.role);
+      const inputTokens = usage ? (asNum(usage.inputTokens) ?? 0) : 0;
+      const outputTokens = usage ? (asNum(usage.outputTokens) ?? 0) : 0;
+      const cacheReadTokens = usage ? (asNum(usage.cacheReadTokens) ?? 0) : 0;
+      const calls = usage ? (asNum(usage.calls) ?? 0) : 0;
+      const costUsd =
+        usage && typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd)
+          ? usage.costUsd
+          : null;
+      const totalTokens = inputTokens + outputTokens;
+
+      outcome = "recorded";
+      tone = "none";
+      const parts: string[] = [
+        `Model usage${role ? ` (${role})` : ""}${modelId ? ` · ${modelId}` : ""}`,
+      ];
+      if (inputTokens > 0 || outputTokens > 0) {
+        const inText = `${fmtCompactTokens(inputTokens)} in${cacheReadTokens > 0 ? ` (${fmtCompactTokens(cacheReadTokens)} cached)` : ""}`;
+        parts.push(`${inText} · ${fmtCompactTokens(outputTokens)} out`);
+      }
+      if (costUsd !== null) {
+        parts.push(fmtUsd(costUsd));
+      }
+      if (calls > 1) {
+        parts.push(`${calls} calls`);
+      }
+      summary = parts.join(" · ");
+      const tokLabel = totalTokens > 0 ? `${fmtCompactTokens(totalTokens)} tok` : "usage";
+      rightLabel = costUsd !== null ? `${tokLabel} · ${fmtUsd(costUsd)}` : tokLabel;
+      rightTone = "none";
+      break;
+    }
     default: {
       const fallbackOut = asStr(p.outcome) ?? asStr(p.status) ?? "recorded";
       const fallbackSum =
@@ -913,7 +987,6 @@ function buildBuckets(
     const label = fmtClockHM(bStart, includeDate);
     return {
       label,
-      rangeLabel: `${label}–${fmtClockHM(bEnd, includeDate)}`,
       startMs: bStart,
       endMs: bEnd,
       total: 0,
@@ -1429,6 +1502,26 @@ function PayloadHighlights({ ev }: { ev: EnrichedEvent }) {
     stats.push({ label: "Lane", value: ev.laneId });
   }
   if (ev.modelId) stats.push({ label: "Model", value: ev.modelId });
+  const usage = isRecord(p.usage) ? p.usage : null;
+  if (usage) {
+    const inTok = asNum(usage.inputTokens) ?? 0;
+    const outTok = asNum(usage.outputTokens) ?? 0;
+    const cacheRead = asNum(usage.cacheReadTokens) ?? 0;
+    const costUsd =
+      typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) ? usage.costUsd : null;
+    if (inTok > 0 || outTok > 0) {
+      stats.push({
+        label: "Tokens",
+        value: `${fmtCompactTokens(inTok)} in · ${fmtCompactTokens(outTok)} out`,
+      });
+    }
+    if (cacheRead > 0) {
+      stats.push({ label: "Cache read", value: `${fmtCompactTokens(cacheRead)} tok` });
+    }
+    if (costUsd !== null) {
+      stats.push({ label: "Cost", value: fmtUsd(costUsd) });
+    }
+  }
   if (ev.jobId) {
     stats.push({ label: "Job ID", value: shortId(ev.jobId) });
   }
@@ -1639,12 +1732,16 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
     initialRunId ? [{ key: "run", value: initialRunId, exclude: false }] : [],
   );
   const [queryText, setQueryText] = useState("");
-  const [selectedBucketIdx, setSelectedBucketIdx] = useState<number | null>(null);
+  const [selectedBucketRange, setSelectedBucketRange] = useState<[number, number] | null>(null);
   const [sortOrder, setSortOrder] = useState<SortOrder>("newest");
   const [density, setDensity] = useState<Density>("compact");
 
+  const [chartsOpen, setChartsOpen] = useState<boolean>(readChartsOpen);
   const [facetsOpen, setFacetsOpen] = useState(true);
   const [mobileFacetsOpen, setMobileFacetsOpen] = useState(false);
+  const [isDesktopLg, setIsDesktopLg] = useState<boolean>(() =>
+    typeof window === "undefined" ? true : window.matchMedia("(min-width: 1024px)").matches,
+  );
   const [facetCollapsed, setFacetCollapsed] = useState<Record<string, boolean>>({});
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window === "undefined" ? true : window.innerWidth >= 768,
@@ -1684,6 +1781,15 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
     };
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const onChange = (e: MediaQueryListEvent) => setIsDesktopLg(e.matches);
+    setIsDesktopLg(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
   const goTo = useCallback(
     (hash: string) => {
       if (onNavigate) onNavigate(hash);
@@ -1700,7 +1806,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
     const initialChip: FilterChip = { key: "run", value: initialRunId, exclude: false };
     setChips([initialChip]);
     setScopedRunLoaded(initialRunId);
-    setSelectedBucketIdx(null);
+    setSelectedBucketRange(null);
     const nextSql = buildSqlFromFilters([initialChip], "all");
     setSqlPresetId("custom");
     setSqlDraft(nextSql);
@@ -1839,18 +1945,29 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
 
   const buckets = useMemo(() => buildBuckets(histPool, startMs, endMs), [histPool, startMs, endMs]);
 
-  const activeBucket =
-    selectedBucketIdx !== null && selectedBucketIdx >= 0 && selectedBucketIdx < buckets.length
-      ? buckets[selectedBucketIdx]
-      : undefined;
-
-  const activeSlice = activeBucket
-    ? {
-        startMs: activeBucket.startMs,
-        endMs: activeBucket.endMs,
-        inclusiveEnd: selectedBucketIdx === buckets.length - 1,
-      }
-    : null;
+  const activeSlice = useMemo(() => {
+    if (!selectedBucketRange || buckets.length === 0) return null;
+    const lo = Math.max(
+      0,
+      Math.min(buckets.length - 1, Math.min(selectedBucketRange[0], selectedBucketRange[1])),
+    );
+    const hi = Math.max(
+      0,
+      Math.min(buckets.length - 1, Math.max(selectedBucketRange[0], selectedBucketRange[1])),
+    );
+    const startBucket = buckets[lo];
+    const endBucket = buckets[hi];
+    if (!startBucket || !endBucket) return null;
+    const includeDate = endMs - startMs > 24 * 60 * 60 * 1000;
+    return {
+      lo,
+      hi,
+      startMs: startBucket.startMs,
+      endMs: endBucket.endMs,
+      inclusiveEnd: hi === buckets.length - 1,
+      label: `${fmtClockHM(startBucket.startMs, includeDate)}–${fmtClockHM(endBucket.endMs, includeDate)}`,
+    };
+  }, [selectedBucketRange, buckets, startMs, endMs]);
 
   const indexBase = useMemo(
     () =>
@@ -2026,7 +2143,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
   const clearAllFilters = useCallback(() => {
     setChips([]);
     setQueryText("");
-    setSelectedBucketIdx(null);
+    setSelectedBucketRange(null);
     setIndexTab("all");
   }, []);
 
@@ -2058,15 +2175,25 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
 
   const handleWindowChange = (next: TimeWindow) => {
     setTimeWindow(next);
-    setSelectedBucketIdx(null);
+    setSelectedBucketRange(null);
   };
 
+  const facetsButtonPressed = isDesktopLg ? facetsOpen : mobileFacetsOpen;
+
   const handleToggleFacets = () => {
-    if (typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches) {
+    if (isDesktopLg) {
       setFacetsOpen((open) => !open);
     } else {
       setMobileFacetsOpen((open) => !open);
     }
+  };
+
+  const handleToggleCharts = () => {
+    setChartsOpen((prev) => {
+      const next = !prev;
+      writeChartsOpen(next);
+      return next;
+    });
   };
 
   const handleSelectRow = (seq: number) => {
@@ -2106,7 +2233,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
     );
   };
 
-  const activeFilterCount = chips.length + (queryText.trim() ? 1 : 0) + (activeBucket ? 1 : 0);
+  const activeFilterCount = chips.length + (queryText.trim() ? 1 : 0) + (activeSlice ? 1 : 0);
 
   const windowLabel = timeWindow === "all" ? "All loaded" : `Last ${timeWindow}`;
 
@@ -2513,13 +2640,22 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
         actions={
           <>
             <P.Button
-              variant={facetsOpen ? "secondary" : "outline"}
+              variant={facetsButtonPressed ? "secondary" : "outline"}
               size="xs"
               onClick={handleToggleFacets}
-              aria-pressed={facetsOpen}
+              aria-pressed={facetsButtonPressed}
             >
               <FilterIcon className="size-3" aria-hidden="true" />
               Facets{chips.length > 0 ? ` (${chips.length})` : ""}
+            </P.Button>
+            <P.Button
+              variant={chartsOpen ? "secondary" : "outline"}
+              size="xs"
+              onClick={handleToggleCharts}
+              aria-pressed={chartsOpen}
+            >
+              <BarChart3Icon className="size-3" aria-hidden="true" />
+              Charts
             </P.Button>
             <P.Button
               variant={inspectorOpen ? "secondary" : "outline"}
@@ -2542,16 +2678,15 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
               <div className="flex min-h-[34px] flex-1 flex-wrap items-center gap-1.5 rounded-md border border-input bg-background px-2.5 py-1 focus-within:ring-2 focus-within:ring-ring">
                 <SearchIcon className="size-3.5 flex-none text-quiet" aria-hidden="true" />
 
-                {activeBucket && (
-                  <span className="inline-flex h-[22px] items-center gap-1 rounded-sm border border-brand-accent bg-brand-accent-tint/60 pr-1 pl-1.5 font-mono text-[11px] text-brand-accent">
-                    <span>Sliced to {activeBucket.rangeLabel}</span>
+                {activeSlice && (
+                  <span className="inline-flex h-[22px] max-w-full items-center gap-0.5 rounded-sm border border-brand-accent bg-brand-accent-tint/60 pr-0.5 pl-1.5 font-mono text-[11px] text-brand-accent">
+                    <span className="truncate">time:{activeSlice.label}</span>
                     <button
                       type="button"
-                      onClick={() => setSelectedBucketIdx(null)}
-                      aria-label="Clear time slice"
-                      className="inline-flex items-center gap-0.5 rounded-xs px-1 font-sans text-[11px] font-medium hover:bg-brand-accent/15"
+                      onClick={() => setSelectedBucketRange(null)}
+                      aria-label="Remove time slice filter"
+                      className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs hover:bg-brand-accent/15"
                     >
-                      · Clear slice
                       <XIcon className="size-3" aria-hidden="true" />
                     </button>
                   </span>
@@ -2596,6 +2731,12 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
                   className="h-6 min-w-[180px] flex-1 bg-transparent font-mono text-xs text-foreground outline-none placeholder:text-quiet"
                 />
               </div>
+
+              {activeSlice && (
+                <P.Button variant="outline" size="xs" onClick={() => setSelectedBucketRange(null)}>
+                  Reset slice
+                </P.Button>
+              )}
 
               {activeFilterCount > 0 && (
                 <P.Button variant="outline" size="xs" onClick={clearAllFilters}>
@@ -2679,53 +2820,56 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
         )}
       </div>
 
-      {/* 4-Cell Sharp Hairline KPI Strip */}
-      <M.KpiStrip label="Explorer telemetry summary">
-        <M.KpiCell
-          label="Matched Events"
-          value={
-            <>
-              {activeEvents.length}{" "}
-              <span className="text-xs font-normal text-quiet">/ {enrichedEvents.length}</span>
-            </>
-          }
-          sub={`${windowLabel}${activeFilterCount > 0 ? ` · ${activeFilterCount} active ${activeFilterCount === 1 ? "filter" : "filters"}` : ""}`}
-        />
-        <M.KpiCell
-          label="Promoted Champions"
-          value={kpis.promoted}
-          delta={
-            kpis.judged > 0 ? `${Math.round((kpis.promoted / kpis.judged) * 100)}%` : undefined
-          }
-          deltaTone="good"
-          sub={`across ${kpis.runCount} ${kpis.runCount === 1 ? "run" : "runs"}`}
-        />
-        <M.KpiCell
-          label="Judged & Jobs"
-          value={kpis.judgedAndJobs}
-          sub={`${kpis.machineCount} ${kpis.machineCount === 1 ? "machine" : "machines"} observed`}
-        />
-        <M.KpiCell
-          label="Needs & Errors"
-          value={kpis.needsAndErrors}
-          delta={kpis.needsAndErrors > 0 ? `${kpis.needs} needs · ${kpis.errors} err` : "clean"}
-          deltaTone={kpis.errors > 0 ? "wrong" : kpis.needs > 0 ? "needs" : "good"}
-          sub={
-            activeBucket ? `Sliced to ${activeBucket.rangeLabel}` : "Click histogram bar to slice"
-          }
-        />
-      </M.KpiStrip>
+      {/* Collapsible Charts / Overview (4-Cell KPI Strip + 24-Bucket Brushable Histogram) */}
+      {chartsOpen && (
+        <>
+          <M.KpiStrip label="Explorer telemetry summary">
+            <M.KpiCell
+              label="Matched Events"
+              value={
+                <>
+                  {activeEvents.length}{" "}
+                  <span className="text-xs font-normal text-quiet">/ {enrichedEvents.length}</span>
+                </>
+              }
+              sub={`${windowLabel}${activeFilterCount > 0 ? ` · ${activeFilterCount} active ${activeFilterCount === 1 ? "filter" : "filters"}` : ""}`}
+            />
+            <M.KpiCell
+              label="Promoted Champions"
+              value={kpis.promoted}
+              delta={
+                kpis.judged > 0 ? `${Math.round((kpis.promoted / kpis.judged) * 100)}%` : undefined
+              }
+              deltaTone="good"
+              sub={`across ${kpis.runCount} ${kpis.runCount === 1 ? "run" : "runs"}`}
+            />
+            <M.KpiCell
+              label="Judged & Jobs"
+              value={kpis.judgedAndJobs}
+              sub={`${kpis.machineCount} ${kpis.machineCount === 1 ? "machine" : "machines"} observed`}
+            />
+            <M.KpiCell
+              label="Needs & Errors"
+              value={kpis.needsAndErrors}
+              delta={kpis.needsAndErrors > 0 ? `${kpis.needs} needs · ${kpis.errors} err` : "clean"}
+              deltaTone={kpis.errors > 0 ? "wrong" : kpis.needs > 0 ? "needs" : "good"}
+              sub={
+                activeSlice ? `Sliced to ${activeSlice.label}` : "Click or drag histogram to slice"
+              }
+            />
+          </M.KpiStrip>
 
-      {/* 24-Bucket Interactive Stacked Histogram */}
-      <div className="flex-none border-b">
-        <M.Histogram
-          buckets={buckets}
-          selectedIndex={selectedBucketIdx}
-          onSelect={setSelectedBucketIdx}
-          height={64}
-          caption="Events over time (24 buckets)"
-        />
-      </div>
+          <div className="flex-none border-b">
+            <M.Histogram
+              buckets={buckets}
+              selectedRange={selectedBucketRange}
+              onSelectRange={setSelectedBucketRange}
+              height={64}
+              caption="Events over time (24 buckets)"
+            />
+          </div>
+        </>
+      )}
 
       {/* 3-Pane Resizable Workbench */}
       <M.BesideHost panel={inspectorPanel} className="overflow-hidden">
@@ -2764,13 +2908,13 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
                     <span className="font-mono tabular-nums">
                       {matchedEvents.length} {matchedEvents.length === 1 ? "event" : "events"}
                     </span>
-                    {activeBucket && (
+                    {activeSlice && (
                       <button
                         type="button"
-                        onClick={() => setSelectedBucketIdx(null)}
+                        onClick={() => setSelectedBucketRange(null)}
                         className="inline-flex items-center gap-1 rounded-sm border border-brand-accent/60 bg-brand-accent-tint/50 px-1.5 py-0.5 font-mono text-[11px] text-brand-accent hover:bg-brand-accent-tint"
                       >
-                        Sliced to {activeBucket.rangeLabel} · Clear slice
+                        Sliced to {activeSlice.label} · Reset slice
                       </button>
                     )}
                     <button

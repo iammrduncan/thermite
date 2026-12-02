@@ -33,10 +33,15 @@ import {
   capitalizeStatus,
   deltaTone,
   eventTone,
+  formatCostUsd,
   formatDeltaPct,
   formatEventSummary,
   formatMetricValue,
   formatRunMode,
+  formatTokens,
+  formatUsageBreakdown,
+  formatUsageCompact,
+  formatUsageTooltip,
   notifyRunsChanged,
   shortId,
   useAsync,
@@ -256,6 +261,10 @@ function eventActor(ev: Api.EventListItem): string {
     const role = typeof ev.payload.role === "string" ? ev.payload.role.trim() : "";
     return role || "advisor";
   }
+  if (ev.type === "usage.recorded") {
+    const role = typeof ev.payload.role === "string" ? ev.payload.role.trim() : "";
+    return role || "model";
+  }
   if (ev.type === "planner.epoch_completed") return "planner";
   return "control";
 }
@@ -335,6 +344,7 @@ function AttemptsGridCard({
   onSelect,
   title = "Champion lineage & recent attempts",
   hint = "Select row to inspect diff & verdict",
+  scrollable = false,
 }: {
   attempts: readonly IndexedAttempt[];
   selectedAttemptId?: string;
@@ -342,11 +352,15 @@ function AttemptsGridCard({
   onSelect: (attemptId: string) => void;
   title?: string;
   hint?: string;
+  scrollable?: boolean;
 }) {
   const distinctModels = new Set(attempts.map((a) => a.model?.modelId).filter(Boolean));
   return (
-    <section aria-label={title} className="overflow-hidden rounded-md border bg-card">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-sidebar px-3.5 py-2.5">
+    <section
+      aria-label={title}
+      className={`overflow-hidden rounded-md border bg-card ${scrollable ? "flex min-h-0 flex-col" : ""}`}
+    >
+      <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-sidebar px-3.5 py-2.5">
         <strong className="text-[13.5px] font-semibold text-foreground">{title}</strong>
         <span className="text-xs text-quiet">{hint}</span>
       </div>
@@ -356,8 +370,18 @@ function AttemptsGridCard({
           No attempts recorded for this run yet.
         </div>
       ) : (
-        <div className="divide-y">
-          <div className="grid grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 bg-background px-3 py-2 text-[11.5px] font-semibold text-quiet sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px]">
+        <div
+          className={
+            scrollable
+              ? "min-h-0 flex-1 md:max-h-[calc(100vh-230px)] md:overflow-y-auto"
+              : undefined
+          }
+        >
+          <div
+            className={`grid grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 border-b bg-background px-3 py-2 text-[11.5px] font-semibold text-quiet sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
+              scrollable ? "sticky top-0 z-10" : ""
+            }`}
+          >
             <span>#</span>
             <span>Change summary</span>
             <span>Status</span>
@@ -365,63 +389,73 @@ function AttemptsGridCard({
             <span className="hidden text-right sm:block">Lane</span>
           </div>
 
-          {attempts.map((a, idx) => {
-            const vis = attemptVisual(a, championAttemptId);
-            const selected = a.attemptId === selectedAttemptId;
-            const older = attempts[idx + 1];
-            const showDivider =
-              distinctModels.size > 1 &&
-              Boolean(
-                a.model?.modelId &&
-                  older?.model?.modelId &&
-                  a.model.modelId !== older.model.modelId,
-              );
-            return (
-              <Fragment key={a.attemptId}>
-                <button
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => onSelect(a.attemptId)}
-                  className={`grid w-full cursor-pointer grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
-                    selected
-                      ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
-                      : "bg-background"
-                  }`}
-                >
-                  <span className="font-mono text-xs text-quiet tabular-nums">#{a.seq}</span>
-                  <span className="min-w-0">
-                    <span
-                      className="block truncate font-medium text-foreground"
-                      title={a.summary || a.attemptId}
-                    >
-                      {a.summary || a.attemptId}
-                    </span>
-                    {a.model?.modelId && (
-                      <span className="block truncate font-mono text-[11px] font-normal text-quiet">
-                        {MP.formatModelShort(a.model.modelId, a.model.effort)}
-                      </span>
-                    )}
-                  </span>
-                  <span className="min-w-0">
-                    <M.Status tone={vis.tone}>{vis.label}</M.Status>
-                  </span>
-                  <span
-                    className={`text-right font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
+          <div className="divide-y">
+            {attempts.map((a, idx) => {
+              const vis = attemptVisual(a, championAttemptId);
+              const selected = a.attemptId === selectedAttemptId;
+              const older = attempts[idx + 1];
+              const showDivider =
+                distinctModels.size > 1 &&
+                Boolean(
+                  a.model?.modelId &&
+                    older?.model?.modelId &&
+                    a.model.modelId !== older.model.modelId,
+                );
+              const modelShort = a.model?.modelId
+                ? MP.formatModelShort(a.model.modelId, a.model.effort)
+                : null;
+              const usageCompact = formatUsageCompact(a.usage);
+              const subMeta = [modelShort, usageCompact].filter(Boolean).join(" · ");
+              return (
+                <Fragment key={a.attemptId}>
+                  <button
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => onSelect(a.attemptId)}
+                    className={`grid w-full cursor-pointer grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
+                      selected
+                        ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
+                        : "bg-background"
+                    }`}
                   >
-                    {formatDeltaPct(a.metricDelta)}
-                  </span>
-                  <span className="hidden truncate text-right font-mono text-xs text-quiet sm:block">
-                    {a.laneId}
-                  </span>
-                </button>
-                {showDivider && a.model?.modelId && (
-                  <div className="flex h-6 items-center justify-center bg-sidebar/50 px-3 font-mono text-[11px] text-quiet">
-                    — Switched to {MP.formatModelShort(a.model.modelId, a.model.effort)} —
-                  </div>
-                )}
-              </Fragment>
-            );
-          })}
+                    <span className="font-mono text-xs text-quiet tabular-nums">#{a.seq}</span>
+                    <span className="min-w-0">
+                      <span
+                        className="block truncate font-medium text-foreground"
+                        title={a.summary || a.attemptId}
+                      >
+                        {a.summary || a.attemptId}
+                      </span>
+                      {subMeta && (
+                        <span
+                          className="block truncate font-mono text-[11px] font-normal text-quiet tabular-nums"
+                          title={a.usage ? formatUsageTooltip(a.usage) : undefined}
+                        >
+                          {subMeta}
+                        </span>
+                      )}
+                    </span>
+                    <span className="min-w-0">
+                      <M.Status tone={vis.tone}>{vis.label}</M.Status>
+                    </span>
+                    <span
+                      className={`text-right font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
+                    >
+                      {formatDeltaPct(a.metricDelta)}
+                    </span>
+                    <span className="hidden truncate text-right font-mono text-xs text-quiet sm:block">
+                      {a.laneId}
+                    </span>
+                  </button>
+                  {showDivider && a.model?.modelId && (
+                    <div className="flex h-6 items-center justify-center bg-sidebar/50 px-3 font-mono text-[11px] text-quiet">
+                      — Switched to {MP.formatModelShort(a.model.modelId, a.model.effort)} —
+                    </div>
+                  )}
+                </Fragment>
+              );
+            })}
+          </div>
         </div>
       )}
     </section>
@@ -461,10 +495,11 @@ function AttemptDiffPanel({
     attempt.attemptId !== run.championAttemptId &&
     !["held", "invalidated", "declined"].includes(attempt.status);
   const diff = diffEntry?.data;
+  const usageCompact = formatUsageCompact(attempt.usage);
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-col gap-1">
+    <div className="flex min-w-0 flex-col gap-3">
+      <div className="flex min-w-0 flex-col gap-1">
         <div className="flex flex-wrap items-center gap-2">
           <strong className="font-mono text-sm text-foreground tabular-nums">#{attempt.seq}</strong>
           <M.Status tone={vis.tone}>{vis.label}</M.Status>
@@ -473,7 +508,7 @@ function AttemptDiffPanel({
           >
             {formatDeltaPct(attempt.metricDelta)}
           </span>
-          <span className="ml-auto">
+          <span className="ml-auto inline-flex min-w-0 max-w-full">
             <M.CopyId id={attempt.commitRef} label="commit ref" />
           </span>
         </div>
@@ -503,6 +538,14 @@ function AttemptDiffPanel({
             <>
               <span>·</span>
               <span>{MP.formatModelShort(attempt.model.modelId, attempt.model.effort)}</span>
+            </>
+          )}
+          {usageCompact && attempt.usage && (
+            <>
+              <span>·</span>
+              <span className="tabular-nums" title={formatUsageTooltip(attempt.usage)}>
+                {usageCompact}
+              </span>
             </>
           )}
         </div>
@@ -791,8 +834,14 @@ export function RunView({
   const [inspectorOpen, setInspectorOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 768,
   );
+  const [attemptsDetailOpen, setAttemptsDetailOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 768,
+  );
   useEffect(() => {
-    if (isMobile) setInspectorOpen(false);
+    if (isMobile) {
+      setInspectorOpen(false);
+      setAttemptsDetailOpen(false);
+    }
   }, [isMobile]);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("trace");
   const [selectedAttemptId, setSelectedAttemptId] = useState("");
@@ -800,6 +849,7 @@ export function RunView({
   const [diffs, setDiffs] = useState<Record<string, DiffCacheEntry>>({});
   const [actErr, setActErr] = useState("");
   const [busy, setBusy] = useState("");
+  const [confirmClose, setConfirmClose] = useState(false);
   const [needNotes, setNeedNotes] = useState<Record<string, string>>({});
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
   const [messages, setMessages] = useState<Api.LiveMessage[]>([]);
@@ -848,6 +898,7 @@ export function RunView({
     setSessionSteers([]);
     setTraceFilter("all");
     setActErr("");
+    setConfirmClose(false);
     diffRequestedRef.current.clear();
     return Api.subscribeRunLive(
       runId,
@@ -920,10 +971,13 @@ export function RunView({
 
   useEffect(() => {
     if (!selectedAttempt) return;
-    if (tab === "attempts" || (tab === "summary" && inspectorOpen && inspectorTab === "diff")) {
+    if (
+      (tab === "attempts" && attemptsDetailOpen) ||
+      (tab === "summary" && inspectorOpen && inspectorTab === "diff")
+    ) {
       loadDiff(selectedAttempt.attemptId);
     }
-  }, [selectedAttempt, tab, inspectorOpen, inspectorTab, loadDiff]);
+  }, [selectedAttempt, tab, attemptsDetailOpen, inspectorOpen, inspectorTab, loadDiff]);
 
   const copyWithFeedback = useCallback((key: string, text: string) => {
     void M.copyText(text).then((ok) => {
@@ -1128,7 +1182,7 @@ export function RunView({
       .finally(() => setTermSending(false));
   };
 
-  const isBlocked = openNeeds.length > 0;
+  const isBlocked = openNeeds.length > 0 && run?.status !== "closed" && run?.status !== "completed";
   const promoted = useMemo(
     () => chronologicalAttempts.filter((a) => a.promoted || a.status === "promoted"),
     [chronologicalAttempts],
@@ -1308,65 +1362,125 @@ export function RunView({
         </button>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-3.5">
-        {inspectorTab === "trace" && (
-          <>
-            <TraceFilterBar
-              filters={traceFilters}
-              activeFilter={traceFilter}
-              onFilter={setTraceFilter}
-              liveStatus={liveStatus}
-            />
-            <M.TraceList emptyText="No trace events for this filter yet.">
-              {filteredTrace.map((row) => (
-                <M.TraceItem
-                  key={row.id}
-                  who={row.who}
-                  title={row.title}
-                  tone={row.tone}
-                  meta={row.meta}
-                  body={row.body}
-                />
-              ))}
-            </M.TraceList>
-          </>
-        )}
+      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+        <div className="flex min-w-0 flex-col gap-3.5">
+          {inspectorTab === "trace" && (
+            <>
+              <TraceFilterBar
+                filters={traceFilters}
+                activeFilter={traceFilter}
+                onFilter={setTraceFilter}
+                liveStatus={liveStatus}
+              />
+              <M.TraceList emptyText="No trace events for this filter yet.">
+                {filteredTrace.map((row) => (
+                  <M.TraceItem
+                    key={row.id}
+                    who={row.who}
+                    title={row.title}
+                    tone={row.tone}
+                    meta={row.meta}
+                    body={row.body}
+                  />
+                ))}
+              </M.TraceList>
+            </>
+          )}
 
-        {inspectorTab === "diff" && (
+          {inspectorTab === "diff" && (
+            <AttemptDiffPanel
+              attempt={selectedAttempt}
+              run={run}
+              diffEntry={selectedDiffEntry}
+              busy={Boolean(busy)}
+              onRejudge={(a) => handleRejudge(a)}
+              onInvalidate={(a) => handleInvalidate(a)}
+              onPromote={(a) => handlePromote(a)}
+            />
+          )}
+
+          {inspectorTab === "steer" && (
+            <SteerPanel
+              run={run}
+              lanes={knownLanes}
+              steerLane={steerLane}
+              setSteerLane={setSteerLane}
+              steerKind={steerKind}
+              setSteerKind={setSteerKind}
+              steerText={steerText}
+              setSteerText={setSteerText}
+              keepAsRule={keepAsRule}
+              setKeepAsRule={setKeepAsRule}
+              sending={steerSending}
+              onSubmit={handleSteerForm}
+              onRemoveRule={handleRemoveRule}
+              removingId={removingDirId}
+              steerLog={steerLog}
+              inputRef={steerInputRef}
+            />
+          )}
+        </div>
+      </div>
+    </M.BesidePanel>
+  ) : null;
+
+  const attemptsDetailPanel = run ? (
+    <M.BesidePanel
+      open={attemptsDetailOpen}
+      onClose={() => setAttemptsDetailOpen(false)}
+      label="Attempt detail"
+      description="Inspect selected attempt diff, verdict, token usage, and actions"
+      storageKey="run-attempts-detail"
+      defaultWidth="480px"
+      minWidth={340}
+      maxWidth={680}
+    >
+      <div className="flex min-h-[42px] flex-none items-center justify-between gap-2 border-b bg-background px-3.5">
+        <strong className="truncate text-[13px] font-semibold text-foreground tabular-nums">
+          {selectedAttempt ? `Attempt #${selectedAttempt.seq} detail` : "Attempt detail"}
+        </strong>
+        <button
+          type="button"
+          onClick={() => setAttemptsDetailOpen(false)}
+          aria-label="Close attempt detail"
+          title="Close attempt detail"
+          className="inline-flex size-7 flex-none cursor-pointer items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <XIcon className="size-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+        <div className="flex min-w-0 flex-col gap-3.5">
+          <M.TextInput
+            aria-label="Action reason or note"
+            placeholder="Optional reason or note for rejudge / invalidate / promote..."
+            value={attemptReason}
+            onChange={(e) => setAttemptReason(e.target.value)}
+            className="h-8 max-w-none text-xs"
+          />
           <AttemptDiffPanel
             attempt={selectedAttempt}
             run={run}
             diffEntry={selectedDiffEntry}
             busy={Boolean(busy)}
-            onRejudge={(a) => handleRejudge(a)}
-            onInvalidate={(a) => handleInvalidate(a)}
-            onPromote={(a) => handlePromote(a)}
+            onRejudge={(a) => handleRejudge(a, attemptReason)}
+            onInvalidate={(a) => handleInvalidate(a, attemptReason)}
+            onPromote={(a) => handlePromote(a, attemptReason)}
+            maxHeight="max-h-[460px]"
           />
-        )}
-
-        {inspectorTab === "steer" && (
-          <SteerPanel
-            run={run}
-            lanes={knownLanes}
-            steerLane={steerLane}
-            setSteerLane={setSteerLane}
-            steerKind={steerKind}
-            setSteerKind={setSteerKind}
-            steerText={steerText}
-            setSteerText={setSteerText}
-            keepAsRule={keepAsRule}
-            setKeepAsRule={setKeepAsRule}
-            sending={steerSending}
-            onSubmit={handleSteerForm}
-            onRemoveRule={handleRemoveRule}
-            removingId={removingDirId}
-            steerLog={steerLog}
-            inputRef={steerInputRef}
-          />
-        )}
+        </div>
       </div>
     </M.BesidePanel>
   ) : null;
+
+  const runUsage = run?.usage;
+  const hasRunUsage = Boolean(
+    runUsage && (runUsage.calls > 0 || runUsage.inputTokens > 0 || runUsage.outputTokens > 0),
+  );
+  const runTotalTokens = runUsage
+    ? Math.max(0, runUsage.inputTokens) + Math.max(0, runUsage.outputTokens)
+    : 0;
 
   const modelError = useMemo(
     () =>
@@ -1741,7 +1855,7 @@ export function RunView({
                 <M.Act
                   look="red"
                   disabled={Boolean(busy)}
-                  onClick={life("runs.close")}
+                  onClick={() => setConfirmClose(true)}
                   className="h-7.5 px-2 text-xs"
                 >
                   Close
@@ -1820,13 +1934,15 @@ export function RunView({
           />
         }
         end={
-          tab === "summary" ? (
+          tab === "summary" || tab === "attempts" ? (
             <button
               type="button"
-              aria-pressed={inspectorOpen}
-              onClick={() => setInspectorOpen((v) => !v)}
+              aria-pressed={tab === "attempts" ? attemptsDetailOpen : inspectorOpen}
+              onClick={() =>
+                tab === "attempts" ? setAttemptsDetailOpen((v) => !v) : setInspectorOpen((v) => !v)
+              }
               className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
-                inspectorOpen
+                (tab === "attempts" ? attemptsDetailOpen : inspectorOpen)
                   ? "border-border bg-muted text-foreground"
                   : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
               }`}
@@ -1843,7 +1959,7 @@ export function RunView({
       />
 
       {run && (
-        <M.KpiStrip label="Run summary metrics">
+        <M.KpiStrip columns={5} label="Run summary metrics">
           <M.KpiCell
             label="Champion"
             value={
@@ -1871,6 +1987,23 @@ export function RunView({
             delta={infraStreak >= 2 ? "warning" : undefined}
             deltaTone={infraStreak >= 2 ? "wrong" : "none"}
             sub={`${infraStreak}/3 infra · ${invalidCount}/5 invalid`}
+          />
+          <M.KpiCell
+            label="Usage & Cost"
+            value={hasRunUsage ? `${formatTokens(runTotalTokens)} tok` : "—"}
+            delta={
+              hasRunUsage && runUsage && runUsage.costUsd !== null
+                ? formatCostUsd(runUsage.costUsd)
+                : undefined
+            }
+            deltaTone="none"
+            sub={
+              hasRunUsage && runUsage ? (
+                <span title={formatUsageTooltip(runUsage)}>{formatUsageBreakdown(runUsage)}</span>
+              ) : (
+                "No model calls yet"
+              )
+            }
           />
         </M.KpiStrip>
       )}
@@ -1913,110 +2046,115 @@ export function RunView({
 
       {!view.loading && !view.error && run && tab === "summary" && (
         <M.BesideHost panel={inspectorPanel}>
-          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 md:p-5">
-            {visibleNeeds.length > 0 && (
-              <section
-                aria-label="Needs you"
-                className="divide-y overflow-hidden rounded-md border border-l-2 border-l-needs bg-background"
-              >
-                {visibleNeeds.map((need) => (
-                  <article key={need.needId} className="flex flex-col gap-2 px-3.5 py-3">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="font-mono text-xs text-quiet">
-                          <span className="font-semibold text-needs">{need.kind}</span> ·{" "}
-                          {need.needId}
+          <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5">
+            <div className="flex flex-col gap-4">
+              {visibleNeeds.length > 0 && (
+                <section
+                  aria-label="Needs you"
+                  className="divide-y overflow-hidden rounded-md border border-l-2 border-l-needs bg-background"
+                >
+                  {visibleNeeds.map((need) => (
+                    <article key={need.needId} className="flex flex-col gap-2 px-3.5 py-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="font-mono text-xs text-quiet">
+                            <span className="font-semibold text-needs">{need.kind}</span> ·{" "}
+                            {need.needId}
+                          </div>
+                          <div className="mt-0.5 text-sm font-semibold text-foreground">
+                            {need.summary}
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-sm font-semibold text-foreground">
-                          {need.summary}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <M.Act
+                            disabled={Boolean(busy)}
+                            onClick={resolveNeed(need, "dismiss")}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            Dismiss
+                          </M.Act>
+                          <M.Act
+                            look="red"
+                            disabled={Boolean(busy)}
+                            onClick={resolveNeed(need, "decline")}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            Decline
+                          </M.Act>
+                          <M.Act
+                            look="main"
+                            disabled={Boolean(busy)}
+                            onClick={resolveNeed(need, "approve")}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            Approve
+                          </M.Act>
                         </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <M.Act
-                          disabled={Boolean(busy)}
-                          onClick={resolveNeed(need, "dismiss")}
-                          className="h-7.5 px-2.5 text-xs"
-                        >
-                          Dismiss
-                        </M.Act>
-                        <M.Act
-                          look="red"
-                          disabled={Boolean(busy)}
-                          onClick={resolveNeed(need, "decline")}
-                          className="h-7.5 px-2.5 text-xs"
-                        >
-                          Decline
-                        </M.Act>
-                        <M.Act
-                          look="main"
-                          disabled={Boolean(busy)}
-                          onClick={resolveNeed(need, "approve")}
-                          className="h-7.5 px-2.5 text-xs"
-                        >
-                          Approve
-                        </M.Act>
-                      </div>
-                    </div>
-                    <M.TextInput
-                      aria-label={`Optional note for ${need.needId}`}
-                      placeholder="Optional decision note..."
-                      value={needNotes[need.needId] ?? ""}
-                      onChange={(e) =>
-                        setNeedNotes((p) => ({ ...p, [need.needId]: e.target.value }))
-                      }
-                      className="h-8 max-w-none text-xs"
-                    />
-                  </article>
-                ))}
-              </section>
-            )}
-
-            <M.StepChart
-              title={metricChartTitle}
-              headline={chartHeadline}
-              delta={chartDelta}
-              deltaTone={deltaTone(run.championDeltaPct)}
-              baseline={run.baselineMetric}
-              unit={run.metricName}
-              direction={run.metricDirection ?? "max"}
-              points={chartPoints}
-              selectedId={selectedAttempt?.attemptId}
-              onSelect={selectAttemptForDiff}
-            />
-
-            <AttemptsGridCard
-              attempts={attemptsNewestFirst}
-              selectedAttemptId={selectedAttempt?.attemptId}
-              championAttemptId={run.championAttemptId}
-              onSelect={selectAttemptForDiff}
-            />
-
-            <button
-              type="button"
-              onClick={openSteerInspector}
-              className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md border bg-sidebar px-3 py-2 text-left text-xs text-soft outline-none transition-colors hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {run.directives && run.directives.length > 0 ? (
-                <>
-                  <span className="min-w-0 truncate">
-                    <strong className="text-foreground">
-                      Active directive
-                      {run.directives.length > 1 ? ` (${run.directives.length})` : ""}:
-                    </strong>{" "}
-                    <span className="font-mono text-brand-accent">[{run.directives[0]?.kind}]</span>{" "}
-                    {run.directives[0]?.instruction}
-                  </span>
-                  <span className="flex-none font-medium text-brand-accent">Edit rules →</span>
-                </>
-              ) : (
-                <>
-                  <span className="min-w-0 truncate">
-                    No active steer directives — click Steer to guide the next attempt
-                  </span>
-                  <span className="flex-none font-medium text-brand-accent">Steer →</span>
-                </>
+                      <M.TextInput
+                        aria-label={`Optional note for ${need.needId}`}
+                        placeholder="Optional decision note..."
+                        value={needNotes[need.needId] ?? ""}
+                        onChange={(e) =>
+                          setNeedNotes((p) => ({ ...p, [need.needId]: e.target.value }))
+                        }
+                        className="h-8 max-w-none text-xs"
+                      />
+                    </article>
+                  ))}
+                </section>
               )}
-            </button>
+
+              <M.StepChart
+                title={metricChartTitle}
+                headline={chartHeadline}
+                delta={chartDelta}
+                deltaTone={deltaTone(run.championDeltaPct)}
+                baseline={run.baselineMetric}
+                unit={run.metricName}
+                direction={run.metricDirection ?? "max"}
+                points={chartPoints}
+                selectedId={selectedAttempt?.attemptId}
+                onSelect={selectAttemptForDiff}
+                height={180}
+              />
+
+              <AttemptsGridCard
+                attempts={attemptsNewestFirst}
+                selectedAttemptId={selectedAttempt?.attemptId}
+                championAttemptId={run.championAttemptId}
+                onSelect={selectAttemptForDiff}
+              />
+
+              <button
+                type="button"
+                onClick={openSteerInspector}
+                className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md border bg-sidebar px-3 py-2 text-left text-xs text-soft outline-none transition-colors hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {run.directives && run.directives.length > 0 ? (
+                  <>
+                    <span className="min-w-0 truncate">
+                      <strong className="text-foreground">
+                        Active directive
+                        {run.directives.length > 1 ? ` (${run.directives.length})` : ""}:
+                      </strong>{" "}
+                      <span className="font-mono text-brand-accent">
+                        [{run.directives[0]?.kind}]
+                      </span>{" "}
+                      {run.directives[0]?.instruction}
+                    </span>
+                    <span className="flex-none font-medium text-brand-accent">Edit rules →</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="min-w-0 truncate">
+                      No active steer directives — click Steer to guide the next attempt
+                    </span>
+                    <span className="flex-none font-medium text-brand-accent">Steer →</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </M.BesideHost>
       )}
@@ -2078,41 +2216,22 @@ export function RunView({
       )}
 
       {!view.loading && !view.error && run && tab === "attempts" && (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1040px] flex-col gap-4 px-5 py-5">
-            <M.TextInput
-              aria-label="Action reason or note"
-              placeholder="Optional reason or note for rejudge / invalidate / promote..."
-              value={attemptReason}
-              onChange={(e) => setAttemptReason(e.target.value)}
-              className="h-8.5 max-w-none text-xs"
-            />
-
+        <M.BesideHost panel={attemptsDetailPanel}>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-4 md:overflow-hidden md:p-5">
             <AttemptsGridCard
               title={`All attempts (${chronologicalAttempts.length})`}
               attempts={attemptsNewestFirst}
               selectedAttemptId={selectedAttempt?.attemptId}
               championAttemptId={run.championAttemptId}
+              scrollable
               onSelect={(id) => {
                 setSelectedAttemptId(id);
+                setAttemptsDetailOpen(true);
                 loadDiff(id);
               }}
             />
-
-            <section aria-label="Selected attempt diff" className="rounded-md border bg-card p-4">
-              <AttemptDiffPanel
-                attempt={selectedAttempt}
-                run={run}
-                diffEntry={selectedDiffEntry}
-                busy={Boolean(busy)}
-                onRejudge={(a) => handleRejudge(a, attemptReason)}
-                onInvalidate={(a) => handleInvalidate(a, attemptReason)}
-                onPromote={(a) => handlePromote(a, attemptReason)}
-                maxHeight="max-h-[460px]"
-              />
-            </section>
           </div>
-        </div>
+        </M.BesideHost>
       )}
 
       {!view.loading && !view.error && run && tab === "results" && (
@@ -2130,9 +2249,11 @@ export function RunView({
               selectedId={selectedAttempt?.attemptId}
               onSelect={(id) => {
                 setSelectedAttemptId(id);
+                setAttemptsDetailOpen(true);
                 setTab("attempts");
                 loadDiff(id);
               }}
+              height={200}
             />
 
             <section aria-label="Champion and run facts" className="rounded-md border bg-card p-4">
@@ -2170,6 +2291,71 @@ export function RunView({
                     ),
                   },
                   {
+                    label: "Input tokens",
+                    value:
+                      hasRunUsage && runUsage ? (
+                        <span className="font-mono text-xs tabular-nums">
+                          {runUsage.inputTokens.toLocaleString()}
+                        </span>
+                      ) : (
+                        "—"
+                      ),
+                  },
+                  {
+                    label: "Output tokens",
+                    value:
+                      hasRunUsage && runUsage ? (
+                        <span className="font-mono text-xs tabular-nums">
+                          {runUsage.outputTokens.toLocaleString()}
+                          {runUsage.reasoningTokens && runUsage.reasoningTokens > 0
+                            ? ` (${runUsage.reasoningTokens.toLocaleString()} reasoning)`
+                            : ""}
+                        </span>
+                      ) : (
+                        "—"
+                      ),
+                  },
+                  {
+                    label: "Cached tokens (read / write)",
+                    value:
+                      hasRunUsage && runUsage ? (
+                        <span className="font-mono text-xs tabular-nums">
+                          {runUsage.cacheReadTokens.toLocaleString()} read /{" "}
+                          {runUsage.cacheWriteTokens.toLocaleString()} write
+                        </span>
+                      ) : (
+                        "—"
+                      ),
+                  },
+                  {
+                    label: "Estimated / reported cost",
+                    value:
+                      hasRunUsage && runUsage ? (
+                        runUsage.costUsd !== null ? (
+                          <span className="font-mono text-xs tabular-nums">
+                            {formatCostUsd(runUsage.costUsd)}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-quiet">
+                            Not reported (subscription or unmetered provider)
+                          </span>
+                        )
+                      ) : (
+                        "—"
+                      ),
+                  },
+                  {
+                    label: "Model calls",
+                    value:
+                      hasRunUsage && runUsage ? (
+                        <span className="font-mono text-xs tabular-nums">
+                          {runUsage.calls.toLocaleString()}
+                        </span>
+                      ) : (
+                        "—"
+                      ),
+                  },
+                  {
                     label: "Git sync",
                     value: (
                       <span className="font-mono text-xs">
@@ -2204,6 +2390,7 @@ export function RunView({
                 championAttemptId={run.championAttemptId}
                 onSelect={(id) => {
                   setSelectedAttemptId(id);
+                  setAttemptsDetailOpen(true);
                   setTab("attempts");
                   loadDiff(id);
                 }}
@@ -2224,6 +2411,16 @@ export function RunView({
           {modelEditorBody}
         </M.ResponsiveDialog>
       )}
+
+      <M.Confirm
+        open={confirmClose}
+        onOpenChange={setConfirmClose}
+        title="Close this run?"
+        text="Closing permanently stops all active lanes and prevents resuming this run. Completed attempts and champion commits stay saved."
+        keep="Keep running"
+        lose="Close run"
+        onLose={life("runs.close")}
+      />
     </M.Workbench>
   );
 }

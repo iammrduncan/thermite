@@ -468,6 +468,15 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
       attemptId: "att-1",
       commitRef: realCommitRef,
       summary: "Cache-friendly i-k-j kernel",
+      usage: {
+        inputTokens: 12_000,
+        outputTokens: 1_500,
+        cacheReadTokens: 6_000,
+        cacheWriteTokens: 800,
+        reasoningTokens: 250,
+        costUsd: 0.032,
+        calls: 3,
+      },
     });
     await ctl.record.dispatch({
       type: "attempt.judged",
@@ -508,6 +517,14 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
       parentId: "att-1",
       commitRef: "deadbeef0000",
       summary: "Unrolled attempt under audit",
+      usage: {
+        inputTokens: 8_000,
+        outputTokens: 1_000,
+        cacheReadTokens: 4_000,
+        cacheWriteTokens: 200,
+        costUsd: null,
+        calls: 2,
+      },
     });
     await ctl.record.dispatch({
       type: "attempt.judged",
@@ -559,6 +576,21 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
       kind: "measure",
       deadlineAt: fakeNow + 60_000,
     });
+    await ctl.record.dispatch({
+      type: "usage.recorded",
+      runId: run1.runId,
+      laneId: "lane-2",
+      role: "worker",
+      usage: {
+        inputTokens: 2_500,
+        outputTokens: 400,
+        cacheReadTokens: 1_000,
+        cacheWriteTokens: 0,
+        reasoningTokens: 50,
+        costUsd: 0.008,
+        calls: 1,
+      },
+    });
 
     // 1. Enriched runs.list & runs.get
     const listedRuns = await ownerClient.call("runs.list", { campaignId: cmp1.campaignId });
@@ -581,8 +613,20 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
     assert.deepEqual(rSummary.sparkline, [8.0, 7.0]);
     assert.equal(rSummary.assignedMachineName, "workstation-1");
     assert.equal(rSummary.assignedDeviceLabel, "Ryzen 9 7950X (16 cores)");
+    const expectedRunUsage = {
+      inputTokens: 22_500,
+      outputTokens: 2_900,
+      cacheReadTokens: 11_000,
+      cacheWriteTokens: 1_000,
+      reasoningTokens: 300,
+      costUsd: 0.04,
+      calls: 6,
+    };
+    assert.deepEqual(rSummary.usage, expectedRunUsage);
 
     const rDetail = await ownerClient.call("runs.get", { runId: run1.runId });
+    assert.deepEqual(rDetail.usage, expectedRunUsage);
+    assert.equal((await ownerClient.call("runs.get", { runId: run2.runId })).usage, undefined);
     assert.equal(rDetail.infraCrashStreak, 0);
     assert.equal(rDetail.gitSync?.ok, true);
     assert.equal(rDetail.gitSync?.ref, "refs/heads/thermite/matmul-cpu");
@@ -605,9 +649,28 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
     assert.equal(a1?.metricDelta, 25);
     assert.ok(a1?.verdictSummary?.includes("significant_improvement"));
     assert.equal(a1?.createdAt, new Date(1_760_000_040_000).toISOString());
+    assert.deepEqual(a1?.usage, {
+      inputTokens: 12_000,
+      outputTokens: 1_500,
+      cacheReadTokens: 6_000,
+      cacheWriteTokens: 800,
+      reasoningTokens: 250,
+      costUsd: 0.032,
+      calls: 3,
+    });
     assert.equal(a2?.parentId, "att-1");
     assert.equal(a2?.baselinePrimary, 8.0);
     assert.equal(a2?.candidatePrimary, 7.0);
+    assert.deepEqual(a2?.usage, {
+      inputTokens: 8_000,
+      outputTokens: 1_000,
+      cacheReadTokens: 4_000,
+      cacheWriteTokens: 200,
+      costUsd: null,
+      calls: 2,
+    });
+    const a3 = attList.attempts.find((a) => a.attemptId === "att-3");
+    assert.equal(a3?.usage, undefined);
 
     // 3. GET /v1/campaigns (authz + DESC order + campaignIds scope)
     assert.equal((await fetch(`${ctl.url}/v1/campaigns`)).status, 401);

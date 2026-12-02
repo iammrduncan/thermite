@@ -3,12 +3,21 @@ import type { FxFetch } from "libfx";
 type N = number | null;
 type Obj = Record<string, unknown>;
 type U1 = { tokensIn: N; tokensOut: N; cachedIn: N };
-export type ScannedSseUsage = Readonly<U1 & { cacheWriteIn: N; reasoning: N }>;
+export type ScannedSseUsage = Readonly<U1 & { cacheWriteIn: N; reasoning: N; costUsd: N }>;
 type OnUsage = (u: ScannedSseUsage) => void;
 const obj = (v: unknown): Obj | null =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : null;
 const num = (v: unknown): N => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const pick = (...vs: unknown[]): N => vs.find((v): v is number => num(v) !== null) ?? null;
+const nonNeg = (v: unknown): N =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? (v === 0 ? 0 : v) : null;
+const pickCost = (...vs: unknown[]): N => {
+  for (const v of vs) {
+    const n = nonNeg(v);
+    if (n !== null) return n;
+  }
+  return null;
+};
 export function feedSseLines(onJson: (parsed: Obj) => void) {
   const dec = new TextDecoder();
   let buf = "";
@@ -46,15 +55,16 @@ export function extractUsageObject(u: Obj): ScannedSseUsage {
   const tokensIn = num(u.prompt_tokens) ?? (inp !== null ? inp + (aR ?? 0) + (aW ?? 0) : ds);
   const tokensOut = pick(u.completion_tokens, u.output_tokens);
   const reasoning = pick(cd?.reasoning_tokens, od?.reasoning_tokens, u.reasoning_tokens);
+  const costUsd = pickCost(u.cost, u.total_cost, u.cost_usd);
   const c = { cachedIn: cachedIn ?? num(u.cached_tokens), cacheWriteIn: w1 ?? w2, reasoning };
-  return { tokensIn, tokensOut, ...c };
+  return { tokensIn, tokensOut, ...c, costUsd };
 }
 
 function mergeUsage(c: ScannedSseUsage | null, n: ScannedSseUsage): ScannedSseUsage {
   if (!c) return n;
   const a = { tokensIn: n.tokensIn ?? c.tokensIn, tokensOut: n.tokensOut ?? c.tokensOut };
   const b = { cachedIn: n.cachedIn ?? c.cachedIn, cacheWriteIn: n.cacheWriteIn ?? c.cacheWriteIn };
-  return { ...a, ...b, reasoning: n.reasoning ?? c.reasoning };
+  return { ...a, ...b, reasoning: n.reasoning ?? c.reasoning, costUsd: n.costUsd ?? c.costUsd };
 }
 
 export function createSseUsageFetch(inner: FxFetch, onUsage: OnUsage): FxFetch {

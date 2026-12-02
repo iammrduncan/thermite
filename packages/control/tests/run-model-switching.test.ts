@@ -400,10 +400,46 @@ describe("Run model selection & live mid-run model switching (Gate 6 M2)", () =>
           sig?.addEventListener("abort", () => res(), { once: true });
         });
         turn1WasAborted = Boolean(sig?.aborted);
+        yield {
+          type: "model_usage",
+          usage: {
+            at: new Date().toISOString(),
+            calls: 1,
+            tokensIn: 1100,
+            tokensOut: 120,
+            cachedIn: 400,
+            cacheWriteIn: 0,
+            reasoning: null,
+            firstTokenMs: 20,
+            callMs: 80,
+            purpose: "agent",
+            providerId: spec.provider.id,
+            modelId: spec.model.id,
+            costUsd: 0.004,
+          },
+        };
         yield { type: "turn_end", stopReason: "cancelled" };
         return;
       }
       await writeKernelEdit(spec, `apply-now-${idx}`);
+      yield {
+        type: "model_usage",
+        usage: {
+          at: new Date().toISOString(),
+          calls: 1,
+          tokensIn: 2000,
+          tokensOut: 300,
+          cachedIn: 800,
+          cacheWriteIn: 100,
+          reasoning: 50,
+          firstTokenMs: 25,
+          callMs: 110,
+          purpose: "agent",
+          providerId: spec.provider.id,
+          modelId: spec.model.id,
+          costUsd: 0.01,
+        },
+      };
       yield { type: "text_delta", delta: `switched-${idx}` };
       yield { type: "turn_end", stopReason: "end_turn" };
     });
@@ -508,6 +544,19 @@ describe("Run model selection & live mid-run model switching (Gate 6 M2)", () =>
       assert.equal(attempts[0]?.model?.effort, "medium");
       assert.equal(attempts[1]?.model?.modelId, "claude-opus-4-1");
       assert.equal(attempts[1]?.model?.effort, "high");
+      // Spent tokens from aborted turn #1 (usage.recorded) + 2 submitted attempts all roll up with 0 double-counting
+      const runDetail = await env.rt.server.door.execute("runs.get", { runId }, env.auth);
+      assert.deepEqual(runDetail.usage, {
+        inputTokens: 5100,
+        outputTokens: 720,
+        cacheReadTokens: 2000,
+        cacheWriteTokens: 200,
+        reasoningTokens: 100,
+        costUsd: 0.024,
+        calls: 3,
+      });
+      assert.equal(attempts[0]?.usage?.inputTokens, 2000);
+      assert.equal(attempts[1]?.usage?.inputTokens, 2000);
     } finally {
       await env.cleanup();
     }

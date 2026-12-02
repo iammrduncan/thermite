@@ -22,6 +22,7 @@ export const DOMAIN_EVENT_TYPES = [
   "need.opened",
   "need.resolved",
   "git.sync_finished",
+  "usage.recorded",
   "clock.tick",
 ] as const;
 
@@ -42,6 +43,14 @@ type Adv = { role: T.AdvisorRole; targetId?: string; finding?: T.AuditFinding };
 type Plan = { epoch: number; valid: boolean; assignments?: readonly T.LaneTask[]; error?: string };
 type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: string } & {
   model?: T.AttemptModelProvenance;
+  usage?: T.UsageTotals;
+};
+type UsageRec = {
+  attemptId?: string;
+  laneId?: string;
+  role?: T.ModelRole;
+  model?: T.AttemptModelProvenance;
+  usage: T.UsageTotals;
 };
 type ResRound = { hypothesisId: string } & Omit<T.ResearchRoundEntry, "recordedAt">;
 type Devs = readonly T.DeviceInfo[];
@@ -71,6 +80,7 @@ export type DomainEvent =
   | REv<"need.opened", NeedOp & { deadlineAt?: number }>
   | R<NeedRes & NeedRes2>
   | REv<"git.sync_finished", Omit<T.GitSyncStatus, "syncedAt">>
+  | REv<"usage.recorded", UsageRec>
   | R<{ type: "clock.tick"; now: number }>;
 
 export type EphemeralDomainEvent = Extract<DomainEvent, { readonly type: EphemeralEventType }>;

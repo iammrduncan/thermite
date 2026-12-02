@@ -255,15 +255,24 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const { runId, laneId, attemptId, parentId, commitRef, summary, model } = e;
       const base = { attemptId, runId, laneId, parentId, commitRef, summary };
       const mOpt = model ? { model } : {};
+      const aUsage = e.usage ? S.addUsage(undefined, e.usage) : undefined;
+      const uOpt = aUsage ? { usage: aUsage } : {};
       const a: S.AttemptState = {
         ...base,
         ...mOpt,
+        ...uOpt,
         status: "submitted",
         verdicts: [],
         rejudges: [],
       };
       const lane = { ...S.ensureLane(run, laneId), lastAttemptId: attemptId };
-      return fin("attempt", { p: { r: { ...run, lanes: S.put(run.lanes, laneId, lane) }, a } });
+      const runUsage = aUsage ? S.addUsage(run.usage, aUsage) : run.usage;
+      const r: S.RunState = {
+        ...run,
+        lanes: S.put(run.lanes, laneId, lane),
+        ...(runUsage ? { usage: runUsage } : {}),
+      };
+      return fin("attempt", { p: { r, a } });
     }
     case "attempt.judged": {
       if (!run) return noop(s);
@@ -366,6 +375,15 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const att = s.attempts[attemptId];
       const a = att && att.runId === e.runId ? { ...att, gitSync } : undefined;
       return fin("git", { p: { r: { ...run, lastGitSync: gitSync }, a } });
+    }
+    case "usage.recorded": {
+      if (!run) return noop(s);
+      const runUsage = S.addUsage(run.usage, e.usage);
+      const r: S.RunState = runUsage ? { ...run, usage: runUsage } : run;
+      const att = e.attemptId ? s.attempts[e.attemptId] : undefined;
+      const aUsage = att && att.runId === e.runId ? S.addUsage(att.usage, e.usage) : undefined;
+      const a = att && aUsage ? { ...att, usage: aUsage } : undefined;
+      return fin("usage", { p: { r, a } });
     }
   }
 }

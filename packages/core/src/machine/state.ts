@@ -31,7 +31,9 @@ type R2 = { config: T.RunConfig; championAttemptId?: string; infraCrashStreak: n
 type R3 = { advisorsPaused: boolean; advisorLastAt: AdvAt; activeDirectives: Dirs };
 type R4 = { pendingAudits: MapOf<PendingAuditState>; pendingRejudges: Strs; planner: PlannerState };
 type R5 = { lanes: MapOf<LaneState>; hypotheses: MapOf<HypothesisState> };
-export type RunState = R<R1 & R2 & R3 & R4 & R5 & { lastGitSync?: T.GitSyncStatus }>;
+export type RunState = R<
+  R1 & R2 & R3 & R4 & R5 & { lastGitSync?: T.GitSyncStatus; usage?: T.UsageTotals }
+>;
 type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };
 type M2 = {
   wallVersion: string;
@@ -48,7 +50,9 @@ type A1 = { attemptId: string; runId: string; laneId: string; parentId?: string 
 type A2 = { commitRef: string; summary: string; status: AttemptStatus; verdict?: T.Verdict };
 type A3 = { judgePlugin?: string; judgeVersion?: string; verdicts: JRecs; rejudges: JRecs };
 type A4 = { pendingNeedId?: string; metricDelta?: number; gitSync?: T.GitSyncStatus };
-export type AttemptState = R<A1 & A2 & A3 & A4 & { model?: T.AttemptModelProvenance }>;
+export type AttemptState = R<
+  A1 & A2 & A3 & A4 & { model?: T.AttemptModelProvenance; usage?: T.UsageTotals }
+>;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type N2 = { status: NeedStatus; openedAt: number; deadlineAt?: number; resolvedAt?: number };
 export type NeedState = R<N1 & N2 & { resolution?: T.NeedResolution; resolvedBy?: ActorRef }>;
@@ -199,4 +203,27 @@ export function patchRunModelConfig(
     ...(lanes && { lanes }),
   };
   return Object.keys(out).length ? out : undefined;
+}
+
+const nnInt = (v: number | undefined): number =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
+const finCost = (v: number | null | undefined): number | null =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+const hasFin = (v: number | undefined): boolean => typeof v === "number" && Number.isFinite(v);
+
+export function addUsage(a?: T.UsageTotals, b?: T.UsageTotals): T.UsageTotals | undefined {
+  if (!a && !b) return undefined;
+  const [ca, cb] = [finCost(a?.costUsd), finCost(b?.costUsd)];
+  const costUsd =
+    ca !== null || cb !== null ? Math.round(((ca ?? 0) + (cb ?? 0)) * 1e6) / 1e6 : null;
+  const hasR = hasFin(a?.reasoningTokens) || hasFin(b?.reasoningTokens);
+  return {
+    inputTokens: nnInt(a?.inputTokens) + nnInt(b?.inputTokens),
+    outputTokens: nnInt(a?.outputTokens) + nnInt(b?.outputTokens),
+    cacheReadTokens: nnInt(a?.cacheReadTokens) + nnInt(b?.cacheReadTokens),
+    cacheWriteTokens: nnInt(a?.cacheWriteTokens) + nnInt(b?.cacheWriteTokens),
+    ...(hasR ? { reasoningTokens: nnInt(a?.reasoningTokens) + nnInt(b?.reasoningTokens) } : {}),
+    costUsd,
+    calls: nnInt(a?.calls) + nnInt(b?.calls),
+  };
 }

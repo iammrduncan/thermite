@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { cn } from "../lib/utils.ts";
 import { type Tone, toneText } from "./tone.ts";
 
@@ -46,9 +46,9 @@ function buildLinearTicks(min: number, max: number, count: number): number[] {
   return Array.from({ length: count }, (_, i) => min + i * step);
 }
 
-function buildSeqTicks(minSeq: number, maxSeq: number): number[] {
+function buildSeqTicks(minSeq: number, maxSeq: number, targetCount = 4): number[] {
   const span = Math.max(1, maxSeq - minSeq);
-  const rawStep = span / 4;
+  const rawStep = span / Math.max(2, targetCount);
   const step =
     rawStep <= 1
       ? 1
@@ -111,8 +111,31 @@ export function StepChart({
     .sort((a, b) => a.seq - b.seq);
 
   const hasBaseline = baseline !== undefined && Number.isFinite(baseline);
+  const hasPoints = validPoints.length > 0;
 
-  if (validPoints.length === 0) {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [measuredW, setMeasuredW] = useState(680);
+
+  useEffect(() => {
+    if (!hasPoints) return;
+    const el = boxRef.current;
+    if (!el) return;
+    const updateWidth = (rawWidth: number) => {
+      if (!Number.isFinite(rawWidth) || rawWidth <= 0) return;
+      const next = Math.round(rawWidth);
+      setMeasuredW((prev) => (prev === next ? prev : next));
+    };
+    updateWidth(el.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      updateWidth(entry?.contentRect.width ?? el.getBoundingClientRect().width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasPoints]);
+
+  if (!hasPoints) {
     return (
       <section className={cn("rounded-md border bg-card p-4", className)} aria-label={title}>
         <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -140,7 +163,7 @@ export function StepChart({
     );
   }
 
-  const W = 680;
+  const W = Math.max(320, Math.round(measuredW));
   const H = Math.max(120, height);
   const pad = { l: 56, r: 20, t: 16, b: 26 };
   const plotW = W - pad.l - pad.r;
@@ -186,7 +209,7 @@ export function StepChart({
   const baselineY = hasBaseline ? sy(baseline) : null;
   const rawYTicks = buildLinearTicks(rawMinY, rawMaxY, 4);
   const yTicks = rawYTicks.filter((t) => baselineY === null || Math.abs(sy(t) - baselineY) > 16);
-  const xTicks = buildSeqTicks(minSeq, maxSeq);
+  const xTicks = buildSeqTicks(minSeq, maxSeq, Math.max(4, Math.min(10, Math.floor(plotW / 120))));
 
   const selectedPoint =
     selectedId !== undefined ? validPoints.find((p) => p.id === selectedId) : undefined;
@@ -229,237 +252,242 @@ export function StepChart({
         {effectiveHint && <span className="text-xs text-quiet">{effectiveHint}</span>}
       </div>
 
-      <svg
-        role="img"
-        aria-label={`${title}: ${validPoints.length} measured attempts`}
-        viewBox={`0 0 ${W} ${H}`}
-        className="block h-auto w-full overflow-visible"
-      >
-        {/* Horizontal dashed gridlines + Y-axis tick labels */}
-        {yTicks.map((tick) => {
-          const y = sy(tick);
-          return (
-            <g key={tick.toFixed(4)}>
+      <div ref={boxRef} className="w-full min-w-0">
+        <svg
+          role="img"
+          aria-label={`${title}: ${validPoints.length} measured attempts`}
+          width={W}
+          height={H}
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ height: `${H}px` }}
+          className="block w-full overflow-visible"
+        >
+          {/* Horizontal dashed gridlines + Y-axis tick labels */}
+          {yTicks.map((tick) => {
+            const y = sy(tick);
+            return (
+              <g key={tick.toFixed(4)}>
+                <line
+                  x1={pad.l}
+                  x2={W - pad.r}
+                  y1={y}
+                  y2={y}
+                  stroke="var(--grid)"
+                  strokeDasharray="3 3"
+                  strokeWidth={1}
+                />
+                <text
+                  x={pad.l - 8}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  fill="var(--quiet)"
+                  fontSize={11}
+                  fontFamily="var(--mono-font)"
+                >
+                  {formatTick(tick)}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Dashed baseline line & label */}
+          {hasBaseline && baselineY !== null && (
+            <g>
               <line
                 x1={pad.l}
                 x2={W - pad.r}
-                y1={y}
-                y2={y}
-                stroke="var(--grid)"
-                strokeDasharray="3 3"
+                y1={baselineY}
+                y2={baselineY}
+                stroke="var(--input)"
+                strokeDasharray="4 4"
                 strokeWidth={1}
               />
               <text
                 x={pad.l - 8}
-                y={y + 3.5}
+                y={baselineY + 3.5}
                 textAnchor="end"
                 fill="var(--quiet)"
                 fontSize={11}
                 fontFamily="var(--mono-font)"
               >
-                {formatTick(tick)}
+                {formatTick(baseline)}
+              </text>
+              <text
+                x={W - pad.r}
+                y={baselineY - 4}
+                textAnchor="end"
+                fill="var(--quiet)"
+                fontSize={10.5}
+              >
+                baseline
               </text>
             </g>
-          );
-        })}
+          )}
 
-        {/* Dashed baseline line & label */}
-        {hasBaseline && baselineY !== null && (
-          <g>
-            <line
-              x1={pad.l}
-              x2={W - pad.r}
-              y1={baselineY}
-              y2={baselineY}
-              stroke="var(--input)"
-              strokeDasharray="4 4"
-              strokeWidth={1}
+          {/* Champion step-line + subtle 8% green area fill */}
+          {areaPath && <path d={areaPath} fill="var(--good)" fillOpacity={0.08} />}
+          {stepPath && (
+            <path
+              d={stepPath}
+              fill="none"
+              stroke="var(--good)"
+              strokeWidth={2}
+              strokeLinejoin="round"
             />
-            <text
-              x={pad.l - 8}
-              y={baselineY + 3.5}
-              textAnchor="end"
-              fill="var(--quiet)"
-              fontSize={11}
-              fontFamily="var(--mono-font)"
-            >
-              {formatTick(baseline)}
-            </text>
-            <text
-              x={W - pad.r}
-              y={baselineY - 4}
-              textAnchor="end"
-              fill="var(--quiet)"
-              fontSize={10.5}
-            >
-              baseline
-            </text>
-          </g>
-        )}
+          )}
 
-        {/* Champion step-line + subtle 8% green area fill */}
-        {areaPath && <path d={areaPath} fill="var(--good)" fillOpacity={0.08} />}
-        {stepPath && (
-          <path
-            d={stepPath}
-            fill="none"
-            stroke="var(--good)"
-            strokeWidth={2}
-            strokeLinejoin="round"
-          />
-        )}
+          {/* Attempt point markers */}
+          {orderedPoints.map((p) => {
+            const cx = sx(p.seq);
+            const cy = sy(p.value);
+            const isSelected = p.id === selectedId;
+            const desc = `${p.label} (#${p.seq}): ${formatTick(p.value)}${unitSuffix} · ${p.status}`;
 
-        {/* Attempt point markers */}
-        {orderedPoints.map((p) => {
-          const cx = sx(p.seq);
-          const cy = sy(p.value);
-          const isSelected = p.id === selectedId;
-          const desc = `${p.label} (#${p.seq}): ${formatTick(p.value)}${unitSuffix} · ${p.status}`;
-
-          const marker = (() => {
-            if (p.status === "promoted") {
-              return (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={isSelected ? 5.5 : 4}
-                  fill="var(--background)"
-                  stroke={isSelected ? "var(--brand-accent)" : "var(--good)"}
-                  strokeWidth={isSelected ? 2.5 : 2}
-                />
-              );
-            }
-            if (p.status === "held") {
-              return (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={isSelected ? 5.5 : 4.5}
-                  fill="var(--needs-tint)"
-                  stroke={isSelected ? "var(--brand-accent)" : "var(--needs)"}
-                  strokeWidth={isSelected ? 2.5 : 2}
-                />
-              );
-            }
-            if (p.status === "running") {
-              return (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={isSelected ? 5.5 : 4.5}
-                  fill="var(--working)"
-                  stroke={isSelected ? "var(--brand-accent)" : "var(--background)"}
-                  strokeWidth={isSelected ? 2.25 : 1.5}
-                />
-              );
-            }
-            if (p.status === "invalid") {
+            const marker = (() => {
+              if (p.status === "promoted") {
+                return (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={isSelected ? 5.5 : 4}
+                    fill="var(--background)"
+                    stroke={isSelected ? "var(--brand-accent)" : "var(--good)"}
+                    strokeWidth={isSelected ? 2.5 : 2}
+                  />
+                );
+              }
+              if (p.status === "held") {
+                return (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={isSelected ? 5.5 : 4.5}
+                    fill="var(--needs-tint)"
+                    stroke={isSelected ? "var(--brand-accent)" : "var(--needs)"}
+                    strokeWidth={isSelected ? 2.5 : 2}
+                  />
+                );
+              }
+              if (p.status === "running") {
+                return (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={isSelected ? 5.5 : 4.5}
+                    fill="var(--working)"
+                    stroke={isSelected ? "var(--brand-accent)" : "var(--background)"}
+                    strokeWidth={isSelected ? 2.25 : 1.5}
+                  />
+                );
+              }
+              if (p.status === "invalid") {
+                return (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={isSelected ? 5 : 3.25}
+                    fill="var(--background)"
+                    stroke={isSelected ? "var(--brand-accent)" : "var(--wrong)"}
+                    strokeWidth={isSelected ? 2.25 : 1.5}
+                  />
+                );
+              }
               return (
                 <circle
                   cx={cx}
                   cy={cy}
                   r={isSelected ? 5 : 3.25}
-                  fill="var(--background)"
-                  stroke={isSelected ? "var(--brand-accent)" : "var(--wrong)"}
-                  strokeWidth={isSelected ? 2.25 : 1.5}
+                  fill={isSelected ? "var(--background)" : "var(--idle-mark)"}
+                  fillOpacity={isSelected ? 1 : 0.78}
+                  stroke={isSelected ? "var(--brand-accent)" : "none"}
+                  strokeWidth={isSelected ? 2.25 : 0}
                 />
               );
+            })();
+
+            const inner = (
+              <>
+                <title>{desc}</title>
+                {isSelected && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={8.5}
+                    fill="none"
+                    stroke="var(--brand-accent)"
+                    strokeOpacity={0.35}
+                    strokeWidth={1.5}
+                  />
+                )}
+                {marker}
+                {onSelect && <circle cx={cx} cy={cy} r={11} fill="transparent" />}
+              </>
+            );
+
+            if (onSelect) {
+              return (
+                // biome-ignore lint/a11y/useSemanticElements: SVG <g> cannot use an HTML <button> inside <svg>
+                <g
+                  key={p.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={desc}
+                  aria-pressed={isSelected}
+                  onClick={() => onSelect(p.id)}
+                  onKeyDown={handleKey(p.id)}
+                  className="cursor-pointer outline-none focus-visible:opacity-100"
+                >
+                  {inner}
+                </g>
+              );
             }
-            return (
-              <circle
-                cx={cx}
-                cy={cy}
-                r={isSelected ? 5 : 3.25}
-                fill={isSelected ? "var(--background)" : "var(--idle-mark)"}
-                fillOpacity={isSelected ? 1 : 0.78}
-                stroke={isSelected ? "var(--brand-accent)" : "none"}
-                strokeWidth={isSelected ? 2.25 : 0}
-              />
-            );
-          })();
 
-          const inner = (
-            <>
-              <title>{desc}</title>
-              {isSelected && (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={8.5}
-                  fill="none"
-                  stroke="var(--brand-accent)"
-                  strokeOpacity={0.35}
-                  strokeWidth={1.5}
-                />
-              )}
-              {marker}
-              {onSelect && <circle cx={cx} cy={cy} r={11} fill="transparent" />}
-            </>
-          );
+            return <g key={p.id}>{inner}</g>;
+          })}
 
-          if (onSelect) {
-            return (
-              // biome-ignore lint/a11y/useSemanticElements: SVG <g> cannot use an HTML <button> inside <svg>
-              <g
-                key={p.id}
-                role="button"
-                tabIndex={0}
-                aria-label={desc}
-                aria-pressed={isSelected}
-                onClick={() => onSelect(p.id)}
-                onKeyDown={handleKey(p.id)}
-                className="cursor-pointer outline-none focus-visible:opacity-100"
-              >
-                {inner}
-              </g>
-            );
-          }
+          {/* Floating annotation label next to selected point */}
+          {selectedPoint &&
+            (() => {
+              const px = sx(selectedPoint.seq);
+              const py = sy(selectedPoint.value);
+              const onLeft = px > pad.l + plotW * 0.56;
+              const labelX = onLeft ? px - 10 : px + 10;
+              const labelY = Math.max(pad.t + 10, Math.min(bottomY - 6, py + 4));
+              return (
+                <text
+                  x={labelX}
+                  y={labelY}
+                  textAnchor={onLeft ? "end" : "start"}
+                  fill={annotationFill(selectedPoint.status)}
+                  stroke="var(--card)"
+                  strokeWidth={3.5}
+                  paintOrder="stroke"
+                  fontSize={11}
+                  fontWeight={600}
+                  fontFamily="var(--mono-font)"
+                  className="pointer-events-none select-none"
+                >
+                  {`${selectedPoint.label} (${formatTick(selectedPoint.value)}${unitSuffix})`}
+                </text>
+              );
+            })()}
 
-          return <g key={p.id}>{inner}</g>;
-        })}
-
-        {/* Floating annotation label next to selected point */}
-        {selectedPoint &&
-          (() => {
-            const px = sx(selectedPoint.seq);
-            const py = sy(selectedPoint.value);
-            const onLeft = px > pad.l + plotW * 0.56;
-            const labelX = onLeft ? px - 10 : px + 10;
-            const labelY = Math.max(pad.t + 10, Math.min(bottomY - 6, py + 4));
-            return (
-              <text
-                x={labelX}
-                y={labelY}
-                textAnchor={onLeft ? "end" : "start"}
-                fill={annotationFill(selectedPoint.status)}
-                stroke="var(--card)"
-                strokeWidth={3.5}
-                paintOrder="stroke"
-                fontSize={11}
-                fontWeight={600}
-                fontFamily="var(--mono-font)"
-                className="pointer-events-none select-none"
-              >
-                {`${selectedPoint.label} (${formatTick(selectedPoint.value)}${unitSuffix})`}
-              </text>
-            );
-          })()}
-
-        {/* X-axis attempt sequence ticks */}
-        {xTicks.map((seq) => (
-          <text
-            key={seq}
-            x={sx(seq)}
-            y={H - 7}
-            textAnchor="middle"
-            fill="var(--quiet)"
-            fontSize={11}
-            fontFamily="var(--mono-font)"
-          >
-            {`#${seq}`}
-          </text>
-        ))}
-      </svg>
+          {/* X-axis attempt sequence ticks */}
+          {xTicks.map((seq) => (
+            <text
+              key={seq}
+              x={sx(seq)}
+              y={H - 7}
+              textAnchor="middle"
+              fill="var(--quiet)"
+              fontSize={11}
+              fontFamily="var(--mono-font)"
+            >
+              {`#${seq}`}
+            </text>
+          ))}
+        </svg>
+      </div>
     </section>
   );
 }

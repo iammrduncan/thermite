@@ -2,27 +2,42 @@ import type { ReactNode } from "react";
 import { cn } from "../lib/utils.ts";
 import { type Tone, toneText } from "./tone.ts";
 
+const STRIP_COLUMNS = {
+  4: [
+    "grid-cols-2 lg:grid-cols-4",
+    "[&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t",
+    "lg:[&>*:nth-child(n+2)]:border-l lg:[&>*:nth-child(n+3)]:border-t-0",
+  ],
+  5: [
+    "grid-cols-2 md:grid-cols-3 xl:grid-cols-5",
+    "max-md:[&>*:nth-child(even)]:border-l max-md:[&>*:nth-child(n+3)]:border-t",
+    "md:max-xl:[&>*:not(:nth-child(3n+1))]:border-l md:max-xl:[&>*:nth-child(n+4)]:border-t",
+    "xl:[&>*:nth-child(n+2)]:border-l",
+  ],
+} as const;
+
+export interface KpiStripProps {
+  children: ReactNode;
+  label?: string;
+  columns?: 4 | 5;
+  className?: string;
+}
+
 /**
- * Flat 0 px 4-cell hairline KPI strip: 2×2 on compact viewports, 4×1 on desktop, divided strictly
- * by 1 px hairlines with zero card chrome.
+ * Flat 0 px hairline KPI strip: 2-col on compact viewports, 4×1 on desktop by default, or
+ * 3-col tablet / 5×1 desktop when `columns={5}`, divided strictly by 1 px hairlines with zero
+ * card chrome.
  */
 export function KpiStrip({
   children,
   label = "Summary metrics",
+  columns = 4,
   className,
-}: {
-  children: ReactNode;
-  label?: string;
-  className?: string;
-}) {
+}: KpiStripProps) {
   return (
     <section
       aria-label={label}
-      className={cn(
-        "grid flex-none grid-cols-2 border-b bg-background lg:grid-cols-4",
-        "[&>*:nth-child(even)]:border-l [&>*:nth-child(n+3)]:border-t lg:[&>*:nth-child(n+2)]:border-l lg:[&>*:nth-child(n+3)]:border-t-0",
-        className,
-      )}
+      className={cn("grid flex-none border-b bg-background", STRIP_COLUMNS[columns], className)}
     >
       {children}
     </section>

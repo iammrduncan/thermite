@@ -1,11 +1,16 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import type { ThermiteClient } from "@thermite/core/client";
+import { addUsage, type UsageTotals } from "@thermite/core/machine";
 import { MessageSquareIcon, PlusIcon } from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 import * as Api from "./api.ts";
 import {
   eventTone,
+  formatCostUsd,
   formatEventSummary,
+  formatTokens,
+  formatUsageBreakdown,
+  formatUsageTooltip,
   notifyRunsChanged,
   RunList,
   shortId,
@@ -99,7 +104,30 @@ export function HomeView({
   const sortedRuns = useMemo(() => sortRunsActiveFirst(d?.runs ?? []), [d?.runs]);
   const activeRuns = useMemo(() => sortedRuns.filter(Api.isOpenRun), [sortedRuns]);
   const shownRuns = activeRuns.length > 0 ? activeRuns : sortedRuns.slice(0, 6);
+  const totalUsage = useMemo(() => {
+    let acc: UsageTotals | undefined;
+    for (const r of d?.runs ?? []) {
+      if (r.usage) acc = addUsage(acc, r.usage);
+    }
+    return acc;
+  }, [d?.runs]);
+  const hasUsage = Boolean(
+    totalUsage &&
+      (totalUsage.calls > 0 || totalUsage.inputTokens > 0 || totalUsage.outputTokens > 0),
+  );
+  const totalTokens = totalUsage
+    ? Math.max(0, totalUsage.inputTokens) + Math.max(0, totalUsage.outputTokens)
+    : 0;
+  const runningCount = activeRuns.filter((r) => r.status === "running").length;
+  const pausedCount = activeRuns.filter((r) => r.status === "paused").length;
+  const totalAttempts = useMemo(
+    () => (d?.runs ?? []).reduce((sum, r) => sum + (r.attemptsCount ?? 0), 0),
+    [d?.runs],
+  );
   const onlineCount = d?.machines.filter((m) => m.status === "online").length ?? 0;
+  const drainingCount = d?.machines.filter((m) => m.status === "draining").length ?? 0;
+  const offlineCount = d?.machines.filter((m) => m.status === "offline").length ?? 0;
+  const enabledProviders = d?.providers.filter((p) => p.enabled).length ?? 0;
   const active = activeRuns.length;
   const open = d?.needs.length ?? 0;
   const barMeta = d
@@ -122,6 +150,69 @@ export function HomeView({
           </>
         }
       />
+
+      {!view.loading && !view.error && d && (
+        <M.KpiStrip label="Workspace overview metrics">
+          <M.KpiCell
+            label="Active runs"
+            value={active}
+            delta={
+              pausedCount > 0
+                ? `${pausedCount} paused`
+                : runningCount > 0
+                  ? `${runningCount} running`
+                  : undefined
+            }
+            deltaTone={pausedCount > 0 ? "needs" : "good"}
+            sub={`${d.runs.length} total ${d.runs.length === 1 ? "run" : "runs"} · ${totalAttempts} ${totalAttempts === 1 ? "attempt" : "attempts"}`}
+          />
+          <M.KpiCell
+            label="Compute"
+            value={d.machines.length > 0 ? `${onlineCount} online` : "0 machines"}
+            delta={
+              drainingCount > 0
+                ? `${drainingCount} draining`
+                : offlineCount > 0
+                  ? `${offlineCount} offline`
+                  : d.machines.length > 0
+                    ? "ready"
+                    : undefined
+            }
+            deltaTone={drainingCount > 0 ? "needs" : offlineCount > 0 ? "wrong" : "good"}
+            sub={`${d.machines.length} enrolled · ${enabledProviders} ${enabledProviders === 1 ? "provider" : "providers"}`}
+          />
+          <M.KpiCell
+            label="Needs you"
+            value={open}
+            delta={open > 0 ? "waiting" : "clear"}
+            deltaTone={open > 0 ? "needs" : "good"}
+            sub={
+              open > 0
+                ? `${blockedRunIds.size} ${blockedRunIds.size === 1 ? "run" : "runs"} waiting`
+                : "All lanes autonomous"
+            }
+          />
+          <M.KpiCell
+            label="Model usage"
+            value={hasUsage ? `${formatTokens(totalTokens)} tok` : "—"}
+            delta={
+              hasUsage && totalUsage && totalUsage.costUsd !== null
+                ? formatCostUsd(totalUsage.costUsd)
+                : undefined
+            }
+            deltaTone="none"
+            sub={
+              hasUsage && totalUsage ? (
+                <span title={formatUsageTooltip(totalUsage)}>
+                  {formatUsageBreakdown(totalUsage)}
+                </span>
+              ) : (
+                "No model calls yet"
+              )
+            }
+          />
+        </M.KpiStrip>
+      )}
 
       <main className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-[1040px] flex-col gap-7 px-5 py-6">

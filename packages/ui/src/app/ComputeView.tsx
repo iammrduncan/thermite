@@ -192,6 +192,126 @@ function proofDigestPrefix(digest: string): string {
   return digest.length > limit ? `${digest.slice(0, limit)}…` : digest;
 }
 
+const TRAILING_CORES_RE = /\s*\(\d+\s+cores?\)\s*$/i;
+
+function formatMachineStatusLabel(status: string): string {
+  if (!status) return "Unknown";
+  return status.charAt(0).toUpperCase() + status.slice(1);
+}
+
+function formatBytesOrZero(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MiB";
+  return Api.formatBytes(bytes) || "0 MiB";
+}
+
+function formatCardCapacityParts(
+  summary: Api.MachineResourceSummary,
+  heartbeatAge: string,
+): string[] {
+  const parts: string[] = [];
+  if (summary.cpuCores > 0) {
+    parts.push(`${summary.cpuCores} ${summary.cpuCores === 1 ? "core" : "cores"}`);
+  }
+  if (summary.ramBytes > 0) {
+    parts.push(`${Api.formatBytes(summary.ramBytes)} RAM`);
+  }
+  if (summary.gpus.length > 0) {
+    const gpuLabel = `${summary.gpus.length} ${summary.gpus.length === 1 ? "GPU" : "GPUs"}`;
+    const vram =
+      summary.totalGpuVramBytes > 0
+        ? Api.formatMemoryMb(summary.totalGpuVramBytes / 1024 ** 2)
+        : "";
+    parts.push(vram ? `${gpuLabel} (${vram} VRAM)` : gpuLabel);
+  }
+  if (heartbeatAge) {
+    parts.push(`heartbeat ${heartbeatAge}`);
+  }
+  return parts;
+}
+
+function formatDeviceModelName(device: Api.DeviceInfo, stripTrailingCores: boolean): string {
+  const raw = device.name.trim();
+  if (!stripTrailingCores) return raw;
+  const cleaned = raw.replace(TRAILING_CORES_RE, "").trim();
+  return cleaned || raw;
+}
+
+function formatDeviceMemorySpec(
+  usedBytes: number | undefined,
+  totalBytes: number | undefined,
+  isGpu: boolean,
+): string {
+  const unitTag = isGpu ? " VRAM" : "";
+  if (usedBytes !== undefined && Number.isFinite(usedBytes) && usedBytes >= 0) {
+    if (totalBytes && totalBytes > 0) {
+      if (usedBytes >= 1024 ** 3 && totalBytes >= 1024 ** 3) {
+        return `${(usedBytes / 1024 ** 3).toFixed(1)} / ${(totalBytes / 1024 ** 3).toFixed(1)} GiB${unitTag} used`;
+      }
+      return `${formatBytesOrZero(usedBytes)} / ${Api.formatBytes(totalBytes)}${unitTag} used`;
+    }
+    if (usedBytes > 0) {
+      return `${Api.formatBytes(usedBytes)}${unitTag} used`;
+    }
+  }
+  if (isGpu && totalBytes && totalBytes > 0) {
+    return `${Api.formatBytes(totalBytes)} VRAM`;
+  }
+  return "";
+}
+
+function formatDeviceCapabilities(device: Api.DeviceInfo): string {
+  if (!device.capabilities?.length) return "";
+  const kindLower = device.kind.toLowerCase();
+  const filtered = device.capabilities.filter((cap) => {
+    const c = cap.toLowerCase();
+    return c !== kindLower && !(kindLower !== "cpu" && c === "gpu");
+  });
+  return filtered.join(" · ");
+}
+
+function MachineIdCopy({ id }: { id: string }) {
+  const [copied, setCopied] = useState(false);
+  const textRef = useRef<HTMLSpanElement>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const shortId = id.length > 14 ? `${id.slice(0, 12)}…` : id;
+
+  return (
+    <button
+      type="button"
+      title={`Copy machine ID (${id})`}
+      aria-label={`Copy machine ID ${id}`}
+      className="inline-flex max-w-full items-center gap-1 rounded-xs px-1 py-0.5 font-mono text-[11px] text-muted-foreground/75 transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={() => {
+        void M.copyText(id).then((done) => {
+          if (done) {
+            setCopied(true);
+            if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+            timerRef.current = window.setTimeout(() => setCopied(false), 2000);
+          } else if (textRef.current) {
+            getSelection()?.selectAllChildren(textRef.current);
+          }
+        });
+      }}
+    >
+      <span ref={textRef} className="truncate">
+        {shortId}
+      </span>
+      {copied ? (
+        <CheckIcon className="size-3 shrink-0 text-good" aria-hidden="true" />
+      ) : (
+        <CopyIcon className="size-3 shrink-0" aria-hidden="true" />
+      )}
+    </button>
+  );
+}
+
 function WallStatusPopover({
   machine,
   onRefresh,
@@ -237,7 +357,9 @@ function WallStatusPopover({
     const timer = window.setTimeout(
       () => {
         void Promise.resolve(onRefreshRef.current())
-          .catch(() => {})
+          .catch(() => {
+            // Ignore transient refresh failures while polling for wall re-verification; next tick retries.
+          })
           .finally(() => {
             if (!cancelled) setPoll((p) => (p ? { ...p, tick: p.tick + 1 } : null));
           });
@@ -291,9 +413,9 @@ function WallStatusPopover({
           variant="ghost"
           size="icon-xs"
           aria-label="Wall verification status and diagnostics"
-          className="text-quiet hover:text-foreground"
+          className="size-5 rounded-xs text-quiet hover:text-foreground"
         >
-          <HelpCircleIcon className="size-3.5" aria-hidden="true" />
+          <HelpCircleIcon className="size-3" aria-hidden="true" />
         </P.Button>
       </P.PopoverTrigger>
       <P.PopoverContent align="start" className="w-96 max-w-[calc(100vw-2rem)] gap-3 p-3.5 text-xs">
@@ -396,6 +518,10 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
   const id = useId();
   const [actErr, setActErr] = useState("");
   const [busyId, setBusyId] = useState("");
+  const [pendingAction, setPendingAction] = useState<{
+    machine: Api.MachineSummary;
+    action: "machines.drain" | "machines.retire";
+  } | null>(null);
   const [open, setOpenState] = useState(false);
   const [filter, setFilter] = useState<ComputeFilter>("all");
   const [search, setSearch] = useState("");
@@ -471,7 +597,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
     );
   };
 
-  const mutate = (machineId: string, action: "machines.drain" | "machines.retire") => () => {
+  const executeAction = (machineId: string, action: "machines.drain" | "machines.retire") => {
     setBusyId(machineId);
     setActErr("");
     void client
@@ -558,6 +684,32 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
     () => machines.filter((m) => matchesPoolFilter(m, filter) && matchesSearch(m, search)),
     [machines, filter, search],
   );
+
+  const confirmCopy = useMemo(() => {
+    if (!pendingAction) return null;
+    const { machine, action } = pendingAction;
+    const activeJobs = machine.activeJobs?.length ?? 0;
+    if (action === "machines.retire") {
+      return {
+        title: `Retire ${machine.name}?`,
+        text:
+          activeJobs > 0
+            ? `Retiring permanently revokes ${machine.name}'s NATS credentials while ${activeJobs} active ${activeJobs === 1 ? "job is" : "jobs are"} running. To reconnect later, mint a new join token.`
+            : `Retiring permanently revokes ${machine.name}'s NATS credentials and removes it from the compute pool. To reconnect later, mint a new join token.`,
+        keep: "Keep machine",
+        lose: "Retire machine",
+      };
+    }
+    return {
+      title: `Drain ${machine.name}?`,
+      text:
+        activeJobs > 0
+          ? `Draining stops new jobs from scheduling on ${machine.name} while letting its ${activeJobs} active ${activeJobs === 1 ? "job" : "jobs"} finish.`
+          : `Draining marks ${machine.name} unavailable for new runs until it is brought back online or re-enrolled.`,
+      keep: "Cancel",
+      lose: "Drain machine",
+    };
+  }, [pendingAction]);
 
   const showPluginSlot = addSlots.length > 0 && modalMode === "plugin";
 
@@ -685,10 +837,13 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                   {filtered.map((m) => {
                     const busy = busyId === m.machineId;
                     const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
-                    const resourceSummary = Api.formatMachineResources(
-                      Api.summarizeMachineResources(m.devices),
-                    );
+                    const machineSummary = Api.summarizeMachineResources(m.devices);
+                    const capacityParts = formatCardCapacityParts(machineSummary, heartbeatAge);
                     const activeCount = m.activeJobs?.length ?? 0;
+                    const machineTone = Api.machineTone(m.status);
+                    const cpuDeviceCount = m.devices.filter(
+                      (d) => d.kind.toLowerCase() === "cpu",
+                    ).length;
 
                     return (
                       <section
@@ -696,157 +851,178 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                         aria-label={m.name}
                         className="overflow-hidden rounded-md border bg-card"
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-sidebar/50 px-4 py-3">
-                          <div className="flex min-w-0 flex-1 flex-col gap-1">
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                              <strong className="font-mono text-sm font-semibold text-foreground">
+                        <div className="flex flex-col gap-2 border-b bg-sidebar/50 px-4 py-3">
+                          {/* Tier 1: Primary header row */}
+                          <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 sm:items-center">
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
+                              <h2 className="truncate text-[15px] font-semibold tracking-tight text-foreground">
                                 {m.name}
-                              </strong>
-                              <M.Status tone={Api.machineTone(m.status)}>{m.status}</M.Status>
-                              <span className="inline-flex items-center gap-0.5">
-                                <M.Status tone={m.wallPassed ? "good" : "needs"}>
-                                  {m.wallPassed ? "Wall verified" : "Wall unverified"}
-                                </M.Status>
+                              </h2>
+                              <span
+                                className={`inline-flex h-6 flex-none items-center gap-1.5 rounded-sm border px-2 text-xs font-semibold whitespace-nowrap ${M.toneChip[machineTone]}`}
+                              >
+                                <M.Dot tone={machineTone} className="size-1.5" />
+                                {formatMachineStatusLabel(m.status)}
+                              </span>
+                              <span
+                                className={`inline-flex h-6 flex-none items-center gap-0.5 rounded-sm border pr-0.5 pl-2 text-xs font-medium whitespace-nowrap ${
+                                  m.wallPassed
+                                    ? "border-border bg-good-tint/50 text-good"
+                                    : "border-needs-edge bg-needs-tint/60 text-needs"
+                                }`}
+                              >
+                                <span>{m.wallPassed ? "Wall verified" : "Wall unverified"}</span>
                                 <WallStatusPopover machine={m} onRefresh={view.reload} />
                               </span>
                               {activeCount > 0 && (
-                                <span className="font-mono text-xs text-working tabular-nums">
-                                  · {activeCount} active {activeCount === 1 ? "job" : "jobs"}
+                                <span className="font-mono text-xs font-medium text-working tabular-nums">
+                                  {activeCount} active {activeCount === 1 ? "job" : "jobs"}
                                 </span>
                               )}
                             </div>
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-quiet">
-                              <span>
-                                {m.wallPlugin} {m.wallVersion}
-                              </span>
-                              {m.transport && <span>· {m.transport}</span>}
-                              {heartbeatAge && <span>· hb {heartbeatAge}</span>}
-                              {resourceSummary && (
-                                <span className="text-soft tabular-nums">· {resourceSummary}</span>
-                              )}
-                              <M.CopyId id={m.machineId} label="machine ID" />
+
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              <P.Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                disabled={busy || m.status === "draining" || m.status === "retired"}
+                                onClick={() =>
+                                  setPendingAction({ machine: m, action: "machines.drain" })
+                                }
+                              >
+                                Drain
+                              </P.Button>
+                              <P.Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                disabled={busy || m.status === "retired"}
+                                onClick={() =>
+                                  setPendingAction({ machine: m, action: "machines.retire" })
+                                }
+                                className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                              >
+                                Retire
+                              </P.Button>
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <P.Button
-                              type="button"
-                              size="xs"
-                              variant="outline"
-                              disabled={busy || m.status === "draining" || m.status === "retired"}
-                              onClick={mutate(m.machineId, "machines.drain")}
-                            >
-                              Drain
-                            </P.Button>
-                            <P.Button
-                              type="button"
-                              size="xs"
-                              variant="outline"
-                              disabled={busy || m.status === "retired"}
-                              onClick={mutate(m.machineId, "machines.retire")}
-                              className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
-                            >
-                              Retire
-                            </P.Button>
+                          {/* Tier 2: Quiet capacity summary separated from low-emphasis technical metadata */}
+                          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                            {capacityParts.length > 0 ? (
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-soft tabular-nums">
+                                {capacityParts.map((part, idx) => (
+                                  <span key={part} className="inline-flex items-center gap-1.5">
+                                    {idx > 0 && (
+                                      <span aria-hidden="true" className="text-quiet">
+                                        ·
+                                      </span>
+                                    )}
+                                    <span>{part}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-quiet">Awaiting hardware report</span>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground/75">
+                              <MachineIdCopy id={m.machineId} />
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {m.wallPlugin} {m.wallVersion}
+                              </span>
+                              {m.transport && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{m.transport}</span>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
 
+                        {/* Tier 3: Clean device rows */}
                         {m.devices.length > 0 ? (
                           <div className="divide-y">
                             {m.devices.map((d) => {
                               const tel = m.telemetry?.find((t) => t.id === d.id);
-                              const showCores =
-                                d.kind === "cpu" &&
+                              const isGpu =
+                                d.kind.toLowerCase() !== "cpu" ||
+                                Boolean(d.capabilities?.includes("gpu"));
+                              const stripTrailingCores =
+                                !isGpu && cpuDeviceCount === 1 && machineSummary.cpuCores > 0;
+                              const modelName = formatDeviceModelName(d, stripTrailingCores);
+                              const memSpec = formatDeviceMemorySpec(
+                                tel?.memoryUsedBytes,
+                                d.memoryBytes,
+                                isGpu,
+                              );
+                              const extraCoresSpec =
+                                !isGpu &&
+                                cpuDeviceCount > 1 &&
                                 d.cpuCores &&
                                 d.cpuCores > 0 &&
-                                !/\bcores?\b/i.test(d.name);
+                                !/\bcores?\b/i.test(modelName)
+                                  ? `${d.cpuCores} ${d.cpuCores === 1 ? "core" : "cores"}`
+                                  : "";
+                              const capsSpec = formatDeviceCapabilities(d);
+                              const specParts = [memSpec, extraCoresSpec, capsSpec].filter(Boolean);
+                              const deviceBusy = tel?.drained === false || activeCount > 0;
+
                               return (
                                 <div
                                   key={d.id}
-                                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                                  className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
                                 >
                                   <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <P.Badge
-                                        variant="outline"
-                                        className="font-mono text-[11px] uppercase"
-                                      >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <span className="inline-flex h-5 flex-none items-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10.5px] font-semibold tracking-wide text-soft uppercase">
                                         {d.kind}
-                                      </P.Badge>
-                                      <span className="text-[13.5px] font-semibold text-foreground">
-                                        <span className="font-mono font-normal text-quiet">
-                                          {m.name} &gt;
-                                        </span>{" "}
-                                        {d.name}
+                                      </span>
+                                      <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+                                        {modelName}
                                       </span>
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-quiet">
-                                      {showCores && (
-                                        <span className="font-mono tabular-nums">
-                                          {d.cpuCores} {d.cpuCores === 1 ? "core" : "cores"}
-                                        </span>
-                                      )}
-                                      {d.memoryBytes ? (
-                                        <span className="font-mono tabular-nums">
-                                          {Api.formatBytes(d.memoryBytes)}
-                                        </span>
-                                      ) : null}
-                                      {tel?.memoryUsedBytes ? (
-                                        <span className="font-mono tabular-nums">
-                                          {Api.formatBytes(tel.memoryUsedBytes)} used
-                                        </span>
-                                      ) : null}
-                                      {d.capabilities?.length ? (
-                                        <span>{d.capabilities.join(", ")}</span>
-                                      ) : null}
-                                      {activeCount > 0 ? (
-                                        <span className="text-working">
-                                          Running {activeCount} {activeCount === 1 ? "job" : "jobs"}
-                                        </span>
-                                      ) : tel?.drained === false ? (
-                                        <span className="text-working">Device busy</span>
-                                      ) : m.status === "draining" ? (
-                                        <span className="text-needs">Machine draining</span>
-                                      ) : m.status === "online" ? (
-                                        <span>Idle · ready for allocation</span>
-                                      ) : null}
-                                    </div>
+                                    {specParts.length > 0 && (
+                                      <div className="truncate font-mono text-xs text-quiet tabular-nums">
+                                        {specParts.join(" · ")}
+                                      </div>
+                                    )}
                                   </div>
 
-                                  <div className="flex shrink-0 items-center gap-3">
+                                  <div className="flex shrink-0 items-center justify-between gap-3 sm:justify-end">
                                     {tel?.utilizationPct !== undefined && (
                                       <M.UtilBar
                                         pct={tel.utilizationPct}
                                         tone={
                                           m.status === "draining"
                                             ? "needs"
-                                            : tel.drained === false || activeCount > 0
+                                            : deviceBusy
                                               ? "working"
                                               : "good"
                                         }
                                       />
                                     )}
                                     {tel?.temperatureC !== undefined && (
-                                      <span className="w-11 text-right font-mono text-xs text-quiet tabular-nums">
+                                      <span className="w-10 text-right font-mono text-xs text-quiet tabular-nums">
                                         {Math.round(tel.temperatureC)}°C
                                       </span>
                                     )}
-                                    {m.status === "draining" ? (
-                                      <M.Status tone="needs">Draining</M.Status>
-                                    ) : tel?.drained === false ? (
-                                      <M.Status tone="working">Busy</M.Status>
-                                    ) : tel?.utilizationPct === undefined &&
-                                      tel?.temperatureC === undefined ? (
-                                      <span className="font-mono text-xs text-quiet">
-                                        {m.status === "online"
-                                          ? activeCount > 0
-                                            ? `${activeCount} active`
-                                            : "Ready"
-                                          : m.status}
-                                      </span>
-                                    ) : (
-                                      <M.Status tone="good">Ready</M.Status>
-                                    )}
+                                    <span className="flex min-w-[68px] justify-end">
+                                      {m.status === "retired" ? (
+                                        <M.Status tone="none">Retired</M.Status>
+                                      ) : m.status === "offline" ? (
+                                        <M.Status tone="wrong">Offline</M.Status>
+                                      ) : m.status === "draining" ? (
+                                        <M.Status tone="needs">Draining</M.Status>
+                                      ) : deviceBusy ? (
+                                        <M.Status tone="working">Busy</M.Status>
+                                      ) : (
+                                        <M.Status tone="good">Ready</M.Status>
+                                      )}
+                                    </span>
                                   </div>
                                 </div>
                               );
@@ -996,6 +1172,22 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
           )}
         </div>
       </M.ResponsiveDialog>
+
+      <M.Confirm
+        open={pendingAction !== null}
+        onOpenChange={(next) => {
+          if (!next) setPendingAction(null);
+        }}
+        title={confirmCopy?.title ?? ""}
+        text={confirmCopy?.text ?? ""}
+        keep={confirmCopy?.keep ?? "Cancel"}
+        lose={confirmCopy?.lose ?? "Confirm"}
+        onLose={() => {
+          if (pendingAction) {
+            executeAction(pendingAction.machine.machineId, pendingAction.action);
+          }
+        }}
+      />
     </M.Workbench>
   );
 }

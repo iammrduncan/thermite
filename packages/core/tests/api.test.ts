@@ -15,6 +15,7 @@ import {
   definePluginAction,
   mcpToolName,
   PLUGIN_SLUG_RE,
+  UsageTotalsSchema,
 } from "../src/api/index.ts";
 import { createThermiteClient } from "../src/client.ts";
 import { isThermiteError, ThermiteError } from "../src/errors.ts";
@@ -1104,5 +1105,79 @@ describe("providers & run model selection actions", () => {
     assert.equal(upd.provider.defaultModel, "gpt-5.4");
     assert.equal(calls[2]?.method, "PATCH");
     assert.equal(calls[2]?.url, "https://control.example/v1/providers/prv_1");
+  });
+
+  it("validates UsageTotalsSchema and round-trips optional usage on runs.list, runs.get, and attempts.list", async () => {
+    const metered = {
+      inputTokens: 12_000,
+      outputTokens: 1_800,
+      cacheReadTokens: 6_400,
+      cacheWriteTokens: 500,
+      reasoningTokens: 320,
+      costUsd: 0.0425,
+      calls: 4,
+    };
+    const unmetered = {
+      inputTokens: 4_000,
+      outputTokens: 600,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: null,
+      calls: 1,
+    };
+    assert.deepEqual(UsageTotalsSchema.parse(metered), metered);
+    assert.deepEqual(UsageTotalsSchema.parse(unmetered), unmetered);
+    assert.equal(UsageTotalsSchema.safeParse({ ...metered, costUsd: -0.01 }).success, false);
+    assert.equal(UsageTotalsSchema.safeParse({ ...metered, inputTokens: -1 }).success, false);
+    assert.equal(UsageTotalsSchema.safeParse({ ...metered, calls: 1.5 }).success, false);
+
+    const handlers: CoreActionHandlers = {
+      ...buildAllCoreHandlers(),
+      "runs.list": () => ({
+        runs: [
+          {
+            runId: "run-1",
+            campaignId: "camp-1",
+            mode: "hill_climb" as const,
+            status: "running" as const,
+            live: false,
+            createdAt: "2026-11-28T00:00:00Z",
+            usage: metered,
+          },
+        ],
+      }),
+      "runs.get": (i) => ({
+        runId: i.runId,
+        campaignId: "camp-1",
+        mode: "hill_climb" as const,
+        status: "running" as const,
+        live: false,
+        createdAt: "2026-11-28T00:00:00Z",
+        config: { live: false },
+        usage: metered,
+      }),
+      "attempts.list": (i) => ({
+        attempts: [
+          {
+            attemptId: "att-1",
+            runId: i.runId,
+            laneId: "lane-1",
+            commitRef: "abc1234",
+            summary: "metered attempt",
+            status: "judged",
+            promoted: false,
+            usage: unmetered,
+          },
+        ],
+      }),
+    };
+    const door = createDoorExecutor({ handlers });
+    const auth = { principalId: "owner-1", grant: ownerGrant, nowMs: NOW };
+    const rl = await door.execute("runs.list", {}, auth);
+    assert.deepEqual(rl.runs[0]?.usage, metered);
+    const rg = await door.execute("runs.get", { runId: "run-1" }, auth);
+    assert.deepEqual(rg.usage, metered);
+    const al = await door.execute("attempts.list", { runId: "run-1" }, auth);
+    assert.deepEqual(al.attempts[0]?.usage, unmetered);
   });
 });

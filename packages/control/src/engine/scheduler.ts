@@ -132,6 +132,32 @@ export function evaluateThreshold(actual: number, op: ThresholdOp, expected: num
   if (op === ">") return actual > expected;
   return op === ">=" ? actual >= expected : actual === expected;
 }
+export function aggregateModelUsage(events: readonly P.HarnessEvent[]): M.UsageTotals | undefined {
+  let total: M.UsageTotals | undefined;
+  for (const ev of events) {
+    if (ev.type !== "model_usage") continue;
+    const u = ev.usage;
+    const calls =
+      typeof u.calls === "number" && Number.isFinite(u.calls) && u.calls >= 0
+        ? Math.trunc(u.calls)
+        : 1;
+    const hasR = typeof u.reasoning === "number" && Number.isFinite(u.reasoning);
+    const costUsd =
+      typeof u.costUsd === "number" && Number.isFinite(u.costUsd) && u.costUsd >= 0
+        ? u.costUsd
+        : null;
+    total = M.addUsage(total, {
+      inputTokens: u.tokensIn,
+      outputTokens: u.tokensOut,
+      cacheReadTokens: u.cachedIn ?? 0,
+      cacheWriteTokens: u.cacheWriteIn ?? 0,
+      ...(hasR ? { reasoningTokens: u.reasoning as number } : {}),
+      costUsd,
+      calls,
+    });
+  }
+  return total;
+}
 type ToolDef = [string, string, Strs, Strs, boolean, P.HarnessTool["execute"]];
 const mkTool = ([name, description, keys, req, writes, execute]: ToolDef): P.HarnessTool => {
   const properties = Object.fromEntries(keys.map((k) => [k, { type: "string" }]));
@@ -244,6 +270,25 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     };
     return { config: c, provenance: prov };
   };
+  async function recordUsage(params: {
+    runId: string;
+    attemptId?: string;
+    laneId?: string;
+    role: M.ModelRole;
+    model: M.AttemptModelProvenance;
+    usage?: M.UsageTotals;
+  }) {
+    if (!params.usage || params.usage.calls <= 0) return;
+    await dispatch({
+      type: "usage.recorded",
+      runId: params.runId,
+      ...(params.attemptId ? { attemptId: params.attemptId } : {}),
+      ...(params.laneId ? { laneId: params.laneId } : {}),
+      role: params.role,
+      model: params.model,
+      usage: params.usage,
+    });
+  }
   async function runTurn(t: TurnReq) {
     const { config, provenance } = await resolveModel(t);
     const { model, provider, credentials, onCredentials, limits } = config;
@@ -259,6 +304,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     let text = "";
     let turnEnd: TurnEndEvent | undefined;
     let session: P.HarnessSession | null = null;
+    let thrown: unknown;
+    let hasThrown = false;
     const onAbort = () => {
       void session?.cancel("abort").catch(() => {
         // Session may already have completed or closed when abort fires; cancellation is best-effort.
@@ -279,13 +326,31 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }
       }
     } catch (err) {
-      if (!sw(turnEnd)) throw err;
+      if (!sw(turnEnd)) {
+        thrown = err;
+        hasThrown = true;
+      }
     } finally {
       sig?.removeEventListener("abort", onAbort);
       if (session) await session.close();
       deps.onTurnDone?.(t.runId);
     }
-    return { events, text, turnEnd, provenance, abortedBySwitch: sw(turnEnd) };
+    const usage = aggregateModelUsage(events);
+    if (hasThrown) {
+      await recordUsage({
+        runId: t.runId,
+        attemptId: t.attemptId,
+        laneId: t.laneId,
+        role: t.role,
+        model: provenance,
+        usage,
+      }).catch(() => {
+        // Best-effort usage accounting must not mask the original turn failure.
+        return undefined;
+      });
+      throw thrown;
+    }
+    return { events, text, turnEnd, provenance, usage, abortedBySwitch: sw(turnEnd) };
   }
   async function execJob(spec: JobIn, machineId: string, ctx: JobRunContext) {
     const jobId = `job:${spec.runId}:${++jobSeq}`;
@@ -311,6 +376,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const run = requireActiveRun(runId, laneId);
     const wtReq = { repoId, trialId: attemptId, ref: baseRef };
     const wt = await deps.worktrees.createTrialWorktree(wtReq);
+    let turn: Awaited<ReturnType<typeof runTurn>> | undefined;
+    let usageAccounted = false;
     try {
       if (req.snapshotDir) {
         const [wtR, snapR] = [await real(wt.worktreeDir), await real(req.snapshotDir)];
@@ -321,7 +388,6 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
       const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
       const zone = await deps.wall.createZone(zSpec);
-      let turn: Awaited<ReturnType<typeof runTurn>>;
       try {
         const instr = buildTurnInstructions(req.instructions, run, laneId, now());
         const t1 = { runId, attemptId, laneId, sid: safeSid(runId, attemptId) };
@@ -338,10 +404,28 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         await zone.destroy();
       }
       if (turn.abortedBySwitch) {
+        usageAccounted = true;
+        await recordUsage({
+          runId,
+          attemptId,
+          laneId,
+          role: "worker",
+          model: turn.provenance,
+          usage: turn.usage,
+        });
         await wt.destroy();
         return { abortedBySwitch: true as const, harnessEvents: turn.events };
       }
       if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
+        usageAccounted = true;
+        await recordUsage({
+          runId,
+          attemptId,
+          laneId,
+          role: "worker",
+          model: turn.provenance,
+          usage: turn.usage,
+        });
         throw new ThermiteError(
           "INTERNAL",
           turn.turnEnd.error
@@ -355,9 +439,31 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const commit = await commitTrialChanges(wt.worktreeDir, cOpts);
       const summary = turn.text.trim() || `Submitted ${attemptId}`;
       const sub = { type: "attempt.submitted" as const, runId, laneId, attemptId, parentId };
-      await dispatch({ ...sub, commitRef: commit.commitRef, summary, model: turn.provenance });
+      const uOpt = turn.usage && turn.usage.calls > 0 ? { usage: turn.usage } : {};
+      usageAccounted = true;
+      await dispatch({
+        ...sub,
+        commitRef: commit.commitRef,
+        summary,
+        model: turn.provenance,
+        ...uOpt,
+      });
       return { abortedBySwitch: false as const, wt, turn, commit };
     } catch (e) {
+      if (turn && !usageAccounted) {
+        usageAccounted = true;
+        await recordUsage({
+          runId,
+          attemptId,
+          laneId,
+          role: "worker",
+          model: turn.provenance,
+          usage: turn.usage,
+        }).catch(() => {
+          // Best-effort usage accounting must not mask the trial failure.
+          return undefined;
+        });
+      }
       await wt.destroy();
       throw e;
     }
@@ -544,6 +650,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const t1 = { runId, attemptId: aid, laneId, sid: safeSid(runId, "research") };
     const t2 = { role: "research" as const, instr, prompt: req.prompt };
     const turn = await runTurn({ ...t1, ...t2, tools: buildResearchTools(archived, collected) });
+    await recordUsage({
+      runId,
+      attemptId: aid,
+      laneId,
+      role: "research",
+      model: turn.provenance,
+      usage: turn.usage,
+    });
     const claims = [...collected, ...rounds.flatMap((r) => r.citations ?? [])];
     const { verified, rejected } = Res.verifyCitations(archived, claims);
     for (const r of rounds) {

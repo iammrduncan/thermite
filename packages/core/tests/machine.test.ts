@@ -6,6 +6,7 @@ import test from "node:test";
 import { eventHeaders, eventToSubject } from "../src/bus/subjects.ts";
 import {
   type AttemptModelProvenance,
+  addUsage,
   type ControlState,
   createInitialState,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
@@ -22,6 +23,7 @@ import {
   replay,
   resolveRunModelSpec,
   type ScopedDirective,
+  type UsageTotals,
 } from "../src/machine/index.ts";
 import type { ActorRef } from "../src/policy/index.ts";
 
@@ -152,8 +154,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 21 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 21);
+test("all 22 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 22);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 8);
 
@@ -311,6 +313,24 @@ test("all 21 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
       },
     },
     {
+      now: 1145,
+      event: {
+        type: "usage.recorded",
+        runId: "r-priv",
+        laneId: "lane-1",
+        role: "worker",
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 300,
+          cacheReadTokens: 400,
+          cacheWriteTokens: 100,
+          reasoningTokens: 50,
+          costUsd: 0.0125,
+          calls: 2,
+        },
+      },
+    },
+    {
       now: 1150,
       event: {
         type: "need.opened",
@@ -413,8 +433,8 @@ test("all 21 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
     }
   }
 
-  // Every single one of the 21 DomainEvents and 8 Effects was exercised!
-  assert.equal(seenEvents.size, 21);
+  // Every single one of the 22 DomainEvents and 8 Effects was exercised!
+  assert.equal(seenEvents.size, 22);
   assert.equal(seenEffects.size, 8);
   assert.equal(state.runs["r-priv"]?.config.caps, undefined, "no default research caps");
   assert.equal(state.runs["r-priv"]?.championAttemptId, undefined, "invalidated champion cleared");
@@ -1625,6 +1645,14 @@ test("deterministic multi-mode replay produces byte-identical JSON in < 10 ms wi
           attemptId: `a${i}`,
           commitRef: `sha-${i}`,
           summary: `attempt ${i}`,
+          usage: {
+            inputTokens: 1000 + i * 10,
+            outputTokens: 200,
+            cacheReadTokens: 400,
+            cacheWriteTokens: 50,
+            costUsd: i % 2 === 0 ? 0.01 : null,
+            calls: 1,
+          },
         },
       },
       {
@@ -1708,6 +1736,24 @@ test("deterministic multi-mode replay produces byte-identical JSON in < 10 ms wi
         decision: "support",
         certainty: "low",
         summary: "round 3",
+      },
+    },
+    {
+      now: 15_250,
+      event: {
+        type: "usage.recorded",
+        runId: "r-res",
+        laneId: "research",
+        role: "research",
+        usage: {
+          inputTokens: 2400,
+          outputTokens: 600,
+          cacheReadTokens: 800,
+          cacheWriteTokens: 100,
+          reasoningTokens: 120,
+          costUsd: 0.025,
+          calls: 3,
+        },
       },
     },
     { now: 16_000, event: { type: "clock.tick", now: 16_000 } },
@@ -2016,4 +2062,197 @@ test("breakers & attempt.submitted: worker/lane model resolution and immutable A
     2200,
   ).state;
   assert.deepEqual(s.attempts["att-1"]?.model, prov1);
+});
+
+test("addUsage, attempt.submitted usage, and usage.recorded reduction & replay semantics", () => {
+  // addUsage: undefined handling, null vs numeric costUsd, float noise rounding, negative/NaN clamping
+  assert.equal(addUsage(undefined, undefined), undefined);
+
+  const unknownCost: UsageTotals = {
+    inputTokens: 500,
+    outputTokens: 100,
+    cacheReadTokens: 200,
+    cacheWriteTokens: 50,
+    costUsd: null,
+    calls: 1,
+  };
+  const meteredA: UsageTotals = {
+    inputTokens: 800,
+    outputTokens: 150,
+    cacheReadTokens: 300,
+    cacheWriteTokens: 25,
+    reasoningTokens: 40,
+    costUsd: 0.1,
+    calls: 2,
+  };
+  const meteredB: UsageTotals = {
+    inputTokens: 200,
+    outputTokens: 50,
+    cacheReadTokens: 100,
+    cacheWriteTokens: 0,
+    reasoningTokens: 20,
+    costUsd: 0.2,
+    calls: 1,
+  };
+
+  // null + null stays null, reasoningTokens omitted when neither side specifies it
+  assert.deepEqual(addUsage(unknownCost, unknownCost), {
+    inputTokens: 1000,
+    outputTokens: 200,
+    cacheReadTokens: 400,
+    cacheWriteTokens: 100,
+    costUsd: null,
+    calls: 2,
+  });
+  assert.equal(Object.hasOwn(addUsage(unknownCost, unknownCost) ?? {}, "reasoningTokens"), false);
+
+  // null + numeric yields numeric; 0.1 + 0.2 rounds cleanly to 0.3
+  assert.deepEqual(addUsage(unknownCost, meteredA), {
+    inputTokens: 1300,
+    outputTokens: 250,
+    cacheReadTokens: 500,
+    cacheWriteTokens: 75,
+    reasoningTokens: 40,
+    costUsd: 0.1,
+    calls: 3,
+  });
+  assert.equal(addUsage(meteredA, meteredB)?.costUsd, 0.3);
+  assert.equal(addUsage(meteredA, meteredB)?.reasoningTokens, 60);
+
+  // Explicit $0 (e.g. local_http) + null remains numeric 0; negative/NaN inputs clamp safely
+  assert.equal(addUsage({ ...unknownCost, costUsd: 0 }, unknownCost)?.costUsd, 0);
+  assert.deepEqual(
+    addUsage(
+      {
+        inputTokens: -10,
+        outputTokens: Number.NaN,
+        cacheReadTokens: Number.POSITIVE_INFINITY,
+        cacheWriteTokens: 12.9,
+        costUsd: -0.5,
+        calls: -3,
+      },
+      undefined,
+    ),
+    {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 12,
+      costUsd: null,
+      calls: 0,
+    },
+  );
+
+  // Reducer: attempt.submitted sets attempt.usage + accumulates run.usage (zero double-counting)
+  let s = setupMachineAndRun({ runId: "run-u1" });
+  s = step(
+    s,
+    {
+      type: "run.created",
+      runId: "run-u2",
+      campaignId: "camp-1",
+      mode: "hill_climb",
+      config: baseConfig(),
+    },
+    1100,
+  ).state;
+
+  const entries: ReplayEntry[] = [
+    {
+      now: 2000,
+      event: {
+        type: "attempt.submitted",
+        runId: "run-u1",
+        laneId: "lane-1",
+        attemptId: "att-u1",
+        commitRef: "sha-u1",
+        summary: "first metered attempt",
+        usage: meteredA,
+      },
+    },
+    // Attempt without usage leaves run.usage intact and omits attempt.usage
+    {
+      now: 2100,
+      event: {
+        type: "attempt.submitted",
+        runId: "run-u1",
+        laneId: "lane-1",
+        attemptId: "att-u2",
+        commitRef: "sha-u2",
+        summary: "unmetered attempt",
+      },
+    },
+    // usage.recorded for non-existent attemptId (aborted/failed turn) updates run.usage only
+    {
+      now: 2200,
+      event: {
+        type: "usage.recorded",
+        runId: "run-u1",
+        attemptId: "att-aborted",
+        laneId: "lane-1",
+        role: "worker",
+        usage: unknownCost,
+      },
+    },
+    // usage.recorded attached to existing same-run attempt accumulates on BOTH run and attempt
+    {
+      now: 2300,
+      event: {
+        type: "usage.recorded",
+        runId: "run-u1",
+        attemptId: "att-u1",
+        role: "advisor",
+        usage: meteredB,
+      },
+    },
+    // Cross-run attemptId on usage.recorded must NOT mutate att-u1 from run-u2
+    {
+      now: 2400,
+      event: {
+        type: "usage.recorded",
+        runId: "run-u2",
+        attemptId: "att-u1",
+        role: "worker",
+        usage: meteredB,
+      },
+    },
+  ];
+
+  const baseState = s;
+  for (const entry of entries) s = step(s, entry.event, entry.now).state;
+
+  assert.deepEqual(s.attempts["att-u1"]?.usage, {
+    inputTokens: 1000,
+    outputTokens: 200,
+    cacheReadTokens: 400,
+    cacheWriteTokens: 25,
+    reasoningTokens: 60,
+    costUsd: 0.3,
+    calls: 3,
+  });
+  assert.equal(s.attempts["att-u2"]?.usage, undefined);
+  assert.equal(s.attempts["att-aborted"], undefined);
+  assert.deepEqual(s.runs["run-u1"]?.usage, {
+    inputTokens: 1500,
+    outputTokens: 300,
+    cacheReadTokens: 600,
+    cacheWriteTokens: 75,
+    reasoningTokens: 60,
+    costUsd: 0.3,
+    calls: 4,
+  });
+  assert.deepEqual(s.runs["run-u2"]?.usage, meteredB);
+
+  // Unknown runId is a pure noop
+  const unknownRes = step(
+    s,
+    { type: "usage.recorded", runId: "run-missing", usage: meteredA },
+    2500,
+  );
+  assert.equal(unknownRes.effects.length, 0);
+  assert.equal(unknownRes.state, s);
+
+  // Replay produces byte-identical state
+  const replayed = replay(baseState, entries);
+  assert.equal(JSON.stringify(replayed), JSON.stringify(s));
 });

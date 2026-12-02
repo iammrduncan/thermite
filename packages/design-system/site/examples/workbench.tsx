@@ -60,7 +60,7 @@ export default function WorkbenchShowcase() {
   const [tab, setTab] = useState("summary");
   const [mode, setMode] = useState<"split" | "stream">("split");
   const [selectedPoint, setSelectedPoint] = useState("a-42");
-  const [selectedBucket, setSelectedBucket] = useState<number | null>(19);
+  const [selectedRange, setSelectedRange] = useState<[number, number] | null>([16, 19]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -104,7 +104,7 @@ export default function WorkbenchShowcase() {
               />
             }
           />
-          <KpiStrip>
+          <KpiStrip columns={5}>
             <KpiCell
               label="Champion"
               value="1,482 tok/s"
@@ -121,9 +121,21 @@ export default function WorkbenchShowcase() {
             />
             <KpiCell label="Active lanes" value="2 workers" sub="Judge measuring #43 (3/6)" />
             <KpiCell label="Noise & breakers" value="±0.8% A/A" sub="0/3 infra · 1/5 invalid" />
+            <KpiCell
+              label="Usage & cost"
+              value="142.8k tok"
+              delta="$0.42"
+              sub="118k in (64k cached) · 24.8k out"
+            />
           </KpiStrip>
 
-          <div className="grid gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+          <div
+            className={
+              mode === "split"
+                ? "grid gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_360px]"
+                : "flex flex-col gap-4 p-4"
+            }
+          >
             <div className="flex min-w-0 flex-col gap-4">
               <StepChart
                 title="Prefill throughput"
@@ -187,8 +199,8 @@ export default function WorkbenchShowcase() {
       <div className="overflow-hidden rounded-md border">
         <Histogram
           buckets={BUCKETS}
-          selectedIndex={selectedBucket}
-          onSelect={setSelectedBucket}
+          selectedRange={selectedRange}
+          onSelectRange={setSelectedRange}
           caption="Events over time (24 buckets)"
         />
       </div>

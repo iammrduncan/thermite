@@ -617,6 +617,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(assignedDeviceLabel ? { assignedDeviceLabel } : {}),
       ...(r.config.models ? { models: r.config.models } : {}),
       ...(activeModel ? { activeModel } : {}),
+      ...(r.usage ? { usage: r.usage } : {}),
     };
   };
   const reqRun = (id: S) => must(st().runs[id], `Run "${id}" not found.`);
@@ -973,6 +974,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...(a.verdict?.summary !== undefined ? { verdictSummary: a.verdict.summary } : {}),
             ...(createdAt !== undefined ? { createdAt } : {}),
             ...(a.model !== undefined ? { model: a.model } : {}),
+            ...(a.usage !== undefined ? { usage: a.usage } : {}),
           };
         }),
       };

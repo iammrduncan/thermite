@@ -88,7 +88,12 @@ function buildRouteFetch(spec: Spec, opts: LibfxHarnessOptions, pName: string, s
 }
 
 type HookProv = Readonly<{ providerId: string; modelId: string; effort?: string }>;
-function createHookHandler(st: SessionState, countTokens: (n: number) => void, prov: HookProv) {
+function createHookHandler(
+  st: SessionState,
+  countTokens: (n: number) => void,
+  prov: HookProv,
+  defaultCostUsd: number | null,
+) {
   const timings = new Map<number, { t0: number; out: number | null; p: Purpose }>();
   return (ev: Fx.FxHookEvent) => {
     if (ev.type === "model.start") {
@@ -112,7 +117,11 @@ function createHookHandler(st: SessionState, countTokens: (n: number) => void, p
       const u2 = { purpose, cachedIn: s?.cachedIn ?? n?.cacheReadTokens ?? null, firstTokenMs };
       const u3 = { cacheWriteIn: s?.cacheWriteIn ?? n?.cacheWriteTokens ?? null, callMs };
       const reasoning = s?.reasoning ?? n?.reasoningTokens ?? null;
-      st.emit?.({ type: "model_usage", usage: { ...u1, ...u2, ...u3, reasoning, ...prov } });
+      const costUsd = s?.costUsd ?? defaultCostUsd;
+      st.emit?.({
+        type: "model_usage",
+        usage: { ...u1, ...u2, ...u3, reasoning, costUsd, ...prov },
+      });
       if (purpose === "compaction" && !ev.data.error && !ev.data.cancelled) {
         const s0 = ev.data.output ? { summary: ev.data.output } : {};
         const b0 = tokensIn > 0 ? { tokensBefore: tokensIn } : {};
@@ -179,7 +188,8 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     modelId: id,
     ...(ef ? { effort: ef } : {}),
   };
-  const hooks = { onEvent: createHookHandler(st, countTokens, prov) };
+  const defaultCostUsd = spec.provider.authKind === "local_http" ? 0 : null;
+  const hooks = { onEvent: createHookHandler(st, countTokens, prov, defaultCostUsd) };
   const shared = { ...s1, fetch: guardedFetch, hooks, model };
   const subCreds = async (): Promise<Creds> => {
     const c = await spec.credentials();

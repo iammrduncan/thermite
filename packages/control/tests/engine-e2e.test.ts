@@ -7,7 +7,12 @@ import { describe, test } from "node:test";
 import { promisify } from "node:util";
 import { isThermiteError } from "@thermite/core/errors";
 import type { ControlState, RunConfig } from "@thermite/core/machine";
-import { createPluginHost, type HarnessEvent, type PluginApi } from "@thermite/core/plugin";
+import {
+  createPluginHost,
+  type HarnessEvent,
+  type HarnessSessionSpec,
+  type PluginApi,
+} from "@thermite/core/plugin";
 import { createLibfxHarnessPlugin } from "@thermite/harness-libfx";
 import {
   createJudgeSnapshot,
@@ -19,6 +24,7 @@ import {
   parseCampaignYaml,
 } from "../src/campaigns/index.ts";
 import {
+  aggregateModelUsage,
   assertDevicesDrained,
   buildTurnInstructions,
   createCampaignEngine,
@@ -1599,6 +1605,393 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         (j) => j.jobId.startsWith("rejudge:att-aud-ok:") && j.outcome === "cancelled",
       );
       assert.ok(cancelledRejudge, "rejudge parent job must be finished with outcome='cancelled'");
+    } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("usage telemetry: aggregateModelUsage, submitted attempts (zero double-counting), aborted/failed turns, and research sessions", async () => {
+    // 1. Direct unit coverage for aggregateModelUsage
+    assert.equal(aggregateModelUsage([]), undefined);
+    assert.equal(aggregateModelUsage([{ type: "text_delta", delta: "hi" }]), undefined);
+    const agg = aggregateModelUsage([
+      {
+        type: "model_usage",
+        usage: {
+          at: "2026-12-01T00:00:00.000Z",
+          calls: 1,
+          tokensIn: 1000,
+          tokensOut: 200,
+          cachedIn: 400,
+          cacheWriteIn: 100,
+          reasoning: 50,
+          firstTokenMs: 120,
+          callMs: 400,
+          purpose: "agent",
+          costUsd: 0.1,
+        },
+      },
+      {
+        type: "model_usage",
+        usage: {
+          at: "2026-12-01T00:00:01.000Z",
+          calls: null,
+          tokensIn: 500,
+          tokensOut: 100,
+          cachedIn: null,
+          cacheWriteIn: null,
+          reasoning: null,
+          firstTokenMs: 80,
+          callMs: 250,
+          purpose: "agent",
+          costUsd: 0.2,
+        },
+      },
+    ]);
+    assert.deepEqual(agg, {
+      inputTokens: 1500,
+      outputTokens: 300,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 100,
+      reasoningTokens: 50,
+      costUsd: 0.3,
+      calls: 2,
+    });
+    const aggNullCost = aggregateModelUsage([
+      {
+        type: "model_usage",
+        usage: {
+          at: "2026-12-01T00:00:00.000Z",
+          calls: 1,
+          tokensIn: 300,
+          tokensOut: 40,
+          cachedIn: 0,
+          cacheWriteIn: 0,
+          reasoning: null,
+          firstTokenMs: 50,
+          callMs: 100,
+          purpose: "agent",
+          costUsd: null,
+        },
+      },
+    ]);
+    assert.deepEqual(aggNullCost, {
+      inputTokens: 300,
+      outputTokens: 40,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: null,
+      calls: 1,
+    });
+
+    // 2. End-to-end scheduler accounting: submitted vs error vs abortedBySwitch vs commit-fail vs research
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-usage-e2e-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createHost();
+      const wall = createWallToolsPlugin();
+      const worktrees = createWorktreeManager({
+        mirrorsDir: path.join(tmp, "mirrors"),
+        worktreesDir: path.join(tmp, "worktrees"),
+      });
+      const origin = await createMatmulSampleBareRepo(path.join(tmp, "origin"), "usage-repo");
+      await worktrees.ensureBareMirror("usage-repo", origin.bareRepoPath);
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1, 9.9, 10], a2: [10, 10.05, 9.95, 10] },
+          { a1: [10, 10.02, 9.98, 10], a2: [10.01, 9.99, 10, 10] },
+          { a1: [10, 10.01, 9.99, 10], a2: [10, 10, 10, 10] },
+        ],
+      });
+
+      const mkUsageEv = (tokensIn: number, tokensOut: number, costUsd: number | null) => ({
+        type: "model_usage" as const,
+        usage: {
+          at: "2026-12-01T00:00:00.000Z",
+          calls: 1,
+          tokensIn,
+          tokensOut,
+          cachedIn: 100,
+          cacheWriteIn: 20,
+          reasoning: 10,
+          firstTokenMs: 10,
+          callMs: 50,
+          purpose: "agent" as const,
+          costUsd,
+        },
+      });
+
+      let mode: "submit" | "error" | "switch" | "nochange" | "research" = "submit";
+      const stubHarness = {
+        id: "stub-usage",
+        name: "stub-usage",
+        version: "1.0.0",
+        capabilities: {
+          tools: "host_fn" as const,
+          steering: "none" as const,
+          durableResume: false,
+          interactiveTerminal: false,
+          compactionControl: "native_only" as const,
+          supportsResearch: true,
+        },
+        supportsAuth: () => true,
+        async openSession(spec: HarnessSessionSpec) {
+          return {
+            sessionId: spec.sessionId,
+            async *runTurn(): AsyncIterable<HarnessEvent> {
+              if (mode === "submit") {
+                const wr = spec.tools.find((t) => t.name === "write_file");
+                assert.ok(wr);
+                await wr.execute(
+                  { path: "src/matmul.mjs", content: `${MATMUL_CPU_OPTIMIZED_KERNEL}// u1\n` },
+                  { signal: new AbortController().signal, callId: "c1" },
+                );
+                yield mkUsageEv(600, 120, 0.01);
+                yield mkUsageEv(400, 80, 0.02);
+                yield { type: "text_delta", delta: "submitted with usage" };
+                yield { type: "turn_end", stopReason: "end_turn" };
+              } else if (mode === "error") {
+                yield mkUsageEv(500, 50, 0.005);
+                yield { type: "turn_end", stopReason: "error", error: "boom" };
+              } else if (mode === "switch") {
+                yield mkUsageEv(300, 30, 0.003);
+                yield { type: "turn_end", stopReason: "cancelled" };
+              } else if (mode === "nochange") {
+                yield mkUsageEv(200, 20, null);
+                yield { type: "text_delta", delta: "made no edits" };
+                yield { type: "turn_end", stopReason: "end_turn" };
+              } else {
+                yield mkUsageEv(700, 140, 0.015);
+                yield { type: "text_delta", delta: "research synthesis" };
+                yield { type: "turn_end", stopReason: "end_turn" };
+              }
+            },
+            steer: async () => ({ id: "s1", mode: "queued" as const }),
+            cancel: async () => {},
+            close: async () => {},
+          };
+        },
+      };
+
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness: stubHarness,
+        wall,
+        worktrees,
+        modelConfig: makeModelConfig(),
+        scratchRoot: path.join(tmp, "scratch"),
+        runJob: async () => ({ outcome: "ok", passed: true }),
+      });
+
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-u",
+        campaignId: "cmp-u",
+        mode: "goal",
+        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      await engine.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-u",
+        devices: [{ id: "cpu0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-tools",
+        wallVersion: "1.0.0",
+      });
+      await engine.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-u",
+        passed: true,
+        proofDigest: "sha256:u",
+      });
+
+      // A. Submitted attempt: attaches usage to attempt.submitted (zero usage.recorded events!)
+      mode = "submit";
+      await engine.runGoalAttempt({
+        runId: "run-u",
+        laneId: "lane-1",
+        attemptId: "att-u-submit",
+        repoId: "usage-repo",
+        machineId: "m-u",
+        goals: [{ id: "g1", run: "true" }],
+        instructions: "Optimize.",
+        prompt: "Go.",
+      });
+      assert.deepEqual(record.getState().attempts["att-u-submit"]?.usage, {
+        inputTokens: 1000,
+        outputTokens: 200,
+        cacheReadTokens: 200,
+        cacheWriteTokens: 40,
+        reasoningTokens: 20,
+        costUsd: 0.03,
+        calls: 2,
+      });
+      assert.deepEqual(record.getState().runs["run-u"]?.usage, {
+        inputTokens: 1000,
+        outputTokens: 200,
+        cacheReadTokens: 200,
+        cacheWriteTokens: 40,
+        reasoningTokens: 20,
+        costUsd: 0.03,
+        calls: 2,
+      });
+      let usageRecEvents = (await record.listEvents()).filter(
+        (e) => e.event.type === "usage.recorded" && e.event.runId === "run-u",
+      );
+      assert.equal(
+        usageRecEvents.length,
+        0,
+        "submitted attempt must not emit duplicate usage.recorded",
+      );
+
+      // B. Failed turn (stopReason: error) dispatches usage.recorded once
+      mode = "error";
+      await assert.rejects(
+        () =>
+          engine.runGoalAttempt({
+            runId: "run-u",
+            laneId: "lane-1",
+            attemptId: "att-u-err",
+            repoId: "usage-repo",
+            machineId: "m-u",
+            goals: [{ id: "g1", run: "true" }],
+            instructions: "Optimize.",
+            prompt: "Go.",
+          }),
+        /Model turn failed: boom/,
+      );
+      assert.equal(record.getState().runs["run-u"]?.usage?.inputTokens, 1500);
+      assert.equal(record.getState().runs["run-u"]?.usage?.costUsd, 0.035);
+      assert.equal(record.getState().runs["run-u"]?.usage?.calls, 3);
+
+      // C. abortedBySwitch turn dispatches usage.recorded once
+      mode = "switch";
+      const switchAc = new AbortController();
+      switchAc.abort();
+      const swOut = await engine.runGoalAttempt({
+        runId: "run-u",
+        laneId: "lane-1",
+        attemptId: "att-u-sw",
+        repoId: "usage-repo",
+        machineId: "m-u",
+        goals: [{ id: "g1", run: "true" }],
+        instructions: "Optimize.",
+        prompt: "Go.",
+        turnSignal: switchAc.signal,
+      });
+      assert.equal(swOut.abortedBySwitch, true);
+      // Pre-aborted signal never opens session (0 calls), so no usage.recorded added.
+      assert.equal(record.getState().runs["run-u"]?.usage?.calls, 3);
+
+      // Mid-turn switch abort (signal aborts while streaming) records spent tokens!
+      const midAc = new AbortController();
+      const midEngine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness: {
+          ...stubHarness,
+          async openSession(spec) {
+            return {
+              sessionId: spec.sessionId,
+              async *runTurn(): AsyncIterable<HarnessEvent> {
+                yield mkUsageEv(300, 30, 0.003);
+                midAc.abort();
+                yield { type: "turn_end", stopReason: "cancelled" };
+              },
+              steer: async () => ({ id: "s1", mode: "queued" as const }),
+              cancel: async () => {},
+              close: async () => {},
+            };
+          },
+        },
+        wall,
+        worktrees,
+        modelConfig: makeModelConfig(),
+        scratchRoot: path.join(tmp, "scratch"),
+        runJob: async () => ({ outcome: "ok", passed: true }),
+      });
+      const midSwOut = await midEngine.runGoalAttempt({
+        runId: "run-u",
+        laneId: "lane-1",
+        attemptId: "att-u-midsw",
+        repoId: "usage-repo",
+        machineId: "m-u",
+        goals: [{ id: "g1", run: "true" }],
+        instructions: "Optimize.",
+        prompt: "Go.",
+        turnSignal: midAc.signal,
+      });
+      assert.equal(midSwOut.abortedBySwitch, true);
+      assert.equal(record.getState().runs["run-u"]?.usage?.inputTokens, 1800);
+      assert.equal(record.getState().runs["run-u"]?.usage?.costUsd, 0.038);
+      assert.equal(record.getState().runs["run-u"]?.usage?.calls, 4);
+
+      // D. Turn finishes cleanly but makes zero edits (commitTrialChanges throws) -> usage still recorded once!
+      mode = "nochange";
+      await assert.rejects(
+        () =>
+          engine.runGoalAttempt({
+            runId: "run-u",
+            laneId: "lane-1",
+            attemptId: "att-u-nochange",
+            repoId: "usage-repo",
+            machineId: "m-u",
+            goals: [{ id: "g1", run: "true" }],
+            instructions: "Optimize.",
+            prompt: "Go.",
+          }),
+        /No changes to commit/i,
+      );
+      assert.equal(record.getState().runs["run-u"]?.usage?.inputTokens, 2000);
+      assert.equal(record.getState().runs["run-u"]?.usage?.costUsd, 0.038);
+      assert.equal(record.getState().runs["run-u"]?.usage?.calls, 5);
+
+      // E. Research session records usage via usage.recorded onto run.usage
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-res-u",
+        campaignId: "cmp-res-u",
+        mode: "research",
+        config: { mode: "research", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      mode = "research";
+      await engine.runResearchSession({
+        runId: "run-res-u",
+        topic: "Usage tracking",
+        questions: ["Are tokens preserved?"],
+        seeds: [],
+        instructions: "Summarize.",
+        prompt: "Report.",
+        rounds: [
+          {
+            hypothesisId: "h1",
+            decision: "support",
+            certainty: "medium",
+            summary: "Verified.",
+          },
+        ],
+      });
+      assert.deepEqual(record.getState().runs["run-res-u"]?.usage, {
+        inputTokens: 700,
+        outputTokens: 140,
+        cacheReadTokens: 100,
+        cacheWriteTokens: 20,
+        reasoningTokens: 10,
+        costUsd: 0.015,
+        calls: 1,
+      });
+
+      usageRecEvents = (await record.listEvents()).filter(
+        (e) => e.event.type === "usage.recorded" && e.event.runId === "run-u",
+      );
+      assert.equal(
+        usageRecEvents.length,
+        3,
+        "error + mid-switch + nochange emitted 3 usage.recorded events",
+      );
     } finally {
       await sql.end();
       await fs.rm(tmp, { recursive: true, force: true });

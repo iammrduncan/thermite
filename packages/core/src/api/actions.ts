@@ -65,6 +65,16 @@ export const RunModelConfigPatchSchema = o({
 const pvMeta = { providerId: opt, providerKind: opt, providerName: opt };
 const attProv = o({ ...pvMeta, modelId: id, effort: opt, harness: opt });
 export const AttemptModelProvenanceSchema = attProv;
+const nnInt = z.number().int().nonnegative();
+export const UsageTotalsSchema = o({
+  inputTokens: nnInt,
+  outputTokens: nnInt,
+  cacheReadTokens: nnInt,
+  cacheWriteTokens: nnInt,
+  reasoningTokens: nnInt.optional(),
+  costUsd: z.number().nonnegative().nullable(),
+  calls: nnInt,
+});
 export const ModelCatalogSourceSchema = e(["live", "cache", "stale", "stale_cache", "static"]);
 const pv1 = { id: s, kind: s, name: s, authKind: s, apiShape: s, baseUrl: s.nullable() };
 const pv2 = { enabled: b, hasSecret: b, isDefault: b, defaultModel: opt, defaultEffort: efO };
@@ -108,6 +118,7 @@ const Run = o({
   assignedDeviceLabel: opt,
   models: RunModelConfigSchema.optional(),
   activeModel: AttemptModelProvenanceSchema.optional(),
+  usage: UsageTotalsSchema.optional(),
 });
 const RunLane = o({
   laneId: s,
@@ -140,6 +151,7 @@ const Att = o({
   verdictSummary: opt,
   createdAt: opt,
   model: AttemptModelProvenanceSchema.optional(),
+  usage: UsageTotalsSchema.optional(),
 });
 const Need = o({ needId: s, runId: s, kind: s, summary: s, status: NeedSt });
 const Dev = o({
