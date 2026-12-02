@@ -1174,12 +1174,20 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
               {!mint.token ? (
                 <M.Form onSubmit={onMint}>
                   <FieldInput
-                    f={form.bind("label", "Machine label")}
+                    f={form.bind(
+                      "label",
+                      "Machine label",
+                      "Friendly name shown in Compute and run logs (for example v100-01).",
+                    )}
                     req
                     ph={platform === "macos" ? "mac-studio-m4" : "gpu-node-01"}
                   />
                   <FieldInput
-                    f={form.bind("ttl", "Token TTL (seconds)", "Between 60 and 86400 seconds.")}
+                    f={form.bind(
+                      "ttl",
+                      "Token TTL (seconds)",
+                      "How long this one-time join token stays valid before expiring (60 to 86400 seconds; default 900s = 15 min). Does not affect the runner after it joins.",
+                    )}
                     num
                   />
                   {mint.err && <M.FormError>{mint.err}</M.FormError>}

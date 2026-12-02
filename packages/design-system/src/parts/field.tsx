@@ -2,19 +2,27 @@ import type { ComponentProps, ReactNode } from "react";
 import { cn } from "../lib/utils.ts";
 import { Input } from "../primitives/input.tsx";
 import { NativeSelect } from "../primitives/native-select.tsx";
+import { Popover, PopoverContent, PopoverTrigger } from "../primitives/popover.tsx";
 import { Textarea } from "../primitives/textarea.tsx";
 
-/** Help behind a label: an "i" badge whose explanation shows on hover and to screen readers. */
+/** Help behind a label: an "i" button whose explanation opens on click/tap, keyboard, and hover. */
 export function Info({ children }: { children: string }) {
   return (
-    <span
-      role="img"
-      title={children}
-      aria-label={children}
-      className="inline-flex size-4 flex-none cursor-help items-center justify-center rounded-sm border border-edge text-xs text-quiet"
-    >
-      i
-    </span>
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          title={children}
+          aria-label={children}
+          className="inline-flex size-4 flex-none cursor-pointer select-none items-center justify-center rounded-sm border border-edge text-xs text-quiet transition-colors outline-none hover:border-foreground/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          i
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-64 p-2.5 text-xs leading-relaxed text-soft">
+        {children}
+      </PopoverContent>
+    </Popover>
   );
 }
 
