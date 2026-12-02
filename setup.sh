@@ -798,6 +798,111 @@ install_app_bundle() {
   chmod -R a+rX "$app_dir"
 }
 
+read_env_file_value() {
+  local env_file="$1"
+  local key="$2"
+  [[ -f "$env_file" ]] || return 0
+  awk -v k="$key" '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+      idx = index($0, "=")
+      if (idx == 0) next
+      lhs = substr($0, 1, idx - 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+      if (lhs == k) {
+        val = substr($0, idx + 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        if (length(val) >= 2 &&
+            ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+             (substr(val, 1, 1) == "'"'"'" && substr(val, length(val), 1) == "'"'"'"))) {
+          val = substr(val, 2, length(val) - 2)
+        }
+        found = val
+      }
+    }
+    END { if (found != "") print found }
+  ' "$env_file"
+}
+
+write_stack_env_file() {
+  local t_uid="$1"
+  local t_gid="$2"
+  local env_file="${3:-${THERMITE_HOME}/.env}"
+  local env_dir
+  env_dir="$(dirname -- "$env_file")"
+
+  [[ ! -L "$env_file" ]] || die "Refusing symlinked path: ${env_file}"
+  mkdir -p -- "$env_dir"
+
+  local pg_pass=""
+  if [[ -f "$env_file" ]]; then
+    pg_pass="$(read_env_file_value "$env_file" "THERMITE_PG_PASSWORD")"
+  fi
+  if [[ -z "$pg_pass" ]]; then
+    pg_pass="$(openssl rand -hex 24)"
+  fi
+
+  local public_url=""
+  if [[ -n "${THERMITE_PUBLIC_URL+x}" ]]; then
+    public_url="${THERMITE_PUBLIC_URL}"
+  elif [[ -f "$env_file" ]]; then
+    public_url="$(read_env_file_value "$env_file" "THERMITE_PUBLIC_URL")"
+  fi
+
+  local control_bind=""
+  if [[ -n "${THERMITE_CONTROL_BIND:-}" ]]; then
+    control_bind="${THERMITE_CONTROL_BIND}"
+  elif [[ -f "$env_file" ]]; then
+    control_bind="$(read_env_file_value "$env_file" "THERMITE_CONTROL_BIND")"
+  fi
+
+  local env_tmp
+  env_tmp="$(umask 077 && mktemp "${env_dir}/.env.XXXXXX")"
+  if ! {
+    printf 'THERMITE_IMAGE=%s:%s\n' "$THERMITE_IMAGE_REPO" "$VERSION"
+    printf 'THERMITE_PORT=%s\n' "$PORT"
+    printf 'THERMITE_NATS_BIND=127.0.0.1:%s\n' "$NATS_PORT"
+    printf 'THERMITE_PG_PASSWORD=%s\n' "$pg_pass"
+    printf 'THERMITE_UID=%s\n' "$t_uid"
+    printf 'THERMITE_GID=%s\n' "$t_gid"
+    printf 'THERMITE_PUBLIC_URL=%s\n' "$public_url"
+    if [[ -n "$control_bind" ]]; then
+      printf 'THERMITE_CONTROL_BIND=%s\n' "$control_bind"
+    fi
+    if [[ -f "$env_file" ]]; then
+      awk '
+        BEGIN {
+          managed["THERMITE_IMAGE"] = 1
+          managed["THERMITE_PORT"] = 1
+          managed["THERMITE_NATS_BIND"] = 1
+          managed["THERMITE_PG_PASSWORD"] = 1
+          managed["THERMITE_UID"] = 1
+          managed["THERMITE_GID"] = 1
+          managed["THERMITE_PUBLIC_URL"] = 1
+          managed["THERMITE_CONTROL_BIND"] = 1
+        }
+        { sub(/\r$/, "") }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+          idx = index($0, "=")
+          if (idx == 0) next
+          lhs = substr($0, 1, idx - 1)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+          if (lhs != "" && !(lhs in managed)) {
+            print $0
+          }
+        }
+      ' "$env_file"
+    fi
+  } > "$env_tmp"; then
+    rm -f -- "$env_tmp"
+    return 1
+  fi
+  chmod 0600 "$env_tmp"
+  mv -f -- "$env_tmp" "$env_file"
+}
+
 setup_layout_and_secrets() {
   if ! id -u thermite >/dev/null 2>&1; then
     useradd --system --user-group --home-dir "$THERMITE_DATA" --shell /usr/sbin/nologin thermite
@@ -884,27 +989,8 @@ EOF
   ln -sfn "${THERMITE_HOME}/thermite" "$THERMITE_BIN_LINK"
   install_app_bundle
 
-  # Generate /opt/thermite/.env with strong PG password (preserved across re-runs).
-  local pg_pass=""
-  if [[ -f "${THERMITE_HOME}/.env" ]]; then
-    pg_pass="$(awk -F= '$1=="THERMITE_PG_PASSWORD"{print substr($0, index($0,"=")+1)}' "${THERMITE_HOME}/.env" | tail -n 1)"
-  fi
-  if [[ -z "$pg_pass" ]]; then
-    pg_pass="$(openssl rand -hex 24)"
-  fi
-
-  local env_tmp
-  env_tmp="$(umask 077 && mktemp "${THERMITE_HOME}/.env.XXXXXX")"
-  cat > "$env_tmp" <<EOF
-THERMITE_IMAGE=${THERMITE_IMAGE_REPO}:${VERSION}
-THERMITE_PORT=${PORT}
-THERMITE_NATS_BIND=127.0.0.1:${NATS_PORT}
-THERMITE_PG_PASSWORD=${pg_pass}
-THERMITE_UID=${t_uid}
-THERMITE_GID=${t_gid}
-EOF
-  chmod 0600 "$env_tmp"
-  mv -f -- "$env_tmp" "${THERMITE_HOME}/.env"
+  # Generate /opt/thermite/.env with strong PG password and preserved operator overrides.
+  write_stack_env_file "$t_uid" "$t_gid"
 
   # Install systemd units.
   install_asset "deploy/systemd/thermite.service" "${THERMITE_SYSTEMD_DIR}/thermite.service" 0644

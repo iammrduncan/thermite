@@ -203,7 +203,12 @@ test("deploy/compose.yaml has strictly 3 services, pinned digests, loopback bind
   assert.ok(controlBlock.includes('THERMITE_NATS_OMIT_JETSTREAM: "1"'));
   assert.ok(controlBlock.includes("THERMITE_SECRET_KEY_PATH: /etc/thermite/secret.key"));
   assert.ok(controlBlock.includes("THERMITE_DATA_DIR: /var/lib/thermite/data"));
-  assert.match(controlBlock, /THERMITE_PUBLIC_URL:\s*\$\{THERMITE_PUBLIC_URL:-\}/);
+  assert.equal(
+    /\$\{[A-Za-z0-9_]+:-\}/.test(compose),
+    false,
+    `compose.yaml must not use empty-default \${VAR:-} syntax which podman-compose 1.3.0 passes literally`,
+  );
+  assert.match(controlBlock, /THERMITE_PUBLIC_URL:\s*"\$\{THERMITE_PUBLIC_URL\}"/);
   assert.ok(controlBlock.includes("THERMITE_PLUGINS_DIR: /app/plugins"));
   assert.match(
     controlBlock,
@@ -2349,6 +2354,133 @@ exit 0
     assert.ok(failRestartRes.stderr.includes("Failed to restart thermite.service."));
     const failLines = (await readFile(actionLog, "utf8")).trim().split("\n");
     assert.ok(failLines.includes("journalctl -u thermite.service -n 40 --no-pager"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("setup.sh write_stack_env_file sets explicit THERMITE_PUBLIC_URL, preserves .env overrides/custom keys, and applies env overrides", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-setup-env-test-"));
+  const homeDir = join(dir, "thermite-home");
+  const envFile = join(homeDir, ".env");
+  await mkdir(homeDir, { recursive: true });
+
+  const cleanBaseEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete cleanBaseEnv.THERMITE_PUBLIC_URL;
+  delete cleanBaseEnv.THERMITE_CONTROL_BIND;
+  delete cleanBaseEnv.THERMITE_PORT;
+  delete cleanBaseEnv.THERMITE_VERSION;
+  delete cleanBaseEnv.THERMITE_IMAGE_REPO;
+
+  const runWriteStackEnv = (extraEnv?: NodeJS.ProcessEnv) =>
+    runCmd(
+      "bash",
+      ["-c", 'source "$1"; write_stack_env_file 1042 1043', "_", repoFile("setup.sh")],
+      {
+        env: {
+          ...cleanBaseEnv,
+          THERMITE_HOME: homeDir,
+          ...extraEnv,
+        },
+      },
+    );
+
+  try {
+    // 1. Fresh .env writes explicit empty THERMITE_PUBLIC_URL= (never ${...}), generated PG password, UID/GID, mode 0600.
+    const freshRes = await runWriteStackEnv();
+    assert.equal(freshRes.status, 0, freshRes.stderr);
+    assert.equal((await stat(envFile)).mode & 0o777, 0o600);
+    const freshContent = await readFile(envFile, "utf8");
+    assert.match(freshContent, /^THERMITE_IMAGE=ghcr\.io\/iammrduncan\/thermite:v1\.0\.0$/m);
+    assert.match(freshContent, /^THERMITE_PORT=8800$/m);
+    assert.match(freshContent, /^THERMITE_NATS_BIND=127\.0\.0\.1:4222$/m);
+    assert.match(freshContent, /^THERMITE_UID=1042$/m);
+    assert.match(freshContent, /^THERMITE_GID=1043$/m);
+    assert.match(freshContent, /^THERMITE_PUBLIC_URL=$/m);
+    assert.equal(freshContent.includes("${"), false, `.env must never contain literal \${...}`);
+    assert.equal(
+      /^THERMITE_CONTROL_BIND=/m.test(freshContent),
+      false,
+      "fresh .env without THERMITE_CONTROL_BIND should omit THERMITE_CONTROL_BIND",
+    );
+    const pgMatch = /^THERMITE_PG_PASSWORD=([0-9a-f]{48})$/m.exec(freshContent);
+    assert.ok(pgMatch?.[1], "expected 48-hex-char generated THERMITE_PG_PASSWORD");
+    const generatedPgPass = pgMatch[1];
+
+    // 2. Re-running preserves existing PG password, THERMITE_CONTROL_BIND, THERMITE_PUBLIC_URL, and custom operator keys.
+    await writeFile(
+      envFile,
+      [
+        "# Operator customizations",
+        "THERMITE_IMAGE=ghcr.io/iammrduncan/thermite:v0.9.9",
+        "THERMITE_PORT=8800",
+        "THERMITE_NATS_BIND=127.0.0.1:4222",
+        `THERMITE_PG_PASSWORD=${generatedPgPass}`,
+        "THERMITE_UID=1042",
+        "THERMITE_GID=1043",
+        "THERMITE_PUBLIC_URL=https://control.example",
+        "THERMITE_CONTROL_BIND=0.0.0.0",
+        "THERMITE_NO_AUTH_LOOPBACK=1",
+        "THERMITE_CUSTOM_ARG=foo=bar",
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+
+    const preserveRes = await runWriteStackEnv();
+    assert.equal(preserveRes.status, 0, preserveRes.stderr);
+    assert.equal((await stat(envFile)).mode & 0o777, 0o600);
+    const preservedContent = await readFile(envFile, "utf8");
+    assert.match(preservedContent, new RegExp(`^THERMITE_PG_PASSWORD=${generatedPgPass}$`, "m"));
+    assert.match(preservedContent, /^THERMITE_PUBLIC_URL=https:\/\/control\.example$/m);
+    assert.match(preservedContent, /^THERMITE_CONTROL_BIND=0\.0\.0\.0$/m);
+    assert.match(preservedContent, /^THERMITE_NO_AUTH_LOOPBACK=1$/m);
+    assert.match(preservedContent, /^THERMITE_CUSTOM_ARG=foo=bar$/m);
+    assert.equal(
+      preservedContent.match(/^THERMITE_PUBLIC_URL=/gm)?.length,
+      1,
+      "THERMITE_PUBLIC_URL must not be duplicated",
+    );
+    assert.equal(
+      preservedContent.match(/^THERMITE_CONTROL_BIND=/gm)?.length,
+      1,
+      "THERMITE_CONTROL_BIND must not be duplicated",
+    );
+
+    // 3. Explicit env overrides update THERMITE_PUBLIC_URL and THERMITE_CONTROL_BIND while preserving PG password and custom keys.
+    const overrideRes = await runWriteStackEnv({
+      THERMITE_PUBLIC_URL: "https://new.example",
+      THERMITE_CONTROL_BIND: "127.0.0.1",
+    });
+    assert.equal(overrideRes.status, 0, overrideRes.stderr);
+    const overriddenContent = await readFile(envFile, "utf8");
+    assert.match(overriddenContent, new RegExp(`^THERMITE_PG_PASSWORD=${generatedPgPass}$`, "m"));
+    assert.match(overriddenContent, /^THERMITE_PUBLIC_URL=https:\/\/new\.example$/m);
+    assert.match(overriddenContent, /^THERMITE_CONTROL_BIND=127\.0\.0\.1$/m);
+    assert.match(overriddenContent, /^THERMITE_NO_AUTH_LOOPBACK=1$/m);
+    assert.match(overriddenContent, /^THERMITE_CUSTOM_ARG=foo=bar$/m);
+
+    // Explicit empty THERMITE_PUBLIC_URL="" clears the saved URL cleanly (set-vs-unset via ${VAR+x}).
+    const clearUrlRes = await runWriteStackEnv({
+      THERMITE_PUBLIC_URL: "",
+      THERMITE_CONTROL_BIND: "0.0.0.0",
+    });
+    assert.equal(clearUrlRes.status, 0, clearUrlRes.stderr);
+    const clearedContent = await readFile(envFile, "utf8");
+    assert.match(clearedContent, new RegExp(`^THERMITE_PG_PASSWORD=${generatedPgPass}$`, "m"));
+    assert.match(clearedContent, /^THERMITE_PUBLIC_URL=$/m);
+    assert.match(clearedContent, /^THERMITE_CONTROL_BIND=0\.0\.0\.0$/m);
+    assert.match(clearedContent, /^THERMITE_NO_AUTH_LOOPBACK=1$/m);
+
+    // 4. Symlinked .env target is refused without mutating the target.
+    const secretTarget = join(dir, "untouched.txt");
+    await writeFile(secretTarget, "original-secret\n", "utf8");
+    await rm(envFile);
+    await symlink(secretTarget, envFile);
+    const symlinkRes = await runWriteStackEnv();
+    assert.notEqual(symlinkRes.status, 0);
+    assert.match(symlinkRes.stderr, /symlink/i);
+    assert.equal(await readFile(secretTarget, "utf8"), "original-secret\n");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
