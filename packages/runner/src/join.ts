@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createUser } from "@nats-io/nkeys";
 import type { DeviceInfo } from "@thermite/core/machine";
 import type { DevicePlugin, WallPlugin, WallSelfTestTargets } from "@thermite/core/plugin";
-import { createBuiltinDevicePlugins } from "./devices/index.ts";
+import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import { createWallHostPlugin } from "./runtime.ts";
 import { type ServiceFileResult, writeServiceFile } from "./service.ts";
 import { createWallContainerPlugin } from "./wall/index.ts";
@@ -14,11 +14,17 @@ type R<T> = Readonly<T>;
 type TC = { plugin?: string; mode?: string; config?: Record<string, unknown> };
 export type RunnerTransportConfig = R<TC>;
 type C1 = { machineId: string; controlUrl: string; natsUrl: string; wsFallbackUrl?: string };
-type C2 = { wallPlugin: string; wallVersion: string; transport?: RunnerTransportConfig };
+type C2 = {
+  wallPlugin: string;
+  wallVersion: string;
+  transport?: RunnerTransportConfig;
+  allowedDevices?: readonly string[];
+};
 export type RunnerConfigFile = R<C1 & C2>;
 type J1 = { controlUrl: string; token: string; configDir: string; name?: string };
 type J2 = {
   devicePlugins?: readonly DevicePlugin[];
+  allowedDevices?: readonly string[];
   wall?: WallPlugin;
   wallMode?: "container" | "host";
   fetchImpl?: typeof fetch;
@@ -104,7 +110,13 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   else if (opts.wallMode === "host") wall = createWallHostPlugin();
   else if (!opts.wallMode || opts.wallMode === "container") wall = createWallContainerPlugin();
   else throw new Error(`Unsupported runner wallMode "${String(opts.wallMode)}"`);
-  const plugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  const allowedDevices = opts.allowedDevices
+    ? [...new Set(opts.allowedDevices.map((id) => id.trim()).filter(Boolean))]
+    : [];
+  const rawPlugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  const plugins = allowedDevices.length
+    ? filterDevicePlugins(rawPlugins, allowedDevices)
+    : rawPlugins;
   const post = (p: string, body: unknown) =>
     fetchFn(`${controlUrl}${p}`, {
       method: "POST",
@@ -159,6 +171,7 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     ...(opts.transport ? { transport: opts.transport } : {}),
     wallPlugin,
     wallVersion,
+    ...(allowedDevices.length ? { allowedDevices } : {}),
   };
   const configPath = join(opts.configDir, "runner.json");
   await writeSecret(configPath, `${JSON.stringify(cfg, null, 2)}\n`);

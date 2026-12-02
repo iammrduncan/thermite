@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
-import { loadRunnerPluginModule } from "@thermite/runner";
+import { detectHostHardware, loadRunnerPluginModule } from "@thermite/runner";
 import {
   type CliContext,
   CliUsageError,
@@ -261,15 +261,23 @@ const mtokCmd: Fn = async (v, pos, ctx) => {
 };
 export type JoinViaMode = "auto" | "direct" | "tailscale" | "wireguard" | "webrtc";
 type JF1 = { pair?: S; via: JoinViaMode; signalUrl?: S; turn?: S; tailscaleAuthKeyFile?: S };
-type JF2 = { controlUrl?: S; token?: S; name?: S; configDir: S; wallMode?: WallMode };
+type JF2 = {
+  controlUrl?: S;
+  token?: S;
+  name?: S;
+  configDir: S;
+  wallMode?: WallMode;
+  allowedDevices?: readonly S[];
+};
 export type ParsedJoinFlags = Readonly<JF1 & JF2 & { skipService: boolean }>;
 export type RunnerPairHandler = (
   o: ParsedJoinFlags & Readonly<{ pair: S; ctx: CliContext }>,
 ) => Promise<ErgonomicResult>;
 type PJO1 = { isPairAlias?: boolean; env?: Readonly<Record<S, S | undefined>>; cwd?: S };
 type PJO = Readonly<PJO1 & { explicitUrl?: S; cliToken?: S }>;
+const DEV_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const J_FLG =
-  "name configDir wall:container|host skipService:b pair via:auto|direct|tailscale|wireguard|webrtc signalUrl turn tailscaleAuthKeyFile";
+  "name configDir wall:container|host devices:a skipService:b pair via:auto|direct|tailscale|wireguard|webrtc signalUrl turn tailscaleAuthKeyFile";
 const JOIN_FLAGS = spec(J_FLG);
 
 export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<ParsedJoinFlags> {
@@ -291,6 +299,18 @@ export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<P
     rawPair ??
     (isPair ? pos[0]?.trim() || envPair : !controlUrl && !o.cliToken ? envPair : undefined);
   if (isPair && !pair) usageErr("Missing required pairing token (--pair or THERMITE_PAIR_TOKEN).");
+  const rawDevs = Array.isArray(v.devices) ? (v.devices as S[]) : [];
+  const allowedDevices: S[] = [];
+  const seenDevs = new Set<S>();
+  for (const raw of rawDevs) {
+    const id = String(raw).trim();
+    if (!id) continue;
+    if (!DEV_ID_RE.test(id)) usageErr(`Invalid device id "${id}" in --devices.`);
+    if (!seenDevs.has(id)) {
+      seenDevs.add(id);
+      allowedDevices.push(id);
+    }
+  }
   const s = (x: unknown) => (typeof x === "string" ? x : undefined);
   return {
     via: (v.via as JoinViaMode | undefined) ?? "auto",
@@ -304,6 +324,7 @@ export async function parseJoinFlags(args: readonly S[], o: PJO = {}): Promise<P
     ...opt("token", o.cliToken ?? (env.THERMITE_JOIN_TOKEN?.trim() || undefined)),
     ...opt("name", s(v.name)),
     ...opt("wallMode", resolveWallMode(v.wall, env.THERMITE_RUNNER_WALL)),
+    ...opt("allowedDevices", allowedDevices.length ? allowedDevices : undefined),
   };
 }
 export async function runJoinCommand(
@@ -354,6 +375,7 @@ export async function runJoinCommand(
       skipService: p.skipService,
       ...opt("name", p.name),
       ...opt("wallMode", p.wallMode),
+      ...opt("allowedDevices", p.allowedDevices),
       fetchImpl: ctx.io.fetch,
     });
     const net = { controlUrl: config.controlUrl, natsUrl: config.natsUrl };
@@ -456,6 +478,33 @@ const runnerCmd: Fn = async (v, _p, ctx) => {
     if (handle) await handle.stop();
   }
 };
+const fmtBytes = (bytes?: number): S => {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return "-";
+  const gib = bytes / 1024 ** 3;
+  return gib >= 1
+    ? `${gib.toFixed(gib >= 10 ? 0 : 1)} GiB`
+    : `${Math.round(bytes / 1024 ** 2)} MiB`;
+};
+const detectDevicesCmd: Fn = async (_v, _p, ctx) => {
+  const hw = await (ctx.io.detectHostHardware ?? detectHostHardware)();
+  const header = formatKeyValue([
+    ["hostname", hw.hostname],
+    ["platform", `${hw.platform}/${hw.arch}`],
+    ["wallMode", hw.wallMode],
+    ["devices", hw.devices.length],
+  ]);
+  const rows = hw.devices.map((d) => ({
+    id: d.id,
+    kind: d.kind,
+    name: d.name,
+    memory: fmtBytes(d.memoryBytes),
+    capabilities: d.capabilities?.join(", ") ?? "-",
+  }));
+  const table = rows.length
+    ? `\n\nDevices:\n${formatTable(rows, ["id", "kind", "name", "memory", "capabilities"])}`
+    : "";
+  return { data: hw, text: `${header}${table}\n` };
+};
 const M_HDR = "machine token|--label <l>|Mint runner join token.";
 const R_FLG = "configDir workDir wall:container|host heartbeatMs:i";
 const joinCmdSpec = (isPair: boolean): ErgonomicCommand => ({
@@ -473,6 +522,7 @@ const ROWS: readonly DefRow[] = [
   ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
   ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
   [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],
+  ["detect-devices||Probe local host hardware devices.", "", 0, detectDevicesCmd],
   ["leave||Remove runner files / retire.", "configDir machineId retire:b", 0, leaveCmd],
   ["runner||Run compute runner daemon.", R_FLG, 0, runnerCmd],
 ];

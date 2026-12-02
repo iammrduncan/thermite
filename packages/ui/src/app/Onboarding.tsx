@@ -3,6 +3,7 @@ import type { ThermiteClient } from "@thermite/core/client";
 import { type FormEvent, useEffect, useState } from "react";
 import { Mark } from "../brand/index.ts";
 import * as Api from "./api.ts";
+import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
 import { ProviderPanel } from "./ProviderPanel.tsx";
 import { FieldInput, useAsync, useForm } from "./ui.tsx";
 
@@ -40,6 +41,15 @@ export function Onboarding({
     return { cat: c.providers, list: l.providers };
   }, `${step}:${auth.authenticated}`);
 
+  const compute = useAsync(async () => {
+    if (step !== 3 || !auth.authenticated) return null;
+    const [localHost, m] = await Promise.all([
+      Api.getLocalHost().catch(() => null),
+      client.call("machines.list", {}).catch(() => ({ machines: [] })),
+    ]);
+    return { localHost, machines: m.machines };
+  }, `${step}:${auth.authenticated}`);
+
   const run = (fn: () => Promise<void>) => {
     setBusy(true);
     setErr("");
@@ -63,6 +73,7 @@ export function Onboarding({
   };
 
   const provList = provs.data?.list ?? [];
+  const onlineMachines = compute.data?.machines.filter((m) => m.status === "online").length ?? 0;
   const skippedP = onboarding.skippedProvider ?? false;
   const title =
     step === 1
@@ -198,6 +209,13 @@ export function Onboarding({
           <p className="text-sm text-soft">
             Launch the built-in CPU matmul sample or bring your own campaign YAML.
           </p>
+          {compute.data?.localHost?.available ? (
+            <LocalRunnerCard localHost={compute.data.localHost} onRefresh={compute.reload} />
+          ) : onlineMachines > 0 ? (
+            <p className="text-xs text-quiet">
+              {onlineMachines} compute {onlineMachines === 1 ? "machine" : "machines"} online.
+            </p>
+          ) : null}
           {err && <M.FormError>{err}</M.FormError>}
           <M.Acts>
             <M.Act look="main" type="button" disabled={busy} onClick={onSample}>

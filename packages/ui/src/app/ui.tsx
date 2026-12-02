@@ -171,10 +171,12 @@ export function Row({ title, tag, chip, badges, meta, actions, extra }: RowProps
 
 export function RunList({
   runs,
+  blockedRunIds,
   emptyText,
   emptyAction,
 }: {
   runs: readonly Api.RunSummary[];
+  blockedRunIds?: ReadonlySet<string>;
   emptyText: string;
   emptyAction?: ReactNode;
 }) {
@@ -186,20 +188,35 @@ export function RunList({
     );
   return (
     <M.Things>
-      {runs.map((r) => (
-        <M.Thing
-          key={r.runId}
-          name={
-            <a href={`#/runs/${encodeURIComponent(r.runId)}`} className="hover:underline">
-              {r.runId}
-            </a>
-          }
-          sub={`${r.mode} · ${r.campaignId}`}
-          end={<M.Dot tone={r.live ? "good" : "none"} label={r.live ? "Live" : "Offline"} />}
-        >
-          <M.Chip tone={Api.runTone(r.status)}>{r.status}</M.Chip>
-        </M.Thing>
-      ))}
+      {runs.map((r) => {
+        const isBlocked = Boolean(blockedRunIds?.has(r.runId));
+        return (
+          <M.Thing
+            key={r.runId}
+            name={
+              <a href={`#/runs/${encodeURIComponent(r.runId)}`} className="hover:underline">
+                {r.runId}
+              </a>
+            }
+            sub={`${r.mode} · ${r.campaignId}`}
+            end={
+              isBlocked ? (
+                <M.Dot tone="needs" label="Blocked" />
+              ) : r.live && r.status === "running" ? (
+                <M.Dot tone="good" label="Live" />
+              ) : (
+                <M.Dot tone="none" label={r.status} />
+              )
+            }
+          >
+            {isBlocked ? (
+              <M.Chip tone="needs">blocked</M.Chip>
+            ) : (
+              <M.Chip tone={Api.runTone(r.status)}>{r.status}</M.Chip>
+            )}
+          </M.Thing>
+        );
+      })}
     </M.Things>
   );
 }

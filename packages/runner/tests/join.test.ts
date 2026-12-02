@@ -584,3 +584,99 @@ test("resolveRunnerWsFallbackUrl rewrites unroutable/internal WS URLs and joinMa
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("joinMachine is unconstrained by default (omits allowedDevices) and applies explicit allowedDevices constraints", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-join-devices-"));
+  const enrolledDeviceLists: Array<readonly string[]> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith("/v1/health")) {
+      return new Response(JSON.stringify({ ok: true, natsUrl: "nats://127.0.0.1:4222" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/machines/preflight")) {
+      return new Response(JSON.stringify({ valid: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/machines/enroll")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        devices?: Array<{ id: string }>;
+      };
+      enrolledDeviceLists.push((body.devices ?? []).map((d) => d.id));
+      return new Response(
+        JSON.stringify({
+          machineId: `m-dev-${enrolledDeviceLists.length}`,
+          natsUrl: "nats://127.0.0.1:4222",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const gpuCsv = [
+    "0, NVIDIA RTX 4090, 24564, 128, 1, 35, 550.54.14",
+    "1, NVIDIA A100, 81920, 256, 2, 36, 550.54.14",
+  ].join("\n");
+  const plugins = createBuiltinDevicePlugins({
+    cpu: { loadAvg: () => [0.1] },
+    cuda: {
+      execProbe: async (argv) =>
+        argv.join(" ").includes("--query-gpu=")
+          ? { ok: true, stdout: gpuCsv, stderr: "", exitCode: 0 }
+          : { ok: true, stdout: "", stderr: "", exitCode: 0 },
+    },
+    metal: { platform: "linux" },
+  });
+
+  try {
+    // 1. Default (unconstrained): all detected devices enrolled; allowedDevices omitted from runner.json
+    const unconstrained = await joinMachine({
+      controlUrl: "http://127.0.0.1:8800",
+      token: "thm_join_unconstrained_1",
+      configDir: join(dir, "unconstrained"),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: plugins,
+      fetchImpl: fakeFetch,
+      skipService: true,
+    });
+    assert.deepEqual(
+      unconstrained.devices.map((d) => d.id),
+      ["cpu-0", "cuda-0", "cuda-1"],
+    );
+    assert.deepEqual(enrolledDeviceLists[0], ["cpu-0", "cuda-0", "cuda-1"]);
+    const uncJson = JSON.parse(await readFile(unconstrained.configPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(Object.hasOwn(uncJson, "allowedDevices"), false);
+
+    // 2. Explicit allowedDevices: only listed devices enrolled and persisted into runner.json
+    const constrained = await joinMachine({
+      controlUrl: "http://127.0.0.1:8800",
+      token: "thm_join_constrained_1",
+      configDir: join(dir, "constrained"),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: plugins,
+      allowedDevices: ["cpu-0", "cuda-1"],
+      fetchImpl: fakeFetch,
+      skipService: true,
+    });
+    assert.deepEqual(
+      constrained.devices.map((d) => d.id),
+      ["cpu-0", "cuda-1"],
+    );
+    assert.deepEqual(enrolledDeviceLists[1], ["cpu-0", "cuda-1"]);
+    const conJson = JSON.parse(await readFile(constrained.configPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(conJson.allowedDevices, ["cpu-0", "cuda-1"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

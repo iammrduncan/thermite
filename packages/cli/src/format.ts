@@ -1,4 +1,4 @@
-import type { bootRunnerDaemon, joinMachine } from "@thermite/runner";
+import type { bootRunnerDaemon, detectHostHardware, joinMachine } from "@thermite/runner";
 
 type R<T> = Readonly<T>;
 type S = string;
@@ -19,9 +19,13 @@ type I2 = {
   execCommand?: ExecFn;
   joinMachine?: typeof joinMachine;
   bootRunnerDaemon?: typeof bootRunnerDaemon;
+  detectHostHardware?: typeof detectHostHardware;
 };
 export type CliIo = R<I1 & I2>;
-export type ResolvedCliIo = R<Required<Omit<CliIo, "signal">> & Pick<CliIo, "signal">>;
+export type ResolvedCliIo = R<
+  Required<Omit<CliIo, "signal" | "detectHostHardware">> &
+    Pick<CliIo, "signal" | "detectHostHardware">
+>;
 type C1 = { baseUrl: S; explicitUrl: boolean; token?: S; cliTokens: readonly S[]; envToken?: S };
 export type CliContext = R<C1 & { json: boolean; io: ResolvedCliIo }>;
 export class CliUsageError extends Error {

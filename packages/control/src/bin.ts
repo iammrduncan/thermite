@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 import { THERMITE_VERSION } from "@thermite/core";
-import { bootControlRuntime, type ControlRuntimeHandle, initNatsAuthConfig } from "./runtime.ts";
+import {
+  bootControlRuntime,
+  type ControlRuntimeHandle,
+  initNatsAuthConfig,
+  mintLocalJoinToken,
+} from "./runtime.ts";
 
 async function main(): Promise<void> {
   if (process.argv.includes("--init-nats-config")) {
@@ -8,6 +13,12 @@ async function main(): Promise<void> {
     process.stdout.write(
       `thermite-control v${THERMITE_VERSION} NATS auth config ready (usersConf=${res.usersConfigPath}, controlKey=${res.controlPubKey.slice(0, 12)}..., systemKey=${res.systemPubKey.slice(0, 12)}...)\n`,
     );
+    return;
+  }
+
+  if (process.argv.includes("--mint-local-join-token")) {
+    const res = await mintLocalJoinToken();
+    process.stdout.write(`${res.token}\n`);
     return;
   }
 

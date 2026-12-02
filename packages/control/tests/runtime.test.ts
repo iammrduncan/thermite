@@ -435,12 +435,18 @@ describe("Control production runtime (bootControlRuntime)", () => {
         auth,
       );
 
-      // 1. No provider configured -> opens actionable need + publishes live blocked status
+      // 1. No provider configured -> opens actionable need, pauses run, and publishes live blocked status
       const r1 = await rt.server.door.execute("runs.start", { campaignId: cmp.campaignId }, auth);
-      await waitFor(() =>
-        Object.values(rt.server.record.getState().needs).some(
-          (n) => n.runId === r1.runId && n.status === "open",
-        ),
+      await waitFor(
+        () =>
+          Object.values(rt.server.record.getState().needs).some(
+            (n) => n.runId === r1.runId && n.status === "open",
+          ) && rt.server.record.getState().runs[r1.runId]?.status === "paused",
+      );
+      assert.equal(
+        rt.server.record.getState().runs[r1.runId]?.status,
+        "paused",
+        "blocked run with no provider must transition immediately to paused",
       );
       const provNeed = Object.values(rt.server.record.getState().needs).find(
         (n) => n.runId === r1.runId,
@@ -455,7 +461,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         ),
       );
 
-      // 2. Provider connected, but no online wall-verified machine yet -> opens actionable need
+      // 2. Provider connected, but no online wall-verified machine yet -> opens actionable need & pauses run
       assert.ok(rt.server.providerStore);
       await rt.server.providerStore.connectProvider({
         kind: "ollama",
@@ -463,10 +469,16 @@ describe("Control production runtime (bootControlRuntime)", () => {
         baseUrl: "http://127.0.0.1:11434/v1",
       });
       const r2 = await rt.server.door.execute("runs.start", { campaignId: cmp.campaignId }, auth);
-      await waitFor(() =>
-        Object.values(rt.server.record.getState().needs).some(
-          (n) => n.runId === r2.runId && n.status === "open",
-        ),
+      await waitFor(
+        () =>
+          Object.values(rt.server.record.getState().needs).some(
+            (n) => n.runId === r2.runId && n.status === "open",
+          ) && rt.server.record.getState().runs[r2.runId]?.status === "paused",
+      );
+      assert.equal(
+        rt.server.record.getState().runs[r2.runId]?.status,
+        "paused",
+        "blocked run with no wall-verified machine must transition immediately to paused",
       );
       const machNeed = Object.values(rt.server.record.getState().needs).find(
         (n) => n.runId === r2.runId,
@@ -480,6 +492,59 @@ describe("Control production runtime (bootControlRuntime)", () => {
             (m.data as { reason?: string })?.reason === "no_machine",
         ),
       );
+
+      // Dismissing a blocking need does NOT auto-resume the paused run
+      await rt.server.door.execute(
+        "needs.resolve",
+        { needId: provNeed.needId, resolution: "dismiss" },
+        auth,
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(rt.server.record.getState().runs[r1.runId]?.status, "paused");
+
+      // 3. Enroll & wall-verify a CPU runner, then resolve r2's Need with "approve" -> transitions back to "running" and dispatches work!
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "resume-cpu-node", ttlSeconds: 300 },
+        auth,
+      );
+      const { machineId } = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          publicKey: createUser().getPublicKey(),
+          name: "resume-cpu-node",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "Local CPU", capabilities: ["cpu"] }],
+        },
+        auth,
+      );
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId,
+        passed: true,
+        proofDigest: createHash("sha256").update("verified-resume").digest("hex"),
+      });
+
+      const runnerPort = bus.createRunnerPort(machineId);
+      try {
+        await rt.server.door.execute(
+          "needs.resolve",
+          { needId: machNeed.needId, resolution: "approve" },
+          auth,
+        );
+        await waitFor(() => rt.server.record.getState().runs[r2.runId]?.status === "running");
+        assert.equal(rt.server.record.getState().runs[r2.runId]?.status, "running");
+
+        const dispatched = await runnerPort.pullJob(3_000);
+        assert.ok(dispatched, "resumed run must dispatch jobs to the newly enrolled machine");
+        assert.equal(dispatched.job.runId, r2.runId);
+        await rt.server.door.execute("runs.pause", { runId: r2.runId, reason: "test_done" }, auth);
+        await dispatched.ack();
+      } finally {
+        await runnerPort.close();
+      }
     } finally {
       await rt.close();
       await bus.close();

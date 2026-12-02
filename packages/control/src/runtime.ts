@@ -35,6 +35,7 @@ import {
 } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
 import { createLibfxHarnessPlugin, createPgHarnessPersistence } from "@thermite/harness-libfx";
+import { createJoinToken } from "./auth/index.ts";
 import {
   type ControlBus,
   createNatsControlBus,
@@ -97,6 +98,7 @@ export type ControlRuntimeOptions = Readonly<{
   natsUsersConfigPath?: string;
   omitJetstream?: boolean;
   dataDir?: string;
+  controlRequestsDir?: string;
   secretKeyPath?: string;
   host?: string;
   port?: number;
@@ -148,6 +150,22 @@ export type InitNatsAuthResult = Readonly<{
   controlPubKey: string;
   systemPubKey: string;
   usersConfigPath: string;
+}>;
+
+export type MintLocalJoinTokenOptions = Readonly<{
+  databaseUrl?: string;
+  sql?: PluginSql;
+  label?: string;
+  ttlSeconds?: number;
+  actorId?: string;
+  nowMs?: number;
+}>;
+
+export type MintLocalJoinTokenResult = Readonly<{
+  tokenId: string;
+  token: string;
+  label: string;
+  expiresAt: string;
 }>;
 
 type PendingJob = {
@@ -473,6 +491,34 @@ export async function initNatsAuthConfig(
   };
 }
 
+export async function mintLocalJoinToken(
+  opts: MintLocalJoinTokenOptions = {},
+): Promise<MintLocalJoinTokenResult> {
+  const dbUrl = opts.sql
+    ? undefined
+    : (opts.databaseUrl ?? process.env.THERMITE_DATABASE_URL?.trim());
+  if (!opts.sql && !dbUrl) {
+    throw new ThermiteError("VALIDATION_ERROR", "THERMITE_DATABASE_URL is required.");
+  }
+  let ownedSql: CloseablePluginSql | null = null;
+  let sql: PluginSql;
+  if (opts.sql) {
+    sql = opts.sql;
+  } else {
+    ownedSql = createPgSql(dbUrl ?? "", { max: 2 });
+    sql = ownedSql;
+  }
+  try {
+    await migrateControlDb(sql);
+    const label = opts.label?.trim() || "local-host";
+    const ttlSeconds = opts.ttlSeconds ?? 300;
+    const actorId = opts.actorId?.trim() || "local-setup";
+    return await createJoinToken(sql, label, ttlSeconds, opts.nowMs ?? Date.now(), actorId);
+  } finally {
+    if (ownedSql) await ownedSql.end().catch(() => {});
+  }
+}
+
 export async function bootControlRuntime(
   opts: ControlRuntimeOptions = {},
 ): Promise<ControlRuntimeHandle> {
@@ -688,6 +734,21 @@ export async function bootControlRuntime(
         summary,
       });
     };
+    const blockRun = async (runId: string, summary: string, tag: string, reason: string) => {
+      const rec = recordRef;
+      if (!rec || closed) return;
+      await openNeed(runId, summary, tag);
+      if (closed) return;
+      if (rec.getState().runs[runId]?.status === "running") {
+        await rec.dispatch({
+          type: "run.status_changed",
+          runId,
+          status: "paused",
+          reason,
+          actor: CONTROL_ACTOR,
+        });
+      }
+    };
 
     const probeMachineWall = (machineId: string) => {
       if (closed || probedMachines.has(machineId)) return;
@@ -884,14 +945,14 @@ export async function bootControlRuntime(
       if (!campaign) {
         const summary = `Campaign "${initialRun.campaignId}" not found.`;
         publishLive(runId, { type: "control.blocked", reason: "missing_campaign", summary });
-        await openNeed(runId, summary, "campaign");
+        await blockRun(runId, summary, "campaign", "missing_campaign");
         return;
       }
       const parsed = parseCampaignYaml(String(campaign.yaml ?? ""));
       if (!parsed.valid || !parsed.manifest) {
         const summary = `Invalid thermite.yaml: ${parsed.errors.join("; ")}`;
         publishLive(runId, { type: "control.blocked", reason: "invalid_yaml", summary });
-        await openNeed(runId, summary, "yaml");
+        await blockRun(runId, summary, "yaml", "invalid_yaml");
         return;
       }
       const manifest = parsed.manifest;
@@ -901,7 +962,7 @@ export async function bootControlRuntime(
         const summary =
           "No enabled model provider configured. Connect a provider in Setup, then resume this run.";
         publishLive(runId, { type: "control.blocked", reason: "no_provider", summary });
-        await openNeed(runId, summary, "provider");
+        await blockRun(runId, summary, "provider", "no_provider");
         return;
       }
       await providerStore.resolveCredentials(provider.id);
@@ -1005,14 +1066,14 @@ export async function bootControlRuntime(
           device: manifest.device,
           summary,
         });
-        await openNeed(runId, summary, "machine");
+        await blockRun(runId, summary, "machine", "no_machine");
         return;
       }
       const repo = await resolveRepo(campaign, manifest);
       if (!repo) {
         const summary = `No repository configured or mirrored for campaign "${manifest.name}".`;
         publishLive(runId, { type: "control.blocked", reason: "no_repo", summary });
-        await openNeed(runId, summary, "repo");
+        await blockRun(runId, summary, "repo", "no_repo");
         return;
       }
 
@@ -1152,7 +1213,7 @@ export async function bootControlRuntime(
           if (!curMachine) {
             const summary = `Runner matching "${manifest.device}" went offline or became ineligible.`;
             publishLive(runId, { type: "control.blocked", reason: "no_machine", summary });
-            await openNeed(runId, summary, "machine");
+            await blockRun(runId, summary, "machine", "no_machine");
             break;
           }
           const matching = curMachine.devices
@@ -1237,9 +1298,10 @@ export async function bootControlRuntime(
             const message = errMsg(err);
             publishLive(runId, { type: "control.trial_error", attemptId, message });
             if (errStreak >= 3) {
-              await openNeed(
+              await blockRun(
                 runId,
                 `Trial loop paused after ${errStreak} errors: ${message}`,
+                "trial_err",
                 "trial_err",
               );
               break;
@@ -1263,11 +1325,19 @@ export async function bootControlRuntime(
       const ac = new AbortController();
       const entry: ActiveRun = { ac, done: Promise.resolve() };
       const done = runCoordinator(runId, ac.signal)
-        .catch((err) => {
+        .catch(async (err) => {
           if (!ac.signal.aborted && !closed) {
             const message = errMsg(err);
             log(`run ${runId} coordinator error: ${message}`);
             publishLive(runId, { type: "control.error", message });
+            await blockRun(
+              runId,
+              `Run failed unexpectedly: ${message}`,
+              "error",
+              "coordinator_error",
+            ).catch((blockErr) => {
+              log(`run ${runId} failed to pause after error: ${errMsg(blockErr)}`);
+            });
           }
         })
         .finally(() => {
@@ -1288,6 +1358,7 @@ export async function bootControlRuntime(
       activeRuns.get(runId)?.ac.abort(reason);
     };
 
+    const pendingResumes = new Set<Promise<unknown>>();
     const onEffect = async (ef: Effect) => {
       if (ef.kind !== "persist_pg") return;
       for (const { event: ev } of ef.events) {
@@ -1295,8 +1366,42 @@ export async function bootControlRuntime(
         else if (ev.type === "run.status_changed") {
           if (ev.status === "running") startRunLoop(ev.runId);
           else stopRunLoop(ev.runId, ev.status);
-        } else if (ev.type === "need.resolved" && ev.runId) {
-          if (recordRef?.getState().runs[ev.runId]?.status === "running") startRunLoop(ev.runId);
+        } else if (ev.type === "need.resolved") {
+          const rec = recordRef;
+          const runId = ev.runId ?? rec?.getState().needs[ev.needId]?.runId;
+          if (!rec || !runId) continue;
+          const st = rec.getState();
+          const run = st.runs[runId];
+          if (run?.status === "running") {
+            startRunLoop(runId);
+          } else if (
+            run?.status === "paused" &&
+            (ev.resolution === "approve" || ev.resolution === "resume") &&
+            !closed
+          ) {
+            const hasRemainingOpen = Object.values(st.needs).some(
+              (n) => n.runId === runId && n.status === "open",
+            );
+            if (!hasRemainingOpen) {
+              const p = rec
+                .dispatch({
+                  type: "run.status_changed",
+                  runId,
+                  status: "running",
+                  reason: "need_resolved",
+                  actor: CONTROL_ACTOR,
+                })
+                .catch((err) => {
+                  if (!closed) {
+                    log(`run ${runId} resume error after need.resolved: ${errMsg(err)}`);
+                  }
+                })
+                .finally(() => {
+                  pendingResumes.delete(p);
+                });
+              pendingResumes.add(p);
+            }
+          }
         } else if (ev.type === "machine.status_changed") {
           await realPluginHost?.emitEvent(ev).catch((err) => {
             log(`plugin event error (${ev.type}): ${errMsg(err)}`);
@@ -1350,6 +1455,8 @@ export async function bootControlRuntime(
       natsWsUpstreamUrl,
       busCaPem,
       reposDir,
+      dataDir,
+      controlRequestsDir: opts.controlRequestsDir,
       noAuthLoopback,
       portalDistDir: opts.portalDistDir,
       natsUsersConfig: {
@@ -1576,6 +1683,8 @@ export async function bootControlRuntime(
           }
           await Promise.allSettled([...activeRuns.values()].map((a) => a.done));
           activeRuns.clear();
+          await Promise.allSettled([...pendingResumes]);
+          pendingResumes.clear();
           await unloadAllPlugins();
           await server?.close();
           if (ownedBus) await ownedBus.close().catch(() => {});

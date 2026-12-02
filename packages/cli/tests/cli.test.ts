@@ -97,6 +97,7 @@ test("CLI help, version, validation errors (exit 2), and secret redaction", asyn
   assert.ok(rootHelp.stdout.includes("API resource groups"));
   assert.ok(rootHelp.stdout.includes("init"));
   assert.ok(rootHelp.stdout.includes("machine token"));
+  assert.ok(rootHelp.stdout.includes("detect-devices"));
   assert.ok(rootHelp.stdout.includes("runner"));
   assert.ok(rootHelp.stdout.includes("campaigns"));
   assert.ok(rootHelp.stdout.includes("kb"));
@@ -118,6 +119,7 @@ test("CLI help, version, validation errors (exit 2), and secret redaction", asyn
   const joinHelp = await invokeCli(["join", "--help"]);
   assert.equal(joinHelp.code, 0);
   assert.ok(joinHelp.stdout.includes("--wall") && joinHelp.stdout.includes("container|host"));
+  assert.ok(joinHelp.stdout.includes("--devices"));
 
   const runnerHelp = await invokeCli(["runner", "--help"]);
   assert.equal(runnerHelp.code, 0);
@@ -728,6 +730,55 @@ test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean
     );
     assert.equal(jFlagHost.code, 0, jFlagHost.stderr);
     assert.equal(joinCalls.at(-1)?.wallMode, "host");
+    assert.equal(Object.hasOwn(joinCalls.at(-1) ?? {}, "allowedDevices"), false);
+
+    // 8b. thermite join --devices forwarding (unconstrained when omitted/empty, constrained when provided, exit 2 on invalid id).
+    const jDevices = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_join_devs_1",
+        "--devices",
+        "cpu-0,cuda-1",
+        "--skip-service",
+        "--json",
+      ],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(jDevices.code, 0, jDevices.stderr);
+    assert.deepEqual(joinCalls.at(-1)?.allowedDevices, ["cpu-0", "cuda-1"]);
+
+    const jDevicesEmpty = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_join_devs_empty",
+        "--devices",
+        "",
+        "--skip-service",
+        "--json",
+      ],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(jDevicesEmpty.code, 0, jDevicesEmpty.stderr);
+    assert.equal(Object.hasOwn(joinCalls.at(-1) ?? {}, "allowedDevices"), false);
+
+    const jDevicesBad = await invokeCli(
+      [
+        "join",
+        "http://127.0.0.1:8800",
+        "--token",
+        "thm_join_devs_bad",
+        "--devices",
+        "cpu-0;rm -rf /",
+        "--skip-service",
+      ],
+      { cwd: dir, env: {}, joinMachine: mockJoin },
+    );
+    assert.equal(jDevicesBad.code, 2);
+    assert.match(jDevicesBad.stderr, /Invalid device id/i);
 
     // 9. thermite join falls back to THERMITE_JOIN_TOKEN env when --token is omitted,
     //    CLI --token overrides env, blank env fails usage, and errors redact THERMITE_JOIN_TOKEN.
@@ -1187,4 +1238,57 @@ test("CLI real-server E2E workflow: init -> run -> status -> pause/resume -> tok
     await sql.end();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("CLI detect-devices prints pure JSON with --json and concise ASCII summary without --json", async () => {
+  const realJson = await invokeCli(["detect-devices", "--json"]);
+  assert.equal(realJson.code, 0, realJson.stderr);
+  const hw = realJson.json as {
+    hostname: string;
+    platform: string;
+    arch: string;
+    detectedAt: string;
+    wallMode: string;
+    devices: Array<{ id: string; kind: string; name: string }>;
+  };
+  assert.ok(hw && typeof hw.hostname === "string" && hw.hostname.length > 0);
+  assert.equal(hw.platform, process.platform);
+  assert.equal(hw.arch, process.arch);
+  assert.equal(hw.wallMode, "host");
+  assert.ok(!Number.isNaN(Date.parse(hw.detectedAt)));
+  assert.ok(hw.devices.some((d) => d.id === "cpu-0" && d.kind === "cpu"));
+
+  const mockedText = await invokeCli(["detect-devices"], {
+    detectHostHardware: async () => ({
+      hostname: "lab-gpu-box",
+      platform: "linux",
+      arch: "x64",
+      detectedAt: "2026-12-02T00:00:00.000Z",
+      wallMode: "host",
+      devices: [
+        {
+          id: "cpu-0",
+          kind: "cpu",
+          name: "EPYC 9654 (16 cores)",
+          memoryBytes: 64 * 1024 ** 3,
+          capabilities: ["cpu", "x64"],
+        },
+        {
+          id: "cuda-0",
+          kind: "cuda",
+          name: "NVIDIA RTX 4090",
+          memoryBytes: 24 * 1024 ** 3,
+          capabilities: ["cuda", "gpu"],
+        },
+      ],
+    }),
+  });
+  assert.equal(mockedText.code, 0, mockedText.stderr);
+  assert.equal(ANSI_RE.test(mockedText.stdout), false);
+  assert.ok(mockedText.stdout.includes("lab-gpu-box"));
+  assert.ok(mockedText.stdout.includes("host"));
+  assert.ok(mockedText.stdout.includes("cpu-0"));
+  assert.ok(mockedText.stdout.includes("cuda-0"));
+  assert.ok(mockedText.stdout.includes("NVIDIA RTX 4090"));
+  assert.ok(mockedText.stdout.includes("64 GiB"));
 });

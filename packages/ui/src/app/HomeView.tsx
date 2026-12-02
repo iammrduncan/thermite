@@ -52,7 +52,11 @@ export function HomeView({
         ...(!d.runs.length ? [["Start your first campaign", "#/campaigns"] as const] : []),
       ]
     : [];
-  const active = d?.runs.filter((r) => r.status === "running").length ?? 0;
+  const blockedRunIds = new Set(
+    d?.needs.map((n) => n.runId).filter((id): id is string => Boolean(id)) ?? [],
+  );
+  const active =
+    d?.runs.filter((r) => r.status === "running" && !blockedRunIds.has(r.runId)).length ?? 0;
   const open = d?.needs.length ?? 0;
   const tone = open ? "needs" : active ? "working" : "good";
   const chip = open ? "Needs you" : active ? "At work" : "Ready";
@@ -126,9 +130,10 @@ export function HomeView({
               </div>
             )}
           </M.Section>
-          <M.Section title="Active runs" count={d.runs.length}>
+          <M.Section title="Runs" count={d.runs.length}>
             <RunList
               runs={d.runs}
+              blockedRunIds={blockedRunIds}
               emptyText="No runs yet. Create a campaign or launch the matmul-cpu sample."
             />
           </M.Section>

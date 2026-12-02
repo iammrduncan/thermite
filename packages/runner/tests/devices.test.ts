@@ -9,7 +9,9 @@ import {
   createCpuDevicePlugin,
   createCudaDevicePlugin,
   createMetalDevicePlugin,
+  detectHostHardware,
   type ExecProbe,
+  filterDevicePlugins,
   parseLastLineMetrics,
   probeAllDevices,
 } from "../src/devices/index.ts";
@@ -261,4 +263,76 @@ test("createBuiltinDevicePlugins aggregates probes and telemetry cleanly across 
   const telemetry = await collectDeviceTelemetry(plugins);
   assert.equal(telemetry.length, 1);
   assert.equal(telemetry[0]?.id, "cpu-0");
+});
+
+test("filterDevicePlugins is unconstrained by default and enforces explicit allowedDeviceIds constraints", async () => {
+  const gpuCsv = [
+    "0, NVIDIA GeForce RTX 4090, 24564, 512, 4, 38, 550.54.14",
+    "1, NVIDIA A100-SXM4-80GB, 81920, 1024, 5, 40, 550.54.14",
+  ].join("\n");
+  const cudaProbe: ExecProbe = async (argv) => {
+    const joined = argv.join(" ");
+    if (joined.includes("--query-gpu=")) {
+      return { ok: true, stdout: gpuCsv, stderr: "", exitCode: 0 };
+    }
+    if (joined.includes("--query-compute-apps=")) {
+      return { ok: true, stdout: "", stderr: "", exitCode: 0 };
+    }
+    return { ok: false, stdout: "", stderr: "unexpected", exitCode: 1 };
+  };
+
+  const base = createBuiltinDevicePlugins({
+    cpu: { loadAvg: () => [0.1] },
+    cuda: { execProbe: cudaProbe },
+    metal: { platform: "linux" },
+  });
+
+  // Unconstrained by default when undefined or empty
+  assert.equal(filterDevicePlugins(base), base);
+  assert.equal(filterDevicePlugins(base, []), base);
+  assert.deepEqual(
+    (await probeAllDevices(filterDevicePlugins(base))).map((d) => d.id),
+    ["cpu-0", "cuda-0", "cuda-1"],
+  );
+
+  // Constrained to cuda-1 only
+  const constrained = filterDevicePlugins(base, ["cuda-1"]);
+  assert.deepEqual(
+    (await probeAllDevices(constrained)).map((d) => d.id),
+    ["cuda-1"],
+  );
+  assert.deepEqual(
+    (await collectDeviceTelemetry(constrained)).map((t) => t.id),
+    ["cuda-1"],
+  );
+
+  const [cpuPlugin, cudaPlugin] = constrained;
+  assert.ok(cpuPlugin && cudaPlugin);
+  await assert.rejects(() => cpuPlugin.allocate(["cpu-0"], "job-1"), /not allowed/i);
+  await assert.rejects(() => cpuPlugin.allocate([], "job-2"), /no allowed devices/i);
+  await assert.rejects(() => cudaPlugin.allocate(["cuda-0"], "job-3"), /not allowed/i);
+
+  const allocDirect = await cudaPlugin.allocate(["cuda-1"], "job-4");
+  assert.deepEqual(allocDirect.deviceIds, ["cuda-1"]);
+  assert.equal(allocDirect.env.CUDA_VISIBLE_DEVICES, "1");
+  await allocDirect.release();
+
+  // Empty allocate([]) narrows to the plugin's allowed probed IDs
+  const allocEmpty = await cudaPlugin.allocate([], "job-5");
+  assert.deepEqual(allocEmpty.deviceIds, ["cuda-1"]);
+  assert.equal(allocEmpty.env.CUDA_VISIBLE_DEVICES, "1");
+  await allocEmpty.release();
+});
+
+test("detectHostHardware reports hostname, platform, arch, wallMode, timestamp, and probed devices", async () => {
+  const hw = await detectHostHardware();
+  assert.equal(hw.hostname, os.hostname());
+  assert.equal(hw.platform, process.platform);
+  assert.equal(hw.arch, process.arch);
+  assert.equal(hw.wallMode, "host");
+  assert.ok(!Number.isNaN(Date.parse(hw.detectedAt)), "detectedAt must be an ISO timestamp");
+  assert.ok(
+    hw.devices.some((d) => d.id === "cpu-0" && d.kind === "cpu"),
+    "real host detection must include cpu-0",
+  );
 });

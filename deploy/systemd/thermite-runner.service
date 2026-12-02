@@ -3,6 +3,7 @@ Description=Thermite Hardware Runner
 Documentation=https://usethermite.com
 After=network-online.target thermite.service
 Wants=network-online.target
+ConditionPathExists=/var/lib/thermite/runner/runner.json
 
 [Service]
 Type=simple

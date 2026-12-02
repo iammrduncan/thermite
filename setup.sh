@@ -798,6 +798,47 @@ install_app_bundle() {
   chmod -R a+rX "$app_dir"
 }
 
+probe_local_host_devices() {
+  local data_dir="${THERMITE_DATA}/data"
+  local dest="${data_dir}/local-host.json"
+  [[ ! -L "$data_dir" ]] || die "Refusing symlinked path: ${data_dir}"
+  [[ ! -L "$dest" ]] || die "Refusing symlinked path: ${dest}"
+  mkdir -p -- "$data_dir"
+
+  local hw_json=""
+  if ! hw_json="$("$THERMITE_BIN_LINK" detect-devices --json 2>/dev/null)" || [[ -z "$hw_json" || "$hw_json" != \{* ]]; then
+    log_warn "could not probe local host devices (continuing without ${dest})"
+    return 0
+  fi
+
+  local tmp
+  tmp="$(umask 022 && mktemp "${data_dir}/.local-host.json.XXXXXX")"
+  printf '%s\n' "$hw_json" > "$tmp"
+  chmod 0644 "$tmp"
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
+    chown thermite:thermite "$tmp"
+  fi
+  mv -f -- "$tmp" "$dest"
+
+  local summary=""
+  if command -v node >/dev/null 2>&1; then
+    summary="$(node -e '
+      const fs = require("node:fs");
+      try {
+        const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const devs = Array.isArray(d.devices) ? d.devices : [];
+        const parts = devs.map((x) => `${x.id} (${x.kind}: ${x.name})`);
+        process.stdout.write(parts.length ? parts.join(", ") : "none");
+      } catch {}
+    ' "$dest" 2>/dev/null || true)"
+  fi
+  if [[ -n "$summary" ]]; then
+    log_ok "detected local host devices: ${summary}"
+  else
+    log_ok "detected local host devices (saved to ${dest})"
+  fi
+}
+
 read_env_file_value() {
   local env_file="$1"
   local key="$2"
@@ -988,6 +1029,9 @@ EOF
   install_asset "deploy/thermite" "${THERMITE_HOME}/thermite" 0755
   ln -sfn "${THERMITE_HOME}/thermite" "$THERMITE_BIN_LINK"
   install_app_bundle
+  if [[ "$NO_RUNNER" -eq 0 ]]; then
+    probe_local_host_devices
+  fi
 
   # Generate /opt/thermite/.env with strong PG password and preserved operator overrides.
   write_stack_env_file "$t_uid" "$t_gid"
@@ -1066,19 +1110,41 @@ start_and_verify() {
   done
 
   if [[ "$NO_RUNNER" -eq 0 ]]; then
+    # Always enable thermite-runner.service (safe before runner.json exists because of ConditionPathExists,
+    # and allows thermite-control.service to restart it under ProtectSystem=strict without calling enable).
+    systemctl enable thermite-runner.service >/dev/null 2>&1 || true
     if [[ -f "${THERMITE_DATA}/runner/runner.json" ]]; then
-      systemctl enable --now thermite-runner.service
-      log_ok "local host runner enabled (thermite-runner.service)"
-    elif [[ -n "${THERMITE_LOCAL_JOIN_TOKEN:-}" ]]; then
-      "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" \
-        --token "$THERMITE_LOCAL_JOIN_TOKEN" \
-        --config-dir "${THERMITE_DATA}/runner" \
-        --skip-service
-      chown -R thermite:thermite "${THERMITE_DATA}/runner"
-      systemctl enable --now thermite-runner.service
-      log_ok "local host runner enrolled and started (thermite-runner.service)"
+      if systemctl restart thermite-runner.service; then
+        log_ok "local host runner started (thermite-runner.service)"
+      else
+        log_warn "failed to restart thermite-runner.service (check 'journalctl -u thermite-runner.service')"
+      fi
     else
-      log_ok "thermite-runner.service installed (enroll after owner signup via Compute > Add machine)"
+      local local_token="${THERMITE_LOCAL_JOIN_TOKEN:-}"
+      if [[ -z "$local_token" ]]; then
+        local_token="$("$THERMITE_BIN_LINK" mint-local-token 2>/dev/null || true)"
+      fi
+      local local_wall="${THERMITE_LOCAL_WALL:-host}"
+      if [[ "$local_token" =~ ^thm_join_[A-Za-z0-9_-]{8,128}$ ]]; then
+        if "$THERMITE_BIN_LINK" join "http://127.0.0.1:${PORT}" \
+          --token "$local_token" \
+          --config-dir "${THERMITE_DATA}/runner" \
+          --wall "$local_wall" \
+          --skip-service; then
+          if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
+            chown -R thermite:thermite "${THERMITE_DATA}/runner"
+          fi
+          if systemctl enable --now thermite-runner.service; then
+            log_ok "local host runner enrolled and started (thermite-runner.service; all detected devices available)"
+          else
+            log_warn "local host runner enrolled, but thermite-runner.service failed to start (you can retry from Setup or Compute)"
+          fi
+        else
+          log_warn "local host runner auto-enrollment failed; you can attach this machine from Setup or Compute"
+        fi
+      else
+        log_warn "could not mint local runner join token; you can attach this machine from Setup or Compute"
+      fi
     fi
   fi
 }

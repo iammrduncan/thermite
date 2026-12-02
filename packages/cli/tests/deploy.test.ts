@@ -284,6 +284,11 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   }
 
   const runnerSvc = await readFile(repoFile("deploy/systemd/thermite-runner.service"), "utf8");
+  assert.match(
+    runnerSvc,
+    /\[Unit\][\s\S]*^ConditionPathExists=\/var\/lib\/thermite\/runner\/runner\.json$/m,
+    "thermite-runner.service must gate startup on ConditionPathExists=/var/lib/thermite/runner/runner.json under [Unit]",
+  );
   assert.ok(
     runnerSvc.includes(
       'Environment="PATH=/opt/thermite/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
@@ -2481,6 +2486,438 @@ test("setup.sh write_stack_env_file sets explicit THERMITE_PUBLIC_URL, preserves
     assert.notEqual(symlinkRes.status, 0);
     assert.match(symlinkRes.stderr, /symlink/i);
     assert.equal(await readFile(secretTarget, "utf8"), "original-secret\n");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deploy/thermite mint-local-token and apply enroll-local-runner (unconstrained, constrained, and injection rejections)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-enroll-apply-test-"));
+  const homeDir = join(dir, "thermite-home");
+  const dataDir = join(dir, "thermite-data");
+  const etcDir = join(dir, "thermite-etc");
+  const fakeBinDir = join(dir, "fake-bin");
+  const cliLog = join(dir, "cli.log");
+  const sysctlLog = join(dir, "systemctl.log");
+  const composeLog = join(dir, "compose.log");
+
+  await mkdir(homeDir, { recursive: true });
+  await mkdir(join(dataDir, "control", "requests"), { recursive: true });
+  await mkdir(join(dataDir, "control", "receipts"), { recursive: true });
+  await mkdir(join(dataDir, "data"), { recursive: true });
+  await mkdir(etcDir, { recursive: true });
+  await mkdir(fakeBinDir, { recursive: true });
+
+  await writeFile(join(homeDir, "compose.yaml"), "name: thermite\nservices: {}\n", "utf8");
+  await writeFile(
+    join(homeDir, ".env"),
+    "THERMITE_IMAGE=ghcr.io/iammrduncan/thermite:v1.0.0\nTHERMITE_PORT=8891\n",
+    "utf8",
+  );
+
+  // Fake CLI entry invoked via `deploy/thermite` passthrough for `join` and `detect-devices`.
+  const fakeCliEntry = join(dir, "fake-cli.ts");
+  await writeFile(
+    fakeCliEntry,
+    `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(cliLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "detect-devices") {
+  process.stdout.write(JSON.stringify({
+    hostname: "test-host",
+    platform: "linux",
+    arch: "x64",
+    detectedAt: "2026-12-02T00:00:00.000Z",
+    wallMode: "host",
+    devices: [
+      { id: "cpu-0", kind: "cpu", name: "Test CPU (8 cores)", memoryBytes: 17179869184, capabilities: ["cpu", "x64"] },
+      { id: "cuda-0", kind: "cuda", name: "Test GPU", memoryBytes: 25769803776, capabilities: ["cuda", "gpu"] }
+    ]
+  }) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "join") {
+  const cfgIdx = args.indexOf("--config-dir");
+  if (cfgIdx >= 0 && args[cfgIdx + 1]) {
+    mkdirSync(args[cfgIdx + 1], { recursive: true });
+    writeFileSync(join(args[cfgIdx + 1], "runner.json"), JSON.stringify({ machineId: "m_local_1" }) + "\\n");
+  }
+  process.exit(0);
+}
+process.exit(1);
+`,
+    "utf8",
+  );
+
+  const fakeSystemctl = join(fakeBinDir, "systemctl");
+  await writeFile(
+    fakeSystemctl,
+    `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${sysctlLog}"
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeSystemctl, 0o755);
+
+  const fakeCompose = join(fakeBinDir, "docker");
+  await writeFile(
+    fakeCompose,
+    `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${composeLog}"
+if [[ "$*" == *"--mint-local-join-token"* ]]; then
+  printf '%s\\n' "\${FAKE_MINTED_TOKEN:-thm_join_minted_valid_123456}"
+  exit 0
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeCompose, 0o755);
+
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+    THERMITE_HOME: homeDir,
+    THERMITE_DATA: dataDir,
+    THERMITE_ETC: etcDir,
+    THERMITE_CLI_ENTRY: fakeCliEntry,
+    THERMITE_COMPOSE_BIN: fakeCompose,
+  };
+
+  const runThermite = (args: readonly string[], extraEnv?: NodeJS.ProcessEnv) =>
+    runCmd(repoFile("deploy/thermite"), args, { env: { ...baseEnv, ...extraEnv } });
+
+  try {
+    // 1. mint-local-token outputs valid token and rejects malformed output.
+    const mintOk = await runThermite(["mint-local-token"]);
+    assert.equal(mintOk.status, 0, mintOk.stderr);
+    assert.equal(mintOk.stdout.trim(), "thm_join_minted_valid_123456");
+    const composeCalled = await readFile(composeLog, "utf8");
+    assert.ok(composeCalled.includes("exec -T control"));
+    assert.ok(composeCalled.includes("packages/control/src/bin.ts --mint-local-join-token"));
+
+    const mintBad = await runThermite(["mint-local-token"], {
+      FAKE_MINTED_TOKEN: "not_a_valid_token;id",
+    });
+    assert.notEqual(mintBad.status, 0);
+
+    const reqDir = join(dataDir, "control", "requests");
+    const rcptDir = join(dataDir, "control", "receipts");
+
+    // 2. Valid unconstrained enroll-local-runner (devices omitted): omits --devices, writes local-host.json + constraints, restarts runner without enable.
+    const secretTok1 = "thm_join_unconstrained_tok_12345";
+    await writeFile(
+      join(reqDir, "01-unconstrained.json"),
+      JSON.stringify({ action: "enroll-local-runner", token: secretTok1 }),
+      "utf8",
+    );
+    const res1 = await runThermite(["apply"]);
+    assert.equal(res1.status, 0, res1.stderr);
+
+    const cliLines1 = (await readFile(cliLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    assert.deepEqual(cliLines1[0], [
+      "join",
+      "http://127.0.0.1:8891",
+      "--token",
+      secretTok1,
+      "--config-dir",
+      join(dataDir, "runner"),
+      "--wall",
+      "host",
+      "--skip-service",
+    ]);
+    assert.deepEqual(cliLines1[1], ["detect-devices", "--json"]);
+
+    const sysctlLines1 = (await readFile(sysctlLog, "utf8")).trim().split("\n");
+    assert.deepEqual(sysctlLines1, ["restart thermite-runner.service"]);
+    assert.equal(
+      sysctlLines1.some((l) => l.includes("enable")),
+      false,
+      "apply must NEVER run systemctl enable under ProtectSystem=strict",
+    );
+
+    const rcpt1Raw = await readFile(join(rcptDir, "01-unconstrained.receipt.json"), "utf8");
+    assert.equal(rcpt1Raw.includes(secretTok1), false, "receipt must never leak join token");
+    assert.equal((JSON.parse(rcpt1Raw) as { status: string }).status, "ok");
+
+    const localHost1 = JSON.parse(
+      await readFile(join(dataDir, "data", "local-host.json"), "utf8"),
+    ) as Record<string, unknown>;
+    assert.equal(localHost1.hostname, "test-host");
+    assert.equal(Object.hasOwn(localHost1, "allowedDevices"), false);
+    assert.equal((await stat(join(dataDir, "data", "local-host.json"))).mode & 0o777, 0o644);
+    const constraints1 = JSON.parse(
+      await readFile(join(dataDir, "data", "local-host-constraints.json"), "utf8"),
+    ) as { allowedDevices: string[] | null };
+    assert.equal(constraints1.allowedDevices, null);
+
+    // 3. Valid constrained enroll-local-runner with array devices + custom name + container wall.
+    await writeFile(cliLog, "", "utf8");
+    await writeFile(sysctlLog, "", "utf8");
+    const secretTok2 = "thm_join_constrained_tok_67890";
+    await writeFile(
+      join(reqDir, "02-constrained.json"),
+      JSON.stringify({
+        action: "enroll-local-runner",
+        token: secretTok2,
+        name: "workstation-1",
+        devices: ["cpu-0"],
+        wall: "container",
+      }),
+      "utf8",
+    );
+    const res2 = await runThermite(["apply"]);
+    assert.equal(res2.status, 0, res2.stderr);
+
+    const cliLines2 = (await readFile(cliLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    assert.deepEqual(cliLines2[0], [
+      "join",
+      "http://127.0.0.1:8891",
+      "--token",
+      secretTok2,
+      "--config-dir",
+      join(dataDir, "runner"),
+      "--wall",
+      "container",
+      "--skip-service",
+      "--name",
+      "workstation-1",
+      "--devices",
+      "cpu-0",
+    ]);
+    const localHost2 = JSON.parse(
+      await readFile(join(dataDir, "data", "local-host.json"), "utf8"),
+    ) as { allowedDevices?: string[] };
+    assert.deepEqual(localHost2.allowedDevices, ["cpu-0"]);
+    const constraints2 = JSON.parse(
+      await readFile(join(dataDir, "data", "local-host-constraints.json"), "utf8"),
+    ) as { allowedDevices: string[] | null };
+    assert.deepEqual(constraints2.allowedDevices, ["cpu-0"]);
+    const rcpt2 = JSON.parse(
+      await readFile(join(rcptDir, "02-constrained.receipt.json"), "utf8"),
+    ) as { status: string; detail: string };
+    assert.equal(rcpt2.status, "ok");
+    assert.ok(rcpt2.detail.includes("cpu-0"));
+
+    // 4. Rejection of bad token, shell-injected name, bad devices, and bad wall with ZERO execution.
+    await writeFile(cliLog, "", "utf8");
+    await writeFile(sysctlLog, "", "utf8");
+    const pwnMarker = join(dir, "enroll-pwned");
+    const badCases: Record<string, unknown> = {
+      "10-missing-tok": { action: "enroll-local-runner" },
+      "11-bad-tok": { action: "enroll-local-runner", token: "not_a_join_token_12345" },
+      "12-inject-tok": {
+        action: "enroll-local-runner",
+        token: `thm_join_12345678; touch ${pwnMarker}`,
+      },
+      "13-inject-name": {
+        action: "enroll-local-runner",
+        token: "thm_join_valid_token_123456",
+        name: `host; touch ${pwnMarker}`,
+      },
+      "14-empty-name": {
+        action: "enroll-local-runner",
+        token: "thm_join_valid_token_123456",
+        name: "",
+      },
+      "15-inject-devices": {
+        action: "enroll-local-runner",
+        token: "thm_join_valid_token_123456",
+        devices: `cpu-0; touch ${pwnMarker}`,
+      },
+      "16-bad-dev-arr": {
+        action: "enroll-local-runner",
+        token: "thm_join_valid_token_123456",
+        devices: ["cpu-0", "$(id)"],
+      },
+      "17-bad-wall": {
+        action: "enroll-local-runner",
+        token: "thm_join_valid_token_123456",
+        wall: "root-shell",
+      },
+      "18-nonstring-devices": {
+        action: "enroll-local-runner",
+        token: "thm_join_valid_token_123456",
+        devices: 42,
+      },
+    };
+    for (const [id, payload] of Object.entries(badCases)) {
+      await writeFile(join(reqDir, `${id}.json`), JSON.stringify(payload), "utf8");
+    }
+
+    const resBad = await runThermite(["apply"]);
+    assert.notEqual(resBad.status, 0);
+    assert.equal(existsSync(pwnMarker), false, "Injected payload must never execute");
+    assert.equal(await readFile(cliLog, "utf8"), "", "Rejected requests must never invoke CLI");
+    assert.equal(
+      await readFile(sysctlLog, "utf8"),
+      "",
+      "Rejected requests must never invoke systemctl",
+    );
+    assert.deepEqual(await readdir(reqDir), []);
+    for (const id of Object.keys(badCases)) {
+      const r = JSON.parse(await readFile(join(rcptDir, `${id}.receipt.json`), "utf8")) as {
+        status: string;
+      };
+      assert.equal(r.status, "rejected", `Expected rejected receipt for ${id}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("setup.sh probes detect-devices into local-host.json and auto-enrolls local runner via mint-local-token", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-setup-local-runner-test-"));
+  const dataDir = join(dir, "thermite-data");
+  const fakeBinDir = join(dir, "bin");
+  const actionLog = join(dir, "actions.log");
+  await mkdir(join(dataDir, "data"), { recursive: true });
+  await mkdir(join(dataDir, "runner"), { recursive: true });
+  await mkdir(fakeBinDir, { recursive: true });
+
+  const fakeThermite = join(fakeBinDir, "thermite");
+  await writeFile(
+    fakeThermite,
+    `#!/usr/bin/env bash
+printf 'thermite %s\\n' "$*" >> "${actionLog}"
+if [[ "\${1:-}" == "detect-devices" ]]; then
+  cat <<'JSON'
+{"hostname":"setup-box","platform":"linux","arch":"x64","detectedAt":"2026-12-02T00:00:00.000Z","wallMode":"host","devices":[{"id":"cpu-0","kind":"cpu","name":"Demo CPU (4 cores)","memoryBytes":8589934592}]}
+JSON
+  exit 0
+fi
+if [[ "\${1:-}" == "mint-local-token" ]]; then
+  if [[ "\${FAKE_FAIL_MINT:-0}" == "1" ]]; then
+    exit 1
+  fi
+  printf 'thm_join_auto_minted_123456\\n'
+  exit 0
+fi
+if [[ "\${1:-}" == "join" ]]; then
+  mkdir -p "${dataDir}/runner"
+  printf '{"machineId":"m_auto_1"}\\n' > "${dataDir}/runner/runner.json"
+  exit 0
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeThermite, 0o755);
+
+  const fakeSystemctl = join(fakeBinDir, "systemctl");
+  await writeFile(
+    fakeSystemctl,
+    `#!/usr/bin/env bash
+printf 'systemctl %s\\n' "$*" >> "${actionLog}"
+if [[ "\${1:-}" == "is-active" ]]; then
+  exit 1
+fi
+exit 0
+`,
+    "utf8",
+  );
+  await chmod(fakeSystemctl, 0o755);
+
+  const fakeCurl = join(fakeBinDir, "curl");
+  await writeFile(fakeCurl, "#!/usr/bin/env bash\nexit 0\n", "utf8");
+  await chmod(fakeCurl, 0o755);
+
+  const envBase: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+    THERMITE_DATA: dataDir,
+    THERMITE_BIN_LINK: fakeThermite,
+    THERMITE_PORT: "8812",
+  };
+  delete envBase.THERMITE_LOCAL_JOIN_TOKEN;
+  delete envBase.THERMITE_LOCAL_WALL;
+
+  try {
+    // 1. probe_local_host_devices writes 0644 local-host.json and logs detected device summary.
+    const probeRes = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; probe_local_host_devices', "_", repoFile("setup.sh")],
+      { env: envBase },
+    );
+    assert.equal(probeRes.status, 0, probeRes.stderr);
+    assert.ok(
+      probeRes.stdout.includes("detected local host devices: cpu-0 (cpu: Demo CPU (4 cores))"),
+    );
+    const localHostPath = join(dataDir, "data", "local-host.json");
+    assert.equal((await stat(localHostPath)).mode & 0o777, 0o644);
+    const localHost = JSON.parse(await readFile(localHostPath, "utf8")) as {
+      hostname: string;
+      devices: Array<{ id: string }>;
+    };
+    assert.equal(localHost.hostname, "setup-box");
+    assert.deepEqual(
+      localHost.devices.map((d) => d.id),
+      ["cpu-0"],
+    );
+
+    // 2. start_and_verify with NO_RUNNER=0 and no runner.json auto-mints token, joins unconstrained, and enables/starts service.
+    await writeFile(actionLog, "", "utf8");
+    const autoRes = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: envBase },
+    );
+    assert.equal(autoRes.status, 0, autoRes.stderr);
+    assert.ok(
+      autoRes.stdout.includes(
+        "local host runner enrolled and started (thermite-runner.service; all detected devices available)",
+      ),
+    );
+    const autoLines = (await readFile(actionLog, "utf8")).trim().split("\n");
+    assert.ok(autoLines.includes("systemctl enable thermite-runner.service"));
+    assert.ok(autoLines.includes("thermite mint-local-token"));
+    assert.ok(
+      autoLines.includes(
+        `thermite join http://127.0.0.1:8812 --token thm_join_auto_minted_123456 --config-dir ${join(dataDir, "runner")} --wall host --skip-service`,
+      ),
+    );
+    assert.equal(
+      autoLines.some((l) => l.includes("--devices")),
+      false,
+      "setup.sh auto-enrollment must be unconstrained by default",
+    );
+    assert.ok(autoLines.includes("systemctl enable --now thermite-runner.service"));
+
+    // 3. Re-running start_and_verify when runner.json already exists restarts thermite-runner.service without minting/joining again.
+    await writeFile(actionLog, "", "utf8");
+    const existingRes = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: envBase },
+    );
+    assert.equal(existingRes.status, 0, existingRes.stderr);
+    const existingLines = (await readFile(actionLog, "utf8")).trim().split("\n");
+    assert.ok(existingLines.includes("systemctl enable thermite-runner.service"));
+    assert.ok(existingLines.includes("systemctl restart thermite-runner.service"));
+    assert.equal(existingLines.includes("thermite mint-local-token"), false);
+    assert.equal(
+      existingLines.some((l) => l.startsWith("thermite join ")),
+      false,
+    );
+
+    // 4. Non-fatal fallback when mint-local-token fails logs a clear warning instead of failing setup.sh.
+    await rm(join(dataDir, "runner", "runner.json"), { force: true });
+    await writeFile(actionLog, "", "utf8");
+    const fallbackRes = await runCmd(
+      "bash",
+      ["-c", 'source "$1"; NO_RUNNER=0; start_and_verify', "_", repoFile("setup.sh")],
+      { env: { ...envBase, FAKE_FAIL_MINT: "1" } },
+    );
+    assert.equal(fallbackRes.status, 0, fallbackRes.stderr);
+    assert.match(fallbackRes.stdout, /\[warn\].*Setup or Compute/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

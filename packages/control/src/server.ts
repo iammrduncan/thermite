@@ -37,6 +37,8 @@ type O5 = {
   onEffect?: Fx;
   devDemoTokens?: () => Record<string, unknown>;
   portalDistDir?: S;
+  dataDir?: S;
+  controlRequestsDir?: S;
   providerStore?: ProviderStore;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
@@ -172,13 +174,26 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     host === "0.0.0.0" ? "127.0.0.1" : host === "::" || host === "[::]" ? "[::1]" : urlHost;
   const wsFallbackUrl = opts.wsFallbackUrl?.trim() || `ws://${wsHost}:${port}${wsPath}`;
   const noAuthLoopback = opts.noAuthLoopback ?? process.env.THERMITE_NO_AUTH_LOOPBACK === "1";
-  const r1 = { door, sql, bus, pluginHost, providerStore, natsUrl, wsFallbackUrl, busCaPem };
+  const r1 = {
+    door,
+    record,
+    sql,
+    bus,
+    pluginHost,
+    providerStore,
+    natsUrl,
+    wsFallbackUrl,
+    busCaPem,
+  };
   rest = createRestHandler({
     ...r1,
     noAuthLoopback,
     now,
     devDemoTokens: opts.devDemoTokens,
     portalDistDir: opts.portalDistDir,
+    dataDir: opts.dataDir,
+    controlRequestsDir: opts.controlRequestsDir,
+    machineTransports: mt,
     oauthFetch: opts.oauthFetch,
     testProvider: opts.testProvider,
     resolveProviderHost: opts.resolveProviderHost,

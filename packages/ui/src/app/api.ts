@@ -2,6 +2,9 @@ import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
 import type { OutputOf } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
+import type { DeviceInfo } from "@thermite/core/machine";
+
+export type { DeviceInfo };
 
 type S = string;
 type B = boolean;
@@ -71,6 +74,31 @@ export type OnboardingState = {
   skippedCampaign?: B;
 };
 export type GitSettings = { mode?: "push" | "pr" | "tag" | "none"; remote?: S };
+export type LocalHostInfo = Readonly<{
+  hostname: S;
+  platform: S;
+  arch: S;
+  wallMode: "host" | "container";
+  detectedAt?: S;
+  devices: readonly DeviceInfo[];
+}>;
+export type LocalHostStatus = Readonly<{
+  available: B;
+  canConfigure: B;
+  host?: LocalHostInfo;
+  machine?: MachineSummary | null;
+  allowedDevices: readonly S[] | null;
+}>;
+export type ConfigureLocalHostBody = Readonly<{
+  name?: S;
+  devices?: readonly S[] | null;
+  wall?: "host" | "container";
+}>;
+export type ConfigureLocalHostResult = Readonly<{
+  queued: true;
+  requestId: S;
+  devices: readonly S[] | null;
+}>;
 export type LiveMessage = { id: number; subject: S; data: unknown; at: S };
 export type LiveStatus = "connecting" | "open" | "error";
 
@@ -165,6 +193,9 @@ export const removeProvider = (id: S) =>
     method: "DELETE",
   });
 export const getMatmulSample = () => reqJson<{ name: S; yaml: S }>("/v1/samples/matmul-cpu");
+export const getLocalHost = () => reqJson<LocalHostStatus>("/v1/machines/local-host");
+export const configureLocalHost = (body: ConfigureLocalHostBody = {}) =>
+  post<ConfigureLocalHostResult>("/v1/machines/local-host/configure", body);
 
 let liveSeq = 0;
 export function subscribeRunLive(

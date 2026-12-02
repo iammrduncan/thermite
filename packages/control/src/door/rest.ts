@@ -12,6 +12,8 @@ import * as A from "../auth/index.ts";
 import type { ControlBus, SubscriptionHandle } from "../bus/index.ts";
 import { MATMUL_CPU_SAMPLE_YAML } from "../campaigns/index.ts";
 import * as Prov from "../providers/index.ts";
+import type { ControlRecord } from "../record/index.ts";
+import * as LH from "./local-host.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
 import * as Ptl from "./portal.ts";
 
@@ -112,7 +114,13 @@ export type TestProviderResult = Readonly<{
   error?: S;
 }>;
 export type ResolveProviderHost = (hostname: S) => Promise<readonly S[]>;
-type O1 = { door: Api.DoorExecutor; sql: PluginSql; bus?: ControlBus; pluginHost?: PluginHost };
+type O1 = {
+  door: Api.DoorExecutor;
+  record?: ControlRecord;
+  sql: PluginSql;
+  bus?: ControlBus;
+  pluginHost?: PluginHost;
+};
 type O2 = {
   natsUrl: S;
   wsFallbackUrl: S;
@@ -121,6 +129,9 @@ type O2 = {
   now?: () => number;
   devDemoTokens?: () => Obj;
   portalDistDir?: S;
+  dataDir?: S;
+  controlRequestsDir?: S;
+  machineTransports?: ReadonlyMap<S, S>;
   providerStore?: Prov.ProviderStore;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
@@ -660,6 +671,38 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const runId = liveMatch.runId ?? "";
         await requirePolicy(req, "runs:read", { runId });
         return await streamRunLive(req, res, runId, opts.bus);
+      }
+      if (key === "GET /v1/machines/local-host") {
+        const auth = await requirePolicy(req, "compute:read");
+        const canManage = evaluatePolicy(
+          auth.grant,
+          { capability: "compute:manage", principalId: auth.principalId },
+          auth.nowMs,
+        ).ok;
+        const status = await LH.getLocalHostStatus({
+          sql,
+          record: opts.record,
+          machineTransports: opts.machineTransports,
+          dataDir: opts.dataDir,
+          controlRequestsDir: opts.controlRequestsDir,
+          canManage,
+        });
+        return send(200, status, { "cache-control": "no-store" });
+      }
+      if (key === "POST /v1/machines/local-host/configure") {
+        const auth = await requirePolicy(req, "compute:manage");
+        const result = await LH.configureLocalHost({
+          body: await readJson(req),
+          auth,
+          door,
+          sql,
+          record: opts.record,
+          machineTransports: opts.machineTransports,
+          dataDir: opts.dataDir,
+          controlRequestsDir: opts.controlRequestsDir,
+          now,
+        });
+        return send(202, result, { "cache-control": "no-store" });
       }
       if (key === "POST /v1/machines/preflight") {
         const { t } = await peekJoin(sql, await readObj(req), now());

@@ -17,10 +17,12 @@ function SummaryTab({
   run,
   attempts,
   promoted,
+  isBlocked,
 }: {
   run: Api.RunDetail;
   attempts: number;
   promoted: number;
+  isBlocked: boolean;
 }) {
   const champ = run.championAttemptId ? (
     <M.CopyId id={run.championAttemptId} label="champion attempt ID" />
@@ -31,7 +33,11 @@ function SummaryTab({
     <>
       <M.Stats>
         <M.Stat label="Mode" number={run.mode} />
-        <M.Stat label="Status" number={run.status} />
+        <M.Stat
+          label="Status"
+          number={isBlocked ? "blocked" : run.status}
+          aside={isBlocked ? <M.Chip tone="needs">Needs you</M.Chip> : undefined}
+        />
         <M.Stat label="Attempts" number={String(attempts)} />
         <M.Stat label="Promoted" number={String(promoted)} />
       </M.Stats>
@@ -239,19 +245,23 @@ export function RunView({ runId, client }: { runId: string; client: ThermiteClie
   const [tab, setTab] = useState<RunTab>("summary");
   const [actErr, setActErr] = useState("");
   const [busy, setBusy] = useState("");
+  const [needNotes, setNeedNotes] = useState<Record<string, string>>({});
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
   const [messages, setMessages] = useState<Api.LiveMessage[]>([]);
 
   const view = useAsync(async () => {
-    const [run, a] = await Promise.all([
+    const [run, a, n] = await Promise.all([
       client.call("runs.get", { runId }),
       client.call("attempts.list", { runId }),
+      client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
     ]);
-    return { run, attempts: a.attempts };
+    const openNeeds = n.needs.filter((item) => item.runId === runId);
+    return { run, attempts: a.attempts, openNeeds };
   }, runId);
 
   useEffect(() => {
     setMessages([]);
+    setNeedNotes({});
     return Api.subscribeRunLive(
       runId,
       (m) => setMessages((p) => [...p.slice(-199), m]),
@@ -272,6 +282,8 @@ export function RunView({ runId, client }: { runId: string; client: ThermiteClie
 
   const run = view.data?.run ?? null;
   const attempts = view.data?.attempts ?? [];
+  const openNeeds = view.data?.openNeeds ?? [];
+  const isBlocked = openNeeds.length > 0;
   const promoted = attempts.filter((a) => a.promoted);
   const champion = run?.championAttemptId
     ? attempts.find((a) => a.attemptId === run.championAttemptId)
@@ -280,11 +292,25 @@ export function RunView({ runId, client }: { runId: string; client: ThermiteClie
   const streamTone = liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "working";
   const life = (k: "runs.pause" | "runs.resume" | "runs.close") =>
     act(k, () => client.call(k, { runId }));
+  const resolveNeed = (need: Api.NeedSummary, resolution: "approve" | "decline" | "dismiss") =>
+    act(`need:${need.needId}`, () => {
+      const note = needNotes[need.needId]?.trim();
+      return client.call("needs.resolve", {
+        needId: need.needId,
+        runId: need.runId,
+        resolution,
+        ...(note ? { note } : {}),
+      });
+    });
 
   const stateEl = run && (
     <span className="inline-flex items-center gap-2">
-      <M.Chip tone={Api.runTone(run.status)}>{run.status}</M.Chip>
-      <M.Dot tone={streamTone} label={`Live stream ${liveStatus}`} />
+      <M.Chip tone={isBlocked ? "needs" : Api.runTone(run.status)}>
+        {isBlocked ? "blocked" : run.status}
+      </M.Chip>
+      {!isBlocked && run.status === "running" && (
+        <M.Dot tone={streamTone} label={`Live stream ${liveStatus}`} />
+      )}
     </span>
   );
   const actions = run && run.status !== "closed" && (
@@ -324,8 +350,44 @@ export function RunView({ runId, client }: { runId: string; client: ThermiteClie
       {view.loading && <M.Loading what={`Loading run ${runId}`} />}
       {view.error && <M.Failure said={view.error} again={() => void view.reload()} />}
       {actErr && <M.Wrong said={actErr} />}
+      {!view.loading && !view.error && run && isBlocked && (
+        <M.Section title="Needs you" count={openNeeds.length}>
+          <div className="flex flex-col gap-3">
+            {openNeeds.map((need) => (
+              <div key={need.needId} className="flex flex-col gap-2">
+                <M.NeedCard who={`${need.kind} · ${need.runId}`} question={need.summary}>
+                  <M.Act disabled={Boolean(busy)} onClick={resolveNeed(need, "dismiss")}>
+                    Dismiss
+                  </M.Act>
+                  <M.Act look="red" disabled={Boolean(busy)} onClick={resolveNeed(need, "decline")}>
+                    Decline
+                  </M.Act>
+                  <M.Act
+                    look="main"
+                    disabled={Boolean(busy)}
+                    onClick={resolveNeed(need, "approve")}
+                  >
+                    Approve
+                  </M.Act>
+                </M.NeedCard>
+                <M.TextInput
+                  aria-label={`Optional note for ${need.needId}`}
+                  placeholder="Optional decision note"
+                  value={needNotes[need.needId] ?? ""}
+                  onChange={(e) => setNeedNotes((p) => ({ ...p, [need.needId]: e.target.value }))}
+                />
+              </div>
+            ))}
+          </div>
+        </M.Section>
+      )}
       {!view.loading && !view.error && run && tab === "summary" && (
-        <SummaryTab run={run} attempts={attempts.length} promoted={promoted.length} />
+        <SummaryTab
+          run={run}
+          attempts={attempts.length}
+          promoted={promoted.length}
+          isBlocked={isBlocked}
+        />
       )}
       {!view.loading && !view.error && run && tab === "live" && (
         <LiveTab

@@ -678,4 +678,123 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
       await rm(repoDir, { recursive: true, force: true });
     }
   });
+
+  test("bootRunnerDaemon exposes all devices unconstrained by default and enforces allowedDevices from runner.json", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-runner-allowed-"));
+    const bus = createTestBus();
+    await bus.provisionStreams();
+
+    const gpuCsv = [
+      "0, NVIDIA RTX 4090, 24564, 128, 1, 35, 550.54.14",
+      "1, NVIDIA A100, 81920, 256, 2, 36, 550.54.14",
+    ].join("\n");
+    const makePlugins = () =>
+      createBuiltinDevicePlugins({
+        cpu: { loadAvg: () => [0.1] },
+        cuda: {
+          execProbe: async (argv) =>
+            argv.join(" ").includes("--query-gpu=")
+              ? { ok: true, stdout: gpuCsv, stderr: "", exitCode: 0 }
+              : { ok: true, stdout: "", stderr: "", exitCode: 0 },
+        },
+        metal: { platform: "linux" },
+      });
+
+    try {
+      // 1. Unconstrained runner.json (no allowedDevices) exposes all 3 devices
+      const uncDir = join(dir, "unconstrained");
+      const { machineId: uncId } = await seedRunnerConfig(uncDir, { machineId: "m_unc" });
+      let uncCount = -1;
+      const uncHandle = await bootRunnerDaemon({
+        configDir: uncDir,
+        bus: bus.createRunnerPort(uncId),
+        wall: createHostTestWallPlugin(),
+        devicePlugins: makePlugins(),
+        heartbeatIntervalMs: 60_000,
+        onReady: (info) => {
+          uncCount = info.devicesCount;
+        },
+      });
+      try {
+        assert.equal(uncCount, 3);
+        const hb = bus.heartbeats.find((h) => h.machineId === uncId);
+        assert.ok(hb);
+        assert.deepEqual(
+          hb.devices.map((d) => d.id),
+          ["cpu-0", "cuda-0", "cuda-1"],
+        );
+      } finally {
+        await uncHandle.stop();
+      }
+
+      // 2. Constrained runner.json (allowedDevices: ["cuda-1"]) exposes ONLY cuda-1
+      const conDir = join(dir, "constrained");
+      const { machineId: conId } = await seedRunnerConfig(conDir, { machineId: "m_con" });
+      await writeFile(
+        join(conDir, "runner.json"),
+        `${JSON.stringify(
+          {
+            machineId: conId,
+            controlUrl: "http://127.0.0.1:8800",
+            natsUrl: "nats://127.0.0.1:4222",
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+            allowedDevices: ["cuda-1"],
+          },
+          null,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+      let conCount = -1;
+      const conHandle = await bootRunnerDaemon({
+        configDir: conDir,
+        bus: bus.createRunnerPort(conId),
+        wall: createHostTestWallPlugin(),
+        devicePlugins: makePlugins(),
+        heartbeatIntervalMs: 60_000,
+        onReady: (info) => {
+          conCount = info.devicesCount;
+        },
+      });
+      try {
+        assert.equal(conCount, 1);
+        const hb = bus.heartbeats.find((h) => h.machineId === conId);
+        assert.ok(hb);
+        assert.deepEqual(
+          hb.devices.map((d) => d.id),
+          ["cuda-1"],
+        );
+      } finally {
+        await conHandle.stop();
+      }
+
+      // 3. Invalid allowedDevices in runner.json fails closed
+      const badDir = join(dir, "bad-allowed");
+      await seedRunnerConfig(badDir, { machineId: "m_bad_allowed" });
+      await writeFile(
+        join(badDir, "runner.json"),
+        JSON.stringify({
+          machineId: "m_bad_allowed",
+          controlUrl: "http://127.0.0.1:8800",
+          natsUrl: "nats://127.0.0.1:4222",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          allowedDevices: "cpu-0",
+        }),
+        { mode: 0o600 },
+      );
+      await assert.rejects(
+        bootRunnerDaemon({
+          configDir: badDir,
+          bus: bus.createRunnerPort("m_bad_allowed"),
+          wall: createHostTestWallPlugin(),
+        }),
+        /allowedDevices/,
+      );
+    } finally {
+      await bus.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

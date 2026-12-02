@@ -18,6 +18,10 @@ HOST_ENV_FILE="${THERMITE_ETC}/thermite.env"
 SECRET_KEY_PATH="${THERMITE_SECRET_KEY_PATH:-${THERMITE_ETC}/secret.key}"
 
 VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
+JOIN_TOKEN_RE='^thm_join_[A-Za-z0-9_-]{8,128}$'
+RUNNER_NAME_RE='^[A-Za-z0-9._-]{1,64}$'
+DEVICES_RE='^[a-z0-9][a-z0-9_-]{0,31}(,[a-z0-9][a-z0-9_-]{0,31})*$'
+WALL_MODE_RE='^(host|container)$'
 DEFAULT_IMAGE_REPO="ghcr.io/iammrduncan/thermite"
 DEFAULT_IMAGE="${DEFAULT_IMAGE_REPO}:${THERMITE_VERSION_DEFAULT}"
 
@@ -106,17 +110,26 @@ env_set_atomic() {
   mv -f -- "$tmp" "$file"
 }
 
-resolve_health_url() {
-  if [[ -n "${THERMITE_HEALTH_URL:-}" ]]; then
-    printf '%s\n' "$THERMITE_HEALTH_URL"
-    return 0
-  fi
+resolve_control_port() {
   local port
   port="${THERMITE_PORT:-$(env_get "$ENV_FILE" THERMITE_PORT)}"
   if [[ -z "$port" ]]; then
     port="$(env_get "$HOST_ENV_FILE" THERMITE_PORT)"
   fi
   port="${port:-8800}"
+  if [[ ! "$port" =~ ^[0-9]+$ || "$port" -lt 1 || "$port" -gt 65535 ]]; then
+    port="8800"
+  fi
+  printf '%s\n' "$port"
+}
+
+resolve_health_url() {
+  if [[ -n "${THERMITE_HEALTH_URL:-}" ]]; then
+    printf '%s\n' "$THERMITE_HEALTH_URL"
+    return 0
+  fi
+  local port
+  port="$(resolve_control_port)"
   printf 'http://127.0.0.1:%s/v1/health\n' "$port"
 }
 
@@ -579,6 +592,121 @@ cmd_update() {
   info "updated to ${target_image} (backup: ${backup_path})"
 }
 
+cmd_mint_local_token() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    printf 'Usage: thermite mint-local-token\n'
+    return 0
+  fi
+  [[ $# -eq 0 ]] || die "Unexpected argument for mint-local-token: $1"
+  local raw token
+  raw="$(run_compose exec -T control \
+    node --experimental-strip-types --disable-warning=ExperimentalWarning \
+    packages/control/src/bin.ts --mint-local-join-token)" || return 1
+  token="${raw%$'\r'}"
+  if [[ ! "$token" =~ $JOIN_TOKEN_RE ]]; then
+    die "Control did not return a valid local join token."
+  fi
+  printf '%s\n' "$token"
+}
+
+cmd_enroll_local_runner() {
+  local token="${1:-}"
+  local name="${2:-}"
+  local devices="${3:-}"
+  local wall="${4:-host}"
+
+  [[ -n "$token" && "$token" =~ $JOIN_TOKEN_RE ]] || die "Invalid or missing join token."
+  if [[ -n "$name" && ! "$name" =~ $RUNNER_NAME_RE ]]; then
+    die "Invalid runner name."
+  fi
+  if [[ -n "$devices" && ! "$devices" =~ $DEVICES_RE ]]; then
+    die "Invalid device list."
+  fi
+  [[ "$wall" =~ $WALL_MODE_RE ]] || die "Invalid wall mode."
+
+  local runner_dir="${THERMITE_DATA}/runner"
+  local data_dir="${THERMITE_DATA}/data"
+  local local_host_json="${data_dir}/local-host.json"
+  local constraints_json="${data_dir}/local-host-constraints.json"
+
+  [[ ! -L "$THERMITE_DATA" ]] || die "Refusing symlinked data directory: ${THERMITE_DATA}"
+  [[ ! -L "$runner_dir" ]] || die "Refusing symlinked runner directory: ${runner_dir}"
+  [[ ! -L "$data_dir" ]] || die "Refusing symlinked data directory: ${data_dir}"
+  [[ ! -L "$local_host_json" ]] || die "Refusing symlinked local host file: ${local_host_json}"
+  [[ ! -L "$constraints_json" ]] || die "Refusing symlinked constraints file: ${constraints_json}"
+
+  mkdir -p -- "$runner_dir" "$data_dir" || return 1
+  chmod 0700 "$runner_dir" || return 1
+
+  local port
+  port="$(resolve_control_port)"
+  local join_args=(
+    join
+    "http://127.0.0.1:${port}"
+    --token "$token"
+    --config-dir "$runner_dir"
+    --wall "$wall"
+    --skip-service
+  )
+  if [[ -n "$name" ]]; then
+    join_args+=(--name "$name")
+  fi
+  if [[ -n "$devices" ]]; then
+    join_args+=(--devices "$devices")
+  fi
+
+  "$0" "${join_args[@]}" || return 1
+
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
+    chown -R thermite:thermite "$runner_dir" || return 1
+  fi
+
+  local constraints_payload='{"allowedDevices":null}'
+  if [[ -n "$devices" ]]; then
+    local dev_json
+    dev_json="\"${devices//,/\",\"}\""
+    constraints_payload="{\"allowedDevices\":[${dev_json}]}"
+  fi
+
+  local hw_json=""
+  if hw_json="$("$0" detect-devices --json 2>/dev/null)" && [[ -n "$hw_json" && "$hw_json" == \{* ]]; then
+    local hw_tmp
+    hw_tmp="$(umask 022 && mktemp "${data_dir}/.local-host.json.XXXXXX")"
+    if [[ -n "$devices" ]] && command -v node >/dev/null 2>&1; then
+      if ! node -e '
+        const obj = JSON.parse(process.argv[1]);
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) process.exit(1);
+        obj.allowedDevices = process.argv[2].split(",").filter(Boolean);
+        process.stdout.write(JSON.stringify(obj, null, 2) + "\n");
+      ' "$hw_json" "$devices" > "$hw_tmp" 2>/dev/null; then
+        printf '%s\n' "$hw_json" > "$hw_tmp"
+      fi
+    else
+      printf '%s\n' "$hw_json" > "$hw_tmp"
+    fi
+    chmod 0644 "$hw_tmp"
+    if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
+      chown thermite:thermite "$hw_tmp"
+    fi
+    mv -f -- "$hw_tmp" "$local_host_json"
+  fi
+
+  local c_tmp
+  c_tmp="$(umask 022 && mktemp "${data_dir}/.local-host-constraints.json.XXXXXX")"
+  printf '%s\n' "$constraints_payload" > "$c_tmp"
+  chmod 0644 "$c_tmp"
+  if [[ "$(id -u)" -eq 0 ]] && id -u thermite >/dev/null 2>&1; then
+    chown thermite:thermite "$c_tmp"
+  fi
+  mv -f -- "$c_tmp" "$constraints_json"
+
+  # Restart the already-enabled runner service without calling `systemctl enable`
+  # (thermite-control.service runs with ProtectSystem=strict, so /etc/systemd/system is read-only).
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart thermite-runner.service || return 1
+  fi
+}
+
 parse_request_json() {
   local req_file="$1"
   if command -v node >/dev/null 2>&1; then
@@ -606,11 +734,36 @@ parse_request_json() {
       }
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) process.exit(2);
       const action = typeof obj.action === "string" ? obj.action : "";
-      const hasVer = Object.prototype.hasOwnProperty.call(obj, "version") && obj.version !== undefined && obj.version !== null;
-      if (hasVer && typeof obj.version !== "string") process.exit(2);
-      const version = hasVer ? obj.version : "";
-      if (/[\r\n\t\0]/.test(action) || /[\r\n\t\0]/.test(version)) process.exit(2);
-      process.stdout.write(`${action}\t${hasVer ? "1" : "0"}\t${version}\n`);
+      const hasOwn = (k) =>
+        Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== undefined && obj[k] !== null;
+      const readStr = (k) => {
+        if (!hasOwn(k)) return [false, ""];
+        if (typeof obj[k] !== "string") process.exit(2);
+        return [true, obj[k]];
+      };
+      const [hasVer, version] = readStr("version");
+      const [hasToken, token] = readStr("token");
+      const [hasName, name] = readStr("name");
+      const [hasWall, wall] = readStr("wall");
+      let devices = "";
+      if (hasOwn("devices")) {
+        if (typeof obj.devices === "string") {
+          devices = obj.devices;
+        } else if (Array.isArray(obj.devices)) {
+          for (const item of obj.devices) {
+            if (typeof item !== "string" || item === "" || item.includes(",")) process.exit(2);
+          }
+          devices = obj.devices.join(",");
+        } else {
+          process.exit(2);
+        }
+      }
+      for (const field of [action, version, token, name, devices, wall]) {
+        if (/[\r\n\t\0]/.test(field)) process.exit(2);
+      }
+      process.stdout.write(
+        `${action}\t${hasVer ? "1" : "0"}\t${version}\t${hasToken ? "1" : "0"}\t${token}\t${hasName ? "1" : "0"}\t${name}\t${devices}\t${hasWall ? "1" : "0"}\t${wall}\tEND\n`,
+      );
     ' "$req_file"
     return $?
   fi
@@ -640,38 +793,99 @@ if not isinstance(obj, dict):
 action = obj.get("action")
 if not isinstance(action, str):
     sys.exit(2)
-has_ver = "version" in obj and obj["version"] is not None
-if has_ver:
-    version = obj["version"]
-    if not isinstance(version, str):
+def read_str(k):
+    if k not in obj or obj[k] is None:
+        return (False, "")
+    v = obj[k]
+    if not isinstance(v, str):
         sys.exit(2)
-else:
-    version = ""
-for field in (action, version):
+    return (True, v)
+has_ver, version = read_str("version")
+has_token, token = read_str("token")
+has_name, name = read_str("name")
+has_wall, wall = read_str("wall")
+devices = ""
+if "devices" in obj and obj["devices"] is not None:
+    raw_dev = obj["devices"]
+    if isinstance(raw_dev, str):
+        devices = raw_dev
+    elif isinstance(raw_dev, list):
+        for item in raw_dev:
+            if not isinstance(item, str) or item == "" or "," in item:
+                sys.exit(2)
+        devices = ",".join(raw_dev)
+    else:
+        sys.exit(2)
+for field in (action, version, token, name, devices, wall):
     if any(c in field for c in ("\r", "\n", "\t", "\0")):
         sys.exit(2)
-sys.stdout.write(f"{action}\t{\"1\" if has_ver else \"0\"}\t{version}\n")
+sys.stdout.write(
+    "\t".join([
+        action,
+        "1" if has_ver else "0",
+        version,
+        "1" if has_token else "0",
+        token,
+        "1" if has_name else "0",
+        name,
+        devices,
+        "1" if has_wall else "0",
+        wall,
+        "END",
+    ]) + "\n"
+)
 ' "$req_file"
     return $?
   fi
 
   # Strict fallback parser when neither node nor python3 is available.
   [[ ! -L "$req_file" && -f "$req_file" ]] || return 2
-  local flat action has_ver version
-  flat="$(tr '\r\n' '  ' < "$req_file")"
+  local flat action has_ver version has_token token has_name name devices has_wall wall
+  flat="$(tr '\r\n\t' '   ' < "$req_file")"
   action="$(printf '%s' "$flat" | sed -nE 's/.*"action"[[:space:]]*:[[:space:]]*"([^"\\]*)".*/\1/p')"
-  if printf '%s' "$flat" | grep -qE '"version"[[:space:]]*:'; then
-    has_ver="1"
-    version="$(printf '%s' "$flat" | sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([^"\\]*)".*/\1/p')"
-    if [[ -z "$version" ]]; then
-      return 2
+  extract_opt_str() {
+    local key="$1"
+    if printf '%s' "$flat" | grep -qE "\"${key}\"[[:space:]]*:[[:space:]]*null([[:space:],}]|$)"; then
+      printf '0\t'
+      return 0
     fi
-  else
-    has_ver="0"
-    version=""
+    if printf '%s' "$flat" | grep -qE "\"${key}\"[[:space:]]*:"; then
+      local val
+      val="$(printf '%s' "$flat" | sed -nE "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]*)\".*/\1/p")"
+      [[ -n "$val" ]] || return 2
+      printf '1\t%s' "$val"
+    else
+      printf '0\t'
+    fi
+  }
+  local pair
+  pair="$(extract_opt_str version)" || return 2
+  has_ver="${pair%%$'\t'*}"; version="${pair#*$'\t'}"
+  pair="$(extract_opt_str token)" || return 2
+  has_token="${pair%%$'\t'*}"; token="${pair#*$'\t'}"
+  pair="$(extract_opt_str name)" || return 2
+  has_name="${pair%%$'\t'*}"; name="${pair#*$'\t'}"
+  pair="$(extract_opt_str wall)" || return 2
+  has_wall="${pair%%$'\t'*}"; wall="${pair#*$'\t'}"
+  devices=""
+  if printf '%s' "$flat" | grep -qE '"devices"[[:space:]]*:[[:space:]]*null([[:space:],}]|$)'; then
+    devices=""
+  elif printf '%s' "$flat" | grep -qE '"devices"[[:space:]]*:[[:space:]]*"'; then
+    devices="$(printf '%s' "$flat" | sed -nE 's/.*"devices"[[:space:]]*:[[:space:]]*"([^"\\]*)".*/\1/p')"
+  elif printf '%s' "$flat" | grep -qE '"devices"[[:space:]]*:[[:space:]]*\['; then
+    local inner
+    inner="$(printf '%s' "$flat" | sed -nE 's/.*"devices"[[:space:]]*:[[:space:]]*\[([^]]*)\].*/\1/p')"
+    inner="$(printf '%s' "$inner" | tr -d '[:space:]')"
+    if [[ -n "$inner" ]]; then
+      devices="$(printf '%s' "$inner" | sed -E 's/^"//; s/"$//; s/","/,/g')"
+      [[ "$devices" != *'"'* ]] || return 2
+    fi
+  elif printf '%s' "$flat" | grep -qE '"devices"[[:space:]]*:'; then
+    return 2
   fi
   [[ -n "$action" ]] || return 2
-  printf '%s\t%s\t%s\n' "$action" "$has_ver" "$version"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tEND\n' \
+    "$action" "$has_ver" "$version" "$has_token" "$token" "$has_name" "$name" "$devices" "$has_wall" "$wall"
 }
 
 write_receipt() {
@@ -686,7 +900,7 @@ write_receipt() {
 
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   clean_action="$(printf '%s' "$action" | tr -cd 'A-Za-z0-9._-')"
-  clean_detail="$(printf '%s' "$detail" | tr -cd 'A-Za-z0-9 ._:()/@+-')"
+  clean_detail="$(printf '%s' "$detail" | tr -cd 'A-Za-z0-9 ._,:()/@+-')"
 
   tmp="$(umask 077 && mktemp "${rcpt_dir}/.receipt.XXXXXX")"
   printf '{"status":"%s","action":"%s","timestamp":"%s","detail":"%s"}\n' \
@@ -730,6 +944,7 @@ cmd_apply() {
 
   local had_error=0
   local req_file base ts rcpt_file parsed action has_ver version work_file
+  local has_token req_token has_name req_name req_devices has_wall req_wall
 
   for req_file in "${req_files[@]}"; do
     base="$(basename -- "$req_file")"
@@ -770,7 +985,30 @@ cmd_apply() {
       continue
     fi
 
-    IFS=$'\t' read -r action has_ver version <<< "$parsed"
+    local fields=() rest="$parsed"
+    while [[ "$rest" == *$'\t'* ]]; do
+      fields+=("${rest%%$'\t'*}")
+      rest="${rest#*$'\t'}"
+    done
+    fields+=("$rest")
+    if [[ ${#fields[@]} -ne 11 || "${fields[10]}" != "END" ]]; then
+      mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+      write_receipt "$rcpt_file" "rejected" "invalid" "Malformed JSON request"
+      printf 'thermite: rejected malformed request %s\n' "$base" >&2
+      had_error=1
+      continue
+    fi
+
+    action="${fields[0]}"
+    has_ver="${fields[1]}"
+    version="${fields[2]}"
+    has_token="${fields[3]}"
+    req_token="${fields[4]}"
+    has_name="${fields[5]}"
+    req_name="${fields[6]}"
+    req_devices="${fields[7]}"
+    has_wall="${fields[8]}"
+    req_wall="${fields[9]}"
 
     case "$action" in
       update)
@@ -785,6 +1023,42 @@ cmd_apply() {
         fi
         ;;
       backup)
+        ;;
+      enroll-local-runner)
+        if [[ "$has_token" != "1" || -z "$req_token" || ! "$req_token" =~ $JOIN_TOKEN_RE ]]; then
+          mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+          write_receipt "$rcpt_file" "rejected" "enroll-local-runner" "Invalid or missing join token"
+          printf 'thermite: rejected invalid token in %s\n' "$base" >&2
+          had_error=1
+          continue
+        fi
+        if [[ "$has_name" == "1" ]]; then
+          if [[ -z "$req_name" || ! "$req_name" =~ $RUNNER_NAME_RE ]]; then
+            mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+            write_receipt "$rcpt_file" "rejected" "enroll-local-runner" "Invalid runner name"
+            printf 'thermite: rejected invalid runner name in %s\n' "$base" >&2
+            had_error=1
+            continue
+          fi
+        fi
+        if [[ -n "$req_devices" && ! "$req_devices" =~ $DEVICES_RE ]]; then
+          mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+          write_receipt "$rcpt_file" "rejected" "enroll-local-runner" "Invalid device list"
+          printf 'thermite: rejected invalid devices in %s\n' "$base" >&2
+          had_error=1
+          continue
+        fi
+        if [[ "$has_wall" == "1" ]]; then
+          if [[ ! "$req_wall" =~ $WALL_MODE_RE ]]; then
+            mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
+            write_receipt "$rcpt_file" "rejected" "enroll-local-runner" "Invalid wall mode"
+            printf 'thermite: rejected invalid wall mode in %s\n' "$base" >&2
+            had_error=1
+            continue
+          fi
+        else
+          req_wall="host"
+        fi
         ;;
       *)
         mv -f -- "$work_file" "${done_dir}/${base}.${ts}.rejected"
@@ -823,6 +1097,19 @@ cmd_apply() {
           write_receipt "$rcpt_file" "failed" "update" "Update to ${version} failed and rolled back"
           had_error=1
         fi
+      fi
+    elif [[ "$action" == "enroll-local-runner" ]]; then
+      if ( cmd_enroll_local_runner "$req_token" "$req_name" "$req_devices" "$req_wall" ); then
+        mv -f -- "$work_file" "${done_dir}/${base}.${ts}.done"
+        if [[ -n "$req_devices" ]]; then
+          write_receipt "$rcpt_file" "ok" "enroll-local-runner" "Enrolled local runner with devices ${req_devices}"
+        else
+          write_receipt "$rcpt_file" "ok" "enroll-local-runner" "Enrolled local runner with all detected devices"
+        fi
+      else
+        mv -f -- "$work_file" "${done_dir}/${base}.${ts}.failed"
+        write_receipt "$rcpt_file" "failed" "enroll-local-runner" "Local runner enrollment failed"
+        had_error=1
       fi
     fi
   done
@@ -1036,12 +1323,13 @@ Host stack lifecycle commands:
   backup [--out <file>] [file]   Atomically dump PostgreSQL to .sql.gz or .sql (mode 0600)
   restore [--in <file>] <file>   Restore PostgreSQL from a .sql or .sql.gz dump
   update [version]               Backup, pull, restart, health-check, and auto-rollback on failure
-  apply                          Process allowlisted Control action requests (update/backup)
+  apply                          Process allowlisted Control action requests (update/backup/enroll-local-runner)
+  mint-local-token               Mint a short-lived local runner join token via Control
   rotate-key                     Safely rotate /etc/thermite/secret.key (--force if secrets exist)
   uninstall [--purge]            Stop services, print installed packages, remove units safely
 
 CLI & runner pass-through commands (delegates to host Node CLI or Control container):
-  init | run | pull | machine | join | leave | runner | campaigns | runs | kb | tokens | ...
+  init | run | pull | machine | detect-devices | join | leave | runner | campaigns | runs | kb | tokens | ...
 EOF
 }
 
@@ -1083,6 +1371,10 @@ main() {
     apply)
       shift
       cmd_apply "$@"
+      ;;
+    mint-local-token)
+      shift
+      cmd_mint_local_token "$@"
       ;;
     rotate-key)
       shift

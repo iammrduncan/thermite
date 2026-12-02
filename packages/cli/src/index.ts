@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { THERMITE_VERSION } from "@thermite/core";
 import { isThermiteError } from "@thermite/core/errors";
-import { bootRunnerDaemon, joinMachine } from "@thermite/runner";
+import { bootRunnerDaemon, detectHostHardware, joinMachine } from "@thermite/runner";
 import * as E from "./ergonomic.ts";
 import * as F from "./format.ts";
 import * as G from "./generated.ts";
@@ -33,6 +33,7 @@ const resolveIo = (io?: F.CliIo): F.ResolvedCliIo => ({
   execCommand: io?.execCommand ?? defaultExec,
   joinMachine: io?.joinMachine ?? joinMachine,
   bootRunnerDaemon: io?.bootRunnerDaemon ?? bootRunnerDaemon,
+  detectHostHardware: io?.detectHostHardware ?? detectHostHardware,
   ...(io?.signal ? { signal: io.signal } : {}),
 });
 function extractGlobals(argv: readonly string[]) {

@@ -201,6 +201,55 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
+    "machines.local_host|GET|/v1/machines/local-host|machines|compute:read",
+    "Inspect detected local host hardware, enrolled runner status, and device constraints.",
+    "Reads host hardware probe metadata from Control's data directory outside MCP.",
+    {
+      outputSchema: {
+        type: "object",
+        properties: {
+          available: { type: "boolean" },
+          canConfigure: { type: "boolean" },
+          host: { type: "object" },
+          machine: { anyOf: [{ type: "object" }, { type: "null" }] },
+          allowedDevices: {
+            anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
+          },
+        },
+        required: ["available", "canConfigure", "allowedDevices"],
+      },
+    },
+  ),
+  sp(
+    "machines.local_host_configure|POST|/v1/machines/local-host/configure|machines|compute:manage",
+    "Queue local host runner enrollment or update allowed device constraints.",
+    "Writes a host-applied local runner enrollment request with a short-lived join token outside MCP.",
+    {
+      exampleInput: { devices: null, wall: "host" },
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          devices: {
+            anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
+          },
+          wall: { type: "string", enum: ["host", "container"] },
+        },
+      },
+      outputSchema: {
+        type: "object",
+        properties: {
+          queued: { type: "boolean" },
+          requestId: { type: "string" },
+          devices: {
+            anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
+          },
+        },
+        required: ["queued", "requestId", "devices"],
+      },
+    },
+  ),
+  sp(
     "runs.live|GET|/v1/runs/:runId/live|runs|runs:read",
     "Stream live run events over Server-Sent Events (SSE).",
     "Long-lived SSE event stream forwarding NATS live subjects to browsers, not an RPC MCP tool.",

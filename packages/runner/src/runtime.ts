@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fromSeed } from "@nats-io/nkeys";
 import type { WallPlugin } from "@thermite/core/plugin";
-import { createBuiltinDevicePlugins } from "./devices/index.ts";
+import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import type { RunnerConfigFile } from "./join.ts";
 import { createNatsRunnerBus, type RunnerBus, type RunnerTransportFactory } from "./nats.ts";
 import { createHostTestWallPlugin, createWallContainerPlugin } from "./wall/index.ts";
@@ -14,6 +14,7 @@ export type RunnerDaemonOptions = Readonly<{
   configDir: string;
   workRoot?: string;
   wallMode?: "container" | "host";
+  allowedDevices?: readonly string[];
   heartbeatIntervalMs?: number;
   signal?: AbortSignal;
   onReady?: (info: { machineId: string; wallProofDigest: string; devicesCount: number }) => void;
@@ -62,12 +63,24 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
   if (rawT !== undefined && (!rawT || typeof rawT !== "object" || Array.isArray(rawT)))
     throw new Error(`Runner config at ${path} has invalid "transport" field`);
   const transport = rawT ? (rawT as RunnerConfigFile["transport"]) : undefined;
+  let allowedDevices: readonly string[] | undefined;
+  if (obj.allowedDevices !== undefined && obj.allowedDevices !== null) {
+    if (
+      !Array.isArray(obj.allowedDevices) ||
+      obj.allowedDevices.some((x) => typeof x !== "string")
+    ) {
+      throw new Error(`Runner config at ${path} has invalid "allowedDevices" field`);
+    }
+    const list = [...new Set(obj.allowedDevices.map((x) => (x as string).trim()).filter(Boolean))];
+    if (list.length > 0) allowedDevices = list;
+  }
   return {
     machineId,
     controlUrl,
     natsUrl,
     ...(wsFallbackUrl ? { wsFallbackUrl } : {}),
     ...(transport ? { transport } : {}),
+    ...(allowedDevices ? { allowedDevices } : {}),
     wallPlugin: wallPlugin || "wall-container",
     wallVersion: wallVersion || "1.0.0",
   };
@@ -161,7 +174,11 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   const seed = await readRunnerSeed(join(configDir, "runner.nk"));
   const caPem = await readOptionalCaPem(join(configDir, "bus-ca.pem"));
 
-  const devicePlugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  const effectiveAllowed = opts.allowedDevices ?? cfg.allowedDevices;
+  const rawDevicePlugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  const devicePlugins = effectiveAllowed?.length
+    ? filterDevicePlugins(rawDevicePlugins, effectiveAllowed)
+    : rawDevicePlugins;
   const wall = selectRunnerWall(opts, cfg);
   const slug =
     !opts.transportFactory && typeof cfg.transport?.plugin === "string"
