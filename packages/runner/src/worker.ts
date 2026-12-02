@@ -182,6 +182,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
   let unsub: N.RunnerUnsubscribe | null = null;
   let loop: Promise<void> | null = null;
   let hbBusy: Promise<unknown> | null = null;
+  let cancelBackoff: (() => void) | null = null;
 
   async function emitHeartbeat(): Promise<N.RunnerHeartbeat> {
     const lists = await Promise.all(
@@ -319,17 +320,38 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     return result;
   }
 
+  const waitBackoff = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (!running) {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        if (cancelBackoff === finish) cancelBackoff = null;
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      cancelBackoff = finish;
+    });
+
   const runLoop = async () => {
+    let pullErrStreak = 0;
     while (running) {
       try {
         const pulled = await opts.bus.pullJob(opts.pollTimeoutMs ?? 250);
+        pullErrStreak = 0;
         if (!running) {
           await pulled?.nak?.();
           break;
         }
         if (pulled && !active.has(pulled.job.jobId)) await processOne(pulled);
       } catch (err) {
-        if (running) onErr("pull_loop")(err);
+        if (!running) break;
+        onErr("pull_loop")(err);
+        pullErrStreak += 1;
+        const delayMs = Math.min(5_000, 250 * 2 ** Math.min(pullErrStreak - 1, 4));
+        await waitBackoff(delayMs);
       }
     }
   };
@@ -360,6 +382,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     },
     async stop() {
       running = false;
+      cancelBackoff?.();
       if (hbTimer) clearInterval(hbTimer);
       hbTimer = null;
       for (const ac of active.values()) ac.abort("worker_stopped");

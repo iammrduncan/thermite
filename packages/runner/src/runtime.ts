@@ -16,6 +16,7 @@ export type RunnerDaemonOptions = Readonly<{
   wallMode?: "container" | "host";
   allowedDevices?: readonly string[];
   heartbeatIntervalMs?: number;
+  pollTimeoutMs?: number;
   signal?: AbortSignal;
   onReady?: (info: { machineId: string; wallProofDigest: string; devicesCount: number }) => void;
   onError?: (err: unknown, ctx: string) => void;
@@ -265,6 +266,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     devicePlugins,
     dedupStatePath: join(configDir, "dedup.json"),
     heartbeatIntervalMs: opts.heartbeatIntervalMs ?? 5_000,
+    pollTimeoutMs: opts.pollTimeoutMs ?? 5_000,
     onError,
   });
   workerRef = worker;

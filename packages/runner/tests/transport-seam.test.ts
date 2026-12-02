@@ -303,6 +303,7 @@ describe("Runner, CLI & transport seams", () => {
         wall: createHostTestWallPlugin(),
         devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1, 0.1, 0.1] } }),
         heartbeatIntervalMs: 50,
+        pollTimeoutMs: 50,
         transportFactory: async (tfOpts) => {
           factoryCall = tfOpts;
           return {
@@ -385,6 +386,7 @@ export async function createRunnerTransport(opts: { config?: Record<string, unkn
           wall: createHostTestWallPlugin(),
           devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1, 0.1, 0.1] } }),
           heartbeatIntervalMs: 50,
+          pollTimeoutMs: 50,
         });
         await waitFor(() => dynHeartbeats.length >= 1);
         assert.equal(dynHeartbeats[0]?.transport, "dyn_ok");

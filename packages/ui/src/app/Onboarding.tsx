@@ -35,9 +35,7 @@ export function Onboarding({
   const [demo, setDemo] = useState<Api.DemoLoginInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [allocation, setAllocation] = useState<Api.ResourceAllocation>(() =>
-    defaultResourceAllocation([]),
-  );
+  const [allocation, setAllocation] = useState<Api.ResourceAllocation>({});
   const allocTouched = useRef(false);
 
   useEffect(() => {
@@ -52,21 +50,23 @@ export function Onboarding({
 
   const compute = useAsync(async () => {
     if (step !== 3 || !auth.authenticated) return null;
-    const [localHost, m] = await Promise.all([
+    const [localHost, m, r] = await Promise.all([
       Api.getLocalHost().catch(() => null),
       client.call("machines.list", {}).catch(() => ({ machines: [] })),
+      client.call("runs.list", {}).catch(() => ({ runs: [] })),
     ]);
-    return { localHost, machines: m.machines };
+    return { localHost, machines: m.machines, runs: r.runs };
   }, `${step}:${auth.authenticated}`);
 
   useEffect(() => {
     if (!compute.data) return;
     const machines = compute.data.machines;
     const fallback = compute.data.localHost?.host?.devices;
+    const currentRuns = compute.data.runs;
     if (!allocTouched.current) {
-      setAllocation(defaultResourceAllocation(machines, fallback));
+      setAllocation(defaultResourceAllocation(machines, fallback, { runs: currentRuns }));
     } else {
-      setAllocation((prev) => clampResourceAllocation(prev, machines, fallback));
+      setAllocation((prev) => clampResourceAllocation(prev, machines, fallback, currentRuns));
     }
   }, [compute.data]);
 
@@ -92,10 +92,18 @@ export function Onboarding({
       yaml,
       ...(repoUrl ? { repoUrl } : {}),
     });
+    const resources =
+      allocation.cpuCores !== undefined || allocation.memoryMb !== undefined
+        ? allocation
+        : defaultResourceAllocation(
+            compute.data?.machines ?? [],
+            compute.data?.localHost?.host?.devices,
+            { runs: compute.data?.runs ?? [] },
+          );
     const r = await client.call("runs.start", {
       campaignId: cmp.campaignId,
       live: true,
-      resources: allocation,
+      ...(Object.keys(resources).length > 0 ? { resources } : {}),
     });
     await save({ step: 3, completed: true, skippedProvider: skippedP, skippedCampaign: false });
     onComplete(`#/runs/${encodeURIComponent(r.runId)}`);
@@ -249,6 +257,7 @@ export function Onboarding({
             compact
             machines={compute.data?.machines ?? []}
             fallbackDevices={compute.data?.localHost?.host?.devices}
+            runs={compute.data?.runs ?? []}
             value={allocation}
             onChange={onAllocationChange}
             disabled={busy}

@@ -59,7 +59,13 @@ const Dev = o({
 });
 const devs = arr(Dev);
 const mBase = { machineId: s, name: s, status: MachSt, ...wall, wallPassed: b, devices: devs };
-const Mach = o({ ...mBase, transport: s.max(64).optional() });
+const Mach = o({
+  ...mBase,
+  transport: s.max(64).optional(),
+  wallDetail: opt,
+  wallProofDigest: opt,
+  lastHeartbeatAt: opt,
+});
 const KbCol = o({ collectionId: s, name: s, kind: KbKind, campaignId: opt, description: opt });
 const KbHit = o({ itemId: s, collectionId: s, title: s, snippet: s, score: z.number(), kind: s });
 const Scope = o({ campaignIds: oss, runIds: oss });

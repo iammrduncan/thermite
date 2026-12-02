@@ -219,6 +219,8 @@ export const getMatmulSample = () => reqJson<{ name: S; yaml: S }>("/v1/samples/
 export const getLocalHost = () => reqJson<LocalHostStatus>("/v1/machines/local-host");
 export const configureLocalHost = (body: ConfigureLocalHostBody = {}) =>
   post<ConfigureLocalHostResult>("/v1/machines/local-host/configure", body);
+export const reverifyMachine = (machineId: S) =>
+  post<{ queued: true; machineId: S }>(`/v1/machines/${encodeURIComponent(machineId)}/reverify`);
 
 let liveSeq = 0;
 export function subscribeRunLive(
@@ -242,10 +244,26 @@ export function subscribeRunLive(
   return () => es.close();
 }
 
+export const isOpenRun = (run: Pick<RunSummary, "status">): B =>
+  run.status === "running" || run.status === "paused";
 export const runTone = (s: S): Tone =>
   s === "running" ? "working" : s === "completed" ? "good" : s === "paused" ? "needs" : "none";
 export const machineTone = (s: S): Tone =>
   s === "online" ? "good" : s === "draining" ? "needs" : s === "offline" ? "wrong" : "none";
+
+export function formatRelativeAge(iso?: S): S {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.floor((Date.now() - ms) / 1000);
+  if (diffSec < 5) return "just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
 export const formatBytes = (b?: number): S =>
   !b || b <= 0
     ? ""

@@ -33,7 +33,12 @@ type R4 = { pendingAudits: MapOf<PendingAuditState>; pendingRejudges: Strs; plan
 type R5 = { lanes: MapOf<LaneState>; hypotheses: MapOf<HypothesisState> };
 export type RunState = R<R1 & R2 & R3 & R4 & R5 & { lastGitSync?: T.GitSyncStatus }>;
 type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };
-type M2 = { wallVersion: string; wallPassed: boolean; wallProofDigest?: string };
+type M2 = {
+  wallVersion: string;
+  wallPassed: boolean;
+  wallProofDigest?: string;
+  wallDetail?: string;
+};
 type M3 = { devices: Devs; telemetry: Tels; activeJobs: Strs; infraCrashStreak: number };
 export type MachineState = R<M1 & M2 & M3 & { enrolledAt: number; lastHeartbeatAt?: number }>;
 type JE1 = { machineId: string; status: JobStatus; outcome?: T.JobOutcome; errorHash?: string };

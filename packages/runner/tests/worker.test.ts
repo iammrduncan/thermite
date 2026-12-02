@@ -190,3 +190,108 @@ console.log(JSON.stringify({ ok: 1 }));`,
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("createRunnerWorker backs off on repeated pullJob errors, resets streak on success, and stop() cancels backoff immediately", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-worker-backoff-"));
+  try {
+    // 1. Repeated pullJob errors trigger exponential backoff (< 10 calls in 250ms) and stop() cancels immediately.
+    let pullCalls = 0;
+    const errors: Array<{ ctx: string; msg: string }> = [];
+    const failingBus: RunnerBus = {
+      ...createNoopBus(),
+      async pullJob() {
+        pullCalls += 1;
+        throw new Error("transient jetstream error");
+      },
+    };
+    const worker = createRunnerWorker({
+      machineId: "m-backoff-1",
+      bus: failingBus,
+      wall: createHostTestWallPlugin(),
+      devicePlugins: [],
+      workRoot: join(dir, "work-1"),
+      heartbeatIntervalMs: 60_000,
+      onError: (err, ctx) => {
+        errors.push({ ctx, msg: err instanceof Error ? err.message : String(err) });
+      },
+    });
+
+    await worker.start();
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      assert.ok(pullCalls >= 1, `expected at least 1 pull attempt, got ${pullCalls}`);
+      assert.ok(
+        pullCalls < 10,
+        `expected backoff to prevent tight spin (< 10 calls in 300ms), got ${pullCalls}`,
+      );
+      assert.ok(errors.some((e) => e.ctx === "pull_loop"));
+
+      // Ensure we are in the >= 500ms backoff window (after at least 2 failures) before calling stop().
+      const deadline = Date.now() + 1_000;
+      while (pullCalls < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(pullCalls >= 2, `expected >= 2 pull attempts before stop, got ${pullCalls}`);
+
+      const stopStart = performance.now();
+      await worker.stop();
+      const stopElapsedMs = performance.now() - stopStart;
+      assert.ok(
+        stopElapsedMs < 200,
+        `stop() must cancel pending backoff immediately, took ${stopElapsedMs.toFixed(1)}ms`,
+      );
+
+      const countAfterStop = pullCalls;
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(pullCalls, countAfterStop, "no pullJob calls should happen after stop()");
+    } finally {
+      await worker.stop();
+    }
+
+    // 2. A successful pullJob resets pullErrStreak back to 0 (next failure backs off 250ms, not 1000ms).
+    const callTimes: number[] = [];
+    let seq = 0;
+    let resolveFifth: (() => void) | null = null;
+    const fifthCalled = new Promise<void>((r) => {
+      resolveFifth = r;
+    });
+    const flakyBus: RunnerBus = {
+      ...createNoopBus(),
+      async pullJob() {
+        seq += 1;
+        callTimes.push(performance.now());
+        if (seq === 1 || seq === 2) throw new Error(`fail-${seq}`);
+        if (seq === 3) return null; // success -> resets pullErrStreak to 0
+        if (seq === 4) throw new Error("fail-after-reset");
+        resolveFifth?.();
+        return null;
+      },
+    };
+    const worker2 = createRunnerWorker({
+      machineId: "m-backoff-2",
+      bus: flakyBus,
+      wall: createHostTestWallPlugin(),
+      devicePlugins: [],
+      workRoot: join(dir, "work-2"),
+      heartbeatIntervalMs: 60_000,
+    });
+    await worker2.start();
+    try {
+      await Promise.race([
+        fifthCalled,
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error("timed out waiting for 5th pullJob call")), 3_000),
+        ),
+      ]);
+      const gapAfterReset = (callTimes[4] ?? 0) - (callTimes[3] ?? 0);
+      assert.ok(
+        gapAfterReset >= 180 && gapAfterReset < 750,
+        `expected ~250ms backoff after streak reset (not 1000ms), got ${gapAfterReset.toFixed(1)}ms`,
+      );
+    } finally {
+      await worker2.stop();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

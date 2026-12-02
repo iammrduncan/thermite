@@ -83,10 +83,13 @@ import {
   migrateControlDb,
 } from "./record/index.ts";
 import {
+  computeRemainingResources,
   extractMachineResources,
   formatMachineResourcesSummary,
+  formatRemainingResourcesSummary,
   formatRequestedResources,
   getMatchingGpuDevices,
+  machineHasRemainingHeadroom,
   machineMatchesResources,
 } from "./resources.ts";
 import { createSecretsStore } from "./secrets.ts";
@@ -360,13 +363,15 @@ const selectMachineForDevice = (
   state: ControlState,
   device: string,
   resources?: ResourceAllocation,
+  excludeRunId?: string,
 ): MachineState | undefined => {
   if (resources?.machineId) {
     const pinned = state.machines[resources.machineId];
     return pinned &&
       isMachineEligible(pinned) &&
       deviceMatches(pinned, device) &&
-      machineMatchesResources(pinned, device, resources)
+      machineMatchesResources(pinned, device, resources) &&
+      machineHasRemainingHeadroom(pinned, state, resources, excludeRunId).ok
       ? pinned
       : undefined;
   }
@@ -375,17 +380,27 @@ const selectMachineForDevice = (
       (m) =>
         isMachineEligible(m) &&
         deviceMatches(m, device) &&
-        machineMatchesResources(m, device, resources),
+        machineMatchesResources(m, device, resources) &&
+        machineHasRemainingHeadroom(m, state, resources, excludeRunId).ok,
     )
-    .sort(
-      (a, b) => a.activeJobs.length - b.activeJobs.length || a.machineId.localeCompare(b.machineId),
-    )[0];
+    .sort((a, b) => {
+      const jobsDiff = a.activeJobs.length - b.activeJobs.length;
+      if (jobsDiff !== 0) return jobsDiff;
+      const remA = computeRemainingResources(a, state, excludeRunId);
+      const remB = computeRemainingResources(b, state, excludeRunId);
+      const reservedDiff = remA.reserved.runCount - remB.reserved.runCount;
+      if (reservedDiff !== 0) return reservedDiff;
+      const cpuDiff = remB.cpuCores - remA.cpuCores;
+      if (cpuDiff !== 0) return cpuDiff;
+      return a.machineId.localeCompare(b.machineId);
+    })[0];
 };
 function explainNoMachine(
   state: ControlState,
   device: string,
   resources?: ResourceAllocation,
   midRun = false,
+  excludeRunId?: string,
 ): string {
   const reqDesc = resources ? formatRequestedResources(resources) : "";
   if (resources?.machineId) {
@@ -399,8 +414,13 @@ function explainNoMachine(
     if (!deviceMatches(pinned, device)) {
       return `Pinned runner "${resources.machineId}" does not match device "${device}".`;
     }
-    const avail = formatMachineResourcesSummary([pinned]) || "no hardware capacity reported";
-    return `Pinned runner "${resources.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`;
+    if (!machineMatchesResources(pinned, device, resources)) {
+      const avail = formatMachineResourcesSummary([pinned]) || "no hardware capacity reported";
+      return `Pinned runner "${resources.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`;
+    }
+    const headroom = machineHasRemainingHeadroom(pinned, state, resources, excludeRunId);
+    const remText = formatRemainingResourcesSummary(headroom.remaining) || "none";
+    return `Not enough free compute on pinned runner "${resources.machineId}" for ${reqDesc} (remaining: ${remText}). Close another run, reduce requested resources, or add another machine.`;
   }
   if (!reqDesc) {
     return midRun
@@ -412,6 +432,17 @@ function explainNoMachine(
     .sort((a, b) => a.machineId.localeCompare(b.machineId));
   if (eligible.length === 0) {
     return `No online, wall-verified runner matching "${device}" is available for requested resources (${reqDesc}). Join and start a matching runner, then resume this run.`;
+  }
+  const physicallyMatching = eligible.filter((m) => machineMatchesResources(m, device, resources));
+  if (physicallyMatching.length > 0) {
+    const remList = physicallyMatching
+      .slice(0, 4)
+      .map((m) => {
+        const rem = computeRemainingResources(m, state, excludeRunId);
+        return `${m.machineId} (${formatRemainingResourcesSummary(rem) || "no capacity reported"})`;
+      })
+      .join("; ");
+    return `Not enough free compute on matching runners for ${reqDesc} (remaining: ${remList}). Close another run, reduce requested resources, or add another machine.`;
   }
   const availList = eligible
     .slice(0, 4)
@@ -817,7 +848,7 @@ export async function bootControlRuntime(
       }
     };
 
-    const probeMachineWall = (machineId: string) => {
+    const probeMachineWall = async (machineId: string): Promise<void> => {
       if (closed || probedMachines.has(machineId)) return;
       probedMachines.add(machineId);
       const jobId = `self_test:${machineId}:${randomBytes(4).toString("hex")}`;
@@ -828,20 +859,55 @@ export async function bootControlRuntime(
       }, 20_000);
       timer.unref();
       selfTestJobs.set(jobId, { machineId, nonce, timer });
-      void rawBus
-        .dispatchJob(machineId, {
+      try {
+        await rawBus.dispatchJob(machineId, {
           jobId,
           runId: "system",
           kind: "self_test",
           deviceIds: [],
           deadlineAt: Date.now() + 15_000,
           env: { THERMITE_SELF_TEST_NONCE: nonce },
-        })
-        .catch(() => {
-          clearTimeout(timer);
-          selfTestJobs.delete(jobId);
-          probedMachines.delete(machineId);
         });
+      } catch (err) {
+        clearTimeout(timer);
+        selfTestJobs.delete(jobId);
+        probedMachines.delete(machineId);
+        throw err;
+      }
+    };
+
+    const reverifyMachineWall = async (
+      machineId: string,
+    ): Promise<{ queued: true; machineId: string }> => {
+      if (closed) {
+        throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
+      }
+      const live = recordRef?.getState().machines[machineId];
+      let status: string | undefined = live?.status;
+      if (!status) {
+        const [row] = await sql<{ status: string }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        if (!row) {
+          throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
+        }
+        status = String(row.status);
+      }
+      if (status === "retired") {
+        throw new ThermiteError(
+          "CONFLICT",
+          `Machine "${machineId}" is retired and cannot be reverified.`,
+        );
+      }
+      for (const [jid, entry] of [...selfTestJobs.entries()]) {
+        if (entry.machineId === machineId) {
+          clearTimeout(entry.timer);
+          selfTestJobs.delete(jid);
+        }
+      }
+      probedMachines.delete(machineId);
+      await probeMachineWall(machineId);
+      return { queued: true, machineId };
     };
 
     const handleJobResult = async (msg: JobResultMessage) => {
@@ -902,7 +968,9 @@ export async function bootControlRuntime(
           await handler(hb);
           for (const wake of [...hbWaiters]) wake();
           const m = recordRef?.getState().machines[hb.machineId];
-          if (m && m.status === "online" && !m.wallPassed) probeMachineWall(hb.machineId);
+          if (m && m.status === "online" && !m.wallPassed) {
+            void probeMachineWall(hb.machineId).catch(() => {});
+          }
         }),
       subscribeLive: (pat, h) => rawBus.subscribeLive(pat, h),
       reloadServer: () => rawBus.reloadServer(),
@@ -1128,6 +1196,7 @@ export async function bootControlRuntime(
         rec.getState(),
         manifest.device,
         initialRun.config.resources,
+        runId,
       );
       if (!machine) {
         const summary = explainNoMachine(
@@ -1135,6 +1204,7 @@ export async function bootControlRuntime(
           manifest.device,
           initialRun.config.resources,
           false,
+          runId,
         );
         publishLive(runId, {
           type: "control.blocked",
@@ -1334,6 +1404,7 @@ export async function bootControlRuntime(
             rec.getState(),
             manifest.device,
             curRun.config.resources,
+            runId,
           );
           if (!curMachine) {
             const summary = explainNoMachine(
@@ -1341,6 +1412,7 @@ export async function bootControlRuntime(
               manifest.device,
               curRun.config.resources,
               true,
+              runId,
             );
             publishLive(runId, { type: "control.blocked", reason: "no_machine", summary });
             await blockRun(runId, summary, "machine", "no_machine");
@@ -1616,6 +1688,7 @@ export async function bootControlRuntime(
       onEffect,
       onPluginInstall,
       onPluginUninstall,
+      onReverifyMachine: reverifyMachineWall,
     });
     doorRef = server.door;
     recordRef = server.record;

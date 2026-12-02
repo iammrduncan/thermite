@@ -11,11 +11,13 @@ import type { HarnessEvent, HarnessPlugin } from "@thermite/core/plugin";
 import { createGrantFromProfile } from "@thermite/core/policy";
 import {
   bootControlRuntime,
+  computeRemainingResources,
   createControlServer,
   deriveWsFallbackUrl,
   initNatsAuthConfig,
   MATMUL_CPU_OPTIMIZED_KERNEL,
   MATMUL_CPU_SAMPLE_YAML,
+  machineHasRemainingHeadroom,
   renderNatsUsersConfig,
   STATISTICAL_JUDGE_ID,
   writeNatsConfigAtomic,
@@ -1406,6 +1408,386 @@ describe("Control production runtime (bootControlRuntime)", () => {
       } finally {
         await smallPort.close();
         await bigPort.close();
+      }
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /v1/machines/:machineId/reverify enforces authz, clears in-flight probe, dispatches fresh self_test flipping wallPassed, and exposes wall diagnostics + lastHeartbeatAt", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-ctl-reverify-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    const rt = await bootControlRuntime({
+      dataDir: dir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: false,
+      connectRetries: 1,
+      retryDelayMs: 10,
+    });
+
+    try {
+      const bootRes = await fetch(`${rt.url}/v1/auth/bootstrap`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "owner", password: "very-strong-password" }),
+      });
+      assert.equal(bootRes.status, 201);
+      const ownerCookie = (bootRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const auth = ownerAuth();
+
+      const viewerTok = await rt.server.door.execute(
+        "tokens.create",
+        { label: "reverify-viewer", principalKind: "operator_token", profile: "viewer" },
+        auth,
+      );
+      const ownerTok = await rt.server.door.execute(
+        "tokens.create",
+        { label: "reverify-owner", principalKind: "operator_token", profile: "owner" },
+        auth,
+      );
+
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "reverify-node", ttlSeconds: 300 },
+        auth,
+      );
+      const { machineId } = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          publicKey: createUser().getPublicKey(),
+          name: "reverify-node",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [
+            {
+              id: "cpu-0",
+              kind: "cpu",
+              name: "CPU (8 cores)",
+              cpuCores: 8,
+              memoryBytes: 16 * 1024 * 1024 * 1024,
+              capabilities: ["cpu"],
+            },
+          ],
+        },
+        auth,
+      );
+
+      // Viewer forbidden (403); missing machine 404
+      assert.equal(
+        (
+          await fetch(`${rt.url}/v1/machines/${machineId}/reverify`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${viewerTok.token}` },
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await fetch(`${rt.url}/v1/machines/m_missing/reverify`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${ownerTok.token}` },
+          })
+        ).status,
+        404,
+      );
+
+      const runnerPort = bus.createRunnerPort(machineId);
+      try {
+        // Heartbeat records lastHeartbeatAt and queues initial self_test probe1
+        await runnerPort.publishHeartbeat({
+          devices: [{ id: "cpu-0", drained: true }],
+          activeJobs: [],
+        });
+        const probe1 = await runnerPort.pullJob(1_000);
+        assert.ok(probe1 && probe1.job.kind === "self_test");
+        await probe1.ack();
+
+        // Owner triggers 1-click reverify while probe1 is still uncompleted -> clears probe1 & dispatches fresh probe2
+        const revRes = await fetch(`${rt.url}/v1/machines/${machineId}/reverify`, {
+          method: "POST",
+          headers: { cookie: ownerCookie },
+        });
+        assert.equal(revRes.status, 202);
+        assert.equal(revRes.headers.get("cache-control"), "no-store");
+        assert.deepEqual(await revRes.json(), { queued: true, machineId });
+
+        const probe2 = await runnerPort.pullJob(1_000);
+        assert.ok(probe2 && probe2.job.kind === "self_test");
+        assert.notEqual(probe2.job.jobId, probe1.job.jobId);
+        assert.match(probe2.job.env?.THERMITE_SELF_TEST_NONCE ?? "", /^[0-9a-f]{32}$/);
+
+        // Stale response to superseded probe1 must NOT flip wallPassed
+        const staleDigest = createHash("sha256")
+          .update(`wall-ok:${probe1.job.env?.THERMITE_SELF_TEST_NONCE}`)
+          .digest("hex");
+        await runnerPort.publishJobResult({
+          jobId: probe1.job.jobId,
+          runId: probe1.job.runId,
+          machineId,
+          outcome: "ok",
+          artifactsDigest: staleDigest,
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(rt.server.record.getState().machines[machineId]?.wallPassed, false);
+
+        // Fresh response to probe2 flips wallPassed -> true and exposes wallDetail, wallProofDigest, lastHeartbeatAt
+        const validDigest = createHash("sha256")
+          .update(`wall-ok:${probe2.job.env?.THERMITE_SELF_TEST_NONCE}`)
+          .digest("hex");
+        await runnerPort.publishJobResult({
+          jobId: probe2.job.jobId,
+          runId: probe2.job.runId,
+          machineId,
+          outcome: "ok",
+          artifactsDigest: validDigest,
+        });
+        await probe2.ack();
+        await waitFor(() => rt.server.record.getState().machines[machineId]?.wallPassed === true);
+
+        const got = await rt.server.door.execute("machines.get", { machineId }, auth);
+        assert.equal(got.wallPassed, true);
+        assert.equal(got.wallDetail, "runner active wall selfTest verified");
+        assert.equal(got.wallProofDigest, validDigest);
+        assert.ok(got.lastHeartbeatAt && !Number.isNaN(Date.parse(got.lastHeartbeatAt)));
+
+        const listed = await rt.server.door.execute("machines.list", {}, auth);
+        const item = listed.machines.find((m) => m.machineId === machineId);
+        assert.ok(item);
+        assert.equal(item.wallDetail, "runner active wall selfTest verified");
+        assert.equal(item.wallProofDigest, validDigest);
+        assert.equal(item.lastHeartbeatAt, got.lastHeartbeatAt);
+
+        // Draining machine is still allowed to reverify and dispatches another fresh self_test
+        await rt.server.door.execute("machines.drain", { machineId }, auth);
+        const drainRev = await fetch(`${rt.url}/v1/machines/${machineId}/reverify`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerTok.token}` },
+        });
+        assert.equal(drainRev.status, 202);
+        const probe3 = await runnerPort.pullJob(1_000);
+        assert.ok(probe3 && probe3.job.kind === "self_test");
+        assert.notEqual(probe3.job.jobId, probe2.job.jobId);
+        await probe3.ack();
+
+        // Retired machine is rejected with 409 CONFLICT
+        await rt.server.door.execute("machines.retire", { machineId }, auth);
+        const retRev = await fetch(`${rt.url}/v1/machines/${machineId}/reverify`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ownerTok.token}` },
+        });
+        assert.equal(retRev.status, 409);
+      } finally {
+        await runnerPort.close();
+      }
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("computeRemainingResources & headroom scheduling: open runs reserve compute on sole runner, oversized runs block honestly, and closing frees capacity", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-ctl-headroom-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    const rt = await bootControlRuntime({
+      dataDir: dir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      harness: createScriptedMatmulHarness(),
+      maxAttemptsPerRun: 1,
+      hillClimbBlocks: 1,
+      trialPollMs: 10,
+      connectRetries: 1,
+      retryDelayMs: 10,
+    });
+
+    try {
+      const auth = ownerAuth();
+      assert.ok(rt.server.providerStore);
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      });
+
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "sole-8core", ttlSeconds: 300 },
+        auth,
+      );
+      const { machineId } = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          publicKey: createUser().getPublicKey(),
+          name: "sole-8core",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [
+            {
+              id: "cpu-0",
+              kind: "cpu",
+              name: "Workstation CPU (8 cores)",
+              cpuCores: 8,
+              memoryBytes: 16 * 1024 * 1024 * 1024,
+              capabilities: ["cpu"],
+            },
+          ],
+        },
+        auth,
+      );
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId,
+        passed: true,
+        proofDigest: createHash("sha256").update("verified-sole-8core").digest("hex"),
+      });
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+
+      const runnerPort = bus.createRunnerPort(machineId);
+      try {
+        const getSoleMachine = () => {
+          const m = rt.server.record.getState().machines[machineId];
+          assert.ok(m);
+          return m;
+        };
+
+        // Initially all 8 cores / 16 GiB RAM are unallocated
+        const rem0 = computeRemainingResources(getSoleMachine(), rt.server.record.getState());
+        assert.equal(rem0.cpuCores, 8);
+        assert.equal(rem0.memoryMb, 16384);
+        assert.equal(rem0.reserved.runCount, 0);
+
+        // Run A reserves 4 of 8 CPU cores on the sole runner (unpinned)
+        const runA = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId, resources: { cpuCores: 4, memoryMb: 4096 } },
+          auth,
+        );
+        const jobA = await runnerPort.pullJob(3_000);
+        assert.ok(jobA, "run A must dispatch to the sole 8-core runner");
+        assert.equal(jobA.job.limits?.cpuCores, 4);
+
+        const stateWithA = rt.server.record.getState();
+        const remWithA = computeRemainingResources(getSoleMachine(), stateWithA);
+        assert.equal(remWithA.cpuCores, 4);
+        assert.equal(remWithA.memoryMb, 12288);
+        assert.equal(remWithA.reserved.cpuCores, 4);
+        assert.equal(remWithA.reserved.runCount, 1);
+        // Excluding runA itself shows full 8 cores
+        assert.equal(
+          computeRemainingResources(getSoleMachine(), stateWithA, runA.runId).cpuCores,
+          8,
+        );
+        const chkOver = machineHasRemainingHeadroom(getSoleMachine(), stateWithA, { cpuCores: 6 });
+        assert.equal(chkOver.ok, false);
+        assert.match(chkOver.reason ?? "", /CPU 6 requested, 4 free of 8/);
+        assert.equal(
+          machineHasRemainingHeadroom(getSoleMachine(), stateWithA, { cpuCores: 4 }).ok,
+          true,
+        );
+
+        // Run B requesting 6 cores while run A is running blocks with an honest headroom message
+        const runB = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId, resources: { cpuCores: 6 } },
+          auth,
+        );
+        await waitFor(
+          () =>
+            rt.server.record.getState().runs[runB.runId]?.status === "paused" &&
+            Object.values(rt.server.record.getState().needs).some(
+              (n) => n.runId === runB.runId && n.status === "open",
+            ),
+        );
+        const needB = Object.values(rt.server.record.getState().needs).find(
+          (n) => n.runId === runB.runId,
+        );
+        assert.ok(needB);
+        assert.match(needB.summary, /Not enough free compute/i);
+        assert.match(needB.summary, /cpuCores>=6/);
+        assert.match(needB.summary, /4\/8 CPU cores/);
+        await rt.server.door.execute("runs.close", { runId: runB.runId, reason: "cleanup" }, auth);
+
+        // Pausing run A keeps its 4-core reservation; a 6-core run STILL blocks while a 4-core run succeeds
+        await rt.server.door.execute("runs.pause", { runId: runA.runId, reason: "hold" }, auth);
+        await jobA.ack();
+        assert.equal(
+          computeRemainingResources(getSoleMachine(), rt.server.record.getState()).cpuCores,
+          4,
+        );
+
+        const runB2 = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId, resources: { cpuCores: 6 } },
+          auth,
+        );
+        await waitFor(
+          () =>
+            rt.server.record.getState().runs[runB2.runId]?.status === "paused" &&
+            Object.values(rt.server.record.getState().needs).some(
+              (n) => n.runId === runB2.runId && n.status === "open",
+            ),
+        );
+        await rt.server.door.execute("runs.close", { runId: runB2.runId, reason: "cleanup" }, auth);
+
+        const runC = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId, resources: { cpuCores: 4 } },
+          auth,
+        );
+        const jobC = await runnerPort.pullJob(3_000);
+        assert.ok(
+          jobC,
+          "run requesting 4 remaining cores must succeed alongside paused 4-core run A",
+        );
+        assert.equal(jobC.job.runId, runC.runId);
+        assert.equal(jobC.job.limits?.cpuCores, 4);
+        await rt.server.door.execute("runs.close", { runId: runC.runId, reason: "done" }, auth);
+        await jobC.ack();
+
+        // Closing run A immediately frees its 4 cores, so a 6-core run now succeeds
+        await rt.server.door.execute("runs.close", { runId: runA.runId, reason: "release" }, auth);
+        const remAfterClose = computeRemainingResources(
+          getSoleMachine(),
+          rt.server.record.getState(),
+        );
+        assert.equal(remAfterClose.cpuCores, 8);
+        assert.equal(remAfterClose.memoryMb, 16384);
+        assert.equal(remAfterClose.reserved.runCount, 0);
+
+        const runD = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId, resources: { cpuCores: 6 } },
+          auth,
+        );
+        const jobD = await runnerPort.pullJob(3_000);
+        assert.ok(jobD, "6-core run must succeed immediately after closing run A");
+        assert.equal(jobD.job.runId, runD.runId);
+        assert.equal(jobD.job.limits?.cpuCores, 6);
+        await rt.server.door.execute("runs.close", { runId: runD.runId, reason: "done" }, auth);
+        await jobD.ack();
+      } finally {
+        await runnerPort.close();
       }
     } finally {
       await rt.close();

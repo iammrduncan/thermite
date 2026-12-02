@@ -73,6 +73,10 @@ const encodeJson = (data: unknown, max?: number) => {
   return b;
 };
 
+export function clampPullExpiresMs(timeoutMs = 1_000): number {
+  return Math.max(1_000, Math.round(Number.isFinite(timeoutMs) ? timeoutMs : 1_000));
+}
+
 export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<RunnerBus> {
   const seedBytes = enc.encode(opts.seed.trim());
   fromSeed(seedBytes);
@@ -167,8 +171,15 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   return {
     transport,
     async pullJob(timeoutMs = 1_000) {
-      consumer ??= await js.consumers.get("JOBS", `runner-${mid}`);
-      const msg = await consumer.next({ expires: timeoutMs });
+      const expires = clampPullExpiresMs(timeoutMs);
+      let msg: Awaited<ReturnType<Consumer["next"]>>;
+      try {
+        consumer ??= await js.consumers.get("JOBS", `runner-${mid}`);
+        msg = await consumer.next({ expires });
+      } catch (err) {
+        consumer = null;
+        throw err;
+      }
       if (!msg) return null;
       const msgId = msg.headers?.get("Nats-Msg-Id") || undefined;
       return {

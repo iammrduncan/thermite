@@ -125,6 +125,7 @@ export type TestProviderResult = Readonly<{
   error?: S;
 }>;
 export type ResolveProviderHost = (hostname: S) => Promise<readonly S[]>;
+export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
 type O1 = {
   door: Api.DoorExecutor;
   record?: ControlRecord;
@@ -147,6 +148,7 @@ type O2 = {
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
+  onReverifyMachine?: OnReverifyMachine;
 };
 export type RestHandlerOptions = Readonly<O1 & O2>;
 const str = String;
@@ -784,6 +786,32 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const auth = a.viaWebPairing ? { ...base, viaWebPairing: true } : base;
         const out = await door.execute("machines.enroll", b, auth);
         return send(200, { ...out, wsFallbackUrl, ...ca });
+      }
+      const reverifyMatch =
+        method === "POST" ? matchPath("/v1/machines/:machineId/reverify", p) : null;
+      if (reverifyMatch) {
+        await requirePolicy(req, "compute:manage");
+        const machineId = reverifyMatch.machineId ?? "";
+        if (opts.onReverifyMachine) {
+          const out = await opts.onReverifyMachine(machineId);
+          return send(202, out, { "cache-control": "no-store" });
+        }
+        const live = opts.record?.getState().machines[machineId];
+        let status: string | undefined = live?.status;
+        if (!status) {
+          const [row] = await sql<{ status: string }>`
+            SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+          `;
+          if (!row) throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
+          status = String(row.status);
+        }
+        if (status === "retired") {
+          throw new ThermiteError(
+            "CONFLICT",
+            `Machine "${machineId}" is retired and cannot be reverified.`,
+          );
+        }
+        return send(202, { queued: true, machineId }, { "cache-control": "no-store" });
       }
       if (key === "POST /mcp") {
         try {

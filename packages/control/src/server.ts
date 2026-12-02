@@ -14,6 +14,7 @@ import {
   matchPath,
   type OnPluginInstall,
   type OnPluginUninstall,
+  type OnReverifyMachine,
   type ResolveProviderHost,
   type TestProviderInput,
   type TestProviderResult,
@@ -45,6 +46,7 @@ type O5 = {
   resolveProviderHost?: ResolveProviderHost;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
+  onReverifyMachine?: OnReverifyMachine;
 };
 export type ControlServerOptions = Readonly<O1 & O2 & O3 & O4 & O5>;
 type S1 = { server: Server; url: S; port: number; natsUrl: S; wsFallbackUrl: S };
@@ -197,6 +199,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     oauthFetch: opts.oauthFetch,
     testProvider: opts.testProvider,
     resolveProviderHost: opts.resolveProviderHost,
+    onReverifyMachine: opts.onReverifyMachine,
   });
   const c1 = { server, url, port, natsUrl, wsFallbackUrl, door, record };
   const c2 = { sql, bus, secrets, providerStore, jobTokens, pluginHost, machineTransports: mt };

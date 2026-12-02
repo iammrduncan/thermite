@@ -187,7 +187,14 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     }
     case "machine.wall_checked": {
       const m = s.machines[e.machineId];
-      return m ? finM({ ...m, wallPassed: e.passed, wallProofDigest: e.proofDigest }) : noop(s);
+      return m
+        ? finM({
+            ...m,
+            wallPassed: e.passed,
+            wallProofDigest: e.proofDigest,
+            ...(e.detail !== undefined ? { wallDetail: e.detail } : {}),
+          })
+        : noop(s);
     }
     case "machine.status_changed": {
       const m = s.machines[e.machineId];

@@ -15,7 +15,14 @@ import {
 } from "../campaigns/index.ts";
 import { createKnowledgeStore, type KbCollection } from "../kb/index.ts";
 import type { ControlRecord } from "../record/index.ts";
-import { formatMachineResourcesSummary } from "../resources.ts";
+import {
+  computeRemainingResources,
+  formatMachineResourcesSummary,
+  formatRemainingResourcesSummary,
+  formatRequestedResources,
+  machineHasRemainingHeadroom,
+  machineMatchesResources,
+} from "../resources.ts";
 
 type S = string;
 type Row = Record<S, unknown>;
@@ -166,7 +173,13 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const wallPassed = l?.wallPassed ?? Boolean(r.wall_passed);
     const transport = deps.machineTransports?.get(machineId);
     const base = { machineId, name, status, wallPlugin, wallVersion, wallPassed, devices };
-    return transport ? { ...base, transport } : base;
+    return {
+      ...base,
+      ...(transport ? { transport } : {}),
+      ...(l?.wallDetail ? { wallDetail: l.wallDetail } : {}),
+      ...(l?.wallProofDigest ? { wallProofDigest: l.wallProofDigest } : {}),
+      ...(l?.lastHeartbeatAt !== undefined ? { lastHeartbeatAt: iso(l.lastHeartbeatAt) } : {}),
+    };
   };
   const toRun = (r: M.RunState) => {
     const { runId, campaignId, mode, status } = r;
@@ -211,7 +224,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "campaigns.dry_run": ({ yaml, machineIds: ids }) => {
       const p = parseCampaignYaml(yaml);
       const dev = p.manifest?.device ?? "cpu";
-      const on = filt(st().machines, (m) => m.status === "online");
+      const curState = st();
+      const on = filt(curState.machines, (m) => m.status === "online");
       const scoped = ids ? on.filter((m) => ids.includes(m.machineId)) : on;
       const matched = scoped.filter((m) => devMatches(m, dev));
       const matchedMachines = matched.map((m) => m.machineId);
@@ -230,7 +244,91 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(p.valid && !matched.length ? [`No online machines match device "${dev}".`] : []),
       ];
       const hwSummary = formatMachineResourcesSummary(matched);
-      const effectiveMemMb = p.manifest?.resources?.memoryMb ?? lim.memoryMb;
+      const reqRes = p.manifest?.resources;
+      const effectiveMemMb = reqRes?.memoryMb ?? lim.memoryMb;
+      if (p.valid && matched.length > 0) {
+        if (reqRes) {
+          const reqDesc = formatRequestedResources(reqRes);
+          if (reqRes.machineId) {
+            const pinned = matched.find((m) => m.machineId === reqRes.machineId);
+            if (!pinned) {
+              warnings.push(
+                `Pinned runner "${reqRes.machineId}" is not among matched online "${dev}" machines.`,
+              );
+            } else if (!machineMatchesResources(pinned, dev, reqRes)) {
+              const avail = formatMachineResourcesSummary([pinned]) || "no capacity reported";
+              warnings.push(
+                `Pinned runner "${reqRes.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`,
+              );
+            } else {
+              const headroom = machineHasRemainingHeadroom(pinned, curState, reqRes);
+              if (!headroom.ok) {
+                const remText = formatRemainingResourcesSummary(headroom.remaining) || "none";
+                warnings.push(
+                  `Not enough free compute on pinned runner "${reqRes.machineId}" for requested resources (${reqDesc}) (remaining: ${remText}). Close another run, reduce requested resources, or add another machine.`,
+                );
+              }
+            }
+          } else {
+            const physicallyMatching = matched.filter((m) =>
+              machineMatchesResources(m, dev, reqRes),
+            );
+            if (physicallyMatching.length === 0) {
+              const availList = matched
+                .slice(0, 4)
+                .map(
+                  (m) =>
+                    `${m.machineId} (${formatMachineResourcesSummary([m]) || "no capacity reported"})`,
+                )
+                .join("; ");
+              warnings.push(
+                `No matched online "${dev}" runner satisfies requested resources (${reqDesc}). Available runners: ${availList}.`,
+              );
+            } else {
+              const withHeadroom = physicallyMatching.filter(
+                (m) => machineHasRemainingHeadroom(m, curState, reqRes).ok,
+              );
+              if (withHeadroom.length === 0) {
+                const remList = physicallyMatching
+                  .slice(0, 4)
+                  .map((m) => {
+                    const rem = computeRemainingResources(m, curState);
+                    return `${m.machineId} (${formatRemainingResourcesSummary(rem) || "no capacity reported"})`;
+                  })
+                  .join("; ");
+                warnings.push(
+                  `Not enough free compute on matching runners for requested resources (${reqDesc}) (remaining: ${remList}). Close another run, reduce requested resources, or add another machine.`,
+                );
+              }
+            }
+          }
+        } else {
+          const rems = matched.map((m) => ({
+            m,
+            rem: computeRemainingResources(m, curState),
+          }));
+          const allBusy = rems.every(({ rem }) => rem.reserved.runCount > 0);
+          const anyConstrained =
+            allBusy &&
+            rems.every(
+              ({ rem }) =>
+                (rem.total.ramMb > 0 && rem.memoryMb < effectiveMemMb) ||
+                (rem.total.cpuCores > 0 && rem.cpuCores <= 0),
+            );
+          if (anyConstrained) {
+            const remList = rems
+              .slice(0, 4)
+              .map(
+                ({ m, rem }) =>
+                  `${m.machineId} (${formatRemainingResourcesSummary(rem) || "no capacity reported"})`,
+              )
+              .join("; ");
+            warnings.push(
+              `Remaining unallocated compute on matched runners is constrained by open runs (remaining: ${remList}; estimated limit: ${effectiveMemMb} MiB).`,
+            );
+          }
+        }
+      }
       const hwPart = hwSummary ? `; ${hwSummary}` : "";
       const planSummary = `${p.mode} on ${dev} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
       return { valid: p.valid, mode: p.mode, matchedMachines, planSummary, warnings };

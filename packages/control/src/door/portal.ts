@@ -306,6 +306,21 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
+    "machines.reverify|POST|/v1/machines/:machineId/reverify|machines|compute:manage",
+    "Queue an immediate wall self-test reverification probe on an enrolled runner.",
+    "Dispatches a fresh JetStream self_test probe outside MCP to re-verify runner isolation.",
+    {
+      outputSchema: {
+        type: "object",
+        properties: {
+          queued: { type: "boolean" },
+          machineId: { type: "string" },
+        },
+        required: ["queued", "machineId"],
+      },
+    },
+  ),
+  sp(
     "runs.live|GET|/v1/runs/:runId/live|runs|runs:read",
     "Stream live run events over Server-Sent Events (SSE).",
     "Long-lived SSE event stream forwarding NATS live subjects to browsers, not an RPC MCP tool.",

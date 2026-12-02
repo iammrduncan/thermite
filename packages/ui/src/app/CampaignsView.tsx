@@ -20,9 +20,7 @@ export function CampaignsView({
   const [dryRun, setDryRun] = useState<Api.DryRunOut | null>(null);
   const [formErr, setFormErr] = useState("");
   const [busy, setBusy] = useState<"sample" | "dry" | "create" | null>(null);
-  const [allocation, setAllocation] = useState<Api.ResourceAllocation>(() =>
-    defaultResourceAllocation([]),
-  );
+  const [allocation, setAllocation] = useState<Api.ResourceAllocation>({});
   const allocTouched = useRef(false);
 
   const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
@@ -35,15 +33,16 @@ export function CampaignsView({
   });
 
   useEffect(() => {
-    if (!compute.data) return;
+    if (!compute.data || runs.loading) return;
     const machines = compute.data.machines;
     const fallback = compute.data.localHost?.host?.devices;
+    const currentRuns = runs.data ?? [];
     if (!allocTouched.current) {
-      setAllocation(defaultResourceAllocation(machines, fallback));
+      setAllocation(defaultResourceAllocation(machines, fallback, { runs: currentRuns }));
     } else {
-      setAllocation((prev) => clampResourceAllocation(prev, machines, fallback));
+      setAllocation((prev) => clampResourceAllocation(prev, machines, fallback, currentRuns));
     }
-  }, [compute.data]);
+  }, [compute.data, runs.data, runs.loading]);
 
   const onAllocationChange = (next: Api.ResourceAllocation) => {
     allocTouched.current = true;
@@ -82,10 +81,18 @@ export function CampaignsView({
         yaml: f.values.yaml,
         ...(repo ? { repoUrl: repo } : {}),
       });
+      const resources =
+        allocation.cpuCores !== undefined || allocation.memoryMb !== undefined
+          ? allocation
+          : defaultResourceAllocation(
+              compute.data?.machines ?? [],
+              compute.data?.localHost?.host?.devices,
+              { runs: runs.data ?? [] },
+            );
       const run = await client.call("runs.start", {
         campaignId: cmp.campaignId,
         live: true,
-        resources: allocation,
+        ...(Object.keys(resources).length > 0 ? { resources } : {}),
       });
       onNavigate(`#/runs/${encodeURIComponent(run.runId)}`);
     });
@@ -115,6 +122,7 @@ export function CampaignsView({
           <ResourceAllocationPicker
             machines={compute.data?.machines ?? []}
             fallbackDevices={compute.data?.localHost?.host?.devices}
+            runs={runs.data ?? []}
             value={allocation}
             onChange={onAllocationChange}
             disabled={busy !== null}

@@ -79,6 +79,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         wall: createHostTestWallPlugin(),
         devicePlugins: createBuiltinDevicePlugins(),
         heartbeatIntervalMs: 50,
+        pollTimeoutMs: 50,
         onReady: (info) => {
           readyInfo = info;
         },
@@ -157,6 +158,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         wall: createHostTestWallPlugin(),
         devicePlugins: createBuiltinDevicePlugins(),
         heartbeatIntervalMs: 40,
+        pollTimeoutMs: 50,
         signal: ac.signal,
       });
       await waitFor(() => bus.heartbeats.length >= 1);
@@ -345,6 +347,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         bus: bus.createRunnerPort(joined.machineId),
         devicePlugins,
         heartbeatIntervalMs: 60,
+        pollTimeoutMs: 50,
       });
 
       // Runner heartbeat triggers Control's real self_test job -> runner executes it -> wallPassed becomes true
@@ -646,6 +649,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         wall: createHostTestWallPlugin(),
         devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1, 0.1, 0.1] } }),
         heartbeatIntervalMs: 60_000,
+        pollTimeoutMs: 50,
       });
 
       const jobId = "job-repo-rewrite-1";
@@ -711,6 +715,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         wall: createHostTestWallPlugin(),
         devicePlugins: makePlugins(),
         heartbeatIntervalMs: 60_000,
+        pollTimeoutMs: 50,
         onReady: (info) => {
           uncCount = info.devicesCount;
         },
@@ -753,6 +758,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         wall: createHostTestWallPlugin(),
         devicePlugins: makePlugins(),
         heartbeatIntervalMs: 60_000,
+        pollTimeoutMs: 50,
         onReady: (info) => {
           conCount = info.devicesCount;
         },
@@ -937,7 +943,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
           },
         });
         try {
-          await waitFor(() => pullAttempts >= 5 && hbAttempts >= 3);
+          await waitFor(() => pullAttempts >= 5 && hbAttempts >= 3, 10_000);
         } finally {
           await handle.stop();
         }
@@ -957,6 +963,47 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         `expected rate-limited pull_loop line, got: ${stderrLines}`,
       );
       assert.equal(hbLines.length, 1, `expected rate-limited hb line, got: ${stderrLines}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("bootRunnerDaemon defaults pollTimeoutMs to 5000ms (>= 1000ms JetStream minimum)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-runner-poll-default-"));
+    try {
+      await seedRunnerConfig(dir, { machineId: "m_poll_default" });
+      const seenTimeouts: Array<number | undefined> = [];
+      let resolveFirst: (() => void) | null = null;
+      const firstPulled = new Promise<void>((r) => {
+        resolveFirst = r;
+      });
+      const handle = await bootRunnerDaemon({
+        configDir: dir,
+        wall: createHostTestWallPlugin(),
+        devicePlugins: createBuiltinDevicePlugins({ cpu: { loadAvg: () => [0.1] } }),
+        heartbeatIntervalMs: 60_000,
+        bus: {
+          transport: "memory",
+          async pullJob(timeoutMs) {
+            seenTimeouts.push(timeoutMs);
+            resolveFirst?.();
+            await new Promise((r) => setTimeout(r, 15));
+            return null;
+          },
+          publishJobResult: async () => {},
+          publishLive: async () => {},
+          publishHeartbeat: async () => {},
+          subscribeCancel: async () => ({ unsubscribe() {} }),
+          close: async () => {},
+        },
+      });
+      try {
+        await firstPulled;
+        assert.ok(seenTimeouts.length >= 1);
+        assert.equal(seenTimeouts[0], 5_000);
+      } finally {
+        await handle.stop();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

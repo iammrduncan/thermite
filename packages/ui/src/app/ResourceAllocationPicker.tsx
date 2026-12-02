@@ -9,12 +9,39 @@ const SHARE_PRESETS = [
   { label: "All", share: 1 },
 ] as const;
 
+type ClaimTotals = Readonly<{
+  cores: number;
+  ramMb: number;
+  gpus: number;
+  gpuVramMb: number;
+  runCount: number;
+}>;
+
+type PhysicalCapacity = Readonly<{
+  detected: boolean;
+  totalCores: number;
+  totalRamMb: number;
+  totalGpus: number;
+  totalGpuVramMb: number;
+  singleGpuVramMb: number;
+}>;
+
 type ResolvedCapacity = Readonly<{
   detected: boolean;
-  maxCores: number;
-  maxRamMb: number;
-  maxGpus: number;
-  maxGpuVramMb: number;
+  totalCores: number;
+  totalRamMb: number;
+  totalGpus: number;
+  totalGpuVramMb: number;
+  claimedCores: number;
+  claimedRamMb: number;
+  claimedGpus: number;
+  claimedGpuVramMb: number;
+  claimedRunCount: number;
+  availCores: number;
+  availRamMb: number;
+  availGpus: number;
+  availGpuVramMb: number;
+  exhausted: boolean;
   sourceLabel: string;
 }>;
 
@@ -26,56 +53,210 @@ function maxSingleGpuVramBytes(summary: Api.MachineResourceSummary): number {
   return max;
 }
 
+function resolvePhysical(summary: Api.MachineResourceSummary): PhysicalCapacity {
+  const detected = summary.cpuCores > 0 || summary.ramBytes > 0 || summary.gpus.length > 0;
+  const totalCores =
+    summary.cpuCores > 0 ? Math.min(1024, Math.max(1, Math.round(summary.cpuCores))) : 8;
+  const rawRamMb = summary.ramBytes > 0 ? Math.floor(summary.ramBytes / 1024 ** 2) : 16 * 1024;
+  const totalRamMb = Math.max(512, rawRamMb);
+  const totalGpus = Math.min(64, Math.max(0, summary.gpus.length));
+  const totalGpuVramMb =
+    summary.totalGpuVramBytes > 0
+      ? Math.max(512, Math.floor(summary.totalGpuVramBytes / 1024 ** 2))
+      : 0;
+  const singleVramBytes = maxSingleGpuVramBytes(summary);
+  const singleGpuVramMb =
+    singleVramBytes > 0 ? Math.max(512, Math.floor(singleVramBytes / 1024 ** 2)) : 0;
+  return { detected, totalCores, totalRamMb, totalGpus, totalGpuVramMb, singleGpuVramMb };
+}
+
+function sumClaims(runs: readonly Api.RunSummary[]): ClaimTotals {
+  let cores = 0;
+  let ramMb = 0;
+  let gpus = 0;
+  let gpuVramMb = 0;
+  let runCount = 0;
+  for (const r of runs) {
+    const res = r.resources;
+    if (!res) continue;
+    let claimed = false;
+    if (typeof res.cpuCores === "number" && Number.isFinite(res.cpuCores) && res.cpuCores > 0) {
+      cores += res.cpuCores;
+      claimed = true;
+    }
+    if (typeof res.memoryMb === "number" && Number.isFinite(res.memoryMb) && res.memoryMb > 0) {
+      ramMb += res.memoryMb;
+      claimed = true;
+    }
+    if (typeof res.gpuCount === "number" && Number.isFinite(res.gpuCount) && res.gpuCount > 0) {
+      gpus += res.gpuCount;
+      claimed = true;
+    }
+    if (
+      typeof res.gpuMemoryMb === "number" &&
+      Number.isFinite(res.gpuMemoryMb) &&
+      res.gpuMemoryMb > 0
+    ) {
+      gpuVramMb += res.gpuMemoryMb;
+      claimed = true;
+    }
+    if (claimed) runCount += 1;
+  }
+  return { cores, ramMb, gpus, gpuVramMb, runCount };
+}
+
+const floorClean = (v: number): number => Math.max(0, Math.floor(Math.round(v * 1e6) / 1e6));
+
+function buildResolved(
+  phys: PhysicalCapacity,
+  claimed: ClaimTotals,
+  sourceLabel: string,
+): ResolvedCapacity {
+  const availCores = floorClean(phys.totalCores - claimed.cores);
+  const availRamMb = floorClean(phys.totalRamMb - claimed.ramMb);
+  const availGpus = floorClean(phys.totalGpus - claimed.gpus);
+  const availGpuVramMb =
+    phys.totalGpuVramMb > 0 && availGpus > 0
+      ? Math.min(phys.singleGpuVramMb, floorClean(phys.totalGpuVramMb - claimed.gpuVramMb))
+      : 0;
+  return {
+    detected: phys.detected,
+    totalCores: phys.totalCores,
+    totalRamMb: phys.totalRamMb,
+    totalGpus: phys.totalGpus,
+    totalGpuVramMb: phys.singleGpuVramMb,
+    claimedCores: claimed.cores,
+    claimedRamMb: claimed.ramMb,
+    claimedGpus: claimed.gpus,
+    claimedGpuVramMb: claimed.gpuVramMb,
+    claimedRunCount: claimed.runCount,
+    availCores,
+    availRamMb,
+    availGpus,
+    availGpuVramMb,
+    exhausted: availCores <= 0 || availRamMb < 512,
+    sourceLabel,
+  };
+}
+
 function resolveCapacity(
   machines: readonly Api.MachineSummary[],
   fallbackDevices?: readonly Api.DeviceInfo[],
   machineId?: string,
+  runs?: readonly Api.RunSummary[],
 ): ResolvedCapacity {
   const online = machines.filter((m) => m.status === "online");
   const pinned = machineId ? online.find((m) => m.machineId === machineId) : undefined;
+  const openRuns = (runs ?? []).filter(Api.isOpenRun);
 
-  let rawCores = 0;
-  let rawRamBytes = 0;
-  let rawGpus = 0;
-  let rawGpuVramBytes = 0;
-  let sourceLabel = "Default limits";
-
-  if (pinned) {
-    const s = Api.summarizeMachineResources(pinned.devices);
-    rawCores = s.cpuCores;
-    rawRamBytes = s.ramBytes;
-    rawGpus = s.gpus.length;
-    rawGpuVramBytes = maxSingleGpuVramBytes(s);
-    sourceLabel = pinned.name;
-  } else if (online.length > 0) {
-    for (const m of online) {
-      const s = Api.summarizeMachineResources(m.devices);
-      if (s.cpuCores > rawCores) rawCores = s.cpuCores;
-      if (s.ramBytes > rawRamBytes) rawRamBytes = s.ramBytes;
-      if (s.gpus.length > rawGpus) rawGpus = s.gpus.length;
-      const vram = maxSingleGpuVramBytes(s);
-      if (vram > rawGpuVramBytes) rawGpuVramBytes = vram;
-    }
-    sourceLabel =
-      online.length === 1 ? (online[0]?.name ?? "Online machine") : `${online.length} online`;
-  } else if (fallbackDevices && fallbackDevices.length > 0) {
-    const s = Api.summarizeMachineResources(fallbackDevices);
-    rawCores = s.cpuCores;
-    rawRamBytes = s.ramBytes;
-    rawGpus = s.gpus.length;
-    rawGpuVramBytes = maxSingleGpuVramBytes(s);
-    sourceLabel = "This machine";
+  const singleTarget = pinned ?? (online.length === 1 ? online[0] : undefined);
+  if (singleTarget) {
+    const phys = resolvePhysical(Api.summarizeMachineResources(singleTarget.devices));
+    const includeUnpinned = online.length === 1;
+    const matchingRuns = openRuns.filter((r) => {
+      const rid = r.resources?.machineId;
+      return rid === singleTarget.machineId || (includeUnpinned && !rid);
+    });
+    return buildResolved(phys, sumClaims(matchingRuns), singleTarget.name);
   }
 
-  const detected = rawCores > 0 || rawRamBytes > 0 || rawGpus > 0;
-  const maxCores = rawCores > 0 ? Math.min(1024, Math.max(1, Math.round(rawCores))) : 8;
-  const rawRamMb = rawRamBytes > 0 ? Math.floor(rawRamBytes / 1024 ** 2) : 16 * 1024;
-  const maxRamMb = Math.max(512, rawRamMb);
-  const maxGpus = Math.min(64, Math.max(0, rawGpus));
-  const maxGpuVramMb =
-    rawGpuVramBytes > 0 ? Math.max(512, Math.floor(rawGpuVramBytes / 1024 ** 2)) : 0;
+  if (online.length > 1) {
+    const onlineIds = new Set(online.map((m) => m.machineId));
+    const unpinnedClaims = sumClaims(openRuns.filter((r) => !r.resources?.machineId));
+    const poolClaims = sumClaims(
+      openRuns.filter((r) => !r.resources?.machineId || onlineIds.has(r.resources.machineId)),
+    );
 
-  return { detected, maxCores, maxRamMb, maxGpus, maxGpuVramMb, sourceLabel };
+    let detected = false;
+    let totalCores = 0;
+    let totalRamMb = 0;
+    let totalGpus = 0;
+    let totalGpuVramMb = 0;
+    let bestCores = 0;
+    let bestRamMb = 0;
+    let bestGpus = 0;
+    let bestVramMb = 0;
+    let poolCoresAfterPinned = 0;
+    let poolRamAfterPinned = 0;
+    let poolGpusAfterPinned = 0;
+    let poolVramAfterPinned = 0;
+
+    for (const m of online) {
+      const phys = resolvePhysical(Api.summarizeMachineResources(m.devices));
+      if (phys.detected) detected = true;
+      if (phys.totalCores > totalCores) totalCores = phys.totalCores;
+      if (phys.totalRamMb > totalRamMb) totalRamMb = phys.totalRamMb;
+      if (phys.totalGpus > totalGpus) totalGpus = phys.totalGpus;
+      if (phys.singleGpuVramMb > totalGpuVramMb) totalGpuVramMb = phys.singleGpuVramMb;
+
+      const pinnedClaims = sumClaims(
+        openRuns.filter((r) => r.resources?.machineId === m.machineId),
+      );
+      const mCores = floorClean(phys.totalCores - pinnedClaims.cores);
+      const mRamMb = floorClean(phys.totalRamMb - pinnedClaims.ramMb);
+      const mGpus = floorClean(phys.totalGpus - pinnedClaims.gpus);
+      const mPoolVramMb =
+        phys.totalGpuVramMb > 0 && mGpus > 0
+          ? floorClean(phys.totalGpuVramMb - pinnedClaims.gpuVramMb)
+          : 0;
+      const mSingleVramMb = Math.min(phys.singleGpuVramMb, mPoolVramMb);
+
+      if (mCores > 0 && mRamMb >= 512) {
+        poolCoresAfterPinned += mCores;
+        poolRamAfterPinned += mRamMb;
+        poolGpusAfterPinned += mGpus;
+        poolVramAfterPinned += mPoolVramMb;
+        if (mCores > bestCores) bestCores = mCores;
+        if (mRamMb > bestRamMb) bestRamMb = mRamMb;
+        if (mGpus > bestGpus) bestGpus = mGpus;
+        if (mSingleVramMb > bestVramMb) bestVramMb = mSingleVramMb;
+      }
+    }
+
+    const poolAvailCores = floorClean(poolCoresAfterPinned - unpinnedClaims.cores);
+    const poolAvailRamMb = floorClean(poolRamAfterPinned - unpinnedClaims.ramMb);
+    const poolAvailGpus = floorClean(poolGpusAfterPinned - unpinnedClaims.gpus);
+    const poolAvailVramMb = floorClean(poolVramAfterPinned - unpinnedClaims.gpuVramMb);
+
+    const availCores = Math.min(bestCores, poolAvailCores);
+    const availRamMb = Math.min(bestRamMb, poolAvailRamMb);
+    const availGpus = Math.min(bestGpus, poolAvailGpus);
+    const availGpuVramMb = availGpus > 0 ? Math.min(bestVramMb, poolAvailVramMb) : 0;
+
+    return {
+      detected,
+      totalCores: totalCores || 8,
+      totalRamMb: totalRamMb || 16 * 1024,
+      totalGpus,
+      totalGpuVramMb,
+      claimedCores: poolClaims.cores,
+      claimedRamMb: poolClaims.ramMb,
+      claimedGpus: poolClaims.gpus,
+      claimedGpuVramMb: poolClaims.gpuVramMb,
+      claimedRunCount: poolClaims.runCount,
+      availCores,
+      availRamMb,
+      availGpus,
+      availGpuVramMb,
+      exhausted: availCores <= 0 || availRamMb < 512,
+      sourceLabel: `${online.length} online`,
+    };
+  }
+
+  if (fallbackDevices && fallbackDevices.length > 0) {
+    const phys = resolvePhysical(Api.summarizeMachineResources(fallbackDevices));
+    return buildResolved(phys, sumClaims(openRuns), "This machine");
+  }
+
+  const defaults: PhysicalCapacity = {
+    detected: false,
+    totalCores: 8,
+    totalRamMb: 16 * 1024,
+    totalGpus: 0,
+    totalGpuVramMb: 0,
+    singleGpuVramMb: 0,
+  };
+  return buildResolved(defaults, sumClaims(openRuns), "Default limits");
 }
 
 function snapMemoryMb(rawMb: number, maxMb: number): number {
@@ -91,10 +272,13 @@ function snapMemoryMb(rawMb: number, maxMb: number): number {
 }
 
 function mbToFloorGiB(mb: number): number {
-  return Math.max(0.5, Math.floor((mb / 1024) * 10) / 10);
+  if (mb <= 0) return 0;
+  const floored = Math.floor((mb / 1024) * 10) / 10;
+  return mb >= 512 ? Math.max(0.5, floored) : floored;
 }
 
 function mbToDisplayGiB(mb: number, maxMb: number): number {
+  if (mb <= 0 || maxMb <= 0) return 0;
   if (mb >= maxMb) return mbToFloorGiB(maxMb);
   return Math.round((mb / 1024) * 10) / 10;
 }
@@ -110,26 +294,30 @@ function buildPresetAllocation(
   machineId: string | undefined,
   includeGpu: boolean,
 ): Api.ResourceAllocation {
+  if (cap.exhausted) {
+    return machineId ? { machineId } : {};
+  }
   const cpuCores =
     share >= 1
-      ? cap.maxCores
-      : Math.max(1, Math.min(cap.maxCores, Math.round(cap.maxCores * share)));
-  const memoryMb = share >= 1 ? cap.maxRamMb : snapMemoryMb(cap.maxRamMb * share, cap.maxRamMb);
+      ? cap.availCores
+      : Math.max(1, Math.min(cap.availCores, Math.round(cap.availCores * share)));
+  const memoryMb =
+    share >= 1 ? cap.availRamMb : snapMemoryMb(cap.availRamMb * share, cap.availRamMb);
   const base: Api.ResourceAllocation = {
     cpuCores,
     memoryMb,
     ...(machineId ? { machineId } : {}),
   };
-  if (includeGpu && cap.maxGpus > 0) {
+  if (includeGpu && cap.availGpus > 0) {
     const gpuCount =
       share >= 1
-        ? cap.maxGpus
-        : Math.max(1, Math.min(cap.maxGpus, Math.round(cap.maxGpus * share)));
+        ? cap.availGpus
+        : Math.max(1, Math.min(cap.availGpus, Math.round(cap.availGpus * share)));
     const gpuMemoryMb =
-      cap.maxGpuVramMb > 0
+      cap.availGpuVramMb >= 512
         ? share >= 1
-          ? cap.maxGpuVramMb
-          : snapMemoryMb(cap.maxGpuVramMb * share, cap.maxGpuVramMb)
+          ? cap.availGpuVramMb
+          : snapMemoryMb(cap.availGpuVramMb * share, cap.availGpuVramMb)
         : undefined;
     return {
       ...base,
@@ -143,9 +331,9 @@ function buildPresetAllocation(
 export function defaultResourceAllocation(
   machines: readonly Api.MachineSummary[],
   fallbackDevices?: readonly Api.DeviceInfo[],
-  opts?: { includeGpu?: boolean },
+  opts?: { includeGpu?: boolean; runs?: readonly Api.RunSummary[] },
 ): Api.ResourceAllocation {
-  const cap = resolveCapacity(machines, fallbackDevices);
+  const cap = resolveCapacity(machines, fallbackDevices, undefined, opts?.runs);
   return buildPresetAllocation(cap, 0.5, undefined, opts?.includeGpu ?? false);
 }
 
@@ -153,39 +341,51 @@ export function clampResourceAllocation(
   value: Api.ResourceAllocation,
   machines: readonly Api.MachineSummary[],
   fallbackDevices?: readonly Api.DeviceInfo[],
+  runs?: readonly Api.RunSummary[],
 ): Api.ResourceAllocation {
   const online = machines.filter((m) => m.status === "online");
   const validMachineId =
     value.machineId && online.some((m) => m.machineId === value.machineId)
       ? value.machineId
       : undefined;
-  const cap = resolveCapacity(machines, fallbackDevices, validMachineId);
-  if (!cap.detected) return value;
+  const cap = resolveCapacity(machines, fallbackDevices, validMachineId, runs);
+  if (!cap.detected && cap.claimedRunCount === 0) return value;
+
+  if (cap.exhausted) {
+    const next: Api.ResourceAllocation = validMachineId ? { machineId: validMachineId } : {};
+    const unchanged =
+      value.cpuCores === undefined &&
+      value.memoryMb === undefined &&
+      value.gpuCount === undefined &&
+      value.gpuMemoryMb === undefined &&
+      value.machineId === validMachineId;
+    return unchanged ? value : next;
+  }
 
   let changed = validMachineId !== value.machineId;
   const cpuCores =
     value.cpuCores !== undefined
-      ? Math.max(1, Math.min(cap.maxCores, Math.round(value.cpuCores)))
+      ? Math.max(1, Math.min(cap.availCores, Math.round(value.cpuCores)))
       : undefined;
   if (cpuCores !== value.cpuCores) changed = true;
 
-  const minRamMb = Math.min(512, cap.maxRamMb);
+  const minRamMb = Math.min(512, cap.availRamMb);
   const memoryMb =
     value.memoryMb !== undefined
-      ? Math.max(minRamMb, Math.min(cap.maxRamMb, Math.round(value.memoryMb)))
+      ? Math.max(minRamMb, Math.min(cap.availRamMb, Math.round(value.memoryMb)))
       : undefined;
   if (memoryMb !== value.memoryMb) changed = true;
 
   const gpuCount =
-    value.gpuCount !== undefined && value.gpuCount > 0 && cap.maxGpus > 0
-      ? Math.min(cap.maxGpus, Math.round(value.gpuCount))
+    value.gpuCount !== undefined && value.gpuCount > 0 && cap.availGpus > 0
+      ? Math.min(cap.availGpus, Math.round(value.gpuCount))
       : undefined;
   if (gpuCount !== value.gpuCount) changed = true;
 
-  const minVramMb = cap.maxGpuVramMb > 0 ? Math.min(512, cap.maxGpuVramMb) : 0;
+  const minVramMb = cap.availGpuVramMb >= 512 ? 512 : 0;
   const gpuMemoryMb =
-    gpuCount && gpuCount > 0 && cap.maxGpuVramMb > 0 && value.gpuMemoryMb !== undefined
-      ? Math.max(minVramMb, Math.min(cap.maxGpuVramMb, Math.round(value.gpuMemoryMb)))
+    gpuCount && gpuCount > 0 && cap.availGpuVramMb >= 512 && value.gpuMemoryMb !== undefined
+      ? Math.max(minVramMb, Math.min(cap.availGpuVramMb, Math.round(value.gpuMemoryMb)))
       : undefined;
   if (gpuMemoryMb !== value.gpuMemoryMb) changed = true;
 
@@ -264,6 +464,7 @@ function NumericField({
 export function ResourceAllocationPicker({
   machines,
   fallbackDevices,
+  runs,
   value,
   onChange,
   disabled = false,
@@ -271,6 +472,7 @@ export function ResourceAllocationPicker({
 }: {
   machines: readonly Api.MachineSummary[];
   fallbackDevices?: readonly Api.DeviceInfo[];
+  runs?: readonly Api.RunSummary[];
   value: Api.ResourceAllocation;
   onChange: (next: Api.ResourceAllocation) => void;
   disabled?: boolean;
@@ -282,43 +484,67 @@ export function ResourceAllocationPicker({
     value.machineId && onlineMachines.some((m) => m.machineId === value.machineId)
       ? value.machineId
       : undefined;
-  const cap = resolveCapacity(machines, fallbackDevices, pinnedMachineId);
+  const cap = resolveCapacity(machines, fallbackDevices, pinnedMachineId, runs);
+  const exhausted = cap.exhausted;
+  const controlsDisabled = disabled || exhausted;
 
   const fallbackDefaults = buildPresetAllocation(cap, 0.5, pinnedMachineId, false);
-  const currentCores = Math.max(
-    1,
-    Math.min(cap.maxCores, Math.round(value.cpuCores ?? fallbackDefaults.cpuCores ?? 1)),
-  );
-  const minRamMb = Math.min(512, cap.maxRamMb);
-  const currentRamMb = Math.max(
-    minRamMb,
-    Math.min(cap.maxRamMb, Math.round(value.memoryMb ?? fallbackDefaults.memoryMb ?? minRamMb)),
-  );
+  const currentCores =
+    cap.availCores > 0
+      ? Math.max(
+          1,
+          Math.min(cap.availCores, Math.round(value.cpuCores ?? fallbackDefaults.cpuCores ?? 1)),
+        )
+      : 0;
+  const minRamMb = cap.availRamMb >= 512 ? 512 : 0;
+  const currentRamMb =
+    cap.availRamMb >= 512
+      ? Math.max(
+          minRamMb,
+          Math.min(
+            cap.availRamMb,
+            Math.round(value.memoryMb ?? fallbackDefaults.memoryMb ?? minRamMb),
+          ),
+        )
+      : 0;
   const currentGpuCount =
-    cap.maxGpus > 0 ? Math.max(0, Math.min(cap.maxGpus, Math.round(value.gpuCount ?? 0))) : 0;
-  const minVramMb = cap.maxGpuVramMb > 0 ? Math.min(512, cap.maxGpuVramMb) : 0;
+    cap.availGpus > 0 ? Math.max(0, Math.min(cap.availGpus, Math.round(value.gpuCount ?? 0))) : 0;
+  const minVramMb = cap.availGpuVramMb >= 512 ? 512 : 0;
   const defaultVramMb =
-    cap.maxGpuVramMb > 0 ? snapMemoryMb(cap.maxGpuVramMb * 0.5, cap.maxGpuVramMb) : 0;
+    cap.availGpuVramMb >= 512 ? snapMemoryMb(cap.availGpuVramMb * 0.5, cap.availGpuVramMb) : 0;
   const currentGpuVramMb =
-    currentGpuCount > 0 && cap.maxGpuVramMb > 0
+    currentGpuCount > 0 && cap.availGpuVramMb >= 512
       ? Math.max(
           minVramMb,
-          Math.min(cap.maxGpuVramMb, Math.round(value.gpuMemoryMb ?? defaultVramMb)),
+          Math.min(cap.availGpuVramMb, Math.round(value.gpuMemoryMb ?? defaultVramMb)),
         )
       : 0;
 
-  const maxRamGiB = mbToFloorGiB(cap.maxRamMb);
-  const minRamGiB = maxRamGiB >= 2 && currentRamMb >= 1024 ? 1 : Math.min(0.5, maxRamGiB);
-  const ramStep = maxRamGiB >= 64 ? 1 : 0.5;
-  const currentRamGiB = mbToDisplayGiB(currentRamMb, cap.maxRamMb);
+  const maxRamGiB = mbToFloorGiB(cap.availRamMb);
+  const totalRamGiB = mbToFloorGiB(cap.totalRamMb);
+  const minRamGiB =
+    cap.availRamMb < 512
+      ? 0
+      : maxRamGiB >= 2 && currentRamMb >= 1024
+        ? 1
+        : Math.min(0.5, maxRamGiB);
+  const ramStep = maxRamGiB >= 64 ? 1 : maxRamGiB > 0 && maxRamGiB < 1 ? 0.1 : 0.5;
+  const currentRamGiB = mbToDisplayGiB(currentRamMb, cap.availRamMb);
 
-  const maxVramGiB = cap.maxGpuVramMb > 0 ? mbToFloorGiB(cap.maxGpuVramMb) : 0;
-  const minVramGiB = maxVramGiB >= 2 && currentGpuVramMb >= 1024 ? 1 : Math.min(0.5, maxVramGiB);
-  const vramStep = maxVramGiB >= 64 ? 1 : 0.5;
+  const maxVramGiB = cap.availGpuVramMb > 0 ? mbToFloorGiB(cap.availGpuVramMb) : 0;
+  const totalVramGiB = cap.totalGpuVramMb > 0 ? mbToFloorGiB(cap.totalGpuVramMb) : 0;
+  const minVramGiB =
+    cap.availGpuVramMb < 512
+      ? 0
+      : maxVramGiB >= 2 && currentGpuVramMb >= 1024
+        ? 1
+        : Math.min(0.5, maxVramGiB);
+  const vramStep = maxVramGiB >= 64 ? 1 : maxVramGiB > 0 && maxVramGiB < 1 ? 0.1 : 0.5;
   const currentVramGiB =
-    cap.maxGpuVramMb > 0 ? mbToDisplayGiB(currentGpuVramMb, cap.maxGpuVramMb) : 0;
+    cap.availGpuVramMb > 0 ? mbToDisplayGiB(currentGpuVramMb, cap.availGpuVramMb) : 0;
 
   const emit = (patch: Partial<Api.ResourceAllocation>, clearKeys?: readonly string[]) => {
+    if (exhausted) return;
     const next: Record<string, unknown> = {
       cpuCores: currentCores,
       memoryMb: currentRamMb,
@@ -339,54 +565,63 @@ export function ResourceAllocationPicker({
   };
 
   const setRamFromGiB = (gib: number) => {
+    if (cap.availRamMb < 512) return;
     const mb =
       Math.abs(gib - maxRamGiB) < 0.01
-        ? cap.maxRamMb
-        : Math.max(minRamMb, Math.min(cap.maxRamMb, Math.round(gib * 1024)));
+        ? cap.availRamMb
+        : Math.max(minRamMb, Math.min(cap.availRamMb, Math.round(gib * 1024)));
     emit({ memoryMb: mb });
   };
 
   const setGpuCount = (count: number) => {
-    const clamped = Math.max(0, Math.min(cap.maxGpus, Math.round(count)));
+    const clamped = Math.max(0, Math.min(cap.availGpus, Math.round(count)));
     if (clamped <= 0) {
       emit({}, ["gpuCount", "gpuMemoryMb"]);
       return;
     }
     const nextVram =
-      cap.maxGpuVramMb > 0
+      cap.availGpuVramMb >= 512
         ? currentGpuVramMb > 0
           ? currentGpuVramMb
-          : snapMemoryMb(cap.maxGpuVramMb * 0.5, cap.maxGpuVramMb)
+          : snapMemoryMb(cap.availGpuVramMb * 0.5, cap.availGpuVramMb)
         : undefined;
     emit({ gpuCount: clamped, ...(nextVram ? { gpuMemoryMb: nextVram } : {}) });
   };
 
   const setVramFromGiB = (gib: number) => {
-    if (cap.maxGpuVramMb <= 0) return;
+    if (cap.availGpuVramMb < 512) return;
     const mb =
       Math.abs(gib - maxVramGiB) < 0.01
-        ? cap.maxGpuVramMb
-        : Math.max(minVramMb, Math.min(cap.maxGpuVramMb, Math.round(gib * 1024)));
+        ? cap.availGpuVramMb
+        : Math.max(minVramMb, Math.min(cap.availGpuVramMb, Math.round(gib * 1024)));
     emit({ gpuMemoryMb: mb });
   };
 
   const onMachineChange = (nextId: string) => {
     const nextMachineId = nextId || undefined;
-    const nextCap = resolveCapacity(machines, fallbackDevices, nextMachineId);
-    const nextMinRam = Math.min(512, nextCap.maxRamMb);
-    const nextCores = Math.max(1, Math.min(nextCap.maxCores, currentCores));
-    const nextRam = Math.max(nextMinRam, Math.min(nextCap.maxRamMb, currentRamMb));
-    const nextGpus = nextCap.maxGpus > 0 ? Math.min(nextCap.maxGpus, currentGpuCount) : 0;
-    const nextMinVram = nextCap.maxGpuVramMb > 0 ? Math.min(512, nextCap.maxGpuVramMb) : 0;
+    const nextCap = resolveCapacity(machines, fallbackDevices, nextMachineId, runs);
+    if (nextCap.exhausted) {
+      onChange(nextMachineId ? { machineId: nextMachineId } : {});
+      return;
+    }
+    if (currentCores <= 0 || currentRamMb < 512) {
+      onChange(buildPresetAllocation(nextCap, 0.5, nextMachineId, currentGpuCount > 0));
+      return;
+    }
+    const nextMinRam = Math.min(512, nextCap.availRamMb);
+    const nextCores = Math.max(1, Math.min(nextCap.availCores, currentCores));
+    const nextRam = Math.max(nextMinRam, Math.min(nextCap.availRamMb, currentRamMb));
+    const nextGpus = nextCap.availGpus > 0 ? Math.min(nextCap.availGpus, currentGpuCount) : 0;
+    const nextMinVram = nextCap.availGpuVramMb >= 512 ? 512 : 0;
     const nextVram =
-      nextGpus > 0 && nextCap.maxGpuVramMb > 0
+      nextGpus > 0 && nextCap.availGpuVramMb >= 512
         ? Math.max(
             nextMinVram,
             Math.min(
-              nextCap.maxGpuVramMb,
+              nextCap.availGpuVramMb,
               currentGpuVramMb > 0
                 ? currentGpuVramMb
-                : snapMemoryMb(nextCap.maxGpuVramMb * 0.5, nextCap.maxGpuVramMb),
+                : snapMemoryMb(nextCap.availGpuVramMb * 0.5, nextCap.availGpuVramMb),
             ),
           )
         : undefined;
@@ -400,14 +635,25 @@ export function ResourceAllocationPicker({
   };
 
   const isPresetActive = (share: number) => {
-    const preset = buildPresetAllocation(cap, share, pinnedMachineId, cap.maxGpus > 0);
+    if (exhausted) return false;
+    const preset = buildPresetAllocation(cap, share, pinnedMachineId, cap.availGpus > 0);
     if (currentCores !== preset.cpuCores || currentRamMb !== preset.memoryMb) return false;
-    if (cap.maxGpus > 0) {
+    if (cap.availGpus > 0) {
       if (currentGpuCount !== (preset.gpuCount ?? 0)) return false;
-      if (cap.maxGpuVramMb > 0 && currentGpuVramMb !== (preset.gpuMemoryMb ?? 0)) return false;
+      if (cap.availGpuVramMb >= 512 && currentGpuVramMb !== (preset.gpuMemoryMb ?? 0)) return false;
     }
     return true;
   };
+
+  const reservedSummary =
+    cap.claimedRunCount > 0
+      ? Api.formatResourceAllocation({
+          ...(cap.claimedCores > 0 ? { cpuCores: cap.claimedCores } : {}),
+          ...(cap.claimedRamMb > 0 ? { memoryMb: cap.claimedRamMb } : {}),
+          ...(cap.claimedGpus > 0 ? { gpuCount: cap.claimedGpus } : {}),
+          ...(cap.claimedGpuVramMb > 0 ? { gpuMemoryMb: cap.claimedGpuVramMb } : {}),
+        })
+      : "";
 
   const machineSelectId = `${idPrefix}-machine`;
   const cpuRangeId = `${idPrefix}-cpu-range`;
@@ -418,7 +664,7 @@ export function ResourceAllocationPicker({
   const gpuSelectId = `${idPrefix}-gpu-select`;
   const vramRangeId = `${idPrefix}-vram-range`;
   const vramNumId = `${idPrefix}-vram-num`;
-  const gpuCounts = Array.from({ length: cap.maxGpus + 1 }, (_, i) => i);
+  const gpuCounts = Array.from({ length: cap.availGpus + 1 }, (_, i) => i);
   const sliderCls =
     "h-1.5 min-w-0 flex-1 cursor-pointer accent-brand-accent disabled:cursor-not-allowed disabled:opacity-50";
 
@@ -431,42 +677,61 @@ export function ResourceAllocationPicker({
           : "flex max-w-[720px] flex-col gap-4 rounded-lg border border-border bg-sidebar p-4 text-sm"
       }
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-baseline gap-2">
-          <span className="font-semibold text-foreground">Compute allocation</span>
-          <span className="text-xs text-quiet">{cap.sourceLabel}</span>
+      <div className="flex flex-col gap-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-baseline gap-2">
+            <span className="font-semibold text-foreground">Compute allocation</span>
+            <span className="text-xs text-quiet">{cap.sourceLabel}</span>
+          </div>
+          <fieldset
+            aria-label="Share presets"
+            className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
+          >
+            {SHARE_PRESETS.map((preset) => {
+              const active = isPresetActive(preset.share);
+              return (
+                <P.Button
+                  key={preset.label}
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={controlsDisabled}
+                  aria-pressed={active}
+                  onClick={() =>
+                    onChange(
+                      buildPresetAllocation(cap, preset.share, pinnedMachineId, cap.availGpus > 0),
+                    )
+                  }
+                  className={
+                    active
+                      ? "border-brand-accent bg-brand-accent-tint text-brand-accent hover:bg-brand-accent-tint"
+                      : "bg-background text-soft hover:text-foreground"
+                  }
+                >
+                  {preset.label}
+                </P.Button>
+              );
+            })}
+          </fieldset>
         </div>
-        <fieldset
-          aria-label="Share presets"
-          className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
-        >
-          {SHARE_PRESETS.map((preset) => {
-            const active = isPresetActive(preset.share);
-            return (
-              <P.Button
-                key={preset.label}
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={disabled}
-                aria-pressed={active}
-                onClick={() =>
-                  onChange(
-                    buildPresetAllocation(cap, preset.share, pinnedMachineId, cap.maxGpus > 0),
-                  )
-                }
-                className={
-                  active
-                    ? "border-brand-accent bg-brand-accent-tint text-brand-accent hover:bg-brand-accent-tint"
-                    : "bg-background text-soft hover:text-foreground"
-                }
-              >
-                {preset.label}
-              </P.Button>
-            );
-          })}
-        </fieldset>
+        {reservedSummary && (
+          <p className="text-xs text-quiet tabular-nums">
+            {reservedSummary} reserved by {cap.claimedRunCount}{" "}
+            {cap.claimedRunCount === 1 ? "open run" : "open runs"}
+          </p>
+        )}
       </div>
+
+      {exhausted && (
+        <p
+          role="status"
+          className="rounded-md border border-needs-edge bg-needs-card px-3 py-2 text-xs text-needs"
+        >
+          {onlineMachines.length > 1 && !pinnedMachineId
+            ? "All compute across online machines is allocated to open runs. Close a run or add another machine."
+            : "All compute on this machine is allocated to open runs. Close a run or add another machine."}
+        </p>
+      )}
 
       {onlineMachines.length > 1 && (
         <div className="flex flex-col gap-1.5">
@@ -484,9 +749,14 @@ export function ResourceAllocationPicker({
             <P.NativeSelectOption value="">Any matching machine (automatic)</P.NativeSelectOption>
             {onlineMachines.map((m) => {
               const summary = Api.formatMachineResources(Api.summarizeMachineResources(m.devices));
+              const mCap = resolveCapacity(machines, fallbackDevices, m.machineId, runs);
+              const detail =
+                mCap.claimedRunCount > 0
+                  ? `${mCap.availCores}/${mCap.totalCores} cores · ${Api.formatMemoryMb(mCap.availRamMb) || "0 MiB"} avail.`
+                  : summary;
               return (
                 <P.NativeSelectOption key={m.machineId} value={m.machineId}>
-                  {summary ? `${m.name} — ${summary}` : m.name}
+                  {detail ? `${m.name} — ${detail}` : m.name}
                 </P.NativeSelectOption>
               );
             })}
@@ -501,18 +771,20 @@ export function ResourceAllocationPicker({
               CPU cores
             </label>
             <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-              {currentCores} / {cap.maxCores} {cap.maxCores === 1 ? "core" : "cores"}
+              {cap.availCores < cap.totalCores
+                ? `${currentCores} / ${cap.availCores} of ${cap.totalCores} ${cap.totalCores === 1 ? "core" : "cores"}`
+                : `${currentCores} / ${cap.availCores} ${cap.availCores === 1 ? "core" : "cores"}`}
             </P.Badge>
           </div>
           <div className="flex items-center gap-3">
             <input
               id={cpuRangeId}
               type="range"
-              min={1}
-              max={cap.maxCores}
+              min={cap.availCores > 0 ? 1 : 0}
+              max={cap.availCores}
               step={1}
               value={currentCores}
-              disabled={disabled || cap.maxCores <= 1}
+              disabled={controlsDisabled || cap.availCores <= 1}
               onChange={(e) => emit({ cpuCores: Number(e.target.value) })}
               className={sliderCls}
             />
@@ -520,11 +792,11 @@ export function ResourceAllocationPicker({
               id={cpuNumId}
               ariaLabel="CPU cores count"
               value={currentCores}
-              min={1}
-              max={cap.maxCores}
+              min={cap.availCores > 0 ? 1 : 0}
+              max={cap.availCores}
               step={1}
               integer
-              disabled={disabled || cap.maxCores <= 1}
+              disabled={controlsDisabled || cap.availCores <= 1}
               onCommit={(n) => emit({ cpuCores: n })}
             />
             <span className="w-9 text-xs text-quiet">{currentCores === 1 ? "core" : "cores"}</span>
@@ -537,7 +809,9 @@ export function ResourceAllocationPicker({
               RAM
             </label>
             <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-              {formatGiB(currentRamGiB)} / {formatGiB(maxRamGiB)} GiB
+              {cap.availRamMb < cap.totalRamMb
+                ? `${formatGiB(currentRamGiB)} / ${formatGiB(maxRamGiB)} of ${formatGiB(totalRamGiB)} GiB`
+                : `${formatGiB(currentRamGiB)} / ${formatGiB(maxRamGiB)} GiB`}
             </P.Badge>
           </div>
           <div className="flex items-center gap-3">
@@ -548,7 +822,7 @@ export function ResourceAllocationPicker({
               max={maxRamGiB}
               step={ramStep}
               value={currentRamGiB}
-              disabled={disabled || maxRamGiB <= minRamGiB}
+              disabled={controlsDisabled || maxRamGiB <= minRamGiB}
               onChange={(e) => setRamFromGiB(Number(e.target.value))}
               className={sliderCls}
             />
@@ -559,19 +833,19 @@ export function ResourceAllocationPicker({
               min={minRamGiB}
               max={maxRamGiB}
               step={ramStep}
-              disabled={disabled || maxRamGiB <= minRamGiB}
+              disabled={controlsDisabled || maxRamGiB <= minRamGiB}
               onCommit={setRamFromGiB}
             />
             <span className="w-9 text-xs text-quiet">GiB</span>
           </div>
         </div>
 
-        {cap.maxGpus >= 1 && (
+        {cap.totalGpus >= 1 && (
           <>
             <P.Separator />
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
-                {cap.maxGpus > 4 ? (
+                {cap.availGpus > 4 ? (
                   <label htmlFor={gpuSelectId} className="text-xs font-semibold text-foreground">
                     GPUs
                   </label>
@@ -581,10 +855,12 @@ export function ResourceAllocationPicker({
                   </span>
                 )}
                 <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-                  {currentGpuCount} / {cap.maxGpus} {cap.maxGpus === 1 ? "GPU" : "GPUs"}
+                  {cap.availGpus < cap.totalGpus
+                    ? `${currentGpuCount} / ${cap.availGpus} of ${cap.totalGpus} ${cap.totalGpus === 1 ? "GPU" : "GPUs"}`
+                    : `${currentGpuCount} / ${cap.availGpus} ${cap.availGpus === 1 ? "GPU" : "GPUs"}`}
                 </P.Badge>
               </div>
-              {cap.maxGpus <= 4 ? (
+              {cap.availGpus <= 4 ? (
                 <fieldset
                   aria-labelledby={gpuLabelId}
                   className="m-0 flex flex-wrap items-center gap-1.5 border-0 p-0"
@@ -597,7 +873,7 @@ export function ResourceAllocationPicker({
                         type="button"
                         size="xs"
                         variant="outline"
-                        disabled={disabled}
+                        disabled={controlsDisabled || cap.availGpus === 0}
                         aria-pressed={active}
                         onClick={() => setGpuCount(count)}
                         className={
@@ -615,7 +891,7 @@ export function ResourceAllocationPicker({
                 <P.NativeSelect
                   id={gpuSelectId}
                   size={compact ? "sm" : "default"}
-                  disabled={disabled}
+                  disabled={controlsDisabled}
                   value={String(currentGpuCount)}
                   onChange={(e) => setGpuCount(Number(e.target.value))}
                   className="w-full [&_select]:bg-background"
@@ -629,14 +905,16 @@ export function ResourceAllocationPicker({
               )}
             </div>
 
-            {currentGpuCount >= 1 && cap.maxGpuVramMb > 0 && (
+            {currentGpuCount >= 1 && cap.availGpuVramMb >= 512 && (
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor={vramRangeId} className="text-xs font-semibold text-foreground">
                     {currentGpuCount > 1 ? "GPU memory (VRAM / GPU)" : "GPU memory (VRAM)"}
                   </label>
                   <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-                    {formatGiB(currentVramGiB)} / {formatGiB(maxVramGiB)} GiB
+                    {cap.availGpuVramMb < cap.totalGpuVramMb
+                      ? `${formatGiB(currentVramGiB)} / ${formatGiB(maxVramGiB)} of ${formatGiB(totalVramGiB)} GiB`
+                      : `${formatGiB(currentVramGiB)} / ${formatGiB(maxVramGiB)} GiB`}
                   </P.Badge>
                 </div>
                 <div className="flex items-center gap-3">
@@ -647,7 +925,7 @@ export function ResourceAllocationPicker({
                     max={maxVramGiB}
                     step={vramStep}
                     value={currentVramGiB}
-                    disabled={disabled || maxVramGiB <= minVramGiB}
+                    disabled={controlsDisabled || maxVramGiB <= minVramGiB}
                     onChange={(e) => setVramFromGiB(Number(e.target.value))}
                     className={sliderCls}
                   />
@@ -658,7 +936,7 @@ export function ResourceAllocationPicker({
                     min={minVramGiB}
                     max={maxVramGiB}
                     step={vramStep}
-                    disabled={disabled || maxVramGiB <= minVramGiB}
+                    disabled={controlsDisabled || maxVramGiB <= minVramGiB}
                     onCommit={setVramFromGiB}
                   />
                   <span className="w-9 text-xs text-quiet">GiB</span>

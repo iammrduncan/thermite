@@ -769,3 +769,197 @@ resources:
     await sql.end();
   }
 });
+
+test("machines wall diagnostics, lastHeartbeatAt, POST /v1/machines/:machineId/reverify authz/fallback, and dry_run headroom warnings", async () => {
+  const sql = await createTestPgSql();
+  const bus = createTestBus();
+  const ctl = await createControlServer({ sql, bus, port: 0, noAuthLoopback: false });
+  try {
+    const boot = await postJson(`${ctl.url}/v1/auth/bootstrap`, {
+      username: "owner",
+      password: "strong-owner-password",
+    });
+    assert.equal(boot.status, 201);
+    const cookie = (boot.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const ownerClient = createThermiteClient({ baseUrl: ctl.url, headers: { cookie } });
+    const viewerTok = await ownerClient.call("tokens.create", {
+      label: "diag-viewer",
+      principalKind: "operator_token",
+      profile: "viewer",
+    });
+    const ownerTok = await ownerClient.call("tokens.create", {
+      label: "diag-owner",
+      principalKind: "operator_token",
+      profile: "owner",
+    });
+
+    const jt = await ownerClient.call("machines.token_create", {
+      label: "diag-box",
+      ttlSeconds: 300,
+    });
+    const enr = await postJson(`${ctl.url}/v1/machines/enroll`, {
+      token: jt.token,
+      publicKey: createUser().getPublicKey(),
+      name: "diag-box",
+      wallPlugin: "wall-host",
+      wallVersion: "1.0.0",
+      devices: [
+        {
+          id: "cpu-0",
+          kind: "cpu",
+          name: "CPU (8 cores)",
+          cpuCores: 8,
+          memoryBytes: 16 * 1024 * 1024 * 1024,
+          capabilities: ["cpu"],
+        },
+      ],
+    });
+    assert.equal(enr.status, 200);
+    const machineId = String(enr.body.machineId);
+
+    // Before wall check or heartbeat, optional diagnostic fields are omitted
+    const beforeGet = await ownerClient.call("machines.get", { machineId });
+    assert.equal(Object.hasOwn(beforeGet, "wallDetail"), false);
+    assert.equal(Object.hasOwn(beforeGet, "wallProofDigest"), false);
+    assert.equal(Object.hasOwn(beforeGet, "lastHeartbeatAt"), false);
+
+    // Heartbeat + failed wall check populate lastHeartbeatAt, wallDetail, wallProofDigest on both get and list
+    const rPort = bus.createRunnerPort(machineId);
+    try {
+      await rPort.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true, utilizationPct: 5 }],
+        activeJobs: [],
+      });
+    } finally {
+      await rPort.close();
+    }
+    const hbMs = ctl.record.getState().machines[machineId]?.lastHeartbeatAt;
+    assert.equal(typeof hbMs, "number");
+    const expectedHbIso = new Date(hbMs ?? 0).toISOString();
+
+    await ctl.record.dispatch({
+      type: "machine.wall_checked",
+      machineId,
+      passed: false,
+      proofDigest: "invalid:self_test_1",
+      detail: "self_test missing valid 64-hex wall proof digest",
+    });
+
+    const afterFailGet = await ownerClient.call("machines.get", { machineId });
+    assert.equal(afterFailGet.wallPassed, false);
+    assert.equal(afterFailGet.wallDetail, "self_test missing valid 64-hex wall proof digest");
+    assert.equal(afterFailGet.wallProofDigest, "invalid:self_test_1");
+    assert.equal(afterFailGet.lastHeartbeatAt, expectedHbIso);
+
+    const afterFailList = await ownerClient.call("machines.list", {});
+    const listEntry = afterFailList.machines.find((m) => m.machineId === machineId);
+    assert.ok(listEntry);
+    assert.equal(listEntry.wallDetail, "self_test missing valid 64-hex wall proof digest");
+    assert.equal(listEntry.wallProofDigest, "invalid:self_test_1");
+    assert.equal(listEntry.lastHeartbeatAt, expectedHbIso);
+
+    // POST /v1/machines/:machineId/reverify enforces authz (401/403), 404, 202 (online & draining), and 409 (retired)
+    const noAuth = await fetch(`${ctl.url}/v1/machines/${machineId}/reverify`, { method: "POST" });
+    assert.equal(noAuth.status, 401);
+
+    const viewerRes = await fetch(`${ctl.url}/v1/machines/${machineId}/reverify`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${viewerTok.token}` },
+    });
+    assert.equal(viewerRes.status, 403);
+
+    const missingRes = await fetch(`${ctl.url}/v1/machines/m_nonexistent/reverify`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerTok.token}` },
+    });
+    assert.equal(missingRes.status, 404);
+
+    const onlineRes = await fetch(`${ctl.url}/v1/machines/${machineId}/reverify`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerTok.token}` },
+    });
+    assert.equal(onlineRes.status, 202);
+    assert.equal(onlineRes.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await onlineRes.json(), { queued: true, machineId });
+
+    await ownerClient.call("machines.drain", { machineId });
+    const drainingRes = await fetch(`${ctl.url}/v1/machines/${machineId}/reverify`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerTok.token}` },
+    });
+    assert.equal(drainingRes.status, 202);
+    assert.deepEqual(await drainingRes.json(), { queued: true, machineId });
+
+    await ownerClient.call("machines.retire", { machineId });
+    const retiredRes = await fetch(`${ctl.url}/v1/machines/${machineId}/reverify`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerTok.token}` },
+    });
+    assert.equal(retiredRes.status, 409);
+
+    // campaigns.dry_run warns when remaining unallocated headroom is lower than requested
+    const jt2 = await ownerClient.call("machines.token_create", {
+      label: "headroom-box",
+      ttlSeconds: 300,
+    });
+    const enr2 = await postJson(`${ctl.url}/v1/machines/enroll`, {
+      token: jt2.token,
+      publicKey: createUser().getPublicKey(),
+      name: "headroom-box",
+      wallPlugin: "wall-host",
+      wallVersion: "1.0.0",
+      devices: [
+        {
+          id: "cpu-0",
+          kind: "cpu",
+          name: "CPU (8 cores)",
+          cpuCores: 8,
+          memoryBytes: 16 * 1024 * 1024 * 1024,
+          capabilities: ["cpu"],
+        },
+      ],
+    });
+    assert.equal(enr2.status, 200);
+
+    const cmp = await ownerClient.call("campaigns.create", {
+      name: "headroom-cmp",
+      yaml: "name: headroom-cmp\nmode: hill_climb\ndevice: cpu\nrun: ./bench\n",
+    });
+    const runA = await ownerClient.call("runs.start", {
+      campaignId: cmp.campaignId,
+      resources: { cpuCores: 4, memoryMb: 8192 },
+    });
+
+    const dryOver = await ownerClient.call("campaigns.dry_run", {
+      yaml: "name: dry-over\nmode: hill_climb\ndevice: cpu\nrun: ./bench\nresources:\n  cpuCores: 6\n",
+    });
+    assert.equal(dryOver.valid, true);
+    assert.ok(
+      dryOver.warnings.some((w) => /Not enough free compute/i.test(w) && /4\/8 CPU cores/.test(w)),
+      `Expected headroom warning, got: ${JSON.stringify(dryOver.warnings)}`,
+    );
+
+    const dryFits = await ownerClient.call("campaigns.dry_run", {
+      yaml: "name: dry-fits\nmode: hill_climb\ndevice: cpu\nrun: ./bench\nresources:\n  cpuCores: 4\n",
+    });
+    assert.equal(dryFits.valid, true);
+    assert.equal(
+      dryFits.warnings.some((w) => /Not enough free compute/i.test(w)),
+      false,
+    );
+
+    // Closing run A releases its 4 cores so dry_run for 6 cores no longer warns
+    await ownerClient.call("runs.close", { runId: runA.runId });
+    const dryAfterClose = await ownerClient.call("campaigns.dry_run", {
+      yaml: "name: dry-over\nmode: hill_climb\ndevice: cpu\nrun: ./bench\nresources:\n  cpuCores: 6\n",
+    });
+    assert.equal(
+      dryAfterClose.warnings.some((w) => /Not enough free compute/i.test(w)),
+      false,
+    );
+  } finally {
+    await ctl.close();
+    await bus.close();
+    await sql.end();
+  }
+});
