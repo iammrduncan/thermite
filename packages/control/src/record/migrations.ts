@@ -97,6 +97,11 @@ export const MIGRATIONS: readonly ControlMigration[] = [
     "CREATE INDEX IF NOT EXISTS kb_chunks_trgm ON kb_chunks USING gin (content gin_trgm_ops)",
     "CREATE INDEX IF NOT EXISTS kb_items_title_trgm ON kb_items USING gin (title gin_trgm_ops)",
   ]),
+  mig("010_owner_profile", "thermite_owners", [
+    "ALTER TABLE thermite_owners ADD COLUMN IF NOT EXISTS display_name TEXT",
+    "ALTER TABLE thermite_owners ADD COLUMN IF NOT EXISTS avatar_url TEXT",
+    "ALTER TABLE thermite_owners ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+  ]),
 ];
 
 export async function migrateControlDb(sql: PluginSql): Promise<void> {

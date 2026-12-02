@@ -18,7 +18,7 @@ class PortalFault extends Component<{ children: ReactNode }, { fault: string }> 
     return (
       <Alone>
         <Failure
-          said={`The API & MCP portal hit an error: ${this.state.fault}. Reload the page.`}
+          said={`The Docs & API portal hit an error: ${this.state.fault}. Reload the page.`}
           again={() => location.reload()}
         />
       </Alone>

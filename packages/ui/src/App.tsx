@@ -27,6 +27,7 @@ import { ComputeView } from "./app/ComputeView.tsx";
 import { HomeView } from "./app/HomeView.tsx";
 import { KnowledgeView } from "./app/KnowledgeView.tsx";
 import { Onboarding } from "./app/Onboarding.tsx";
+import { ProfileView } from "./app/ProfileView.tsx";
 import {
   installPluginRuntimeBridge,
   loadModule,
@@ -40,7 +41,7 @@ import { Mark } from "./brand/index.ts";
 import "./portal/theme.css";
 
 const THEME_KEY = "thermite-theme";
-const SIMPLE = new Set(["onboarding", "compute", "knowledge", "campaigns", "setup"]);
+const SIMPLE = new Set(["onboarding", "compute", "knowledge", "campaigns", "setup", "profile"]);
 const CORE_NAV = [
   ["home", "Home", HomeIcon],
   ["compute", "Compute", CpuIcon],
@@ -50,7 +51,7 @@ const CORE_NAV = [
 ] as const;
 
 type Route =
-  | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" }
+  | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" | "profile" }
   | { kind: "setup"; section?: string }
   | { kind: "run"; runId: string }
   | { kind: "plugin"; pluginId: string };
@@ -67,7 +68,9 @@ function parseHash(raw: string): Route {
   const clean = raw.replace(/^#\/?/, "").split(/[?#]/, 1)[0] ?? "";
   const path = clean.replace(/\/+$/, "");
   if (SIMPLE.has(path))
-    return { kind: path as "onboarding" | "compute" | "knowledge" | "campaigns" | "setup" };
+    return {
+      kind: path as "onboarding" | "compute" | "knowledge" | "campaigns" | "setup" | "profile",
+    };
   if (path.startsWith("setup/") && path.length > 6) {
     const seg = path.slice(6).split("/", 1)[0] ?? "";
     return seg ? { kind: "setup", section: safeDecode(seg) } : { kind: "setup" };
@@ -289,6 +292,18 @@ export function App() {
       .catch(() => {})
       .then(() => loadSession(false))
       .then(() => navigate("#/onboarding"));
+  const handleProfileUpdated = useCallback((profile: Api.OwnerProfile) => {
+    setAuth((prev) => {
+      if (!prev) return prev;
+      const { displayName: _prevDisplayName, ...rest } = prev;
+      return {
+        ...rest,
+        username: profile.username,
+        ...(profile.displayName ? { displayName: profile.displayName } : {}),
+        avatarUrl: profile.avatarUrl,
+      };
+    });
+  }, []);
   const restartOnboarding = async () => {
     const next: Api.OnboardingState = { step: 2, completed: false };
     await client.call("settings.update", { patch: { onboarding: next } });
@@ -363,8 +378,14 @@ export function App() {
               {theme.isDark ? "Light theme" : "Dark theme"}
             </span>
           </button>
-          <M.NavLine out icon={BookMarkedIcon} label="API & MCP Portal" href="/docs" />
-          <M.NavAccount name={auth.username ?? auth.principalId ?? "Owner"} onSignOut={signOut} />
+          <M.NavLine out icon={BookMarkedIcon} label="Docs & API" href="/docs" />
+          <M.NavAccount
+            name={auth.displayName || auth.username || auth.principalId || "Owner"}
+            avatarUrl={auth.avatarUrl}
+            href="#/profile"
+            chosen={route.kind === "profile"}
+            onSignOut={signOut}
+          />
         </>
       }
     >
@@ -373,6 +394,9 @@ export function App() {
       {route.kind === "knowledge" && <KnowledgeView client={client} />}
       {route.kind === "campaigns" && <CampaignsView client={client} onNavigate={navigate} />}
       {route.kind === "run" && <RunView runId={route.runId} client={client} />}
+      {route.kind === "profile" && (
+        <ProfileView auth={auth} onProfileUpdated={handleProfileUpdated} onSignOut={signOut} />
+      )}
       {route.kind === "setup" && (
         <SetupView
           key={route.section ?? "setup"}

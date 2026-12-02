@@ -95,6 +95,33 @@ const strObj = (keys: S, req = keys): Schema => {
 };
 const LOGIN_IN = strObj("username password");
 const LOGIN_OUT = strObj("ownerId username expiresAt");
+const NULLABLE_STR: Schema = { anyOf: [{ type: "string" }, { type: "null" }] };
+const OWNER_PROFILE_IN: Schema = {
+  type: "object",
+  properties: {
+    username: { type: "string" },
+    displayName: NULLABLE_STR,
+    avatarUrl: NULLABLE_STR,
+  },
+};
+const OWNER_PROFILE_OUT: Schema = {
+  type: "object",
+  properties: {
+    profile: {
+      type: "object",
+      properties: {
+        ownerId: { type: "string" },
+        username: { type: "string" },
+        displayName: NULLABLE_STR,
+        avatarUrl: NULLABLE_STR,
+        createdAt: { type: "string" },
+        updatedAt: { type: "string" },
+      },
+      required: ["ownerId", "username", "displayName", "avatarUrl", "createdAt", "updatedAt"],
+    },
+  },
+  required: ["profile"],
+};
 const MCP_IN: Schema = {
   type: "object",
   properties: {
@@ -147,7 +174,7 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     "Public bootstrap and session probe used by web UIs to resume onboarding or sign-in cleanly.",
     {
       outputSchema: strObj(
-        "hasOwner authenticated username principalId noAuthLoopback",
+        "hasOwner authenticated username displayName avatarUrl principalId noAuthLoopback",
         "hasOwner authenticated noAuthLoopback",
       ),
     },
@@ -188,6 +215,35 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
         properties: { principalId: { type: "string" }, grant: { type: "object" } },
         required: ["principalId", "grant"],
       },
+    },
+  ),
+  sp(
+    "auth.profile_get|GET|/v1/auth/profile|auth|session_cookie",
+    "Read the signed-in owner's profile details.",
+    "Owner browser session account route; Bearer tokens cannot read or mutate owner credentials.",
+    { outputSchema: OWNER_PROFILE_OUT },
+  ),
+  sp(
+    "auth.profile_update|PATCH|/v1/auth/profile|auth|session_cookie",
+    "Update the signed-in owner's username, display name, or avatar.",
+    "Owner browser session account route; Bearer tokens cannot read or mutate owner credentials.",
+    {
+      exampleInput: { displayName: "Thermite Owner" },
+      inputSchema: OWNER_PROFILE_IN,
+      outputSchema: OWNER_PROFILE_OUT,
+    },
+  ),
+  sp(
+    "auth.password_change|POST|/v1/auth/password|auth|session_cookie",
+    "Change the signed-in owner's password and invalidate other sessions.",
+    "Interactive owner credential rotation requiring the active browser session and current password.",
+    {
+      exampleInput: {
+        currentPassword: "current-password",
+        newPassword: "new-strong-password",
+      },
+      inputSchema: strObj("currentPassword newPassword"),
+      outputSchema: strObj("ok"),
     },
   ),
   sp(
@@ -572,7 +628,11 @@ export function buildOpenApiSpec(
       summary: ep.summary,
       tags: [ep.group],
       ...(params.length ? { parameters: params } : {}),
-      ...(ep.auth === "none" || ep.auth === "join_token" ? { security: [] } : {}),
+      ...(ep.auth === "none" || ep.auth === "join_token"
+        ? { security: [] }
+        : ep.auth === "session_cookie"
+          ? { security: [{ sessionCookie: [] }] }
+          : {}),
       ...(ep.inputSchema
         ? {
             requestBody: {

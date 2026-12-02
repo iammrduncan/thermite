@@ -17,6 +17,10 @@ RUN npm ci
 
 COPY packages ./packages
 COPY plugins ./plugins
+COPY README.md agent-setup.txt SECURITY.md ./
+COPY docs/v1-quickstart.md ./docs/
+COPY docs/reference ./docs/reference
+COPY docs/plan/v1 ./docs/plan/v1
 
 RUN npm run build:ui && npm prune --omit=dev
 

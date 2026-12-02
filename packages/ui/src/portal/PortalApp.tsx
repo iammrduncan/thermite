@@ -1,10 +1,12 @@
 import { Loading, type Tab, Tabs, Wrong } from "@iammrduncan/magnesium/parts";
 import { Button } from "@iammrduncan/magnesium/primitives";
-import { ExternalLinkIcon, MenuIcon, MoonIcon, SunIcon } from "lucide-react";
+import { ArrowLeftIcon, ExternalLinkIcon, MenuIcon, MoonIcon, SunIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Mark } from "../brand/index.ts";
 import { ApiReference } from "./ApiReference.tsx";
 import { AuthBar } from "./AuthBar.tsx";
+import { DocsView } from "./DocsView.tsx";
+import { buildDocHash, DEFAULT_DOC_SLUG, getDocBySlug } from "./docs-catalog.ts";
 import { type McpCallResult, type McpListResult, McpMatrix } from "./McpMatrix.tsx";
 import {
   type ApiCatalog,
@@ -27,6 +29,53 @@ import {
 } from "./types.ts";
 
 const THEME_STORAGE_KEY = "thermite-portal-theme";
+
+type PortalRoute =
+  | { readonly view: "docs"; readonly docSlug: string; readonly anchor?: string }
+  | { readonly view: "api"; readonly itemKey?: string }
+  | { readonly view: "mcp" };
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parsePortalHash(raw: string): PortalRoute {
+  const stripped = raw.replace(/^#\/?/, "");
+  if (!stripped || stripped === "docs" || stripped === "docs/") {
+    return { view: "docs", docSlug: DEFAULT_DOC_SLUG };
+  }
+  if (stripped.startsWith("docs/")) {
+    const rest = stripped.slice(5);
+    const hashIdx = rest.indexOf("#");
+    const slugPart = (hashIdx >= 0 ? rest.slice(0, hashIdx) : rest).replace(/\/+$/, "");
+    const anchor = hashIdx >= 0 ? safeDecode(rest.slice(hashIdx + 1)) : undefined;
+    const valid = getDocBySlug(safeDecode(slugPart));
+    const docSlug = valid ? valid.slug : DEFAULT_DOC_SLUG;
+    return anchor ? { view: "docs", docSlug, anchor } : { view: "docs", docSlug };
+  }
+  if (stripped === "api" || stripped === "api/") {
+    return { view: "api" };
+  }
+  if (stripped.startsWith("api/")) {
+    const itemKey = safeDecode(stripped.slice(4).replace(/\/+$/, ""));
+    return itemKey ? { view: "api", itemKey } : { view: "api" };
+  }
+  if (stripped === "mcp" || stripped === "mcp/") {
+    return { view: "mcp" };
+  }
+  return { view: "docs", docSlug: DEFAULT_DOC_SLUG };
+}
+
+function setLocationHash(nextHash: string) {
+  if (typeof window === "undefined") return;
+  if (window.location.hash !== nextHash) {
+    window.location.hash = nextHash;
+  }
+}
 
 function readInitialTheme(): { mode: "system" | "light" | "dark"; isDark: boolean } {
   const prefersDark =
@@ -56,13 +105,29 @@ function applyThemeClasses(mode: "system" | "light" | "dark", isDark: boolean) {
 }
 
 export function PortalApp() {
+  const initialRoute = useMemo(
+    () => parsePortalHash(typeof window !== "undefined" ? window.location.hash : ""),
+    [],
+  );
+
   const [theme, setTheme] = useState(readInitialTheme);
   const [catalog, setCatalog] = useState<ApiCatalog | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [devDemo, setDevDemo] = useState<DevDemoPayload | null>(null);
   const [liveIds, setLiveIds] = useState<Record<string, string>>({});
 
-  const [view, setView] = useState<PortalView>("api");
+  const [view, setView] = useState<PortalView>(initialRoute.view);
+  const [docSlug, setDocSlug] = useState<string>(
+    initialRoute.view === "docs" ? initialRoute.docSlug : DEFAULT_DOC_SLUG,
+  );
+  const [pendingAnchor, setPendingAnchor] = useState<{
+    readonly slug: string;
+    readonly anchor: string;
+  } | null>(
+    initialRoute.view === "docs" && initialRoute.anchor
+      ? { slug: initialRoute.docSlug, anchor: initialRoute.anchor }
+      : null,
+  );
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [authMode, setAuthMode] = useState<AuthMode>("unauth");
@@ -73,7 +138,9 @@ export function PortalApp() {
     summary: "Not verified",
   });
 
-  const [selectedKey, setSelectedKey] = useState<string>("action:runs.list");
+  const [selectedKey, setSelectedKey] = useState<string>(
+    initialRoute.view === "api" && initialRoute.itemKey ? initialRoute.itemKey : "action:runs.list",
+  );
   const [paramVals, setParamVals] = useState<Record<string, string>>({});
   const [queryVals, setQueryVals] = useState<Record<string, string>>({});
   const [bodyText, setBodyText] = useState("{}");
@@ -91,16 +158,21 @@ export function PortalApp() {
   const chromeRef = useRef<HTMLDivElement>(null);
   const liveIdsRef = useRef(liveIds);
   liveIdsRef.current = liveIds;
+  const selectedKeyRef = useRef(selectedKey);
+  selectedKeyRef.current = selectedKey;
+  const docSlugRef = useRef(docSlug);
+  docSlugRef.current = docSlug;
 
   // Measure sticky top chrome height dynamically so desktop sidebars never clip or overhang.
   useEffect(() => {
     const chromeEl = chromeRef.current;
     const rootEl = rootRef.current;
-    if (!chromeEl || !rootEl || typeof ResizeObserver === "undefined") return;
+    if (!chromeEl || !rootEl) return;
     const syncHeight = () => {
       rootEl.style.setProperty("--portal-chrome-h", `${chromeEl.offsetHeight}px`);
     };
     syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(syncHeight);
     observer.observe(chromeEl);
     return () => observer.disconnect();
@@ -133,10 +205,63 @@ export function PortalApp() {
   );
 
   const items = useMemo(() => allCatalogItems(catalog), [catalog]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
   const selectedItem: PortalItem | null = useMemo(() => {
     if (items.length === 0) return null;
     return items.find((item) => item.key === selectedKey) ?? items[0] ?? null;
   }, [items, selectedKey]);
+
+  const applySelectedItemInputs = useCallback(
+    (key: string, catalogItems: readonly PortalItem[]) => {
+      const nextItem = catalogItems.find((item) => item.key === key) ?? null;
+      if (!nextItem) return;
+      const inputs = initialTryInputs(nextItem, liveIdsRef.current);
+      setParamVals(inputs.paramVals);
+      setQueryVals(inputs.queryVals);
+      setBodyText(inputs.bodyText);
+      setTryResponse(null);
+    },
+    [],
+  );
+
+  // Keep view, active doc, and selected API endpoint synchronized with browser hash navigation.
+  useEffect(() => {
+    const onHashChange = () => {
+      const route = parsePortalHash(window.location.hash);
+      setDrawerOpen(false);
+      setView(route.view);
+      if (route.view === "docs") {
+        const slugChanged = route.docSlug !== docSlugRef.current;
+        setDocSlug(route.docSlug);
+        if (route.anchor) {
+          setPendingAnchor({ slug: route.docSlug, anchor: route.anchor });
+        } else {
+          setPendingAnchor(null);
+          if (slugChanged) window.scrollTo({ top: 0 });
+        }
+      } else if (route.view === "api" && route.itemKey) {
+        if (route.itemKey !== selectedKeyRef.current) {
+          setSelectedKey(route.itemKey);
+          applySelectedItemInputs(route.itemKey, itemsRef.current);
+        }
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [applySelectedItemInputs]);
+
+  // Scroll to anchored heading after navigating to a doc page with a hash fragment.
+  useEffect(() => {
+    if (view !== "docs" || !pendingAnchor || pendingAnchor.slug !== docSlug) return;
+    const targetId = pendingAnchor.anchor;
+    const raf = window.requestAnimationFrame(() => {
+      document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      setPendingAnchor(null);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [view, docSlug, pendingAnchor]);
 
   const verifyIdentityWith = useCallback(
     async (mode: AuthMode, token: string, role: "" | InternalRoleKey) => {
@@ -221,7 +346,11 @@ export function PortalApp() {
       setAuthMode(initialMode);
 
       const all = allCatalogItems(cat);
-      const initialItem = all.find((x) => x.key === "action:runs.list") ?? all[0] ?? null;
+      const initialItem =
+        all.find((x) => x.key === selectedKeyRef.current) ??
+        all.find((x) => x.key === "action:runs.list") ??
+        all[0] ??
+        null;
       if (initialItem) {
         setSelectedKey(initialItem.key);
         const inputs = initialTryInputs(initialItem, initialIds);
@@ -249,14 +378,46 @@ export function PortalApp() {
     void bootPortal();
   }, [bootPortal]);
 
+  function handleSelectView(nextView: PortalView) {
+    setView(nextView);
+    setDrawerOpen(false);
+    if (nextView === "docs") {
+      setLocationHash(buildDocHash(docSlug));
+    } else if (nextView === "api") {
+      setLocationHash("#/api");
+    } else {
+      setLocationHash("#/mcp");
+    }
+  }
+
+  function handleSelectDoc(slug: string, anchor?: string) {
+    const validSlug = getDocBySlug(slug)?.slug ?? DEFAULT_DOC_SLUG;
+    const sameDoc = view === "docs" && validSlug === docSlug;
+    setView("docs");
+    setDocSlug(validSlug);
+    setDrawerOpen(false);
+    setLocationHash(buildDocHash(validSlug, anchor));
+    if (anchor) {
+      if (sameDoc) {
+        document.getElementById(anchor)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        setPendingAnchor({ slug: validSlug, anchor });
+      }
+    } else {
+      setPendingAnchor(null);
+      window.scrollTo({ top: 0 });
+    }
+  }
+
+  function handleScrollAnchor(anchor: string) {
+    setLocationHash(buildDocHash(docSlug, anchor));
+    document.getElementById(anchor)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
   function handleSelectItem(key: string) {
     setSelectedKey(key);
-    const nextItem = items.find((item) => item.key === key) ?? null;
-    const inputs = initialTryInputs(nextItem, liveIdsRef.current);
-    setParamVals(inputs.paramVals);
-    setQueryVals(inputs.queryVals);
-    setBodyText(inputs.bodyText);
-    setTryResponse(null);
+    applySelectedItemInputs(key, items);
+    setLocationHash(`#/api/${key}`);
   }
 
   function handleResetInputs() {
@@ -486,7 +647,7 @@ export function PortalApp() {
 
   function handleOpenInMcp(toolName: string) {
     handleSelectMcpTool(toolName);
-    setView("mcp");
+    handleSelectView("mcp");
   }
 
   function handleSwitchProfileAndList(profile: PolicyProfileKey) {
@@ -500,18 +661,25 @@ export function PortalApp() {
   const totalEndpoints = catalog
     ? catalog.summary.totalActions + catalog.summary.nonMcpEndpoints
     : 0;
+  const mcpSummaryLabel = catalog
+    ? `${catalog.summary.mcpExposedCount}/${catalog.summary.totalActions}`
+    : "";
   const viewTabs: readonly Tab[] = [
+    {
+      id: "docs",
+      label: "Docs",
+    },
     {
       id: "api",
       label: catalog ? `API Reference (${totalEndpoints})` : "API Reference",
     },
     {
       id: "mcp",
-      label: catalog
-        ? `MCP Tools & Coverage (${catalog.summary.mcpExposedCount}/${catalog.summary.totalActions})`
-        : "MCP Tools & Coverage",
+      label: catalog ? `MCP Tools & Coverage (${mcpSummaryLabel})` : "MCP Tools & Coverage",
     },
   ];
+
+  const showMobileDrawerButton = view === "docs" || view === "api";
 
   return (
     <div ref={rootRef} className="min-h-dvh bg-background text-foreground">
@@ -520,34 +688,41 @@ export function PortalApp() {
         <header className="sticky top-0 z-40 border-b border-border bg-background lg:static">
           <div className="mx-auto flex min-h-11 max-w-[1600px] flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-1 sm:px-4 lg:min-h-12">
             <div className="flex min-w-0 items-center gap-2.5">
-              {view === "api" && (
+              {showMobileDrawerButton && (
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   className="lg:hidden"
-                  aria-label="Open endpoints menu"
+                  aria-label={view === "docs" ? "Open documentation menu" : "Open endpoints menu"}
                   onClick={() => setDrawerOpen(true)}
                 >
                   <MenuIcon className="size-3.5" aria-hidden="true" />
-                  <span>Endpoints</span>
+                  <span>{view === "docs" ? "Docs" : "Endpoints"}</span>
                 </Button>
               )}
 
-              <div className="flex items-center gap-2">
+              <a
+                href={buildDocHash(DEFAULT_DOC_SLUG)}
+                onClick={(e) => {
+                  e.preventDefault();
+                  handleSelectDoc(DEFAULT_DOC_SLUG);
+                }}
+                className="flex items-center gap-2 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
                 <Mark className="size-6 sm:size-7" />
                 <span className="text-sm font-semibold tracking-tight text-foreground">
                   Thermite
                 </span>
                 <span className="hidden border-l border-border pl-2 text-xs text-quiet sm:inline">
-                  API &amp; MCP Portal
+                  Docs &amp; API
                 </span>
                 {catalog && (
                   <span className="hidden font-mono text-[11px] text-quiet md:inline">
                     v{catalog.version}
                   </span>
                 )}
-              </div>
+              </a>
             </div>
 
             <div className="portal-header-tabs order-3 w-full border-t border-border md:order-2 md:w-auto md:border-t-0">
@@ -555,16 +730,23 @@ export function PortalApp() {
                 label="Portal sections"
                 tabs={viewTabs}
                 chosen={view}
-                onChoose={(id) => setView(id as PortalView)}
+                onChoose={(id) => handleSelectView(id as PortalView)}
               />
             </div>
 
             <div className="order-2 flex items-center gap-1.5 md:order-3">
               <a
+                href={apiUrl("/")}
+                className="hidden h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-soft transition-colors hover:bg-chosen hover:text-foreground sm:inline-flex"
+              >
+                <ArrowLeftIcon className="size-3 text-quiet" aria-hidden="true" />
+                <span>Back to app</span>
+              </a>
+              <a
                 href={apiUrl("/v1/openapi.json")}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="hidden h-7 items-center gap-1 rounded-md px-2 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground sm:inline-flex"
+                className="hidden h-7 items-center gap-1 rounded-md px-2 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground lg:inline-flex"
               >
                 OpenAPI 3.1
                 <ExternalLinkIcon className="size-3 text-quiet" aria-hidden="true" />
@@ -573,7 +755,7 @@ export function PortalApp() {
                 href={apiUrl("/v1/catalog.json")}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="hidden h-7 items-center gap-1 rounded-md px-2 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground sm:inline-flex"
+                className="hidden h-7 items-center gap-1 rounded-md px-2 text-xs text-soft transition-colors hover:bg-chosen hover:text-foreground xl:inline-flex"
               >
                 Catalog JSON
                 <ExternalLinkIcon className="size-3 text-quiet" aria-hidden="true" />
@@ -601,21 +783,35 @@ export function PortalApp() {
           </div>
         </header>
 
-        <AuthBar
-          devDemo={devDemo}
-          byProfile={catalog?.summary.byProfile}
-          authMode={authMode}
-          customToken={customToken}
-          identity={identity}
-          onSelectAuthMode={handleSelectAuthMode}
-          onChangeCustomToken={handleChangeCustomToken}
-          onVerifyIdentity={() => void verifyIdentityWith(authMode, activeToken, internalRole)}
-          onCookieSessionChange={handleCookieSessionChange}
-        />
+        {(view === "api" || view === "mcp") && (
+          <AuthBar
+            devDemo={devDemo}
+            byProfile={catalog?.summary.byProfile}
+            authMode={authMode}
+            customToken={customToken}
+            identity={identity}
+            onSelectAuthMode={handleSelectAuthMode}
+            onChangeCustomToken={handleChangeCustomToken}
+            onVerifyIdentity={() => void verifyIdentityWith(authMode, activeToken, internalRole)}
+            onCookieSessionChange={handleCookieSessionChange}
+          />
+        )}
       </div>
 
       <main className="min-w-0">
-        {loadError ? (
+        {view === "docs" ? (
+          <DocsView
+            activeSlug={docSlug}
+            apiEndpointCount={totalEndpoints}
+            mcpSummaryLabel={mcpSummaryLabel}
+            drawerOpen={drawerOpen}
+            onDrawerOpenChange={setDrawerOpen}
+            onSelectDoc={handleSelectDoc}
+            onOpenApi={() => handleSelectView("api")}
+            onOpenMcp={() => handleSelectView("mcp")}
+            onScrollAnchor={handleScrollAnchor}
+          />
+        ) : loadError ? (
           <div className="mx-auto max-w-2xl px-6 py-10">
             <Wrong said={loadError}>
               <Button type="button" variant="outline" size="sm" onClick={() => void bootPortal()}>
@@ -669,20 +865,28 @@ export function PortalApp() {
             onRunCall={() => void handleRunMcpCall()}
             onSwitchProfileAndList={handleSwitchProfileAndList}
             onJumpToApiAction={(name) => {
-              handleSelectItem(`action:${name}`);
+              const key = `action:${name}`;
               setView("api");
+              handleSelectItem(key);
             }}
             onJumpToSpecialRoute={(id) => {
-              handleSelectItem(`special:${id}`);
+              const key = `special:${id}`;
               setView("api");
+              handleSelectItem(key);
             }}
           />
         )}
       </main>
 
-      {/* Mobile spec links footer so OpenAPI 3.1 & Catalog JSON stay reachable on both tabs */}
-      <footer className="flex items-center justify-between border-t border-border bg-sidebar px-4 py-3 text-xs text-quiet sm:hidden">
-        <span>Machine specs</span>
+      {/* Compact footer keeps app return link and machine specs reachable below desktop width */}
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-sidebar px-4 py-3 text-xs text-quiet xl:hidden">
+        <a
+          href={apiUrl("/")}
+          className="inline-flex items-center gap-1 font-medium text-soft hover:text-foreground"
+        >
+          <ArrowLeftIcon className="size-3" aria-hidden="true" />
+          <span>Back to app</span>
+        </a>
         <div className="flex items-center gap-3">
           <a
             href={apiUrl("/v1/openapi.json")}

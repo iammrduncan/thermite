@@ -84,6 +84,9 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/auth/login", "post"],
       ["/v1/auth/logout", "post"],
       ["/v1/auth/me", "get"],
+      ["/v1/auth/profile", "get"],
+      ["/v1/auth/profile", "patch"],
+      ["/v1/auth/password", "post"],
       ["/v1/machines/preflight", "post"],
       ["/v1/machines/local-host", "get"],
       ["/v1/machines/local-host/configure", "post"],
@@ -109,7 +112,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 24);
+    assert.equal(cat.summary.nonMcpEndpoints, 27);
     assert.equal(cat.summary.byProfile.owner, CORE_ACTIONS.length);
     assert.equal(cat.summary.byProfile.run_worker, 0);
     assert.equal(cat.summary.byProfile.run_advisor, 0);
@@ -168,6 +171,9 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/auth/login",
       "POST /v1/auth/logout",
       "GET /v1/auth/me",
+      "GET /v1/auth/profile",
+      "PATCH /v1/auth/profile",
+      "POST /v1/auth/password",
       "POST /v1/machines/preflight",
       "GET /v1/machines/local-host",
       "POST /v1/machines/local-host/configure",
@@ -406,6 +412,7 @@ test("portal: deterministic asset serving, MIME types, path traversal rejection,
       "/knowledge",
       "/campaigns",
       "/setup",
+      "/profile",
       "/runs/run_1",
       "/plugins/demo-ext",
     ]) {

@@ -64,7 +64,7 @@ export interface DevDemoPayload {
 }
 
 export type AuthMode = PolicyProfileKey | "cookie" | "custom" | "unauth";
-export type PortalView = "api" | "mcp";
+export type PortalView = "docs" | "api" | "mcp";
 export type CodeTab = "curl" | "sdk" | "fetch" | "mcp";
 
 export type PortalItem =

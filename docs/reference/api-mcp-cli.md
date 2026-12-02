@@ -11,7 +11,7 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Schema / Core version | `1.0.0-alpha.0` |
 | Core actions (`CORE_ACTIONS`) | **35** |
 | MCP tool coverage | **35 / 35 (100%)** |
-| Special non-MCP endpoints | **24** |
+| Special non-MCP endpoints | **27** |
 | First-class ergonomic CLI commands | **15** |
 
 ## Policy Profile Coverage Matrix
@@ -164,9 +164,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`terminal.input`**<br>Send terminal input. | `POST /v1/runs/:runId/terminal` | `terminal_input` | `thermite terminal input` | `terminal:input`<br>mutating | `runId` (string, required)<br>`laneId` (string, optional)<br>`data` (string, required) |
 
-## Special Non-MCP Endpoints (24)
+## Special Non-MCP Endpoints (27)
 
-The Control server exposes 24 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
+The Control server exposes 27 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
 
 | Endpoint | Group | Auth | Summary | Why Non-MCP |
 | --- | --- | --- | --- | --- |
@@ -176,6 +176,9 @@ The Control server exposes 24 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `POST /v1/auth/login`<br>(`auth.login`) | `auth` | `none` | Authenticate owner credentials and issue an HttpOnly session cookie. | Interactive browser cookie login; MCP callers authenticate with Bearer PolicyGrant tokens. |
 | `POST /v1/auth/logout`<br>(`auth.logout`) | `auth` | `session_cookie` | Invalidate the current browser session and clear its cookie. | Browser cookie lifecycle route; stateless MCP tokens are revoked via tokens.revoke. |
 | `GET /v1/auth/me`<br>(`auth.me`) | `auth` | `bearer_or_session` | Inspect the authenticated principal and active PolicyGrant. | HTTP auth introspection helper used by web UIs and diagnostics to verify credentials. |
+| `GET /v1/auth/profile`<br>(`auth.profile_get`) | `auth` | `session_cookie` | Read the signed-in owner's profile details. | Owner browser session account route; Bearer tokens cannot read or mutate owner credentials. |
+| `PATCH /v1/auth/profile`<br>(`auth.profile_update`) | `auth` | `session_cookie` | Update the signed-in owner's username, display name, or avatar. | Owner browser session account route; Bearer tokens cannot read or mutate owner credentials. |
+| `POST /v1/auth/password`<br>(`auth.password_change`) | `auth` | `session_cookie` | Change the signed-in owner's password and invalidate other sessions. | Interactive owner credential rotation requiring the active browser session and current password. |
 | `POST /v1/machines/preflight`<br>(`machines.preflight`) | `machines` | `join_token` | Non-destructively check a runner join token before enrollment. | Pre-enrollment runner bootstrap check using a one-time join token before any PolicyGrant exists. |
 | `GET /v1/machines/local-host`<br>(`machines.local_host`) | `machines` | `compute:read` | Inspect detected local host hardware, enrolled runner status, and device constraints. | Reads host hardware probe metadata from Control's data directory outside MCP. |
 | `POST /v1/machines/local-host/configure`<br>(`machines.local_host_configure`) | `machines` | `compute:manage` | Queue local host runner enrollment or update allowed device constraints. | Writes a host-applied local runner enrollment request with a short-lived join token outside MCP. |

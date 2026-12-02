@@ -23,7 +23,9 @@ const MCP_ERR: Record<string, number> = {
   FORBIDDEN: -32003,
   UNAUTHORIZED: -32001,
 };
-const SPA_STATIC = new Set("/onboarding /home /compute /knowledge /campaigns /setup".split(" "));
+const SPA_STATIC = new Set(
+  "/onboarding /home /compute /knowledge /campaigns /setup /profile".split(" "),
+);
 const META_HOSTS = new Set(
   "0.0.0.0 :: fd00:ec2::254 metadata.google.internal metadata.goog metadata instance-data instance-data.ec2.internal".split(
     " ",
@@ -96,6 +98,15 @@ const TEST_PROVIDER_SCHEMA = z.object({
   baseUrl: z.string().optional(),
   apiKey: z.string().optional(),
   accessToken: z.string().optional(),
+});
+const UPDATE_OWNER_PROFILE_SCHEMA = z.object({
+  username: z.string().optional(),
+  displayName: z.string().nullable().optional(),
+  avatarUrl: z.string().nullable().optional(),
+});
+const CHANGE_OWNER_PASSWORD_SCHEMA = z.object({
+  currentPassword: z.string(),
+  newPassword: z.string(),
 });
 type S = string;
 type Obj = Record<S, unknown>;
@@ -434,6 +445,24 @@ export function createRestHandler(opts: RestHandlerOptions) {
     if (!dec.ok) throw new ThermiteError(dec.code, dec.reason);
     return auth;
   };
+  const isOwnerSessionAuth = (auth: Api.DoorAuth | null): boolean =>
+    Boolean(
+      auth?.grant &&
+        auth.grant.principalKind === "owner_session" &&
+        !auth.principalId.startsWith("token:") &&
+        (auth.grant.id.startsWith("session:") || auth.grant.id === "loopback-dev"),
+    );
+  const resolveOwnerProfile = async (req: IncomingMessage): Promise<A.OwnerProfile> => {
+    const auth = await A.authenticateRequest(req, sql, authOpts());
+    if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
+    if (!isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", "Owner session required.");
+    const profile =
+      auth.grant.grantedBy !== "loopback"
+        ? await A.getOwnerProfile(sql, auth.grant.grantedBy)
+        : await A.getFirstOwnerProfile(sql);
+    if (!profile) throw new ThermiteError("NOT_FOUND", "No owner account configured.");
+    return profile;
+  };
 
   return async function handleRest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     const method = (req.method ?? "GET").toUpperCase();
@@ -500,11 +529,21 @@ export function createRestHandler(opts: RestHandlerOptions) {
           if (!isThermiteError(err) || err.code !== "UNAUTHORIZED") throw err;
         }
         const ok = Boolean(auth?.grant);
-        const u = ok && auth?.principalId.startsWith("owner:") ? auth.principalId.slice(6) : "";
+        const profile =
+          isOwnerSessionAuth(auth) && auth?.grant
+            ? auth.grant.grantedBy !== "loopback"
+              ? await A.getOwnerProfile(sql, auth.grant.grantedBy)
+              : await A.getFirstOwnerProfile(sql)
+            : null;
+        const u =
+          profile?.username ??
+          (ok && auth?.principalId.startsWith("owner:") ? auth.principalId.slice(6) : "");
         const body = {
           hasOwner,
           authenticated: ok,
           ...(u ? { username: u } : {}),
+          ...(profile?.displayName ? { displayName: profile.displayName } : {}),
+          ...(profile?.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
           ...(ok && auth ? { principalId: auth.principalId } : {}),
           noAuthLoopback: Boolean(opts.noAuthLoopback),
         };
@@ -526,6 +565,37 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const a = await A.authenticateRequest(req, sql, authOpts());
         if (!a.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
         return send(200, { principalId: a.principalId, grant: a.grant });
+      }
+      if (key === "GET /v1/auth/profile") {
+        const profile = await resolveOwnerProfile(req);
+        return send(200, { profile }, { "cache-control": "no-store" });
+      }
+      if (key === "PATCH /v1/auth/profile") {
+        const current = await resolveOwnerProfile(req);
+        const parsed = UPDATE_OWNER_PROFILE_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid owner profile payload.", {
+            issues: parsed.error.issues,
+          });
+        const profile = await A.updateOwnerProfile(sql, current.ownerId, parsed.data);
+        return send(200, { profile }, { "cache-control": "no-store" });
+      }
+      if (key === "POST /v1/auth/password") {
+        const current = await resolveOwnerProfile(req);
+        const parsed = CHANGE_OWNER_PASSWORD_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid password change payload.", {
+            issues: parsed.error.issues,
+          });
+        const sessionToken = A.parseCookies(req.headers.cookie)[A.SESSION_COOKIE_NAME] || undefined;
+        const out = await A.changeOwnerPassword(
+          sql,
+          current.ownerId,
+          parsed.data.currentPassword,
+          parsed.data.newPassword,
+          sessionToken,
+        );
+        return send(200, out, { "cache-control": "no-store" });
       }
       if (key === "GET /v1/providers/catalog") {
         await requirePolicy(req, "settings:read");

@@ -212,17 +212,85 @@ export function NavItem({
   );
 }
 
-/** Signed-in account button at the bottom of the sidebar. */
-export function NavAccount({ name, onSignOut }: { name: string; onSignOut: () => void }) {
-  return (
-    <button type="button" onClick={onSignOut} title="Sign out" className={LINE}>
+/** Signed-in account row at the bottom of the sidebar with a separate sign-out button. */
+export function NavAccount({
+  name,
+  avatarUrl,
+  href,
+  onProfile,
+  chosen = false,
+  onSignOut,
+}: {
+  name: string;
+  avatarUrl?: string | null;
+  href?: string;
+  onProfile?: (event: MouseEvent<HTMLAnchorElement | HTMLButtonElement>) => void;
+  chosen?: boolean;
+  onSignOut: () => void;
+}) {
+  const avatar = avatarUrl?.trim() || "";
+  const initial = (name.trim().slice(0, 1) || "?").toUpperCase();
+  const content = (
+    <>
       <span className="inline-flex w-5 flex-none justify-center">
-        <span className="inline-flex size-5 items-center justify-center rounded-sm bg-foreground text-xs font-semibold text-background">
-          {name.slice(0, 1).toUpperCase()}
-        </span>
+        {avatar ? (
+          <img src={avatar} alt="" className="size-5 rounded-sm object-cover" />
+        ) : (
+          <span className="inline-flex size-5 items-center justify-center rounded-sm bg-foreground text-xs font-semibold text-background">
+            {initial}
+          </span>
+        )}
       </span>
       <span className="min-w-0 flex-1 truncate">{name}</span>
-      <LogOutIcon aria-label="Sign out" className="size-4 flex-none text-quiet" />
-    </button>
+    </>
+  );
+
+  const account =
+    href !== undefined ? (
+      <a
+        href={href}
+        onClick={onProfile}
+        aria-current={chosen ? "page" : undefined}
+        title="Account & profile"
+        className={cn(LINE, chosen && CHOSEN)}
+      >
+        {content}
+      </a>
+    ) : onProfile !== undefined ? (
+      <button
+        type="button"
+        onClick={onProfile}
+        aria-current={chosen ? "page" : undefined}
+        title="Account & profile"
+        className={cn(LINE, chosen && CHOSEN)}
+      >
+        {content}
+      </button>
+    ) : (
+      <div
+        className={cn(
+          "flex h-(--control-h) w-full items-center gap-2 rounded-md px-2 text-left text-sm",
+          chosen && CHOSEN,
+        )}
+      >
+        {content}
+      </div>
+    );
+
+  return (
+    <div className="flex items-center gap-1">
+      <div className="min-w-0 flex-1">
+        <Closing>{account}</Closing>
+      </div>
+      <button
+        type="button"
+        onClick={onSignOut}
+        title="Sign out"
+        aria-label="Sign out"
+        className="inline-flex size-(--control-h) flex-none items-center justify-center rounded-md text-quiet outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <LogOutIcon className="size-4" aria-hidden="true" />
+      </button>
+    </div>
   );
 }

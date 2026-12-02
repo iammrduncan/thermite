@@ -23,9 +23,24 @@ export type AuthStatus = {
   hasOwner: B;
   authenticated: B;
   username?: S;
+  displayName?: S;
+  avatarUrl?: S | null;
   principalId?: S;
   noAuthLoopback: B;
 };
+export type OwnerProfile = Readonly<{
+  ownerId: S;
+  username: S;
+  displayName: S | null;
+  avatarUrl: S | null;
+  createdAt: S;
+  updatedAt: S;
+}>;
+export type UpdateOwnerProfileBody = Readonly<{
+  username?: S;
+  displayName?: S | null;
+  avatarUrl?: S | null;
+}>;
 export type DemoLoginInfo = { username: S; password: S };
 export type ProviderRecord = {
   id: S;
@@ -148,6 +163,14 @@ export const bootstrapOwner = (username: S, password: S) =>
 export const loginOwner = (username: S, password: S) =>
   post<{ ownerId: S; username: S }>("/v1/auth/login", { username, password });
 export const logoutOwner = () => post<{ ok: true }>("/v1/auth/logout");
+export const getOwnerProfile = () => reqJson<{ profile: OwnerProfile }>("/v1/auth/profile");
+export const updateOwnerProfile = (body: UpdateOwnerProfileBody) =>
+  reqJson<{ profile: OwnerProfile }>("/v1/auth/profile", {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+export const changeOwnerPassword = (currentPassword: S, newPassword: S) =>
+  post<{ ok: true }>("/v1/auth/password", { currentPassword, newPassword });
 
 /** Reads ONLY optional dev ownerLogin credentials; never reads or exposes any raw tokens. */
 export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
