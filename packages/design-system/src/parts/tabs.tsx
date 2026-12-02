@@ -1,10 +1,11 @@
-import type { MouseEvent } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { cn } from "../lib/utils.ts";
 
 /** One tab: a part of one view, either linking to a URL or selected in place. */
 export interface Tab {
   id: string;
   label: string;
+  count?: ReactNode;
   href?: string;
   title?: string;
 }
@@ -15,21 +16,45 @@ export function Tabs({
   tabs,
   chosen,
   onChoose,
+  bare = false,
+  className,
 }: {
   label: string;
   tabs: readonly Tab[];
   chosen: string;
   onChoose?: (id: string, event: MouseEvent<HTMLElement>) => void;
+  /** Omit the bottom border when embedded inside a hairline bar such as `WorkbenchSubbar`. */
+  bare?: boolean;
+  className?: string;
 }) {
   return (
-    <div role="tablist" aria-label={label} className="flex flex-wrap gap-x-6 border-b">
+    <div
+      role="tablist"
+      aria-label={label}
+      className={cn("flex flex-wrap items-center gap-x-5", !bare && "border-b", className)}
+    >
       {tabs.map((t) => {
         const picked = t.id === chosen;
         const looks = cn(
-          "inline-flex h-(--control-h) items-center border-b-2 text-sm outline-none focus-visible:text-brand-accent",
+          "-mb-px inline-flex h-(--control-h) items-center gap-1.5 border-b-2 text-[13px] whitespace-nowrap outline-none transition-colors focus-visible:text-brand-accent",
           picked
             ? "border-brand-accent font-semibold text-foreground"
-            : "border-transparent text-quiet hover:text-foreground",
+            : "border-transparent font-medium text-quiet hover:text-foreground",
+        );
+        const content = (
+          <>
+            <span>{t.label}</span>
+            {t.count !== undefined && (
+              <span
+                className={cn(
+                  "font-mono text-[11.5px] font-normal tabular-nums",
+                  picked ? "text-soft" : "text-quiet",
+                )}
+              >
+                {t.count}
+              </span>
+            )}
+          </>
         );
         return t.href !== undefined ? (
           <a
@@ -41,7 +66,7 @@ export function Tabs({
             onClick={(e) => onChoose?.(t.id, e)}
             className={looks}
           >
-            {t.label}
+            {content}
           </a>
         ) : (
           <button
@@ -53,7 +78,7 @@ export function Tabs({
             onClick={(e) => onChoose?.(t.id, e)}
             className={looks}
           >
-            {t.label}
+            {content}
           </button>
         );
       })}

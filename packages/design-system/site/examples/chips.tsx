@@ -1,8 +1,16 @@
-import { Chip, Count, Dot, Legend } from "@iammrduncan/magnesium/parts";
+import { Chip, Count, Dot, Legend, Status } from "@iammrduncan/magnesium/parts";
 
 export default function Chips() {
   return (
     <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-4">
+        <Status tone="good">Promoted</Status>
+        <Status tone="working">Running</Status>
+        <Status tone="needs">Held</Status>
+        <Status tone="wrong">Blocked</Status>
+        <Status tone="none">Paused</Status>
+        <Status tone="brand">Active lane</Status>
+      </div>
       <div className="flex flex-wrap gap-2">
         <Chip state={{ word: "Kept", tone: "good" }} />
         <Chip state={{ word: "At work", tone: "working" }} />

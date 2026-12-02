@@ -4,27 +4,312 @@ import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 
 import { Thermy } from "../brand/index.ts";
 import * as Api from "./api.ts";
 
+export function notifyRunsChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("thermite:runs-changed"));
+  }
+}
+
+export function capitalizeStatus(status: string): string {
+  if (!status) return "";
+  return status.charAt(0).toUpperCase() + status.slice(1);
+}
+
+export function formatRunMode(mode: string): string {
+  if (mode === "hill_climb") return "Hill climb";
+  if (mode === "goal") return "Goal";
+  if (mode === "research") return "Research";
+  return mode;
+}
+
+export function shortId(id: string, maxLen = 14): string {
+  if (id.length <= maxLen) return id;
+  return `${id.slice(0, maxLen - 1)}…`;
+}
+
+export function formatNumber(value: number): string {
+  if (!Number.isFinite(value)) return "—";
+  const abs = Math.abs(value);
+  if (abs >= 100) return Math.round(value).toLocaleString();
+  if (Number.isInteger(value)) return value.toLocaleString();
+  if (abs >= 10) return Number(value.toFixed(1)).toLocaleString();
+  if (abs >= 1) return Number(value.toFixed(2)).toLocaleString();
+  return Number(value.toFixed(3)).toLocaleString();
+}
+
+export function formatMetricValue(value: number | undefined, unit?: string): string {
+  if (value === undefined || !Number.isFinite(value)) return "—";
+  const num = formatNumber(value);
+  return unit ? `${num} ${unit}` : num;
+}
+
+export function formatDeltaPct(delta: number | undefined): string {
+  if (delta === undefined || !Number.isFinite(delta)) return "—";
+  const sign = delta > 0 ? "+" : "";
+  return `${sign}${delta.toFixed(1)}%`;
+}
+
+export function deltaTone(delta: number | undefined): M.Tone {
+  if (delta === undefined || !Number.isFinite(delta) || delta === 0) return "none";
+  return delta > 0 ? "good" : "wrong";
+}
+
+export function formatRunSidebarWord(r: Api.RunSummary): string {
+  if (r.championDeltaPct !== undefined && Number.isFinite(r.championDeltaPct)) {
+    return formatDeltaPct(r.championDeltaPct);
+  }
+  if ((r.attemptsCount ?? 0) > 0) {
+    return `${r.promotedCount ?? 0}/${r.attemptsCount}`;
+  }
+  if (r.openNeedsCount) return "blocked";
+  return r.status;
+}
+
+const RUN_STATUS_RANK: Record<string, number> = {
+  running: 0,
+  paused: 1,
+  completed: 2,
+  closed: 3,
+};
+
+export function sortRunsActiveFirst(runs: readonly Api.RunSummary[]): Api.RunSummary[] {
+  return [...runs].sort((a, b) => {
+    const rankDiff = (RUN_STATUS_RANK[a.status] ?? 9) - (RUN_STATUS_RANK[b.status] ?? 9);
+    if (rankDiff !== 0) return rankDiff;
+    const ta = Date.parse(a.createdAt) || 0;
+    const tb = Date.parse(b.createdAt) || 0;
+    return tb - ta;
+  });
+}
+
+function strField(obj: Record<string, unknown>, key: string): string {
+  const v = obj[key];
+  return typeof v === "string" ? v : "";
+}
+
+function numField(obj: Record<string, unknown>, key: string): number | undefined {
+  const v = obj[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function objField(obj: Record<string, unknown>, key: string): Record<string, unknown> | null {
+  const v = obj[key];
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+export function eventTone(ev: Pick<Api.EventListItem, "type" | "payload">): M.Tone {
+  const { type, payload } = ev;
+  if (type === "attempt.promoted") return "good";
+  if (type === "need.resolved") {
+    return strField(payload, "resolution") === "decline" ? "wrong" : "good";
+  }
+  if (type === "need.opened") return "needs";
+  if (type === "attempt.invalidated") return "wrong";
+  if (type === "attempt.judged") {
+    const verdict = objField(payload, "verdict");
+    const outcome = (verdict ? strField(verdict, "outcome") : "") || strField(payload, "outcome");
+    if (outcome === "improve" || outcome === "pass" || outcome === "promoted") return "good";
+    if (outcome === "regress" || outcome === "held" || outcome === "hold") return "needs";
+    if (outcome === "invalid" || outcome === "fail" || outcome === "error") return "wrong";
+    return "none";
+  }
+  if (type === "advisor.completed") {
+    const finding = objField(payload, "finding");
+    const kind = finding ? strField(finding, "kind") : "";
+    if (kind === "gaming") return "wrong";
+    if (kind === "defect") return "needs";
+    if (kind === "clean") return "good";
+    return "working";
+  }
+  if (type === "git.sync_finished") {
+    return payload.ok === false ? "wrong" : "good";
+  }
+  if (type === "machine.wall_checked") {
+    return payload.passed === false ? "wrong" : "good";
+  }
+  if (type === "machine.enrolled") return "good";
+  if (type === "machine.status_changed") {
+    return Api.machineTone(strField(payload, "status"));
+  }
+  if (type === "run.status_changed") {
+    return Api.runTone(strField(payload, "status"));
+  }
+  if (type === "job.finished") {
+    const outcome = strField(payload, "outcome");
+    if (outcome === "ok") return "good";
+    if (outcome === "timeout" || outcome === "cancelled") return "needs";
+    if (outcome === "crash_infra" || outcome === "invalid" || outcome === "failed") return "wrong";
+    return "none";
+  }
+  if (type === "research.round_recorded") {
+    const dec = strField(payload, "decision");
+    if (dec === "support") return "good";
+    if (dec === "refute") return "wrong";
+    if (dec === "pivot" || dec === "inconclusive") return "needs";
+    return "working";
+  }
+  if (
+    type === "run.created" ||
+    type === "job.dispatched" ||
+    type === "attempt.submitted" ||
+    type === "attempt.rejudge_requested"
+  ) {
+    return "working";
+  }
+  return "none";
+}
+
+export function formatEventSummary(
+  ev: Api.EventListItem,
+  runNames?: ReadonlyMap<string, string>,
+): string {
+  const p = ev.payload;
+  const runLabel = ev.runId ? (runNames?.get(ev.runId) ?? shortId(ev.runId)) : "";
+  const prefix = runLabel ? `${runLabel}: ` : "";
+  switch (ev.type) {
+    case "attempt.promoted": {
+      const delta = numField(p, "metricDelta");
+      const ref = strField(p, "commitRef").slice(0, 7);
+      const deltaPart = delta !== undefined ? ` (${formatDeltaPct(delta)})` : "";
+      const refPart = ref ? ` · ${ref}` : "";
+      return `${prefix}Champion promoted${deltaPart}${refPart}`;
+    }
+    case "attempt.judged": {
+      const verdict = objField(p, "verdict");
+      const outcome =
+        (verdict ? strField(verdict, "outcome") : "") || strField(p, "outcome") || "judged";
+      const summary = (verdict ? strField(verdict, "summary") : "") || strField(p, "summary");
+      const delta =
+        (verdict ? numField(verdict, "metricDelta") : undefined) ?? numField(p, "metricDelta");
+      const deltaPart = delta !== undefined ? ` (${formatDeltaPct(delta)})` : "";
+      return `${prefix}Attempt verdict: ${outcome}${deltaPart}${summary ? ` — ${summary}` : ""}`;
+    }
+    case "attempt.submitted": {
+      const lane = strField(p, "laneId");
+      const summary = strField(p, "summary");
+      return `${prefix}${lane ? `${lane} submitted` : "Attempt submitted"}${summary ? `: ${summary}` : ""}`;
+    }
+    case "attempt.invalidated": {
+      const reason = strField(p, "reason");
+      return `${prefix}Attempt invalidated${reason ? `: ${reason}` : ""}`;
+    }
+    case "attempt.rejudge_requested": {
+      const reason = strField(p, "reason");
+      return `${prefix}Rejudge requested${reason ? `: ${reason}` : ""}`;
+    }
+    case "need.opened": {
+      const kind = strField(p, "kind");
+      const summary = strField(p, "summary");
+      return `${prefix}Decision opened${kind ? ` (${kind})` : ""}${summary ? `: ${summary}` : ""}`;
+    }
+    case "need.resolved": {
+      const resolution = strField(p, "resolution");
+      const note = strField(p, "note");
+      return `${prefix}Decision ${resolution || "resolved"}${note ? ` — ${note}` : ""}`;
+    }
+    case "run.created": {
+      const mode = formatRunMode(strField(p, "mode"));
+      return `${prefix}Run started${mode ? ` (${mode})` : ""}`;
+    }
+    case "run.status_changed": {
+      const status = strField(p, "status");
+      const reason = strField(p, "reason");
+      return `${prefix}Run ${status || "updated"}${reason && reason !== status ? ` (${reason})` : ""}`;
+    }
+    case "run.config_updated":
+      return `${prefix}Run configuration updated`;
+    case "advisor.completed": {
+      const role = strField(p, "role") || "advisor";
+      const finding = objField(p, "finding");
+      const fSummary = finding ? strField(finding, "summary") : "";
+      if (fSummary) return `${prefix}${role}: ${fSummary}`;
+      const dirs = Array.isArray(p.directives) ? p.directives : [];
+      if (dirs.length > 0 && dirs[0] && typeof dirs[0] === "object") {
+        const first = dirs[0] as Record<string, unknown>;
+        const instr = strField(first, "instruction");
+        const kind = strField(first, "kind");
+        if (instr) return `${prefix}${role} added [${kind || "directive"}]: ${instr}`;
+      }
+      return `${prefix}Advisor (${role}) completed`;
+    }
+    case "git.sync_finished": {
+      const ok = p.ok !== false;
+      const ref = strField(p, "ref");
+      const err = strField(p, "error");
+      return ok
+        ? `${prefix}Git sync pushed${ref ? ` to ${ref}` : ""}`
+        : `${prefix}Git sync failed${err ? `: ${err}` : ""}`;
+    }
+    case "job.dispatched": {
+      const kind = strField(p, "kind") || "job";
+      const lane = strField(p, "laneId");
+      return `${prefix}Dispatched ${kind}${lane ? ` (${lane})` : ""}${ev.machineId ? ` -> ${ev.machineId}` : ""}`;
+    }
+    case "job.finished": {
+      const outcome = strField(p, "outcome") || "finished";
+      return `${prefix}Runner job ${outcome}${ev.machineId ? ` on ${ev.machineId}` : ""}`;
+    }
+    case "machine.enrolled": {
+      const wall = strField(p, "wallPlugin");
+      return `Machine ${ev.machineId ?? ""} enrolled${wall ? ` (${wall})` : ""}`.trim();
+    }
+    case "machine.wall_checked": {
+      const passed = p.passed !== false;
+      const detail = strField(p, "detail");
+      return `Machine ${ev.machineId ?? ""} wall check ${passed ? "passed" : "failed"}${detail ? `: ${detail}` : ""}`.trim();
+    }
+    case "machine.status_changed": {
+      const status = strField(p, "status");
+      return `Machine ${ev.machineId ?? ""} marked ${status || "updated"}`.trim();
+    }
+    case "planner.epoch_completed": {
+      const epoch = numField(p, "epoch");
+      return `${prefix}Planner epoch ${epoch !== undefined ? `#${epoch} ` : ""}completed`;
+    }
+    case "research.round_recorded": {
+      const dec = strField(p, "decision");
+      const summary = strField(p, "summary");
+      return `${prefix}Research round${dec ? ` (${dec})` : ""}${summary ? `: ${summary}` : ""}`;
+    }
+    default:
+      return `${prefix}${ev.type}`;
+  }
+}
+
 export function useAsync<T>(loader: () => Promise<T>, key: string | number = 0) {
   const ref = useRef(loader);
   ref.current = loader;
+  const seqRef = useRef(0);
   const [st, setSt] = useState<{ data: T | null; loading: boolean; error: string }>({
     data: null,
     loading: true,
     error: "",
   });
-  const reload = useCallback(async () => {
-    setSt((s) => ({ ...s, loading: true, error: "" }));
+
+  const run = useCallback(async (showSpinner: boolean) => {
+    const seq = ++seqRef.current;
+    if (showSpinner) {
+      setSt((s) => ({ ...s, loading: true, error: "" }));
+    }
     try {
-      setSt({ data: await ref.current(), loading: false, error: "" });
+      const data = await ref.current();
+      if (seq !== seqRef.current) return;
+      setSt({ data, loading: false, error: "" });
     } catch (e) {
+      if (seq !== seqRef.current) return;
       setSt((s) => ({ ...s, loading: false, error: Api.errMsg(e) }));
     }
   }, []);
+
+  const reload = useCallback(() => run(true), [run]);
+  const refresh = useCallback(() => run(false), [run]);
+
   useEffect(() => {
     void key;
     void reload();
   }, [key, reload]);
-  return { ...st, reload };
+
+  return { ...st, reload, refresh };
 }
 
 export type FieldBind<T extends string = string> = {
@@ -180,44 +465,111 @@ export function RunList({
   emptyText: string;
   emptyAction?: ReactNode;
 }) {
-  if (!runs.length)
+  if (!runs.length) {
     return (
       <M.Empty art={<Thermy size="medium" />} action={emptyAction}>
         {emptyText}
       </M.Empty>
     );
+  }
   return (
-    <M.Things>
+    <M.HairlineList>
       {runs.map((r) => {
-        const isBlocked = Boolean(blockedRunIds?.has(r.runId));
+        const isBlocked = Boolean(blockedRunIds?.has(r.runId) || (r.openNeedsCount ?? 0) > 0);
         const alloc = Api.formatResourceAllocation(r.resources);
+        const machineText = `${r.assignedMachineName ?? "auto"}${r.assignedDeviceLabel ? ` > ${r.assignedDeviceLabel}` : ""}`;
+        const subParts = [
+          r.runId,
+          formatRunMode(r.mode),
+          machineText,
+          ...(r.gitOnChampion && r.gitOnChampion !== "none"
+            ? [`git-sync: ${r.gitOnChampion}`]
+            : []),
+          ...(alloc ? [alloc] : []),
+        ];
+        const hasSparkline = Boolean(r.sparkline && r.sparkline.length >= 2);
+        const sparkTone: M.Tone =
+          r.championDeltaPct !== undefined ? deltaTone(r.championDeltaPct) : "good";
+        const dTone = deltaTone(r.championDeltaPct);
+        const deltaTextClass =
+          dTone === "good" ? "text-good" : dTone === "wrong" ? "text-wrong" : "text-foreground";
+        const attempts = r.attemptsCount ?? 0;
+        const promoted = r.promotedCount ?? 0;
+
         return (
-          <M.Thing
+          <M.HairlineRow
             key={r.runId}
-            name={
-              <a href={`#/runs/${encodeURIComponent(r.runId)}`} className="hover:underline">
-                {r.runId}
-              </a>
-            }
-            sub={alloc ? `${r.mode} · ${r.campaignId} · ${alloc}` : `${r.mode} · ${r.campaignId}`}
-            end={
-              isBlocked ? (
-                <M.Dot tone="needs" label="Blocked" />
-              ) : r.live && r.status === "running" ? (
-                <M.Dot tone="good" label="Live" />
-              ) : (
-                <M.Dot tone="none" label={r.status} />
-              )
-            }
+            href={`#/runs/${encodeURIComponent(r.runId)}`}
+            className="flex-col items-stretch gap-2.5 px-3 py-3 sm:flex-row sm:items-center sm:gap-4"
           >
-            {isBlocked ? (
-              <M.Chip tone="needs">blocked</M.Chip>
-            ) : (
-              <M.Chip tone={Api.runTone(r.status)}>{r.status}</M.Chip>
-            )}
-          </M.Thing>
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="truncate text-sm font-semibold text-foreground">
+                  {r.campaignName || r.runId}
+                </span>
+                <M.Status tone={isBlocked ? "needs" : Api.runTone(r.status)}>
+                  {isBlocked ? "Blocked" : capitalizeStatus(r.status)}
+                </M.Status>
+              </div>
+              <div className="truncate font-mono text-xs text-quiet">{subParts.join(" · ")}</div>
+            </div>
+
+            <div className="flex flex-none items-center justify-between gap-4 sm:justify-end">
+              <div className="w-[88px] flex-none">
+                {hasSparkline && r.sparkline ? (
+                  <M.Sparkline
+                    values={r.sparkline}
+                    tone={sparkTone === "none" ? "good" : sparkTone}
+                    height={28}
+                    label={`${r.campaignName || r.runId} progress`}
+                  />
+                ) : (
+                  <div className="text-left font-mono text-xs text-quiet tabular-nums sm:text-right">
+                    {attempts > 0 ? `${promoted}/${attempts} prom` : r.live ? "live" : "awaiting"}
+                  </div>
+                )}
+              </div>
+
+              <div className="min-w-[96px] text-right">
+                {r.championDeltaPct !== undefined ? (
+                  <>
+                    <div className={`text-[15px] font-semibold tabular-nums ${deltaTextClass}`}>
+                      {formatDeltaPct(r.championDeltaPct)}
+                    </div>
+                    <div className="font-mono text-xs text-quiet tabular-nums">
+                      {r.championMetric !== undefined
+                        ? formatMetricValue(r.championMetric, r.metricName)
+                        : `${attempts} ${attempts === 1 ? "attempt" : "attempts"}`}
+                    </div>
+                  </>
+                ) : r.championMetric !== undefined ? (
+                  <>
+                    <div className="text-[15px] font-semibold text-foreground tabular-nums">
+                      {formatMetricValue(r.championMetric, r.metricName)}
+                    </div>
+                    <div className="font-mono text-xs text-quiet tabular-nums">
+                      {promoted}/{attempts} promoted
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-sm font-semibold text-foreground tabular-nums">
+                      {attempts} {attempts === 1 ? "attempt" : "attempts"}
+                    </div>
+                    <div className="font-mono text-xs text-quiet tabular-nums">
+                      {promoted > 0
+                        ? `${promoted} promoted`
+                        : r.openNeedsCount
+                          ? `${r.openNeedsCount} waiting`
+                          : formatRunMode(r.mode)}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </M.HairlineRow>
         );
       })}
-    </M.Things>
+    </M.HairlineList>
   );
 }

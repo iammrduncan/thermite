@@ -9,18 +9,99 @@ export const HOST_TOOL_CAP_BYTES = 60 * 1024;
 export type GuardStopReason = "turns_limit" | "token_limit" | "wall_limit" | "error";
 export type ProviderWaitInfo = Readonly<{ untilIso: string; reason: string }>;
 type R1 = { maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number };
-type R2 = { onProviderWait?: (w: ProviderWaitInfo) => void; onRefused?: (s: number) => void };
+type R2 = {
+  onProviderWait?: (w: ProviderWaitInfo) => void;
+  onRefused?: (s: number, detail?: string) => void;
+};
 type OnEx = (s: number, n: number) => void;
 export type RetryFetchOptions = Readonly<R1 & R2 & { onExhausted?: OnEx }>;
 type CapOpts = { callId: string; scratchDir?: string; maxBytes?: number };
 type OnStall = (ms: number) => void;
 type S = string;
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
-const REFUSED = new Set([401, 402, 403]);
+const MAX_ERR_DETAIL = 280;
+const MAX_ERR_BODY_BYTES = 16 * 1024;
 const KEEP_ALIVE = /^(?::|event:\s*ping\s*$|data:\s*\{\s*"type"\s*:\s*"ping"\s*\}\s*$)/;
 const enc = new TextEncoder();
 const trimSlash = (u: S) => (u.endsWith("/") ? u.slice(0, -1) : u);
 const abortErr = (msg: S) => new DOMException(msg, "AbortError");
+
+function sanitizeErrorDetail(raw: S): S | undefined {
+  let msg = raw.replace(/\s+/g, " ").trim();
+  if (!msg) return undefined;
+  msg = msg
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[redacted]")
+    .replace(
+      /\b(?:sk-(?:ant-|proj-)?|xai-|gsk_|hf_|ghp_|AIza|thm_[a-z]+_)[A-Za-z0-9._-]{8,}\b/g,
+      "[redacted]",
+    )
+    .replace(
+      /\b(access_token|refresh_token|api_key|authorization|token)\s*([:=])\s*["']?[A-Za-z0-9._~+/=-]{12,}["']?/gi,
+      "$1$2[redacted]",
+    );
+  const clipped = msg.length > MAX_ERR_DETAIL ? msg.slice(0, MAX_ERR_DETAIL).trimEnd() : msg;
+  return clipped || undefined;
+}
+
+async function readBoundedText(res: Response, maxBytes = MAX_ERR_BODY_BYTES): Promise<S> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let size = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + dec.decode();
+      size += value.byteLength;
+      if (size > maxBytes) {
+        const take = value.subarray(0, Math.max(0, value.byteLength - (size - maxBytes)));
+        return text + dec.decode(take);
+      }
+      text += dec.decode(value, { stream: true });
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+}
+
+function pickJsonErrorMessage(v: unknown): S | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as Record<S, unknown>;
+  const err = o.error;
+  if (typeof err === "string" && err.trim()) return err;
+  if (err && typeof err === "object" && !Array.isArray(err)) {
+    const eo = err as Record<S, unknown>;
+    if (typeof eo.message === "string" && eo.message.trim()) return eo.message;
+    if (typeof eo.detail === "string" && eo.detail.trim()) return eo.detail;
+  }
+  if (typeof o.detail === "string" && o.detail.trim()) return o.detail;
+  if (o.detail && typeof o.detail === "object" && !Array.isArray(o.detail)) {
+    const d = o.detail as Record<S, unknown>;
+    if (typeof d.message === "string" && d.message.trim()) return d.message;
+  }
+  if (typeof o.message === "string" && o.message.trim()) return o.message;
+  return undefined;
+}
+
+export async function extractProviderErrorDetail(res: Response): Promise<S | undefined> {
+  try {
+    const raw = (await readBoundedText(res.clone())).trim();
+    if (!raw) return undefined;
+    let extracted: S | undefined;
+    if (raw.startsWith("{") || raw.startsWith("[")) {
+      try {
+        extracted = pickJsonErrorMessage(JSON.parse(raw));
+      } catch {
+        extracted = undefined;
+      }
+    }
+    return sanitizeErrorDetail(extracted ?? raw);
+  } catch {
+    return undefined;
+  }
+}
 function linkAbort(outer?: AbortSignal | null, onAbort?: () => void) {
   const ctrl = new AbortController();
   const follow = () => {
@@ -135,8 +216,9 @@ export function createRetryFetch(inner: FxFetch, opts: RetryFetchOptions = {}): 
   return async (input, init) => {
     for (let i = 0; ; i++) {
       const res = await inner(input, init);
-      if (REFUSED.has(res.status)) {
-        opts.onRefused?.(res.status);
+      if (res.status >= 400 && !RETRYABLE.has(res.status)) {
+        const detail = await extractProviderErrorDetail(res);
+        opts.onRefused?.(res.status, detail);
         return res;
       }
       if (!RETRYABLE.has(res.status)) return res;
@@ -179,8 +261,9 @@ export function createTurnGuardController(limits: TurnLimits = {}, outer?: Abort
     recordTokens: (d: number) => {
       if (Number.isFinite(d) && d > 0) tokens += d;
     },
-    markRefused: (s: number) => {
-      st.refused = `Provider refused request (HTTP ${s})`;
+    markRefused: (s: number, detail?: S) => {
+      const clean = detail?.trim();
+      st.refused = clean ? `Provider HTTP ${s}: ${clean}` : `Provider refused request (HTTP ${s})`;
     },
     trigger(stopReason: GuardStopReason, error?: S) {
       if (!st.triggered)

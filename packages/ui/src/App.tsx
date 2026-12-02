@@ -1,6 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
+  ActivityIcon,
   BookMarkedIcon,
   BookOpenIcon,
   CpuIcon,
@@ -8,6 +9,7 @@ import {
   HomeIcon,
   type LucideIcon,
   MoonIcon,
+  PlusIcon,
   PuzzleIcon,
   SettingsIcon,
   SunIcon,
@@ -24,7 +26,8 @@ import {
 import * as Api from "./app/api.ts";
 import { CampaignsView } from "./app/CampaignsView.tsx";
 import { ComputeView } from "./app/ComputeView.tsx";
-import { HomeView } from "./app/HomeView.tsx";
+import { ExplorerView } from "./app/ExplorerView.tsx";
+import { HomeView, type SidebarSnapshot } from "./app/HomeView.tsx";
 import { KnowledgeView } from "./app/KnowledgeView.tsx";
 import { Onboarding } from "./app/Onboarding.tsx";
 import { ProfileView } from "./app/ProfileView.tsx";
@@ -37,21 +40,16 @@ import {
 } from "./app/plugin-bridge.ts";
 import { RunView } from "./app/RunView.tsx";
 import { SetupView } from "./app/SetupView.tsx";
+import { formatRunSidebarWord, sortRunsActiveFirst } from "./app/ui.tsx";
 import { Mark } from "./brand/index.ts";
 import "./portal/theme.css";
 
 const THEME_KEY = "thermite-theme";
 const SIMPLE = new Set(["onboarding", "compute", "knowledge", "campaigns", "setup", "profile"]);
-const CORE_NAV = [
-  ["home", "Home", HomeIcon],
-  ["compute", "Compute", CpuIcon],
-  ["knowledge", "Knowledge", BookOpenIcon],
-  ["campaigns", "Campaigns", FlaskConicalIcon],
-  ["setup", "Setup", SettingsIcon],
-] as const;
 
 type Route =
   | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" | "profile" }
+  | { kind: "explorer"; runId?: string }
   | { kind: "setup"; section?: string }
   | { kind: "run"; runId: string }
   | { kind: "plugin"; pluginId: string };
@@ -65,20 +63,34 @@ function safeDecode(raw: string): string {
 }
 
 function parseHash(raw: string): Route {
-  const clean = raw.replace(/^#\/?/, "").split(/[?#]/, 1)[0] ?? "";
-  const path = clean.replace(/\/+$/, "");
-  if (SIMPLE.has(path))
+  const stripped = raw.replace(/^#\/?/, "");
+  const hashCut = stripped.split("#", 1)[0] ?? "";
+  const qIdx = hashCut.indexOf("?");
+  const path = (qIdx >= 0 ? hashCut.slice(0, qIdx) : hashCut).replace(/\/+$/, "");
+  const query = qIdx >= 0 ? hashCut.slice(qIdx + 1) : "";
+
+  if (path === "explorer") {
+    const run = new URLSearchParams(query).get("run")?.trim();
+    return run ? { kind: "explorer", runId: run } : { kind: "explorer" };
+  }
+  if (path === "campaigns/new") {
+    return { kind: "campaigns" };
+  }
+  if (SIMPLE.has(path)) {
     return {
       kind: path as "onboarding" | "compute" | "knowledge" | "campaigns" | "setup" | "profile",
     };
+  }
   if (path.startsWith("setup/") && path.length > 6) {
     const seg = path.slice(6).split("/", 1)[0] ?? "";
     return seg ? { kind: "setup", section: safeDecode(seg) } : { kind: "setup" };
   }
-  if (path.startsWith("runs/") && path.length > 5)
+  if (path.startsWith("runs/") && path.length > 5) {
     return { kind: "run", runId: safeDecode(path.slice(5)) };
-  if (path.startsWith("plugins/") && path.length > 8)
+  }
+  if (path.startsWith("plugins/") && path.length > 8) {
     return { kind: "plugin", pluginId: safeDecode(path.slice(8)) };
+  }
   return { kind: "home" };
 }
 
@@ -152,14 +164,60 @@ export function App() {
   const [onboarding, setOnboarding] = useState<Api.OnboardingState>({});
   const [bootErr, setBootErr] = useState("");
   const [openNeeds, setOpenNeeds] = useState(0);
+  const [onlineMachines, setOnlineMachines] = useState(0);
+  const [recentRuns, setRecentRuns] = useState<Api.RunSummary[]>([]);
 
   const activePluginUi = useRef(new Map<string, string>());
   const everLoadedEntries = useRef(new Set<string>());
   const pluginLoadGen = useRef(0);
+  const sidebarSyncSeq = useRef(0);
+
+  const syncSidebar = useCallback(() => {
+    const seq = ++sidebarSyncSeq.current;
+    void Promise.all([
+      client.call("runs.list", {}).catch(() => null),
+      client.call("machines.list", {}).catch(() => null),
+      client.call("needs.list", { status: "open" }).catch(() => null),
+    ]).then(([runsRes, machinesRes, needsRes]) => {
+      if (seq !== sidebarSyncSeq.current) return;
+      if (runsRes) setRecentRuns(sortRunsActiveFirst(runsRes.runs).slice(0, 8));
+      if (machinesRes) {
+        setOnlineMachines(machinesRes.machines.filter((m) => m.status === "online").length);
+      }
+      if (needsRes) setOpenNeeds(needsRes.needs.length);
+    });
+  }, [client]);
+
+  const applySidebarSnapshot = useCallback((snap: SidebarSnapshot) => {
+    setOpenNeeds(snap.openNeeds);
+    setOnlineMachines(snap.onlineMachines);
+    setRecentRuns(sortRunsActiveFirst(snap.runs).slice(0, 8));
+  }, []);
 
   useEffect(() => {
     installPluginRuntimeBridge(client);
   }, [client]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    syncSidebar();
+    const onChanged = () => syncSidebar();
+    window.addEventListener("thermite:runs-changed", onChanged);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") syncSidebar();
+    }, 15_000);
+    return () => {
+      window.removeEventListener("thermite:runs-changed", onChanged);
+      window.clearInterval(timer);
+    };
+  }, [auth?.authenticated, syncSidebar]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    if (route.kind === "run" || route.kind === "campaigns" || route.kind === "compute") {
+      syncSidebar();
+    }
+  }, [auth?.authenticated, route, syncSidebar]);
 
   useEffect(() => {
     if (!auth?.authenticated) return;
@@ -254,15 +312,19 @@ export function App() {
           setOnboarding({});
           return;
         }
-        const [setRes, needsRes] = await Promise.all([
+        const [setRes, needsRes, runsRes, machinesRes] = await Promise.all([
           client
             .call("settings.get", { section: "onboarding" })
             .catch(() => ({ settings: {} as Record<string, unknown> })),
           client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
+          client.call("runs.list", {}).catch(() => ({ runs: [] })),
+          client.call("machines.list", {}).catch(() => ({ machines: [] })),
         ]);
         const ob = (setRes.settings.onboarding ?? {}) as Api.OnboardingState;
         setOnboarding(ob);
         setOpenNeeds(needsRes.needs.length);
+        setOnlineMachines(machinesRes.machines.filter((m) => m.status === "online").length);
+        setRecentRuns(sortRunsActiveFirst(runsRes.runs).slice(0, 8));
         if (fromAuth) navigate(ob.completed ? "#/home" : "#/onboarding");
         else if (
           ob.completed === false ||
@@ -343,35 +405,90 @@ export function App() {
       home="#/home"
       nav={
         <>
-          {CORE_NAV.map(([id, label, icon]) => (
-            <M.NavLine
-              key={id}
-              href={`#/${id}`}
-              icon={icon}
-              label={label}
-              chosen={route.kind === id || (id === "campaigns" && route.kind === "run")}
-              end={id === "home" && openNeeds > 0 ? <M.Count>{openNeeds}</M.Count> : undefined}
-            />
-          ))}
-          {pluginTabs.map((t) => (
-            <M.NavLine
-              key={`p-${t.id}`}
-              href={`#/plugins/${encodeURIComponent(t.id)}`}
-              icon={(t.icon as LucideIcon | undefined) ?? PuzzleIcon}
-              label={t.label}
-              chosen={route.kind === "plugin" && route.pluginId === t.id}
-            />
-          ))}
+          <M.NavLine
+            href="#/home"
+            icon={HomeIcon}
+            label="Home"
+            chosen={route.kind === "home"}
+            end={openNeeds > 0 ? <M.Count>{openNeeds}</M.Count> : undefined}
+          />
+          <M.NavLine
+            href="#/compute"
+            icon={CpuIcon}
+            label="Compute"
+            chosen={route.kind === "compute"}
+            end={onlineMachines > 0 ? <M.Count tone="none">{onlineMachines}</M.Count> : undefined}
+          />
+          <M.NavLine
+            href="#/knowledge"
+            icon={BookOpenIcon}
+            label="Knowledge"
+            chosen={route.kind === "knowledge"}
+          />
+          <M.NavLine
+            href="#/explorer"
+            icon={ActivityIcon}
+            label="Explorer"
+            chosen={route.kind === "explorer"}
+            end={<span className="text-[11px] text-quiet">core</span>}
+          />
+          <M.NavDivider />
+          <M.NavLine
+            href="#/campaigns"
+            icon={FlaskConicalIcon}
+            label="Campaigns"
+            chosen={route.kind === "campaigns"}
+            beside={{
+              href: "#/campaigns/new",
+              icon: PlusIcon,
+              label: "New campaign",
+              title: "New campaign",
+            }}
+          />
+          {recentRuns.length > 0 && (
+            <M.NavList>
+              {recentRuns.map((r) => (
+                <M.NavItem
+                  key={r.runId}
+                  href={`#/runs/${encodeURIComponent(r.runId)}`}
+                  tone={r.openNeedsCount ? "needs" : Api.runTone(r.status)}
+                  label={r.campaignName || r.runId}
+                  word={formatRunSidebarWord(r)}
+                  chosen={route.kind === "run" && route.runId === r.runId}
+                />
+              ))}
+            </M.NavList>
+          )}
+          {pluginTabs.length > 0 && (
+            <>
+              <M.NavDivider />
+              {pluginTabs.map((t) => (
+                <M.NavLine
+                  key={`p-${t.id}`}
+                  href={`#/plugins/${encodeURIComponent(t.id)}`}
+                  icon={(t.icon as LucideIcon | undefined) ?? PuzzleIcon}
+                  label={t.label}
+                  chosen={route.kind === "plugin" && route.pluginId === t.id}
+                />
+              ))}
+            </>
+          )}
         </>
       }
       foot={
         <>
+          <M.NavLine
+            href="#/setup"
+            icon={SettingsIcon}
+            label="Setup"
+            chosen={route.kind === "setup"}
+          />
           <button
             type="button"
             onClick={toggleTheme}
-            className="flex h-(--control-h) w-full items-center gap-2 rounded-md px-2 text-left text-sm outline-none hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex h-8.5 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-[13.5px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <span className="inline-flex w-5 flex-none justify-center text-quiet">
+            <span className="inline-flex w-4 flex-none justify-center text-quiet">
               {theme.isDark ? <SunIcon className="size-4" /> : <MoonIcon className="size-4" />}
             </span>
             <span className="min-w-0 flex-1 truncate">
@@ -384,16 +501,28 @@ export function App() {
             avatarUrl={auth.avatarUrl}
             href="#/profile"
             chosen={route.kind === "profile"}
+            version="v1.0"
             onSignOut={signOut}
           />
         </>
       }
     >
-      {route.kind === "home" && <HomeView client={client} onNeedsCount={setOpenNeeds} />}
+      {route.kind === "home" && (
+        <HomeView
+          client={client}
+          onNeedsCount={setOpenNeeds}
+          onSidebarSync={applySidebarSnapshot}
+        />
+      )}
       {route.kind === "compute" && <ComputeView client={client} />}
       {route.kind === "knowledge" && <KnowledgeView client={client} />}
+      {route.kind === "explorer" && (
+        <ExplorerView client={client} initialRunId={route.runId} onNavigate={navigate} />
+      )}
       {route.kind === "campaigns" && <CampaignsView client={client} onNavigate={navigate} />}
-      {route.kind === "run" && <RunView runId={route.runId} client={client} />}
+      {route.kind === "run" && (
+        <RunView runId={route.runId} client={client} onRunsChanged={syncSidebar} />
+      )}
       {route.kind === "profile" && (
         <ProfileView auth={auth} onProfileUpdated={handleProfileUpdated} onSignOut={signOut} />
       )}

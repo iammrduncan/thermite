@@ -327,6 +327,82 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { tryable: false },
   ),
   sp(
+    "campaigns.list|GET|/v1/campaigns|runs|runs:read",
+    "List stored campaign manifests ordered by newest first.",
+    "Read-only campaign catalog query over thermite_campaigns powering the Campaigns and Explorer screens.",
+    {
+      outputSchema: {
+        type: "object",
+        properties: { campaigns: { type: "array", items: { type: "object" } } },
+        required: ["campaigns"],
+      },
+    },
+  ),
+  sp(
+    "events.list|GET|/v1/events|runs|runs:read",
+    "Query persisted Control domain events with optional runId, type, sinceSeq, and limit filters.",
+    "Read-only event ledger slice powering the Explorer histogram, event log, and live trace backfill.",
+    {
+      outputSchema: {
+        type: "object",
+        properties: { events: { type: "array", items: { type: "object" } } },
+        required: ["events"],
+      },
+    },
+  ),
+  sp(
+    "attempts.diff|GET|/v1/runs/:runId/attempts/:attemptId/diff|runs|runs:read",
+    "Inspect the unified git diff and changed files for a submitted run attempt.",
+    "Read-only bare-mirror git diff extraction powering the Run workbench diff viewer outside MCP.",
+    {
+      outputSchema: {
+        type: "object",
+        properties: {
+          attemptId: { type: "string" },
+          runId: { type: "string" },
+          commitRef: { type: "string" },
+          parentRef: NULLABLE_STR,
+          files: { type: "array", items: { type: "string" } },
+          diffText: { type: "string" },
+        },
+        required: ["attemptId", "runId", "commitRef", "parentRef", "files", "diffText"],
+      },
+    },
+  ),
+  sp(
+    "runs.directives|POST|/v1/runs/:runId/directives|runs|runs:write",
+    "Add or dismiss scoped steering directives on a run.",
+    "Interactive owner steering route dispatching strategist directives or dismissing active ones outside MCP.",
+    {
+      exampleInput: {
+        action: "add",
+        kind: "focus",
+        instruction: "Unroll inner loop for cache locality",
+      },
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["add", "remove"] },
+          kind: { type: "string", enum: ["avoid", "focus", "constraint"] },
+          instruction: { type: "string" },
+          laneId: { type: "string" },
+          pathPattern: { type: "string" },
+          condition: { type: "string" },
+          directiveId: { type: "string" },
+        },
+        required: ["action"],
+      },
+      outputSchema: {
+        type: "object",
+        properties: {
+          runId: { type: "string" },
+          directives: { type: "array", items: { type: "object" } },
+        },
+        required: ["runId", "directives"],
+      },
+    },
+  ),
+  sp(
     "providers.catalog|GET|/v1/providers/catalog|settings|settings:read",
     "List bundled model provider catalog definitions.",
     "Static provider catalog metadata powering onboarding and Setup forms outside MCP.",

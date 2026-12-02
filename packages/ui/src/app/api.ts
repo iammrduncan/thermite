@@ -116,6 +116,38 @@ export type ConfigureLocalHostResult = Readonly<{
 }>;
 export type LiveMessage = { id: number; subject: S; data: unknown; at: S };
 export type LiveStatus = "connecting" | "open" | "error";
+export type CampaignListItem = Readonly<{
+  campaignId: S;
+  name: S;
+  mode: S;
+  repoUrl: S | null;
+  yaml: S;
+  createdAt: S;
+}>;
+export type EventListItem = Readonly<{
+  seq: number;
+  at: number;
+  type: S;
+  runId: S | null;
+  machineId: S | null;
+  payload: Record<S, unknown>;
+}>;
+export type AttemptDiffResult = Readonly<{
+  attemptId: S;
+  runId: S;
+  commitRef: S;
+  parentRef: S | null;
+  files: readonly S[];
+  diffText: S;
+}>;
+export type RunDirectiveItem = NonNullable<RunDetail["directives"]>[number];
+export type AddDirectiveInput = Readonly<{
+  kind: "avoid" | "focus" | "constraint";
+  instruction: S;
+  laneId?: S;
+  pathPattern?: S;
+  condition?: S;
+}>;
 
 export const createAppClient = (): ThermiteClient =>
   createThermiteClient({
@@ -221,6 +253,30 @@ export const configureLocalHost = (body: ConfigureLocalHostBody = {}) =>
   post<ConfigureLocalHostResult>("/v1/machines/local-host/configure", body);
 export const reverifyMachine = (machineId: S) =>
   post<{ queued: true; machineId: S }>(`/v1/machines/${encodeURIComponent(machineId)}/reverify`);
+export const listCampaigns = () => reqJson<{ campaigns: CampaignListItem[] }>("/v1/campaigns");
+export const listEvents = (params?: { runId?: S; type?: S; sinceSeq?: number; limit?: number }) => {
+  const sp = new URLSearchParams();
+  if (params?.runId) sp.set("runId", params.runId);
+  if (params?.type) sp.set("type", params.type);
+  if (params?.sinceSeq !== undefined) sp.set("sinceSeq", String(params.sinceSeq));
+  if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+  const qs = sp.toString();
+  return reqJson<{ events: EventListItem[] }>(`/v1/events${qs ? `?${qs}` : ""}`);
+};
+export const getAttemptDiff = (runId: S, attemptId: S) =>
+  reqJson<AttemptDiffResult>(
+    `/v1/runs/${encodeURIComponent(runId)}/attempts/${encodeURIComponent(attemptId)}/diff`,
+  );
+export const addRunDirective = (runId: S, body: AddDirectiveInput) =>
+  post<{ runId: S; directives: RunDirectiveItem[] }>(
+    `/v1/runs/${encodeURIComponent(runId)}/directives`,
+    { action: "add", ...body },
+  );
+export const removeRunDirective = (runId: S, directiveId: S) =>
+  post<{ runId: S; directives: RunDirectiveItem[] }>(
+    `/v1/runs/${encodeURIComponent(runId)}/directives`,
+    { action: "remove", directiveId },
+  );
 
 let liveSeq = 0;
 export function subscribeRunLive(

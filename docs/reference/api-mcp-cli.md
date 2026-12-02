@@ -11,7 +11,7 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Schema / Core version | `1.0.0-alpha.0` |
 | Core actions (`CORE_ACTIONS`) | **35** |
 | MCP tool coverage | **35 / 35 (100%)** |
-| Special non-MCP endpoints | **28** |
+| Special non-MCP endpoints | **32** |
 | First-class ergonomic CLI commands | **15** |
 
 ## Policy Profile Coverage Matrix
@@ -164,9 +164,9 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | --- | --- | --- | --- | --- | --- |
 | **`terminal.input`**<br>Send terminal input. | `POST /v1/runs/:runId/terminal` | `terminal_input` | `thermite terminal input` | `terminal:input`<br>mutating | `runId` (string, required)<br>`laneId` (string, optional)<br>`data` (string, required) |
 
-## Special Non-MCP Endpoints (28)
+## Special Non-MCP Endpoints (32)
 
-The Control server exposes 28 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
+The Control server exposes 32 non-MCP HTTP/WebSocket endpoints for unauthenticated health/bootstrap probes, browser cookie auth, Server-Sent Events (SSE), sealed provider credential management, interactive provider OAuth/device-code sign-in, the MCP transport itself, read-only Git Smart HTTP runner clones, and the NATS WebSocket tunnel. None are exposed as MCP tools by design.
 
 | Endpoint | Group | Auth | Summary | Why Non-MCP |
 | --- | --- | --- | --- | --- |
@@ -184,6 +184,10 @@ The Control server exposes 28 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `POST /v1/machines/local-host/configure`<br>(`machines.local_host_configure`) | `machines` | `compute:manage` | Queue local host runner enrollment or update allowed device constraints. | Writes a host-applied local runner enrollment request with a short-lived join token outside MCP. |
 | `POST /v1/machines/:machineId/reverify`<br>(`machines.reverify`) | `machines` | `compute:manage` | Queue an immediate wall self-test reverification probe on an enrolled runner. | Dispatches a fresh JetStream self_test probe outside MCP to re-verify runner isolation. |
 | `GET /v1/runs/:runId/live`<br>(`runs.live`) | `runs` | `runs:read` | Stream live run events over Server-Sent Events (SSE). | Long-lived SSE event stream forwarding NATS live subjects to browsers, not an RPC MCP tool. |
+| `GET /v1/campaigns`<br>(`campaigns.list`) | `runs` | `runs:read` | List stored campaign manifests ordered by newest first. | Read-only campaign catalog query over thermite_campaigns powering the Campaigns and Explorer screens. |
+| `GET /v1/events`<br>(`events.list`) | `runs` | `runs:read` | Query persisted Control domain events with optional runId, type, sinceSeq, and limit filters. | Read-only event ledger slice powering the Explorer histogram, event log, and live trace backfill. |
+| `GET /v1/runs/:runId/attempts/:attemptId/diff`<br>(`attempts.diff`) | `runs` | `runs:read` | Inspect the unified git diff and changed files for a submitted run attempt. | Read-only bare-mirror git diff extraction powering the Run workbench diff viewer outside MCP. |
+| `POST /v1/runs/:runId/directives`<br>(`runs.directives`) | `runs` | `runs:write` | Add or dismiss scoped steering directives on a run. | Interactive owner steering route dispatching strategist directives or dismissing active ones outside MCP. |
 | `GET /v1/providers/catalog`<br>(`providers.catalog`) | `settings` | `settings:read` | List bundled model provider catalog definitions. | Static provider catalog metadata powering onboarding and Setup forms outside MCP. |
 | `GET /v1/providers`<br>(`providers.list`) | `settings` | `settings:read` | List connected model providers without exposing sealed credentials. | Credentialed provider inventory managed by Control; raw secrets never leave Control. |
 | `POST /v1/providers`<br>(`providers.connect`) | `settings` | `settings:write` | Connect or update a model provider and seal its credentials at rest. | Ingests raw provider credentials directly into Control's encrypted secrets store outside MCP. |

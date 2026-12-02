@@ -19,6 +19,7 @@ import {
   createAnthropicMessagesFetch,
   createLibfxHarnessPlugin,
   createPgHarnessPersistence,
+  createRetryFetch,
   createSseUsageFetch,
   createStallGuardFetch,
   extractUsageObject,
@@ -1458,6 +1459,123 @@ export function runHarnessConformanceSuite(
       } finally {
         await anthErrSession.close();
       }
+    });
+
+    it("captures sanitized error body on non-retryable 4xx (400/404/422) and empty-body fallback without retrying", async () => {
+      // 1. HTTP 400 JSON error.message with Bearer token redaction & 0 retries
+      let calls400 = 0;
+      const p400 = makePlugin({
+        maxRetries: 3,
+        async fetch() {
+          calls400++;
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: "Unsupported param for Bearer secret_token_abc1234567890",
+              },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      const s400 = await p400.openSession(baseSpec());
+      try {
+        const evs = await collectEvents(s400.runTurn("bad request"));
+        const end = evs.find((e) => e.type === "turn_end");
+        assert.equal(calls400, 1);
+        assert.ok(end && end.type === "turn_end" && end.stopReason === "error");
+        assert.ok(
+          end.error?.startsWith("Provider HTTP 400: Unsupported param for Bearer [redacted]"),
+          `unexpected 400 error: ${end.error}`,
+        );
+        assert.equal(end.error?.includes("secret_token_abc1234567890"), false);
+      } finally {
+        await s400.close();
+      }
+
+      // 2. HTTP 422 JSON detail, HTTP 404 plain text, HTTP 403 empty body fallback
+      const cases = [
+        {
+          status: 422,
+          body: JSON.stringify({ detail: "Schema validation failed" }),
+          expected: "Provider HTTP 422: Schema validation failed",
+        },
+        {
+          status: 404,
+          body: "model endpoint not found",
+          expected: "Provider HTTP 404: model endpoint not found",
+        },
+        {
+          status: 403,
+          body: "",
+          expected: "Provider refused request (HTTP 403)",
+        },
+      ] as const;
+      for (const tc of cases) {
+        let count = 0;
+        const p = makePlugin({
+          maxRetries: 2,
+          async fetch() {
+            count++;
+            return new Response(tc.body, { status: tc.status });
+          },
+        });
+        const s = await p.openSession(baseSpec());
+        try {
+          const evs = await collectEvents(s.runTurn(`status-${tc.status}`));
+          const end = evs.find((e) => e.type === "turn_end");
+          assert.equal(count, 1, `HTTP ${tc.status} must not retry`);
+          assert.ok(end && end.type === "turn_end" && end.stopReason === "error");
+          assert.equal(end.error, tc.expected);
+        } finally {
+          await s.close();
+        }
+      }
+
+      // 3. Long 400 text body with JWT is redacted and capped at 280 chars
+      const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789";
+      const longBody = `Invalid request ${jwt} ${"x".repeat(400)}`;
+      const pLong = makePlugin({
+        async fetch() {
+          return new Response(longBody, { status: 400 });
+        },
+      });
+      const sLong = await pLong.openSession(baseSpec());
+      try {
+        const evs = await collectEvents(sLong.runTurn("long 400"));
+        const end = evs.find((e) => e.type === "turn_end");
+        assert.ok(end && end.type === "turn_end" && end.stopReason === "error");
+        assert.ok(end.error?.startsWith("Provider HTTP 400: "));
+        assert.equal(end.error?.includes(jwt), false);
+        const detail = end.error.slice("Provider HTTP 400: ".length);
+        assert.ok(detail.length <= 280, `detail length ${detail.length} exceeded 280`);
+      } finally {
+        await sLong.close();
+      }
+
+      // 4. createRetryFetch preserves 1-arg onRefused(status) and passes optional detail
+      const seenStatuses: number[] = [];
+      const seenPairs: Array<[number, string | undefined]> = [];
+      const rf1 = createRetryFetch(
+        async () => new Response(JSON.stringify({ message: "bad input" }), { status: 400 }),
+        {
+          onRefused: (status) => {
+            seenStatuses.push(status);
+          },
+        },
+      );
+      const rf2 = createRetryFetch(
+        async () => new Response(JSON.stringify({ message: "bad input" }), { status: 400 }),
+        {
+          onRefused: (status, detail) => {
+            seenPairs.push([status, detail]);
+          },
+        },
+      );
+      await rf1("https://api.example.test/v1/chat/completions", { method: "POST", headers: {} });
+      await rf2("https://api.example.test/v1/chat/completions", { method: "POST", headers: {} });
+      assert.deepEqual(seenStatuses, [400]);
+      assert.deepEqual(seenPairs, [[400, "bad input"]]);
     });
   });
 }

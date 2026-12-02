@@ -37,6 +37,16 @@ const USES: { name: string; use: string; swatch: string }[] = [
   { name: "text-needs on bg-needs-tint", use: "Waiting for owner decision", swatch: "bg-needs" },
   { name: "text-wrong on bg-wrong-tint", use: "Failed, invalid, regression", swatch: "bg-wrong" },
   { name: "text-idle on bg-idle-tint", use: "Paused, stopped, neutral", swatch: "bg-idle" },
+  {
+    name: "text-diff-add-ink on bg-diff-add-bg",
+    use: "Added lines in unified diffs",
+    swatch: "bg-diff-add-bg",
+  },
+  {
+    name: "text-diff-del-ink on bg-diff-del-bg",
+    use: "Removed lines in unified diffs",
+    swatch: "bg-diff-del-bg",
+  },
 ];
 
 export default function Colours() {

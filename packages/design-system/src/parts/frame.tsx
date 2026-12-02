@@ -49,12 +49,12 @@ export function Frame({
     <TooltipProvider>
       <SidebarProvider>
         <Sidebar>
-          <SidebarHeader className="px-2 pt-4 pb-2">
+          <SidebarHeader className="border-b border-sidebar-border px-3 py-3">
             <Closing>
               <a
                 href={home}
                 onClick={onHome}
-                className="flex items-center gap-2 rounded-md px-2 text-base font-semibold tracking-[-0.01em] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex items-center gap-2 rounded-sm px-1 py-0.5 text-[15px] font-semibold tracking-[-0.015em] outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {brand}
                 {name}
@@ -62,11 +62,15 @@ export function Frame({
             </Closing>
           </SidebarHeader>
           <SidebarContent className="px-2 py-2">
-            <nav aria-label="Main" className="flex flex-col gap-1">
+            <nav aria-label="Main" className="flex flex-col gap-0.5">
               {nav}
             </nav>
           </SidebarContent>
-          {foot && <SidebarFooter className="gap-1 px-2 pt-2 pb-4">{foot}</SidebarFooter>}
+          {foot && (
+            <SidebarFooter className="gap-0.5 border-t border-sidebar-border p-2">
+              {foot}
+            </SidebarFooter>
+          )}
         </Sidebar>
         <SidebarInset className="h-dvh overflow-hidden pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:peer-data-[state=expanded]:pl-0">
           <PhoneBar brand={brand} name={name} />
@@ -98,26 +102,31 @@ function Closing({ children }: { children: ReactNode }) {
 function PhoneBar({ brand, name }: { brand?: ReactNode; name: string }) {
   const { toggleSidebar } = useSidebar();
   return (
-    <div className="box-content flex h-14 flex-none items-center gap-2 border-b bg-sidebar px-4 pt-[env(safe-area-inset-top)] md:hidden">
+    <div className="box-content flex h-12 flex-none items-center gap-2 border-b bg-sidebar px-3 pt-[env(safe-area-inset-top)] md:hidden">
       <button
         type="button"
         data-sidebar="trigger"
         aria-label="Menu"
         onClick={toggleSidebar}
-        className="inline-flex size-9 items-center justify-center rounded-md outline-none hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+        className="inline-flex size-8 items-center justify-center rounded-sm outline-none hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <MenuIcon className="size-5" />
+        <MenuIcon className="size-4" />
       </button>
       {brand}
-      <span className="text-base font-semibold tracking-[-0.01em]">{name}</span>
+      <span className="truncate text-[15px] font-semibold tracking-[-0.015em]">{name}</span>
     </div>
   );
 }
 
-/** Standard sidebar line styling, highlighted in the brand accent tint when active. */
+/** Standard sidebar line styling: tight 34 px row with muted active surface and flame icon. */
 const LINE =
-  "flex h-(--control-h) w-full items-center gap-2 rounded-md px-2 text-left text-sm outline-none hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring";
-const CHOSEN = "bg-brand-accent-tint font-semibold text-brand-accent hover:bg-brand-accent-tint";
+  "flex h-8.5 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-[13.5px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
+const CHOSEN = "bg-chosen font-semibold text-foreground hover:bg-chosen";
+
+/** Hairline divider separating sidebar navigation groups. */
+export function NavDivider({ className }: { className?: string }) {
+  return <hr className={cn("my-2 border-0 border-t border-sidebar-border", className)} />;
+}
 
 interface Leads {
   href: string;
@@ -131,6 +140,7 @@ export function NavLine({
   label,
   chosen = false,
   out = false,
+  divider = false,
   end,
   beside,
   ...leads
@@ -139,6 +149,8 @@ export function NavLine({
   label: string;
   chosen?: boolean;
   out?: boolean;
+  /** Renders a hairline divider immediately above this item to start a new nav section. */
+  divider?: boolean;
   end?: ReactNode;
   beside?: Leads & { icon: LucideIcon; label: string };
 }) {
@@ -149,7 +161,7 @@ export function NavLine({
         aria-current={chosen ? "page" : undefined}
         className={cn(LINE, chosen && CHOSEN)}
       >
-        <span className="inline-flex w-5 flex-none justify-center">
+        <span className="inline-flex w-4 flex-none justify-center">
           <Icon className={cn("size-4", chosen ? "text-brand-accent" : "text-quiet")} />
         </span>
         <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -158,29 +170,36 @@ export function NavLine({
       </a>
     </Closing>
   );
-  if (!beside) return line;
-  const { icon: Beside, label: what, ...where } = beside;
-  return (
+  const row = !beside ? (
+    line
+  ) : (
     <div className="flex items-center gap-1">
       <span className="min-w-0 flex-1">{line}</span>
       <Closing>
         <a
-          href={where.href}
-          onClick={where.onClick}
-          title={where.title}
-          aria-label={what}
-          className="inline-flex size-(--control-h) flex-none items-center justify-center rounded-md text-quiet outline-none hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+          href={beside.href}
+          onClick={beside.onClick}
+          title={beside.title}
+          aria-label={beside.label}
+          className="inline-flex size-8 flex-none items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <Beside className="size-4" />
+          <beside.icon className="size-4" />
         </a>
       </Closing>
     </div>
+  );
+  if (!divider) return row;
+  return (
+    <>
+      <NavDivider />
+      {row}
+    </>
   );
 }
 
 /** Nested list under a sidebar section. */
 export function NavList({ children }: { children: ReactNode }) {
-  return <ul className="ml-[17px] flex flex-col gap-1 border-l pl-2">{children}</ul>;
+  return <ul className="mt-0.5 ml-3.5 flex flex-col gap-0.5 border-l pl-2">{children}</ul>;
 }
 
 /** One item in a sidebar list: a status dot, its label, and an optional trailing word. */
@@ -197,14 +216,22 @@ export function NavItem({
         <a
           {...leads}
           aria-current={chosen ? "page" : undefined}
-          className={cn(LINE, "text-soft", chosen && CHOSEN)}
+          className={cn(
+            "flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-[13px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            chosen && CHOSEN,
+          )}
         >
-          <span className="inline-flex w-5 flex-none justify-center">
-            <Dot tone={tone} />
-          </span>
+          <Dot tone={tone} className="size-1.5" />
           <span className="min-w-0 flex-1 truncate">{label}</span>
           {word && (
-            <span className={cn("flex-none text-xs font-semibold", toneText[tone])}>{word}</span>
+            <span
+              className={cn(
+                "flex-none font-mono text-[11.5px] font-medium tabular-nums",
+                toneText[tone],
+              )}
+            >
+              {word}
+            </span>
           )}
         </a>
       </Closing>
@@ -212,10 +239,11 @@ export function NavItem({
   );
 }
 
-/** Signed-in account row at the bottom of the sidebar with a separate sign-out button. */
+/** Signed-in account row at the bottom of the sidebar with optional version and sign-out button. */
 export function NavAccount({
   name,
   avatarUrl,
+  version,
   href,
   onProfile,
   chosen = false,
@@ -223,6 +251,8 @@ export function NavAccount({
 }: {
   name: string;
   avatarUrl?: string | null;
+  /** Optional app version label rendered in muted monospace (e.g. `v1.0`). */
+  version?: string;
   href?: string;
   onProfile?: (event: MouseEvent<HTMLAnchorElement | HTMLButtonElement>) => void;
   chosen?: boolean;
@@ -234,14 +264,19 @@ export function NavAccount({
     <>
       <span className="inline-flex w-5 flex-none justify-center">
         {avatar ? (
-          <img src={avatar} alt="" className="size-5 rounded-sm object-cover" />
+          <img src={avatar} alt="" className="size-5 rounded-full object-cover" />
         ) : (
-          <span className="inline-flex size-5 items-center justify-center rounded-sm bg-foreground text-xs font-semibold text-background">
+          <span className="inline-flex size-5 items-center justify-center rounded-full bg-foreground font-mono text-[11px] font-semibold text-background">
             {initial}
           </span>
         )}
       </span>
       <span className="min-w-0 flex-1 truncate">{name}</span>
+      {version && (
+        <span className="flex-none font-mono text-[11px] font-normal text-quiet tabular-nums">
+          {version}
+        </span>
+      )}
     </>
   );
 
@@ -269,7 +304,7 @@ export function NavAccount({
     ) : (
       <div
         className={cn(
-          "flex h-(--control-h) w-full items-center gap-2 rounded-md px-2 text-left text-sm",
+          "flex h-8.5 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-[13.5px] text-soft",
           chosen && CHOSEN,
         )}
       >
@@ -287,7 +322,7 @@ export function NavAccount({
         onClick={onSignOut}
         title="Sign out"
         aria-label="Sign out"
-        className="inline-flex size-(--control-h) flex-none items-center justify-center rounded-md text-quiet outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        className="inline-flex size-8 flex-none items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
       >
         <LogOutIcon className="size-4" aria-hidden="true" />
       </button>

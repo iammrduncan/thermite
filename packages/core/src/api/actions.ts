@@ -41,13 +41,59 @@ const ResAlloc = o({
 const Run = o({
   runId: s,
   campaignId: s,
+  campaignName: opt,
   mode: Mode,
   status: RunSt,
   live: b,
   createdAt: s,
   resources: ResAlloc.optional(),
+  metricName: opt,
+  metricDirection: e(["min", "max"]).optional(),
+  gitOnChampion: opt,
+  gitBranch: opt,
+  attemptsCount: uInt,
+  promotedCount: uInt,
+  heldCount: uInt,
+  invalidCount: uInt,
+  openNeedsCount: uInt,
+  championMetric: z.number().optional(),
+  baselineMetric: z.number().optional(),
+  championDeltaPct: z.number().optional(),
+  sparkline: arr(z.number()).optional(),
+  assignedMachineName: opt,
+  assignedDeviceLabel: opt,
 });
-const Att = o({ ...aBase, laneId: s, commitRef: s, summary: s, status: s, promoted: b });
+const RunLane = o({
+  laneId: s,
+  status: s,
+  activeJobId: opt,
+});
+const RunDirective = o({
+  id: s,
+  kind: s,
+  instruction: s,
+  laneId: opt,
+  pathPattern: opt,
+  condition: opt,
+  sourceRole: opt,
+  createdAt: uInt,
+});
+const Att = o({
+  ...aBase,
+  laneId: s,
+  commitRef: s,
+  summary: s,
+  status: s,
+  promoted: b,
+  parentId: opt,
+  judgePlugin: opt,
+  verdictOutcome: opt,
+  metricDelta: z.number().optional(),
+  baselinePrimary: z.number().optional(),
+  candidatePrimary: z.number().optional(),
+  verdictSummary: opt,
+  createdAt: opt,
+});
 const Need = o({ needId: s, runId: s, kind: s, summary: s, status: NeedSt });
 const Dev = o({
   id,
@@ -57,6 +103,13 @@ const Dev = o({
   memoryBytes: uInt,
   capabilities: oss,
 });
+const DevTelemetry = o({
+  id: s,
+  utilizationPct: z.number().optional(),
+  memoryUsedBytes: uInt,
+  temperatureC: z.number().optional(),
+  drained: ob,
+});
 const devs = arr(Dev);
 const mBase = { machineId: s, name: s, status: MachSt, ...wall, wallPassed: b, devices: devs };
 const Mach = o({
@@ -65,6 +118,8 @@ const Mach = o({
   wallDetail: opt,
   wallProofDigest: opt,
   lastHeartbeatAt: opt,
+  activeJobs: oss,
+  telemetry: arr(DevTelemetry).optional(),
 });
 const KbCol = o({ collectionId: s, name: s, kind: KbKind, campaignId: opt, description: opt });
 const KbHit = o({ itemId: s, collectionId: s, title: s, snippet: s, score: z.number(), kind: s });
@@ -80,7 +135,21 @@ const dO = o({ valid: b, mode: Mode, planSummary: s, matchedMachines: ss, warnin
 const cI = o({ name: id, yaml: id, repoUrl: opt });
 const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s });
 const rlI = o({ campaignId: opt, status: RunSt.optional(), limit: lim });
-const rO = Run.extend({ config: rec, championAttemptId: opt });
+const rO = Run.extend({
+  config: rec,
+  championAttemptId: opt,
+  infraCrashStreak: uInt,
+  lanes: arr(RunLane).optional(),
+  directives: arr(RunDirective).optional(),
+  gitSync: o({
+    attemptId: s,
+    ok: b,
+    ref: opt,
+    prUrl: opt,
+    error: opt,
+    syncedAt: uInt,
+  }).optional(),
+});
 const stI = o({
   campaignId: id,
   live: ob,

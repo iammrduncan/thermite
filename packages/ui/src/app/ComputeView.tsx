@@ -1,16 +1,33 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
-import { CheckIcon, CopyIcon, HelpCircleIcon, PlusIcon, RefreshCwIcon } from "lucide-react";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import {
+  CheckIcon,
+  CopyIcon,
+  HelpCircleIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  SearchIcon,
+} from "lucide-react";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Thermy } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
 import { goPluginHash, usePluginSlots } from "./plugin-bridge.ts";
-import { FieldInput, Row, Rows, useAsync, useForm } from "./ui.tsx";
+import { FieldInput, useAsync, useForm } from "./ui.tsx";
 
 const REVERIFY_POLL_MS = 1500;
 const REVERIFY_TIMEOUT_MS = 10_000;
+
+type ComputeFilter = "all" | "cuda" | "mlx" | "cpu";
+type JoinPlatform = "linux" | "macos" | "cli";
+type JoinWall = "container" | "host";
+
+const PLATFORM_OPTIONS = [
+  { value: "linux", label: "Linux (systemd)" },
+  { value: "macos", label: "macOS MLX (launchd)" },
+  { value: "cli", label: "CLI Join" },
+] as const;
 
 const WALL_DIAG_COMMANDS = [
   {
@@ -41,6 +58,60 @@ type PoolAllocationSummary = Readonly<{
   available: string;
   runCount: number;
 }>;
+
+function matchesPoolFilter(m: Api.MachineSummary, filter: ComputeFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "cuda") {
+    return m.devices.some(
+      (d) =>
+        d.kind.toLowerCase() === "cuda" || Boolean(d.capabilities?.some((c) => /cuda/i.test(c))),
+    );
+  }
+  if (filter === "mlx") {
+    return m.devices.some((d) => {
+      const k = d.kind.toLowerCase();
+      return (
+        k === "mps" ||
+        k === "metal" ||
+        k === "mlx" ||
+        Boolean(d.capabilities?.some((c) => /metal|mps|mlx/i.test(c)))
+      );
+    });
+  }
+  return m.devices.some((d) => d.kind.toLowerCase() === "cpu");
+}
+
+function matchesSearch(m: Api.MachineSummary, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if (m.name.toLowerCase().includes(q)) return true;
+  if (m.machineId.toLowerCase().includes(q)) return true;
+  if (m.wallPlugin.toLowerCase().includes(q)) return true;
+  if (m.transport?.toLowerCase().includes(q)) return true;
+  return m.devices.some(
+    (d) =>
+      d.name.toLowerCase().includes(q) ||
+      d.kind.toLowerCase().includes(q) ||
+      Boolean(d.capabilities?.some((c) => c.toLowerCase().includes(q))),
+  );
+}
+
+function buildJoinCommand(
+  platform: JoinPlatform,
+  origin: string,
+  token: string,
+  wall: JoinWall,
+  label: string,
+): string {
+  const safeName = label.trim() ? ` --name ${label.trim()}` : "";
+  if (platform === "linux") {
+    return `sudo thermite join ${origin} --token ${token} --wall ${wall}${safeName}`;
+  }
+  if (platform === "macos") {
+    return `thermite join ${origin} --token ${token} --wall host${safeName}`;
+  }
+  return `thermite join ${origin} --token ${token}${safeName}`;
+}
 
 function summarizePoolAllocation(
   openRuns: readonly Api.RunSummary[],
@@ -322,13 +393,34 @@ function WallStatusPopover({
 }
 
 export function ComputeView({ client }: { client: ThermiteClient }) {
+  const id = useId();
   const [actErr, setActErr] = useState("");
   const [busyId, setBusyId] = useState("");
   const [open, setOpenState] = useState(false);
-  const [mint, setMint] = useState({ busy: false, err: "", token: "", copied: false });
+  const [filter, setFilter] = useState<ComputeFilter>("all");
+  const [search, setSearch] = useState("");
+  const [platform, setPlatform] = useState<JoinPlatform>("linux");
+  const [joinWall, setJoinWall] = useState<JoinWall>("container");
+  const [modalMode, setModalMode] = useState<"plugin" | "direct">("plugin");
+  const [mint, setMint] = useState({
+    busy: false,
+    err: "",
+    token: "",
+    expiresAt: "",
+    label: "",
+    copied: false,
+  });
   const [localSlotLock, setLocalSlotLock] = useState<"top" | "fold" | null>(null);
   const form = useForm({ label: "", ttl: "900" });
   const addSlots = usePluginSlots("compute.add_machine");
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   const view = useAsync(async () => {
     const [m, localHost, allRuns] = await Promise.all([
@@ -352,18 +444,29 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
 
   const setOpen = (next: boolean) => {
     setOpenState(next);
-    if (!next) {
+    if (next) {
+      setModalMode(addSlots.length > 0 ? "plugin" : "direct");
+    } else {
       form.reset();
-      setMint({ busy: false, err: "", token: "", copied: false });
+      setMint({ busy: false, err: "", token: "", expiresAt: "", label: "", copied: false });
     }
   };
 
   const onMint = (e: FormEvent) => {
     e.preventDefault();
+    const label = form.values.label.trim();
     setMint((m) => ({ ...m, busy: true, err: "" }));
     const ttlSeconds = Math.min(86400, Math.max(60, Number.parseInt(form.values.ttl, 10) || 900));
-    void client.call("machines.token_create", { label: form.values.label.trim(), ttlSeconds }).then(
-      (res) => setMint({ busy: false, err: "", token: res.token, copied: false }),
+    void client.call("machines.token_create", { label, ttlSeconds }).then(
+      (res) =>
+        setMint({
+          busy: false,
+          err: "",
+          token: res.token,
+          expiresAt: res.expiresAt,
+          label,
+          copied: false,
+        }),
       (er) => setMint((m) => ({ ...m, busy: false, err: Api.errMsg(er) })),
     );
   };
@@ -380,12 +483,31 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
       .finally(() => setBusyId(""));
   };
 
-  const copyCmd = () =>
-    void M.copyText(`thermite join ${window.location.origin} --token ${mint.token}`).then((ok) => {
+  const realJoinCmd = mint.token
+    ? buildJoinCommand(platform, window.location.origin, mint.token, joinWall, mint.label)
+    : "";
+  const maskedJoinCmd = mint.token
+    ? buildJoinCommand(
+        platform,
+        window.location.origin,
+        M.maskSecret(mint.token),
+        joinWall,
+        mint.label,
+      )
+    : "";
+
+  const copyCmd = () => {
+    if (!realJoinCmd) return;
+    void M.copyText(realJoinCmd).then((ok) => {
       if (!ok) return;
       setMint((m) => ({ ...m, copied: true }));
-      setTimeout(() => setMint((m) => ({ ...m, copied: false })), 2000);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(
+        () => setMint((m) => ({ ...m, copied: false })),
+        2000,
+      );
     });
+  };
 
   const [onClose, onRefresh] = [() => setOpen(false), () => void view.reload()];
   const navigate = (h: string) => {
@@ -410,227 +532,470 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
   const poolHint = Api.formatMachineResources(pool) || undefined;
   const poolSummary = summarizePoolAllocation(openRuns, pool);
 
+  const filterTabs: M.Tab[] = useMemo(
+    () => [
+      { id: "all", label: "All", count: machines.length },
+      {
+        id: "cuda",
+        label: "Linux CUDA",
+        count: machines.filter((m) => matchesPoolFilter(m, "cuda")).length,
+      },
+      {
+        id: "mlx",
+        label: "macOS MLX",
+        count: machines.filter((m) => matchesPoolFilter(m, "mlx")).length,
+      },
+      {
+        id: "cpu",
+        label: "Local CPU",
+        count: machines.filter((m) => matchesPoolFilter(m, "cpu")).length,
+      },
+    ],
+    [machines],
+  );
+
+  const filtered = useMemo(
+    () => machines.filter((m) => matchesPoolFilter(m, filter) && matchesSearch(m, search)),
+    [machines, filter, search],
+  );
+
+  const showPluginSlot = addSlots.length > 0 && modalMode === "plugin";
+
   return (
-    <M.Screen
-      kind="list"
-      title="Compute"
-      state={<M.Chip tone={online ? "good" : "none"}>{online} online</M.Chip>}
-      actions={
-        machines.length > 0 ? (
+    <M.Workbench>
+      <M.WorkbenchBar
+        title="Compute"
+        state={<M.Status tone={online ? "good" : "none"}>{online} online</M.Status>}
+        meta={poolHint}
+        actions={
           <M.Act look="main" icon={PlusIcon} onClick={() => setOpen(true)}>
             Add machine
           </M.Act>
-        ) : undefined
-      }
-      sentence="Enrolled runner machines, their verified isolation walls, and probed devices."
-    >
-      {view.loading && !view.data && <M.Loading what="Loading machines" />}
-      {view.error && <M.Failure said={view.error} again={() => void view.reload()} />}
-      {actErr && <M.Wrong said={actErr} />}
+        }
+      />
 
-      {!view.error && view.data && (
-        <>
-          {localSlot === "top" && localHost && (
-            <LocalRunnerCard
-              localHost={localHost}
-              onRefresh={view.reload}
-              onPendingChange={(p) => setLocalSlotLock(p ? (localSlot ?? naturalSlot) : null)}
+      <M.WorkbenchSubbar
+        tabs={
+          <M.Tabs
+            bare
+            label="Filter machines by compute pool"
+            tabs={filterTabs}
+            chosen={filter}
+            onChoose={(next) => setFilter(next as ComputeFilter)}
+          />
+        }
+        end={
+          <div className="relative w-60 max-w-full">
+            <SearchIcon
+              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-quiet"
+              aria-hidden="true"
             />
-          )}
-          {localSlot === "fold" && localHost && (
-            <M.Fold title="Local machine device limits (optional)">
-              <LocalRunnerCard
-                localHost={localHost}
-                onRefresh={view.reload}
-                onPendingChange={(p) => setLocalSlotLock(p ? (localSlot ?? naturalSlot) : null)}
-              />
-            </M.Fold>
-          )}
-          <M.Section title="Machines" count={machines.length} hint={poolHint}>
-            {poolSummary && (
-              <section
-                aria-label="Pool compute allocation"
-                className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border bg-sidebar px-3.5 py-2.5 text-xs"
-              >
-                <span>
-                  <span className="font-semibold text-foreground">Reserved:</span>{" "}
-                  <span className="font-mono text-soft tabular-nums">{poolSummary.reserved}</span>{" "}
-                  <span className="text-quiet">
-                    ({poolSummary.runCount} {poolSummary.runCount === 1 ? "open run" : "open runs"})
+            <P.Input
+              type="search"
+              aria-label="Filter machines or devices"
+              placeholder="Filter machines or devices..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="h-7.5 w-full bg-background pl-8 text-xs"
+            />
+          </div>
+        }
+      />
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex max-w-[1080px] flex-col gap-5 px-5 py-5">
+          {view.loading && !view.data && <M.Loading what="Loading machines" />}
+          {view.error && <M.Failure said={view.error} again={() => void view.reload()} />}
+          {actErr && <M.Wrong said={actErr} />}
+
+          {!view.error && view.data && (
+            <>
+              {poolSummary && (
+                <section
+                  aria-label="Pool compute allocation"
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border bg-sidebar px-3.5 py-2.5 text-xs"
+                >
+                  <span>
+                    <span className="font-semibold text-foreground">Reserved:</span>{" "}
+                    <span className="font-mono text-soft tabular-nums">{poolSummary.reserved}</span>{" "}
+                    <span className="text-quiet">
+                      ({poolSummary.runCount}{" "}
+                      {poolSummary.runCount === 1 ? "open run" : "open runs"})
+                    </span>
                   </span>
-                </span>
-                {poolSummary.available && (
-                  <>
-                    <span aria-hidden="true" className="text-quiet">
-                      ·
-                    </span>
-                    <span>
-                      <span className="font-semibold text-foreground">Available:</span>{" "}
-                      <span className="font-mono text-foreground tabular-nums">
-                        {poolSummary.available}
+                  {poolSummary.available && (
+                    <>
+                      <span aria-hidden="true" className="text-quiet">
+                        ·
                       </span>
-                    </span>
-                  </>
-                )}
-              </section>
-            )}
-            {!machines.length ? (
-              <M.Empty
-                art={<Thermy size="medium" />}
-                action={
-                  <M.Act look="main" onClick={() => setOpen(true)}>
-                    Add machine
-                  </M.Act>
-                }
-              >
-                No compute machines enrolled yet. Mint a one-time join token to enroll a runner.
-              </M.Empty>
-            ) : (
-              <Rows>
-                {machines.map((m) => {
-                  const busy = busyId === m.machineId;
-                  const wall: [M.Tone, string] = m.wallPassed
-                    ? ["good", "Wall verified"]
-                    : ["needs", "Wall unverified"];
-                  const resourceSummary = Api.formatMachineResources(
-                    Api.summarizeMachineResources(m.devices),
-                  );
-                  return (
-                    <Row
-                      key={m.machineId}
-                      title={m.name}
-                      chip={[Api.machineTone(m.status), m.status]}
-                      badges={
-                        <span className="inline-flex items-center gap-1">
-                          <M.Chip tone={wall[0]}>{wall[1]}</M.Chip>
-                          <WallStatusPopover machine={m} onRefresh={view.reload} />
+                      <span>
+                        <span className="font-semibold text-foreground">Available:</span>{" "}
+                        <span className="font-mono text-foreground tabular-nums">
+                          {poolSummary.available}
                         </span>
-                      }
-                      meta={
-                        <>
-                          {resourceSummary && (
-                            <span className="font-mono text-soft tabular-nums">
-                              {resourceSummary}
-                            </span>
-                          )}
-                          <M.CopyId id={m.machineId} label="machine ID" />
-                          <span>
-                            {m.wallPlugin} {m.wallVersion}
-                          </span>
-                          {m.transport && (
-                            <span className="inline-flex items-center gap-1.5 text-soft">
-                              <M.Dot tone={Api.machineTone(m.status)} className="size-1.5" />
-                              {m.transport}
-                            </span>
-                          )}
-                        </>
-                      }
-                      actions={
-                        <>
-                          <M.Act
-                            disabled={busy || m.status === "draining" || m.status === "retired"}
-                            onClick={mutate(m.machineId, "machines.drain")}
-                          >
-                            Drain
-                          </M.Act>
-                          <M.Act
-                            look="red"
-                            disabled={busy || m.status === "retired"}
-                            onClick={mutate(m.machineId, "machines.retire")}
-                          >
-                            Retire
-                          </M.Act>
-                        </>
-                      }
-                      extra={
-                        m.devices.length > 0 && (
-                          <ul className="ml-4 flex flex-col gap-1.5 border-l pl-3">
-                            {m.devices.map((d) => (
-                              <li
-                                key={d.id}
-                                className="flex flex-wrap items-center gap-2 text-xs text-soft"
-                              >
-                                <P.Badge variant="outline">{d.kind}</P.Badge>
-                                <span className="font-semibold text-foreground">{d.name}</span>
-                                {d.kind === "cpu" &&
+                      </span>
+                    </>
+                  )}
+                </section>
+              )}
+
+              {localSlot === "top" && localHost && (
+                <LocalRunnerCard
+                  localHost={localHost}
+                  onRefresh={view.reload}
+                  onPendingChange={(p) => setLocalSlotLock(p ? (localSlot ?? naturalSlot) : null)}
+                />
+              )}
+              {localSlot === "fold" && localHost && (
+                <M.Fold title="Local machine device limits (optional)">
+                  <LocalRunnerCard
+                    localHost={localHost}
+                    onRefresh={view.reload}
+                    onPendingChange={(p) => setLocalSlotLock(p ? (localSlot ?? naturalSlot) : null)}
+                  />
+                </M.Fold>
+              )}
+
+              {!machines.length ? (
+                <M.Empty
+                  art={<Thermy size="medium" />}
+                  action={
+                    <M.Act look="main" onClick={() => setOpen(true)}>
+                      Add machine
+                    </M.Act>
+                  }
+                >
+                  No compute machines enrolled yet. Mint a one-time join token to enroll a runner.
+                </M.Empty>
+              ) : !filtered.length ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-4 py-4 text-sm text-soft">
+                  <span>No machines match the current filter.</span>
+                  <M.Act
+                    look="text"
+                    onClick={() => {
+                      setFilter("all");
+                      setSearch("");
+                    }}
+                  >
+                    Show all machines
+                  </M.Act>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3.5">
+                  {filtered.map((m) => {
+                    const busy = busyId === m.machineId;
+                    const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
+                    const resourceSummary = Api.formatMachineResources(
+                      Api.summarizeMachineResources(m.devices),
+                    );
+                    const activeCount = m.activeJobs?.length ?? 0;
+
+                    return (
+                      <section
+                        key={m.machineId}
+                        aria-label={m.name}
+                        className="overflow-hidden rounded-md border bg-card"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-sidebar/50 px-4 py-3">
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                              <strong className="font-mono text-sm font-semibold text-foreground">
+                                {m.name}
+                              </strong>
+                              <M.Status tone={Api.machineTone(m.status)}>{m.status}</M.Status>
+                              <span className="inline-flex items-center gap-0.5">
+                                <M.Status tone={m.wallPassed ? "good" : "needs"}>
+                                  {m.wallPassed ? "Wall verified" : "Wall unverified"}
+                                </M.Status>
+                                <WallStatusPopover machine={m} onRefresh={view.reload} />
+                              </span>
+                              {activeCount > 0 && (
+                                <span className="font-mono text-xs text-working tabular-nums">
+                                  · {activeCount} active {activeCount === 1 ? "job" : "jobs"}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-quiet">
+                              <span>
+                                {m.wallPlugin} {m.wallVersion}
+                              </span>
+                              {m.transport && <span>· {m.transport}</span>}
+                              {heartbeatAge && <span>· hb {heartbeatAge}</span>}
+                              {resourceSummary && (
+                                <span className="text-soft tabular-nums">· {resourceSummary}</span>
+                              )}
+                              <M.CopyId id={m.machineId} label="machine ID" />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <P.Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={busy || m.status === "draining" || m.status === "retired"}
+                              onClick={mutate(m.machineId, "machines.drain")}
+                            >
+                              Drain
+                            </P.Button>
+                            <P.Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={busy || m.status === "retired"}
+                              onClick={mutate(m.machineId, "machines.retire")}
+                              className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                            >
+                              Retire
+                            </P.Button>
+                          </div>
+                        </div>
+
+                        {m.devices.length > 0 ? (
+                          <div className="divide-y">
+                            {m.devices.map((d) => {
+                              const tel = m.telemetry?.find((t) => t.id === d.id);
+                              const showCores =
+                                d.kind === "cpu" &&
                                 d.cpuCores &&
                                 d.cpuCores > 0 &&
-                                !/\bcores?\b/i.test(d.name) ? (
-                                  <span className="font-mono text-quiet tabular-nums">
-                                    {d.cpuCores} {d.cpuCores === 1 ? "core" : "cores"}
-                                  </span>
-                                ) : null}
-                                {d.memoryBytes ? (
-                                  <span className="font-mono text-quiet tabular-nums">
-                                    {Api.formatBytes(d.memoryBytes)}
-                                  </span>
-                                ) : null}
-                                {d.capabilities?.length ? (
-                                  <span className="text-quiet">{d.capabilities.join(", ")}</span>
-                                ) : null}
-                              </li>
-                            ))}
-                          </ul>
-                        )
-                      }
-                    />
-                  );
-                })}
-              </Rows>
-            )}
-          </M.Section>
-        </>
-      )}
+                                !/\bcores?\b/i.test(d.name);
+                              return (
+                                <div
+                                  key={d.id}
+                                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                                >
+                                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <P.Badge
+                                        variant="outline"
+                                        className="font-mono text-[11px] uppercase"
+                                      >
+                                        {d.kind}
+                                      </P.Badge>
+                                      <span className="text-[13.5px] font-semibold text-foreground">
+                                        <span className="font-mono font-normal text-quiet">
+                                          {m.name} &gt;
+                                        </span>{" "}
+                                        {d.name}
+                                      </span>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-quiet">
+                                      {showCores && (
+                                        <span className="font-mono tabular-nums">
+                                          {d.cpuCores} {d.cpuCores === 1 ? "core" : "cores"}
+                                        </span>
+                                      )}
+                                      {d.memoryBytes ? (
+                                        <span className="font-mono tabular-nums">
+                                          {Api.formatBytes(d.memoryBytes)}
+                                        </span>
+                                      ) : null}
+                                      {tel?.memoryUsedBytes ? (
+                                        <span className="font-mono tabular-nums">
+                                          {Api.formatBytes(tel.memoryUsedBytes)} used
+                                        </span>
+                                      ) : null}
+                                      {d.capabilities?.length ? (
+                                        <span>{d.capabilities.join(", ")}</span>
+                                      ) : null}
+                                      {activeCount > 0 ? (
+                                        <span className="text-working">
+                                          Running {activeCount} {activeCount === 1 ? "job" : "jobs"}
+                                        </span>
+                                      ) : tel?.drained === false ? (
+                                        <span className="text-working">Device busy</span>
+                                      ) : m.status === "draining" ? (
+                                        <span className="text-needs">Machine draining</span>
+                                      ) : m.status === "online" ? (
+                                        <span>Idle · ready for allocation</span>
+                                      ) : null}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-3">
+                                    {tel?.utilizationPct !== undefined && (
+                                      <M.UtilBar
+                                        pct={tel.utilizationPct}
+                                        tone={
+                                          m.status === "draining"
+                                            ? "needs"
+                                            : tel.drained === false || activeCount > 0
+                                              ? "working"
+                                              : "good"
+                                        }
+                                      />
+                                    )}
+                                    {tel?.temperatureC !== undefined && (
+                                      <span className="w-11 text-right font-mono text-xs text-quiet tabular-nums">
+                                        {Math.round(tel.temperatureC)}°C
+                                      </span>
+                                    )}
+                                    {m.status === "draining" ? (
+                                      <M.Status tone="needs">Draining</M.Status>
+                                    ) : tel?.drained === false ? (
+                                      <M.Status tone="working">Busy</M.Status>
+                                    ) : tel?.utilizationPct === undefined &&
+                                      tel?.temperatureC === undefined ? (
+                                      <span className="font-mono text-xs text-quiet">
+                                        {m.status === "online"
+                                          ? activeCount > 0
+                                            ? `${activeCount} active`
+                                            : "Ready"
+                                          : m.status}
+                                      </span>
+                                    ) : (
+                                      <M.Status tone="good">Ready</M.Status>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="px-4 py-3 text-xs text-quiet">
+                            No hardware devices reported yet.
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
 
       <M.ResponsiveDialog
         open={open}
         onOpenChange={setOpen}
         title="Add compute machine"
-        description="Mint a one-time join token to enroll a runner with this Control server."
+        description="Enroll a Linux, macOS, or CLI runner with a one-time join token."
       >
-        {addSlots.length > 0 ? (
-          <div className="flex flex-col gap-4">
-            {addSlots.map((s) => (
-              <div key={s.id}>{s.render(slotCtx(s.id))}</div>
-            ))}
-          </div>
-        ) : !mint.token ? (
-          <M.Form onSubmit={onMint}>
-            <FieldInput f={form.bind("label", "Machine label")} req ph="gpu-node-01" />
-            <FieldInput
-              f={form.bind("ttl", "Token TTL (seconds)", "Between 60 and 86400 seconds.")}
-              num
+        <div className="flex flex-col gap-4">
+          {addSlots.length > 0 && (
+            <M.Segmented
+              label="Enrollment mode"
+              options={[
+                { value: "plugin", label: addSlots[0]?.label ?? "P2P Pairing" },
+                { value: "direct", label: "Direct Token Join" },
+              ]}
+              chosen={modalMode}
+              onChoose={(next) => setModalMode(next)}
             />
-            {mint.err && <M.FormError>{mint.err}</M.FormError>}
-            <M.Acts>
-              <M.Act type="button" onClick={() => setOpen(false)}>
-                Cancel
-              </M.Act>
-              <M.Act look="main" type="submit" disabled={mint.busy}>
-                {mint.busy ? "Minting..." : "Mint join token"}
-              </M.Act>
-            </M.Acts>
-          </M.Form>
-        ) : (
-          <div className="flex flex-col gap-4">
-            <p className="text-sm text-soft">
-              Copy this token now. It is shown once and cleared as soon as this dialog closes.
-            </p>
-            <M.SecretValue value={mint.token} label="join token" />
-            <code className="overflow-x-auto rounded-md border bg-sidebar px-3 py-2 font-mono text-xs text-foreground">
-              thermite join {window.location.origin} --token {M.maskSecret(mint.token)}
-            </code>
-            <M.Acts>
-              <M.Act type="button" icon={mint.copied ? CheckIcon : CopyIcon} onClick={copyCmd}>
-                {mint.copied ? "Command copied" : "Copy join command"}
-              </M.Act>
-              <M.Act look="main" type="button" onClick={() => setOpen(false)}>
-                Done
-              </M.Act>
-            </M.Acts>
-          </div>
-        )}
+          )}
+
+          {showPluginSlot ? (
+            <div className="flex flex-col gap-4">
+              {addSlots.map((s) => (
+                <div key={s.id}>{s.render(slotCtx(s.id))}</div>
+              ))}
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-semibold text-foreground">Target host platform</span>
+                <M.Segmented
+                  label="Target host platform"
+                  options={PLATFORM_OPTIONS}
+                  chosen={platform}
+                  onChoose={setPlatform}
+                />
+              </div>
+
+              {platform === "linux" && (
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor={`${id}-wall`} className="text-xs font-semibold text-foreground">
+                    Runner isolation wall
+                  </label>
+                  <M.Select
+                    id={`${id}-wall`}
+                    value={joinWall}
+                    onChange={(e) => setJoinWall(e.target.value as JoinWall)}
+                    className="max-w-none"
+                  >
+                    <P.NativeSelectOption value="container">
+                      container (rootless Podman / Docker)
+                    </P.NativeSelectOption>
+                    <P.NativeSelectOption value="host">
+                      host (OS-level isolation)
+                    </P.NativeSelectOption>
+                  </M.Select>
+                </div>
+              )}
+
+              {!mint.token ? (
+                <M.Form onSubmit={onMint}>
+                  <FieldInput
+                    f={form.bind("label", "Machine label")}
+                    req
+                    ph={platform === "macos" ? "mac-studio-m4" : "gpu-node-01"}
+                  />
+                  <FieldInput
+                    f={form.bind("ttl", "Token TTL (seconds)", "Between 60 and 86400 seconds.")}
+                    num
+                  />
+                  {mint.err && <M.FormError>{mint.err}</M.FormError>}
+                  <M.Acts>
+                    <M.Act type="button" onClick={() => setOpen(false)}>
+                      Cancel
+                    </M.Act>
+                    <M.Act look="main" type="submit" disabled={mint.busy}>
+                      {mint.busy ? "Minting..." : "Mint join token"}
+                    </M.Act>
+                  </M.Acts>
+                </M.Form>
+              ) : (
+                <div className="flex flex-col gap-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-foreground">
+                      One-time join token (copy-only)
+                    </span>
+                    {mint.expiresAt && (
+                      <span className="font-mono text-quiet tabular-nums">
+                        Expires {mint.expiresAt}
+                      </span>
+                    )}
+                  </div>
+                  <M.SecretValue
+                    value={mint.token}
+                    label="join token"
+                    className="w-full justify-between py-1.5"
+                  />
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-semibold text-foreground">
+                      Run on the target machine
+                    </span>
+                    <code className="overflow-x-auto rounded-md border bg-sidebar px-3 py-2.5 font-mono text-xs leading-relaxed break-all text-foreground">
+                      {maskedJoinCmd}
+                    </code>
+                    <p className="text-xs text-quiet">
+                      {platform === "linux"
+                        ? "Installs and starts the systemd runner service after verifying hardware and isolation."
+                        : platform === "macos"
+                          ? "Probes Apple Silicon devices and registers the launchd runner agent."
+                          : "Connects using the installed Thermite CLI. Append --skip-service for foreground runs."}
+                    </p>
+                  </div>
+                  <M.Acts>
+                    <M.Act
+                      type="button"
+                      icon={mint.copied ? CheckIcon : CopyIcon}
+                      onClick={copyCmd}
+                    >
+                      {mint.copied ? "Command copied" : "Copy join command"}
+                    </M.Act>
+                    <M.Act look="main" type="button" onClick={() => setOpen(false)}>
+                      Done
+                    </M.Act>
+                  </M.Acts>
+                </div>
+              )}
+            </>
+          )}
+        </div>
       </M.ResponsiveDialog>
-    </M.Screen>
+    </M.Workbench>
   );
 }

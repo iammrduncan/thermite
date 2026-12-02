@@ -39,7 +39,11 @@ function extractBlocks(m: R<Record<string, number>> | undefined, pref: "b" | "c"
 function evalHillClimb(ctx: P.JudgeEvalContext, opts?: StatisticalJudgeOptions): Verdict {
   const [base, cand] = [ctx.baselineMetrics, ctx.candidateMetrics];
   if (cand?.heldOutOk === 0) {
-    const m = { primary: cand.primary, extra: { heldOutOk: 0 } };
+    const extra: Record<string, number> = { heldOutOk: 0 };
+    if (base?.primary !== undefined && Number.isFinite(base.primary)) {
+      extra.baselinePrimary = base.primary;
+    }
+    const m = { primary: cand.primary, extra };
     const b = { outcome: "regress" as const, metricDelta: 0, score: 0 };
     return { ...b, summary: "Held-out case failed", metrics: m };
   }
@@ -55,6 +59,7 @@ function evalHillClimb(ctx: P.JudgeEvalContext, opts?: StatisticalJudgeOptions):
     const p1 = { baseline: bVals, candidate: cVals, direction: dir, minEffect, looks };
     const p2 = { equivalenceBand: opts?.equivalenceBand, alpha: opts?.alpha };
     const r = evaluatePairedBlocks({ ...p1, ...p2 });
+    const baseMean = bVals.reduce((s, v) => s + v, 0) / bVals.length;
     const candMean = cVals.reduce((s, v) => s + v, 0) / cVals.length;
     const e1 = { meanLogRatio: r.mean, pctDelta: r.pctDelta, pValue: r.pValue, ciLow: r.ciLow };
     const extra: Record<string, number> = {
@@ -62,6 +67,7 @@ function evalHillClimb(ctx: P.JudgeEvalContext, opts?: StatisticalJudgeOptions):
       ciHigh: r.ciHigh,
       n: r.n,
       heldOutOk: cand?.heldOutOk ?? 1,
+      baselinePrimary: baseMean,
     };
     const summary = `${r.outcome} (${r.reason}): delta=${r.pctDelta.toFixed(2)}%, p=${r.pValue.toFixed(4)}, n=${r.n}`;
     const v = { outcome: r.outcome, metricDelta: Number(r.pctDelta.toFixed(4)), score: r.mean };

@@ -9,6 +9,7 @@ import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
 import * as A from "../auth/index.ts";
 import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
 import {
+  type CampaignManifest,
   computeHostProportionalLimits,
   manifestToRunConfig,
   parseCampaignYaml,
@@ -20,9 +21,11 @@ import {
   formatMachineResourcesSummary,
   formatRemainingResourcesSummary,
   formatRequestedResources,
+  getMatchingGpuDevices,
   machineHasRemainingHeadroom,
   machineMatchesResources,
 } from "../resources.ts";
+import { listVisibleDirectives } from "./run-data.ts";
 
 type S = string;
 type Row = Record<S, unknown>;
@@ -72,6 +75,66 @@ const devMatches = (m: M.MachineState, dev: S) =>
   m.devices.length === 0
     ? dev === "cpu"
     : m.devices.some((d) => d.kind === dev || (d.capabilities?.includes(dev) ?? false));
+const finNum = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+type CampaignMeta = Readonly<{
+  campaignId: S;
+  name: S;
+  mode: S;
+  repoUrl: S | null;
+  manifest?: CampaignManifest;
+}>;
+
+function extractAttemptMetrics(a: M.AttemptState, direction?: "min" | "max", mode?: M.RunMode) {
+  const extra = a.verdict?.metrics?.extra;
+  const candidatePrimary = finNum(a.verdict?.metrics?.primary) ?? finNum(extra?.candidatePrimary);
+  const metricDelta = finNum(a.metricDelta) ?? finNum(a.verdict?.metricDelta);
+  let baselinePrimary = finNum(extra?.baselinePrimary) ?? finNum(extra?.baseline);
+  if (
+    baselinePrimary === undefined &&
+    candidatePrimary !== undefined &&
+    candidatePrimary > 0 &&
+    (mode === "hill_climb" || finNum(extra?.meanLogRatio) !== undefined)
+  ) {
+    const mlr = finNum(extra?.meanLogRatio);
+    const factor =
+      mlr !== undefined
+        ? Math.exp(mlr)
+        : metricDelta !== undefined && 1 + metricDelta / 100 > 0
+          ? 1 + metricDelta / 100
+          : undefined;
+    if (factor !== undefined && Number.isFinite(factor) && factor > 0) {
+      const est = direction === "max" ? candidatePrimary / factor : candidatePrimary * factor;
+      if (Number.isFinite(est)) baselinePrimary = Number(est.toFixed(6));
+    }
+  }
+  const sparkPoint = candidatePrimary ?? finNum(a.verdict?.score);
+  return { candidatePrimary, baselinePrimary, metricDelta, sparkPoint };
+}
+
+function formatAssignedDeviceLabel(
+  m: M.MachineState,
+  targetDevice: S,
+  resources?: M.ResourceAllocation,
+): S {
+  if (resources?.gpuCount && resources.gpuCount > 0) {
+    const gpus = getMatchingGpuDevices(m, targetDevice);
+    if (gpus.length > 0) {
+      const first = gpus[0]?.name ?? targetDevice;
+      return resources.gpuCount > 1 ? `${resources.gpuCount}x ${first}` : first;
+    }
+  }
+  const matched = m.devices.filter(
+    (d) => d.kind === targetDevice || (d.capabilities?.includes(targetDevice) ?? false),
+  );
+  if (matched.length > 0) {
+    const first = matched[0]?.name ?? targetDevice;
+    return matched.length > 1 && targetDevice !== "cpu" ? `${matched.length}x ${first}` : first;
+  }
+  if (m.devices.length > 0) return m.devices[0]?.name ?? targetDevice;
+  return targetDevice.toUpperCase();
+}
 function assertNKey(pk: S): void {
   check(pk.startsWith("U"), "VALIDATION_ERROR", "Runner NKey must start with 'U'.");
   try {
@@ -179,18 +242,170 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(l?.wallDetail ? { wallDetail: l.wallDetail } : {}),
       ...(l?.wallProofDigest ? { wallProofDigest: l.wallProofDigest } : {}),
       ...(l?.lastHeartbeatAt !== undefined ? { lastHeartbeatAt: iso(l.lastHeartbeatAt) } : {}),
+      ...(l ? { activeJobs: [...l.activeJobs] } : {}),
+      ...(l
+        ? {
+            telemetry: l.telemetry.map((t) => ({
+              id: t.id,
+              ...(t.utilizationPct !== undefined ? { utilizationPct: t.utilizationPct } : {}),
+              ...(t.memoryUsedBytes !== undefined
+                ? { memoryUsedBytes: Math.max(0, Math.trunc(t.memoryUsedBytes)) }
+                : {}),
+              ...(t.temperatureC !== undefined ? { temperatureC: t.temperatureC } : {}),
+              drained: t.drained,
+            })),
+          }
+        : {}),
     };
   };
-  const toRun = (r: M.RunState) => {
+  const loadCampaignMeta = async (campaignId?: S): Promise<Map<S, CampaignMeta>> => {
+    const rows = campaignId
+      ? await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${campaignId}`
+      : await q`SELECT campaign_id,name,mode,yaml,repo_url FROM thermite_campaigns`;
+    const map = new Map<S, CampaignMeta>();
+    for (const row of rows) {
+      const cid = str(row.campaign_id);
+      let manifest: CampaignManifest | undefined;
+      try {
+        manifest = parseCampaignYaml(str(row.yaml ?? "")).manifest;
+      } catch {
+        manifest = undefined;
+      }
+      map.set(cid, {
+        campaignId: cid,
+        name: str(row.name ?? ""),
+        mode: str(row.mode ?? ""),
+        repoUrl: row.repo_url == null ? null : str(row.repo_url),
+        manifest,
+      });
+    }
+    return map;
+  };
+  const loadMachineNames = async (): Promise<Map<S, S>> => {
+    const rows = await q`SELECT machine_id,name FROM thermite_machines`;
+    return new Map(rows.map((r) => [str(r.machine_id), str(r.name)]));
+  };
+  const hydrateRunCreatedAt = async (runIds: readonly S[]) => {
+    const missing = runIds.filter((id) => !runAt.has(id));
+    if (!missing.length) return;
+    const rows =
+      missing.length === 1
+        ? await q`SELECT run_id,at FROM thermite_events WHERE type='run.created' AND run_id=${missing[0] ?? ""}`
+        : await q`SELECT run_id,at FROM thermite_events WHERE type='run.created'`;
+    for (const row of rows) {
+      const rid = row.run_id == null ? "" : str(row.run_id);
+      const at = Number(row.at);
+      if (rid && Number.isFinite(at) && !runAt.has(rid)) runAt.set(rid, iso(at));
+    }
+  };
+  const toRun = (
+    r: M.RunState,
+    ctx: {
+      curState: M.ControlState;
+      campaigns: ReadonlyMap<S, CampaignMeta>;
+      machineNames: ReadonlyMap<S, S>;
+    },
+  ) => {
     const { runId, campaignId, mode, status } = r;
+    const { curState, campaigns, machineNames } = ctx;
+    const cmp = campaigns.get(campaignId);
+    const manifest = cmp?.manifest;
+    const campaignName = cmp?.name || manifest?.name || undefined;
+    const metricName = manifest?.score?.metric;
+    const metricDirection = manifest?.score?.direction;
+    const gitOnChampion = r.config.gitPolicy?.onChampion ?? manifest?.git?.onChampion;
+    const gitBranch = r.config.gitPolicy?.branch ?? manifest?.git?.branch;
+
+    const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
+    const attemptsCount = runAttempts.length;
+    const promotedCount = runAttempts.filter((a) => a.status === "promoted").length;
+    const heldCount = runAttempts.filter((a) => a.status === "held").length;
+    const invalidCount = runAttempts.filter(
+      (a) => a.status === "invalidated" || a.verdict?.outcome === "invalid",
+    ).length;
+    const openNeedsCount = filt(
+      curState.needs,
+      (n) => n.runId === runId && n.status === "open",
+    ).length;
+
+    const judged = runAttempts.filter((a) => a.verdict !== undefined);
+    const sparkPoints: number[] = [];
+    let baselineMetric: number | undefined;
+    for (const a of judged) {
+      const m = extractAttemptMetrics(a, metricDirection, mode);
+      if (baselineMetric === undefined && m.baselinePrimary !== undefined) {
+        baselineMetric = m.baselinePrimary;
+      }
+      if (m.sparkPoint !== undefined) sparkPoints.push(m.sparkPoint);
+    }
+    if (baselineMetric === undefined && sparkPoints.length > 0) {
+      baselineMetric = sparkPoints[0];
+    }
+    const sparkline = sparkPoints.length > 0 ? sparkPoints.slice(-40) : undefined;
+    const champAttempt =
+      (r.championAttemptId ? curState.attempts[r.championAttemptId] : undefined) ??
+      [...runAttempts].reverse().find((a) => a.status === "promoted");
+    const championMetric = champAttempt
+      ? extractAttemptMetrics(champAttempt, metricDirection, mode).sparkPoint
+      : undefined;
+    const rawDelta =
+      baselineMetric !== undefined && championMetric !== undefined && baselineMetric !== 0
+        ? metricDirection === "min"
+          ? ((baselineMetric - championMetric) / Math.abs(baselineMetric)) * 100
+          : ((championMetric - baselineMetric) / Math.abs(baselineMetric)) * 100
+        : champAttempt
+          ? (finNum(champAttempt.metricDelta) ?? finNum(champAttempt.verdict?.metricDelta))
+          : undefined;
+    const championDeltaPct =
+      rawDelta !== undefined && Number.isFinite(rawDelta) ? Number(rawDelta.toFixed(2)) : undefined;
+
+    const targetDevice = manifest?.device ?? "cpu";
+    let assignedId = r.config.resources?.machineId;
+    if (!assignedId) {
+      const runJobs = Object.values(curState.jobs).filter((j) => j.runId === runId);
+      const activeJob =
+        runJobs.find((j) => j.status === "running" || j.status === "cancelling") ??
+        runJobs[runJobs.length - 1];
+      assignedId = activeJob?.machineId;
+    }
+    if (!assignedId) {
+      const onlineMatching = Object.values(curState.machines).filter(
+        (m) => m.status === "online" && devMatches(m, targetDevice),
+      );
+      if (onlineMatching.length === 1) assignedId = onlineMatching[0]?.machineId;
+    }
+    const assignedMachine = assignedId ? curState.machines[assignedId] : undefined;
+    const assignedMachineName = assignedId
+      ? (machineNames.get(assignedId) ?? assignedId)
+      : undefined;
+    const assignedDeviceLabel = assignedMachine
+      ? formatAssignedDeviceLabel(assignedMachine, targetDevice, r.config.resources)
+      : undefined;
+
     return {
       runId,
       campaignId,
+      ...(campaignName ? { campaignName } : {}),
       mode,
       status,
       live: r.config.live,
       createdAt: runAt.get(runId) ?? iso(0),
       ...(r.config.resources ? { resources: { ...r.config.resources } } : {}),
+      ...(metricName ? { metricName } : {}),
+      ...(metricDirection ? { metricDirection } : {}),
+      ...(gitOnChampion ? { gitOnChampion } : {}),
+      ...(gitBranch ? { gitBranch } : {}),
+      attemptsCount,
+      promotedCount,
+      heldCount,
+      invalidCount,
+      openNeedsCount,
+      ...(championMetric !== undefined ? { championMetric } : {}),
+      ...(baselineMetric !== undefined ? { baselineMetric } : {}),
+      ...(championDeltaPct !== undefined ? { championDeltaPct } : {}),
+      ...(sparkline ? { sparkline } : {}),
+      ...(assignedMachineName ? { assignedMachineName } : {}),
+      ...(assignedDeviceLabel ? { assignedDeviceLabel } : {}),
     };
   };
   const reqRun = (id: S) => must(st().runs[id], `Run "${id}" not found.`);
@@ -340,13 +555,66 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${repoUrl ?? null},${createdAt})`;
       return { campaignId, name, mode: p.mode, createdAt };
     },
-    "runs.list": ({ campaignId: c, status: s, limit }) => {
-      const runs = filt(st().runs, (r) => (!c || r.campaignId === c) && (!s || r.status === s));
-      return { runs: runs.slice(0, limit ?? 1e9).map(toRun) };
+    "runs.list": async ({ campaignId: c, status: s, limit }) => {
+      const curState = st();
+      const runs = filt(
+        curState.runs,
+        (r) => (!c || r.campaignId === c) && (!s || r.status === s),
+      ).slice(0, limit ?? 1e9);
+      const [campaigns, machineNames] = await Promise.all([
+        loadCampaignMeta(c),
+        loadMachineNames(),
+        hydrateRunCreatedAt(runs.map((r) => r.runId)),
+      ]);
+      return { runs: runs.map((r) => toRun(r, { curState, campaigns, machineNames })) };
     },
-    "runs.get": ({ runId }) => {
-      const r = reqRun(runId);
-      return { ...toRun(r), config: { ...r.config }, championAttemptId: r.championAttemptId };
+    "runs.get": async ({ runId }, { nowMs }) => {
+      const curState = st();
+      const r = must(curState.runs[runId], `Run "${runId}" not found.`);
+      const [campaigns, machineNames] = await Promise.all([
+        loadCampaignMeta(r.campaignId),
+        loadMachineNames(),
+        hydrateRunCreatedAt([runId]),
+      ]);
+      const activeJobByLane = new Map<S, S>();
+      for (const j of Object.values(curState.jobs)) {
+        if (
+          j.runId === runId &&
+          j.laneId &&
+          (j.status === "running" || j.status === "cancelling")
+        ) {
+          activeJobByLane.set(j.laneId, j.jobId);
+        }
+      }
+      const lanes = Object.values(r.lanes).map((l) => {
+        const activeJobId = activeJobByLane.get(l.laneId);
+        return {
+          laneId: l.laneId,
+          status: l.status,
+          ...(activeJobId ? { activeJobId } : {}),
+        };
+      });
+      const directives = listVisibleDirectives(r, nowMs);
+      const gs = r.lastGitSync;
+      const gitSync = gs
+        ? {
+            attemptId: gs.attemptId,
+            ok: gs.ok,
+            ...(gs.ref !== undefined ? { ref: gs.ref } : {}),
+            ...(gs.prUrl !== undefined ? { prUrl: gs.prUrl } : {}),
+            ...(gs.error !== undefined ? { error: gs.error } : {}),
+            syncedAt: Math.max(0, Math.trunc(gs.syncedAt)),
+          }
+        : undefined;
+      return {
+        ...toRun(r, { curState, campaigns, machineNames }),
+        config: { ...r.config },
+        ...(r.championAttemptId !== undefined ? { championAttemptId: r.championAttemptId } : {}),
+        infraCrashStreak: Math.max(0, Math.trunc(r.infraCrashStreak)),
+        lanes,
+        directives,
+        ...(gitSync ? { gitSync } : {}),
+      };
     },
     "runs.start": async ({ campaignId, live, resources, configOverrides }, { nowMs }) => {
       const [cmp] =
@@ -392,10 +660,46 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const res = await disp({ type: "run.config_updated", runId, patch: p, actor });
       return { runId, config: { ...(res.state.runs[runId]?.config ?? {}) } };
     },
-    "attempts.list": ({ runId, limit }) => {
-      reqRun(runId);
-      const arr = filt(st().attempts, (a) => a.runId === runId).slice(0, limit ?? 1e9);
-      return { attempts: arr.map((a) => ({ ...a, promoted: a.status === "promoted" })) };
+    "attempts.list": async ({ runId, limit }) => {
+      const curState = st();
+      const run = must(curState.runs[runId], `Run "${runId}" not found.`);
+      const arr = filt(curState.attempts, (a) => a.runId === runId).slice(0, limit ?? 1e9);
+      const [campaigns, evRows] = await Promise.all([
+        loadCampaignMeta(run.campaignId),
+        q`SELECT payload->>'attemptId' AS attempt_id, at FROM thermite_events WHERE run_id=${runId} AND type='attempt.submitted'`,
+      ]);
+      const createdByAtt = new Map<S, S>();
+      for (const row of evRows) {
+        const aid = row.attempt_id == null ? "" : str(row.attempt_id);
+        const at = Number(row.at);
+        if (aid && Number.isFinite(at) && !createdByAtt.has(aid)) createdByAtt.set(aid, iso(at));
+      }
+      const direction = campaigns.get(run.campaignId)?.manifest?.score?.direction;
+      return {
+        attempts: arr.map((a) => {
+          const m = extractAttemptMetrics(a, direction, run.mode);
+          const createdAt =
+            createdByAtt.get(a.attemptId) ??
+            (a.verdicts[0]?.judgedAt !== undefined ? iso(a.verdicts[0].judgedAt) : undefined);
+          return {
+            attemptId: a.attemptId,
+            runId: a.runId,
+            laneId: a.laneId,
+            commitRef: a.commitRef,
+            summary: a.summary,
+            status: a.status,
+            promoted: a.status === "promoted",
+            ...(a.parentId !== undefined ? { parentId: a.parentId } : {}),
+            ...(a.judgePlugin !== undefined ? { judgePlugin: a.judgePlugin } : {}),
+            ...(a.verdict?.outcome !== undefined ? { verdictOutcome: a.verdict.outcome } : {}),
+            ...(m.metricDelta !== undefined ? { metricDelta: m.metricDelta } : {}),
+            ...(m.baselinePrimary !== undefined ? { baselinePrimary: m.baselinePrimary } : {}),
+            ...(m.candidatePrimary !== undefined ? { candidatePrimary: m.candidatePrimary } : {}),
+            ...(a.verdict?.summary !== undefined ? { verdictSummary: a.verdict.summary } : {}),
+            ...(createdAt !== undefined ? { createdAt } : {}),
+          };
+        }),
+      };
     },
     "attempts.rejudge": async ({ runId, attemptId, reason }, { actor }) => {
       reqAtt(runId, attemptId);

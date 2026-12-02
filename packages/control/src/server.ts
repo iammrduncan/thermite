@@ -194,6 +194,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     devDemoTokens: opts.devDemoTokens,
     portalDistDir: opts.portalDistDir,
     dataDir: opts.dataDir,
+    reposDir,
     controlRequestsDir: opts.controlRequestsDir,
     machineTransports: mt,
     oauthFetch: opts.oauthFetch,

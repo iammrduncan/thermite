@@ -133,13 +133,14 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     const g = st.guard;
     g?.beforeModelCall();
     [st.scanned, st.counted] = [null, false];
+    if (g) g.refused = null;
     let tr = route;
     const ms = g?.limits.stallMs;
     const onStall = (m: number) => g?.trigger("error", `Stream stalled after ${m}ms`);
     if (ms && ms > 0) tr = G.createStallGuardFetch(tr, ms, onStall);
     const r1 = { maxRetries: opts.maxRetries, baseDelayMs: opts.retryBaseDelayMs };
     const onProviderWait = (w: G.ProviderWaitInfo) => st.emit?.({ type: "provider_wait", ...w });
-    const onRefused = (s: number) => g?.markRefused(s);
+    const onRefused = (s: number, detail?: string) => g?.markRefused(s, detail);
     const onExhausted = (s: number, n: number) =>
       g?.trigger("error", `Provider HTTP ${s} after ${n} attempts`);
     tr = G.createRetryFetch(tr, { ...r1, onProviderWait, onRefused, onExhausted });
@@ -230,7 +231,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
                 open = false;
                 return;
               }
-              const error = err instanceof Error ? err.message : String(err);
+              const error = g.refused ?? (err instanceof Error ? err.message : String(err));
               emit({ type: "turn_end", ...(g.triggered ?? { stopReason: "error", error }) });
             } finally {
               st.turn = st.guard = st.emit = null;

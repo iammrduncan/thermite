@@ -16,6 +16,7 @@ import type { ControlRecord } from "../record/index.ts";
 import * as LH from "./local-host.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
 import * as Ptl from "./portal.ts";
+import * as RD from "./run-data.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
 const MCP_ERR: Record<string, number> = {
@@ -24,7 +25,7 @@ const MCP_ERR: Record<string, number> = {
   UNAUTHORIZED: -32001,
 };
 const SPA_STATIC = new Set(
-  "/onboarding /home /compute /knowledge /campaigns /setup /profile".split(" "),
+  "/onboarding /home /compute /knowledge /campaigns /explorer /setup /profile".split(" "),
 );
 const META_HOSTS = new Set(
   "0.0.0.0 :: fd00:ec2::254 metadata.google.internal metadata.goog metadata instance-data instance-data.ec2.internal".split(
@@ -142,6 +143,7 @@ type O2 = {
   devDemoTokens?: () => Obj;
   portalDistDir?: S;
   dataDir?: S;
+  reposDir?: S;
   controlRequestsDir?: S;
   machineTransports?: ReadonlyMap<S, S>;
   providerStore?: Prov.ProviderStore;
@@ -737,6 +739,54 @@ export function createRestHandler(opts: RestHandlerOptions) {
       if (key === "GET /v1/samples/matmul-cpu") {
         await requirePolicy(req, "runs:read");
         return send(200, { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML });
+      }
+      if (key === "GET /v1/campaigns") {
+        const auth = await requirePolicy(req, "runs:read");
+        const out = await RD.listCampaigns(sql, auth.grant?.scope?.campaignIds);
+        return send(200, out);
+      }
+      if (key === "GET /v1/events") {
+        const runId = url.searchParams.get("runId")?.trim() || undefined;
+        const auth = await requirePolicy(req, "runs:read", runId ? { runId } : undefined);
+        const out = await RD.listEvents(sql, {
+          runId,
+          type: url.searchParams.get("type") ?? undefined,
+          sinceSeq: url.searchParams.get("sinceSeq") ?? undefined,
+          limit: url.searchParams.get("limit") ?? undefined,
+          allowedRunIds: auth.grant?.scope?.runIds,
+          allowedCampaignIds: auth.grant?.scope?.campaignIds,
+          runsById: opts.record?.getState().runs,
+        });
+        return send(200, out);
+      }
+      const diffMatch =
+        method === "GET" ? matchPath("/v1/runs/:runId/attempts/:attemptId/diff", p) : null;
+      if (diffMatch) {
+        const runId = diffMatch.runId ?? "";
+        const attemptId = diffMatch.attemptId ?? "";
+        await requirePolicy(req, "runs:read", { runId });
+        const out = await RD.getAttemptDiff({
+          sql,
+          record: opts.record,
+          reposDir: opts.reposDir,
+          runId,
+          attemptId,
+        });
+        return send(200, out);
+      }
+      const dirMatch = method === "POST" ? matchPath("/v1/runs/:runId/directives", p) : null;
+      if (dirMatch) {
+        const runId = dirMatch.runId ?? "";
+        const auth = await requirePolicy(req, "runs:write", { runId });
+        const out = await RD.mutateRunDirectives({
+          record: opts.record,
+          door,
+          auth,
+          runId,
+          body: await readJson(req),
+          nowMs: now(),
+        });
+        return send(200, out);
       }
       const liveMatch = method === "GET" ? matchPath("/v1/runs/:runId/live", p) : null;
       if (liveMatch) {

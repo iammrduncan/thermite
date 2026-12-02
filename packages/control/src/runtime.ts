@@ -510,6 +510,8 @@ function normalizeMetrics(m: MetricSamples | undefined, metric: string): MetricS
 }
 function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNum: number) {
   const editable = manifest.editable_paths.join(", ");
+  const toolGuide =
+    "Inspect the workspace with list_files and read_file, then apply concrete changes to the editable paths using edit_file or write_file before ending your turn. Do not finish without modifying files.";
   if (manifest.mode === "goal") {
     const lines = (manifest.goals ?? []).map((g) => {
       const th =
@@ -517,8 +519,8 @@ function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNu
       return `- ${g.id}: \`${g.run}\`${th}`;
     });
     return {
-      instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. Use file tools to satisfy all goal checks.`,
-      prompt: `Attempt #${attemptNum} for run ${run.runId}. Satisfy every goal:\n${lines.join("\n")}`,
+      instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. ${toolGuide} Satisfy all goal checks.`,
+      prompt: `Attempt #${attemptNum} for run ${run.runId}. Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to satisfy every goal:\n${lines.join("\n")}`,
     };
   }
   const dir = manifest.score.direction === "min" ? "minimize" : "maximize";
@@ -526,8 +528,8 @@ function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNu
     ? `Current champion: ${run.championAttemptId}. Build on it to further improve.`
     : "No champion yet; establish the first statistically verified improvement over baseline.";
   return {
-    instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${manifest.score.metric}". Editable paths: ${editable}.`,
-    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Optimize code to ${dir} "${manifest.score.metric}".`,
+    instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${manifest.score.metric}". Editable paths: ${editable}. ${toolGuide}`,
+    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to ${dir} "${manifest.score.metric}".`,
   };
 }
 
@@ -1118,6 +1120,9 @@ export async function bootControlRuntime(
           ...(Object.keys(provider.headers).length ? { headers: { ...provider.headers } } : {}),
         },
         credentials: () => providerStore.resolveCredentials(provider.id),
+        onCredentials: async (next) => {
+          await providerStore.updateCredentials(provider.id, next);
+        },
         ...(initialRun.config.caps?.maxTurns
           ? { limits: { maxTurns: initialRun.config.caps.maxTurns } }
           : {}),

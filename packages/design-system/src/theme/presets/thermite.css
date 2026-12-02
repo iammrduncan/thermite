@@ -63,6 +63,10 @@
   --idle-mark: #a3a3a3;
   --idle-bar: #d4d4d4;
   --grid: #f0f0f0;
+  --diff-add-bg: #eefaf2;
+  --diff-add-ink: #15803d;
+  --diff-del-bg: #fdecec;
+  --diff-del-ink: #b91c1c;
   --toast: oklch(0.145 0 0);
   --toast-foreground: oklch(0.985 0 0);
 
@@ -140,6 +144,10 @@
     --idle-mark: #737373;
     --idle-bar: #525252;
     --grid: #262626;
+    --diff-add-bg: #112819;
+    --diff-add-ink: #4ade80;
+    --diff-del-bg: #2e1515;
+    --diff-del-ink: #f87171;
     --toast: oklch(0.985 0 0);
     --toast-foreground: oklch(0.145 0 0);
 

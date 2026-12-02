@@ -101,6 +101,10 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/providers/signin/{id}/finish", "post"],
       ["/v1/providers/signin/{id}", "delete"],
       ["/v1/samples/matmul-cpu", "get"],
+      ["/v1/campaigns", "get"],
+      ["/v1/events", "get"],
+      ["/v1/runs/{runId}/attempts/{attemptId}/diff", "get"],
+      ["/v1/runs/{runId}/directives", "post"],
       ["/mcp", "post"],
     ] as const) {
       assert.ok(oa.paths[spPath]?.[spMethod], `Missing special route ${spMethod} ${spPath}`);
@@ -113,7 +117,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 28);
+    assert.equal(cat.summary.nonMcpEndpoints, 32);
     assert.equal(cat.summary.byProfile.owner, CORE_ACTIONS.length);
     assert.equal(cat.summary.byProfile.run_worker, 0);
     assert.equal(cat.summary.byProfile.run_advisor, 0);
@@ -180,6 +184,10 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/machines/local-host/configure",
       "POST /v1/machines/:machineId/reverify",
       "GET /v1/runs/:runId/live",
+      "GET /v1/campaigns",
+      "GET /v1/events",
+      "GET /v1/runs/:runId/attempts/:attemptId/diff",
+      "POST /v1/runs/:runId/directives",
       "GET /v1/providers/catalog",
       "GET /v1/providers",
       "POST /v1/providers",
@@ -413,6 +421,7 @@ test("portal: deterministic asset serving, MIME types, path traversal rejection,
       "/compute",
       "/knowledge",
       "/campaigns",
+      "/explorer",
       "/setup",
       "/profile",
       "/runs/run_1",

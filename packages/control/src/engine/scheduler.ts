@@ -28,7 +28,11 @@ export type AdvisorOutput = R<AdvOut>;
 type AdvRet = AdvisorOutput | null | undefined;
 export type AdvisorHandler = (ef: AdvisorEffect, s: M.ControlState) => Promise<AdvRet> | AdvRet;
 type MC1 = { model: P.HarnessSessionSpec["model"]; provider: P.HarnessSessionSpec["provider"] };
-type MC2 = { credentials: P.HarnessSessionSpec["credentials"]; limits?: P.TurnLimits };
+type MC2 = {
+  credentials: P.HarnessSessionSpec["credentials"];
+  onCredentials?: P.HarnessSessionSpec["onCredentials"];
+  limits?: P.TurnLimits;
+};
 export type HarnessModelConfig = R<MC1 & MC2>;
 type D1 = { record: ControlRecord; pluginHost: P.PluginHost; harness: P.HarnessPlugin };
 type D2 = { wall: P.WallPlugin; worktrees: WorktreeManager; runJob: JobRunner };
@@ -98,7 +102,11 @@ export function scheduleInterleavedBlocks(count: number): BlockOrder[] {
   return Array.from({ length: count }, (_, i) => (i % 2 === 0 ? "AB" : "BA"));
 }
 export function buildTurnInstructions(base: string, run: M.RunState, laneId: string, now: number) {
-  const dirs = M.selectActiveDirectives(run, laneId, now);
+  const rawDismissed = (run.config as Record<string, unknown>).dismissedDirectiveIds;
+  const dismissed = Array.isArray(rawDismissed)
+    ? new Set(rawDismissed.filter((x): x is string => typeof x === "string"))
+    : null;
+  const dirs = M.selectActiveDirectives(run, laneId, now).filter((d) => !dismissed?.has(d.id));
   if (!dirs.length) return base;
   const rows = dirs.map((d) => {
     const ps = [d.pathPattern && `path=${d.pathPattern}`, d.condition && `when=${d.condition}`];
@@ -213,22 +221,32 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     if (laneId && run.lanes[laneId]?.status === "paused") throw conflict(`Lane "${laneId}" paused`);
     return run;
   };
+  type TurnEndEvent = Extract<P.HarnessEvent, { type: "turn_end" }>;
   async function runTurn(t: TurnReq) {
-    const { model, provider, credentials, limits } = deps.modelConfig;
-    const s1 = { sessionId: t.sid, role: t.role, model, provider, credentials };
+    const { model, provider, credentials, onCredentials, limits } = deps.modelConfig;
+    const s1 = {
+      sessionId: t.sid,
+      role: t.role,
+      model,
+      provider,
+      credentials,
+      ...(onCredentials ? { onCredentials } : {}),
+    };
     const s2 = { instructions: t.instr, tools: t.tools, workspaceDir: t.ws };
     const session = await deps.harness.openSession({ ...s1, ...s2 });
     const events: P.HarnessEvent[] = [];
     let text = "";
+    let turnEnd: TurnEndEvent | undefined;
     try {
       for await (const ev of session.runTurn(t.prompt, { limits })) {
         events.push(ev);
         if (ev.type === "text_delta") text += ev.delta;
+        else if (ev.type === "turn_end") turnEnd = ev;
       }
     } finally {
       await session.close();
     }
-    return { events, text };
+    return { events, text, turnEnd };
   }
   async function execJob(spec: JobIn, machineId: string, ctx: JobRunContext) {
     const jobId = `job:${spec.runId}:${++jobSeq}`;
@@ -264,7 +282,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
       const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
       const zone = await deps.wall.createZone(zSpec);
-      let turn: { events: P.HarnessEvent[]; text: string };
+      let turn: { events: P.HarnessEvent[]; text: string; turnEnd?: TurnEndEvent };
       try {
         const instr = buildTurnInstructions(req.instructions, run, laneId, now());
         const t1 = { sid: safeSid(runId, attemptId), role: "worker" as const, instr };
@@ -272,6 +290,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         turn = await runTurn({ ...t1, ...t2 });
       } finally {
         await zone.destroy();
+      }
+      if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
+        throw new ThermiteError(
+          "INTERNAL",
+          turn.turnEnd.error
+            ? `Model turn failed: ${turn.turnEnd.error}`
+            : `Model turn stopped (${turn.turnEnd.stopReason})`,
+        );
       }
       const msg = req.commitMessage ?? `Attempt ${attemptId}`;
       const cOpts = { editablePaths: editablePaths ?? ["**"], message: msg };

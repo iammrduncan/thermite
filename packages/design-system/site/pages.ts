@@ -322,6 +322,11 @@ export const PAGES: Page[] = [
         title: "Tabs",
         rule: "Active tabs take a crisp bottom rule in the preset's brand accent.",
       },
+      {
+        file: "workbench",
+        title: "Workbench, KPI strip, StepChart, DiffView, TraceList, HairlineList & Histogram",
+        rule: "Full-bleed operational workbench chrome, 4-cell flat hairline KPI strip, interactive champion step chart, unified diff viewer, collapsible live trace rows, flat hairline lists with utilization bars, and stacked Explorer histogram.",
+      },
     ],
   },
   {
