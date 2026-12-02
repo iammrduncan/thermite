@@ -61,7 +61,7 @@ export function ProviderMark({
           style={{ width: size * 0.6, height: size * 0.6 }}
           className="object-contain"
         />
-      ) : entry.id === "custom" ? (
+      ) : entry.id === "custom" || entry.id === "local-openai" ? (
         <PlugIcon style={{ width: size * 0.55, height: size * 0.55 }} />
       ) : (
         entry.name.charAt(0).toUpperCase()

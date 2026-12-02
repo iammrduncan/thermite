@@ -93,6 +93,18 @@ export function Onboarding({
     (s: 2 | 3, sp = skippedP) =>
     () =>
       run(() => save({ step: s, completed: false, skippedProvider: sp, skippedCampaign: false }));
+  const onProviderConnected = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      await save({ step: 3, completed: false, skippedProvider: false, skippedCampaign: false });
+    } catch (e) {
+      setErr(Api.errMsg(e));
+      await provs.reload();
+    } finally {
+      setBusy(false);
+    }
+  };
   const onSample = () =>
     run(async () => {
       const s = await Api.getMatmulSample();
@@ -145,12 +157,17 @@ export function Onboarding({
       {step === 2 && (
         <div className="flex flex-col gap-4">
           {provList.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {provList.map((p) => (
-                <M.Chip key={p.id} tone="good">
-                  {p.name}
-                </M.Chip>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {provList.map((p) => (
+                  <M.Chip key={p.id} tone="good">
+                    {p.name}
+                  </M.Chip>
+                ))}
+              </div>
+              <M.Act look="main" type="button" disabled={busy} onClick={toStep(3, false)}>
+                Continue
+              </M.Act>
             </div>
           )}
           <ProviderPanel
@@ -158,7 +175,7 @@ export function Onboarding({
             loading={provs.loading}
             error={provs.error}
             onRetry={() => void provs.reload()}
-            onConnected={provs.reload}
+            onConnected={onProviderConnected}
           />
           {err && <M.FormError>{err}</M.FormError>}
           <M.Acts>

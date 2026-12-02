@@ -86,6 +86,8 @@ test("catalog: validates bundled entries, keyless local_http flags, and baseUrl 
   }
   assert.equal(getProviderCatalogEntry("anthropic")?.apiShape, "anthropic_messages");
   assert.equal(getProviderCatalogEntry("vertex")?.connect, "service-account");
+  assert.equal(getProviderCatalogEntry("openai-chatgpt")?.modelsDev, "chatgpt");
+  assert.equal(getProviderCatalogEntry("google")?.modelsDev, "gemini");
 
   // Every catalog entry referencing an oauth.preset must resolve cleanly in OAUTH_PRESETS.
   const presetEntries = catalog.filter((p) => p.oauth?.preset);

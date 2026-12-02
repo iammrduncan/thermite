@@ -26,7 +26,11 @@ const f1 = { id: s, name: s, about: s, group: s, connect: Conn.optional() };
 const f2 = { order: z.number().int().optional(), signIn: ob, keyless: ob };
 const f3 = { models: e(["list", "typed", "none"]).optional(), baseUrl: ou, keyPage: ou, hint: os };
 const f4 = { fields: arr(Field).optional(), authKind: AuthKindSchema.optional() };
-const f5 = { apiShape: ApiShapeSchema.optional(), defaultModels: arr(s).optional() };
+const f5 = {
+  apiShape: ApiShapeSchema.optional(),
+  defaultModels: arr(s).optional(),
+  modelsDev: z.union([s, arr(s)]).optional(),
+};
 const raw = z.looseObject({ ...f1, ...f2, ...f3, ...f4, ...f5, oauth: OAuth.optional() });
 export const ProviderCatalogEntrySchema = raw.transform((x) => {
   const local = x.group === "local" || x.group === "custom";

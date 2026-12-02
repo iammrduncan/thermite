@@ -20,6 +20,7 @@
       "group": "sign-in",
       "authKind": "chatgpt_plan",
       "apiShape": "plan",
+      "modelsDev": "chatgpt",
       "baseUrl": "https://chatgpt.com/backend-api/codex",
       "defaultModels": ["gpt-5-codex", "o3"],
       "oauth": { "flow": "device", "preset": "openai-chatgpt" }
@@ -83,6 +84,7 @@
       "name": "Google Gemini",
       "about": "Gemini OpenAI-compatible API",
       "group": "key",
+      "modelsDev": "gemini",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
       "defaultModels": ["gemini-2.5-pro", "gemini-2.5-flash"]
     },

@@ -521,13 +521,21 @@ test("provider sign-in: vercel device code (pending -> slow_down -> AI Gateway k
     // Catalog entry for vercel must expose BOTH signIn:true AND connect:"key" ("Or use a key")
     const catRes = await fetch(`${ctl.url}/v1/providers/catalog`, { headers: ownerAuth });
     const cat = (await catRes.json()) as {
-      providers: Array<{ id: string; group: string; connect: string; signIn?: boolean }>;
+      providers: Array<{
+        id: string;
+        group: string;
+        connect: string;
+        signIn?: boolean;
+        modelsDev?: string | string[];
+      }>;
     };
     const vercelCat = cat.providers.find((p) => p.id === "vercel");
     assert.equal(vercelCat?.group, "sign-in");
     assert.equal(vercelCat?.connect, "key");
     assert.equal(vercelCat?.signIn, true);
     assert.equal(cat.providers.find((p) => p.id === "openai-chatgpt")?.connect, "device");
+    assert.equal(cat.providers.find((p) => p.id === "openai-chatgpt")?.modelsDev, "chatgpt");
+    assert.equal(cat.providers.find((p) => p.id === "google")?.modelsDev, "gemini");
     assert.equal(cat.providers.find((p) => p.id === "grok")?.connect, "device");
 
     // 1. Happy path: pending -> slow_down (+5000ms) -> access_token -> AI Gateway key sealed
