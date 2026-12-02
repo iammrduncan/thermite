@@ -50,6 +50,8 @@ type O5 = {
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
   onReverifyMachine?: OnReverifyMachine;
+  installUrl?: S;
+  appTarballUrl?: S;
 };
 export type ControlServerOptions = Readonly<O1 & O2 & O3 & O4 & O5>;
 type S1 = { server: Server; url: S; port: number; natsUrl: S; wsFallbackUrl: S };
@@ -148,6 +150,8 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onRunConfigUpdated: opts.onRunConfigUpdated,
     onPluginInstall: opts.onPluginInstall,
     onPluginUninstall: opts.onPluginUninstall,
+    installUrl: opts.installUrl,
+    appTarballUrl: opts.appTarballUrl,
   });
   let rest: ReturnType<typeof createRestHandler> | null = null;
   const server = createServer((req, res) => {

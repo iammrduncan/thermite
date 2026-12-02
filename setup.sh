@@ -19,6 +19,7 @@ THERMITE_IMAGE_REPO="${THERMITE_IMAGE_REPO:-ghcr.io/iammrduncan/thermite}"
 THERMITE_RELEASE_BASE_URL="${THERMITE_RELEASE_BASE_URL:-https://raw.githubusercontent.com/iammrduncan/thermite}"
 THERMITE_SOURCE_DIR="${THERMITE_SOURCE_DIR:-}"
 THERMITE_BUILD_LOCAL="${THERMITE_BUILD_LOCAL:-}"
+THERMITE_INSTALL_URL="${THERMITE_INSTALL_URL:-}"
 THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
 THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
 THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
@@ -50,6 +51,7 @@ Options:
   -y, --yes             Auto-approve the install plan without prompting (or THERMITE_YES=1)
   --port <port>         Loopback HTTP port for Control UI/API/MCP (default: 8800)
   --engine <engine>     Container engine: docker or podman (default: auto-detect)
+  --install-url <url>   Override base URL for setup.sh / join.sh in Control UI (default: https://usethermite.com)
   --no-runner           Do not install or configure the local host runner service
   -h, --help            Show this help message
 
@@ -105,6 +107,15 @@ parse_args() {
         ENGINE="${1#*=}"
         shift
         ;;
+      --install-url)
+        [[ $# -ge 2 ]] || die "--install-url requires an http:// or https:// base URL."
+        THERMITE_INSTALL_URL="$2"
+        shift 2
+        ;;
+      --install-url=*)
+        THERMITE_INSTALL_URL="${1#*=}"
+        shift
+        ;;
       --)
         shift
         break
@@ -133,6 +144,19 @@ parse_args() {
 
   if [[ ! "$VERSION" =~ $VERSION_RE ]]; then
     die "Invalid version '${VERSION}': expected semver (e.g. v1.0.0)."
+  fi
+
+  if [[ -n "$THERMITE_INSTALL_URL" ]]; then
+    if [[ ! "$THERMITE_INSTALL_URL" =~ ^https?://[^[:space:]\'\"\`\$\;\&\|\<\>\\]+$ ]]; then
+      die "Invalid --install-url / THERMITE_INSTALL_URL '${THERMITE_INSTALL_URL}': expected a clean http:// or https:// URL."
+    fi
+    THERMITE_INSTALL_URL="${THERMITE_INSTALL_URL%/}"
+  fi
+
+  if [[ -n "$THERMITE_APP_TARBALL_URL" ]]; then
+    if [[ ! "$THERMITE_APP_TARBALL_URL" =~ ^https?://[^[:space:]\'\"\`\$\;\&\|\<\>\\]+$ ]]; then
+      die "Invalid THERMITE_APP_TARBALL_URL '${THERMITE_APP_TARBALL_URL}': expected a clean http:// or https:// URL."
+    fi
   fi
 }
 
@@ -898,6 +922,20 @@ write_stack_env_file() {
     control_bind="$(read_env_file_value "$env_file" "THERMITE_CONTROL_BIND")"
   fi
 
+  local install_url=""
+  if [[ -n "${THERMITE_INSTALL_URL:-}" ]]; then
+    install_url="${THERMITE_INSTALL_URL}"
+  elif [[ -f "$env_file" ]]; then
+    install_url="$(read_env_file_value "$env_file" "THERMITE_INSTALL_URL")"
+  fi
+
+  local app_tarball_url=""
+  if [[ -n "${THERMITE_APP_TARBALL_URL:-}" ]]; then
+    app_tarball_url="${THERMITE_APP_TARBALL_URL}"
+  elif [[ -f "$env_file" ]]; then
+    app_tarball_url="$(read_env_file_value "$env_file" "THERMITE_APP_TARBALL_URL")"
+  fi
+
   local env_tmp
   env_tmp="$(umask 077 && mktemp "${env_dir}/.env.XXXXXX")"
   if ! {
@@ -908,6 +946,8 @@ write_stack_env_file() {
     printf 'THERMITE_UID=%s\n' "$t_uid"
     printf 'THERMITE_GID=%s\n' "$t_gid"
     printf 'THERMITE_PUBLIC_URL=%s\n' "$public_url"
+    printf 'THERMITE_INSTALL_URL=%s\n' "$install_url"
+    printf 'THERMITE_APP_TARBALL_URL=%s\n' "$app_tarball_url"
     if [[ -n "$control_bind" ]]; then
       printf 'THERMITE_CONTROL_BIND=%s\n' "$control_bind"
     fi
@@ -922,6 +962,8 @@ write_stack_env_file() {
           managed["THERMITE_GID"] = 1
           managed["THERMITE_PUBLIC_URL"] = 1
           managed["THERMITE_CONTROL_BIND"] = 1
+          managed["THERMITE_INSTALL_URL"] = 1
+          managed["THERMITE_APP_TARBALL_URL"] = 1
         }
         { sub(/\r$/, "") }
         /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }

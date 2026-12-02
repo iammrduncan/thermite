@@ -15,6 +15,7 @@ import {
   definePluginAction,
   mcpToolName,
   PLUGIN_SLUG_RE,
+  resolveInstallUrls,
   UsageTotalsSchema,
 } from "../src/api/index.ts";
 import { createThermiteClient } from "../src/client.ts";
@@ -1179,5 +1180,45 @@ describe("providers & run model selection actions", () => {
     assert.deepEqual(rg.usage, metered);
     const al = await door.execute("attempts.list", { runId: "run-1" }, auth);
     assert.deepEqual(al.attempts[0]?.usage, unmetered);
+  });
+
+  it("resolveInstallUrls defaults to usethermite.com and validates dev overrides safely", () => {
+    assert.deepEqual(resolveInstallUrls(), {
+      installBaseUrl: "https://usethermite.com",
+      setupScriptUrl: "https://usethermite.com/setup.sh",
+      joinScriptUrl: "https://usethermite.com/join.sh",
+    });
+
+    assert.deepEqual(
+      resolveInstallUrls({
+        installUrl: "https://raw.githubusercontent.com/iammrduncan/thermite/v1/",
+        appTarballUrl: "https://github.com/iammrduncan/thermite/archive/refs/heads/v1.tar.gz",
+      }),
+      {
+        installBaseUrl: "https://raw.githubusercontent.com/iammrduncan/thermite/v1",
+        setupScriptUrl: "https://raw.githubusercontent.com/iammrduncan/thermite/v1/setup.sh",
+        joinScriptUrl: "https://raw.githubusercontent.com/iammrduncan/thermite/v1/join.sh",
+        appTarballUrl: "https://github.com/iammrduncan/thermite/archive/refs/heads/v1.tar.gz",
+      },
+    );
+
+    assert.equal(
+      resolveInstallUrls({
+        installUrl: "https://raw.githubusercontent.com/iammrduncan/thermite/v1/join.sh",
+      }).joinScriptUrl,
+      "https://raw.githubusercontent.com/iammrduncan/thermite/v1/join.sh",
+    );
+
+    assert.deepEqual(
+      resolveInstallUrls({
+        installUrl: "https://example.com;rm -rf /",
+        appTarballUrl: "javascript:alert(1)",
+      }),
+      {
+        installBaseUrl: "https://usethermite.com",
+        setupScriptUrl: "https://usethermite.com/setup.sh",
+        joinScriptUrl: "https://usethermite.com/join.sh",
+      },
+    );
   });
 });

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { promisify } from "node:util";
-import { definePluginAction } from "@thermite/core/api";
+import { definePluginAction, resolveInstallUrls } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import * as P from "@thermite/core/plugin";
 import { WebSocket } from "ws";
@@ -64,6 +64,8 @@ const PairOut = z.object({
   signalUrl: Z,
   directUrls: z.array(Z),
   expiresAt: Z,
+  joinScriptUrl: Z.optional(),
+  appTarballUrl: Z.optional(),
   freshCommand: Z,
   cliCommand: Z,
 });
@@ -543,6 +545,19 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
             [j.tokenId, inp.label, K.sha256Hex(pairToken), j.expiresAt, ctx.auth.principalId],
           );
           ensureSig();
+          const fallbackUrls = resolveInstallUrls({
+            installUrl: process.env.THERMITE_INSTALL_URL,
+            appTarballUrl: process.env.THERMITE_APP_TARBALL_URL,
+          });
+          const joinScriptUrl =
+            "joinScriptUrl" in j && typeof j.joinScriptUrl === "string" && j.joinScriptUrl
+              ? j.joinScriptUrl
+              : fallbackUrls.joinScriptUrl;
+          const appTarballUrl =
+            "appTarballUrl" in j && typeof j.appTarballUrl === "string" && j.appTarballUrl
+              ? j.appTarballUrl
+              : fallbackUrls.appTarballUrl;
+          const tarEnv = appTarballUrl ? `THERMITE_APP_TARBALL_URL=${appTarballUrl} ` : "";
           return {
             tokenId: j.tokenId,
             pairToken,
@@ -552,7 +567,9 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
             signalUrl: net.signalingUrl,
             directUrls,
             expiresAt: j.expiresAt,
-            freshCommand: `curl -fsSL https://usethermite.com/join.sh | bash -s -- --pair ${pairToken}`,
+            joinScriptUrl,
+            ...(appTarballUrl ? { appTarballUrl } : {}),
+            freshCommand: `curl -fsSL ${joinScriptUrl} | ${tarEnv}sh -s -- --pair ${pairToken}`,
             cliCommand: `thermite join --pair ${pairToken}`,
           };
         },

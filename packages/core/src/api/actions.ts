@@ -243,7 +243,55 @@ const mlO = o({ machines: arr(Mach) });
 const mId = o({ machineId: id });
 const mWhy = o({ machineId: id, reason: opt });
 const mtI = o({ label: id, ttlSeconds: ttl });
-const mtO = o({ tokenId: s, token: s, expiresAt: s });
+const mtO = o({
+  tokenId: s,
+  token: s,
+  expiresAt: s,
+  installBaseUrl: opt,
+  setupScriptUrl: opt,
+  joinScriptUrl: opt,
+  appTarballUrl: opt,
+});
+
+export const DEFAULT_INSTALL_BASE_URL = "https://usethermite.com";
+
+export type InstallUrls = Readonly<{
+  installBaseUrl: string;
+  setupScriptUrl: string;
+  joinScriptUrl: string;
+  appTarballUrl?: string;
+}>;
+
+const SAFE_SHELL_URL_RE = /^https?:\/\/[^\s'"`$;&|<>\\]+$/;
+
+function cleanShellUrl(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed || !SAFE_SHELL_URL_RE.test(trimmed)) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+  } catch {
+    return undefined;
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function resolveInstallUrls(opts?: {
+  installUrl?: string;
+  appTarballUrl?: string;
+}): InstallUrls {
+  const rawBase = cleanShellUrl(opts?.installUrl);
+  const installBaseUrl = rawBase
+    ? rawBase.replace(/\/(?:setup|join)\.sh$/i, "")
+    : DEFAULT_INSTALL_BASE_URL;
+  const appTarballUrl = cleanShellUrl(opts?.appTarballUrl);
+  return {
+    installBaseUrl,
+    setupScriptUrl: `${installBaseUrl}/setup.sh`,
+    joinScriptUrl: `${installBaseUrl}/join.sh`,
+    ...(appTarballUrl ? { appTarballUrl } : {}),
+  };
+}
 const enI = o({ token: id, publicKey: id, name: id, ...wall, devices: devs });
 const enO = o({ machineId: s, natsUrl: s, status: MachSt });
 const drO = o({ machineId: s, status: lit("draining") });

@@ -1,6 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { fromPublic } from "@nats-io/nkeys";
-import { type CoreActionHandlers, createDoorExecutor, type DoorExecutor } from "@thermite/core/api";
+import {
+  type CoreActionHandlers,
+  createDoorExecutor,
+  type DoorExecutor,
+  resolveInstallUrls,
+} from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
 import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
@@ -55,6 +60,8 @@ type D3 = {
   onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
+  installUrl?: S;
+  appTarballUrl?: S;
 };
 export type DoorHandlerDeps = Readonly<D1 & D2 & D3>;
 type PR = { name: S; version: S; description: S; enabled: boolean; uiEntry?: S };
@@ -1016,8 +1023,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const [r] = await q`SELECT * FROM thermite_machines WHERE machine_id=${machineId}`;
       return mapM(must(r, `Machine "${machineId}" not found.`));
     },
-    "machines.token_create": ({ label, ttlSeconds }, { nowMs, actor }) =>
-      A.createJoinToken(q, label, ttlSeconds ?? 900, nowMs, actor.principalId),
+    "machines.token_create": async ({ label, ttlSeconds }, { nowMs, actor }) => {
+      const created = await A.createJoinToken(
+        q,
+        label,
+        ttlSeconds ?? 900,
+        nowMs,
+        actor.principalId,
+      );
+      const urls = resolveInstallUrls({
+        installUrl: deps.installUrl ?? process.env.THERMITE_INSTALL_URL,
+        appTarballUrl: deps.appTarballUrl ?? process.env.THERMITE_APP_TARBALL_URL,
+      });
+      return { ...created, ...urls };
+    },
     "machines.enroll": async (i, { nowMs }) => {
       assertNKey(i.publicKey);
       const dup = await q`SELECT machine_id FROM thermite_machines WHERE public_key=${i.publicKey}`;

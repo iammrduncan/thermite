@@ -435,6 +435,22 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
   const setupBadPort = await runCmd("bash", [repoFile("setup.sh"), "--port", "70000", "--dry-run"]);
   assert.notEqual(setupBadPort.status, 0);
 
+  const setupInstallUrlDry = await runCmd("bash", [
+    repoFile("setup.sh"),
+    "--install-url",
+    "https://raw.githubusercontent.com/iammrduncan/thermite/v1",
+    "--dry-run",
+  ]);
+  assert.equal(setupInstallUrlDry.status, 0, setupInstallUrlDry.stderr);
+
+  const setupBadInstallUrl = await runCmd("bash", [
+    repoFile("setup.sh"),
+    "--install-url",
+    "https://example.com;whoami",
+    "--dry-run",
+  ]);
+  assert.notEqual(setupBadInstallUrl.status, 0);
+
   const joinHelp = await runCmd("sh", [repoFile("join.sh"), "--help"]);
   assert.equal(joinHelp.status, 0, joinHelp.stderr);
   assert.ok(joinHelp.stdout.includes("--token"));

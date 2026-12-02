@@ -416,13 +416,22 @@ function makeAddMachine(rt) {
       st?.endpoints?.publicUrl ||
       (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8800");
     const advTok = adv === "direct" ? (directTok?.token ?? "") : (pair?.pairToken ?? "");
+    const advJoinUrl =
+      (adv === "direct" ? directTok?.joinScriptUrl : pair?.joinScriptUrl) ||
+      "https://usethermite.com/join.sh";
+    const advTarball = adv === "direct" ? directTok?.appTarballUrl : pair?.appTarballUrl;
+    const advTarEnv = advTarball ? `THERMITE_APP_TARBALL_URL=${advTarball} ` : "";
     const advCmd =
       adv === "direct"
         ? directTok
-          ? `thermite join ${directBase} --token ${directTok.token}`
+          ? inst === "fresh"
+            ? `curl -fsSL ${advJoinUrl} | sudo ${advTarEnv}sh -s -- ${directBase} --token ${directTok.token}`
+            : `thermite join ${directBase} --token ${directTok.token}`
           : ""
         : pair
-          ? `thermite join --via ${adv} --pair ${pair.pairToken}`
+          ? inst === "fresh"
+            ? `curl -fsSL ${advJoinUrl} | ${advTarEnv}sh -s -- --via ${adv} --pair ${pair.pairToken}`
+            : `thermite join --via ${adv} --pair ${pair.pairToken}`
           : "";
     const copy = (txt) => {
       if (!txt) return;

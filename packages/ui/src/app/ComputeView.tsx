@@ -96,19 +96,31 @@ function matchesSearch(m: Api.MachineSummary, query: string): boolean {
   );
 }
 
+const DEFAULT_JOIN_SCRIPT_URL = "https://usethermite.com/join.sh";
+
+function quoteShellArg(raw: string): string {
+  if (/^[A-Za-z0-9._-]+$/.test(raw)) return raw;
+  return `'${raw.replaceAll("'", "'\\''")}'`;
+}
+
 function buildJoinCommand(
   platform: JoinPlatform,
   origin: string,
   token: string,
   wall: JoinWall,
   label: string,
+  install?: { joinScriptUrl?: string; appTarballUrl?: string },
 ): string {
-  const safeName = label.trim() ? ` --name ${label.trim()}` : "";
+  const safeName = label.trim() ? ` --name ${quoteShellArg(label.trim())}` : "";
+  const joinUrl = install?.joinScriptUrl?.trim() || DEFAULT_JOIN_SCRIPT_URL;
+  const tarEnv = install?.appTarballUrl?.trim()
+    ? `THERMITE_APP_TARBALL_URL=${install.appTarballUrl.trim()} `
+    : "";
   if (platform === "linux") {
-    return `sudo thermite join ${origin} --token ${token} --wall ${wall}${safeName}`;
+    return `curl -fsSL ${joinUrl} | sudo ${tarEnv}sh -s -- ${origin} --token ${token} --wall ${wall}${safeName}`;
   }
   if (platform === "macos") {
-    return `thermite join ${origin} --token ${token} --wall host${safeName}`;
+    return `curl -fsSL ${joinUrl} | ${tarEnv}sh -s -- ${origin} --token ${token} --wall host${safeName}`;
   }
   return `thermite join ${origin} --token ${token}${safeName}`;
 }
@@ -534,6 +546,8 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
     token: "",
     expiresAt: "",
     label: "",
+    joinScriptUrl: "",
+    appTarballUrl: "",
     copied: false,
   });
   const [localSlotLock, setLocalSlotLock] = useState<"top" | "fold" | null>(null);
@@ -574,7 +588,16 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
       setModalMode(addSlots.length > 0 ? "plugin" : "direct");
     } else {
       form.reset();
-      setMint({ busy: false, err: "", token: "", expiresAt: "", label: "", copied: false });
+      setMint({
+        busy: false,
+        err: "",
+        token: "",
+        expiresAt: "",
+        label: "",
+        joinScriptUrl: "",
+        appTarballUrl: "",
+        copied: false,
+      });
     }
   };
 
@@ -591,6 +614,8 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
           token: res.token,
           expiresAt: res.expiresAt,
           label,
+          joinScriptUrl: res.joinScriptUrl ?? "",
+          appTarballUrl: res.appTarballUrl ?? "",
           copied: false,
         }),
       (er) => setMint((m) => ({ ...m, busy: false, err: Api.errMsg(er) })),
@@ -609,8 +634,19 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
       .finally(() => setBusyId(""));
   };
 
+  const installOpts = {
+    joinScriptUrl: mint.joinScriptUrl || undefined,
+    appTarballUrl: mint.appTarballUrl || undefined,
+  };
   const realJoinCmd = mint.token
-    ? buildJoinCommand(platform, window.location.origin, mint.token, joinWall, mint.label)
+    ? buildJoinCommand(
+        platform,
+        window.location.origin,
+        mint.token,
+        joinWall,
+        mint.label,
+        installOpts,
+      )
     : "";
   const maskedJoinCmd = mint.token
     ? buildJoinCommand(
@@ -619,6 +655,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
         M.maskSecret(mint.token),
         joinWall,
         mint.label,
+        installOpts,
       )
     : "";
 
@@ -1096,12 +1133,14 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                         <div>
                           <dt className="font-medium text-foreground">Linux (systemd)</dt>
                           <dd>
-                            Uses{" "}
+                            Runs{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">join.sh</code>{" "}
+                            via{" "}
                             <code className="font-mono text-[11px] whitespace-nowrap">
-                              sudo thermite join --wall &lt;mode&gt;
+                              curl | sudo sh
                             </code>{" "}
-                            for Linux CPU/CUDA hosts. Lets you choose container or host isolation
-                            and installs the{" "}
+                            — installs Thermite if missing (skips if installed), sets container or
+                            host isolation, and configures the{" "}
                             <code className="font-mono text-[11px] whitespace-nowrap">systemd</code>{" "}
                             service.
                           </dd>
@@ -1109,11 +1148,15 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                         <div>
                           <dt className="font-medium text-foreground">macOS MLX (launchd)</dt>
                           <dd>
-                            Non-sudo command pinned to{" "}
+                            Runs{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">join.sh</code>{" "}
+                            without{" "}
+                            <code className="font-mono text-[11px] whitespace-nowrap">sudo</code>,
+                            installs Thermite if missing (skips if installed), pins{" "}
                             <code className="font-mono text-[11px] whitespace-nowrap">
                               --wall host
                             </code>{" "}
-                            so Apple Silicon Macs reach native Metal / MLX GPUs and register a{" "}
+                            for native Metal / MLX GPUs, and registers a{" "}
                             <code className="font-mono text-[11px] whitespace-nowrap">launchd</code>{" "}
                             agent.
                           </dd>
@@ -1121,17 +1164,16 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                         <div>
                           <dt className="font-medium text-foreground">CLI Join</dt>
                           <dd>
-                            Plain{" "}
+                            Direct{" "}
                             <code className="font-mono text-[11px] whitespace-nowrap">
                               thermite join
                             </code>{" "}
-                            using CLI defaults (no{" "}
-                            <code className="font-mono text-[11px] whitespace-nowrap">sudo</code> or
-                            forced wall). Ideal for custom setups or foreground runs with{" "}
+                            command when the Thermite CLI is already installed on the machine.
+                            Append{" "}
                             <code className="font-mono text-[11px] whitespace-nowrap">
                               --skip-service
-                            </code>
-                            .
+                            </code>{" "}
+                            for foreground runs.
                           </dd>
                         </div>
                       </dl>
@@ -1226,10 +1268,10 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                     </code>
                     <p className="text-xs text-quiet">
                       {platform === "linux"
-                        ? "Installs and starts the systemd runner service after verifying hardware and isolation."
+                        ? "Installs the thin Thermite runner if missing (skips if installed), verifies hardware and isolation, and joins via systemd."
                         : platform === "macos"
-                          ? "Probes Apple Silicon devices and registers the launchd runner agent."
-                          : "Connects using the installed Thermite CLI. Append --skip-service for foreground runs."}
+                          ? "Installs the thin Thermite runner if missing (skips if installed), probes Apple Silicon Metal/MLX, and registers launchd."
+                          : "Connects using an already-installed Thermite CLI. Append --skip-service for foreground runs."}
                     </p>
                   </div>
                   <M.Acts>

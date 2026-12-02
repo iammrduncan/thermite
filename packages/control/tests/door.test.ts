@@ -323,6 +323,10 @@ test("control door: auth, REST + ThermiteClient, MCP policy filtering, revocatio
       label: "linux-box",
       ttlSeconds: 600,
     });
+    assert.equal(jt.installBaseUrl, "https://usethermite.com");
+    assert.equal(jt.setupScriptUrl, "https://usethermite.com/setup.sh");
+    assert.equal(jt.joinScriptUrl, "https://usethermite.com/join.sh");
+    assert.equal(jt.appTarballUrl, undefined);
     const pf1 = await postJson(`${ctl.url}/v1/machines/preflight`, { token: jt.token });
     const pf2 = await postJson(`${ctl.url}/v1/machines/preflight`, { token: jt.token });
     assert.equal(pf1.status, 200);

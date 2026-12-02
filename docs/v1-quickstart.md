@@ -392,8 +392,13 @@ Full `systemd` install (provisions `/etc/thermite/secret.key`, `/var/lib/thermit
 ```sh
 git clone -b v1 https://github.com/iammrduncan/thermite.git
 cd thermite
-THERMITE_SOURCE_DIR="$PWD" sudo -E bash setup.sh
+THERMITE_SOURCE_DIR="$PWD" \
+  THERMITE_INSTALL_URL=https://raw.githubusercontent.com/iammrduncan/thermite/v1 \
+  THERMITE_APP_TARBALL_URL=https://github.com/iammrduncan/thermite/archive/refs/heads/v1.tar.gz \
+  sudo -E bash setup.sh
 ```
+
+`THERMITE_INSTALL_URL` (or `--install-url`) defaults to `https://usethermite.com` (`setup.sh` / `join.sh`). Setting it during a pre-release `v1` install persists in `/opt/thermite/.env` so **Compute › Add machine** copies a working `curl | sh` join command pointing at `v1` automatically.
 
 Or run Compose directly from the checkout after `/etc/thermite/secret.key`, `/var/lib/thermite/{data,nats,control/requests}`, and `THERMITE_PG_PASSWORD` (for example via `/opt/thermite/.env`) are provisioned:
 
