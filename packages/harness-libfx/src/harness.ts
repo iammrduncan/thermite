@@ -22,6 +22,7 @@ const CAPS: P.HarnessCapabilities = { ...C1, ...C2, supportsResearch: true };
 const AUTHS = "api_key gateway chatgpt_plan grok_plan local_http service_account";
 const AUTH = new Set(AUTHS.split(" "));
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const CANONICAL_GW_URL = "https://ai-gateway.vercel.sh/v4/ai/language-model";
 const RESERVED = new Set(["gateway", "codex", "grok"]);
 const EF = ["low", "medium", "high", "xhigh"].map((e) => [e, { reasoning_effort: e }] as const);
 const EFFORTS: Record<string, Record<string, unknown>> = Object.fromEntries(EF);
@@ -31,6 +32,13 @@ const STOP_MAP: Partial<Record<Fx.FxStopReason, Stop>> = { ...SM1, ...SM2 };
 const clip = (s: string) => (s.length <= 512 ? s : `${s.slice(0, 512)}…`);
 const purposeOf = (p: string): Purpose => (p === "agent" || p === "compaction" ? p : "auxiliary");
 const isLanHttp = (u: string) => /^http:\/\//i.test(u) && !LOOPBACK.has(new URL(u).hostname);
+function resolveGatewayChatUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const u = URL.parse(raw);
+  if (!u || u.username || u.password || u.hash) return undefined;
+  if (u.href === CANONICAL_GW_URL) return u.href;
+  return u.protocol === "http:" && LOOPBACK.has(u.hostname) && u.port ? raw : undefined;
+}
 const safeName = (id: string) => {
   const c = id.replace(/[^A-Za-z0-9_-]/g, "_");
   const ok = /^[A-Za-z]/.test(c) && !RESERVED.has(c.toLowerCase());
@@ -79,7 +87,8 @@ function buildRouteFetch(spec: Spec, opts: LibfxHarnessOptions, pName: string, s
   return { route, baseUrl: useLan ? prefix : target, isGw };
 }
 
-function createHookHandler(st: SessionState, countTokens: (n: number) => void) {
+type HookProv = Readonly<{ providerId: string; modelId: string; effort?: string }>;
+function createHookHandler(st: SessionState, countTokens: (n: number) => void, prov: HookProv) {
   const timings = new Map<number, { t0: number; out: number | null; p: Purpose }>();
   return (ev: Fx.FxHookEvent) => {
     if (ev.type === "model.start") {
@@ -103,7 +112,7 @@ function createHookHandler(st: SessionState, countTokens: (n: number) => void) {
       const u2 = { purpose, cachedIn: s?.cachedIn ?? n?.cacheReadTokens ?? null, firstTokenMs };
       const u3 = { cacheWriteIn: s?.cacheWriteIn ?? n?.cacheWriteTokens ?? null, callMs };
       const reasoning = s?.reasoning ?? n?.reasoningTokens ?? null;
-      st.emit?.({ type: "model_usage", usage: { ...u1, ...u2, ...u3, reasoning } });
+      st.emit?.({ type: "model_usage", usage: { ...u1, ...u2, ...u3, reasoning, ...prov } });
       if (purpose === "compaction" && !ev.data.error && !ev.data.cancelled) {
         const s0 = ev.data.output ? { summary: ev.data.output } : {};
         const b0 = tokensIn > 0 ? { tokensBefore: tokensIn } : {};
@@ -158,13 +167,19 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   const c0 = await spec.credentials();
   const key = c0.apiKey ?? c0.accessToken;
   const { id, effort: ef, contextWindow: cw, maxOutputTokens: mo } = spec.model;
-  const model: Fx.FxModelOptions = ef && ef !== "off" ? { id, effort: ef } : { id };
+  const activeEf = ef && ef !== "off" && ef !== "default";
+  const model: Fx.FxModelOptions = activeEf ? { id, effort: ef } : { id };
   const cpB = opts.checkpointAfterBytes;
   const cp = cpB !== undefined ? { checkpointAfterBytes: cpB } : {};
   const p = spec.persistence;
   const store: Fx.FxEngineStorage = p ? { persistence: p, ...cp } : {};
   const s1 = { ...store, sessionId: spec.sessionId, instructions: spec.instructions, tools };
-  const hooks = { onEvent: createHookHandler(st, countTokens) };
+  const prov: HookProv = {
+    providerId: spec.provider.id,
+    modelId: id,
+    ...(ef ? { effort: ef } : {}),
+  };
+  const hooks = { onEvent: createHookHandler(st, countTokens, prov) };
   const shared = { ...s1, fetch: guardedFetch, hooks, model };
   const subCreds = async (): Promise<Creds> => {
     const c = await spec.credentials();
@@ -177,15 +192,15 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
   const onC = spec.onCredentials;
   const onCreds = onC ? { onCredentials: async (n: Creds) => onC({ ...n }) } : {};
   const sub = { credentials: subCreds, ...onCreds };
-  const customEf = ef && ef !== "off" && ef !== "default";
-  const extraEf = customEf ? { [ef]: { reasoning_effort: ef } } : {};
+  const extraEf = activeEf ? { [ef]: { reasoning_effort: ef } } : {};
   const meta: Fx.FxCustomProviderModel = { reasoningEfforts: { ...EFFORTS, ...extraEf } };
   if (cw && cw > 0) meta.contextWindow = cw;
   if (mo && mo > 0 && (!cw || mo < cw)) meta.maxOutputTokens = mo;
   const keyOf = (c: typeof c0) => c.apiKey ?? c.accessToken ?? key ?? "";
   const apiCreds = () => spec.credentials().then((c) => ({ apiKey: keyOf(c) }));
   const keyCreds = key ? { credentials: apiCreds } : {};
-  const gwUrl = spec.provider.baseUrl ? { gatewayChatUrl: spec.provider.baseUrl } : {};
+  const resolvedGwUrl = resolveGatewayChatUrl(spec.provider.baseUrl);
+  const gwUrl = resolvedGwUrl ? { gatewayChatUrl: resolvedGwUrl } : {};
   const customProv = { name: pName, baseUrl, models: { [id]: meta } };
   const engineOpts: Fx.FxEngineOptions = isGw
     ? { ...shared, provider: "gateway", apiKey: key ?? "", ...gwUrl }

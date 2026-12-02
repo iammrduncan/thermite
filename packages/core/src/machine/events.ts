@@ -40,7 +40,9 @@ type NeedRes = { type: "need.resolved"; needId: string; runId?: string };
 type NeedRes2 = { resolution: T.NeedResolution; note?: string; actor: ActorRef };
 type Adv = { role: T.AdvisorRole; targetId?: string; finding?: T.AuditFinding };
 type Plan = { epoch: number; valid: boolean; assignments?: readonly T.LaneTask[]; error?: string };
-type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: string };
+type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: string } & {
+  model?: T.AttemptModelProvenance;
+};
 type ResRound = { hypothesisId: string } & Omit<T.ResearchRoundEntry, "recordedAt">;
 type Devs = readonly T.DeviceInfo[];
 type Tels = readonly T.DeviceTelemetry[];
@@ -48,7 +50,10 @@ type Tels = readonly T.DeviceTelemetry[];
 export type DomainEvent =
   | REv<"run.created", { campaignId: string; mode: T.RunMode; config: T.RunConfig }>
   | REv<"run.status_changed", { status: T.RunStatus; reason: string; actor: ActorRef }>
-  | REv<"run.config_updated", { patch: Partial<T.RunConfig>; actor: ActorRef }>
+  | REv<
+      "run.config_updated",
+      { patch: T.RunConfigPatch; applyMode?: T.ModelApplyMode; actor: ActorRef }
+    >
   | MEv<"machine.enrolled", { devices: Devs; wallPlugin: string; wallVersion: string }>
   | MEv<"machine.heartbeat", { devices: Tels; activeJobs: readonly string[] }>
   | MEv<"machine.wall_checked", { passed: boolean; proofDigest: string; detail?: string }>

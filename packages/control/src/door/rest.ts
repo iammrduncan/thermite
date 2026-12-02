@@ -1,6 +1,4 @@
-import dns from "node:dns/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import net from "node:net";
 import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import { assertSubjectToken } from "@thermite/core/bus";
@@ -11,7 +9,14 @@ import { z } from "zod";
 import * as A from "../auth/index.ts";
 import type { ControlBus, SubscriptionHandle } from "../bus/index.ts";
 import { MATMUL_CPU_SAMPLE_YAML } from "../campaigns/index.ts";
+import type { ProviderModelCache } from "../providers/cache.ts";
 import * as Prov from "../providers/index.ts";
+import {
+  assertSafeProviderUrl,
+  defaultResolveProviderHost,
+  type ResolveProviderHost,
+  verifySafeProviderHost,
+} from "../providers/ssrf.ts";
 import type { ControlRecord } from "../record/index.ts";
 import * as LH from "./local-host.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
@@ -26,11 +31,6 @@ const MCP_ERR: Record<string, number> = {
 };
 const SPA_STATIC = new Set(
   "/onboarding /home /compute /knowledge /campaigns /explorer /setup /profile".split(" "),
-);
-const META_HOSTS = new Set(
-  "0.0.0.0 :: fd00:ec2::254 metadata.google.internal metadata.goog metadata instance-data instance-data.ec2.internal".split(
-    " ",
-  ),
 );
 const CONNECT_PROVIDER_SCHEMA = z.object({
   id: z.string().optional(),
@@ -125,7 +125,7 @@ export type TestProviderResult = Readonly<{
   models?: readonly Prov.ProviderModelInfo[];
   error?: S;
 }>;
-export type ResolveProviderHost = (hostname: S) => Promise<readonly S[]>;
+export type { ResolveProviderHost };
 export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
 type O1 = {
   door: Api.DoorExecutor;
@@ -147,6 +147,7 @@ type O2 = {
   controlRequestsDir?: S;
   machineTransports?: ReadonlyMap<S, S>;
   providerStore?: Prov.ProviderStore;
+  providerModelCache?: ProviderModelCache;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
@@ -158,64 +159,11 @@ const optStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : u
 const asObj = (v: unknown): Obj =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {};
 const isSpaRoute = (p: S) => SPA_STATIC.has(p) || /^\/(?:runs|plugins)\/[^/]+$/.test(p);
-const normHost = (h: S) =>
-  h
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
-const blockedV4 = (a: number, b: number, c: number, d: number) =>
-  a === 0 || (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
-const defaultResolveHost: ResolveProviderHost = async (h) =>
-  (await dns.lookup(h, { all: true, verbatim: true })).map((r) => r.address);
-
-function isBlockedProviderIp(rawIp: S): boolean {
-  const ip = normHost(rawIp).split("%")[0] ?? "";
-  if (net.isIPv4(ip)) {
-    const [a = 0, b = 0, c = 0, d = 0] = ip.split(".").map(Number);
-    return blockedV4(a, b, c, d);
-  }
-  if (!net.isIPv6(ip)) return false;
-  const s = ip.replace(/:(\d+\.\d+\.\d+\.\d+)$/, (_, v: S) => {
-    const [a = 0, b = 0, c = 0, d = 0] = v.split(".").map(Number);
-    return `:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
-  });
-  const [l = "", r] = s.split("::");
-  const [la, ra] = [l ? l.split(":") : [], r ? r.split(":") : []];
-  const pad = r !== undefined ? Array<S>(Math.max(0, 8 - la.length - ra.length)).fill("0") : [];
-  const gs = [...la, ...pad, ...ra].map((x) => Number.parseInt(x, 16));
-  if (gs.length !== 8 || gs.some((n) => !Number.isFinite(n))) return true;
-  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = gs;
-  const z4 = !g0 && !g1 && !g2 && !g3;
-  if (z4 && !g4 && !g5 && !g6 && !g7) return true;
-  if (z4 && !g4 && !g5 && !g6 && g7 === 1) return false;
-  const nat64 = g0 === 0x64 && g1 === 0xff9b && !g2 && !g3 && !g4 && !g5;
-  if ((z4 && ((!g4 && (g5 === 0xffff || !g5)) || (g4 === 0xffff && !g5))) || nat64)
-    return blockedV4(g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff);
-  if (g0 === 0x2002 && blockedV4(g1 >> 8, g1 & 0xff, g2 >> 8, g2 & 0xff)) return true;
-  if ((g0 & 0xffc0) === 0xfe80) return true;
-  return g0 === 0xfd00 && g1 === 0x0ec2 && !g2 && !g3 && !g4 && !g5 && !g6 && g7 === 0x0254;
-}
-
-function assertSafeProviderUrl(rawUrl: S, allowHttpLan: boolean): S {
-  const t = rawUrl.trim();
-  const u = t ? URL.parse(t) : null;
-  if (!u || (u.protocol !== "https:" && u.protocol !== "http:"))
-    throw new ThermiteError("VALIDATION_ERROR", `Invalid provider baseUrl "${t}".`);
-  const host = normHost(u.hostname);
-  if (
-    META_HOSTS.has(host) ||
-    host.endsWith(".metadata.google.internal") ||
-    isBlockedProviderIp(host)
-  )
-    throw new ThermiteError("VALIDATION_ERROR", `Blocked metadata/reserved host "${host}".`);
-  return Prov.normalizeProviderBaseUrl(t, { allowHttpLan });
-}
 
 async function defaultTestProvider(
   input: TestProviderInput,
   store?: Prov.ProviderStore,
-  resolveHost: ResolveProviderHost = defaultResolveHost,
+  resolveHost: ResolveProviderHost = defaultResolveProviderHost,
 ): Promise<TestProviderResult> {
   const saved = input.providerId && store ? await store.getProvider(input.providerId) : null;
   if (input.providerId && store && !saved)
@@ -257,32 +205,12 @@ async function defaultTestProvider(
   }
   if (authKind === "api_key" && !apiKey && !accessToken)
     return { ok: false, latencyMs: 0, error: "API key is required to test this provider." };
-  const host = normHost(new URL(baseUrl).hostname);
-  if (!net.isIP(host)) {
-    let addrs: readonly S[];
-    try {
-      addrs = await resolveHost(host);
-    } catch (err) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        error: err instanceof Error ? err.message : "DNS lookup failed.",
-      };
-    }
-    if (!addrs.length)
-      return { ok: false, latencyMs: 0, error: `DNS lookup returned no addresses for "${host}".` };
-    for (const ip of addrs) {
-      if (isBlockedProviderIp(ip))
-        throw new ThermiteError(
-          "VALIDATION_ERROR",
-          `Blocked metadata/reserved IP "${ip}" for host "${host}".`,
-        );
-    }
-  }
+  const dnsCheck = await verifySafeProviderHost(baseUrl, resolveHost);
+  if (!dnsCheck.ok) return { ok: false, latencyMs: 0, error: dnsCheck.error };
   const headers = usingStored ? saved?.headers : undefined;
   const probe = await Prov.testProviderConnection(
     { kind: entry.id, authKind, apiShape, baseUrl, headers, apiKey, accessToken, accountId },
-    { timeoutMs: 3_000, fetch: (u, init) => fetch(u, { ...init, redirect: "manual" }) },
+    { timeoutMs: 3_000, resolveHost },
   );
   return probe.ok
     ? { ok: true, latencyMs: probe.latencyMs, models: probe.models }
@@ -406,7 +334,8 @@ function coerceQuery(def: Api.ActionDef, sp: URLSearchParams): Obj {
     const [vals, t] = [sp.getAll(k), props[k]?.type];
     const raw = vals[vals.length - 1] ?? "";
     if (t === "array") out[k] = vals;
-    else if (t === "boolean") out[k] = raw === "true" ? true : raw === "false" ? false : raw;
+    else if (t === "boolean")
+      out[k] = raw === "true" || raw === "1" ? true : raw === "false" || raw === "0" ? false : raw;
     else if ((t === "integer" || t === "number") && /^-?\d+(\.\d+)?$/.test(raw)) out[k] = +raw;
     else out[k] = raw;
   }
@@ -428,9 +357,21 @@ export function createRestHandler(opts: RestHandlerOptions) {
   const sec = (r: IncomingMessage) => r.headers["x-forwarded-proto"] === "https";
   const ca = opts.busCaPem ? { busCaPem: opts.busCaPem } : {};
   const health = { ok: true, version: THERMITE_VERSION, natsUrl, wsFallbackUrl, ...ca };
-  const providerSignIn = opts.providerStore
+  const signInStore =
+    opts.providerStore && opts.providerModelCache
+      ? {
+          ...opts.providerStore,
+          connectProvider: async (input: Prov.ConnectProviderInput) => {
+            const p = await opts.providerStore?.connectProvider(input);
+            if (!p) throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+            opts.providerModelCache?.invalidate(p.id);
+            return p;
+          },
+        }
+      : opts.providerStore;
+  const providerSignIn = signInStore
     ? Prov.createProviderSignInManager({
-        providerStore: opts.providerStore,
+        providerStore: signInStore,
         fetch: opts.oauthFetch,
         now,
       })
@@ -612,12 +553,6 @@ export function createRestHandler(opts: RestHandlerOptions) {
         });
         return send(200, { providers });
       }
-      if (key === "GET /v1/providers") {
-        await requirePolicy(req, "settings:read");
-        return send(200, {
-          providers: opts.providerStore ? await opts.providerStore.listProviders() : [],
-        });
-      }
       if (key === "POST /v1/providers") {
         await requirePolicy(req, "settings:write");
         if (!opts.providerStore)
@@ -649,6 +584,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
           ...b,
           ...(mergedConfig ? { config: mergedConfig } : {}),
         });
+        opts.providerModelCache?.invalidate(provider.id);
         return send(200, { provider });
       }
       if (key === "POST /v1/providers/signin/start") {
@@ -735,6 +671,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
         const providerId = delProv.providerId ?? "";
         await opts.providerStore.removeProvider(providerId);
+        opts.providerModelCache?.invalidate(providerId);
         return send(200, { providerId, removed: true });
       }
       if (key === "GET /v1/samples/matmul-cpu") {

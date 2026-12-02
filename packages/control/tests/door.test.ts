@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -961,5 +963,436 @@ test("machines wall diagnostics, lastHeartbeatAt, POST /v1/machines/:machineId/r
     await ctl.close();
     await bus.close();
     await sql.end();
+  }
+});
+
+test("Gate 6 M1: providers.{list,models,update}, model selection/switching, cache invalidation, MCP/REST parity & agent wall", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-door-models-"));
+  const sql = await createTestPgSql();
+  let probeHits = 0;
+  let failProbe = false;
+  const mockLlm = createServer((req, res) => {
+    probeHits += 1;
+    if (failProbe) {
+      res.writeHead(502, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: `upstream bad auth ${req.headers.authorization ?? ""}` }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          {
+            id: "gpt-5",
+            display_name: "GPT-5",
+            context_window: 128000,
+            supported_reasoning_levels: ["low", "medium", "high", "turbo_invalid"],
+          },
+          { id: "text-embedding-3-large", type: "embedding" },
+        ],
+      }),
+    );
+  });
+  await new Promise<void>((r) => mockLlm.listen(0, "127.0.0.1", () => r()));
+  const mockPort = (mockLlm.address() as AddressInfo).port;
+  const configUpdates: Array<{ runId: string; applyMode?: string }> = [];
+  const ctl = await createControlServer({
+    sql,
+    port: 0,
+    secretKeyPath: join(dir, "secret.key"),
+    noAuthLoopback: false,
+    onRunConfigUpdated: (runId, applyMode) => configUpdates.push({ runId, applyMode }),
+  });
+
+  try {
+    const boot = await postJson(`${ctl.url}/v1/auth/bootstrap`, {
+      username: "owner",
+      password: "super-strong-password",
+    });
+    const cookie = (boot.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const ownerClient = createThermiteClient({ baseUrl: ctl.url, headers: { cookie } });
+
+    const delTok = await ownerClient.call("tokens.create", {
+      label: "delegate",
+      principalKind: "delegated_agent",
+      profile: "autonomous_delegate",
+    });
+    const delClient = createThermiteClient({ baseUrl: ctl.url, token: delTok.token });
+
+    // Connect two providers via SPECIAL POST /v1/providers (one enabled, one disabled)
+    const secretVal = "test-provider-credential-9999";
+    const oaRes = await postJson(
+      `${ctl.url}/v1/providers`,
+      {
+        id: "prv_oa",
+        kind: "openai",
+        name: "OpenAI Lab",
+        baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+        apiKey: secretVal,
+      },
+      { cookie },
+    );
+    assert.equal(oaRes.status, 200);
+    const antRes = await postJson(
+      `${ctl.url}/v1/providers`,
+      {
+        id: "prv_ant",
+        kind: "anthropic",
+        name: "Anthropic Lab",
+        baseUrl: `http://127.0.0.1:${mockPort}`,
+        apiKey: "ant-secret-key-8888",
+        enabled: false,
+      },
+      { cookie },
+    );
+    assert.equal(antRes.status, 200);
+
+    const mcp = (tok: string, method: string, params?: unknown, extra?: Record<string, string>) =>
+      postJson(
+        `${ctl.url}/mcp`,
+        { jsonrpc: "2.0", id: 1, method, params },
+        { authorization: `Bearer ${tok}`, ...extra },
+      );
+
+    // 1. autonomous_delegate: providers.list -> providers.models (live, cache, ?refresh=1, stale fallback) -> providers.update
+    const listed = await delClient.call("providers.list", {});
+    assert.equal(listed.providers.length, 2);
+    assert.equal(listed.providers[0]?.id, "prv_oa");
+    assert.equal(listed.providers[0]?.isDefault, true);
+    assert.equal(JSON.stringify(listed).includes(secretVal), false);
+
+    const mLive = await delClient.call("providers.models", { providerId: "prv_oa" });
+    assert.equal(mLive.source, "live");
+    assert.equal(probeHits, 1);
+    assert.deepEqual(mLive.models, [
+      {
+        id: "gpt-5",
+        name: "GPT-5",
+        contextWindow: 128000,
+        supportsReasoning: true,
+        supportedEfforts: ["low", "medium", "high"],
+      },
+    ]);
+    assert.equal(JSON.stringify(mLive).includes(secretVal), false);
+
+    const mCached = await delClient.call("providers.models", { providerId: "prv_oa" });
+    assert.equal(mCached.source, "cache");
+    assert.equal(probeHits, 1);
+
+    // Query ?refresh=1 coerces to boolean true and bypasses cache
+    const refHttp = await fetch(`${ctl.url}/v1/providers/prv_oa/models?refresh=1`, {
+      headers: { authorization: `Bearer ${delTok.token}` },
+    });
+    assert.equal(refHttp.status, 200);
+    assert.equal(((await refHttp.json()) as { source: string }).source, "live");
+    assert.equal(probeHits, 2);
+
+    // Upstream failure falls back to stale cache with redacted warning (zero secret leakage)
+    failProbe = true;
+    const mStale = await delClient.call("providers.models", {
+      providerId: "prv_oa",
+      refresh: true,
+    });
+    assert.equal(mStale.source, "stale");
+    assert.equal(mStale.stale, true);
+    assert.ok(mStale.warning);
+    assert.equal(JSON.stringify(mStale).includes(secretVal), false);
+    failProbe = false;
+
+    // providers.update updates defaults & invalidates cache; rejects baseUrl & secrets with 400
+    const upd = await delClient.call("providers.update", {
+      providerId: "prv_oa",
+      defaultModel: "gpt-5",
+      defaultEffort: "high",
+      setAsWorkspaceDefault: true,
+    });
+    assert.equal(upd.provider.defaultModel, "gpt-5");
+    assert.equal(upd.provider.defaultEffort, "high");
+    assert.equal(upd.provider.isDefault, true);
+    assert.equal(JSON.stringify(upd).includes(secretVal), false);
+
+    const hitsBeforeReload = probeHits;
+    assert.equal(
+      (await delClient.call("providers.models", { providerId: "prv_oa" })).source,
+      "live",
+    );
+    assert.equal(probeHits, hitsBeforeReload + 1);
+
+    for (const badPatch of [
+      { baseUrl: "https://evil.example/v1" },
+      { apiKey: "sk-evil" },
+      { accessToken: "tok-evil" },
+      { headers: { Authorization: "Bearer x" } },
+      { unknownField: true },
+    ]) {
+      const r = await fetch(`${ctl.url}/v1/providers/prv_oa`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${delTok.token}`,
+        },
+        body: JSON.stringify(badPatch),
+      });
+      assert.equal(
+        r.status,
+        400,
+        `Expected 400 for PATCH /v1/providers/prv_oa ${JSON.stringify(badPatch)}`,
+      );
+    }
+
+    // POST /v1/providers re-connect invalidates cache too
+    const hitsBeforeReconnect = probeHits;
+    await postJson(
+      `${ctl.url}/v1/providers`,
+      {
+        id: "prv_oa",
+        kind: "openai",
+        name: "OpenAI Lab",
+        baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+        apiKey: secretVal,
+        config: { defaultModel: "gpt-5", defaultEffort: "high" },
+      },
+      { cookie },
+    );
+    assert.equal(
+      (await delClient.call("providers.models", { providerId: "prv_oa" })).source,
+      "live",
+    );
+    assert.equal(probeHits, hitsBeforeReconnect + 1);
+
+    // 2. campaigns.dry_run modelCheck (workspace default, portable YAML match, prv_* warning)
+    const dryDef = await delClient.call("campaigns.dry_run", {
+      yaml: "name: dry-def\nmode: hill_climb\nrun: ./bench\n",
+    });
+    assert.equal(dryDef.modelCheck?.ok, true);
+    assert.equal(dryDef.modelCheck?.source, "workspace_default");
+    assert.equal(dryDef.modelCheck?.providerId, "prv_oa");
+    assert.equal(dryDef.modelCheck?.modelId, "gpt-5");
+    assert.equal(dryDef.modelCheck?.effort, "high");
+
+    const dryPrv = await delClient.call("campaigns.dry_run", {
+      yaml: "name: dry-prv\nmode: hill_climb\nrun: ./bench\nmodel:\n  provider_kind: prv_oa\n  model: gpt-5\n",
+    });
+    assert.ok(dryPrv.warnings.some((w) => w.includes("prv_oa")));
+
+    // 3. runs.start snapshots models.default; rejects unknown/disabled providerId; runs.list/get & attempts.list expose models/activeModel/model
+    const cmp = await delClient.call("campaigns.create", {
+      name: "model-cmp",
+      yaml: "name: model-cmp\nmode: hill_climb\nrun: ./bench\n",
+    });
+    await assert.rejects(
+      () =>
+        delClient.call("runs.start", {
+          campaignId: cmp.campaignId,
+          models: { default: { providerId: "prv_missing" } },
+        }),
+      (e) => isThermiteError(e) && e.code === "NOT_FOUND",
+    );
+    await assert.rejects(
+      () =>
+        delClient.call("runs.start", {
+          campaignId: cmp.campaignId,
+          models: { default: { providerId: "prv_ant" } },
+        }),
+      (e) => isThermiteError(e) && e.code === "VALIDATION_ERROR",
+    );
+
+    const run1 = await delClient.call("runs.start", { campaignId: cmp.campaignId });
+    const run2 = await delClient.call("runs.start", { campaignId: cmp.campaignId });
+    const g1 = await delClient.call("runs.get", { runId: run1.runId });
+    assert.deepEqual(g1.models, {
+      default: { providerId: "prv_oa", providerKind: "openai", modelId: "gpt-5", effort: "high" },
+    });
+    assert.equal(g1.activeModel?.modelId, "gpt-5");
+    assert.equal(g1.activeModel?.providerName, "OpenAI Lab");
+
+    // Stamp attempt provenance and verify attempts.list & activeModel reflect it
+    await ctl.record.dispatch({
+      type: "attempt.submitted",
+      runId: run1.runId,
+      laneId: "lane-1",
+      attemptId: "att-m1",
+      commitRef: "def456",
+      summary: "tuned kernel",
+      model: {
+        providerId: "prv_oa",
+        providerKind: "openai",
+        providerName: "OpenAI Lab",
+        modelId: "gpt-5",
+        effort: "high",
+        harness: "libfx",
+      },
+    });
+    const atts = await delClient.call("attempts.list", { runId: run1.runId });
+    assert.equal(atts.attempts[0]?.model?.modelId, "gpt-5");
+    assert.equal(atts.attempts[0]?.model?.effort, "high");
+
+    // 4. runs.update_config with applyMode triggers onRunConfigUpdated; rejects disabled providerId
+    await assert.rejects(
+      () =>
+        delClient.call("runs.update_config", {
+          runId: run1.runId,
+          patch: { models: { default: { providerId: "prv_ant" } } },
+        }),
+      (e) => isThermiteError(e) && e.code === "VALIDATION_ERROR",
+    );
+    const patched = await delClient.call("runs.update_config", {
+      runId: run1.runId,
+      patch: { models: { default: { modelId: "gpt-5-mini", effort: "low" } } },
+      applyMode: "apply_now",
+    });
+    assert.deepEqual(configUpdates.at(-1), { runId: run1.runId, applyMode: "apply_now" });
+    assert.equal(
+      (patched.config.models as { default?: { modelId?: string } })?.default?.modelId,
+      "gpt-5-mini",
+    );
+    const listedRuns = await delClient.call("runs.list", { campaignId: cmp.campaignId });
+    const r1Summary = listedRuns.runs.find((r) => r.runId === run1.runId);
+    assert.equal(r1Summary?.models?.default?.modelId, "gpt-5-mini");
+    assert.equal(r1Summary?.activeModel?.modelId, "gpt-5"); // still reflects last submitted attempt!
+
+    // 5. MCP parity end-to-end for autonomous_delegate (list -> models -> start -> update_config) with zero secret exposure
+    const mcpTools = await mcp(delTok.token, "tools/list");
+    const toolNames = new Set(
+      ((mcpTools.body.result as { tools: Array<{ name: string }> }).tools ?? []).map((t) => t.name),
+    );
+    for (const expected of [
+      "providers_list",
+      "providers_models",
+      "providers_update",
+      "runs_update_config",
+    ]) {
+      assert.ok(toolNames.has(expected), `autonomous_delegate missing MCP tool ${expected}`);
+    }
+    const mcpList = await mcp(delTok.token, "tools/call", {
+      name: "providers_list",
+      arguments: {},
+    });
+    assert.ok(mcpList.body.result);
+    assert.equal(JSON.stringify(mcpList.body).includes(secretVal), false);
+    const mcpModels = await mcp(delTok.token, "tools/call", {
+      name: "providers_models",
+      arguments: { providerId: "prv_oa" },
+    });
+    assert.ok(mcpModels.body.result);
+    assert.equal(JSON.stringify(mcpModels.body).includes(secretVal), false);
+    const mcpStart = await mcp(delTok.token, "tools/call", {
+      name: "runs_start",
+      arguments: {
+        campaignId: cmp.campaignId,
+        models: { default: { providerId: "prv_oa", modelId: "gpt-5", effort: "medium" } },
+      },
+    });
+    const mcpRunId = (
+      JSON.parse(
+        (mcpStart.body.result as { content: Array<{ text: string }> }).content[0]?.text ?? "{}",
+      ) as { runId: string }
+    ).runId;
+    assert.ok(mcpRunId);
+    const mcpSwitch = await mcp(delTok.token, "tools/call", {
+      name: "runs_update_config",
+      arguments: {
+        runId: mcpRunId,
+        patch: { models: { default: { modelId: "gpt-5", effort: "xhigh" } } },
+        applyMode: "next_attempt",
+      },
+    });
+    assert.ok(mcpSwitch.body.result);
+    const mcpBadUpd = await mcp(delTok.token, "tools/call", {
+      name: "providers_update",
+      arguments: { providerId: "prv_oa", baseUrl: "https://evil.example/v1" },
+    });
+    assert.equal((mcpBadUpd.body.error as { code: number }).code, -32602);
+
+    // 6. Run-scoped grant { runIds: [run1] } with runs:write: allowed on run1, 403 on run2, 403 on providers.update
+    const scopedTok = await ownerClient.call("tokens.create", {
+      label: "scoped-run1",
+      principalKind: "operator_token",
+      capabilities: ["runs:write", "runs:read"],
+      scope: { runIds: [run1.runId] },
+    });
+    const scopedClient = createThermiteClient({ baseUrl: ctl.url, token: scopedTok.token });
+    await scopedClient.call("runs.update_config", {
+      runId: run1.runId,
+      patch: { models: { default: { modelId: "gpt-5", effort: "medium" } } },
+    });
+    await assert.rejects(
+      () =>
+        scopedClient.call("runs.update_config", {
+          runId: run2.runId,
+          patch: { models: { default: { modelId: "gpt-5" } } },
+        }),
+      (e) => isThermiteError(e) && e.code === "FORBIDDEN" && e.status === 403,
+    );
+    await assert.rejects(
+      () => scopedClient.call("providers.update", { providerId: "prv_oa", defaultModel: "gpt-5" }),
+      (e) => isThermiteError(e) && e.code === "FORBIDDEN" && e.status === 403,
+    );
+
+    // 7. Agent wall: run_worker & run_advisor receive 403 FORBIDDEN on all provider & config actions (REST & MCP)
+    for (const role of ["run_worker", "run_advisor"]) {
+      const hdrs = {
+        authorization: `Bearer ${delTok.token}`,
+        "x-thermite-internal-role": role,
+        "content-type": "application/json",
+      };
+      assert.equal((await fetch(`${ctl.url}/v1/providers`, { headers: hdrs })).status, 403);
+      assert.equal(
+        (await fetch(`${ctl.url}/v1/providers/prv_oa/models`, { headers: hdrs })).status,
+        403,
+      );
+      assert.equal(
+        (
+          await fetch(`${ctl.url}/v1/providers/prv_oa`, {
+            method: "PATCH",
+            headers: hdrs,
+            body: JSON.stringify({ defaultModel: "gpt-5" }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await fetch(`${ctl.url}/v1/runs/${run1.runId}/config`, {
+            method: "PATCH",
+            headers: hdrs,
+            body: JSON.stringify({ patch: { models: { default: { modelId: "gpt-5" } } } }),
+          })
+        ).status,
+        403,
+      );
+      for (const tool of [
+        "providers_list",
+        "providers_models",
+        "providers_update",
+        "runs_update_config",
+      ]) {
+        const mr = await mcp(
+          delTok.token,
+          "tools/call",
+          { name: tool, arguments: {} },
+          {
+            "x-thermite-internal-role": role,
+          },
+        );
+        assert.equal(mr.status, 403);
+      }
+    }
+
+    // 8. DELETE /v1/providers/:id removes provider and invalidates cache
+    const delProv = await fetch(`${ctl.url}/v1/providers/prv_oa`, {
+      method: "DELETE",
+      headers: { cookie },
+    });
+    assert.equal(delProv.status, 200);
+    await assert.rejects(
+      () => delClient.call("providers.models", { providerId: "prv_oa" }),
+      (e) => isThermiteError(e) && e.code === "NOT_FOUND",
+    );
+  } finally {
+    await ctl.close();
+    await new Promise<void>((r) => mockLlm.close(() => r()));
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
   }
 });

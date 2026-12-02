@@ -2,8 +2,14 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { ModelSpecSchema, RunModelConfigSchema } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
-import type { RunConfig, RunMode } from "@thermite/core/machine";
+import {
+  type ModelSpec,
+  patchRunModelConfig,
+  type RunConfig,
+  type RunMode,
+} from "@thermite/core/machine";
 import { z } from "zod";
 
 type R<T> = Readonly<T>;
@@ -245,6 +251,25 @@ const M4 = { run: opt, check: opt, cases: z.record(ne, CaseS).optional() };
 const M5 = { score: ScoreS.default(DEF_SC), goals: arr(GoalS).optional() };
 const M6 = { reviewPanel: b.optional(), topic: opt, questions: arr(ne).optional() };
 const M7 = { seeds: arr(SeedS).optional(), maxRounds: pi };
+const M8 = { model: ModelSpecSchema.optional(), models: RunModelConfigSchema.optional() };
+const M_AL =
+  "providerKind:provider_kind providerId:provider_id modelId:model_id modelId:model".split(" ");
+const M_DROP = new Set("provider_kind provider_id model_id model".split(" "));
+const normSpec = (v: unknown): unknown =>
+  typeof v === "string"
+    ? { modelId: v.trim() }
+    : isObj(v)
+      ? Object.fromEntries(Object.entries(al(v, ...M_AL)).filter(([k]) => !M_DROP.has(k)))
+      : v;
+const normModels = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const o1: Obj = { ...v };
+  for (const k of ["default", "fallback"]) if (o1[k] !== undefined) o1[k] = normSpec(o1[k]);
+  for (const k of ["roles", "lanes"])
+    if (isObj(o1[k]))
+      o1[k] = Object.fromEntries(Object.entries(o1[k]).map(([mk, mv]) => [mk, normSpec(mv)]));
+  return o1;
+};
 const al = (d: Obj, ...ps: S[]) => {
   const r: Obj = { ...d };
   for (const p of ps) {
@@ -268,11 +293,31 @@ const normManifest = (i: unknown) => {
       "gpuMemoryMb:gpu_memory_mb",
       "machineId:machine_id",
     );
+  if (o1.model !== undefined) o1.model = normSpec(o1.model);
+  if (o1.models !== undefined) o1.models = normModels(o1.models);
   return o1;
 };
 
-const M_ALL = o({ ...M1, ...M2, ...M3, ...M4, ...M5, ...M6, ...M7 });
-export const CampaignManifestSchema = z.preprocess(normManifest, M_ALL);
+const M_ALL = o({ ...M1, ...M2, ...M3, ...M4, ...M5, ...M6, ...M7, ...M8 });
+type RawManifest = z.output<typeof M_ALL>;
+export function validateManifestModelWarnings(m: Pick<RawManifest, "model" | "models">): S[] {
+  const out: S[] = [];
+  const chk = (loc: S, s?: ModelSpec) => {
+    const id = s?.providerId || (s?.providerKind?.startsWith("prv_") ? s.providerKind : "");
+    if (id) out.push(`Portable YAML uses machine-local "${id}" at ${loc}; use provider_kind.`);
+  };
+  chk("model", m.model);
+  chk("models.default", m.models?.default);
+  chk("models.fallback", m.models?.fallback);
+  for (const [r, s] of Object.entries(m.models?.roles ?? {})) chk(`models.roles.${r}`, s);
+  for (const [l, s] of Object.entries(m.models?.lanes ?? {})) chk(`models.lanes.${l}`, s);
+  return out;
+}
+export const CampaignManifestSchema = z.preprocess(normManifest, M_ALL).transform((m) => {
+  const mw = validateManifestModelWarnings(m);
+  return (mw.length ? { ...m, modelWarnings: mw } : m) as RawManifest &
+    R<{ modelWarnings?: readonly S[] }>;
+});
 export type CampaignCase = z.output<typeof CaseS>;
 export type CampaignManifest = z.output<typeof CampaignManifestSchema>;
 type P1 = { valid: boolean; mode: RunMode; manifest?: CampaignManifest };
@@ -317,8 +362,9 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
     ...(m.mode === "goal" && !m.goals?.length ? ['Goal campaign needs non-empty "goals".'] : []),
     ...(m.mode === "research" && !m.topic ? ['Research campaign should define "topic".'] : []),
   ];
+  const mw = m.modelWarnings ? [...m.modelWarnings] : [];
   const bad = Boolean(opts?.strict && miss.length);
-  const [errors, warnings] = bad ? [miss, []] : [[], miss];
+  const [errors, warnings] = bad ? [miss, mw] : [[], [...miss, ...mw]];
   return { valid: !bad, mode: m.mode, manifest: m, errors, warnings };
 }
 export function computeHostProportionalLimits(i: HostProportionalLimitsInput = {}) {
@@ -406,6 +452,11 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
   const bc = Object.keys(rc).length ? { caps: rc } : {};
   const baseRes = cleanResources(m.resources);
   const br = baseRes ? { resources: baseRes } : {};
+  const baseModels =
+    m.model || m.models
+      ? patchRunModelConfig(m.model ? { default: m.model } : undefined, m.models ?? {})
+      : undefined;
+  const bm = baseModels ? { models: baseModels } : {};
   const base: RunConfig = {
     mode: m.mode,
     live: m.live,
@@ -413,19 +464,22 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
     ...to,
     ...bc,
     ...br,
+    ...bm,
   };
   if (!ov) return base;
   const pairs = Object.entries(ov).filter(([, v]) => v !== undefined);
   const cl = Object.fromEntries(pairs) as Partial<RunConfig>;
-  const { resources: clResRaw, ...clRest } = cl;
+  const { resources: clResRaw, models: clModels, ...clRest } = cl;
   const caps = cl.caps || base.caps ? { caps: { ...base.caps, ...cl.caps } } : {};
   const ovRes = cleanResources(clResRaw);
   const mergedRes = baseRes || ovRes ? { ...baseRes, ...ovRes } : undefined;
+  const mergedModels = clModels ? patchRunModelConfig(baseModels, clModels) : baseModels;
   return {
     ...base,
     ...clRest,
     gitPolicy: cl.gitPolicy ?? base.gitPolicy,
     ...caps,
     ...(mergedRes ? { resources: mergedRes } : {}),
+    ...(mergedModels ? { models: mergedModels } : {}),
   };
 }

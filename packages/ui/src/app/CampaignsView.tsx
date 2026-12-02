@@ -4,6 +4,7 @@ import type { ThermiteClient } from "@thermite/core/client";
 import { CheckIcon, CopyIcon, PlayIcon } from "lucide-react";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
+import * as MP from "./ModelPicker.tsx";
 import {
   clampResourceAllocation,
   defaultResourceAllocation,
@@ -314,7 +315,29 @@ function parseYamlToStructured(
   return next;
 }
 
-function buildStructuredYaml(d: StructuredDraft, allocation: Api.ResourceAllocation): string {
+function isDefaultModel(
+  m: Api.RunModelConfig,
+  ps: readonly Api.ProviderRecord[],
+  cat?: readonly Api.ProviderCatalogItem[],
+) {
+  const [def, d] = [MP.defaultProviderFor(ps), m.default];
+  if (!def || !d?.modelId) return true;
+  const split = Boolean(m.fallback?.modelId || MP.countRoleOverrides(m) > 0);
+  return (
+    (!d.providerId || d.providerId === def.id) &&
+    d.modelId === MP.defaultModelFor(def, cat) &&
+    MP.formatEffort(d.effort) === MP.formatEffort(def.defaultEffort) &&
+    !split
+  );
+}
+
+function buildStructuredYaml(
+  d: StructuredDraft,
+  allocation: Api.ResourceAllocation,
+  models: Api.RunModelConfig = {},
+  ps: readonly Api.ProviderRecord[] = [],
+  cat?: readonly Api.ProviderCatalogItem[],
+): string {
   const lines: string[] = [];
   lines.push(`name: ${yamlScalar(d.name.trim() || "my-campaign")}`);
   lines.push(`mode: ${d.mode}`);
@@ -375,6 +398,23 @@ function buildStructuredYaml(d: StructuredDraft, allocation: Api.ResourceAllocat
     .filter(Boolean);
   if (paths.length > 0 && !(paths.length === 1 && paths[0] === "**")) {
     lines.push(`editable_paths: [${paths.map((p) => yamlScalar(p, true)).join(", ")}]`);
+  }
+
+  if (!isDefaultModel(models, ps, cat)) {
+    const flow = (s: Api.ModelSpec) => {
+      const k = s.providerKind || ps.find((p) => p.id === s.providerId)?.kind;
+      const ef = MP.formatEffort(s.effort);
+      return `{ ${[k && `provider_kind: ${yamlScalar(k, true)}`, s.modelId && `model: ${yamlScalar(s.modelId, true)}`, ef && `effort: ${yamlScalar(ef, true)}`].filter(Boolean).join(", ")} }`;
+    };
+    const rEnts = Object.entries(models.roles ?? {}).filter(([, v]) => v?.modelId);
+    if (!rEnts.length && !models.fallback?.modelId && models.default?.modelId)
+      lines.push(`model: ${flow(models.default)}`);
+    else {
+      lines.push("models:");
+      if (models.default?.modelId) lines.push(`  default: ${flow(models.default)}`);
+      if (models.fallback?.modelId) lines.push(`  fallback: ${flow(models.fallback)}`);
+      if (rEnts.length) lines.push("  roles:", ...rEnts.map(([k, v]) => `    ${k}: ${flow(v)}`));
+    }
   }
 
   const resEntries: string[] = [];
@@ -446,7 +486,9 @@ export function CampaignsView({
   const [busy, setBusy] = useState<"sample" | "dry" | "create" | null>(null);
   const [copiedYaml, setCopiedYaml] = useState(false);
   const [allocation, setAllocation] = useState<Api.ResourceAllocation>({});
+  const [modelConfig, setModelConfig] = useState<Api.RunModelConfig>({});
   const allocTouched = useRef(false);
+  const modelTouched = useRef(false);
   const copyTimer = useRef<number | null>(null);
 
   useEffect(
@@ -458,35 +500,43 @@ export function CampaignsView({
 
   const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
   const compute = useAsync(async () => {
-    const [m, localHost] = await Promise.all([
+    const [m, localHost, p, c] = await Promise.all([
       client.call("machines.list", {}).catch(() => ({ machines: [] })),
       Api.getLocalHost().catch(() => null),
+      Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
+      Api.getProviderCatalog().catch(() => ({ providers: [] as Api.ProviderCatalogItem[] })),
     ]);
-    return { machines: m.machines, localHost };
+    return { machines: m.machines, localHost, providers: p.providers, catalog: c.providers };
   });
 
   useEffect(() => {
     if (!compute.data || runs.loading) return;
-    const machines = compute.data.machines;
-    const fallback = compute.data.localHost?.host?.devices;
-    const currentRuns = runs.data ?? [];
-    if (!allocTouched.current) {
-      setAllocation(defaultResourceAllocation(machines, fallback, { runs: currentRuns }));
-    } else {
-      setAllocation((prev) => clampResourceAllocation(prev, machines, fallback, currentRuns));
-    }
+    const { machines, localHost, providers: ps, catalog: cat } = compute.data;
+    const [fallback, currentRuns] = [localHost?.host?.devices, runs.data ?? []];
+    setAllocation((prev) =>
+      allocTouched.current
+        ? clampResourceAllocation(prev, machines, fallback, currentRuns)
+        : defaultResourceAllocation(machines, fallback, { runs: currentRuns }),
+    );
+    if (!modelTouched.current) setModelConfig(MP.defaultRunModelConfig(ps, cat));
   }, [compute.data, runs.data, runs.loading]);
 
   const onAllocationChange = (next: Api.ResourceAllocation) => {
     allocTouched.current = true;
     setAllocation(next);
   };
-
-  const patchDraft = (patch: Partial<StructuredDraft>) => {
-    setDraft((prev) => ({ ...prev, ...patch }));
+  const onModelChange = (next: Api.RunModelConfig) => {
+    modelTouched.current = true;
+    setModelConfig(next);
+    setDryRun(null);
   };
 
-  const generatedYaml = useMemo(() => buildStructuredYaml(draft, allocation), [draft, allocation]);
+  const patchDraft = (patch: Partial<StructuredDraft>) => setDraft((p) => ({ ...p, ...patch }));
+  const [providers, catalog] = [compute.data?.providers ?? [], compute.data?.catalog];
+  const generatedYaml = useMemo(
+    () => buildStructuredYaml(draft, allocation, modelConfig, providers, catalog),
+    [draft, allocation, modelConfig, providers, catalog],
+  );
   const activeYaml = rawYamlMode ? rawYaml : generatedYaml;
 
   const deviceOptions = useMemo(
@@ -528,7 +578,7 @@ export function CampaignsView({
       );
       parsed.name = parsed.name || s.name;
       setDraft(parsed);
-      setRawYaml(buildStructuredYaml(parsed, allocation));
+      setRawYaml(buildStructuredYaml(parsed, allocation, modelConfig, providers, catalog));
       setDryRun(null);
     });
 
@@ -569,10 +619,19 @@ export function CampaignsView({
               compute.data?.localHost?.host?.devices,
               { runs: runs.data ?? [] },
             );
+      const hasModels = Boolean(
+        modelConfig.default?.modelId ||
+          modelConfig.default?.providerId ||
+          modelConfig.fallback?.modelId ||
+          MP.countRoleOverrides(modelConfig),
+      );
+      if (modelConfig.default?.providerId && modelConfig.default?.modelId)
+        MP.recordRecentModel(modelConfig.default.providerId, modelConfig.default.modelId);
       const run = await client.call("runs.start", {
         campaignId: cmp.campaignId,
         live: draft.live,
         ...(Object.keys(resources).length > 0 ? { resources } : {}),
+        ...(hasModels && (!rawYamlMode || modelTouched.current) ? { models: modelConfig } : {}),
       });
       window.dispatchEvent(new CustomEvent("thermite:runs-changed"));
       onNavigate(`#/runs/${encodeURIComponent(run.runId)}`);
@@ -585,14 +644,16 @@ export function CampaignsView({
       ? { tone: "working", label: "Checking..." }
       : !dryRun
         ? { tone: "none", label: "Not run" }
-        : dryRun.valid && dryRun.warnings.length === 0
-          ? { tone: "good", label: "Verified" }
-          : dryRun.valid
-            ? {
-                tone: "needs",
-                label: `${dryRun.warnings.length} warning${dryRun.warnings.length === 1 ? "" : "s"}`,
-              }
-            : { tone: "wrong", label: "Invalid" };
+        : dryRun.valid && dryRun.modelCheck && !dryRun.modelCheck.ok
+          ? { tone: "wrong", label: "Model error" }
+          : dryRun.valid && dryRun.warnings.length === 0
+            ? { tone: "good", label: "Verified" }
+            : dryRun.valid
+              ? {
+                  tone: "needs",
+                  label: `${dryRun.warnings.length} warning${dryRun.warnings.length === 1 ? "" : "s"}`,
+                }
+              : { tone: "wrong", label: "Invalid" };
 
   return (
     <M.Workbench>
@@ -948,6 +1009,21 @@ export function CampaignsView({
                 </>
               )}
 
+              <MP.ModelPicker
+                providers={providers}
+                catalog={catalog}
+                value={modelConfig}
+                onChange={onModelChange}
+                disabled={busy !== null}
+                statusLabel={
+                  providers.some((p) => p.enabled)
+                    ? isDefaultModel(modelConfig, providers, catalog)
+                      ? "Workspace default"
+                      : "Custom override"
+                    : undefined
+                }
+              />
+
               <ResourceAllocationPicker
                 machines={compute.data?.machines ?? []}
                 fallbackDevices={compute.data?.localHost?.host?.devices}
@@ -1108,6 +1184,21 @@ export function CampaignsView({
                         )}
                       </span>
                     </li>
+                    {dryRun.modelCheck && (
+                      <li className="flex items-start gap-2">
+                        <M.Dot
+                          tone={dryRun.modelCheck.ok ? "good" : "wrong"}
+                          className="mt-1 size-1.5 shrink-0"
+                        />
+                        <span
+                          className={
+                            dryRun.modelCheck.ok ? "min-w-0 text-soft" : "min-w-0 text-wrong"
+                          }
+                        >
+                          {dryRun.modelCheck.summary}
+                        </span>
+                      </li>
+                    )}
                     {dryRun.warnings.map((w) => (
                       <li key={w} className="flex items-start gap-2">
                         <M.Dot tone="needs" className="mt-1 size-1.5 shrink-0" />

@@ -61,13 +61,13 @@ async function invokeCli(
   return { code, stdout, stderr, json };
 }
 
-test("@thermite/cli resolves workspace @thermite/core version and covers all 35 CORE_ACTIONS", async () => {
+test("@thermite/cli resolves workspace @thermite/core version and covers all 38 CORE_ACTIONS", async () => {
   assert.equal(PACKAGE.name, "@thermite/cli");
   assert.equal(PACKAGE.version, THERMITE_VERSION);
 
   const generated = buildGeneratedCommands();
   assert.equal(generated.length, CORE_ACTIONS.length);
-  assert.equal(generated.length, 35);
+  assert.equal(generated.length, 38);
   const names = new Set(generated.map((c) => c.def.name));
   for (const def of CORE_ACTIONS) {
     assert.equal(names.has(def.name), true, `missing generated command for ${def.name}`);
@@ -1291,4 +1291,121 @@ test("CLI detect-devices prints pure JSON with --json and concise ASCII summary 
   assert.ok(mockedText.stdout.includes("cuda-0"));
   assert.ok(mockedText.stdout.includes("NVIDIA RTX 4090"));
   assert.ok(mockedText.stdout.includes("64 GiB"));
+});
+
+test("CLI model selection: thermite run --provider/--model/--effort and generated providers/update-config commands", async () => {
+  const runHelp = await invokeCli(["run", "--help"]);
+  assert.equal(runHelp.code, 0, runHelp.stderr);
+  assert.ok(runHelp.stdout.includes("--provider"));
+  assert.ok(runHelp.stdout.includes("--model"));
+  assert.ok(runHelp.stdout.includes("--effort"));
+  assert.ok(runHelp.stdout.includes("default|off|low|medium|high|xhigh"));
+
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-models-"));
+  const sql = await createTestPgSql();
+  const ctl = await createControlServer({
+    sql,
+    port: 0,
+    secretKeyPath: join(dir, "secret.key"),
+    noAuthLoopback: true,
+  });
+  try {
+    const yamlPath = join(dir, "thermite.yaml");
+    await writeFile(yamlPath, "name: model-cli\nmode: hill_climb\nrun: ./bench\n", "utf8");
+    const io: CliIo = { cwd: dir, env: { THERMITE_URL: ctl.url } };
+
+    // Validation errors exit 2
+    assert.equal((await invokeCli(["run", yamlPath, "--effort", "turbo"], io)).code, 2);
+    assert.equal((await invokeCli(["run", yamlPath, "--provider", "  "], io)).code, 2);
+    assert.equal((await invokeCli(["run", yamlPath, "--model", ""], io)).code, 2);
+
+    // Connect a provider (typed catalog or static) and exercise generated CLI commands + thermite run flags
+    assert.ok(ctl.providerStore);
+    await ctl.providerStore.connectProvider({
+      id: "prv_ant",
+      kind: "anthropic",
+      name: "Anthropic CLI",
+      apiKey: "ant-cli-secret-1234",
+    });
+
+    const pList = await invokeCli(["providers", "list", "--json"], io);
+    assert.equal(pList.code, 0, pList.stderr);
+    const listed = pList.json as { providers: Array<{ id: string; isDefault: boolean }> };
+    assert.equal(listed.providers[0]?.id, "prv_ant");
+    assert.equal(listed.providers[0]?.isDefault, true);
+    assert.equal(pList.stdout.includes("ant-cli-secret-1234"), false);
+
+    const pUpd = await invokeCli(
+      [
+        "providers",
+        "update",
+        "prv_ant",
+        "--default-model",
+        "claude-sonnet-4-5",
+        "--default-effort",
+        "medium",
+        "--set-as-workspace-default",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(pUpd.code, 0, pUpd.stderr);
+    assert.equal(
+      (pUpd.json as { provider: { defaultModel: string } }).provider.defaultModel,
+      "claude-sonnet-4-5",
+    );
+
+    const runRes = await invokeCli(
+      [
+        "run",
+        yamlPath,
+        "--provider",
+        "prv_ant",
+        "--model",
+        "claude-opus-4-1",
+        "--effort",
+        "high",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(runRes.code, 0, runRes.stderr);
+    const runId = (runRes.json as { run: { runId: string } }).run.runId;
+
+    const getRes = await invokeCli(["runs", "get", runId, "--json"], io);
+    assert.equal(getRes.code, 0, getRes.stderr);
+    const runObj = getRes.json as {
+      models?: { default?: { providerId?: string; modelId?: string; effort?: string } };
+    };
+    assert.deepEqual(runObj.models?.default, {
+      providerId: "prv_ant",
+      providerKind: "anthropic",
+      modelId: "claude-opus-4-1",
+      effort: "high",
+    });
+
+    const swRes = await invokeCli(
+      [
+        "runs",
+        "update-config",
+        runId,
+        "--patch",
+        '{"models":{"default":{"modelId":"claude-sonnet-4-5","effort":"low"}}}',
+        "--apply-mode",
+        "apply_now",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(swRes.code, 0, swRes.stderr);
+    const swCfg = (
+      swRes.json as { config: { models?: { default?: { modelId?: string; effort?: string } } } }
+    ).config;
+    assert.equal(swCfg.models?.default?.modelId, "claude-sonnet-4-5");
+    assert.equal(swCfg.models?.default?.effort, "low");
+  } finally {
+    await ctl.close();
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

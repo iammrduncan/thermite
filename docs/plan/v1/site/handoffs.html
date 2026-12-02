@@ -1340,6 +1340,25 @@
           </div>
         </div>
 
+        <!-- Built: Run Model Selection & Live Mid-Run Model Switching (Post-MVP Core) -->
+        <div id="run-model-selection-package" class="honest-box" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Built Package for Run Model Selection and Live Mid-Run Model Switching">
+          <div style="flex:1 1 260px;min-width:0;max-width:100%;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">
+              <strong style="color:var(--ink);font-size:14px;">Run Model Selection &amp; Live Mid-Run Switching (Post-MVP Core)</strong>
+              <span class="chip chip-good">Built · Gate 6 M1/M2 Verified (2026-12-02 — ready for owner checks)</span>
+            </div>
+            <p style="font-size:13px;margin:0;">
+              3-tier precedence (<code>Setup › Provider default</code> &lt; optional portable <code>thermite.yaml</code> <code>model:</code>/<code>models:</code> &lt; snapshotted per-run <code>RunConfig.models</code>), live mid-run switching (<code>next_attempt</code> default + opt-in <code>apply_now</code> worker-turn abort that never interrupts Judge), immutable <code>AttemptModelProvenance</code> &amp; <code>ModelCallTelemetry</code>, <code>CORE_ACTIONS</code> <code>35 → 38</code> (<code>providers.list</code>/<code>models</code>/<code>update</code>) &amp; <code>SPECIAL</code> <code>32 → 31</code>, shared SSRF-hardened <code>5 min</code>/<code>15s</code> live model TTL cache, 1-click <code>model_not_found</code> recovery, and 5 latent bug fixes — <strong><code>0</code> SQL migrations &amp; <code>0</code> new runtime deps</strong>. Actual LOC: <strong><code>+2,489</code> net prod</strong> (<code>core</code> <code>+208</code>, <code>harness-libfx</code> <code>+15</code>, <code>cli</code> <code>+21</code>, <code>design-system</code> <code>+50</code>, <code>control</code> <code>+1,182</code>, <code>ui</code> <code>+1,013</code>) + <strong><code>+2,426</code> net tests</strong> (<strong><code>305/305</code> <code>npm test</code></strong> + live Chromium Playwright audit at <code>1440×900</code> &amp; <code>390×844</code> Light/Dark: <code>0</code> console/page/HTTP errors, <code>0px</code> overflow, single-line <code>1440px</code> topbar); awaiting 4 owner live-provider/device human checks.
+            </p>
+          </div>
+          <div class="quick-launch-links" style="max-width:100%;">
+            <a class="btn btn-primary btn-sm" href="../phases/run-model-selection.md">Phase Plan &amp; Scorecard</a>
+            <a class="btn btn-sm" href="../../../reference/api-mcp-cli.md">API / MCP / CLI Ref</a>
+            <a class="btn btn-sm" href="../mockups/model-selection.html">Model Selection Mockup</a>
+            <a class="btn btn-sm" href="../goal-0/run-model-selection-research.md">Research Directive</a>
+          </div>
+        </div>
+
         <!-- Built (Phase A + B): P2P Runners (WebRTC P2P + Tailscale / WireGuard) -->
         <div id="p2p-planning-package" class="honest-box" style="margin-bottom:24px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Built Phase A and Phase B Package for P2P Runners">
           <div style="flex:1 1 260px;min-width:0;max-width:100%;">

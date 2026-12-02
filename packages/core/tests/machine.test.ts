@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { eventHeaders, eventToSubject } from "../src/bus/subjects.ts";
 import {
+  type AttemptModelProvenance,
   type ControlState,
   createInitialState,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
@@ -19,6 +20,7 @@ import {
   type RunConfig,
   reduce,
   replay,
+  resolveRunModelSpec,
   type ScopedDirective,
 } from "../src/machine/index.ts";
 import type { ActorRef } from "../src/policy/index.ts";
@@ -1728,4 +1730,290 @@ test("deterministic multi-mode replay produces byte-identical JSON in < 10 ms wi
   assert.equal(json1, json2);
   assert.equal(json1, JSON.stringify(checked));
   assert.ok(elapsedMs < 10, `expected replay < 10 ms, got ${elapsedMs.toFixed(2)} ms`);
+});
+
+test("resolveRunModelSpec: 5-level precedence, cross-provider non-inheritance, and legacy compat", () => {
+  const cfg = baseConfig({
+    models: {
+      default: {
+        providerId: "prv_anth",
+        providerKind: "anthropic",
+        modelId: "claude-sonnet-4-5",
+        effort: "medium",
+      },
+      fallback: { modelId: "claude-haiku-4-5" },
+      roles: {
+        worker: { effort: "high" },
+        planner: { modelId: "claude-opus-4-1", effort: "xhigh" },
+        advisor: { providerId: "prv_openai" },
+        research: { providerKind: "ollama" },
+      },
+      lanes: {
+        "lane-1": { modelId: "claude-sonnet-4-6" },
+        "lane-2": { providerId: "prv_local" },
+        "lane-3": { effort: "low" },
+      },
+    },
+  });
+
+  // Lane override (worker only): same provider inherits providerId/providerKind/effort
+  assert.deepEqual(resolveRunModelSpec(cfg, "worker", "lane-1"), {
+    providerId: "prv_anth",
+    providerKind: "anthropic",
+    modelId: "claude-sonnet-4-6",
+    effort: "high",
+  });
+  // Lane override with effort only inherits worker/default provider & modelId
+  assert.deepEqual(resolveRunModelSpec(cfg, "worker", "lane-3"), {
+    providerId: "prv_anth",
+    providerKind: "anthropic",
+    modelId: "claude-sonnet-4-5",
+    effort: "low",
+  });
+  // Cross-provider non-inheritance: lane-2 sets different providerId without modelId -> NO default modelId/providerKind bleed!
+  assert.deepEqual(resolveRunModelSpec(cfg, "worker", "lane-2"), {
+    providerId: "prv_local",
+    effort: "high",
+  });
+  // Worker without matching lane override uses roles.worker merged over default
+  assert.deepEqual(resolveRunModelSpec(cfg, "worker", "lane-other"), {
+    providerId: "prv_anth",
+    providerKind: "anthropic",
+    modelId: "claude-sonnet-4-5",
+    effort: "high",
+  });
+  // Planner ignores lanes[laneId] even if laneId is passed; uses roles.planner over default
+  assert.deepEqual(resolveRunModelSpec(cfg, "planner", "lane-1", false), {
+    providerId: "prv_anth",
+    providerKind: "anthropic",
+    modelId: "claude-opus-4-1",
+    effort: "xhigh",
+  });
+  // Planner with usedFallback=true uses models.fallback merged over default (not failing roles.planner)
+  assert.deepEqual(resolveRunModelSpec(cfg, "planner", "lane-1", true), {
+    providerId: "prv_anth",
+    providerKind: "anthropic",
+    modelId: "claude-haiku-4-5",
+    effort: "medium",
+  });
+  // Worker is NOT switched to planner fallback when usedFallback=true
+  assert.deepEqual(resolveRunModelSpec(cfg, "worker", "lane-1", true), {
+    providerId: "prv_anth",
+    providerKind: "anthropic",
+    modelId: "claude-sonnet-4-6",
+    effort: "high",
+  });
+  // Advisor switching providerId without modelId does NOT inherit default.modelId or default.providerKind
+  assert.deepEqual(resolveRunModelSpec(cfg, "advisor"), {
+    providerId: "prv_openai",
+    effort: "medium",
+  });
+  // Research switching providerKind without modelId does NOT inherit default.providerId or default.modelId
+  assert.deepEqual(resolveRunModelSpec(cfg, "research"), {
+    providerKind: "ollama",
+    effort: "medium",
+  });
+
+  // Legacy plannerModel / plannerFallbackModel compat (no models block)
+  const legacy = baseConfig({ plannerModel: "leg-plan", plannerFallbackModel: "leg-fb" });
+  assert.deepEqual(resolveRunModelSpec(legacy, "planner", undefined, false), {
+    modelId: "leg-plan",
+  });
+  assert.deepEqual(resolveRunModelSpec(legacy, "planner", undefined, true), { modelId: "leg-fb" });
+  assert.deepEqual(resolveRunModelSpec(legacy, "worker", "lane-1", false), {});
+});
+
+test("run.config_updated: deep-merges models/caps/resources/gitPolicy, supports null clears, and resets planner fallback lock", () => {
+  let s = setupMachineAndRun({
+    config: {
+      caps: { maxAttempts: 10, maxTurns: 20 },
+      resources: { cpuCores: 4, memoryMb: 8192 },
+      models: {
+        default: {
+          providerId: "prv_anth",
+          providerKind: "anthropic",
+          modelId: "claude-sonnet-4-5",
+          effort: "medium",
+        },
+        fallback: { modelId: "claude-haiku-4-5" },
+        roles: {
+          planner: { modelId: "claude-opus-4-1", effort: "high" },
+          worker: { effort: "low" },
+        },
+        lanes: {
+          "lane-1": { modelId: "claude-sonnet-4-6" },
+          "lane-2": { effort: "xhigh" },
+        },
+      },
+    },
+  });
+
+  // Initial planner activeModel resolves from models.roles.planner
+  assert.equal(s.runs["run-1"]?.planner.activeModel, "claude-opus-4-1");
+
+  // Trip planner fallback via models.fallback (not only legacy plannerFallbackModel)
+  s = step(
+    s,
+    { type: "planner.epoch_completed", runId: "run-1", epoch: 1, valid: false },
+    2000,
+  ).state;
+  s = step(
+    s,
+    { type: "planner.epoch_completed", runId: "run-1", epoch: 2, valid: false },
+    2010,
+  ).state;
+  assert.equal(s.runs["run-1"]?.planner.usedFallback, true);
+  assert.equal(s.runs["run-1"]?.planner.activeModel, "claude-haiku-4-5");
+
+  // Accumulate 1 invalid epoch on fallback
+  s = step(
+    s,
+    { type: "planner.epoch_completed", runId: "run-1", epoch: 3, valid: false },
+    2020,
+  ).state;
+  assert.equal(s.runs["run-1"]?.planner.invalidEpochStreak, 1);
+
+  // Non-planner patch (worker role + partial caps/resources/gitPolicy) preserves siblings & does NOT reset fallback
+  const r1 = step(
+    s,
+    {
+      type: "run.config_updated",
+      runId: "run-1",
+      applyMode: "next_attempt",
+      patch: {
+        caps: { maxAttempts: 25 },
+        resources: { gpuCount: 1 },
+        gitPolicy: { onChampion: "push" },
+        models: {
+          roles: { worker: { effort: "high" } },
+          lanes: { "lane-2": null },
+          fallback: null,
+        },
+      },
+      actor: OWNER,
+    },
+    2030,
+  );
+  s = r1.state;
+  const run1 = s.runs["run-1"];
+  assert.ok(run1);
+  assert.deepEqual(run1.config.caps, { maxAttempts: 25, maxTurns: 20 });
+  assert.deepEqual(run1.config.resources, { cpuCores: 4, memoryMb: 8192, gpuCount: 1 });
+  assert.deepEqual(run1.config.gitPolicy, {
+    onChampion: "push",
+    branch: "thermite/champion",
+    base: "main",
+  });
+  assert.equal(run1.config.models?.fallback, undefined);
+  assert.deepEqual(run1.config.models?.roles?.worker, { effort: "high" });
+  assert.deepEqual(run1.config.models?.roles?.planner, {
+    modelId: "claude-opus-4-1",
+    effort: "high",
+  });
+  assert.deepEqual(run1.config.models?.lanes, { "lane-1": { modelId: "claude-sonnet-4-6" } });
+  assert.equal(run1.planner.usedFallback, true);
+  assert.equal(run1.planner.invalidEpochStreak, 1);
+  assert.equal("applyMode" in run1.config, false);
+
+  // Explicit planner model update MUST update activeModel & reset usedFallback=false, invalidEpochStreak=0
+  s = step(
+    s,
+    {
+      type: "run.config_updated",
+      runId: "run-1",
+      applyMode: "apply_now",
+      patch: { models: { roles: { planner: { modelId: "claude-opus-4-2" } } } },
+      actor: OWNER,
+    },
+    2040,
+  ).state;
+  assert.equal(s.runs["run-1"]?.planner.activeModel, "claude-opus-4-2");
+  assert.equal(s.runs["run-1"]?.planner.usedFallback, false);
+  assert.equal(s.runs["run-1"]?.planner.invalidEpochStreak, 0);
+
+  // Clearing roles.planner falls back to models.default, and cross-provider default switch drops stale modelId/providerKind
+  s = step(
+    s,
+    {
+      type: "run.config_updated",
+      runId: "run-1",
+      patch: { models: { roles: { planner: null }, default: { providerId: "prv_openai" } } },
+      actor: OWNER,
+    },
+    2050,
+  ).state;
+  assert.deepEqual(s.runs["run-1"]?.config.models?.default, {
+    providerId: "prv_openai",
+    effort: "medium",
+  });
+  assert.equal(s.runs["run-1"]?.config.models?.roles?.planner, undefined);
+  assert.equal(s.runs["run-1"]?.planner.activeModel, undefined);
+});
+
+test("breakers & attempt.submitted: worker/lane model resolution and immutable AttemptModelProvenance", () => {
+  let s = setupMachineAndRun({
+    config: {
+      models: {
+        default: { providerId: "prv_1", modelId: "worker-default", effort: "medium" },
+        roles: { planner: { modelId: "planner-frontier" } },
+        lanes: { "lane-2": { modelId: "worker-lane-2" } },
+      },
+    },
+  });
+
+  // Valid planner epoch resolves worker TurnContext.model per lane (NOT planner.activeModel!)
+  const epochRes = step(
+    s,
+    {
+      type: "planner.epoch_completed",
+      runId: "run-1",
+      epoch: 1,
+      valid: true,
+      assignments: [
+        { laneId: "lane-1", goal: "optimize matmul" },
+        { laneId: "lane-2", goal: "tune tiling" },
+      ],
+    },
+    2000,
+  );
+  s = epochRes.state;
+  const turns = epochRes.effects.filter((e) => e.kind === "invoke_harness_turn");
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]?.promptCtx.model, "worker-default");
+  assert.equal(turns[1]?.promptCtx.model, "worker-lane-2");
+  assert.equal(s.runs["run-1"]?.planner.activeModel, "planner-frontier");
+
+  // attempt.submitted stamps immutable AttemptModelProvenance that survives later model switches
+  const prov1: AttemptModelProvenance = {
+    providerId: "prv_1",
+    providerKind: "anthropic",
+    providerName: "Anthropic",
+    modelId: "worker-default",
+    effort: "medium",
+    harness: "libfx",
+  };
+  s = step(
+    s,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      attemptId: "att-1",
+      laneId: "lane-1",
+      commitRef: "abc1111",
+      summary: "attempt on old model",
+      model: prov1,
+    },
+    2100,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "run.config_updated",
+      runId: "run-1",
+      patch: { models: { default: { modelId: "worker-new", effort: "xhigh" } } },
+      actor: OWNER,
+    },
+    2200,
+  ).state;
+  assert.deepEqual(s.attempts["att-1"]?.model, prov1);
 });

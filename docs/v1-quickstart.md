@@ -65,7 +65,7 @@ What `setup.sh` provisions:
 Onboarding state persists in PostgreSQL so refreshing or restarting resumes where you left off:
 
 1. **Create owner account:** Pick a username and password (`POST /v1/auth/bootstrap`). Issues an `HttpOnly` session cookie.
-2. **Connect a model provider:** Choose from the embedded catalog (Anthropic, OpenAI, OpenRouter, or a keyless LAN HTTP local server such as Ollama, vLLM, or llama.cpp). Click **Test** to run an SSRF-hardened live check before saving (`Skip for now` stays available for judge-only runs).
+2. **Connect a model provider:** Choose from the embedded catalog (Anthropic, OpenAI, OpenRouter, or a keyless LAN HTTP local server such as Ollama, vLLM, or llama.cpp). Click **Test** to run an SSRF-hardened live check before saving (`Skip for now` stays available for judge-only runs). Later, use **Setup › Providers** to set a **Default model** per provider, refresh its live `/models` list, or choose the **Workspace default** provider.
 3. **Run something real (`matmul-cpu`):** Click **Run `matmul-cpu` sample** to baseline and launch the pre-bundled 60-second CPU matrix-multiplication campaign on your local runner, or switch to **Point at your own repository**.
 
 ---
@@ -273,6 +273,54 @@ thermite runs list --json
 thermite pull <runId> --out champion.bundle
 git fetch ./champion.bundle HEAD:refs/heads/thermite-champion
 ```
+
+### Selecting & Switching Models (Per-Run, YAML, CLI, REST & MCP)
+
+Every run owns its active model configuration (`RunConfig.models`) inside a 3-tier precedence cascade:
+
+1. **Setup › Providers (workspace default):** Choose a default provider and per-provider **Default model** in **Setup › Providers** or via the CLI/MCP `providers.*` actions (`providers.list`, `providers.models`, `providers.update`). Changing Setup defaults later never mutates already-running runs.
+2. **Optional portable `thermite.yaml` hint:** Minimal manifests omit `model:` / `models:` completely and inherit Setup defaults. When you want a committed repo manifest to suggest a portable baseline across machines, key it by **`provider_kind`** (never machine-local `prv_*` IDs — `campaigns.dry_run` validates matched enabled providers and warns if `prv_*` appears):
+
+```yaml
+# Optional portable model hint (omitted by default)
+model:
+  provider_kind: anthropic
+  model: claude-sonnet-4-5
+  effort: high
+
+# Or split roles / fallback / lanes under models:
+# models:
+#   default: { provider_kind: anthropic, model: claude-sonnet-4-5, effort: medium }
+#   fallback: { provider_kind: openai, model: gpt-5.4, effort: low }
+#   roles:
+#     planner: { provider_kind: anthropic, model: claude-opus-4-1, effort: high }
+```
+
+3. **Per-run selection at launch & live mid-run switching (authoritative):** `runs.start` snapshots the resolved `{ providerId, providerKind, modelId, effort }` into `run.created`, and every submitted attempt stamps immutable `{ providerId, providerKind, providerName, modelId, effort, harness }` provenance in `EVENTS` (visible in **Attempts**, **Attempt Diff**, **Results**, and the **Explorer** `Model` facet).
+
+```sh
+# Inspect connected providers, refresh live /models (SSRF-hardened, 5-min cache), and set defaults
+thermite providers list
+thermite providers models <providerId> --refresh
+thermite providers update <providerId> \
+  --default-model claude-sonnet-4-5 \
+  --default-effort medium \
+  --set-as-workspace-default
+
+# Launch a run with an explicit per-run provider, model, or effort override
+thermite run thermite.yaml --provider <providerId> --model claude-opus-4-1 --effort high
+
+# Switch model or effort live mid-run on the next attempt (default — preserves warm prompt caches)
+thermite runs update-config <runId> \
+  --patch '{"models":{"default":{"providerId":"<providerId>","modelId":"claude-sonnet-4-5","effort":"high"}}}'
+
+# Opt-in immediate switch: cancels only the in-flight worker turn (never an active Judge run)
+thermite runs update-config <runId> \
+  --patch '{"models":{"default":{"modelId":"claude-sonnet-4-5","effort":"xhigh"}}}' \
+  --apply-mode apply_now
+```
+
+In the Web UI, pick models in **Campaigns › New campaign** (`Model` section above Compute allocation) or switch live from the **Run Workspace** topbar Model button (with collapsed `Role overrides & fallback`, auto-clearing `Next attempt` strip + `Undo`, and 1-click **Change model → Save & resume** recovery if a provider rejects a model with `model_not_found`). Raw provider credentials and `baseUrl` remain outside MCP and `providers.update`, and internal `run_worker` / `run_advisor` agents stay structurally blocked from the Control Door and Judge.
 
 ---
 

@@ -1,9 +1,18 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
-import type { OutputOf } from "@thermite/core/api";
+import type { InputOf, OutputOf } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
 import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
 
+export type {
+  AttemptModelProvenance,
+  ModelApplyMode,
+  ModelRole,
+  ModelSpec,
+  ReasoningEffort,
+  RunModelConfig,
+  RunModelConfigPatch,
+} from "@thermite/core/machine";
 export type { DeviceInfo, ResourceAllocation };
 
 type S = string;
@@ -11,6 +20,9 @@ type B = boolean;
 export type RunSummary = OutputOf<"runs.list">["runs"][number];
 export type RunDetail = OutputOf<"runs.get">;
 export type AttemptSummary = OutputOf<"attempts.list">["attempts"][number];
+export type AttemptRow = AttemptSummary;
+export type StartRunInput = InputOf<"runs.start">;
+export type UpdateRunConfigInput = InputOf<"runs.update_config">;
 export type NeedSummary = OutputOf<"needs.list">["needs"][number];
 export type MachineSummary = OutputOf<"machines.list">["machines"][number];
 export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
@@ -42,18 +54,11 @@ export type UpdateOwnerProfileBody = Readonly<{
   avatarUrl?: S | null;
 }>;
 export type DemoLoginInfo = { username: S; password: S };
-export type ProviderRecord = {
-  id: S;
-  kind: S;
-  name: S;
-  authKind: S;
-  apiShape: S;
-  baseUrl: S | null;
-  enabled: B;
-  hasSecret: B;
-  createdAt: S;
-  updatedAt: S;
-};
+export type ProviderCatalogItem = ProviderCatalogEntry & { defaultModels?: readonly S[] };
+export type ProviderRecord = OutputOf<"providers.list">["providers"][number];
+export type ProviderModelOption = OutputOf<"providers.models">["models"][number];
+export type ProviderModelsResult = OutputOf<"providers.models">;
+export type UpdateProviderPatch = Omit<InputOf<"providers.update">, "providerId">;
 export type ProviderTestResult = {
   ok: B;
   latencyMs: number;
@@ -220,8 +225,17 @@ export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
 }
 
 export const getProviderCatalog = () =>
-  reqJson<{ providers: ProviderCatalogEntry[] }>("/v1/providers/catalog");
+  reqJson<{ providers: ProviderCatalogItem[] }>("/v1/providers/catalog");
 export const listProviders = () => reqJson<{ providers: ProviderRecord[] }>("/v1/providers");
+export const listProviderModels = (id: S, refresh?: B) =>
+  reqJson<ProviderModelsResult>(
+    `/v1/providers/${encodeURIComponent(id)}/models${refresh ? "?refresh=1" : ""}`,
+  );
+export const updateProvider = (id: S, patch: UpdateProviderPatch) =>
+  reqJson<{ provider: ProviderRecord }>(`/v1/providers/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
 export const connectProvider = (body: ConnectProviderBody) =>
   post<{ provider: ProviderRecord }>("/v1/providers", body);
 export const startProviderSignIn = (body: {

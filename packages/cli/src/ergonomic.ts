@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
+import type { ReasoningEffort } from "@thermite/core/machine";
 import { detectHostHardware, loadRunnerPluginModule } from "@thermite/runner";
 import {
   type CliContext,
@@ -185,13 +186,28 @@ const runCmd: Fn = async (v, pos, ctx) => {
   const ids = (v.machineIds as S[] | undefined) ?? [];
   const dInp = { yaml, ...(ids.length ? { machineIds: ids } : {}) };
   if (v.dryRun === true) return { data: await c.call("campaigns.dry_run", dInp) };
+  const providerId = typeof v.provider === "string" ? v.provider.trim() : undefined;
+  if (v.provider !== undefined && !providerId) usageErr('Flag "--provider" must not be empty.');
+  const modelId = typeof v.model === "string" ? v.model.trim() : undefined;
+  if (v.model !== undefined && !modelId) usageErr('Flag "--model" must not be empty.');
+  const effort = v.effort as ReasoningEffort | undefined;
+  const defModel = {
+    ...opt("providerId", providerId),
+    ...opt("modelId", modelId),
+    ...opt("effort", effort),
+  };
+  const models = Object.keys(defModel).length ? { default: defModel } : undefined;
   const repo = typeof v.repoUrl === "string" ? { repoUrl: v.repoUrl } : {};
   const check = await c.call("campaigns.validate", { yaml, ...repo });
   if (!check.valid) usageErr(`Invalid campaign YAML: ${check.errors.join("; ")}`);
   const fb = basename(filePath, extname(filePath)) || "campaign";
   const name = String(v.name ?? extractYamlName(yaml) ?? fb);
   const campaign = await c.call("campaigns.create", { name, yaml, ...repo });
-  const sInp = { campaignId: campaign.campaignId, live: v.live !== false };
+  const sInp = {
+    campaignId: campaign.campaignId,
+    live: v.live !== false,
+    ...opt("models", models),
+  };
   return { data: { campaign, run: await c.call("runs.start", sInp) } };
 };
 const statusCmd: Fn = async (_v, _p, ctx) => {
@@ -518,7 +534,12 @@ const joinCmdSpec = (isPair: boolean): ErgonomicCommand => ({
 });
 const ROWS: readonly DefRow[] = [
   ["init||Scaffold thermite.yaml.", "mode:hill_climb|goal|research name out force:b", 0, initCmd],
-  ["run|[file]|Dry-run or start campaign.", "name repoUrl dryRun:b live:b machineIds:a", 1, runCmd],
+  [
+    "run|[file]|Dry-run or start campaign.",
+    "name repoUrl dryRun:b live:b machineIds:a provider model effort:default|off|low|medium|high|xhigh",
+    1,
+    runCmd,
+  ],
   ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
   ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
   [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],

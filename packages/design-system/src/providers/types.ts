@@ -4,7 +4,11 @@ export interface ProviderModel {
   contextWindow?: number;
   supportsToolUse?: boolean;
   supportsVision?: boolean;
+  supportsReasoning?: boolean;
+  group?: string;
 }
+
+export type ModelOption = ProviderModel;
 
 export interface ProviderFieldDef {
   name: string;

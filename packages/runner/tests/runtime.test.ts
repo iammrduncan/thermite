@@ -321,6 +321,7 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         kind: "ollama",
         name: "Local Ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
       });
 
       const { token } = await ctl.server.door.execute(

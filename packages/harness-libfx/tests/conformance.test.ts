@@ -1577,6 +1577,133 @@ export function runHarnessConformanceSuite(
       assert.deepEqual(seenStatuses, [400]);
       assert.deepEqual(seenPairs, [[400, "bad input"]]);
     });
+
+    it("stamps providerId, modelId, and effort onto ModelCallTelemetry and omits reasoning_effort for default", async () => {
+      const capturedBodies: Array<Record<string, unknown> | undefined> = [];
+      const plugin = makePlugin({
+        async fetch(_url, init) {
+          capturedBodies.push(decodeBody(init.body));
+          return sseResponse(
+            textChunks("ok", { usage: { prompt_tokens: 120, completion_tokens: 30 } }),
+          );
+        },
+      });
+
+      const sHigh = await plugin.openSession(
+        baseSpec({
+          provider: {
+            id: "prv_openai_1",
+            authKind: "api_key",
+            apiShape: "openai_chat",
+            baseUrl: "https://api.example.test/v1",
+          },
+          model: { id: "gpt-5.4", effort: "high" },
+        }),
+      );
+      try {
+        const evs = await collectEvents(sHigh.runTurn("hi"));
+        const u = evs.find((e) => e.type === "model_usage");
+        assert.ok(u && u.type === "model_usage");
+        assert.equal(u.usage.providerId, "prv_openai_1");
+        assert.equal(u.usage.modelId, "gpt-5.4");
+        assert.equal(u.usage.effort, "high");
+        assert.equal(capturedBodies[0]?.reasoning_effort, "high");
+      } finally {
+        await sHigh.close();
+      }
+
+      const sDef = await plugin.openSession(
+        baseSpec({
+          provider: {
+            id: "prv_local_1",
+            authKind: "local_http",
+            apiShape: "openai_chat",
+            baseUrl: "http://127.0.0.1:11434/v1",
+          },
+          model: { id: "qwen3-coder:30b", effort: "default" },
+        }),
+      );
+      try {
+        const evs = await collectEvents(sDef.runTurn("hi"));
+        const u = evs.find((e) => e.type === "model_usage");
+        assert.ok(u && u.type === "model_usage");
+        assert.equal(u.usage.providerId, "prv_local_1");
+        assert.equal(u.usage.modelId, "qwen3-coder:30b");
+        assert.equal(u.usage.effort, "default");
+        assert.equal(capturedBodies[1]?.reasoning_effort, undefined);
+      } finally {
+        await sDef.close();
+      }
+    });
+
+    it("guards Vercel gatewayChatUrl against registry /v1 baseUrl while allowing canonical & loopback URLs", async () => {
+      const seenUrls: string[] = [];
+      const plugin = makePlugin({
+        maxRetries: 0,
+        async fetch(input) {
+          seenUrls.push(String(input));
+          return new Response(JSON.stringify({ error: { message: "mock_stop" } }), { status: 400 });
+        },
+      });
+
+      // Registry's https://ai-gateway.vercel.sh/v1 must NOT trigger libfx gatewayChatUrl TypeError;
+      // it falls back cleanly to libfx's canonical /v4/ai/language-model endpoint.
+      const sReg = await plugin.openSession(
+        baseSpec({
+          provider: {
+            id: "prv_vercel",
+            authKind: "gateway",
+            apiShape: "gateway",
+            baseUrl: "https://ai-gateway.vercel.sh/v1",
+          },
+          model: { id: "anthropic/claude-sonnet-4-5" },
+        }),
+      );
+      try {
+        await collectEvents(sReg.runTurn("ping-reg"));
+        assert.equal(seenUrls[0], "https://ai-gateway.vercel.sh/v4/ai/language-model");
+      } finally {
+        await sReg.close();
+      }
+
+      // Canonical /v4/ai/language-model is accepted directly
+      const sV4 = await plugin.openSession(
+        baseSpec({
+          provider: {
+            id: "prv_vercel_v4",
+            authKind: "gateway",
+            apiShape: "gateway",
+            baseUrl: "https://ai-gateway.vercel.sh/v4/ai/language-model",
+          },
+          model: { id: "anthropic/claude-sonnet-4-5" },
+        }),
+      );
+      try {
+        await collectEvents(sV4.runTurn("ping-v4"));
+        assert.equal(seenUrls[1], "https://ai-gateway.vercel.sh/v4/ai/language-model");
+      } finally {
+        await sV4.close();
+      }
+
+      // Explicit loopback HTTP with port is passed through as gatewayChatUrl
+      const sLoop = await plugin.openSession(
+        baseSpec({
+          provider: {
+            id: "prv_vercel_loop",
+            authKind: "gateway",
+            apiShape: "gateway",
+            baseUrl: "http://127.0.0.1:4321/v4/ai/language-model",
+          },
+          model: { id: "anthropic/claude-sonnet-4-5" },
+        }),
+      );
+      try {
+        await collectEvents(sLoop.runTurn("ping-loop"));
+        assert.equal(seenUrls[2], "http://127.0.0.1:4321/v4/ai/language-model");
+      } finally {
+        await sLoop.close();
+      }
+    });
   });
 }
 

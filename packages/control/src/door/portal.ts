@@ -59,7 +59,7 @@ export type ApiCatalog = Readonly<{
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
 const TAGS =
-  "auth system campaigns runs attempts promotions needs machines kb settings tokens plugins terminal".split(
+  "auth system campaigns runs attempts promotions needs machines kb settings providers tokens plugins terminal".split(
     " ",
   );
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -409,12 +409,6 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { outputSchema: strObj("providers") },
   ),
   sp(
-    "providers.list|GET|/v1/providers|settings|settings:read",
-    "List connected model providers without exposing sealed credentials.",
-    "Credentialed provider inventory managed by Control; raw secrets never leave Control.",
-    { outputSchema: strObj("providers") },
-  ),
-  sp(
     "providers.connect|POST|/v1/providers|settings|settings:write",
     "Connect or update a model provider and seal its credentials at rest.",
     "Ingests raw provider credentials directly into Control's encrypted secrets store outside MCP.",
@@ -530,6 +524,7 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
     kind: "finding",
   },
   "settings.update": { patch: { theme: { preset: "magnesium" } } },
+  "providers.update": { providerId: "prv_demo", defaultModel: "gpt-5", defaultEffort: "high" },
   "tokens.create": { label: "portal-viewer", principalKind: "operator_token", profile: "viewer" },
   "plugins.install": { source: "demo/git-sync" },
   "terminal.input": { runId: "run_demo", laneId: "lane-1", data: "status\n" },
@@ -540,6 +535,7 @@ const HINTS: Readonly<Record<S, S>> = {
   attemptId: "att_demo",
   needId: "need_demo",
   machineId: "m_demo",
+  providerId: "prv_demo",
   collectionId: "kbc_demo",
   grantId: "gr_demo",
   pluginName: "git-sync",

@@ -48,7 +48,7 @@ type A1 = { attemptId: string; runId: string; laneId: string; parentId?: string 
 type A2 = { commitRef: string; summary: string; status: AttemptStatus; verdict?: T.Verdict };
 type A3 = { judgePlugin?: string; judgeVersion?: string; verdicts: JRecs; rejudges: JRecs };
 type A4 = { pendingNeedId?: string; metricDelta?: number; gitSync?: T.GitSyncStatus };
-export type AttemptState = R<A1 & A2 & A3 & A4>;
+export type AttemptState = R<A1 & A2 & A3 & A4 & { model?: T.AttemptModelProvenance }>;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type N2 = { status: NeedStatus; openedAt: number; deadlineAt?: number; resolvedAt?: number };
 export type NeedState = R<N1 & N2 & { resolution?: T.NeedResolution; resolvedBy?: ActorRef }>;
@@ -126,3 +126,77 @@ export const hasOpenNeed = (s: ControlState, rid: string, k: T.NeedKind, sc: T.N
   Object.values(s.needs).some(
     (n) => n.status === "open" && n.runId === rid && n.kind === k && sameScope(n.scope, sc),
   );
+
+const MKEYS = ["providerId", "providerKind", "modelId", "effort"] as const;
+type MSpecVal = T.ModelSpec | T.ModelSpecPatch | null;
+const pickSpec = (s: T.ModelSpec | T.ModelSpecPatch): T.ModelSpec =>
+  Object.fromEntries(MKEYS.filter((k) => typeof s[k] === "string").map((k) => [k, s[k]]));
+function switchedProvider(b: T.ModelSpec, o: T.ModelSpec): boolean {
+  const [p0, p1, k0, k1] = [b.providerId, o.providerId, b.providerKind, o.providerKind];
+  if ((p1 && p0 && p1 !== p0) || (k1 && k0 && k1 !== k0)) return true;
+  return Boolean((p1 && !p0 && (!k1 || k1 !== k0)) || (k1 && !k0 && (!p1 || p1 !== p0)));
+}
+function mergeSpec(base?: T.ModelSpec, over?: T.ModelSpec): T.ModelSpec {
+  const [b, o] = [base && pickSpec(base), over && pickSpec(over)];
+  if (!o) return b ?? {};
+  if (!b) return o;
+  return switchedProvider(b, o) ? { ...(b.effort && { effort: b.effort }), ...o } : { ...b, ...o };
+}
+export function resolveRunModelSpec(
+  c: T.RunConfig,
+  role: T.ModelRole,
+  laneId?: string,
+  usedFallback = false,
+): T.ModelSpec {
+  const [def, m] = [c.models?.default, c.models];
+  if (role === "planner") {
+    const fb =
+      usedFallback &&
+      (m?.fallback ?? (c.plannerFallbackModel ? { modelId: c.plannerFallbackModel } : undefined));
+    if (fb) return mergeSpec(def, fb);
+    return mergeSpec(
+      def,
+      m?.roles?.planner ?? (c.plannerModel ? { modelId: c.plannerModel } : undefined),
+    );
+  }
+  const s = mergeSpec(def, m?.roles?.[role]);
+  return role === "worker" && laneId && m?.lanes?.[laneId] ? mergeSpec(s, m.lanes[laneId]) : s;
+}
+function patchSpec(prev: T.ModelSpec | undefined, patch: MSpecVal) {
+  if (patch === null) return undefined;
+  const out: Record<string, string> = { ...mergeSpec(prev, pickSpec(patch)) };
+  for (const k of MKEYS) if (patch[k] === null) delete out[k];
+  return Object.keys(out).length ? (out as T.ModelSpec) : undefined;
+}
+function patchSpecMap<K extends string>(
+  prev: Readonly<Partial<Record<K, T.ModelSpec>>> | undefined,
+  patch: Readonly<Partial<Record<K, MSpecVal>>> | null | undefined,
+) {
+  if (patch === undefined) return prev;
+  if (patch === null) return undefined;
+  const next: Partial<Record<K, T.ModelSpec>> = { ...(prev ?? {}) };
+  for (const [k, v] of Object.entries(patch) as [K, MSpecVal | undefined][]) {
+    if (v === undefined) continue;
+    const m = patchSpec(next[k], v);
+    if (m) next[k] = m;
+    else delete next[k];
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+export function patchRunModelConfig(
+  prev: T.RunModelConfig | undefined,
+  p: T.RunModelConfigPatch | null,
+): T.RunModelConfig | undefined {
+  if (p === null) return undefined;
+  const d = p.default === undefined ? prev?.default : patchSpec(prev?.default, p.default);
+  const f = p.fallback === undefined ? prev?.fallback : patchSpec(prev?.fallback, p.fallback);
+  const roles = patchSpecMap(prev?.roles, p.roles);
+  const lanes = patchSpecMap(prev?.lanes, p.lanes) as MapOf<T.ModelSpec> | undefined;
+  const out = {
+    ...(d && { default: d }),
+    ...(f && { fallback: f }),
+    ...(roles && { roles }),
+    ...(lanes && { lanes }),
+  };
+  return Object.keys(out).length ? out : undefined;
+}

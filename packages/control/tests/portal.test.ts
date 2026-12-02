@@ -55,7 +55,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const noDemo = await fetch(`${ctl.url}/v1/dev/demo-tokens`);
     assert.equal(noDemo.status, 404);
 
-    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 35 CORE_ACTIONS + special routes
+    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 38 CORE_ACTIONS + special routes
     const oaRes = await fetch(`${ctl.url}/v1/openapi.json`);
     assert.equal(oaRes.status, 200);
     const oa = (await oaRes.json()) as OpenApiDoc;
@@ -92,7 +92,6 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/machines/local-host/configure", "post"],
       ["/v1/machines/{machineId}/reverify", "post"],
       ["/v1/providers/catalog", "get"],
-      ["/v1/providers", "get"],
       ["/v1/providers", "post"],
       ["/v1/providers/test", "post"],
       ["/v1/providers/{providerId}", "delete"],
@@ -114,10 +113,19 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
+    assert.equal(cat.actions.length, 38);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 32);
+    assert.equal(cat.summary.nonMcpEndpoints, 31);
+    const actionRoutes = new Set(cat.actions.map((a) => `${a.http.method} ${a.http.path}`));
+    for (const sp of cat.specialEndpoints) {
+      assert.equal(
+        actionRoutes.has(`${sp.method} ${sp.path}`),
+        false,
+        `Duplicate route in CORE_ACTIONS and SPECIAL: ${sp.method} ${sp.path}`,
+      );
+    }
     assert.equal(cat.summary.byProfile.owner, CORE_ACTIONS.length);
     assert.equal(cat.summary.byProfile.run_worker, 0);
     assert.equal(cat.summary.byProfile.run_advisor, 0);
@@ -146,6 +154,30 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       run_advisor: false,
     });
     assert.deepEqual(byName.get("promotions.approve")?.policyCoverage, {
+      viewer: false,
+      operator: false,
+      autonomous_delegate: true,
+      owner: true,
+      run_worker: false,
+      run_advisor: false,
+    });
+    assert.deepEqual(byName.get("providers.list")?.policyCoverage, {
+      viewer: true,
+      operator: true,
+      autonomous_delegate: true,
+      owner: true,
+      run_worker: false,
+      run_advisor: false,
+    });
+    assert.deepEqual(byName.get("providers.models")?.policyCoverage, {
+      viewer: true,
+      operator: true,
+      autonomous_delegate: true,
+      owner: true,
+      run_worker: false,
+      run_advisor: false,
+    });
+    assert.deepEqual(byName.get("providers.update")?.policyCoverage, {
       viewer: false,
       operator: false,
       autonomous_delegate: true,
@@ -189,7 +221,6 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "GET /v1/runs/:runId/attempts/:attemptId/diff",
       "POST /v1/runs/:runId/directives",
       "GET /v1/providers/catalog",
-      "GET /v1/providers",
       "POST /v1/providers",
       "POST /v1/providers/test",
       "DELETE /v1/providers/:providerId",

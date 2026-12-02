@@ -34,15 +34,24 @@ type MC2 = {
   limits?: P.TurnLimits;
 };
 export type HarnessModelConfig = R<MC1 & MC2>;
+type MR1 = { runId: string; role: M.ModelRole; laneId?: string; attemptId: string };
+export type ModelResolveRequest = R<MR1>;
+type RAM = { config: HarnessModelConfig; provenance: M.AttemptModelProvenance };
+export type ResolvedAttemptModel = R<RAM>;
+type MRes = Promise<ResolvedAttemptModel> | ResolvedAttemptModel;
+export type ModelConfigResolver = (req: ModelResolveRequest) => MRes;
 type D1 = { record: ControlRecord; pluginHost: P.PluginHost; harness: P.HarnessPlugin };
 type D2 = { wall: P.WallPlugin; worktrees: WorktreeManager; runJob: JobRunner };
-type D3 = { modelConfig: HarnessModelConfig; scratchRoot: string; onAdvisor?: AdvisorHandler };
-type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string };
-export type CampaignEngineDeps = R<D1 & D2 & D3 & D4>;
+type MCfg = HarnessModelConfig | ModelConfigResolver;
+type D3 = { modelConfig: MCfg; scratchRoot: string; onAdvisor?: AdvisorHandler };
+type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string; runSignal?: AbortSignal };
+type TurnSigFn = (runId: string) => AbortSignal | undefined;
+type D5 = { getTurnSignal?: TurnSigFn; onTurnDone?: (runId: string) => void };
+export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
 type TB2 = { parentId?: string; machineId: string; deviceIds?: Strs; editablePaths?: Strs };
 type TB3 = { instructions: string; prompt: string; commitMessage?: string; judgeId?: string };
-type TrialBase = TB1 & TB2 & TB3;
+type TrialBase = TB1 & TB2 & TB3 & { turnSignal?: AbortSignal; runSignal?: AbortSignal };
 type MS1 = { snapshotDir: string; direction?: ScoreDirection; minEffect?: number };
 type MSpec = MS1 & { blocks?: number; heldOutCases?: Strs };
 export type HillClimbAttemptRequest = R<TrialBase & MSpec>;
@@ -61,8 +70,9 @@ type RS3 = { fetchOptions?: Res.FetchSeedsOptions; attemptId?: string; laneId?: 
 export type ResearchSessionRequest = R<RS1 & RS2 & RS3 & { judgeId?: string }>;
 type M1 = { runId: string; attemptId: string; laneId: string; machineId: string; deviceIds: Strs };
 type MeasureOpts = M1 & MSpec & { baselineRef: string; candidateRef: string; rejudgeOf?: string };
-type TR1 = { sid: string; role: P.HarnessSessionSpec["role"]; instr: string; prompt: string };
-type TurnReq = TR1 & { tools: readonly P.HarnessTool[]; ws?: string };
+type TR1 = MR1 & { sid: string; instr: string; prompt: string; ws?: string };
+type Sigs = { turnSignal?: AbortSignal; runSignal?: AbortSignal };
+type TurnReq = TR1 & Sigs & { tools: readonly P.HarnessTool[] };
 type JobIn = Omit<M.JobSpec, "jobId" | "deadlineAt">;
 type JCtx = P.JudgeEvalContext;
 type DispEf = Extract<M.Effect, { kind: "dispatch_job" }>;
@@ -222,31 +232,60 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     return run;
   };
   type TurnEndEvent = Extract<P.HarnessEvent, { type: "turn_end" }>;
-  async function runTurn(t: TurnReq) {
-    const { model, provider, credentials, onCredentials, limits } = deps.modelConfig;
-    const s1 = {
-      sessionId: t.sid,
-      role: t.role,
-      model,
-      provider,
-      credentials,
-      ...(onCredentials ? { onCredentials } : {}),
+  const resolveModel = async (req: ModelResolveRequest): Promise<ResolvedAttemptModel> => {
+    if (typeof deps.modelConfig === "function") return await deps.modelConfig(req);
+    const c = deps.modelConfig;
+    const ef = c.model.effort ? { effort: c.model.effort } : {};
+    const prov = {
+      providerId: c.provider.id,
+      modelId: c.model.id,
+      ...ef,
+      harness: deps.harness.id,
     };
+    return { config: c, provenance: prov };
+  };
+  async function runTurn(t: TurnReq) {
+    const { config, provenance } = await resolveModel(t);
+    const { model, provider, credentials, onCredentials, limits } = config;
+    const turnSig = t.turnSignal ?? deps.getTurnSignal?.(t.runId);
+    const outerSig = t.runSignal ?? deps.runSignal;
+    const sig = outerSig && turnSig ? AbortSignal.any([outerSig, turnSig]) : (outerSig ?? turnSig);
+    const sw = (e?: TurnEndEvent) =>
+      Boolean(turnSig?.aborted && !outerSig?.aborted && e?.stopReason !== "end_turn");
+    const oc = onCredentials ? { onCredentials } : {};
+    const s1 = { sessionId: t.sid, role: t.role, model, provider, credentials, ...oc };
     const s2 = { instructions: t.instr, tools: t.tools, workspaceDir: t.ws };
-    const session = await deps.harness.openSession({ ...s1, ...s2 });
     const events: P.HarnessEvent[] = [];
     let text = "";
     let turnEnd: TurnEndEvent | undefined;
+    let session: P.HarnessSession | null = null;
+    const onAbort = () => {
+      void session?.cancel("abort").catch(() => {
+        // Session may already have completed or closed when abort fires; cancellation is best-effort.
+        return undefined;
+      });
+    };
+    sig?.addEventListener("abort", onAbort, { once: true });
     try {
-      for await (const ev of session.runTurn(t.prompt, { limits })) {
-        events.push(ev);
-        if (ev.type === "text_delta") text += ev.delta;
-        else if (ev.type === "turn_end") turnEnd = ev;
+      if (!sw()) {
+        session = await deps.harness.openSession({ ...s1, ...s2 });
+        if (!sw()) {
+          const to = sig ? { limits, signal: sig } : { limits };
+          for await (const ev of session.runTurn(t.prompt, to)) {
+            events.push(ev);
+            if (ev.type === "text_delta") text += ev.delta;
+            else if (ev.type === "turn_end") turnEnd = ev;
+          }
+        }
       }
+    } catch (err) {
+      if (!sw(turnEnd)) throw err;
     } finally {
-      await session.close();
+      sig?.removeEventListener("abort", onAbort);
+      if (session) await session.close();
+      deps.onTurnDone?.(t.runId);
     }
-    return { events, text, turnEnd };
+    return { events, text, turnEnd, provenance, abortedBySwitch: sw(turnEnd) };
   }
   async function execJob(spec: JobIn, machineId: string, ctx: JobRunContext) {
     const jobId = `job:${spec.runId}:${++jobSeq}`;
@@ -282,14 +321,25 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
       const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
       const zone = await deps.wall.createZone(zSpec);
-      let turn: { events: P.HarnessEvent[]; text: string; turnEnd?: TurnEndEvent };
+      let turn: Awaited<ReturnType<typeof runTurn>>;
       try {
         const instr = buildTurnInstructions(req.instructions, run, laneId, now());
-        const t1 = { sid: safeSid(runId, attemptId), role: "worker" as const, instr };
-        const t2 = { prompt: req.prompt, tools: buildZoneTools(zone), ws: zone.workspaceDir };
-        turn = await runTurn({ ...t1, ...t2 });
+        const t1 = { runId, attemptId, laneId, sid: safeSid(runId, attemptId) };
+        const t2 = { role: "worker" as const, instr, prompt: req.prompt };
+        const t3 = { tools: buildZoneTools(zone), ws: zone.workspaceDir };
+        turn = await runTurn({
+          ...t1,
+          ...t2,
+          ...t3,
+          turnSignal: req.turnSignal,
+          runSignal: req.runSignal,
+        });
       } finally {
         await zone.destroy();
+      }
+      if (turn.abortedBySwitch) {
+        await wt.destroy();
+        return { abortedBySwitch: true as const, harnessEvents: turn.events };
       }
       if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
         throw new ThermiteError(
@@ -297,6 +347,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           turn.turnEnd.error
             ? `Model turn failed: ${turn.turnEnd.error}`
             : `Model turn stopped (${turn.turnEnd.stopReason})`,
+          { model: turn.provenance },
         );
       }
       const msg = req.commitMessage ?? `Attempt ${attemptId}`;
@@ -304,8 +355,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const commit = await commitTrialChanges(wt.worktreeDir, cOpts);
       const summary = turn.text.trim() || `Submitted ${attemptId}`;
       const sub = { type: "attempt.submitted" as const, runId, laneId, attemptId, parentId };
-      await dispatch({ ...sub, commitRef: commit.commitRef, summary });
-      return { wt, turn, commit };
+      await dispatch({ ...sub, commitRef: commit.commitRef, summary, model: turn.provenance });
+      return { abortedBySwitch: false as const, wt, turn, commit };
     } catch (e) {
       await wt.destroy();
       throw e;
@@ -354,16 +405,34 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const packed = packMetrics(bVals, cVals, heldOutOk, opts);
     return { ok: true as const, schedule, ...packed, heldOutOk };
   }
+  const switchedBase = (attemptId: string, harnessEvents: P.HarnessEvent[]) => {
+    const a = { attemptId, commitRef: "", promoted: false, held: false };
+    return { ...a, abortedBySwitch: true as const, harnessEvents, changedFiles: [] as string[] };
+  };
+  const doneTail = (ev: P.HarnessEvent[], changedFiles: string[]) => ({
+    abortedBySwitch: false as const,
+    harnessEvents: ev,
+    changedFiles,
+  });
   async function runHillClimbAttempt(req: HillClimbAttemptRequest) {
     const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
     assertDevicesDrained(st(), req.machineId, deviceIds);
-    const { wt, turn, commit } = await runWorkerTrial(req);
+    const trial = await runWorkerTrial(req);
+    if (trial.abortedBySwitch) {
+      const sb = switchedBase(req.attemptId, trial.harnessEvents);
+      return {
+        ...sb,
+        blockSchedule: [] as BlockOrder[],
+        verdict: undefined as M.Verdict | undefined,
+      };
+    }
+    const { wt, turn, commit } = trial;
     try {
       const mIn = { ...req, deviceIds, baselineRef: wt.baseCommit, candidateRef: commit.commitRef };
       const meas = await measureInterleaved(mIn);
       const { attemptId, runId } = req;
       const b1 = { attemptId, commitRef: commit.commitRef, blockSchedule: meas.schedule };
-      const tail = { harnessEvents: turn.events, changedFiles: commit.changedFiles };
+      const tail = doneTail(turn.events, commit.changedFiles);
       if (!meas.ok) {
         const f = { verdict: undefined as M.Verdict | undefined, promoted: false, held: false };
         return { ...b1, ...f, jobOutcome: meas.outcome, ...tail };
@@ -419,7 +488,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const { runId, attemptId, laneId, machineId, snapshotDir } = req;
     if (!M.isMachineEligible(st().machines[machineId]))
       throw conflict(`Machine "${machineId}" ineligible`);
-    const { wt, turn, commit } = await runWorkerTrial(req);
+    const trial = await runWorkerTrial(req);
+    if (trial.abortedBySwitch)
+      return {
+        ...switchedBase(attemptId, trial.harnessEvents),
+        verdict: { outcome: "invalid" as const, summary: "aborted_by_switch" },
+      };
+    const { wt, turn, commit } = trial;
     try {
       let [vOk, tOk, primary] = [1, 1, undefined as number | undefined];
       for (const g of req.goals) {
@@ -452,7 +527,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       if (primary !== undefined) cm.primary = primary;
       const jCtx = { runId, attemptId, mode: "goal" as const, candidateMetrics: cm };
       const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass");
-      const tail = { harnessEvents: turn.events, changedFiles: commit.changedFiles };
+      const tail = doneTail(turn.events, commit.changedFiles);
       return { attemptId, commitRef: commit.commitRef, ...res, ...tail };
     } finally {
       await wt.destroy();
@@ -464,10 +539,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const run = requireActiveRun(runId);
     const { archived, blocked } = await Res.fetchAndArchiveSeeds(seeds, req.fetchOptions);
     const collected: Res.ResearchCitation[] = [];
-    const instr = buildTurnInstructions(req.instructions, run, req.laneId ?? "research", now());
-    const t1 = { sid: safeSid(runId, "research"), role: "research" as const, instr };
-    const t2 = { prompt: req.prompt, tools: buildResearchTools(archived, collected) };
-    const turn = await runTurn({ ...t1, ...t2 });
+    const [aid, laneId] = [req.attemptId ?? `${runId}:report`, req.laneId ?? "research"];
+    const instr = buildTurnInstructions(req.instructions, run, laneId, now());
+    const t1 = { runId, attemptId: aid, laneId, sid: safeSid(runId, "research") };
+    const t2 = { role: "research" as const, instr, prompt: req.prompt };
+    const turn = await runTurn({ ...t1, ...t2, tools: buildResearchTools(archived, collected) });
     const claims = [...collected, ...rounds.flatMap((r) => r.citations ?? [])];
     const { verified, rejected } = Res.verifyCitations(archived, claims);
     for (const r of rounds) {
@@ -484,7 +560,6 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const report = Res.synthesizeResearchReport({ ...repIn, rounds: reportRounds });
     const [vq, fq, sa] = [verified.length, rejected.length, archived.length];
     const cm = { verifiedQuotes: vq, fabricatedQuotes: fq, sourcesArchived: sa };
-    const aid = req.attemptId ?? `${runId}:report`;
     const rCtx = { runId, attemptId: aid, mode: "research" as const, candidateMetrics: cm };
     const { verdict } = await judge.evaluate(rCtx);
     const out1 = { archived, blocked, verifiedCitations: verified, rejectedCitations: rejected };

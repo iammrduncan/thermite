@@ -181,6 +181,59 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     }),
     "settings.get": () => ({ settings: { theme: "thermite" } }),
     "settings.update": (i) => ({ settings: i.patch }),
+    "providers.list": () => ({
+      providers: [
+        {
+          id: "prv_1",
+          kind: "anthropic",
+          name: "Anthropic",
+          authKind: "api_key",
+          apiShape: "anthropic_messages",
+          baseUrl: "https://api.anthropic.com/v1",
+          enabled: true,
+          hasSecret: true,
+          isDefault: true,
+          defaultModel: "claude-sonnet-4-5",
+          defaultEffort: "high",
+          createdAt: "2026-11-28T00:00:00Z",
+          updatedAt: "2026-11-28T00:00:00Z",
+        },
+      ],
+    }),
+    "providers.models": (i) => ({
+      providerId: i.providerId,
+      models: [
+        {
+          id: "claude-sonnet-4-5",
+          name: "Claude Sonnet 4.5",
+          contextWindow: 200_000,
+          supportsToolUse: true,
+          supportsReasoning: true,
+          supportedEfforts: ["low", "medium", "high"],
+        },
+      ],
+      source: i.refresh ? "live" : "cache",
+      cachedAt: "2026-11-28T12:00:00Z",
+    }),
+    "providers.update": (i) => ({
+      provider: {
+        id: i.providerId,
+        kind: "anthropic",
+        name: i.name ?? "Anthropic",
+        authKind: "api_key",
+        apiShape: "anthropic_messages",
+        baseUrl: "https://api.anthropic.com/v1",
+        enabled: i.enabled ?? true,
+        hasSecret: true,
+        isDefault: i.setAsWorkspaceDefault ?? true,
+        ...(i.defaultModel ? { defaultModel: i.defaultModel } : {}),
+        ...(i.defaultEffort ? { defaultEffort: i.defaultEffort } : {}),
+        ...(i.modelIds ? { modelIds: i.modelIds } : {}),
+        ...(i.contextWindow ? { contextWindow: i.contextWindow } : {}),
+        createdAt: "2026-11-28T00:00:00Z",
+        updatedAt: "2026-11-28T12:00:00Z",
+      },
+    }),
     "tokens.list": () => ({ grants: [sampleGrantSummary] }),
     "tokens.create": (i) => ({
       grant: { ...sampleGrantSummary, label: i.label, principalKind: i.principalKind },
@@ -232,6 +285,14 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "kb.item_write": { collectionId: "col-1", title: "Note", content: "Details" },
   "settings.get": { section: "providers" },
   "settings.update": { patch: { defaultWall: "wall-tools" } },
+  "providers.list": {},
+  "providers.models": { providerId: "prv_1", refresh: true },
+  "providers.update": {
+    providerId: "prv_1",
+    defaultModel: "claude-sonnet-4-5",
+    defaultEffort: "high",
+    setAsWorkspaceDefault: true,
+  },
   "tokens.list": { includeRevoked: false },
   "tokens.create": {
     label: "Agent",
@@ -247,7 +308,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 35);
+    assert.equal(CORE_ACTIONS.length, 38);
 
     const names = new Set<string>();
     const routes = new Set<string>();
@@ -329,6 +390,9 @@ describe("compileMcpTools policy filtering", () => {
     assert.equal(delegateNames.has("runs_close"), true);
     assert.equal(delegateNames.has("terminal_input"), true);
     assert.equal(delegateNames.has("plugins_list"), true);
+    assert.equal(delegateNames.has("providers_list"), true);
+    assert.equal(delegateNames.has("providers_models"), true);
+    assert.equal(delegateNames.has("providers_update"), true);
     // Excluded by default from autonomous_delegate:
     for (const excluded of [
       "tokens_list",
@@ -345,6 +409,9 @@ describe("compileMcpTools policy filtering", () => {
     assert.equal(viewerNames.has("runs_list"), true);
     assert.equal(viewerNames.has("kb_search"), true);
     assert.equal(viewerNames.has("machines_list"), true);
+    assert.equal(viewerNames.has("providers_list"), true);
+    assert.equal(viewerNames.has("providers_models"), true);
+    assert.equal(viewerNames.has("providers_update"), false);
     assert.equal(viewerNames.has("runs_start"), false);
     assert.equal(viewerNames.has("attempts_rejudge"), false);
     assert.equal(viewerNames.has("live_toggle"), false);
@@ -353,6 +420,9 @@ describe("compileMcpTools policy filtering", () => {
     const opNames = new Set(operatorTools.map((t) => t.name));
     assert.equal(opNames.has("runs_start"), true);
     assert.equal(opNames.has("attempts_rejudge"), true);
+    assert.equal(opNames.has("providers_list"), true);
+    assert.equal(opNames.has("providers_models"), true);
+    assert.equal(opNames.has("providers_update"), false);
     assert.equal(opNames.has("promotions_approve"), false);
     assert.equal(opNames.has("runs_close"), false);
 
@@ -763,5 +833,276 @@ describe("createThermiteClient", () => {
     );
     assert.equal(fetchCount, beforeInvalid, "invalid input must fail before fetch");
     responseQueue = [];
+  });
+});
+
+describe("providers & run model selection actions", () => {
+  it("providers.update rejects baseUrl, credential keys, and invalid model/effort values via strict schema", async () => {
+    const door = createDoorExecutor({ handlers: buildAllCoreHandlers() });
+    const ownerAuth = { principalId: "owner-1", grant: ownerGrant, nowMs: NOW };
+
+    // Valid non-secret update and explicit null clears
+    const updated = await door.execute(
+      "providers.update",
+      {
+        providerId: "prv_1",
+        name: "Anthropic Primary",
+        enabled: true,
+        defaultModel: "claude-sonnet-4-5",
+        defaultEffort: "high",
+        modelIds: ["claude-sonnet-4-5", "claude-opus-4-1"],
+        contextWindow: 200_000,
+        setAsWorkspaceDefault: true,
+      },
+      ownerAuth,
+    );
+    assert.equal(updated.provider.defaultModel, "claude-sonnet-4-5");
+    assert.equal(updated.provider.defaultEffort, "high");
+
+    const cleared = await door.execute(
+      "providers.update",
+      { providerId: "prv_1", defaultModel: null, defaultEffort: null, contextWindow: null },
+      ownerAuth,
+    );
+    assert.equal(cleared.provider.defaultModel, undefined);
+
+    // Strictly reject baseUrl, credentials, headers, and unknown keys
+    for (const forbidden of [
+      { providerId: "prv_1", baseUrl: "https://evil.example/v1" },
+      { providerId: "prv_1", apiKey: "sk-secret" },
+      { providerId: "prv_1", accessToken: "tok-secret" },
+      { providerId: "prv_1", refreshToken: "ref-secret" },
+      { providerId: "prv_1", headers: { authorization: "Bearer x" } },
+      { providerId: "prv_1", secret: "s" },
+      { providerId: "prv_1", kind: "openai" },
+      { providerId: "prv_1", defaultModel: "   " },
+      { providerId: "prv_1", defaultModel: "bad\nid" },
+      { providerId: "prv_1", defaultModel: "é".repeat(513) },
+      { providerId: "prv_1", defaultEffort: "high; rm -rf /" },
+    ]) {
+      await assert.rejects(
+        () => door.execute("providers.update", forbidden, ownerAuth),
+        (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+        `expected VALIDATION_ERROR for ${JSON.stringify(forbidden)}`,
+      );
+    }
+
+    // Internal principals are unconditionally denied providers.* and runs.update_config
+    for (const callerKind of ["run_worker", "run_advisor"] as const) {
+      for (const action of [
+        ["providers.list", {}],
+        ["providers.models", { providerId: "prv_1" }],
+        ["providers.update", { providerId: "prv_1", enabled: false }],
+        [
+          "runs.update_config",
+          { runId: "run-1", patch: { models: { default: { modelId: "m1" } } } },
+        ],
+      ] as const) {
+        await assert.rejects(
+          () =>
+            door.execute(action[0], action[1], {
+              principalId: "internal-1",
+              grant: ownerGrant,
+              callerKind,
+              nowMs: NOW,
+            }),
+          (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+        );
+      }
+    }
+  });
+
+  it("validates models on runs.start & runs.update_config, enforces run-scoped grants, and exposes provenance", async () => {
+    const baseHandlers = buildAllCoreHandlers();
+    const prov = {
+      providerId: "prv_1",
+      providerKind: "anthropic",
+      providerName: "Anthropic",
+      modelId: "claude-sonnet-4-5",
+      effort: "high",
+      harness: "libfx",
+    };
+    const customHandlers: CoreActionHandlers = {
+      ...baseHandlers,
+      "runs.list": () => ({
+        runs: [
+          {
+            runId: "run-1",
+            campaignId: "camp-1",
+            mode: "hill_climb",
+            status: "running",
+            live: false,
+            createdAt: "2026-11-28T00:00:00Z",
+            models: {
+              default: { providerId: "prv_1", modelId: "claude-opus-4-1", effort: "xhigh" },
+            },
+            activeModel: prov,
+          },
+        ],
+      }),
+      "attempts.list": (i) => ({
+        attempts: [
+          {
+            attemptId: "att-1",
+            runId: i.runId,
+            laneId: "lane-1",
+            commitRef: "abc1234",
+            summary: "vectorize loop",
+            status: "judged",
+            promoted: false,
+            model: prov,
+          },
+        ],
+      }),
+      "campaigns.dry_run": () => ({
+        valid: true,
+        mode: "hill_climb",
+        planSummary: "1 lane",
+        matchedMachines: ["m-1"],
+        warnings: [],
+        modelCheck: {
+          ok: true,
+          source: "workspace_default",
+          providerId: "prv_1",
+          providerKind: "anthropic",
+          modelId: "claude-sonnet-4-5",
+          effort: "high",
+          summary: "Anthropic / claude-sonnet-4-5 (high)",
+        },
+      }),
+    };
+    const door = createDoorExecutor({ handlers: customHandlers });
+    const ownerAuth = { principalId: "owner-1", grant: ownerGrant, nowMs: NOW };
+
+    // Valid runs.start with nested models + runs.update_config with null clears and applyMode
+    await door.execute(
+      "runs.start",
+      {
+        campaignId: "camp-1",
+        models: {
+          default: { providerId: "prv_1", modelId: "claude-sonnet-4-5", effort: "high" },
+          fallback: { modelId: "claude-haiku-4-5" },
+          roles: { planner: { effort: "xhigh" } },
+          lanes: { "lane-1": { modelId: "claude-opus-4-1" } },
+        },
+      },
+      ownerAuth,
+    );
+
+    const upd = await door.execute(
+      "runs.update_config",
+      {
+        runId: "run-1",
+        patch: {
+          live: true,
+          models: {
+            default: { effort: "xhigh" },
+            fallback: null,
+            roles: { planner: null },
+            lanes: { "lane-1": null },
+          },
+        },
+        applyMode: "apply_now",
+      },
+      ownerAuth,
+    );
+    assert.equal(upd.runId, "run-1");
+
+    // Reject secret keys, bad effort, bad applyMode, or >1024B modelId
+    for (const bad of [
+      { runId: "run-1", patch: { models: { default: { apiKey: "sk-1" } } } },
+      { runId: "run-1", patch: { models: { default: { baseUrl: "http://evil" } } } },
+      { runId: "run-1", patch: { models: { default: { effort: "ultra" } } } },
+      { runId: "run-1", patch: { models: { default: { modelId: "x".repeat(1025) } } } },
+      { runId: "run-1", patch: {}, applyMode: "immediate" },
+    ]) {
+      await assert.rejects(
+        () => door.execute("runs.update_config", bad, ownerAuth),
+        (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+      );
+    }
+
+    // Run-scoped grant can update run-1 only, and cannot update run-2 or global providers
+    const scopedOp = createGrantFromProfile({
+      id: "g-run1",
+      label: "Run 1 operator",
+      profile: "operator",
+      grantedBy: "owner-1",
+      scope: { runIds: ["run-1"] },
+    });
+    const scopedAuth = { principalId: "op-1", grant: scopedOp, nowMs: NOW };
+    await door.execute(
+      "runs.update_config",
+      { runId: "run-1", patch: { models: { default: { modelId: "claude-opus-4-1" } } } },
+      scopedAuth,
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "runs.update_config",
+          { runId: "run-2", patch: { models: { default: { modelId: "claude-opus-4-1" } } } },
+          scopedAuth,
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      () => door.execute("providers.update", { providerId: "prv_1", enabled: false }, scopedAuth),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // Provenance fields round-trip on runs.list, attempts.list, and campaigns.dry_run
+    const rl = await door.execute("runs.list", {}, ownerAuth);
+    assert.equal(rl.runs[0]?.activeModel?.modelId, "claude-sonnet-4-5");
+    assert.equal(rl.runs[0]?.models?.default?.modelId, "claude-opus-4-1");
+    const al = await door.execute("attempts.list", { runId: "run-1" }, ownerAuth);
+    assert.equal(al.attempts[0]?.model?.providerId, "prv_1");
+    const dr = await door.execute("campaigns.dry_run", { yaml: "name: x\n" }, ownerAuth);
+    assert.equal(dr.modelCheck?.source, "workspace_default");
+  });
+
+  it("ThermiteClient round-trips providers.list, providers.models?refresh=true, and PATCH providers.update", async () => {
+    const calls: { url: string; method?: string; body?: string }[] = [];
+    const sampleProv = {
+      id: "prv_1",
+      kind: "openai",
+      name: "OpenAI",
+      authKind: "api_key",
+      apiShape: "openai_chat",
+      baseUrl: "https://api.openai.com/v1",
+      enabled: true,
+      hasSecret: true,
+      isDefault: true,
+      defaultModel: "gpt-5.4",
+      createdAt: "2026-11-28T00:00:00Z",
+      updatedAt: "2026-11-28T00:00:00Z",
+    };
+    const client = createThermiteClient({
+      baseUrl: "https://control.example",
+      fetch: async (input, init = {}) => {
+        const url = String(input);
+        calls.push({ url, method: init.method, body: init.body ? String(init.body) : undefined });
+        if (url.endsWith("/v1/providers"))
+          return new Response(JSON.stringify({ providers: [sampleProv] }), { status: 200 });
+        if (url.includes("/models"))
+          return new Response(
+            JSON.stringify({ providerId: "prv_1", models: [{ id: "gpt-5.4" }], source: "live" }),
+            { status: 200 },
+          );
+        return new Response(JSON.stringify({ provider: sampleProv }), { status: 200 });
+      },
+    });
+    const list = await client.call("providers.list", {});
+    assert.equal(list.providers[0]?.isDefault, true);
+    const models = await client.call("providers.models", { providerId: "prv_1", refresh: true });
+    assert.equal(models.source, "live");
+    assert.equal(calls[1]?.url, "https://control.example/v1/providers/prv_1/models?refresh=true");
+    const upd = await client.call("providers.update", {
+      providerId: "prv_1",
+      defaultModel: "gpt-5.4",
+      setAsWorkspaceDefault: true,
+    });
+    assert.equal(upd.provider.defaultModel, "gpt-5.4");
+    assert.equal(calls[2]?.method, "PATCH");
+    assert.equal(calls[2]?.url, "https://control.example/v1/providers/prv_1");
   });
 });

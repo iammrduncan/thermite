@@ -52,7 +52,7 @@ export function ProviderMark({
     <span
       aria-hidden="true"
       style={{ width: size, height: size, fontSize: size * 0.45 }}
-      className="grid shrink-0 place-items-center rounded-[24%] bg-muted font-semibold text-neutral-900 dark:bg-neutral-100"
+      className="grid shrink-0 place-items-center rounded-[24%] bg-neutral-100 font-semibold text-neutral-900"
     >
       {!logos ? null : logo ? (
         <img

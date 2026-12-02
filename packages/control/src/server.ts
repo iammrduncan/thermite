@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import type { DoorExecutor } from "@thermite/core/api";
-import type { Effect } from "@thermite/core/machine";
+import type { Effect, ModelApplyMode } from "@thermite/core/machine";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import { WebSocketServer } from "ws";
 import { assertNotInternalCaller } from "./auth/index.ts";
@@ -20,6 +20,7 @@ import {
   type TestProviderResult,
 } from "./door/index.ts";
 import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
+import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
 import { createProviderStore, type ProviderStore } from "./providers/index.ts";
 import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
 import { createSecretsStore, type SecretsStore } from "./secrets.ts";
@@ -41,9 +42,11 @@ type O5 = {
   dataDir?: S;
   controlRequestsDir?: S;
   providerStore?: ProviderStore;
+  providerModelCache?: ProviderModelCache;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
+  onRunConfigUpdated?: (runId: S, applyMode?: ModelApplyMode) => void;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
   onReverifyMachine?: OnReverifyMachine;
@@ -54,6 +57,7 @@ type S2 = { door: DoorExecutor; record: ControlRecord; sql: PluginSql; bus?: B.C
 type S3 = {
   secrets?: SecretsStore;
   providerStore?: ProviderStore;
+  providerModelCache: ProviderModelCache;
   jobTokens: JobTokenStore;
   pluginHost?: PluginHost;
   machineTransports: ReadonlyMap<S, S>;
@@ -121,6 +125,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const secrets = opts.secrets ?? (kp ? await createSecretsStore(sql, kp) : undefined);
   const providerStore =
     opts.providerStore ?? (secrets ? createProviderStore(sql, secrets) : undefined);
+  const providerModelCache =
+    opts.providerModelCache ??
+    createProviderModelCache({
+      now,
+      ...(opts.resolveProviderHost ? { resolveHost: opts.resolveProviderHost } : {}),
+    });
   const record =
     opts.record ?? (await createControlRecord({ sql, bus, now, onEffect: opts.onEffect }));
   const jobTokens = opts.jobTokens ?? createJobTokenStore({ now });
@@ -132,6 +142,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   const door = createControlDoor({
     ...d1,
     natsUsersConfig: opts.natsUsersConfig,
+    providerStore,
+    providerModelCache,
+    resolveProviderHost: opts.resolveProviderHost,
+    onRunConfigUpdated: opts.onRunConfigUpdated,
     onPluginInstall: opts.onPluginInstall,
     onPluginUninstall: opts.onPluginUninstall,
   });
@@ -183,6 +197,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     bus,
     pluginHost,
     providerStore,
+    providerModelCache,
     natsUrl,
     wsFallbackUrl,
     busCaPem,
@@ -203,7 +218,16 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onReverifyMachine: opts.onReverifyMachine,
   });
   const c1 = { server, url, port, natsUrl, wsFallbackUrl, door, record };
-  const c2 = { sql, bus, secrets, providerStore, jobTokens, pluginHost, machineTransports: mt };
+  const c2 = {
+    sql,
+    bus,
+    secrets,
+    providerStore,
+    providerModelCache,
+    jobTokens,
+    pluginHost,
+    machineTransports: mt,
+  };
   const close = async () => {
     for (const s of subs) s.unsubscribe();
     await wsProxy?.close();

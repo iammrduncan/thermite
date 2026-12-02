@@ -12,6 +12,9 @@ export type NeedResolution = "approve" | "decline" | "override" | "resume" | "di
 export type AuditTimeoutAction = "proceed" | "need_owner";
 export type VerdictOutcome = "pass" | "fail" | "improve" | "regress" | "neutral" | "invalid";
 export type GitAction = "push" | "pr" | "tag" | "none";
+export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh";
+export type ModelRole = "worker" | "planner" | "advisor" | "research";
+export type ModelApplyMode = "next_attempt" | "apply_now";
 
 type PT = "runs" | "lanes" | "machines" | "jobs" | "attempts" | "hypotheses" | "needs";
 export type ProjectionTable = PT;
@@ -87,6 +90,20 @@ export type ScopedDirective = R<Dir1 & Dir2 & { createdAt?: number; expiresAt?: 
 type Job1 = { jobId: string; runId: string; attemptId?: string; laneId?: string };
 type Job2 = { commitRef?: string; deviceIds: Strs; kind: JobKind; deadlineAt: number };
 export type JobSpec = R<Job1 & Job2 & { rejudgeOf?: string; reason?: string }>;
+type MS1 = { providerId?: string; providerKind?: string; modelId?: string };
+type MSpec = MS1 & { effort?: ReasoningEffort };
+export type ModelSpec = R<MSpec>;
+export type ModelSpecPatch = R<{ [K in keyof MSpec]?: MSpec[K] | null }>;
+type MRoles<V> = Readonly<Partial<Record<ModelRole, V>>>;
+type MLanes<V> = Readonly<Record<string, V>>;
+type MP = ModelSpec | ModelSpecPatch | null;
+type RMC1 = { default?: ModelSpec; fallback?: ModelSpec; roles?: MRoles<ModelSpec> };
+export type RunModelConfig = R<RMC1 & { lanes?: MLanes<ModelSpec> }>;
+type RMCP1 = { default?: MP; fallback?: MP; roles?: MRoles<MP> | null };
+export type RunModelConfigPatch = R<RMCP1 & { lanes?: MLanes<MP> | null }>;
+type Prov1 = { providerId?: string; providerKind?: string; providerName?: string };
+type Prov2 = { modelId: string; effort?: string; harness?: string };
+export type AttemptModelProvenance = R<Prov1 & Prov2>;
 type Cfg1 = { mode: RunMode; live: boolean; gitPolicy: GitChampionPolicy; harness?: string };
 type Cfg2 = { plannerModel?: string; plannerFallbackModel?: string; infraCrashLimit?: number };
 type Cfg3 = { identicalBuildLimit?: number; plannerInvalidEpochLimit?: number };
@@ -96,5 +113,8 @@ type Cfg5 = {
   defaultJobTimeoutMs?: number;
   caps?: RunCaps;
   resources?: ResourceAllocation;
+  models?: RunModelConfig;
 };
 export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4 & Cfg5>;
+export type RunConfigPatch = Omit<Partial<RunConfig>, "models"> &
+  R<{ models?: RunModelConfigPatch | null }>;

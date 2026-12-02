@@ -251,6 +251,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         kind: "ollama",
         name: "Local Ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
       });
 
       // Enroll a CPU runner and mark wall verified
@@ -469,6 +470,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         kind: "ollama",
         name: "Local Ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
       });
       const r2 = await rt.server.door.execute("runs.start", { campaignId: cmp.campaignId }, auth);
       await waitFor(
@@ -615,6 +617,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         kind: "ollama",
         name: "Local Ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
       });
 
       const { token } = await rt.server.door.execute(
@@ -797,6 +800,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
           kind: "ollama",
           name: "Local Ollama",
           baseUrl: "http://127.0.0.1:11434/v1",
+          config: { defaultModel: "llama3.1" },
         });
         const { token } = await rt.server.door.execute(
           "machines.token_create",
@@ -972,6 +976,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         kind: "ollama",
         name: "Local Ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
       });
       const { token } = await rt.server.door.execute(
         "machines.token_create",
@@ -1141,6 +1146,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
           kind: "ollama",
           name: "Local Ollama",
           baseUrl: "http://127.0.0.1:11434/v1",
+          config: { defaultModel: "llama3.1" },
         });
         const { token } = await rtPub.server.door.execute(
           "machines.token_create",
@@ -1227,6 +1233,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         kind: "ollama",
         name: "Local Ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
       });
 
       const enrollAndVerify = async (
@@ -1622,6 +1629,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         kind: "ollama",
         name: "Local Ollama",
         baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
       });
 
       const { token } = await rt.server.door.execute(

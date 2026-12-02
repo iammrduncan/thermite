@@ -86,12 +86,12 @@ On every confirmed promotion, the bundled `git-sync` plugin applies `git.onChamp
 
 ## Unified API, MCP & CLI parity
 
-Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `35` actions):
+Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `38` actions):
 
 - **REST (`/v1/*`) & Live Portal (`/docs`):** Auto-generated OpenAPI 3.1 (`/v1/openapi.json`), machine-readable catalog (`/v1/catalog.json`), and interactive Magnesium portal at `/docs`.
-- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`35 / 35`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
+- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`38 / 38`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
 - **Composable delegation (`@thermite/core/policy`):** Built-in profiles (`viewer`, `operator`, `autonomous_delegate`, `owner`) allow full autonomous campaign delegation without hardcoded owner-only walls, while internal `run_worker` and `run_advisor` principals are structurally denied the Control Door regardless of grant.
-- **Unified CLI (`packages/cli`):** Auto-registers all `35` Core actions alongside `15` ergonomic workflows (`init`, `run`, `status`, `pull`, `machine token`, `join`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
+- **Unified CLI (`packages/cli`):** Auto-registers all `38` Core actions alongside `15` ergonomic workflows (`init`, `run`, `status`, `pull`, `machine token`, `join`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
 
 See the auto-generated [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) for every route, MCP tool, CLI command, schema field, and policy matrix.
 
@@ -105,8 +105,8 @@ Control serves the React 19 / Vite Web UI (`packages/ui`) at `/` and the interac
 - **Home / Needs you** (auto-clearing readiness strip + non-blocking approval cards)
 - **Compute** (`machine › device` inventory + copy-only masked `thermite join` tokens)
 - **Knowledge** (PostgreSQL 18 FTS + `pg_trgm` collections & search, excluding compaction transcripts by default)
-- **Campaigns + Run** (sticky campaign creator, dry-run, Summary, Live SSE trace, Attempts, Results)
-- **Setup** (Providers, Git, PolicyGrant tokens, Plugins, System status & updates)
+- **Campaigns + Run** (sticky campaign creator with per-run `Model` & effort picker, dry-run, live mid-run model switching & recovery, Summary, Live SSE trace, Attempts with immutable model provenance, Results)
+- **Setup** (Providers with live `/models` refresh & per-provider default models, Git, PolicyGrant tokens, Plugins, System status & updates)
 
 ---
 
@@ -130,7 +130,7 @@ flowchart TB
 
 | Package | Role |
 | --- | --- |
-| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 35-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure KB query/chunker/RRF, and `PluginHost`. |
+| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 38-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure KB query/chunker/RRF, and `PluginHost`. |
 | [`packages/control`](packages/control) | Production `thermite-control` daemon: single-writer `EVENTS` -> PostgreSQL 18 (`postgres.js` + `plugin_<name>` schemas), NATS provisioning & WSS `/nats` proxy, read-only Git Smart HTTP mirror, AES-256-GCM sealed secrets, 3-tier control walls (`wall-tools` with virtual bash, `wall-os`, `wall-microsandbox`), campaign modes + statistical judge, PG 18 FTS KB, and bundled `git-sync`. |
 | [`packages/runner`](packages/runner) | Hardware-only `thermite-runner` daemon (zero Postgres, zero UI, zero model keys): `thermite join`, Ed25519 NKey auth, `device-cpu` / `device-cuda` / `device-metal`, hardened `wall-container` + fail-closed `selfTest()`, `-pgid` process-group timeout kills, and `systemd` / `launchd` units. |
 | [`packages/harness-libfx`](packages/harness-libfx) | Built-in agent execution loop on `libfx` (`createFxEngine`) behind `HarnessPlugin`: fenced PostgreSQL checkpoints, LAN HTTP loopback routing, Anthropic Messages caching translator, SSE usage telemetry, stall/retry guards, and 60 KiB UTF-8 tool caps. |

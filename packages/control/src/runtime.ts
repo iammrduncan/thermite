@@ -14,8 +14,9 @@ import type {
   PluginActionBinding,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
-import { ThermiteError } from "@thermite/core/errors";
+import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
+  type AttemptModelProvenance,
   type ControlState,
   type Effect,
   hasOpenNeed,
@@ -23,8 +24,11 @@ import {
   type JobSpec,
   type MachineState,
   type MetricSamples,
+  type ModelApplyMode,
+  type ModelRole,
   type ResourceAllocation,
   type RunState,
+  resolveRunModelSpec,
 } from "@thermite/core/machine";
 import {
   createPluginHost,
@@ -62,6 +66,7 @@ import {
   type JobRunContext,
   type JobRunner,
   type JobRunResult,
+  type ResolvedAttemptModel,
   registerDefaultJudge,
   type StatisticalJudgeOptions,
 } from "./engine/index.ts";
@@ -76,9 +81,11 @@ import {
   resolvePluginsDir,
 } from "./plugins/loader.ts";
 import {
+  createProviderModelCache,
   createProviderStore,
   getProviderCatalogEntry,
-  listProviderModels,
+  type ProviderModelCache,
+  type ProviderStore,
 } from "./providers/index.ts";
 import {
   type CloseablePluginSql,
@@ -512,6 +519,87 @@ function normalizeMetrics(m: MetricSamples | undefined, metric: string): MetricS
     ? { ...m, primary: named }
     : m;
 }
+const AUTH_ERR_RE =
+  /\bHTTP\s*(?:401|403)\b|\b(?:invalid_api_key|authentication_error|unauthorized|invalid\s+api\s+key|expired\s+token)\b/i;
+const MODEL_ERR_RE =
+  /\b(?:model_not_found|invalid_model|unknown_model|unsupported_model|not_found_error|LIBFX_MODEL_UNSUPPORTED_EFFORT)\b|\bHTTP\s*404\b|\bHTTP\s*400\b[^\n]*\b(?:model|effort|reasoning|thinking)\b|\bmodel\b[^.\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+supported|unsupported|invalid|unknown|deprecated)\b|\b(?:unsupported|invalid)\b[^.\n]{0,60}\b(?:model|effort|reasoning)\b/i;
+const nonEmpty = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+const modelBlock = (reason: "no_provider" | "no_model", tag: string, msg: string) =>
+  new ThermiteError("CONFLICT", msg, { blockReason: reason, blockTag: tag });
+
+export function classifyModelTurnError(err: unknown) {
+  const msg = errMsg(err);
+  if ((isThermiteError(err) && err.code === "UNAUTHORIZED") || AUTH_ERR_RE.test(msg))
+    return { reason: "provider_auth" as const, tag: "provider_auth" };
+  return MODEL_ERR_RE.test(msg) ? { reason: "model_not_found" as const, tag: "model" } : null;
+}
+
+type RMO1 = { run: RunState; role: ModelRole; laneId?: string; harnessId: string };
+type RMO2 = { providerStore: ProviderStore; modelCache: ProviderModelCache; fetch?: typeof fetch };
+export async function resolveAttemptModel(
+  opts: Readonly<RMO1 & RMO2 & { skipUnmockedProbe?: boolean }>,
+): Promise<ResolvedAttemptModel> {
+  const { run, role, laneId, providerStore, modelCache } = opts;
+  const spec = resolveRunModelSpec(run.config, role, laneId, run.planner.usedFallback);
+  const enabled = (await providerStore.listProviders()).filter((p) => p.enabled);
+  const noProv = "No enabled model provider configured. Connect a provider in Setup, then resume.";
+  if (!enabled.length) throw modelBlock("no_provider", "provider", noProv);
+  const wsId = await providerStore.getWorkspaceDefaultProviderId();
+  const byK = (k: string) =>
+    enabled.find((p) => p.id === wsId && p.kind === k) ?? enabled.find((p) => p.kind === k);
+  const provider = spec.providerId
+    ? enabled.find((p) => p.id === spec.providerId)
+    : spec.providerKind
+      ? byK(spec.providerKind)
+      : (enabled.find((p) => p.id === wsId) ?? enabled[0]);
+  if (!provider) {
+    const why = spec.providerId
+      ? `Configured provider "${spec.providerId}" is missing or disabled.`
+      : `No enabled "${spec.providerKind}" provider is configured.`;
+    throw modelBlock(
+      "no_provider",
+      "provider",
+      `${why} Select a provider in Model or Setup, then resume.`,
+    );
+  }
+  const c = provider.config;
+  const firstId = Array.isArray(c.modelIds) ? nonEmpty(c.modelIds.find((x) => nonEmpty(x))) : "";
+  let modelId = nonEmpty(spec.modelId) || nonEmpty(c.defaultModel) || nonEmpty(c.model) || firstId;
+  if (!modelId && !opts.skipUnmockedProbe) {
+    const getC = (id: string) => providerStore.resolveCredentials(id);
+    const fOpt = opts.fetch ? { fetch: opts.fetch } : undefined;
+    const res = await modelCache.getModels(provider, getC, fOpt).catch(() => null);
+    modelId = nonEmpty(res?.models[0]?.id);
+  }
+  if (!modelId) modelId = nonEmpty(getProviderCatalogEntry(provider.kind)?.defaultModels?.[0]);
+  const noMod = `No model configured for "${provider.name}". Choose a model in the Model menu or Setup, then resume.`;
+  if (!modelId) throw modelBlock("no_model", "model", noMod);
+  const rawEff = spec.effort ?? (typeof c.defaultEffort === "string" ? c.defaultEffort : undefined);
+  const effort = rawEff && rawEff !== "default" ? rawEff : undefined;
+  const cw =
+    typeof c.contextWindow === "number" && Number.isInteger(c.contextWindow) && c.contextWindow > 0
+      ? c.contextWindow
+      : undefined;
+  const [maxTurns, hdrs] = [
+    run.config.caps?.maxTurns,
+    Object.keys(provider.headers).length ? { headers: { ...provider.headers } } : {},
+  ];
+  const { id, kind, name, authKind, apiShape, baseUrl } = provider;
+  const provSpec = { id, authKind, apiShape, ...(baseUrl && { baseUrl }), ...hdrs };
+  const onCredentials: HarnessModelConfig["onCredentials"] = async (next) => {
+    await providerStore.updateCredentials(id, next);
+  };
+  const config: HarnessModelConfig = {
+    model: { id: modelId, ...(effort && { effort }), ...(cw && { contextWindow: cw }) },
+    provider: provSpec,
+    credentials: () => providerStore.resolveCredentials(id),
+    onCredentials,
+    ...(maxTurns ? { limits: { maxTurns } } : {}),
+  };
+  const p1 = { providerId: id, providerKind: kind, providerName: name, modelId };
+  return { config, provenance: { ...p1, ...(effort && { effort }), harness: opts.harnessId } };
+}
+
 function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNum: number) {
   const editable = manifest.editable_paths.join(", ");
   const toolGuide =
@@ -740,9 +828,10 @@ export async function bootControlRuntime(
       0o644,
     );
 
-    // 5. Initialize secrets & provider store
+    // 5. Initialize secrets, provider store & live model TTL cache
     const secrets = await createSecretsStore(sql, secretKeyPath);
     const providerStore = createProviderStore(sql, secrets);
+    const providerModelCache = createProviderModelCache(opts.fetch && { fetch: opts.fetch });
 
     // 6. Connect NATS (bounded startup retry), reload synced users.conf, & provision JetStream streams
     let rawBus: ControlBus;
@@ -788,6 +877,9 @@ export async function bootControlRuntime(
     // 9. Orchestrator state, pending JOBS map, and single-consumer bus adapter
     const pendingJobs = new Map<string, PendingJob>();
     const activeRuns = new Map<string, ActiveRun>();
+    const activeWorkerTurns = new Map<string, AbortController>();
+    const abortActiveWorkerTurn = (runId: string) =>
+      activeWorkerTurns.get(runId)?.abort("apply_now");
     const pendingRestarts = new Set<string>();
     const campaignRepos = new Map<string, CachedRepo>();
     const selfTestJobs = new Map<
@@ -1098,56 +1190,36 @@ export async function bootControlRuntime(
       }
       const manifest = parsed.manifest;
 
-      const provider = (await providerStore.listProviders()).find((p) => p.enabled);
-      if (!provider) {
+      const handleModelBlock = async (err: unknown, attemptId?: string): Promise<boolean> => {
+        const d =
+          isThermiteError(err) && err.details && typeof err.details === "object"
+            ? (err.details as Record<string, unknown>)
+            : null;
+        const br = typeof d?.blockReason === "string" ? d.blockReason : "";
+        const c = br ? null : classifyModelTurnError(err);
+        const reason = br || c?.reason || "";
+        if (!reason) return false;
+        const tag = br ? String(d?.blockTag ?? "model") : (c?.tag ?? "model");
+        const prov = d?.model as AttemptModelProvenance | undefined;
+        const pn = prov?.providerName ?? prov?.providerKind ?? "the provider";
+        const summary = br
+          ? errMsg(err)
+          : reason === "provider_auth"
+            ? `Provider auth failed for ${pn} (${errMsg(err)}). Update credentials in Setup or switch providers, then resume.`
+            : `Model ${prov?.modelId ?? "selected model"} was rejected by ${pn} (${errMsg(err)}). Switch to an available model to continue without restarting this run.`;
+        const extra = { ...(attemptId && { attemptId }), ...(prov && { model: prov }) };
+        publishLive(runId, { type: "control.blocked", reason, ...extra, summary });
+        await blockRun(runId, summary, tag, reason);
+        return true;
+      };
+
+      if (!(await providerStore.listProviders()).some((p) => p.enabled)) {
         const summary =
           "No enabled model provider configured. Connect a provider in Setup, then resume this run.";
         publishLive(runId, { type: "control.blocked", reason: "no_provider", summary });
         await blockRun(runId, summary, "provider", "no_provider");
         return;
       }
-      const initialCreds = await providerStore.resolveCredentials(provider.id);
-      const cfgModel =
-        (typeof provider.config.defaultModel === "string" && provider.config.defaultModel.trim()) ||
-        (typeof provider.config.model === "string" && provider.config.model.trim()) ||
-        "";
-      const catModel = getProviderCatalogEntry(provider.kind)?.defaultModels?.[0] ?? "";
-      let probedModel = "";
-      const explicitModel = initialRun.config.plannerModel?.trim() || cfgModel;
-      if (!explicitModel && !opts.harness && (provider.authKind === "chatgpt_plan" || !catModel)) {
-        const liveModels = await listProviderModels(
-          {
-            kind: provider.kind,
-            authKind: provider.authKind,
-            apiShape: provider.apiShape,
-            ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
-            ...(Object.keys(provider.headers).length ? { headers: provider.headers } : {}),
-            ...(initialCreds.apiKey ? { apiKey: initialCreds.apiKey } : {}),
-            ...(initialCreds.accessToken ? { accessToken: initialCreds.accessToken } : {}),
-            ...(initialCreds.accountId ? { accountId: initialCreds.accountId } : {}),
-          },
-          { timeoutMs: 4_000, ...(opts.fetch ? { fetch: opts.fetch } : {}) },
-        ).catch(() => []);
-        probedModel = liveModels[0]?.id ?? "";
-      }
-      const modelId = explicitModel || probedModel || catModel || "gpt-4o-mini";
-      const modelConfig: HarnessModelConfig = {
-        model: { id: modelId },
-        provider: {
-          id: provider.id,
-          authKind: provider.authKind,
-          apiShape: provider.apiShape,
-          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
-          ...(Object.keys(provider.headers).length ? { headers: { ...provider.headers } } : {}),
-        },
-        credentials: () => providerStore.resolveCredentials(provider.id),
-        onCredentials: async (next) => {
-          await providerStore.updateCredentials(provider.id, next);
-        },
-        ...(initialRun.config.caps?.maxTurns
-          ? { limits: { maxTurns: initialRun.config.caps.maxTurns } }
-          : {}),
-      };
 
       const harness: HarnessPlugin =
         opts.harness ??
@@ -1170,6 +1242,32 @@ export async function bootControlRuntime(
           };
         })();
 
+      let curTurnAc: AbortController | null = null;
+      const onTurnDone = (rid: string) => {
+        if (curTurnAc && activeWorkerTurns.get(rid) === curTurnAc) activeWorkerTurns.delete(rid);
+        curTurnAc = null;
+      };
+      const engineHooks = {
+        modelConfig: (req: { runId: string; role: ModelRole; laneId?: string }) =>
+          resolveAttemptModel({
+            run: rec.getState().runs[req.runId] ?? initialRun,
+            role: req.role,
+            laneId: req.laneId,
+            harnessId: harness.id,
+            providerStore,
+            modelCache: srv.providerModelCache,
+            fetch: opts.fetch,
+            skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
+          }),
+        runSignal: signal,
+        getTurnSignal: (rid: string) => {
+          curTurnAc = new AbortController();
+          activeWorkerTurns.set(rid, curTurnAc);
+          return curTurnAc.signal;
+        },
+        onTurnDone,
+      };
+
       if (manifest.mode === "research") {
         const engine = createCampaignEngine({
           record: rec,
@@ -1178,42 +1276,48 @@ export async function bootControlRuntime(
           wall,
           worktrees,
           runJob: async () => ({ outcome: "ok" }),
-          modelConfig,
+          ...engineHooks,
           scratchRoot: scratchDir,
         });
         publishLive(runId, { type: "control.started", mode: "research" });
         const topic = manifest.topic ?? manifest.name;
         const questions = manifest.questions?.length ? manifest.questions : [topic];
-        const res = await engine.runResearchSession({
-          runId,
-          topic,
-          questions,
-          seeds: manifest.seeds ?? [],
-          instructions: `Research "${topic}" using archived sources and record verbatim citations.`,
-          prompt: `Investigate: ${questions.join("; ")}`,
-          rounds: [
-            {
-              hypothesisId: "hyp-1",
-              decision: "support",
-              certainty: "medium",
-              summary: `Initial synthesis for ${topic}`,
-            },
-          ],
-          ...(opts.fetch ? { fetchOptions: { fetch: opts.fetch } } : {}),
-        });
-        publishLive(runId, {
-          type: "control.completed",
-          mode: "research",
-          verdict: res.verdict.outcome,
-        });
-        if (!signal.aborted && rec.getState().runs[runId]?.status === "running") {
-          await rec.dispatch({
-            type: "run.status_changed",
+        try {
+          const res = await engine.runResearchSession({
             runId,
-            status: "completed",
-            reason: "research_completed",
-            actor: CONTROL_ACTOR,
+            topic,
+            questions,
+            seeds: manifest.seeds ?? [],
+            instructions: `Research "${topic}" using archived sources and record verbatim citations.`,
+            prompt: `Investigate: ${questions.join("; ")}`,
+            rounds: [
+              {
+                hypothesisId: "hyp-1",
+                decision: "support",
+                certainty: "medium",
+                summary: `Initial synthesis for ${topic}`,
+              },
+            ],
+            ...(opts.fetch ? { fetchOptions: { fetch: opts.fetch } } : {}),
           });
+          publishLive(runId, {
+            type: "control.completed",
+            mode: "research",
+            verdict: res.verdict.outcome,
+          });
+          if (!signal.aborted && rec.getState().runs[runId]?.status === "running") {
+            await rec.dispatch({
+              type: "run.status_changed",
+              runId,
+              status: "completed",
+              reason: "research_completed",
+              actor: CONTROL_ACTOR,
+            });
+          }
+        } catch (err) {
+          if (!signal.aborted && !closed && !(await handleModelBlock(err))) throw err;
+        } finally {
+          onTurnDone(runId);
         }
         return;
       }
@@ -1386,7 +1490,7 @@ export async function bootControlRuntime(
           wall,
           worktrees,
           runJob,
-          modelConfig,
+          ...engineHooks,
           scratchRoot: scratchDir,
         });
         publishLive(runId, {
@@ -1400,7 +1504,10 @@ export async function bootControlRuntime(
         const maxAttempts = opts.maxAttemptsPerRun ?? initialRun.config.caps?.maxAttempts;
         const maxDurationMs = initialRun.config.caps?.maxDurationMs;
         const laneId = "lane-1";
-        let [attemptSeq, completedAttempts, errStreak] = [0, 0, 0];
+        const prior = Object.values(rec.getState().attempts).filter((a) => a.runId === runId);
+        let attemptSeq = prior.length;
+        let completedAttempts = prior.filter((a) => a.verdict !== undefined).length;
+        let errStreak = 0;
 
         while (!signal.aborted && !closed) {
           const curRun = rec.getState().runs[runId];
@@ -1492,53 +1599,50 @@ export async function bootControlRuntime(
           };
 
           try {
-            if (manifest.mode === "goal") {
-              const res = await engine.runGoalAttempt({
-                ...baseReq,
-                goals: manifest.goals ?? [],
-                reviewPanel: manifest.reviewPanel,
+            const res =
+              manifest.mode === "goal"
+                ? await engine.runGoalAttempt({
+                    ...baseReq,
+                    goals: manifest.goals ?? [],
+                    reviewPanel: manifest.reviewPanel,
+                  })
+                : await engine.runHillClimbAttempt({
+                    ...baseReq,
+                    direction: manifest.score.direction,
+                    minEffect: manifest.score.minEffect,
+                    blocks: opts.hillClimbBlocks ?? 4,
+                    heldOutCases: Object.keys(snapshot.hiddenCases),
+                  });
+            if (res.abortedBySwitch) {
+              publishLive(runId, { type: "control.attempt_switched", attemptId });
+              continue;
+            }
+            completedAttempts += 1;
+            errStreak = 0;
+            publishLive(runId, {
+              type: "control.attempt_done",
+              attemptId,
+              verdict: res.verdict?.outcome ?? "failed",
+              promoted: res.promoted,
+            });
+            if (
+              manifest.mode === "goal" &&
+              res.promoted &&
+              !signal.aborted &&
+              rec.getState().runs[runId]?.status === "running"
+            ) {
+              await rec.dispatch({
+                type: "run.status_changed",
+                runId,
+                status: "completed",
+                reason: "goal_achieved",
+                actor: CONTROL_ACTOR,
               });
-              completedAttempts += 1;
-              errStreak = 0;
-              publishLive(runId, {
-                type: "control.attempt_done",
-                attemptId,
-                verdict: res.verdict.outcome,
-                promoted: res.promoted,
-              });
-              if (
-                res.promoted &&
-                !signal.aborted &&
-                rec.getState().runs[runId]?.status === "running"
-              ) {
-                await rec.dispatch({
-                  type: "run.status_changed",
-                  runId,
-                  status: "completed",
-                  reason: "goal_achieved",
-                  actor: CONTROL_ACTOR,
-                });
-                break;
-              }
-            } else {
-              const res = await engine.runHillClimbAttempt({
-                ...baseReq,
-                direction: manifest.score.direction,
-                minEffect: manifest.score.minEffect,
-                blocks: opts.hillClimbBlocks ?? 4,
-                heldOutCases: Object.keys(snapshot.hiddenCases),
-              });
-              completedAttempts += 1;
-              errStreak = 0;
-              publishLive(runId, {
-                type: "control.attempt_done",
-                attemptId,
-                verdict: res.verdict?.outcome ?? "failed",
-                promoted: res.promoted,
-              });
+              break;
             }
           } catch (err) {
             if (signal.aborted || closed) break;
+            if (await handleModelBlock(err, attemptId)) break;
             errStreak += 1;
             const message = errMsg(err);
             log(`run ${runId} attempt ${attemptId} error (${errStreak}/3): ${message}`);
@@ -1556,6 +1660,7 @@ export async function bootControlRuntime(
           await sleep(opts.trialPollMs ?? 200, signal);
         }
       } finally {
+        onTurnDone(runId);
         await snapshot.cleanup().catch(() => {});
       }
     };
@@ -1612,6 +1717,8 @@ export async function bootControlRuntime(
         else if (ev.type === "run.status_changed") {
           if (ev.status === "running") startRunLoop(ev.runId);
           else stopRunLoop(ev.runId, ev.status);
+        } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
+          abortActiveWorkerTurn(ev.runId);
         } else if (ev.type === "need.resolved") {
           const rec = recordRef;
           const runId = ev.runId ?? rec?.getState().needs[ev.needId]?.runId;
@@ -1693,6 +1800,7 @@ export async function bootControlRuntime(
       bus: serverBus,
       secrets,
       providerStore,
+      providerModelCache,
       pluginHost: pluginHostProxy,
       host,
       port,
@@ -1713,6 +1821,8 @@ export async function bootControlRuntime(
         fileMode: 0o644,
       },
       onEffect,
+      onRunConfigUpdated: (rid: string, mode?: ModelApplyMode) =>
+        mode === "apply_now" ? abortActiveWorkerTurn(rid) : undefined,
       onPluginInstall,
       onPluginUninstall,
       onReverifyMachine: reverifyMachineWall,
@@ -1923,6 +2033,8 @@ export async function bootControlRuntime(
           for (const probe of selfTestJobs.values()) clearTimeout(probe.timer);
           selfTestJobs.clear();
           for (const active of activeRuns.values()) active.ac.abort("shutdown");
+          for (const ac of activeWorkerTurns.values()) ac.abort("shutdown");
+          activeWorkerTurns.clear();
           for (const [jid, p] of [...pendingJobs.entries()]) {
             p.cleanup();
             pendingJobs.delete(jid);

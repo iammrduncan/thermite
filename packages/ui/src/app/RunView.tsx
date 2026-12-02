@@ -1,9 +1,12 @@
+import { useIsMobile } from "@iammrduncan/magnesium/hooks/use-mobile";
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
+import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
   CheckIcon,
+  ChevronDownIcon,
   CopyIcon,
   GitBranchIcon,
   PanelRightIcon,
@@ -16,6 +19,7 @@ import {
 } from "lucide-react";
 import {
   type FormEvent,
+  Fragment,
   type RefObject,
   useCallback,
   useEffect,
@@ -24,6 +28,7 @@ import {
   useState,
 } from "react";
 import * as Api from "./api.ts";
+import * as MP from "./ModelPicker.tsx";
 import {
   capitalizeStatus,
   deltaTone,
@@ -76,6 +81,92 @@ interface SteerLogEntry {
   kind?: string;
   text: string;
   at: string;
+}
+
+const APPLY_OPTS: readonly { value: Api.ModelApplyMode; label: string }[] = [
+  { value: "next_attempt", label: "Next attempt (default)" },
+  { value: "apply_now", label: "Cancel turn & apply now" },
+];
+const MODEL_ERR_RE =
+  /^(?:model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort)$/;
+const MODEL_BTN_CLS =
+  "inline-flex h-7.5 max-w-[160px] cursor-pointer items-center gap-1.5 rounded-md border bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring sm:max-w-[185px]";
+
+function buildModelPatch(
+  prev: Api.RunModelConfig | undefined,
+  next: Api.RunModelConfig,
+): Api.RunModelConfigPatch {
+  const roles: Partial<Record<Api.ModelRole, Api.ModelSpec | null>> = {};
+  for (const k of ["worker", "planner", "advisor"] as const) {
+    if (next.roles?.[k]?.modelId) roles[k] = next.roles[k];
+    else if (prev?.roles?.[k]) roles[k] = null;
+  }
+  const fb = next.fallback?.modelId
+    ? { fallback: next.fallback }
+    : prev?.fallback
+      ? { fallback: null }
+      : {};
+  return {
+    ...(next.default && { default: next.default }),
+    ...fb,
+    ...(Object.keys(roles).length && { roles }),
+  };
+}
+
+function findModelErrorNeed(needs: readonly Api.NeedSummary[]): Api.NeedSummary | undefined {
+  return needs.find(
+    (n) =>
+      n.kind === "model_error" ||
+      (n.kind === "custom" &&
+        /model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort|no enabled.*provider|provider auth failed|rejected by|\bmodel\b/i.test(
+          n.summary,
+        )) ||
+      /model_not_found|no_model|no_provider|provider_auth|invalid_model|unsupported_effort|no enabled.*provider|provider auth failed|rejected by/i.test(
+        n.summary,
+      ),
+  );
+}
+
+function detectModelError(
+  run: Api.RunDetail | null,
+  needs: readonly Api.NeedSummary[],
+  events: readonly Api.EventListItem[],
+  msgs: readonly Api.LiveMessage[],
+  hasProv: boolean,
+) {
+  if (!run || run.status === "closed" || run.status === "completed") return null;
+  const need = findModelErrorNeed(needs);
+  if (!hasProv)
+    return {
+      code: "no_provider",
+      summary: need?.summary || "No enabled provider in Setup. Connect one to resume agent turns.",
+      isAuth: false,
+      needId: need?.needId,
+    };
+  if (run.status !== "paused") return null;
+  const pEv = [...events]
+    .sort((a, b) => b.seq - a.seq)
+    .find((e) => e.type === "run.status_changed" && e.payload.status === "paused");
+  const evR = typeof pEv?.payload.reason === "string" ? pEv.payload.reason : "";
+  const live = [...msgs]
+    .reverse()
+    .map((m) => (m.data && typeof m.data === "object" ? (m.data as Record<string, unknown>) : null))
+    .find(
+      (d) =>
+        d?.type === "control.blocked" &&
+        typeof d.reason === "string" &&
+        MODEL_ERR_RE.test(d.reason),
+    );
+  const code =
+    (MODEL_ERR_RE.test(evR) ? evR : "") ||
+    (typeof live?.reason === "string" ? live.reason : "") ||
+    (need ? "model_not_found" : "");
+  if (!code) return null;
+  const summary =
+    need?.summary ||
+    (typeof live?.summary === "string" ? live.summary : "") ||
+    `Run paused (${code}). Switch to an available model to continue without restarting.`;
+  return { code, summary, isAuth: code === "provider_auth", needId: need?.needId };
 }
 
 function readRunResources(run: Api.RunDetail): Api.ResourceAllocation | null {
@@ -252,6 +343,7 @@ function AttemptsGridCard({
   title?: string;
   hint?: string;
 }) {
+  const distinctModels = new Set(attempts.map((a) => a.model?.modelId).filter(Boolean));
   return (
     <section aria-label={title} className="overflow-hidden rounded-md border bg-card">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-sidebar px-3.5 py-2.5">
@@ -273,40 +365,61 @@ function AttemptsGridCard({
             <span className="hidden text-right sm:block">Lane</span>
           </div>
 
-          {attempts.map((a) => {
+          {attempts.map((a, idx) => {
             const vis = attemptVisual(a, championAttemptId);
             const selected = a.attemptId === selectedAttemptId;
+            const older = attempts[idx + 1];
+            const showDivider =
+              distinctModels.size > 1 &&
+              Boolean(
+                a.model?.modelId &&
+                  older?.model?.modelId &&
+                  a.model.modelId !== older.model.modelId,
+              );
             return (
-              <button
-                key={a.attemptId}
-                type="button"
-                aria-pressed={selected}
-                onClick={() => onSelect(a.attemptId)}
-                className={`grid w-full cursor-pointer grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
-                  selected
-                    ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
-                    : "bg-background"
-                }`}
-              >
-                <span className="font-mono text-xs text-quiet tabular-nums">#{a.seq}</span>
-                <span
-                  className="min-w-0 truncate font-medium text-foreground"
-                  title={a.summary || a.attemptId}
+              <Fragment key={a.attemptId}>
+                <button
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onSelect(a.attemptId)}
+                  className={`grid w-full cursor-pointer grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
+                    selected
+                      ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
+                      : "bg-background"
+                  }`}
                 >
-                  {a.summary || a.attemptId}
-                </span>
-                <span className="min-w-0">
-                  <M.Status tone={vis.tone}>{vis.label}</M.Status>
-                </span>
-                <span
-                  className={`text-right font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
-                >
-                  {formatDeltaPct(a.metricDelta)}
-                </span>
-                <span className="hidden truncate text-right font-mono text-xs text-quiet sm:block">
-                  {a.laneId}
-                </span>
-              </button>
+                  <span className="font-mono text-xs text-quiet tabular-nums">#{a.seq}</span>
+                  <span className="min-w-0">
+                    <span
+                      className="block truncate font-medium text-foreground"
+                      title={a.summary || a.attemptId}
+                    >
+                      {a.summary || a.attemptId}
+                    </span>
+                    {a.model?.modelId && (
+                      <span className="block truncate font-mono text-[11px] font-normal text-quiet">
+                        {MP.formatModelShort(a.model.modelId, a.model.effort)}
+                      </span>
+                    )}
+                  </span>
+                  <span className="min-w-0">
+                    <M.Status tone={vis.tone}>{vis.label}</M.Status>
+                  </span>
+                  <span
+                    className={`text-right font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
+                  >
+                    {formatDeltaPct(a.metricDelta)}
+                  </span>
+                  <span className="hidden truncate text-right font-mono text-xs text-quiet sm:block">
+                    {a.laneId}
+                  </span>
+                </button>
+                {showDivider && a.model?.modelId && (
+                  <div className="flex h-6 items-center justify-center bg-sidebar/50 px-3 font-mono text-[11px] text-quiet">
+                    — Switched to {MP.formatModelShort(a.model.modelId, a.model.effort)} —
+                  </div>
+                )}
+              </Fragment>
             );
           })}
         </div>
@@ -384,6 +497,12 @@ function AttemptDiffPanel({
                   ? ` (base ${formatMetricValue(attempt.baselinePrimary, run.metricName)})`
                   : ""}
               </span>
+            </>
+          )}
+          {attempt.model?.modelId && (
+            <>
+              <span>·</span>
+              <span>{MP.formatModelShort(attempt.model.modelId, attempt.model.effort)}</span>
             </>
           )}
         </div>
@@ -662,8 +781,19 @@ export function RunView({
   client: ThermiteClient;
   onRunsChanged?: () => void;
 }) {
+  const isMobile = useIsMobile();
   const [tab, setTab] = useState<RunTab>("summary");
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [modelDraft, setModelDraft] = useState<Api.RunModelConfig>({});
+  const [applyMode, setApplyMode] = useState<Api.ModelApplyMode>("next_attempt");
+  const [modelRefreshSeq, setModelRefreshSeq] = useState(0);
+  const prevModelsRef = useRef<Api.RunModelConfig | undefined>(undefined);
+  const [inspectorOpen, setInspectorOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 768,
+  );
+  useEffect(() => {
+    if (isMobile) setInspectorOpen(false);
+  }, [isMobile]);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("trace");
   const [selectedAttemptId, setSelectedAttemptId] = useState("");
   const [traceFilter, setTraceFilter] = useState("all");
@@ -692,14 +822,22 @@ export function RunView({
   const diffRequestedRef = useRef(new Set<string>());
 
   const view = useAsync(async () => {
-    const [run, a, n, ev] = await Promise.all([
+    const [run, a, n, ev, pv, cat] = await Promise.all([
       client.call("runs.get", { runId }),
       client.call("attempts.list", { runId }),
       client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
       Api.listEvents({ runId, limit: 80 }).catch(() => ({ events: [] })),
+      Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
+      Api.getProviderCatalog().catch(() => ({ providers: [] as Api.ProviderCatalogItem[] })),
     ]);
-    const openNeeds = n.needs.filter((item) => item.runId === runId);
-    return { run, attempts: a.attempts, openNeeds, events: ev.events };
+    return {
+      run,
+      attempts: a.attempts,
+      openNeeds: n.needs.filter((item) => item.runId === runId),
+      events: ev.events,
+      providers: pv.providers,
+      catalog: cat.providers,
+    };
   }, runId);
 
   useEffect(() => {
@@ -721,6 +859,9 @@ export function RunView({
   const run = view.data?.run ?? null;
   const openNeeds = view.data?.openNeeds ?? [];
   const persistedEvents = view.data?.events ?? [];
+  const providers = view.data?.providers ?? [];
+  const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
+  const catalog = view.data?.catalog;
 
   const chronologicalAttempts = useMemo<IndexedAttempt[]>(() => {
     const raw = view.data?.attempts ?? [];
@@ -911,7 +1052,10 @@ export function RunView({
               ...(opts.lane ? { laneId: opts.lane } : {}),
               data: `[${opts.kind.toUpperCase()}] ${clean}`,
             })
-            .catch(() => {});
+            .catch(() => {
+              // Directive is already persisted above; live terminal echo is optional when no lane stream is open.
+              return undefined;
+            });
         }
       } else {
         await client.call("terminal.input", {
@@ -1014,10 +1158,11 @@ export function RunView({
       const value = a.candidatePrimary ?? a.baselinePrimary;
       if (value === undefined || !Number.isFinite(value)) continue;
       const vis = attemptVisual(a, run?.championAttemptId);
+      const base = a.status === "held" ? `#${a.seq} hold` : `#${a.seq}`;
       out.push({
         id: a.attemptId,
         seq: a.seq,
-        label: a.status === "held" ? `#${a.seq} hold` : `#${a.seq}`,
+        label: a.model?.modelId ? `${base} · ${a.model.modelId}` : base,
         value,
         status: vis.chartStatus,
       });
@@ -1223,6 +1368,194 @@ export function RunView({
     </M.BesidePanel>
   ) : null;
 
+  const modelError = useMemo(
+    () =>
+      detectModelError(
+        run,
+        openNeeds,
+        persistedEvents,
+        messages,
+        !view.data || enabledProviders.length > 0,
+      ),
+    [run, openNeeds, persistedEvents, messages, view.data, enabledProviders.length],
+  );
+  const visibleNeeds = useMemo(
+    () =>
+      modelError?.needId ? openNeeds.filter((n) => n.needId !== modelError.needId) : openNeeds,
+    [openNeeds, modelError?.needId],
+  );
+  const [cfgDef, activeMod] = [run?.models?.default, run?.activeModel];
+  const workerTarget = run?.models?.roles?.worker?.modelId ? run.models.roles.worker : cfgDef;
+  const topProv =
+    enabledProviders.find((p) => p.id === (cfgDef?.providerId ?? activeMod?.providerId)) ??
+    enabledProviders.find((p) => p.kind === (cfgDef?.providerKind ?? activeMod?.providerKind)) ??
+    MP.defaultProviderFor(enabledProviders);
+  const topModelId = cfgDef?.modelId || activeMod?.modelId || MP.defaultModelFor(topProv, catalog);
+  const [topEffort, topRolesN] = [
+    MP.formatEffort(cfgDef?.effort ?? activeMod?.effort),
+    MP.countRoleOverrides(run?.models),
+  ];
+  const pendingSwitch = Boolean(
+    run?.status === "running" &&
+      workerTarget?.modelId &&
+      activeMod?.modelId &&
+      (workerTarget.modelId !== activeMod.modelId ||
+        (workerTarget.providerId &&
+          activeMod.providerId &&
+          workerTarget.providerId !== activeMod.providerId) ||
+        MP.formatEffort(workerTarget.effort) !== MP.formatEffort(activeMod.effort)),
+  );
+  const openModelEditor = (forceRefresh = false) => {
+    const base =
+      cfgDef ??
+      (activeMod && {
+        providerId: activeMod.providerId,
+        providerKind: activeMod.providerKind,
+        modelId: activeMod.modelId,
+        effort: activeMod.effort as Api.ReasoningEffort | undefined,
+      });
+    setModelDraft({
+      ...(run?.models ?? {}),
+      default: {
+        ...(topProv && { providerId: topProv.id, providerKind: topProv.kind }),
+        ...(topModelId && { modelId: topModelId }),
+        ...base,
+      },
+    });
+    setApplyMode("next_attempt");
+    setModelOpen(true);
+    setModelRefreshSeq((n) => (forceRefresh ? n + 1 : 0));
+  };
+  const applyModelUpdate = (
+    nextCfg: Api.RunModelConfig,
+    mode: Api.ModelApplyMode,
+    resume = false,
+  ) => {
+    if (!run) return;
+    prevModelsRef.current = run.models;
+    if (nextCfg.default?.providerId && nextCfg.default?.modelId)
+      MP.recordRecentModel(nextCfg.default.providerId, nextCfg.default.modelId);
+    act("model", async () => {
+      await client.call("runs.update_config", {
+        runId,
+        patch: { models: buildModelPatch(run.models, nextCfg) },
+        applyMode: mode,
+      });
+      if (resume) {
+        if (modelError?.needId) {
+          await client
+            .call("needs.resolve", { needId: modelError.needId, runId, resolution: "resume" })
+            .catch(() => {
+              // Need may already be resolved or dismissed concurrently; runs.resume below is authoritative.
+              return undefined;
+            });
+        }
+        await client.call("runs.resume", { runId });
+      }
+      setModelOpen(false);
+    })();
+  };
+  const undoPendingSwitch = () => {
+    const fallback: Api.RunModelConfig = activeMod
+      ? {
+          default: {
+            ...(activeMod.providerId && { providerId: activeMod.providerId }),
+            ...(activeMod.providerKind && { providerKind: activeMod.providerKind }),
+            modelId: activeMod.modelId,
+            effort: (activeMod.effort as Api.ReasoningEffort | undefined) ?? "default",
+          },
+        }
+      : {};
+    applyModelUpdate(prevModelsRef.current ?? fallback, "next_attempt");
+  };
+  const actSm = "h-7.5 px-3 text-xs";
+  const modelTriggerBtn = (
+    <button
+      type="button"
+      onClick={isMobile ? () => openModelEditor(Boolean(modelError)) : undefined}
+      title={topModelId ? `${topProv?.name ?? "Provider"} / ${topModelId}` : "Select model"}
+      className={`${MODEL_BTN_CLS} ${modelError ? "border-wrong-edge text-wrong" : "border-edge"}`}
+    >
+      {view.data && !enabledProviders.length ? (
+        <>
+          <M.Dot tone="wrong" className="size-1.5 shrink-0" />
+          <span className="truncate">No provider</span>
+        </>
+      ) : (
+        <>
+          {topProv && <ProviderMark entry={MP.providerMarkEntry(topProv, catalog)} size={14} />}
+          <span className="truncate font-mono">
+            {topModelId || "Model"}
+            {topEffort ? ` · ${topEffort}` : ""}
+            {topRolesN > 0 ? ` +${topRolesN}` : ""}
+          </span>
+          {(modelError || pendingSwitch) && (
+            <M.Dot tone={modelError ? "wrong" : "working"} className="size-1.5 shrink-0" />
+          )}
+        </>
+      )}
+      <ChevronDownIcon className="size-3 shrink-0 text-quiet" aria-hidden="true" />
+    </button>
+  );
+  const ctaLabel = modelError
+    ? "Save & resume"
+    : applyMode === "apply_now"
+      ? "Cancel turn & apply now"
+      : "Apply on next attempt";
+  const modelEditorBody = !enabledProviders.length ? (
+    <div className="flex flex-col gap-3 text-xs">
+      <p className="text-soft">No enabled provider in Setup. Connect one to resume agent turns.</p>
+      <M.Act look="main" href="#/setup" className="h-8 text-xs">
+        Open Setup › Providers →
+      </M.Act>
+    </div>
+  ) : (
+    <div className="flex flex-col gap-3">
+      {modelError && (
+        <p className="rounded-md border border-wrong-edge bg-wrong-tint px-2.5 py-2 text-xs text-wrong">
+          {modelError.summary}
+        </p>
+      )}
+      <MP.ModelPicker
+        compact
+        providers={enabledProviders}
+        catalog={catalog}
+        value={modelDraft}
+        onChange={setModelDraft}
+        disabled={busy === "model"}
+        refreshSeq={modelRefreshSeq}
+      />
+      {!modelError && (
+        <div className="flex flex-col gap-1.5 border-t pt-2.5">
+          <span className="text-[11.5px] font-medium text-quiet">Apply mode</span>
+          <M.Segmented
+            small
+            label="Apply mode"
+            options={APPLY_OPTS}
+            chosen={applyMode}
+            onChoose={setApplyMode}
+          />
+        </div>
+      )}
+      <div className="flex justify-end border-t pt-2.5">
+        <M.Act
+          look="main"
+          disabled={busy === "model" || !modelDraft.default?.modelId}
+          onClick={() =>
+            applyModelUpdate(
+              modelDraft,
+              modelError ? "next_attempt" : applyMode,
+              Boolean(modelError),
+            )
+          }
+          className={actSm}
+        >
+          {ctaLabel}
+        </M.Act>
+      </div>
+    </div>
+  );
+
   const champLabel = championAttempt ? `#${championAttempt.seq}` : "none yet";
   const metricChartTitle = run?.metricName
     ? `${run.metricName} (${run.metricDirection === "min" ? "lower is better" : "higher is better"})`
@@ -1238,16 +1571,25 @@ export function RunView({
     <M.Workbench>
       <M.WorkbenchBar
         crumbs={[{ label: "Campaigns", href: "#/campaigns" }]}
-        title={run?.campaignName || runId}
-        meta={<span title={runId}>{shortId(runId, 14)}</span>}
+        title={
+          <span title={`${run?.campaignName || runId} (${runId})`}>
+            {run?.campaignName || runId}
+          </span>
+        }
         state={
           run ? (
-            <span className="inline-flex flex-wrap items-center gap-2">
+            <span
+              className="inline-flex shrink-0 items-center gap-2"
+              title={`${runId} · ${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
+            >
+              <span className="hidden font-mono text-xs text-quiet 2xl:inline" title={runId}>
+                {shortId(runId, 14)}
+              </span>
               <M.Status tone={isBlocked ? "needs" : Api.runTone(run.status)}>
                 {isBlocked ? "Blocked" : capitalizeStatus(run.status)}
               </M.Status>
               <span
-                className="max-w-[210px] truncate font-mono text-xs text-quiet"
+                className="hidden max-w-[210px] truncate font-mono text-xs text-quiet 2xl:inline"
                 title={`${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
               >
                 · {run.assignedMachineName ?? "auto"}
@@ -1259,11 +1601,31 @@ export function RunView({
         actions={
           run ? (
             <>
+              {isMobile ? (
+                modelTriggerBtn
+              ) : (
+                <P.Popover
+                  open={modelOpen}
+                  onOpenChange={(open) =>
+                    open ? openModelEditor(Boolean(modelError)) : setModelOpen(false)
+                  }
+                >
+                  <P.PopoverTrigger asChild>{modelTriggerBtn}</P.PopoverTrigger>
+                  <P.PopoverContent
+                    align="end"
+                    className="w-[380px] sm:w-[400px] gap-3 p-3.5 text-xs"
+                  >
+                    <strong className="text-[13px] font-semibold text-foreground">Run model</strong>
+                    {modelEditorBody}
+                  </P.PopoverContent>
+                </P.Popover>
+              )}
+
               <P.Popover>
                 <P.PopoverTrigger asChild>
                   <button
                     type="button"
-                    className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2.5 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+                    className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <GitBranchIcon className="size-3.5 text-quiet" aria-hidden="true" />
                     <span>git-sync: {gitMode}</span>
@@ -1330,7 +1692,7 @@ export function RunView({
                 </P.PopoverContent>
               </P.Popover>
 
-              <div className="inline-flex h-7.5 items-center gap-2 rounded-md border border-edge bg-background px-2.5 text-xs font-medium text-foreground">
+              <div className="inline-flex h-7.5 items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground">
                 <P.Switch
                   size="sm"
                   checked={run.live}
@@ -1346,7 +1708,7 @@ export function RunView({
                   icon={PauseIcon}
                   disabled={Boolean(busy)}
                   onClick={life("runs.pause")}
-                  className="h-7.5 px-2.5 text-xs"
+                  className="h-7.5 px-2 text-xs"
                 >
                   Pause
                 </M.Act>
@@ -1356,7 +1718,7 @@ export function RunView({
                   icon={PlayIcon}
                   disabled={Boolean(busy)}
                   onClick={life("runs.resume")}
-                  className="h-7.5 px-2.5 text-xs"
+                  className="h-7.5 px-2 text-xs"
                 >
                   Resume
                 </M.Act>
@@ -1365,21 +1727,13 @@ export function RunView({
               <M.Act
                 icon={ActivityIcon}
                 href={`#/explorer?run=${encodeURIComponent(runId)}`}
-                className="h-7.5 px-2.5 text-xs"
+                title="Open run in Explorer"
+                className="h-7.5 px-2 text-xs"
               >
-                Open in Explorer
+                Explorer
               </M.Act>
 
-              <M.Act
-                icon={RefreshCwIcon}
-                disabled={Boolean(busy) || !selectedAttempt}
-                onClick={() => selectedAttempt && handleRejudge(selectedAttempt)}
-                className="h-7.5 px-2.5 text-xs"
-              >
-                {selectedAttempt ? `Rejudge #${selectedAttempt.seq}` : "Rejudge"}
-              </M.Act>
-
-              <M.Act look="main" onClick={openSteerInspector} className="h-7.5 px-3 text-xs">
+              <M.Act look="main" onClick={openSteerInspector} className="h-7.5 px-2.5 text-xs">
                 Steer
               </M.Act>
 
@@ -1388,7 +1742,7 @@ export function RunView({
                   look="red"
                   disabled={Boolean(busy)}
                   onClick={life("runs.close")}
-                  className="h-7.5 px-2.5 text-xs"
+                  className="h-7.5 px-2 text-xs"
                 >
                   Close
                 </M.Act>
@@ -1397,6 +1751,35 @@ export function RunView({
           ) : undefined
         }
       >
+        {pendingSwitch && workerTarget?.modelId && activeMod?.modelId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-working bg-sidebar px-3 py-1.5 text-xs">
+            <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-foreground">
+              <M.Dot tone="working" className="size-1.5 shrink-0" />
+              <span>
+                Next attempt →{" "}
+                <strong className="font-mono">
+                  {enabledProviders.find((p) => p.id === workerTarget.providerId)?.name ??
+                    topProv?.name ??
+                    workerTarget.providerKind ??
+                    "Provider"}{" "}
+                  / {MP.formatModelShort(workerTarget.modelId, workerTarget.effort)}
+                </strong>{" "}
+                <span className="text-quiet">
+                  · finishing current attempt on{" "}
+                  <span className="font-mono">{activeMod.modelId}</span>
+                </span>
+              </span>
+            </span>
+            <M.Act
+              look="text"
+              disabled={busy === "model"}
+              onClick={undoPendingSwitch}
+              className="h-auto text-xs"
+            >
+              Undo
+            </M.Act>
+          </div>
+        )}
         {run?.live && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-good bg-sidebar px-3 py-1.5 text-xs">
             <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 font-semibold text-good">
@@ -1502,6 +1885,26 @@ export function RunView({
           <M.Failure said={view.error} again={() => void view.reload()} />
         </div>
       )}
+      {modelError && (
+        <div className="px-5 pt-3">
+          <M.Wrong said={modelError.summary}>
+            {(modelError.isAuth || !enabledProviders.length) && (
+              <M.Act look="main" href="#/setup" className={actSm}>
+                Setup › Providers →
+              </M.Act>
+            )}
+            {enabledProviders.length > 0 && (
+              <M.Act
+                look={modelError.isAuth ? "plain" : "main"}
+                onClick={() => openModelEditor(true)}
+                className={actSm}
+              >
+                Change model
+              </M.Act>
+            )}
+          </M.Wrong>
+        </div>
+      )}
       {actErr && (
         <div className="px-5 pt-3">
           <M.Wrong said={actErr} />
@@ -1511,12 +1914,12 @@ export function RunView({
       {!view.loading && !view.error && run && tab === "summary" && (
         <M.BesideHost panel={inspectorPanel}>
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 md:p-5">
-            {openNeeds.length > 0 && (
+            {visibleNeeds.length > 0 && (
               <section
                 aria-label="Needs you"
                 className="divide-y overflow-hidden rounded-md border border-l-2 border-l-needs bg-background"
               >
-                {openNeeds.map((need) => (
+                {visibleNeeds.map((need) => (
                   <article key={need.needId} className="flex flex-col gap-2 px-3.5 py-3">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
@@ -1744,6 +2147,21 @@ export function RunView({
                     value: <M.CopyId id={run.campaignId} label="campaign ID" />,
                   },
                   {
+                    label: "Model",
+                    value: topModelId ? (
+                      <span className="inline-flex items-center gap-1.5 font-mono text-xs">
+                        {topProv && (
+                          <ProviderMark entry={MP.providerMarkEntry(topProv, catalog)} size={14} />
+                        )}
+                        {topProv ? `${topProv.name} / ` : ""}
+                        {MP.formatModelShort(topModelId, cfgDef?.effort ?? activeMod?.effort)}
+                        {topRolesN > 0 ? ` (+${topRolesN} roles)` : ""}
+                      </span>
+                    ) : (
+                      "Workspace default"
+                    ),
+                  },
+                  {
                     label: "Allocated compute",
                     value: allocated ? (
                       <span className="font-mono text-xs tabular-nums">{allocated}</span>
@@ -1799,6 +2217,12 @@ export function RunView({
             </M.Fold>
           </div>
         </div>
+      )}
+
+      {isMobile && (
+        <M.ResponsiveDialog open={modelOpen} onOpenChange={setModelOpen} title="Run model">
+          {modelEditorBody}
+        </M.ResponsiveDialog>
       )}
     </M.Workbench>
   );

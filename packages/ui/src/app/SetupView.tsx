@@ -1,5 +1,6 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
+import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import * as Api from "./api.ts";
+import * as MP from "./ModelPicker.tsx";
 import { ProviderPanel } from "./ProviderPanel.tsx";
 import * as Bridge from "./plugin-bridge.ts";
 import { FieldInput, FieldSelect, useAsync, useForm } from "./ui.tsx";
@@ -45,11 +47,24 @@ function normalizeTabId(raw: string | null): string {
 function ProvidersTab({ setErr }: Feedback) {
   const [tests, setTests] = useState<Record<string, Api.ProviderTestResult>>({});
   const [testingId, setTestingId] = useState("");
+  const [savingId, setSavingId] = useState("");
   const view = useAsync(async () => {
     const [c, l] = await Promise.all([Api.getProviderCatalog(), Api.listProviders()]);
     return { cat: c.providers, list: l.providers };
   });
   const list = view.data?.list ?? [];
+  const cat = view.data?.cat ?? null;
+
+  const onPatch = (id: string, patch: Api.UpdateProviderPatch) => {
+    setErr("");
+    setSavingId(id);
+    void Api.updateProvider(id, patch)
+      .then(
+        () => view.refresh(),
+        (e) => setErr(Api.errMsg(e)),
+      )
+      .finally(() => setSavingId(""));
+  };
 
   const onTest = (p: Api.ProviderRecord) => () => {
     setErr("");
@@ -91,6 +106,7 @@ function ProvidersTab({ setErr }: Feedback) {
                   <div className="flex flex-wrap items-center justify-between gap-2.5">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
+                        <ProviderMark entry={MP.providerMarkEntry(p, cat)} size={20} />
                         <strong className="truncate text-[13.5px] font-semibold text-foreground">
                           {p.name}
                         </strong>
@@ -100,6 +116,14 @@ function ProvidersTab({ setErr }: Feedback) {
                         <M.Status tone={p.hasSecret ? "good" : "none"}>
                           {p.hasSecret ? "Key sealed" : "Keyless"}
                         </M.Status>
+                        {list.length > 1 && p.isDefault && (
+                          <P.Badge
+                            variant="outline"
+                            className="border-brand-accent/40 text-[11px] text-brand-accent"
+                          >
+                            Workspace default
+                          </P.Badge>
+                        )}
                       </div>
                       {p.baseUrl && (
                         <div className="mt-0.5 truncate font-mono text-xs text-quiet">
@@ -108,6 +132,17 @@ function ProvidersTab({ setErr }: Feedback) {
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
+                      {list.length > 1 && !p.isDefault && (
+                        <P.Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          disabled={savingId === p.id}
+                          onClick={() => onPatch(p.id, { setAsWorkspaceDefault: true })}
+                        >
+                          Set default
+                        </P.Button>
+                      )}
                       <P.Button
                         type="button"
                         size="xs"
@@ -127,6 +162,20 @@ function ProvidersTab({ setErr }: Feedback) {
                         Remove
                       </P.Button>
                     </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 border-t pt-2">
+                    <span className="shrink-0 text-xs font-medium text-soft">Default model</span>
+                    <MP.ProviderModelBox
+                      pv={p}
+                      cat={cat}
+                      value={p.defaultModel ?? ""}
+                      placeholder={MP.defaultModelFor(p, cat) || "Pick default model"}
+                      allowClear
+                      clearLabel="Use provider default"
+                      disabled={savingId === p.id}
+                      refreshBtn
+                      onChange={(m) => onPatch(p.id, { defaultModel: m || null })}
+                    />
                   </div>
                   {r && (
                     <div className="flex flex-wrap items-center gap-2 text-xs">

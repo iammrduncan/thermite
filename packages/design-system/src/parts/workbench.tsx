@@ -1,4 +1,4 @@
-import type { MouseEvent, ReactNode } from "react";
+import { Children, type MouseEvent, type ReactNode } from "react";
 import { cn } from "../lib/utils.ts";
 
 /** One breadcrumb segment in a `WorkbenchBar`. */
@@ -37,49 +37,55 @@ export function WorkbenchBar({
   children?: ReactNode;
   className?: string;
 }) {
+  const hasChildren = Children.toArray(children).length > 0;
   return (
     <header
       className={cn(
-        "flex min-h-[52px] flex-none flex-wrap items-center justify-between gap-3 border-b bg-background px-4 py-2 md:px-5",
+        "flex min-h-[52px] flex-none flex-col justify-center gap-2 border-b bg-background px-4 py-2 md:px-5",
         className,
       )}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {crumbs && crumbs.length > 0 && (
-          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[13px] text-quiet">
-            {crumbs.map((c) => (
-              <span key={`${c.href ?? ""}-${c.label}`} className="contents">
-                {c.href !== undefined ? (
-                  <a
-                    href={c.href}
-                    title={c.title}
-                    onClick={c.onClick}
-                    className="rounded-sm outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    {c.label}
-                  </a>
-                ) : (
-                  <span title={c.title}>{c.label}</span>
-                )}
-                <span aria-hidden="true">/</span>
-              </span>
-            ))}
-          </nav>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 xl:flex-nowrap xl:gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 overflow-hidden xl:flex-nowrap">
+          {crumbs && crumbs.length > 0 && (
+            <nav
+              aria-label="Breadcrumb"
+              className="flex shrink-0 items-center gap-1.5 text-[13px] text-quiet"
+            >
+              {crumbs.map((c) => (
+                <span key={`${c.href ?? ""}-${c.label}`} className="contents">
+                  {c.href !== undefined ? (
+                    <a
+                      href={c.href}
+                      title={c.title}
+                      onClick={c.onClick}
+                      className="rounded-sm outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {c.label}
+                    </a>
+                  ) : (
+                    <span title={c.title}>{c.label}</span>
+                  )}
+                  <span aria-hidden="true">/</span>
+                </span>
+              ))}
+            </nav>
+          )}
+          <h1 className="min-w-0 truncate text-[15.5px] font-semibold tracking-tight text-foreground">
+            {title}
+          </h1>
+          {meta !== undefined && meta !== null && (
+            <span className="flex max-w-full flex-none items-center gap-1.5 font-mono text-xs text-quiet">
+              {meta}
+            </span>
+          )}
+          {state}
+        </div>
+        {actions !== undefined && actions !== null && (
+          <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">{actions}</div>
         )}
-        <h1 className="min-w-0 truncate text-[15.5px] font-semibold tracking-tight text-foreground">
-          {title}
-        </h1>
-        {meta !== undefined && meta !== null && (
-          <span className="flex flex-none items-center gap-1.5 font-mono text-xs text-quiet">
-            {meta}
-          </span>
-        )}
-        {state}
       </div>
-      {actions !== undefined && actions !== null && (
-        <div className="flex flex-wrap items-center gap-1.5">{actions}</div>
-      )}
-      {children !== undefined && children !== null && <div className="w-full">{children}</div>}
+      {hasChildren && <div className="flex w-full flex-col gap-2">{children}</div>}
     </header>
   );
 }

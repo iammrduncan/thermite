@@ -46,7 +46,7 @@ type IndexTabId =
 type SortOrder = "newest" | "oldest" | "seq";
 type Density = "compact" | "detailed";
 type InspectorTabId = "fields" | "payload" | "json" | "context";
-type FacetKey = "type" | "run" | "machine" | "outcome";
+type FacetKey = "type" | "run" | "machine" | "model" | "outcome";
 
 interface FilterChip {
   key: string;
@@ -72,6 +72,7 @@ interface EnrichedEvent {
   attemptId: string | null;
   jobId: string | null;
   laneId: string | null;
+  modelId: string | null;
   commitRef: string | null;
   outcome: string;
   tone: M.Tone;
@@ -200,6 +201,11 @@ const FACET_DEFS: readonly {
         : null,
   },
   {
+    key: "model",
+    label: "Model",
+    get: (e) => (e.modelId ? { value: e.modelId, display: e.modelId, tone: "none" } : null),
+  },
+  {
     key: "outcome",
     label: "Outcome",
     get: (e) => (e.outcome ? { value: e.outcome, display: e.outcome, tone: e.tone } : null),
@@ -269,6 +275,7 @@ const SQL_ALL_COLUMNS = [
   "attempt_id",
   "job_id",
   "lane_id",
+  "model",
   "outcome",
   "delta",
   "summary",
@@ -414,6 +421,7 @@ function enrichEvent(
   raw: Api.EventListItem,
   runsById: ReadonlyMap<string, Api.RunSummary>,
   machinesById: ReadonlyMap<string, Api.MachineSummary>,
+  modelByAttemptId: ReadonlyMap<string, string>,
 ): EnrichedEvent {
   const p = isRecord(raw.payload) ? raw.payload : {};
   const runObj = raw.runId ? runsById.get(raw.runId) : undefined;
@@ -433,6 +441,8 @@ function enrichEvent(
   const attemptId = asStr(p.attemptId) ?? (scope ? asStr(scope.attemptId) : undefined) ?? null;
   const jobId = asStr(p.jobId) ?? null;
   const laneId = asStr(p.laneId) ?? (scope ? asStr(scope.laneId) : undefined) ?? null;
+  const directModel = isRecord(p.model) ? asStr(p.model.modelId) : undefined;
+  const modelId = directModel ?? (attemptId ? modelByAttemptId.get(attemptId) : undefined) ?? null;
   const commitRef = asStr(p.commitRef) ?? asStr(p.ref) ?? null;
 
   const metricDelta = asNum(p.metricDelta) ?? (verdict ? asNum(verdict.metricDelta) : undefined);
@@ -744,6 +754,7 @@ function enrichEvent(
       rawValue: raw.machineId,
     });
   }
+  if (modelId) topFields.push({ key: "model", value: modelId, rawValue: modelId });
   const seenKeys = new Set(topFields.map((f) => f.key));
   const payloadFields = flattenPayload(p).filter((f) => {
     if (seenKeys.has(f.key)) return false;
@@ -765,6 +776,7 @@ function enrichEvent(
     attemptId ?? "",
     jobId ?? "",
     laneId ?? "",
+    modelId ?? "",
     commitRef ?? "",
     outcome,
     summary,
@@ -783,6 +795,7 @@ function enrichEvent(
     attemptId,
     jobId,
     laneId,
+    modelId,
     commitRef,
     outcome,
     tone,
@@ -840,6 +853,7 @@ function matchChip(ev: EnrichedEvent, key: string, rawVal: string): boolean {
       ev.machineLabel.toLowerCase().includes(v)
     );
   }
+  if (k === "model" || k === "model_id") return (ev.modelId?.toLowerCase() ?? "") === v;
   if (k === "outcome" || k === "verdict" || k === "status") {
     return ev.outcome.toLowerCase() === v;
   }
@@ -1017,6 +1031,7 @@ function buildRedactedJsonl(events: readonly EnrichedEvent[]): string {
         machineId: ev.machineId,
         machine: ev.machineLabel || null,
         attemptId: ev.attemptId,
+        model: ev.modelId,
         outcome: ev.outcome,
         summary: scrubString(ev.summary),
         payload: redactValue(ev.raw.payload),
@@ -1034,6 +1049,8 @@ function buildSqlFromFilters(chips: readonly FilterChip[], timeWindow: TimeWindo
     else if (c.key === "run" || c.key === "run_id") whereParts.push(`run_id ${op} '${val}'`);
     else if (c.key === "machine" || c.key === "machine_id") {
       whereParts.push(`machine_id ${op} '${val}'`);
+    } else if (c.key === "model" || c.key === "model_id") {
+      whereParts.push(`model ${op} '${val}'`);
     } else if (c.key === "outcome" || c.key === "verdict") {
       whereParts.push(`outcome ${op} '${val}'`);
     } else if (c.key === "attempt" || c.key === "attempt_id") {
@@ -1060,6 +1077,7 @@ function projectSqlRow(ev: EnrichedEvent): Record<string, string | number | null
     attempt_id: ev.attemptId,
     job_id: ev.jobId,
     lane_id: ev.laneId,
+    model: ev.modelId,
     outcome: ev.outcome,
     delta: ev.delta,
     summary: ev.summary,
@@ -1410,6 +1428,7 @@ function PayloadHighlights({ ev }: { ev: EnrichedEvent }) {
   if (ev.laneId) {
     stats.push({ label: "Lane", value: ev.laneId });
   }
+  if (ev.modelId) stats.push({ label: "Model", value: ev.modelId });
   if (ev.jobId) {
     stats.push({ label: "Job ID", value: shortId(ev.jobId) });
   }
@@ -1786,10 +1805,18 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
   const runsById = useMemo(() => new Map(runs.map((r) => [r.runId, r])), [runs]);
   const machinesById = useMemo(() => new Map(machines.map((m) => [m.machineId, m])), [machines]);
 
-  const enrichedEvents = useMemo(
-    () => rawEvents.map((ev) => enrichEvent(ev, runsById, machinesById)),
-    [rawEvents, runsById, machinesById],
-  );
+  const enrichedEvents = useMemo(() => {
+    const byAtt = new Map<string, string>();
+    for (const ev of rawEvents) {
+      const p = isRecord(ev.payload) ? ev.payload : null;
+      const [aid, mid] = [
+        p && asStr(p.attemptId),
+        p && isRecord(p.model) && asStr(p.model.modelId),
+      ];
+      if (aid && mid) byAtt.set(aid, mid);
+    }
+    return rawEvents.map((ev) => enrichEvent(ev, runsById, machinesById, byAtt));
+  }, [rawEvents, runsById, machinesById]);
 
   const { startMs, endMs } = useMemo(
     () => computeWindowBounds(enrichedEvents, timeWindow),
@@ -3011,7 +3038,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
         <P.SheetContent side="left" className="w-72 overflow-y-auto p-4">
           <P.SheetTitle className="sr-only">Facet filters</P.SheetTitle>
           <P.SheetDescription className="sr-only">
-            Filter ledger events by event type, run, machine, and outcome
+            Filter ledger events by event type, run, machine, model, and outcome
           </P.SheetDescription>
           <FacetRailContent
             events={enrichedEvents}

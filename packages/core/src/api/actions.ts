@@ -31,6 +31,50 @@ const aBase = { attemptId: s, runId: s };
 const wall = { wallPlugin: id, wallVersion: id };
 const pNum = z.number().positive().optional();
 const pInt = z.number().int().positive().optional();
+const utf8 = new TextEncoder();
+const isMid = (v: string) =>
+  utf8.encode(v).length <= 1024 && [...v].every((c) => c.charCodeAt(0) >= 32 && c !== "\x7f");
+const mIdStr = s.trim().min(1).max(1024).refine(isMid, "Invalid modelId");
+const pIdStr = s.trim().min(1).max(128);
+const rolesOf = <V extends z.ZodType>(v: V) =>
+  o({ worker: v, planner: v, advisor: v, research: v }).strict();
+export const ReasoningEffortSchema = e(["default", "off", "low", "medium", "high", "xhigh"]);
+export const ModelRoleSchema = e(["worker", "planner", "advisor", "research"]);
+export const ModelApplyModeSchema = e(["next_attempt", "apply_now"]);
+const [efO, pO, mO] = [ReasoningEffortSchema.optional(), pIdStr.optional(), mIdStr.optional()];
+const efN = ReasoningEffortSchema.nullable().optional();
+const [pN, mN] = [pIdStr.nullable().optional(), mIdStr.nullable().optional()];
+const msS = o({ providerId: pO, providerKind: pO, modelId: mO, effort: efO }).strict();
+const msP = o({ providerId: pN, providerKind: pN, modelId: mN, effort: efN }).strict();
+export const [ModelSpecSchema, ModelSpecPatchSchema] = [msS, msP];
+const [mOpt, mPOpt] = [msS.optional(), msP.nullable().optional()];
+const [rS, rP] = [rolesOf(mOpt).optional(), rolesOf(mPOpt).nullable().optional()];
+const [lS, lP] = [z.record(id, msS).optional(), z.record(id, msP.nullable()).nullable().optional()];
+export const RunModelConfigSchema = o({
+  default: mOpt,
+  fallback: mOpt,
+  roles: rS,
+  lanes: lS,
+}).strict();
+export const RunModelConfigPatchSchema = o({
+  default: mPOpt,
+  fallback: mPOpt,
+  roles: rP,
+  lanes: lP,
+}).strict();
+const pvMeta = { providerId: opt, providerKind: opt, providerName: opt };
+const attProv = o({ ...pvMeta, modelId: id, effort: opt, harness: opt });
+export const AttemptModelProvenanceSchema = attProv;
+export const ModelCatalogSourceSchema = e(["live", "cache", "stale", "stale_cache", "static"]);
+const pv1 = { id: s, kind: s, name: s, authKind: s, apiShape: s, baseUrl: s.nullable() };
+const pv2 = { enabled: b, hasSecret: b, isDefault: b, defaultModel: opt, defaultEffort: efO };
+const pv3 = { modelIds: oss, contextWindow: pInt, createdAt: s, updatedAt: s };
+export const ProviderSummarySchema = o({ ...pv1, ...pv2, ...pv3 });
+const pm1 = { id: s, name: opt, contextWindow: pInt, supportsToolUse: ob, supportsVision: ob };
+const pm2 = { supportsReasoning: ob, supportedEfforts: arr(ReasoningEffortSchema).optional() };
+export const ProviderModelOptionSchema = o({ ...pm1, ...pm2 });
+const mc1 = { ok: b, source: e(["yaml", "workspace_default", "none"]), ...pvMeta };
+const ModelCheck = o({ ...mc1, modelId: opt, effort: efO, summary: s });
 const ResAlloc = o({
   cpuCores: z.number().positive().max(1024).optional(),
   memoryMb: pInt,
@@ -62,6 +106,8 @@ const Run = o({
   sparkline: arr(z.number()).optional(),
   assignedMachineName: opt,
   assignedDeviceLabel: opt,
+  models: RunModelConfigSchema.optional(),
+  activeModel: AttemptModelProvenanceSchema.optional(),
 });
 const RunLane = o({
   laneId: s,
@@ -93,6 +139,7 @@ const Att = o({
   candidatePrimary: z.number().optional(),
   verdictSummary: opt,
   createdAt: opt,
+  model: AttemptModelProvenanceSchema.optional(),
 });
 const Need = o({ needId: s, runId: s, kind: s, summary: s, status: NeedSt });
 const Dev = o({
@@ -131,7 +178,8 @@ const Plug = o({ name: s, version: s, description: s, enabled: b, uiEntry: opt }
 const vI = o({ yaml: id, repoUrl: opt });
 const vO = o({ valid: b, errors: ss, warnings: ss });
 const dI = o({ yaml: id, machineIds: oss });
-const dO = o({ valid: b, mode: Mode, planSummary: s, matchedMachines: ss, warnings: ss });
+const d1 = { valid: b, mode: Mode, planSummary: s, matchedMachines: ss, warnings: ss };
+const dO = o({ ...d1, modelCheck: ModelCheck.optional() });
 const cI = o({ name: id, yaml: id, repoUrl: opt });
 const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s });
 const rlI = o({ campaignId: opt, status: RunSt.optional(), limit: lim });
@@ -154,13 +202,18 @@ const stI = o({
   campaignId: id,
   live: ob,
   resources: ResAlloc.optional(),
+  models: RunModelConfigSchema.optional(),
   configOverrides: rec.optional(),
 });
 const stO = o({ runId: s, campaignId: s, status: RunSt });
 const rWhy = o({ runId: id, reason: opt });
 const rSt = o({ runId: s, status: RunSt });
 const rCl = o({ runId: s, status: lit("closed") });
-const cfI = o({ runId: id, patch: rec });
+const cfI = o({
+  runId: id,
+  patch: z.looseObject({ models: RunModelConfigPatchSchema.nullable().optional() }),
+  applyMode: ModelApplyModeSchema.optional(),
+});
 const cfO = o({ runId: s, config: rec });
 const alI = o({ runId: id, limit: lim });
 const alO = o({ attempts: arr(Att) });
@@ -209,6 +262,19 @@ const pdI = o({ pluginName: id });
 const pdO = o({ name: s, uninstalled: lit(true) });
 const tmI = o({ runId: id, laneId: opt, data: id });
 const tmO = o({ runId: s, accepted: lit(true) });
+const pvLO = o({ providers: arr(ProviderSummarySchema) });
+const pvMI = o({ providerId: id, refresh: ob });
+const pvM1 = {
+  providerId: s,
+  models: arr(ProviderModelOptionSchema),
+  source: ModelCatalogSourceSchema,
+};
+const pvMO = o({ ...pvM1, cachedAt: opt, stale: ob, warning: opt });
+const cwNull = z.number().int().positive().nullable().optional();
+const pu1 = { providerId: id, name: s.trim().min(1).max(200).optional(), enabled: ob };
+const pu2 = { defaultModel: mN, defaultEffort: efN, modelIds: arr(mIdStr).max(200).optional() };
+const pvUI = o({ ...pu1, ...pu2, contextWindow: cwNull, setAsWorkspaceDefault: ob }).strict();
+const pvUO = o({ provider: ProviderSummarySchema });
 
 type Cap = Exclude<CoreCapability, "*">;
 type Spec = `${HttpMethod} /${string}|${Cap}|${string}`;
@@ -248,6 +314,7 @@ const AP = "/runs/:runId/attempts/:attemptId" as const;
 const MP = "/machines/:machineId" as const;
 const KP = "/kb/collections/:collectionId" as const;
 const PP = "/plugins/:pluginName" as const;
+const PR = "/providers/:providerId" as const;
 
 export const CORE_ACTIONS = [
   ro("campaigns.validate", "POST /campaigns/validate|runs:read|Validate campaign yaml.", vI, vO),
@@ -283,6 +350,19 @@ export const CORE_ACTIONS = [
   act("kb.item_write", `POST ${KP}/items|runs:write|Write knowledge item.`, kiI, kiO),
   ro("settings.get", "GET /settings|settings:read|Read control settings.", setI, setO),
   idem("settings.update", "PATCH /settings|settings:write|Update control settings.", upI, setO),
+  ro("providers.list", "GET /providers|settings:read|List connected model providers.", o({}), pvLO),
+  ro(
+    "providers.models",
+    `GET ${PR}/models|settings:read|List available models for a provider.`,
+    pvMI,
+    pvMO,
+  ),
+  idem(
+    "providers.update",
+    `PATCH ${PR}|settings:write|Update non-secret provider defaults.`,
+    pvUI,
+    pvUO,
+  ),
   ro("tokens.list", "GET /tokens|tokens:manage|List policy grants.", tlI, tlO),
   act("tokens.create", "POST /tokens|tokens:manage|Mint policy grant token.", tnI, tnO),
   ds("tokens.revoke", "DELETE /tokens/:grantId|tokens:manage|Revoke policy grant.", trI, trO),

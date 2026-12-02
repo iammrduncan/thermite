@@ -11,8 +11,8 @@ Thermite v1 ships a cleanroom TypeScript workspace (`packages/*`) built on a sma
 
 | Work | By | Licence | How Thermite v1 uses or draws on it |
 | --- | --- | --- | --- |
-| [`libfx`](https://github.com/vercel-labs/fx) (`fx.sh`, pinned `libfx@0.0.18`) | Vercel Labs | Apache-2.0 | Embedded agent execution engine (`createFxEngine`) behind `packages/harness-libfx`: durable PostgreSQL journal/checkpoint fencing, streaming tool execution, steering/cancel, and provider transport hooks. |
-| [`fxbot`](https://github.com/iammrduncan/fxbot) & [`@iammrduncan/magnesium`](packages/design-system) | The maintainers | Apache-2.0 | Plugin architecture (`plugin.json`, `provide`/`need`, `plugin-breaks.json`, `plugin_<name>` schemas), shared Magnesium design system tokens/parts/presets (`thermite.css`, `fxbot.css`), `setup.sh` + `thermite-control.path` atomic rollback lifecycle model, and `providers-registry.json` provider catalog schema. |
+| [`libfx`](https://github.com/vercel-labs/fx) (`fx.sh`, pinned `libfx@0.0.18`) | Vercel Labs | Apache-2.0 | Embedded agent execution engine (`createFxEngine`) behind `packages/harness-libfx`: durable PostgreSQL journal/checkpoint fencing, streaming tool execution, steering/cancel, `FxModelOptions.effort` reasoning-effort routing, and provider transport hooks. |
+| [`fxbot`](https://github.com/iammrduncan/fxbot) & [`@iammrduncan/magnesium`](packages/design-system) | The maintainers | Apache-2.0 | Plugin architecture (`plugin.json`, `provide`/`need`, `plugin-breaks.json`, `plugin_<name>` schemas), shared Magnesium design system tokens/parts/presets (`thermite.css`, `fxbot.css`, `ModelCombobox`, `ProviderMark`), `setup.sh` + `thermite-control.path` atomic rollback lifecycle model, and `providers-registry.json` provider catalog schema. |
 | [`pgvector`](https://github.com/pgvector/pgvector) (`pgvector/pgvector:0.8.7-pg18-trixie`, pinned by digest) | The pgvector authors & PostgreSQL Global Development Group | PostgreSQL License | Default PostgreSQL 18 container image in `deploy/compose.yaml` and `deploy/compose.dev.yaml` powering core FTS/`pg_trgm` Knowledge and ready for the optional `knowledge-semantic` plugin with zero database image swap. |
 | [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) | The bubblewrap authors | LGPL-2.0-or-later | Optional host binary invoked on Linux by `wall-os` (`packages/control/src/walls/wall-os.ts`) for user, mount, PID, IPC, UTS, and network namespace sandboxing (neither copied nor bundled). |
 | [`@anthropic-ai/sandbox-runtime`](https://github.com/anthropic-experimental/sandbox-runtime) | Anthropic | Apache-2.0 | Studied for Linux `bwrap` and macOS Seatbelt OS sandbox profiles plus the host HTTP egress allowlist proxy pattern used in `wall-os` (no code copied). |
@@ -34,6 +34,16 @@ Optional remote-runner networking in `plugins/p2p-webrtc` (Phase A), `deploy/sig
 | ICE ([RFC 8445](https://www.rfc-editor.org/rfc/rfc8445)) & WebRTC DataChannels ([RFC 8831](https://www.rfc-editor.org/rfc/rfc8831)) | The IETF | The IETF Trust's licence | NAT traversal and SCTP-over-DTLS DataChannel framing behind `plugins/p2p-webrtc` and `deploy/signal-relay/`. |
 | [Cloudflare Workers & Durable Objects](https://developers.cloudflare.com/durable-objects/) (WebSocket Hibernation API) & [`fxbot`](https://github.com/iammrduncan/fxbot) | Cloudflare, Inc.; the maintainers | Cloudflare service terms (`deploy/signal-relay/src/worker.ts` is Thermite's own Apache-2.0 code); `fxbot` Apache-2.0 | Stateless WebRTC signaling relay runtime (`SignalRoomDO`, zero storage writes, `<= 4 KiB` frame cap, `60s` RAM TTL, zero TURN) in `deploy/signal-relay/src/worker.ts`, adapting the stateless signaling relay pattern from the maintainers' public `fxbot` project (credited above). |
 | [Tailscale](https://tailscale.com/) ([`tailscale/tailscale`](https://github.com/tailscale/tailscale)) & [WireGuard](https://www.wireguard.com/) | Tailscale Inc.; Jason A. Donenfeld and contributors | BSD-3-Clause (Tailscale CLI/client); GPL-2.0 (WireGuard kernel module) / MIT & GPL-2.0 (`wireguard-tools`) | Optional external host CLIs (`tailscale status --json`, `tailscale up --auth-key=file:<0600-path>`, `wg`, `wg-quick`) invoked via `execFile` (`shell: false`) by Phase B `plugins/net-wireguard` for overlay probing and least-privilege `/32` peer configs (neither copied nor bundled). |
+
+### Thermite v1 Run Model Selection & Live Switching (Prior Art Studied)
+
+Per-run model selection, live mid-run switching, and provider catalog UX in `packages/{core,control,harness-libfx,cli,design-system,ui}` drew on the following public systems (studied for interaction design and ergonomics; no code copied):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [`Aider`](https://github.com/Aider-AI/aider) | Paul Gauthier & contributors | Apache-2.0 | Studied for multi-role model splitting (`Worker` / `Planner` / `Advisor` + `Fallback`) and live mid-session `/model` switching ergonomics (no code copied). |
+
+Existing credited works below also informed this phase (no code copied beyond `libfx` and `@iammrduncan/magnesium` listed above): **Claude Code** & **Codex CLI** (orthogonal `Model` + `Effort` controls in one compact selector), **OpenCode** & **Pi** (canonical `Provider / Model` identity, layered precedence, and separating per-run switches from workspace defaults), and **OpenRouter** & **models.dev** (dense 100–300+ model catalog search, capability subtitles, and `Default & recent` grouping).
 
 ## Research behind the design
 

@@ -151,7 +151,8 @@ export function evaluatePlannerEpoch(ctx: BreakerCtx, r0: S.RunState, ev: PlanEv
         if (!lanes[t.laneId]) lanes = S.put(lanes, t.laneId, lane);
         if (lane.status !== "active") continue;
         const { harness: h, ...rest } = t;
-        const c1 = { ...rest, runId, epoch, mode: run.mode, model: p.activeModel };
+        const model = S.resolveRunModelSpec(run.config, "worker", t.laneId, p.usedFallback).modelId;
+        const c1 = { ...rest, runId, epoch, mode: run.mode, model };
         const promptCtx: T.TurnContext = { ...c1, championAttemptId: run.championAttemptId };
         const directives = S.selectActiveDirectives(run, t.laneId, ctx.now);
         const turn = { kind: "invoke_harness_turn" as const, runId, laneId: t.laneId };
@@ -162,7 +163,7 @@ export function evaluatePlannerEpoch(ctx: BreakerCtx, r0: S.RunState, ev: PlanEv
     return { run, syntheticNeeds: needs, effects };
   }
   const streak = run.planner.invalidEpochStreak + 1;
-  const fb = run.config.plannerFallbackModel;
+  const fb = run.config.models?.fallback?.modelId ?? run.config.plannerFallbackModel;
   const canFb = Boolean(fb) && !run.planner.usedFallback && run.planner.activeModel !== fb;
   const trip = streak >= cfg.plannerInvalidEpochLimit;
   const base = { ...run.planner, lastEpoch: epoch, lastError: error };

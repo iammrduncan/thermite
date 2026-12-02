@@ -1,7 +1,16 @@
 import { readFileSync } from "node:fs";
-import { ThermiteError } from "@thermite/core/errors";
+import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import type { AuthKind } from "@thermite/core/plugin";
 import { z } from "zod";
+import {
+  assertNoRedirectResponse,
+  assertSafeProviderUrl,
+  createSafeProviderFetch,
+  normalizeProviderBaseUrl,
+  type ResolveProviderHost,
+} from "./ssrf.ts";
+
+export { normalizeProviderBaseUrl };
 
 type R<T> = Readonly<T>;
 type S = string;
@@ -42,8 +51,15 @@ export const ProviderCatalogEntrySchema = raw.transform((x) => {
   const apiShape = x.apiShape ?? ("openai_chat" as ProviderApiShape);
   const sOpt = signIn !== undefined ? { signIn } : {};
   const kOpt = keyless !== undefined ? { keyless } : {};
-  const models = x.models ?? ("list" as const);
-  return { ...x, connect, authKind, apiShape, models, ...sOpt, ...kOpt };
+  return {
+    ...x,
+    connect,
+    authKind,
+    apiShape,
+    models: x.models ?? ("list" as const),
+    ...sOpt,
+    ...kOpt,
+  };
 });
 const vPos = z.number().int().positive();
 const reg = o({ version: vPos, providers: arr(ProviderCatalogEntrySchema).min(1) });
@@ -52,31 +68,47 @@ const uniqIds = (r: { providers: readonly { id: S }[] }) =>
 export const ProviderRegistrySchema = reg.refine(uniqIds, "Duplicate provider id");
 export type ProviderCatalogEntry = z.output<typeof ProviderCatalogEntrySchema>;
 export type ProviderRegistry = z.output<typeof ProviderRegistrySchema>;
-export type ProviderModelInfo = R<{ id: S; name?: S; contextWindow?: number }>;
+type Mi1 = { id: S; name?: S; contextWindow?: number };
+export type ProviderModelInfo = R<
+  Mi1 & { supportedEfforts?: readonly S[]; supportsReasoning?: boolean }
+>;
 type Ps1 = { kind?: S; authKind: AuthKind; apiShape: ProviderApiShape; baseUrl?: S };
 export type ProviderProbeSpec = R<
   Ps1 & { headers?: R<Record<S, S>>; apiKey?: S; accessToken?: S; accountId?: S }
 >;
 type Pr1 = { ok: boolean; models: readonly ProviderModelInfo[]; latencyMs: number };
 export type ProviderProbeResult = R<Pr1 & { status?: number; error?: S }>;
-export type ProbeOptions = R<{ fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number }>;
-const LOOP4 = /^127(?:\.\d{1,3}){3}$/;
+export type ProbeProviderModelsResult = R<{
+  models: readonly ProviderModelInfo[];
+  latencyMs: number;
+}>;
+type Po1 = { fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number };
+export type ProbeOptions = R<Po1 & { resolveHost?: ResolveProviderHost; maxBodyBytes?: number }>;
 const CODEX_CLIENT_VERSION = "0.173.0";
 const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
-const bad = (m: S) => new ThermiteError("VALIDATION_ERROR", m);
-const isLoop = (h: S) => ["localhost", "::1", "[::1]"].includes(h.toLowerCase()) || LOOP4.test(h);
+const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
+const DEFAULT_MAX_PROBE_BODY_BYTES = 4 * 1024 * 1024;
+const NON_LANG_TYPES = new Set(["embedding", "audio", "image", "tts", "whisper", "moderation"]);
+const KNOWN_EFFORTS = new Set(["default", "off", "low", "medium", "high", "xhigh"]);
 const str = (v: unknown) => (typeof v === "string" ? v : "");
-function extractChatgptAccountId(token?: S): S {
+function jwtClaims(token?: S): Rec | null {
   const part = token?.split(".")[1];
-  if (!part) return "";
+  if (!part) return null;
   try {
-    const claims = JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as Rec;
-    const auth = claims[CHATGPT_AUTH_CLAIM];
-    return auth && typeof auth === "object" ? str((auth as Rec).chatgpt_account_id) : "";
+    const p = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+    return p && typeof p === "object" ? (p as Rec) : null;
   } catch {
-    return "";
+    return null;
   }
 }
+const extractChatgptAccountId = (tok?: S): S => {
+  const auth = jwtClaims(tok)?.[CHATGPT_AUTH_CLAIM];
+  return auth && typeof auth === "object" ? str((auth as Rec).chatgpt_account_id) : "";
+};
+const extractGrokUserId = (tok?: S): S => {
+  const c = jwtClaims(tok);
+  return str(c?.sub) || str(c?.user_id) || str(c?.userid);
+};
 let cached: readonly ProviderCatalogEntry[] | null = null;
 export function loadProviderCatalog(): readonly ProviderCatalogEntry[] {
   if (!cached) {
@@ -87,17 +119,30 @@ export function loadProviderCatalog(): readonly ProviderCatalogEntry[] {
   return cached;
 }
 export const getProviderCatalogEntry = (id: S) => loadProviderCatalog().find((p) => p.id === id);
-export function normalizeProviderBaseUrl(rawUrl: S, opts?: R<{ allowHttpLan?: boolean }>): S {
-  const t = rawUrl.trim();
-  const u = t ? URL.parse(t) : null;
-  if (!u) throw bad(`Invalid provider baseUrl "${t}".`);
-  if (u.protocol !== "https:" && u.protocol !== "http:") throw bad(`Bad scheme "${u.protocol}".`);
-  if (u.username || u.password) throw bad("Provider baseUrl must not include credentials.");
-  if (u.protocol === "http:" && !opts?.allowHttpLan && !isLoop(u.hostname))
-    throw bad("Plain HTTP baseUrl requires allowHttpLan or loopback.");
-  return `${u.origin}${u.pathname.replace(/\/+$/, "")}${u.search}`;
+function parseEfforts(v: unknown): S[] {
+  if (!Array.isArray(v)) return [];
+  const out: S[] = [];
+  for (const x of v) {
+    const raw =
+      typeof x === "string"
+        ? x
+        : x && typeof x === "object"
+          ? str((x as Rec).effort) || str((x as Rec).level) || str((x as Rec).id)
+          : "";
+    const norm = raw.trim().toLowerCase();
+    if (KNOWN_EFFORTS.has(norm) && !out.includes(norm)) out.push(norm);
+  }
+  return out;
 }
-function parseModels(body: unknown): ProviderModelInfo[] {
+function parseReasoning(m: Rec, efforts: readonly S[]): boolean | undefined {
+  for (const k of ["supportsReasoning", "supports_reasoning", "reasoning"] as const)
+    if (typeof m[k] === "boolean") return m[k];
+  if (efforts.length) return true;
+  const params = Array.isArray(m.supported_parameters) ? m.supported_parameters : [];
+  if (params.some((p) => p === "reasoning" || p === "include_reasoning")) return true;
+  return Array.isArray(m.tags) && m.tags.includes("reasoning") ? true : undefined;
+}
+export function parseModels(body: unknown): ProviderModelInfo[] {
   const r = body && typeof body === "object" ? (body as Rec) : null;
   const rows = Array.isArray(body) ? body : ((r?.data ?? r?.models) as unknown[]);
   if (!Array.isArray(rows)) return [];
@@ -108,59 +153,177 @@ function parseModels(body: unknown): ProviderModelInfo[] {
     if (!item || typeof item !== "object") continue;
     const m = item as Rec;
     if (m.visibility === "hide" || m.supported_in_api === false) continue;
+    const rawType = str(m.type).trim().toLowerCase();
+    if (rawType && NON_LANG_TYPES.has(rawType)) continue;
+    const arch =
+      m.architecture && typeof m.architecture === "object" ? (m.architecture as Rec) : null;
+    if (
+      Array.isArray(arch?.output_modalities) &&
+      !arch.output_modalities.some(
+        (x) => typeof x === "string" && x.trim().toLowerCase() === "text",
+      )
+    )
+      continue;
     const id = str(m.slug) || str(m.id) || str(m.name);
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const label = str(m.display_name) || str(m.name);
     const ctx = m.context_window ?? m.context_length ?? m.max_model_len;
-    const cw = typeof ctx === "number" && Number.isFinite(ctx) ? ctx : 0;
-    const nOpt = label && label !== id ? { name: label } : {};
+    const cw = typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0 ? Math.trunc(ctx) : 0;
+    const efforts = parseEfforts(
+      m.supported_reasoning_levels ??
+        m.supportedEfforts ??
+        m.supported_efforts ??
+        m.reasoning_efforts ??
+        m.reasoningEfforts,
+    );
+    const reasoning = parseReasoning(m, efforts);
+    const info: ProviderModelInfo = {
+      id,
+      ...(label && label !== id ? { name: label } : {}),
+      ...(cw ? { contextWindow: cw } : {}),
+      ...(efforts.length ? { supportedEfforts: efforts } : {}),
+      ...(reasoning !== undefined ? { supportsReasoning: reasoning } : {}),
+    };
     const prio =
       typeof m.priority === "number" && Number.isFinite(m.priority)
         ? m.priority
         : Number.POSITIVE_INFINITY;
-    ranked.push({ info: { id, ...nOpt, ...(cw && { contextWindow: cw }) }, prio, idx });
+    ranked.push({ info, prio, idx });
   }
   ranked.sort((a, b) => (a.prio !== b.prio ? a.prio - b.prio : a.idx - b.idx));
   return ranked.map((x) => x.info);
 }
-async function probeModels(spec: ProviderProbeSpec, opts?: ProbeOptions) {
-  const t0 = performance.now();
-  const ms = () => Math.max(0, Math.round(performance.now() - t0));
-  const fail = (error: S, status?: number, latencyMs = ms()): ProviderProbeResult => {
-    const base = { ok: false, models: [] as ProviderModelInfo[], latencyMs, error };
-    return status ? { ...base, status } : base;
-  };
+function buildProbeRequest(spec: ProviderProbeSpec) {
+  const headers: Record<S, S> = { accept: "application/json", ...spec.headers };
+  const fb = spec.kind ? getProviderCatalogEntry(spec.kind)?.baseUrl : undefined;
+  const allowHttpLan = spec.authKind === "local_http";
+  const base = assertSafeProviderUrl(spec.baseUrl ?? fb ?? "", allowHttpLan);
+  const tok = spec.accessToken ?? spec.apiKey;
+  let url = `${base}/models`;
+  if (spec.apiShape === "anthropic_messages") {
+    headers["anthropic-version"] ??= "2023-06-01";
+    if (spec.apiKey) headers["x-api-key"] = spec.apiKey;
+    else if (spec.accessToken) headers.authorization = `Bearer ${spec.accessToken}`;
+    url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+  } else if (spec.authKind === "chatgpt_plan") {
+    if (!url.includes("client_version="))
+      url += `${url.includes("?") ? "&" : "?"}client_version=${CODEX_CLIENT_VERSION}`;
+    if (tok) headers.authorization = `Bearer ${tok}`;
+    const acct = spec.accountId?.trim() || extractChatgptAccountId(tok);
+    if (acct) headers["chatgpt-account-id"] = acct;
+  } else if (spec.authKind === "grok_plan") {
+    if (tok) headers.authorization = `Bearer ${tok}`;
+    const uid = spec.accountId?.trim() || extractGrokUserId(tok);
+    if (uid) headers["x-userid"] = uid;
+  } else if (tok) headers.authorization = `Bearer ${tok}`;
+  return { url, headers, allowHttpLan };
+}
+async function readBoundedText(res: Response, maxBytes: number): Promise<S> {
+  const cl = Number(res.headers.get("content-length"));
+  const tooBig = () =>
+    new ThermiteError("INTERNAL", `Provider response exceeded ${maxBytes} bytes.`);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw tooBig();
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw tooBig();
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    const headers: Record<S, S> = { accept: "application/json", ...spec.headers };
-    const fb = spec.kind ? getProviderCatalogEntry(spec.kind)?.baseUrl : undefined;
-    const lan = spec.authKind === "local_http";
-    const base = normalizeProviderBaseUrl(spec.baseUrl ?? fb ?? "", { allowHttpLan: lan });
-    const tok = spec.accessToken ?? spec.apiKey;
-    let url = `${base}/models`;
-    if (spec.apiShape === "anthropic_messages") {
-      headers["anthropic-version"] ??= "2023-06-01";
-      if (spec.apiKey) headers["x-api-key"] = spec.apiKey;
-      else if (spec.accessToken) headers.authorization = `Bearer ${spec.accessToken}`;
-      url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
-    } else if (spec.authKind === "chatgpt_plan") {
-      if (!url.includes("client_version=")) {
-        url += `${url.includes("?") ? "&" : "?"}client_version=${CODEX_CLIENT_VERSION}`;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw tooBig();
       }
-      if (tok) headers.authorization = `Bearer ${tok}`;
-      const acct = spec.accountId?.trim() || extractChatgptAccountId(tok);
-      if (acct) headers["chatgpt-account-id"] = acct;
-    } else if (tok) headers.authorization = `Bearer ${tok}`;
-    const s1 = opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
-    const signal = opts?.signal && s1 ? AbortSignal.any([opts.signal, s1]) : (opts?.signal ?? s1);
-    const init = { method: "GET", headers, signal };
-    const res = await (opts?.fetch ?? globalThis.fetch)(url, init);
-    const [latencyMs, text] = [ms(), await res.text()];
-    if (!res.ok) return fail(`HTTP ${res.status}: ${text.slice(0, 200)}`, res.status, latencyMs);
-    const models = parseModels(text.trim() ? JSON.parse(text) : {});
-    return { ok: true, models, latencyMs, status: res.status };
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+async function runProbe(
+  spec: ProviderProbeSpec,
+  opts: ProbeOptions | undefined,
+  requireDns: boolean,
+) {
+  const t0 = performance.now();
+  const { url, headers, allowHttpLan } = buildProbeRequest(spec);
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const s1 = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  const signal = opts?.signal && s1 ? AbortSignal.any([opts.signal, s1]) : (opts?.signal ?? s1);
+  const rawFetch = opts?.fetch;
+  const doFetch: typeof fetch =
+    requireDns || opts?.resolveHost || !rawFetch
+      ? createSafeProviderFetch({
+          allowHttpLan,
+          ...(rawFetch ? { fetch: rawFetch } : {}),
+          ...(opts?.resolveHost ? { resolveHost: opts.resolveHost } : {}),
+        })
+      : async (input, init) =>
+          assertNoRedirectResponse(await rawFetch(input, { ...init, redirect: "manual" }));
+  const res = await doFetch(url, { method: "GET", headers, signal });
+  const text = await readBoundedText(res, opts?.maxBodyBytes ?? DEFAULT_MAX_PROBE_BODY_BYTES);
+  const latencyMs = Math.max(0, Math.round(performance.now() - t0));
+  if (!res.ok) {
+    const code = res.status === 401 || res.status === 403 ? "UNAUTHORIZED" : "INTERNAL";
+    throw new ThermiteError(code, `HTTP ${res.status}: ${text.slice(0, 200)}`, {
+      status: res.status,
+      latencyMs,
+    });
+  }
+  return {
+    models: parseModels(text.trim() ? JSON.parse(text) : {}),
+    latencyMs,
+    status: res.status,
+  };
+}
+export async function probeProviderModels(
+  spec: ProviderProbeSpec,
+  opts?: ProbeOptions,
+): Promise<ProbeProviderModelsResult> {
+  try {
+    const { models, latencyMs } = await runProbe(spec, opts, true);
+    return { models, latencyMs };
   } catch (err) {
-    return fail(err instanceof Error ? err.message : String(err));
+    if (isThermiteError(err)) throw err;
+    throw new ThermiteError("INTERNAL", err instanceof Error ? err.message : String(err));
+  }
+}
+async function probeModels(
+  spec: ProviderProbeSpec,
+  opts?: ProbeOptions,
+): Promise<ProviderProbeResult> {
+  const t0 = performance.now();
+  try {
+    const { models, latencyMs, status } = await runProbe(spec, opts, false);
+    return { ok: true, models, latencyMs, status };
+  } catch (err) {
+    const d =
+      isThermiteError(err) && err.details && typeof err.details === "object"
+        ? (err.details as Rec)
+        : null;
+    const status = typeof d?.status === "number" ? d.status : undefined;
+    const latencyMs =
+      typeof d?.latencyMs === "number"
+        ? d.latencyMs
+        : Math.max(0, Math.round(performance.now() - t0));
+    return {
+      ok: false,
+      models: [],
+      latencyMs,
+      error: err instanceof Error ? err.message : String(err),
+      ...(status !== undefined ? { status } : {}),
+    };
   }
 }
 export async function listProviderModels(spec: ProviderProbeSpec, opts?: ProbeOptions) {

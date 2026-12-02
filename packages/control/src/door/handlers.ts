@@ -3,7 +3,7 @@ import { fromPublic } from "@nats-io/nkeys";
 import { type CoreActionHandlers, createDoorExecutor, type DoorExecutor } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
 import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
-import type * as M from "@thermite/core/machine";
+import * as M from "@thermite/core/machine";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
 import * as A from "../auth/index.ts";
@@ -15,6 +15,14 @@ import {
   parseCampaignYaml,
 } from "../campaigns/index.ts";
 import { createKnowledgeStore, type KbCollection } from "../kb/index.ts";
+import { createProviderModelCache, type ProviderModelCache } from "../providers/cache.ts";
+import { getProviderCatalogEntry } from "../providers/catalog.ts";
+import type { ResolveProviderHost } from "../providers/ssrf.ts";
+import type {
+  ProviderRecord,
+  ProviderStore,
+  UpdateProviderConfigInput,
+} from "../providers/store.ts";
 import type { ControlRecord } from "../record/index.ts";
 import {
   computeRemainingResources,
@@ -41,6 +49,10 @@ type NUC = Omit<SyncUsersConfigOptions, "runners">;
 type D3 = {
   natsUsersConfig?: NUC;
   machineTransports?: ReadonlyMap<S, S>;
+  providerStore?: ProviderStore;
+  providerModelCache?: ProviderModelCache;
+  resolveProviderHost?: ResolveProviderHost;
+  onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
 };
@@ -77,6 +89,121 @@ const devMatches = (m: M.MachineState, dev: S) =>
     : m.devices.some((d) => d.kind === dev || (d.capabilities?.includes(dev) ?? false));
 const finNum = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
+const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh"]);
+const SECRET_PATCH_KEYS = new Set(
+  "apiKey accessToken refreshToken serviceAccount privateKey private_key".split(" "),
+);
+const asEffort = (v: unknown): M.ReasoningEffort | undefined =>
+  typeof v === "string" && EFFORTS.has(v) ? (v as M.ReasoningEffort) : undefined;
+const trimOpt = (v: unknown): S | undefined =>
+  typeof v === "string" && v.trim() ? v.trim() : undefined;
+const posInt = (v: unknown) =>
+  typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+
+function defaultModelOf(p: ProviderRecord): S | undefined {
+  const mids = Array.isArray(p.config.modelIds) ? p.config.modelIds.map(trimOpt) : [];
+  return (
+    trimOpt(p.config.defaultModel) ??
+    mids.find(Boolean) ??
+    getProviderCatalogEntry(p.kind)?.defaultModels?.[0]
+  );
+}
+function pickProvider(
+  enabled: readonly ProviderRecord[],
+  wsDef: ProviderRecord | undefined,
+  spec?: M.ModelSpec,
+) {
+  if (spec?.providerId) return enabled.find((p) => p.id === spec.providerId);
+  if (spec?.providerKind)
+    return wsDef?.kind === spec.providerKind
+      ? wsDef
+      : enabled.find((p) => p.kind === spec.providerKind);
+  return wsDef;
+}
+function toProviderSummary(p: ProviderRecord, defaultId: S | null) {
+  const [defaultModel, defaultEffort, contextWindow] = [
+    trimOpt(p.config.defaultModel),
+    asEffort(p.config.defaultEffort),
+    posInt(p.config.contextWindow),
+  ];
+  const modelIds = Array.isArray(p.config.modelIds)
+    ? p.config.modelIds.map(trimOpt).filter((x): x is S => Boolean(x))
+    : undefined;
+  return {
+    id: p.id,
+    kind: p.kind,
+    name: p.name,
+    authKind: p.authKind,
+    apiShape: p.apiShape,
+    baseUrl: p.baseUrl,
+    enabled: p.enabled,
+    hasSecret: p.hasSecret,
+    isDefault: p.enabled && defaultId === p.id,
+    ...(defaultModel && { defaultModel }),
+    ...(defaultEffort && { defaultEffort }),
+    ...(modelIds?.length ? { modelIds } : {}),
+    ...(contextWindow !== undefined && { contextWindow }),
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  };
+}
+function validateSpecRef<T extends M.ModelSpec | M.ModelSpecPatch>(
+  spec: T,
+  byId: ReadonlyMap<S, ProviderRecord>,
+): T {
+  const pid = trimOpt(spec.providerId);
+  if (!pid) return spec;
+  const p = must(byId.get(pid), `Provider "${pid}" not found.`);
+  check(p.enabled, "VALIDATION_ERROR", `Provider "${pid}" is disabled.`);
+  return spec.providerKind === undefined ? ({ ...spec, providerKind: p.kind } as T) : spec;
+}
+function validateModelsPatch(
+  m: M.RunModelConfigPatch,
+  byId: ReadonlyMap<S, ProviderRecord>,
+): M.RunModelConfigPatch {
+  const mapObj = <V extends M.ModelSpec | M.ModelSpecPatch | null | undefined>(
+    r: Readonly<Record<S, V>> | null | undefined,
+  ) =>
+    r && typeof r === "object"
+      ? Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v ? validateSpecRef(v, byId) : v]))
+      : r;
+  return {
+    ...(m.default !== undefined && {
+      default: m.default ? validateSpecRef(m.default, byId) : m.default,
+    }),
+    ...(m.fallback !== undefined && {
+      fallback: m.fallback ? validateSpecRef(m.fallback, byId) : m.fallback,
+    }),
+    ...(m.roles !== undefined && { roles: mapObj(m.roles) as M.RunModelConfigPatch["roles"] }),
+    ...(m.lanes !== undefined && { lanes: mapObj(m.lanes) as M.RunModelConfigPatch["lanes"] }),
+  };
+}
+function resolveActiveModel(
+  r: M.RunState,
+  runAttempts: readonly M.AttemptState[],
+  byId: ReadonlyMap<S, ProviderRecord>,
+): M.AttemptModelProvenance | undefined {
+  const last = [...runAttempts].reverse().find((a) => a.model !== undefined);
+  if (last?.model) return last.model;
+  const spec = M.resolveRunModelSpec(r.config, "worker");
+  const prov = spec.providerId
+    ? byId.get(spec.providerId)
+    : spec.providerKind
+      ? [...byId.values()].find((p) => p.enabled && p.kind === spec.providerKind)
+      : undefined;
+  const modelId = spec.modelId ?? (prov ? defaultModelOf(prov) : undefined);
+  if (!modelId) return undefined;
+  const [providerId, providerKind] = [spec.providerId ?? prov?.id, spec.providerKind ?? prov?.kind];
+  const effort = spec.effort ?? (prov ? asEffort(prov.config.defaultEffort) : undefined);
+  return {
+    ...(providerId && { providerId }),
+    ...(providerKind && { providerKind }),
+    ...(prov?.name && { providerName: prov.name }),
+    modelId,
+    ...(effort && { effort }),
+    ...(r.config.harness && { harness: r.config.harness }),
+  };
+}
 
 type CampaignMeta = Readonly<{
   campaignId: S;
@@ -218,6 +345,86 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
   const runAt = new Map<S, S>();
   const kb = createKnowledgeStore({ sql: q, pluginHost, bus });
+  const modelCache =
+    deps.providerModelCache ??
+    createProviderModelCache(
+      deps.resolveProviderHost ? { resolveHost: deps.resolveProviderHost } : undefined,
+    );
+  const loadProviders = async () => {
+    if (!deps.providerStore) return null;
+    const [list, explicit] = await Promise.all([
+      deps.providerStore.listProviders(),
+      deps.providerStore.getWorkspaceDefaultProviderId(),
+    ]);
+    const enabled = list.filter((p) => p.enabled);
+    const wsDef = enabled.find((p) => p.id === explicit) ?? enabled[0];
+    return {
+      list,
+      enabled,
+      wsDef,
+      defId: wsDef?.id ?? null,
+      byId: new Map(list.map((p) => [p.id, p])),
+    };
+  };
+  const loadProvidersById = async () =>
+    (await loadProviders())?.byId ?? new Map<S, ProviderRecord>();
+  const buildDryRunModelCheck = async (manifest: CampaignManifest | undefined, warnings: S[]) => {
+    for (const w of manifest?.modelWarnings ?? []) if (!warnings.includes(w)) warnings.push(w);
+    const spec = manifest?.models?.default ?? manifest?.model;
+    const ps = await loadProviders();
+    const specMeta = {
+      ...(spec?.providerId && { providerId: spec.providerId }),
+      ...(spec?.providerKind && { providerKind: spec.providerKind }),
+      ...(spec?.modelId && { modelId: spec.modelId }),
+      ...(spec?.effort && { effort: spec.effort }),
+    };
+    if (!ps)
+      return spec
+        ? {
+            ok: false,
+            source: "yaml" as const,
+            ...specMeta,
+            summary: "No provider store configured.",
+          }
+        : undefined;
+    const src = spec ? ("yaml" as const) : ("workspace_default" as const);
+    const prov = spec ? pickProvider(ps.enabled, ps.wsDef, spec) : ps.wsDef;
+    if (!prov) {
+      if (!spec)
+        return {
+          ok: false,
+          source: "none" as const,
+          summary: "No enabled model provider connected in Setup.",
+        };
+      const target = spec.providerKind ?? spec.providerId ?? "enabled provider";
+      warnings.push(`No enabled provider matches YAML model hint ("${target}").`);
+      return {
+        ok: false,
+        source: src,
+        ...specMeta,
+        summary: `No enabled provider matches "${target}".`,
+      };
+    }
+    const [modelId, effort] = [
+      spec?.modelId ?? defaultModelOf(prov),
+      spec?.effort ?? asEffort(prov.config.defaultEffort),
+    ];
+    const base = {
+      source: src,
+      providerId: prov.id,
+      providerKind: prov.kind,
+      providerName: prov.name,
+      ...(effort && { effort }),
+    };
+    if (!modelId) {
+      const lbl = spec ? "Matched" : "Workspace default";
+      warnings.push(`${lbl} provider "${prov.name}" has no default model configured.`);
+      return { ok: false, ...base, summary: `${lbl} provider ${prov.name} has no default model.` };
+    }
+    const ef = effort && effort !== "default" ? ` (${effort})` : "";
+    const pfx = spec ? "Model from YAML" : "Workspace default";
+    return { ok: true, ...base, modelId, summary: `${pfx}: ${prov.name} / ${modelId}${ef}` };
+  };
   const syncRunners = async () => {
     if (!bus) return;
     if (!deps.natsUsersConfig) return bus.reloadServer();
@@ -304,10 +511,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       curState: M.ControlState;
       campaigns: ReadonlyMap<S, CampaignMeta>;
       machineNames: ReadonlyMap<S, S>;
+      providersById: ReadonlyMap<S, ProviderRecord>;
     },
   ) => {
     const { runId, campaignId, mode, status } = r;
-    const { curState, campaigns, machineNames } = ctx;
+    const { curState, campaigns, machineNames, providersById } = ctx;
     const cmp = campaigns.get(campaignId);
     const manifest = cmp?.manifest;
     const campaignName = cmp?.name || manifest?.name || undefined;
@@ -381,6 +589,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const assignedDeviceLabel = assignedMachine
       ? formatAssignedDeviceLabel(assignedMachine, targetDevice, r.config.resources)
       : undefined;
+    const activeModel = resolveActiveModel(r, runAttempts, providersById);
 
     return {
       runId,
@@ -406,6 +615,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(sparkline ? { sparkline } : {}),
       ...(assignedMachineName ? { assignedMachineName } : {}),
       ...(assignedDeviceLabel ? { assignedDeviceLabel } : {}),
+      ...(r.config.models ? { models: r.config.models } : {}),
+      ...(activeModel ? { activeModel } : {}),
     };
   };
   const reqRun = (id: S) => must(st().runs[id], `Run "${id}" not found.`);
@@ -436,7 +647,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const { valid, errors, warnings } = parseCampaignYaml(yaml);
       return { valid, errors, warnings };
     },
-    "campaigns.dry_run": ({ yaml, machineIds: ids }) => {
+    "campaigns.dry_run": async ({ yaml, machineIds: ids }) => {
       const p = parseCampaignYaml(yaml);
       const dev = p.manifest?.device ?? "cpu";
       const curState = st();
@@ -544,9 +755,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           }
         }
       }
+      const modelCheck = p.valid ? await buildDryRunModelCheck(p.manifest, warnings) : undefined;
       const hwPart = hwSummary ? `; ${hwSummary}` : "";
       const planSummary = `${p.mode} on ${dev} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
-      return { valid: p.valid, mode: p.mode, matchedMachines, planSummary, warnings };
+      return {
+        valid: p.valid,
+        mode: p.mode,
+        matchedMachines,
+        planSummary,
+        warnings,
+        ...(modelCheck ? { modelCheck } : {}),
+      };
     },
     "campaigns.create": async ({ name, yaml, repoUrl }, { nowMs }) => {
       const p = parseCampaignYaml(yaml);
@@ -561,19 +780,23 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         curState.runs,
         (r) => (!c || r.campaignId === c) && (!s || r.status === s),
       ).slice(0, limit ?? 1e9);
-      const [campaigns, machineNames] = await Promise.all([
+      const [campaigns, machineNames, providersById] = await Promise.all([
         loadCampaignMeta(c),
         loadMachineNames(),
+        loadProvidersById(),
         hydrateRunCreatedAt(runs.map((r) => r.runId)),
       ]);
-      return { runs: runs.map((r) => toRun(r, { curState, campaigns, machineNames })) };
+      return {
+        runs: runs.map((r) => toRun(r, { curState, campaigns, machineNames, providersById })),
+      };
     },
     "runs.get": async ({ runId }, { nowMs }) => {
       const curState = st();
       const r = must(curState.runs[runId], `Run "${runId}" not found.`);
-      const [campaigns, machineNames] = await Promise.all([
+      const [campaigns, machineNames, providersById] = await Promise.all([
         loadCampaignMeta(r.campaignId),
         loadMachineNames(),
+        loadProvidersById(),
         hydrateRunCreatedAt([runId]),
       ]);
       const activeJobByLane = new Map<S, S>();
@@ -607,7 +830,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           }
         : undefined;
       return {
-        ...toRun(r, { curState, campaigns, machineNames }),
+        ...toRun(r, { curState, campaigns, machineNames, providersById }),
         config: { ...r.config },
         ...(r.championAttemptId !== undefined ? { championAttemptId: r.championAttemptId } : {}),
         infraCrashStreak: Math.max(0, Math.trunc(r.infraCrashStreak)),
@@ -616,7 +839,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(gitSync ? { gitSync } : {}),
       };
     },
-    "runs.start": async ({ campaignId, live, resources, configOverrides }, { nowMs }) => {
+    "runs.start": async ({ campaignId, live, resources, models, configOverrides }, { nowMs }) => {
       const [cmp] =
         await q`SELECT mode,yaml FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
       const row = must(cmp, `Campaign "${campaignId}" not found.`);
@@ -627,17 +850,50 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const topRes = sanitizeResources(resources);
       const mergedRes =
         ovRes || topRes ? ({ ...ovRes, ...topRes } as M.ResourceAllocation) : undefined;
-      const { resources: _dropRes, ...ovRest } = ov ?? {};
+      const { resources: _dropRes, models: ovModels, ...ovRest } = ov ?? {};
+      const mf = parsed.manifest;
+      let mergedModels: M.RunModelConfig | undefined =
+        mf?.model || mf?.models
+          ? M.patchRunModelConfig(mf.model ? { default: mf.model } : undefined, mf.models ?? {})
+          : undefined;
+      if (ovModels) mergedModels = M.patchRunModelConfig(mergedModels, ovModels);
+      if (models) mergedModels = M.patchRunModelConfig(mergedModels, models);
+      const ps = await loadProviders();
+      if (ps) {
+        if (mergedModels)
+          mergedModels = validateModelsPatch(mergedModels, ps.byId) as M.RunModelConfig;
+        const def = mergedModels?.default;
+        const prov = pickProvider(ps.enabled, ps.wsDef, def);
+        if (prov) {
+          const [modelId, effort] = [
+            def?.modelId ?? defaultModelOf(prov),
+            def?.effort ?? asEffort(prov.config.defaultEffort),
+          ];
+          mergedModels = {
+            ...(mergedModels ?? {}),
+            default: {
+              providerId: prov.id,
+              providerKind: prov.kind,
+              ...(modelId && { modelId }),
+              ...(effort && { effort }),
+            },
+          };
+        }
+      }
       const hasPatch =
-        live !== undefined || Object.keys(ovRest).length > 0 || mergedRes !== undefined;
+        live !== undefined ||
+        Object.keys(ovRest).length > 0 ||
+        mergedRes !== undefined ||
+        mergedModels !== undefined;
       const patch: Partial<M.RunConfig> | undefined = hasPatch
         ? {
             ...(live !== undefined ? { live } : {}),
             ...ovRest,
             ...(mergedRes ? { resources: mergedRes } : {}),
+            ...(mergedModels ? { models: mergedModels } : {}),
           }
         : undefined;
-      const cfg = parsed.manifest
+      const baseCfg = parsed.manifest
         ? manifestToRunConfig(parsed.manifest, patch)
         : {
             mode,
@@ -646,6 +902,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...ovRest,
             ...(mergedRes ? { resources: mergedRes } : {}),
           };
+      const cfg: M.RunConfig = mergedModels ? { ...baseCfg, models: mergedModels } : baseCfg;
       const runId = rnd("run");
       runAt.set(runId, iso(nowMs));
       await disp({ type: "run.created", runId, campaignId, mode: cfg.mode, config: cfg });
@@ -654,10 +911,28 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),
     "runs.resume": (i, c) => setRun(i.runId, "running", c.actor, i.reason),
     "runs.close": (i, c) => setRun(i.runId, "closed", c.actor, i.reason),
-    "runs.update_config": async ({ runId, patch }, { actor }) => {
+    "runs.update_config": async ({ runId, patch, applyMode }, { actor }) => {
       reqRun(runId);
-      const p = patch as Partial<M.RunConfig>;
-      const res = await disp({ type: "run.config_updated", runId, patch: p, actor });
+      for (const k of Object.keys(patch)) {
+        if (SECRET_PATCH_KEYS.has(k))
+          fail("VALIDATION_ERROR", `Field "${k}" is not allowed in run config patch.`);
+      }
+      let nextPatch = patch as M.RunConfigPatch;
+      if (patch.models && deps.providerStore) {
+        const byId = await loadProvidersById();
+        nextPatch = {
+          ...nextPatch,
+          models: validateModelsPatch(patch.models, byId),
+        };
+      }
+      const res = await disp({
+        type: "run.config_updated",
+        runId,
+        patch: nextPatch,
+        ...(applyMode !== undefined ? { applyMode } : {}),
+        actor,
+      });
+      deps.onRunConfigUpdated?.(runId, applyMode);
       return { runId, config: { ...(res.state.runs[runId]?.config ?? {}) } };
     },
     "attempts.list": async ({ runId, limit }) => {
@@ -697,6 +972,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...(m.candidatePrimary !== undefined ? { candidatePrimary: m.candidatePrimary } : {}),
             ...(a.verdict?.summary !== undefined ? { verdictSummary: a.verdict.summary } : {}),
             ...(createdAt !== undefined ? { createdAt } : {}),
+            ...(a.model !== undefined ? { model: a.model } : {}),
           };
         }),
       };
@@ -851,6 +1127,59 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       for (const [k, v] of Object.entries(patch))
         await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(v)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
       return getSet();
+    },
+    "providers.list": async () => {
+      const ps = await loadProviders();
+      return { providers: ps ? ps.list.map((p) => toProviderSummary(p, ps.defId)) : [] };
+    },
+    "providers.models": async ({ providerId, refresh }) => {
+      const store = must(deps.providerStore, `Provider "${providerId}" not found.`);
+      const prov = must(
+        (await store.getProvider(providerId)) ?? undefined,
+        `Provider "${providerId}" not found.`,
+      );
+      const res = await modelCache.getModels(prov, (id) => store.resolveCredentials(id), {
+        ...(refresh !== undefined && { refresh }),
+        ...(deps.resolveProviderHost && { resolveHost: deps.resolveProviderHost }),
+      });
+      return {
+        providerId: res.providerId,
+        models: res.models.map((m) => {
+          const efforts = m.supportedEfforts
+            ?.map(asEffort)
+            .filter((e): e is M.ReasoningEffort => e !== undefined);
+          const cw = posInt(m.contextWindow);
+          return {
+            id: m.id,
+            ...(m.name && { name: m.name }),
+            ...(cw !== undefined && { contextWindow: cw }),
+            ...(m.supportsReasoning !== undefined && { supportsReasoning: m.supportsReasoning }),
+            ...(efforts?.length ? { supportedEfforts: efforts } : {}),
+          };
+        }),
+        source: res.source,
+        ...(res.cachedAt && { cachedAt: res.cachedAt }),
+        ...(res.stale !== undefined && { stale: res.stale }),
+        ...(res.warning && { warning: res.warning }),
+      };
+    },
+    "providers.update": async ({ providerId, setAsWorkspaceDefault, ...rest }) => {
+      const store = must(deps.providerStore, `Provider "${providerId}" not found.`);
+      if (setAsWorkspaceDefault === true && rest.enabled === false)
+        fail("VALIDATION_ERROR", `Provider "${providerId}" is disabled and cannot be default.`);
+      const patch = Object.fromEntries(
+        Object.entries(rest).filter(([, v]) => v !== undefined),
+      ) as UpdateProviderConfigInput;
+      const updated = await store.updateProviderConfig(providerId, patch);
+      if (setAsWorkspaceDefault === true) await store.setWorkspaceDefaultProviderId(providerId);
+      else if (
+        (setAsWorkspaceDefault === false || !updated.enabled) &&
+        (await store.getWorkspaceDefaultProviderId()) === providerId
+      )
+        await store.setWorkspaceDefaultProviderId(null);
+      modelCache.invalidate(providerId);
+      const ps = await loadProviders();
+      return { provider: toProviderSummary(updated, ps?.defId ?? null) };
     },
     "tokens.list": async (i) => ({ grants: (await A.listGrants(q, i.includeRevoked)).map(toG) }),
     "tokens.create": async (i, { actor }) => {

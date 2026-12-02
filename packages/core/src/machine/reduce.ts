@@ -147,7 +147,8 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     case "run.created": {
       const { runId, campaignId, mode } = e;
       const p = { lastEpoch: 0, invalidEpochStreak: 0, paused: false, usedFallback: false };
-      const planner: S.PlannerState = { ...p, activeModel: e.config.plannerModel };
+      const activeModel = S.resolveRunModelSpec(e.config, "planner").modelId;
+      const planner: S.PlannerState = { ...p, activeModel };
       const a = { runId, campaignId, mode, status: "running" as const };
       const b = { config: { ...e.config, mode }, infraCrashStreak: 0, advisorsPaused: false };
       const c = { advisorLastAt: {}, activeDirectives: [], pendingAudits: {} };
@@ -172,11 +173,30 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     case "run.config_updated": {
       if (!run) return noop(s);
       const { patch } = e;
-      const gp = patch.gitPolicy;
-      const gitPolicy = gp ? { ...run.config.gitPolicy, ...gp } : run.config.gitPolicy;
-      const config = { ...run.config, ...patch, gitPolicy };
-      const updM = patch.plannerModel !== undefined && !run.planner.usedFallback;
-      const planner = updM ? { ...run.planner, activeModel: patch.plannerModel } : run.planner;
+      const c0 = run.config;
+      const gitPolicy = patch.gitPolicy ? { ...c0.gitPolicy, ...patch.gitPolicy } : c0.gitPolicy;
+      const caps = patch.caps ? { ...c0.caps, ...patch.caps } : c0.caps;
+      const resources = patch.resources ? { ...c0.resources, ...patch.resources } : c0.resources;
+      const models =
+        patch.models !== undefined ? S.patchRunModelConfig(c0.models, patch.models) : c0.models;
+      const { models: _dropM, ...base } = { ...c0, ...patch, gitPolicy };
+      const rest = {
+        ...(caps && { caps }),
+        ...(resources && { resources }),
+        ...(models && { models }),
+      };
+      const config: T.RunConfig = { ...base, ...rest };
+      const mp = patch.models;
+      const updP =
+        patch.plannerModel !== undefined ||
+        mp === null ||
+        mp?.default !== undefined ||
+        mp?.roles === null ||
+        mp?.roles?.planner !== undefined;
+      const activeModel = updP ? S.resolveRunModelSpec(config, "planner").modelId : undefined;
+      const planner = updP
+        ? { ...run.planner, activeModel, usedFallback: false, invalidEpochStreak: 0 }
+        : run.planner;
       return fin("config", { p: { r: { ...run, mode: config.mode, config, planner } } });
     }
     case "machine.enrolled": {
@@ -232,9 +252,16 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     }
     case "attempt.submitted": {
       if (!run) return noop(s);
-      const { runId, laneId, attemptId, parentId, commitRef, summary } = e;
+      const { runId, laneId, attemptId, parentId, commitRef, summary, model } = e;
       const base = { attemptId, runId, laneId, parentId, commitRef, summary };
-      const a: S.AttemptState = { ...base, status: "submitted", verdicts: [], rejudges: [] };
+      const mOpt = model ? { model } : {};
+      const a: S.AttemptState = {
+        ...base,
+        ...mOpt,
+        status: "submitted",
+        verdicts: [],
+        rejudges: [],
+      };
       const lane = { ...S.ensureLane(run, laneId), lastAttemptId: attemptId };
       return fin("attempt", { p: { r: { ...run, lanes: S.put(run.lanes, laneId, lane) }, a } });
     }

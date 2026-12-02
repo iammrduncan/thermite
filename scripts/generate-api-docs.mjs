@@ -29,6 +29,7 @@ const RESOURCE_ORDER = [
   "machines",
   "kb",
   "settings",
+  "providers",
   "tokens",
   "plugins",
   "terminal",
@@ -40,7 +41,8 @@ const PROFILE_META = [
     key: "viewer",
     label: "`viewer`",
     scope: "Read-only token",
-    notes: "Inspect campaigns, runs, attempts, needs, machines, KB, settings, and plugins.",
+    notes:
+      "Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins.",
   },
   {
     key: "operator",
@@ -91,9 +93,10 @@ const ERGONOMIC_CLI_COMMANDS = [
   {
     command: "run",
     usage:
-      "thermite run [file] [--dry-run] [--name <name>] [--repo-url <url>] [--no-live] [--machine-ids <ids>]",
+      "thermite run [file] [--dry-run] [--name <name>] [--repo-url <url>] [--no-live] [--machine-ids <ids>] [--provider <id>] [--model <id>] [--effort <level>]",
     layer: "CLI (`packages/cli`)",
-    summary: "Validate, dry-run, or create and start a campaign run from `thermite.yaml`.",
+    summary:
+      "Validate, dry-run, or create and start a campaign run from `thermite.yaml` (with optional per-run provider, model, and effort overrides).",
   },
   {
     command: "status",
@@ -397,7 +400,7 @@ export function generateApiDocsMarkdown() {
   out.push(`## First-Class Ergonomic CLI Commands (${ERGONOMIC_CLI_COMMANDS.length})`);
   out.push("");
   out.push(
-    "In addition to auto-generating commands for all 35 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.",
+    `In addition to auto-generating commands for all ${summary.totalActions} Core actions, the \`thermite\` CLI (\`packages/cli\`) and host lifecycle wrapper (\`deploy/thermite\`, installed to \`/usr/local/bin/thermite\` by \`setup.sh\`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass \`--json\` to CLI commands for machine-readable output.`,
   );
   out.push("");
   out.push("| Command | Usage | Layer | Purpose |");
