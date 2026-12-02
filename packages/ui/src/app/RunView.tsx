@@ -4,8 +4,6 @@ import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
   CheckIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   CopyIcon,
   GitBranchIcon,
   PanelRightIcon,
@@ -47,9 +45,7 @@ const RUN_TABS = [
 ] as const;
 
 type RunTab = (typeof RUN_TABS)[number]["id"];
-type LayoutDir = "A" | "B";
 type InspectorTab = "trace" | "diff" | "steer";
-type StreamFilter = "all" | "promoted" | "held" | "running" | "invalid";
 type DirectiveKind = "focus" | "avoid" | "constraint";
 
 interface IndexedAttempt extends Api.AttemptSummary {
@@ -153,24 +149,6 @@ function attemptVisual(
     label: capitalizeStatus(a.status),
     chartStatus: neg ? "regressed" : "neutral",
   };
-}
-
-function isRunningAttempt(a: Api.AttemptSummary): boolean {
-  return (
-    a.status === "submitted" ||
-    a.status === "running" ||
-    a.status === "measuring" ||
-    a.status === "judging"
-  );
-}
-
-function isInvalidAttempt(a: Api.AttemptSummary): boolean {
-  return (
-    a.status === "invalidated" ||
-    a.verdictOutcome === "invalid" ||
-    a.status === "declined" ||
-    a.status === "rejected"
-  );
 }
 
 function eventActor(ev: Api.EventListItem): string {
@@ -685,14 +663,10 @@ export function RunView({
   onRunsChanged?: () => void;
 }) {
   const [tab, setTab] = useState<RunTab>("summary");
-  const [layoutDir, setLayoutDir] = useState<LayoutDir>("A");
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("trace");
   const [selectedAttemptId, setSelectedAttemptId] = useState("");
   const [traceFilter, setTraceFilter] = useState("all");
-  const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
-  const [streamChartOpen, setStreamChartOpen] = useState(false);
-  const [expandedStream, setExpandedStream] = useState<Record<string, boolean>>({});
   const [diffs, setDiffs] = useState<Record<string, DiffCacheEntry>>({});
   const [actErr, setActErr] = useState("");
   const [busy, setBusy] = useState("");
@@ -710,8 +684,6 @@ export function RunView({
   const [steerSending, setSteerSending] = useState(false);
   const [removingDirId, setRemovingDirId] = useState("");
   const [sessionSteers, setSessionSteers] = useState<SteerLogEntry[]>([]);
-  const [streamSteerLane, setStreamSteerLane] = useState("");
-  const [streamSteerText, setStreamSteerText] = useState("");
   const [termLane, setTermLane] = useState("");
   const [termInput, setTermInput] = useState("");
   const [termSending, setTermSending] = useState(false);
@@ -734,7 +706,6 @@ export function RunView({
     setMessages([]);
     setNeedNotes({});
     setSelectedAttemptId("");
-    setExpandedStream({});
     setDiffs({});
     setSessionSteers([]);
     setTraceFilter("all");
@@ -982,17 +953,6 @@ export function RunView({
     });
   };
 
-  const handleStreamSteer = (e: FormEvent) => {
-    e.preventDefault();
-    void submitDirective({
-      text: streamSteerText,
-      lane: streamSteerLane,
-      kind: "focus",
-      keep: true,
-      onDone: () => setStreamSteerText(""),
-    });
-  };
-
   const handleRemoveRule = (directiveId: string) => {
     setRemovingDirId(directiveId);
     setActErr("");
@@ -1127,17 +1087,6 @@ export function RunView({
     }
     return [...sessionSteers, ...fromEvents].slice(0, 20);
   }, [persistedEvents, sessionSteers]);
-
-  const filteredStreamAttempts = useMemo(() => {
-    return attemptsNewestFirst.filter((a) => {
-      if (streamFilter === "all") return true;
-      if (streamFilter === "promoted") return a.promoted || a.status === "promoted";
-      if (streamFilter === "held") return a.status === "held";
-      if (streamFilter === "running") return isRunningAttempt(a);
-      if (streamFilter === "invalid") return isInvalidAttempt(a);
-      return true;
-    });
-  }, [attemptsNewestFirst, streamFilter]);
 
   const resources = run ? readRunResources(run) : null;
   const allocated = Api.formatResourceAllocation(resources);
@@ -1489,28 +1438,19 @@ export function RunView({
         }
         end={
           tab === "summary" ? (
-            <>
-              <M.Segmented
-                small
-                label="Run workspace layout direction"
-                options={[
-                  { value: "A" as const, label: "Dir A · Split" },
-                  { value: "B" as const, label: "Dir B · Stream" },
-                ]}
-                chosen={layoutDir}
-                onChoose={(next) => {
-                  setLayoutDir(next);
-                  setInspectorOpen(next === "A");
-                }}
-              />
-              <M.Act
-                icon={PanelRightIcon}
-                onClick={() => setInspectorOpen((v) => !v)}
-                className="h-7 px-2.5 text-xs"
-              >
-                Inspector
-              </M.Act>
-            </>
+            <button
+              type="button"
+              aria-pressed={inspectorOpen}
+              onClick={() => setInspectorOpen((v) => !v)}
+              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+                inspectorOpen
+                  ? "border-border bg-muted text-foreground"
+                  : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
+              }`}
+            >
+              <PanelRightIcon className="size-3.5" aria-hidden="true" />
+              <span>Inspector</span>
+            </button>
           ) : run ? (
             <span className="font-mono text-xs text-quiet">
               {run.gitBranch || formatRunMode(run.mode)}
@@ -1568,7 +1508,7 @@ export function RunView({
         </div>
       )}
 
-      {!view.loading && !view.error && run && tab === "summary" && layoutDir === "A" && (
+      {!view.loading && !view.error && run && tab === "summary" && (
         <M.BesideHost panel={inspectorPanel}>
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 md:p-5">
             {openNeeds.length > 0 && (
@@ -1674,248 +1614,6 @@ export function RunView({
                 </>
               )}
             </button>
-          </div>
-        </M.BesideHost>
-      )}
-
-      {!view.loading && !view.error && run && tab === "summary" && layoutDir === "B" && (
-        <M.BesideHost panel={inspectorPanel}>
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-5">
-              <div className="mx-auto flex max-w-[860px] flex-col gap-3.5">
-                <div className="flex flex-wrap items-center gap-3 rounded-md border bg-sidebar px-3.5 py-2.5 text-xs">
-                  {run.lanes && run.lanes.length > 0 ? (
-                    run.lanes.map((lane) => (
-                      <M.Status key={lane.laneId} tone={lane.activeJobId ? "working" : "none"}>
-                        {lane.laneId} {lane.status}
-                      </M.Status>
-                    ))
-                  ) : (
-                    <M.Status tone={isBlocked ? "needs" : Api.runTone(run.status)}>
-                      {isBlocked ? "Blocked" : capitalizeStatus(run.status)}
-                    </M.Status>
-                  )}
-                  <span className="text-quiet">·</span>
-                  <span className="font-mono text-quiet tabular-nums">
-                    Breakers {infraStreak}/3 · {invalidCount}/5
-                  </span>
-                  <M.Act
-                    onClick={() => setStreamChartOpen((v) => !v)}
-                    className="ml-auto h-6.5 px-2 text-[11.5px]"
-                  >
-                    {streamChartOpen ? "Hide chart" : "Show chart"}
-                  </M.Act>
-                </div>
-
-                {streamChartOpen && (
-                  <M.StepChart
-                    title={metricChartTitle}
-                    headline={chartHeadline}
-                    delta={chartDelta}
-                    deltaTone={deltaTone(run.championDeltaPct)}
-                    baseline={run.baselineMetric}
-                    unit={run.metricName}
-                    direction={run.metricDirection ?? "max"}
-                    points={chartPoints}
-                    selectedId={selectedAttempt?.attemptId}
-                    onSelect={selectAttemptForDiff}
-                    height={150}
-                  />
-                )}
-
-                <div className="flex flex-wrap items-center gap-4 border-b">
-                  {(
-                    [
-                      ["all", `All (${attemptsNewestFirst.length})`],
-                      ["promoted", `Promoted (${promoted.length})`],
-                      ["held", `Held (${held.length})`],
-                      [
-                        "running",
-                        `Running (${attemptsNewestFirst.filter(isRunningAttempt).length})`,
-                      ],
-                      [
-                        "invalid",
-                        `Invalid (${attemptsNewestFirst.filter(isInvalidAttempt).length})`,
-                      ],
-                    ] as const
-                  ).map(([id, label]) => {
-                    const active = streamFilter === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => setStreamFilter(id)}
-                        className={`-mb-px cursor-pointer border-b-2 pb-2 text-xs outline-none transition-colors focus-visible:text-brand-accent ${
-                          active
-                            ? "border-brand-accent font-semibold text-foreground"
-                            : "border-transparent font-medium text-quiet hover:text-foreground"
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {!filteredStreamAttempts.length ? (
-                  <div className="rounded-md border border-dashed px-4 py-8 text-center text-xs text-quiet">
-                    No attempts match this stream filter.
-                  </div>
-                ) : (
-                  filteredStreamAttempts.map((a) => {
-                    const vis = attemptVisual(a, run.championAttemptId);
-                    const open = Boolean(expandedStream[a.attemptId]);
-                    const diffEntry = diffs[`${runId}:${a.attemptId}`];
-                    const deltaNum = a.metricDelta ?? 0;
-                    const barPct = Math.min(100, Math.max(8, Math.abs(deltaNum) * 4.5));
-                    const barTone: M.Tone =
-                      deltaNum > 0 ? "good" : deltaNum < 0 ? "wrong" : "working";
-                    const canPromote =
-                      !busy &&
-                      !a.promoted &&
-                      a.attemptId !== run.championAttemptId &&
-                      !["held", "invalidated", "declined"].includes(a.status);
-
-                    const togglePreview = () => {
-                      const next = !open;
-                      setExpandedStream((p) => ({ ...p, [a.attemptId]: next }));
-                      if (next) loadDiff(a.attemptId);
-                    };
-
-                    return (
-                      <article
-                        key={a.attemptId}
-                        className={`flex flex-col gap-2.5 rounded-md border bg-background p-3.5 ${
-                          a.status === "held" ? "border-l-2 border-l-needs" : ""
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 flex-[1_1_280px]">
-                            <div className="mb-1 flex flex-wrap items-center gap-2 font-mono text-xs text-quiet">
-                              <span className="tabular-nums">#{a.seq}</span>
-                              <M.Status tone={vis.tone}>{vis.label}</M.Status>
-                              <span>· {a.laneId}</span>
-                              {a.createdAt && <span>· {Api.formatRelativeAge(a.createdAt)}</span>}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={togglePreview}
-                              className="cursor-pointer text-left text-sm font-semibold text-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-                            >
-                              {a.summary || a.attemptId}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center gap-2.5">
-                            {a.metricDelta !== undefined && (
-                              <M.UtilBar
-                                pct={barPct}
-                                tone={barTone}
-                                label={formatDeltaPct(a.metricDelta)}
-                                widthClass="w-[76px]"
-                              />
-                            )}
-                          </div>
-                        </div>
-
-                        {open &&
-                          (diffEntry?.loading ? (
-                            <M.Loading what="Loading diff preview" />
-                          ) : diffEntry?.error ? (
-                            <M.Wrong said={diffEntry.error} />
-                          ) : (
-                            <M.DiffView
-                              title={diffEntry?.data?.files[0] ?? a.commitRef}
-                              stats="Preview"
-                              diff={diffEntry?.data?.diffText ?? ""}
-                              maxHeight="max-h-56"
-                              emptyText="No unified diff recorded for this attempt yet."
-                            />
-                          ))}
-
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={togglePreview}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-sm px-1.5 py-1 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                          >
-                            {open ? (
-                              <ChevronDownIcon className="size-3.5" aria-hidden="true" />
-                            ) : (
-                              <ChevronRightIcon className="size-3.5" aria-hidden="true" />
-                            )}
-                            <span>{open ? "Hide diff preview" : "Preview diff"}</span>
-                          </button>
-
-                          <div className="flex flex-wrap gap-1.5">
-                            <M.Act
-                              onClick={() => selectAttemptForDiff(a.attemptId)}
-                              className="h-6.5 px-2 text-[11.5px]"
-                            >
-                              Inspect in drawer
-                            </M.Act>
-                            <M.Act
-                              disabled={Boolean(busy)}
-                              onClick={() => handleRejudge(a)}
-                              className="h-6.5 px-2 text-[11.5px]"
-                            >
-                              Rejudge
-                            </M.Act>
-                            {canPromote && (
-                              <M.Act
-                                look="main"
-                                onClick={() => handlePromote(a)}
-                                className="h-6.5 px-2 text-[11.5px]"
-                              >
-                                Promote
-                              </M.Act>
-                            )}
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-
-            <div className="flex-none border-t bg-sidebar px-4 py-2.5">
-              <form
-                onSubmit={handleStreamSteer}
-                className="mx-auto flex max-w-[860px] flex-wrap items-center gap-2 sm:flex-nowrap"
-              >
-                <M.Select
-                  aria-label="Stream steer target lane"
-                  value={streamSteerLane}
-                  onChange={(e) => setStreamSteerLane(e.target.value)}
-                  className="w-36 flex-none [&_select]:h-8 [&_select]:text-xs"
-                >
-                  <P.NativeSelectOption value="">All lanes</P.NativeSelectOption>
-                  {knownLanes.map((lane) => (
-                    <P.NativeSelectOption key={lane} value={lane}>
-                      {lane}
-                    </P.NativeSelectOption>
-                  ))}
-                </M.Select>
-                <M.TextInput
-                  aria-label="Quick steering directive"
-                  placeholder="Steer workers or add a rule (e.g., AVOID uncoalesced striding)..."
-                  value={streamSteerText}
-                  onChange={(e) => setStreamSteerText(e.target.value)}
-                  className="h-8 min-w-0 max-w-none flex-1 text-xs"
-                />
-                <M.Act
-                  look="main"
-                  type="submit"
-                  icon={SendIcon}
-                  disabled={steerSending || !streamSteerText.trim()}
-                  className="h-8 px-3 text-xs"
-                >
-                  {steerSending ? "Sending..." : "Steer"}
-                </M.Act>
-              </form>
-            </div>
           </div>
         </M.BesideHost>
       )}
