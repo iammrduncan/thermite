@@ -110,6 +110,12 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     "runs.resume": (i) => ({ runId: i.runId, status: "running" }),
     "runs.close": (i) => ({ runId: i.runId, status: "closed" }),
     "runs.update_config": (i) => ({ runId: i.runId, config: i.patch }),
+    "runs.confirm_bootstrap": (i) => ({
+      runId: i.runId,
+      status: "running",
+      ...(i.yaml ? { yaml: i.yaml } : {}),
+    }),
+    "runs.retry_bootstrap": (i) => ({ runId: i.runId, status: "bootstrapping", attempt: 2 }),
     "attempts.list": (i) => ({
       attempts: [
         {
@@ -181,6 +187,42 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       versionId: "ver-1",
       collectionId: i.collectionId,
     }),
+    "kb.item_get": (i) => ({
+      item: {
+        itemId: i.itemId,
+        collectionId: "col-1",
+        slot: "notes",
+        kind: "note",
+        version: 1,
+        title: "Note",
+        content: "Full details",
+        authority: 70,
+        updatedAt: "2026-11-28T00:00:00Z",
+      },
+    }),
+    "kb.grants_list": () => ({
+      grants: [
+        {
+          granteeCollection: "col-camp",
+          targetCollection: "col-shared",
+          grantedBy: "owner-1",
+          grantedAt: "2026-11-28T00:00:00Z",
+        },
+      ],
+    }),
+    "kb.grant_create": (i) => ({
+      grant: {
+        granteeCollection: i.granteeCollection,
+        targetCollection: i.targetCollection,
+        grantedBy: "owner-1",
+        grantedAt: "2026-11-28T00:00:00Z",
+      },
+    }),
+    "kb.grant_revoke": (i) => ({
+      granteeCollection: i.granteeCollection,
+      targetCollection: i.targetCollection,
+      revoked: true,
+    }),
     "settings.get": () => ({ settings: { theme: "thermite" } }),
     "settings.update": (i) => ({ settings: i.patch }),
     "providers.list": () => ({
@@ -246,6 +288,7 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       plugins: [{ name: "git-sync", version: "1.0.0", description: "Git sync", enabled: true }],
     }),
     "plugins.install": () => ({ name: "live-publish", version: "1.0.0", installed: true }),
+    "plugins.set_enabled": (i) => ({ name: i.name, enabled: i.enabled }),
     "plugins.uninstall": (i) => ({ name: i.pluginName, uninstalled: true }),
     "terminal.input": (i) => ({ runId: i.runId, accepted: true }),
   };
@@ -262,6 +305,8 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "runs.resume": { runId: "run-1" },
   "runs.close": { runId: "run-1", reason: "target reached" },
   "runs.update_config": { runId: "run-1", patch: { live: true } },
+  "runs.confirm_bootstrap": { runId: "run-1", yaml: "name: matmul\nmode: hill_climb\n" },
+  "runs.retry_bootstrap": { runId: "run-1", feedback: "use cmake --build" },
   "attempts.list": { runId: "run-1", limit: 20 },
   "attempts.rejudge": { runId: "run-1", attemptId: "att-1", reason: "verify thermal drift" },
   "attempts.invalidate": { runId: "run-1", attemptId: "att-1", reason: "stale harness" },
@@ -285,6 +330,10 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "kb.collection_create": { name: "Bench notes", kind: "campaign", campaignId: "camp-1" },
   "kb.search": { query: "cache blocking" },
   "kb.item_write": { collectionId: "col-1", title: "Note", content: "Details" },
+  "kb.item_get": { itemId: "item-1" },
+  "kb.grants_list": { granteeCollection: "col-camp" },
+  "kb.grant_create": { granteeCollection: "col-camp", targetCollection: "col-shared" },
+  "kb.grant_revoke": { granteeCollection: "col-camp", targetCollection: "col-shared" },
   "settings.get": { section: "providers" },
   "settings.update": { patch: { defaultWall: "wall-tools" } },
   "providers.list": {},
@@ -304,13 +353,14 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "tokens.revoke": { grantId: "g-1" },
   "plugins.list": {},
   "plugins.install": { source: "@thermite/plugin-live-publish" },
+  "plugins.set_enabled": { name: "git-sync", enabled: false },
   "plugins.uninstall": { pluginName: "live-publish" },
   "terminal.input": { runId: "run-1", laneId: "lane-1", data: "status\n" },
 };
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 38);
+    assert.equal(CORE_ACTIONS.length, 45);
 
     const names = new Set<string>();
     const routes = new Set<string>();

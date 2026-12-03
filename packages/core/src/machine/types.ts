@@ -1,5 +1,14 @@
 export type RunMode = "hill_climb" | "goal" | "research";
-export type RunStatus = "running" | "paused" | "completed" | "closed";
+export type RunStatus =
+  | "bootstrapping"
+  | "awaiting_confirmation"
+  | "running"
+  | "paused"
+  | "completed"
+  | "closed";
+export type BootstrapStatus = "running" | "proposed" | "confirmed" | "failed";
+export type MetricDirection = "min" | "max";
+export type GuardOp = "<" | "<=" | ">" | ">=" | "==";
 export type MachineStatus = "online" | "draining" | "offline" | "retired";
 export type JobKind = "build" | "measure" | "experiment" | "self_test";
 export type JobOutcome = "ok" | "invalid" | "crash_infra" | "timeout" | "cancelled";
@@ -62,14 +71,36 @@ type Dev = {
   capabilities?: Strs;
 };
 export type DeviceInfo = R<Dev>;
+type MachResAlloc = {
+  machineId: string;
+  cpuCores?: number;
+  memoryMb?: number;
+  gpuCount?: number;
+  gpuMemoryMb?: number;
+  deviceIds?: Strs;
+};
+export type MachineResourceAllocation = R<MachResAlloc>;
 type ResAlloc = {
   cpuCores?: number;
   memoryMb?: number;
   gpuCount?: number;
   gpuMemoryMb?: number;
   machineId?: string;
+  machines?: readonly MachineResourceAllocation[];
 };
 export type ResourceAllocation = R<ResAlloc>;
+export type MetricSpec = R<{
+  metric: string;
+  direction?: MetricDirection;
+  unit?: string;
+  label?: string;
+}>;
+export type GuardMetric = R<{
+  metric: string;
+  op: GuardOp;
+  value: number;
+  label?: string;
+}>;
 type Tel = { id: string; utilizationPct?: number; memoryUsedBytes?: number; temperatureC?: number };
 export type DeviceTelemetry = R<Tel & { drained: boolean }>;
 type Round = { decision: ResearchDecision; certainty: Certainty; summary: string };
@@ -97,13 +128,87 @@ export type ModelSpecPatch = R<{ [K in keyof MSpec]?: MSpec[K] | null }>;
 type MRoles<V> = Readonly<Partial<Record<ModelRole, V>>>;
 type MLanes<V> = Readonly<Record<string, V>>;
 type MP = ModelSpec | ModelSpecPatch | null;
+type AdvModels1 = {
+  teachers?: readonly ModelSpec[];
+  combiner?: ModelSpec;
+  combinerEnabled?: boolean;
+};
+type AdvModels2 = {
+  auditor?: ModelSpec;
+  strategist?: ModelSpec;
+  reviewer?: ModelSpec;
+};
+export type AdvisorModelsConfig = R<AdvModels1 & AdvModels2>;
+type AdvModelsPatch1 = {
+  teachers?: readonly ModelSpec[] | null;
+  combiner?: MP;
+  combinerEnabled?: boolean | null;
+};
+type AdvModelsPatch2 = {
+  auditor?: MP;
+  strategist?: MP;
+  reviewer?: MP;
+};
+export type AdvisorModelsConfigPatch = R<AdvModelsPatch1 & AdvModelsPatch2>;
 type RMC1 = { default?: ModelSpec; fallback?: ModelSpec; roles?: MRoles<ModelSpec> };
-export type RunModelConfig = R<RMC1 & { lanes?: MLanes<ModelSpec> }>;
+export type RunModelConfig = R<
+  RMC1 & { lanes?: MLanes<ModelSpec>; advisors?: AdvisorModelsConfig }
+>;
 type RMCP1 = { default?: MP; fallback?: MP; roles?: MRoles<MP> | null };
-export type RunModelConfigPatch = R<RMCP1 & { lanes?: MLanes<MP> | null }>;
+export type RunModelConfigPatch = R<
+  RMCP1 & { lanes?: MLanes<MP> | null; advisors?: AdvisorModelsConfigPatch | null }
+>;
 type Prov1 = { providerId?: string; providerKind?: string; providerName?: string };
 type Prov2 = { modelId: string; effort?: string; harness?: string };
 export type AttemptModelProvenance = R<Prov1 & Prov2>;
+type BProp1 = {
+  yaml: string;
+  summary: string;
+  rationale?: string;
+  inspectedFiles?: Strs;
+};
+type BProp2 = {
+  build?: string;
+  run?: string;
+  check?: string;
+  metric?: string;
+  direction?: MetricDirection;
+  secondaryMetrics?: readonly MetricSpec[];
+  tertiaryMetrics?: readonly MetricSpec[];
+  guards?: readonly GuardMetric[];
+  editablePaths?: Strs;
+};
+export type BootstrapProposal = R<BProp1 & BProp2>;
+type BState1 = {
+  status: BootstrapStatus;
+  objective?: string;
+  repoUrl?: string;
+  stage?: string;
+  attempt: number;
+  startedAt: number;
+  updatedAt: number;
+};
+type BState2 = {
+  proposal?: BootstrapProposal;
+  error?: string;
+  feedback?: string;
+  model?: AttemptModelProvenance;
+};
+export type RunBootstrapState = R<BState1 & BState2>;
+export type RunBriefingEntry = R<{
+  itemId?: number;
+  collectionId?: string;
+  title: string;
+  content: string;
+  kind?: string;
+  version?: number;
+}>;
+export type RunKbConfig = R<{
+  collectionId?: string;
+  readableCollections?: Strs;
+  ownRunOnly?: boolean;
+  briefing?: readonly RunBriefingEntry[];
+}>;
 type Usage1 = { inputTokens: number; outputTokens: number; cacheReadTokens: number };
 type Usage2 = { cacheWriteTokens: number; reasoningTokens?: number; costUsd: number | null };
 export type UsageTotals = R<Usage1 & Usage2 & { calls: number }>;
@@ -117,6 +222,7 @@ type Cfg5 = {
   caps?: RunCaps;
   resources?: ResourceAllocation;
   models?: RunModelConfig;
+  kb?: RunKbConfig;
 };
 export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4 & Cfg5>;
 export type RunConfigPatch = Omit<Partial<RunConfig>, "models"> &

@@ -39,13 +39,14 @@ export function Field({
   htmlFor?: string;
   children: ReactNode;
 }) {
+  const trimmedHelp = help.trim();
   return (
     <div className="flex flex-col gap-2">
       <span className="flex items-center gap-2">
         <label htmlFor={htmlFor} className="font-semibold">
           {label}
         </label>
-        <Info>{help}</Info>
+        {trimmedHelp ? <Info>{trimmedHelp}</Info> : null}
       </span>
       {children}
     </div>

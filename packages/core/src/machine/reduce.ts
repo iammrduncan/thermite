@@ -106,6 +106,36 @@ function resolveNeedRun(run: S.RunState, prev: S.NeedState): S.RunState | undefi
   return undefined;
 }
 
+function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunState {
+  const c0 = run.config;
+  const gitPolicy = patch.gitPolicy ? { ...c0.gitPolicy, ...patch.gitPolicy } : c0.gitPolicy;
+  const caps = patch.caps ? { ...c0.caps, ...patch.caps } : c0.caps;
+  const resources = patch.resources ? { ...c0.resources, ...patch.resources } : c0.resources;
+  const kb = patch.kb ? { ...c0.kb, ...patch.kb } : c0.kb;
+  const models =
+    patch.models !== undefined ? S.patchRunModelConfig(c0.models, patch.models) : c0.models;
+  const { models: _dropM, ...base } = { ...c0, ...patch, gitPolicy };
+  const rest = {
+    ...(caps && { caps }),
+    ...(resources && { resources }),
+    ...(kb && { kb }),
+    ...(models && { models }),
+  };
+  const config: T.RunConfig = { ...base, ...rest };
+  const mp = patch.models;
+  const updP =
+    patch.plannerModel !== undefined ||
+    mp === null ||
+    mp?.default !== undefined ||
+    mp?.roles === null ||
+    mp?.roles?.planner !== undefined;
+  const activeModel = updP ? S.resolveRunModelSpec(config, "planner").modelId : undefined;
+  const planner = updP
+    ? { ...run.planner, activeModel, usedFallback: false, invalidEpochStreak: 0 }
+    : run.planner;
+  return { ...run, mode: config.mode, config, planner };
+}
+
 type FO1 = { p?: S.StatePatch; draft?: S.ControlState; rid?: string };
 type FinOpts = FO1 & { extra?: readonly Effect[]; syn?: readonly B.SyntheticNeed[] };
 
@@ -149,10 +179,22 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const p = { lastEpoch: 0, invalidEpochStreak: 0, paused: false, usedFallback: false };
       const activeModel = S.resolveRunModelSpec(e.config, "planner").modelId;
       const planner: S.PlannerState = { ...p, activeModel };
-      const a = { runId, campaignId, mode, status: "running" as const };
+      const status: T.RunStatus = e.initialStatus ?? "running";
+      const bootstrap: T.RunBootstrapState | undefined =
+        e.bootstrap ??
+        (status === "bootstrapping"
+          ? { status: "running", attempt: 1, startedAt: now, updatedAt: now }
+          : undefined);
+      const a = { runId, campaignId, mode, status };
       const b = { config: { ...e.config, mode }, infraCrashStreak: 0, advisorsPaused: false };
       const c = { advisorLastAt: {}, activeDirectives: [], pendingAudits: {} };
-      const d = { pendingRejudges: [], planner, lanes: {}, hypotheses: {} };
+      const d = {
+        pendingRejudges: [],
+        planner,
+        lanes: {},
+        hypotheses: {},
+        ...(bootstrap ? { bootstrap } : {}),
+      };
       return fin("status", { p: { r: { ...a, ...b, ...c, ...d } } });
     }
     case "run.status_changed": {
@@ -172,32 +214,97 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     }
     case "run.config_updated": {
       if (!run) return noop(s);
-      const { patch } = e;
-      const c0 = run.config;
-      const gitPolicy = patch.gitPolicy ? { ...c0.gitPolicy, ...patch.gitPolicy } : c0.gitPolicy;
-      const caps = patch.caps ? { ...c0.caps, ...patch.caps } : c0.caps;
-      const resources = patch.resources ? { ...c0.resources, ...patch.resources } : c0.resources;
-      const models =
-        patch.models !== undefined ? S.patchRunModelConfig(c0.models, patch.models) : c0.models;
-      const { models: _dropM, ...base } = { ...c0, ...patch, gitPolicy };
-      const rest = {
-        ...(caps && { caps }),
-        ...(resources && { resources }),
-        ...(models && { models }),
+      return fin("config", { p: { r: applyRunConfigPatch(run, e.patch) } });
+    }
+    case "run.bootstrap_proposed": {
+      if (!run || (run.status !== "bootstrapping" && run.status !== "awaiting_confirmation"))
+        return noop(s);
+      const { error: _dropErr, ...prevB } = run.bootstrap ?? {
+        status: "running" as const,
+        attempt: 1,
+        startedAt: now,
+        updatedAt: now,
       };
-      const config: T.RunConfig = { ...base, ...rest };
-      const mp = patch.models;
-      const updP =
-        patch.plannerModel !== undefined ||
-        mp === null ||
-        mp?.default !== undefined ||
-        mp?.roles === null ||
-        mp?.roles?.planner !== undefined;
-      const activeModel = updP ? S.resolveRunModelSpec(config, "planner").modelId : undefined;
-      const planner = updP
-        ? { ...run.planner, activeModel, usedFallback: false, invalidEpochStreak: 0 }
-        : run.planner;
-      return fin("config", { p: { r: { ...run, mode: config.mode, config, planner } } });
+      const bootstrap: T.RunBootstrapState = {
+        ...prevB,
+        status: "proposed",
+        stage: "ready",
+        updatedAt: now,
+        proposal: e.proposal,
+        ...(e.model ? { model: e.model } : {}),
+      };
+      return fin("bootstrap", {
+        p: { r: { ...run, status: "awaiting_confirmation", bootstrap } },
+      });
+    }
+    case "run.bootstrap_failed": {
+      if (!run || (run.status !== "bootstrapping" && run.status !== "awaiting_confirmation"))
+        return noop(s);
+      const prevB = run.bootstrap ?? {
+        status: "running" as const,
+        attempt: 1,
+        startedAt: now,
+        updatedAt: now,
+      };
+      const bootstrap: T.RunBootstrapState = {
+        ...prevB,
+        status: "failed",
+        stage: "failed",
+        updatedAt: now,
+        error: e.error,
+        ...(e.model ? { model: e.model } : {}),
+      };
+      return fin("bootstrap", {
+        p: { r: { ...run, status: "awaiting_confirmation", bootstrap } },
+      });
+    }
+    case "run.bootstrap_confirmed": {
+      if (run?.status !== "awaiting_confirmation") return noop(s);
+      const patched = e.config ? applyRunConfigPatch(run, e.config) : run;
+      const { error: _dropErr, ...prevB } = patched.bootstrap ?? {
+        status: "proposed" as const,
+        attempt: 1,
+        startedAt: now,
+        updatedAt: now,
+      };
+      const proposal = prevB.proposal ? { ...prevB.proposal, yaml: e.yaml } : undefined;
+      const bootstrap: T.RunBootstrapState = {
+        ...prevB,
+        status: "confirmed",
+        stage: "confirmed",
+        updatedAt: now,
+        ...(proposal ? { proposal } : {}),
+      };
+      return fin("status", {
+        p: {
+          r: {
+            ...patched,
+            status: "running",
+            advisorsPaused: false,
+            infraCrashStreak: 0,
+            bootstrap,
+          },
+        },
+      });
+    }
+    case "run.bootstrap_retry": {
+      if (!run || (run.status !== "awaiting_confirmation" && run.status !== "bootstrapping"))
+        return noop(s);
+      const prevB = run.bootstrap;
+      const bootstrap: T.RunBootstrapState = {
+        status: "running",
+        ...(prevB?.objective !== undefined ? { objective: prevB.objective } : {}),
+        ...(prevB?.repoUrl !== undefined ? { repoUrl: prevB.repoUrl } : {}),
+        stage: "retrying",
+        attempt: (prevB?.attempt ?? 0) + 1,
+        startedAt: prevB?.startedAt ?? now,
+        updatedAt: now,
+        ...(e.feedback !== undefined ? { feedback: e.feedback } : {}),
+        ...(prevB?.model ? { model: prevB.model } : {}),
+      };
+      return fin("bootstrap", {
+        p: { r: { ...run, status: "bootstrapping", bootstrap } },
+      });
     }
     case "machine.enrolled": {
       const { machineId, wallPlugin, wallVersion, devices } = e;

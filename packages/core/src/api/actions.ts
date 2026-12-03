@@ -19,14 +19,31 @@ const lit = z.literal;
 const e = z.enum;
 const arr = z.array;
 const Mode = e(["hill_climb", "goal", "research"]);
-const RunSt = e(["running", "paused", "completed", "closed"]);
+const RunSt = e([
+  "bootstrapping",
+  "awaiting_confirmation",
+  "running",
+  "paused",
+  "completed",
+  "closed",
+]);
 const MachSt = e(["online", "draining", "offline", "retired"]);
 const Res = e(["approve", "decline", "override", "resume", "dismiss"]);
 const Prin = e(["owner_session", "delegated_agent", "operator_token", "ci_token"]);
 const Prof = e(["viewer", "operator", "autonomous_delegate", "owner"]);
 const KbKind = e(["campaign", "shared"]);
 const NeedSt = e(["open", "resolved"]);
-const ItemKind = e(["note", "finding", "source", "transcript"]).default("note");
+const ItemKind = e([
+  "note",
+  "finding",
+  "decision",
+  "experiment",
+  "attempt",
+  "verdict",
+  "doc",
+  "source",
+  "transcript",
+]).default("note");
 const aBase = { attemptId: s, runId: s };
 const wall = { wallPlugin: id, wallVersion: id };
 const pNum = z.number().positive().optional();
@@ -50,17 +67,35 @@ export const [ModelSpecSchema, ModelSpecPatchSchema] = [msS, msP];
 const [mOpt, mPOpt] = [msS.optional(), msP.nullable().optional()];
 const [rS, rP] = [rolesOf(mOpt).optional(), rolesOf(mPOpt).nullable().optional()];
 const [lS, lP] = [z.record(id, msS).optional(), z.record(id, msP.nullable()).nullable().optional()];
+export const AdvisorModelsConfigSchema = o({
+  teachers: arr(msS).max(5).readonly().optional(),
+  combiner: mOpt,
+  combinerEnabled: ob,
+  auditor: mOpt,
+  strategist: mOpt,
+  reviewer: mOpt,
+}).strict();
+export const AdvisorModelsConfigPatchSchema = o({
+  teachers: arr(msS).max(5).readonly().nullable().optional(),
+  combiner: mPOpt,
+  combinerEnabled: b.nullable().optional(),
+  auditor: mPOpt,
+  strategist: mPOpt,
+  reviewer: mPOpt,
+}).strict();
 export const RunModelConfigSchema = o({
   default: mOpt,
   fallback: mOpt,
   roles: rS,
   lanes: lS,
+  advisors: AdvisorModelsConfigSchema.optional(),
 }).strict();
 export const RunModelConfigPatchSchema = o({
   default: mPOpt,
   fallback: mPOpt,
   roles: rP,
   lanes: lP,
+  advisors: AdvisorModelsConfigPatchSchema.nullable().optional(),
 }).strict();
 const pvMeta = { providerId: opt, providerKind: opt, providerName: opt };
 const attProv = o({ ...pvMeta, modelId: id, effort: opt, harness: opt });
@@ -85,12 +120,72 @@ const pm2 = { supportsReasoning: ob, supportedEfforts: arr(ReasoningEffortSchema
 export const ProviderModelOptionSchema = o({ ...pm1, ...pm2 });
 const mc1 = { ok: b, source: e(["yaml", "workspace_default", "none"]), ...pvMeta };
 const ModelCheck = o({ ...mc1, modelId: opt, effort: efO, summary: s });
+const MachineResAlloc = o({
+  machineId: id,
+  cpuCores: z.number().positive().max(1024).optional(),
+  memoryMb: pInt,
+  gpuCount: z.number().int().nonnegative().max(64).optional(),
+  gpuMemoryMb: pInt,
+  deviceIds: arr(id).max(64).readonly().optional(),
+});
 const ResAlloc = o({
   cpuCores: z.number().positive().max(1024).optional(),
   memoryMb: pInt,
   gpuCount: z.number().int().nonnegative().max(64).optional(),
   gpuMemoryMb: pInt,
   machineId: opt,
+  machines: arr(MachineResAlloc)
+    .min(1)
+    .max(64)
+    .refine(
+      (ms) => new Set(ms.map((m) => m.machineId)).size === ms.length,
+      "Duplicate machineId in resources.machines",
+    )
+    .readonly()
+    .optional(),
+});
+const MetricDir = e(["min", "max"]);
+const GuardOpS = e(["<", "<=", ">", ">=", "=="]);
+const MetricSpecS = o({
+  metric: id,
+  direction: MetricDir.optional(),
+  unit: opt,
+  label: opt,
+});
+const GuardMetricS = o({
+  metric: id,
+  op: GuardOpS,
+  value: z.number().finite(),
+  label: opt,
+});
+const BootstrapStatusS = e(["running", "proposed", "confirmed", "failed"]);
+const BootstrapProposalS = o({
+  yaml: s,
+  summary: s,
+  rationale: opt,
+  inspectedFiles: arr(s).readonly().optional(),
+  build: opt,
+  run: opt,
+  check: opt,
+  metric: opt,
+  direction: MetricDir.optional(),
+  secondaryMetrics: arr(MetricSpecS).readonly().optional(),
+  tertiaryMetrics: arr(MetricSpecS).readonly().optional(),
+  guards: arr(GuardMetricS).readonly().optional(),
+  editablePaths: arr(s).readonly().optional(),
+});
+const RunBootstrapStateS = o({
+  status: BootstrapStatusS,
+  objective: opt,
+  repoUrl: opt,
+  stage: opt,
+  attempt: z.number().int().positive(),
+  startedAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  proposal: BootstrapProposalS.optional(),
+  error: opt,
+  feedback: opt,
+  model: AttemptModelProvenanceSchema.optional(),
 });
 const Run = o({
   runId: s,
@@ -102,7 +197,7 @@ const Run = o({
   createdAt: s,
   resources: ResAlloc.optional(),
   metricName: opt,
-  metricDirection: e(["min", "max"]).optional(),
+  metricDirection: MetricDir.optional(),
   gitOnChampion: opt,
   gitBranch: opt,
   attemptsCount: uInt,
@@ -119,6 +214,7 @@ const Run = o({
   models: RunModelConfigSchema.optional(),
   activeModel: AttemptModelProvenanceSchema.optional(),
   usage: UsageTotalsSchema.optional(),
+  bootstrap: RunBootstrapStateS.optional(),
 });
 const RunLane = o({
   laneId: s,
@@ -180,20 +276,84 @@ const Mach = o({
   activeJobs: oss,
   telemetry: arr(DevTelemetry).optional(),
 });
-const KbCol = o({ collectionId: s, name: s, kind: KbKind, campaignId: opt, description: opt });
-const KbHit = o({ itemId: s, collectionId: s, title: s, snippet: s, score: z.number(), kind: s });
+const KbCol = o({
+  collectionId: s,
+  name: s,
+  kind: KbKind,
+  campaignId: opt,
+  description: opt,
+  itemCount: uInt,
+  updatedAt: opt,
+});
+const KbHit = o({
+  itemId: s,
+  collectionId: s,
+  title: s,
+  snippet: s,
+  score: z.number(),
+  kind: s,
+  runId: s.nullable().optional(),
+  slot: opt,
+  outcome: s.nullable().optional(),
+  authority: z.number().optional(),
+});
+const KbVersion = o({
+  version: z.number().int().positive(),
+  title: s,
+  body: s,
+  by: s,
+  at: s,
+  meta: rec.optional(),
+});
+const KbItemDetail = o({
+  itemId: s,
+  collectionId: s,
+  runId: s.nullable().optional(),
+  slot: s,
+  kind: s,
+  ref: opt,
+  version: z.number().int().positive(),
+  title: s,
+  content: s,
+  outcome: s.nullable().optional(),
+  authority: z.number(),
+  meta: rec.optional(),
+  updatedAt: s,
+  versions: arr(KbVersion).optional(),
+});
+const KbGrant = o({
+  granteeCollection: s,
+  targetCollection: s,
+  grantedBy: s,
+  grantedAt: s,
+});
 const Scope = o({ campaignIds: oss, runIds: oss });
 const oScope = Scope.optional();
 const gBase = { id: s, label: s, principalKind: Prin, capabilities: ss };
 const Grant = o({ ...gBase, scope: oScope, grantedBy: s, expiresAt: opt, revoked: ob });
-const Plug = o({ name: s, version: s, description: s, enabled: b, uiEntry: opt });
+const Plug = o({
+  name: s,
+  version: s,
+  description: s,
+  enabled: b,
+  uiEntry: opt,
+  seededByDefault: ob,
+});
+const PluginCatalogItem = o({
+  name: s,
+  version: s,
+  description: s,
+  source: s,
+  installed: ob,
+  seededByDefault: ob,
+});
 const vI = o({ yaml: id, repoUrl: opt });
 const vO = o({ valid: b, errors: ss, warnings: ss });
 const dI = o({ yaml: id, machineIds: oss });
 const d1 = { valid: b, mode: Mode, planSummary: s, matchedMachines: ss, warnings: ss };
-const dO = o({ ...d1, modelCheck: ModelCheck.optional() });
-const cI = o({ name: id, yaml: id, repoUrl: opt });
-const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s });
+const dO = o({ ...d1, errors: oss, modelCheck: ModelCheck.optional() });
+const cI = o({ name: id, yaml: id, repoUrl: opt, readableCollectionIds: arr(id).optional() });
+const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s, collectionId: opt });
 const rlI = o({ campaignId: opt, status: RunSt.optional(), limit: lim });
 const rO = Run.extend({
   config: rec,
@@ -216,8 +376,24 @@ const stI = o({
   resources: ResAlloc.optional(),
   models: RunModelConfigSchema.optional(),
   configOverrides: rec.optional(),
+  readableCollectionIds: arr(id).optional(),
+  briefingItemIds: arr(z.number().int().positive()).max(50).optional(),
+  briefingText: s.max(16_000).optional(),
+  ownRunOnly: ob,
 });
 const stO = o({ runId: s, campaignId: s, status: RunSt });
+const cbI = o({
+  runId: id,
+  yaml: opt,
+  patch: z.looseObject({ models: RunModelConfigPatchSchema.nullable().optional() }).optional(),
+});
+const cbO = o({ runId: s, status: RunSt, yaml: opt });
+const rbI = o({
+  runId: id,
+  feedback: s.max(8_000).optional(),
+  models: RunModelConfigPatchSchema.nullable().optional(),
+});
+const rbO = o({ runId: s, status: RunSt, attempt: z.number().int().positive() });
 const rWhy = o({ runId: id, reason: opt });
 const rSt = o({ runId: s, status: RunSt });
 const rCl = o({ runId: s, status: lit("closed") });
@@ -298,13 +474,28 @@ const drO = o({ machineId: s, status: lit("draining") });
 const rtO = o({ machineId: s, status: lit("retired") });
 const kcI = o({ kind: KbKind.optional(), campaignId: opt });
 const kcO = o({ collections: arr(KbCol) });
-const knI = KbCol.omit({ collectionId: true }).extend({ name: id });
+const knI = KbCol.omit({ collectionId: true, itemCount: true, updatedAt: true }).extend({
+  name: id,
+});
 const kbMeta = { collectionIds: oss, campaignId: opt, runId: opt };
-const ksI = o({ query: id, ...kbMeta, include_transcripts: b.default(false), limit: kbLim });
+const ksI = o({
+  query: s.default(""),
+  ...kbMeta,
+  include_transcripts: b.default(false),
+  limit: kbLim,
+});
 const ksO = o({ hits: arr(KbHit) });
 const itemMeta = { kind: ItemKind, campaignId: opt, tags: oss };
 const kiI = o({ collectionId: id, title: id, content: s, ...itemMeta });
 const kiO = o({ itemId: s, versionId: s, collectionId: s });
+const kgI = o({ itemId: id });
+const kgO = o({ item: KbItemDetail });
+const kglI = o({ granteeCollection: opt, targetCollection: opt });
+const kglO = o({ grants: arr(KbGrant) });
+const kgcI = o({ granteeCollection: id, targetCollection: id });
+const kgcO = o({ grant: KbGrant });
+const kgrI = o({ granteeCollection: id, targetCollection: id });
+const kgrO = o({ granteeCollection: s, targetCollection: s, revoked: lit(true) });
 const setI = o({ section: opt });
 const upI = o({ patch: rec });
 const setO = o({ settings: rec });
@@ -315,9 +506,11 @@ const tnI = o({ label: id, principalKind: Prin, ...tOpt, expiresAt: opt });
 const tnO = o({ grant: Grant, token: s });
 const trI = o({ grantId: id });
 const trO = o({ grantId: s, revoked: lit(true) });
-const plO = o({ plugins: arr(Plug) });
+const plO = o({ plugins: arr(Plug), available: arr(PluginCatalogItem).optional() });
 const paI = o({ source: id, settings: z.record(s, s).optional() });
 const paO = o({ name: s, version: s, installed: lit(true) });
+const pseI = o({ name: id, enabled: b });
+const pseO = o({ name: s, enabled: b });
 const pdI = o({ pluginName: id });
 const pdO = o({ name: s, uninstalled: lit(true) });
 const tmI = o({ runId: id, laneId: opt, data: id });
@@ -387,6 +580,18 @@ export const CORE_ACTIONS = [
   idem("runs.resume", "POST /runs/:runId/resume|runs:write|Resume a paused run.", rWhy, rSt),
   ds("runs.close", "POST /runs/:runId/close|runs:close|Permanently close a run.", rWhy, rCl),
   idem("runs.update_config", "PATCH /runs/:runId/config|runs:write|Patch run config.", cfI, cfO),
+  idem(
+    "runs.confirm_bootstrap",
+    "POST /runs/:runId/bootstrap/confirm|runs:write|Confirm Teacher bootstrap config and start run.",
+    cbI,
+    cbO,
+  ),
+  act(
+    "runs.retry_bootstrap",
+    "POST /runs/:runId/bootstrap/retry|runs:write|Ask Teacher to revise the bootstrap config.",
+    rbI,
+    rbO,
+  ),
   ro("attempts.list", "GET /runs/:runId/attempts|runs:read|List run attempts.", alI, alO),
   act("attempts.rejudge", `POST ${AP}/rejudge|attempts:rejudge|Rejudge an attempt.`, aW, rjO),
   ds(
@@ -408,6 +613,10 @@ export const CORE_ACTIONS = [
   act("kb.collection_create", "POST /kb/collections|runs:write|Create KB collection.", knI, KbCol),
   ro("kb.search", "POST /kb/search|runs:read|Search knowledge collections.", ksI, ksO),
   act("kb.item_write", `POST ${KP}/items|runs:write|Write knowledge item.`, kiI, kiO),
+  ro("kb.item_get", "GET /kb/items/:itemId|runs:read|Get knowledge item details.", kgI, kgO),
+  ro("kb.grants_list", "GET /kb/grants|runs:read|List knowledge collection grants.", kglI, kglO),
+  idem("kb.grant_create", "POST /kb/grants|runs:write|Grant collection read access.", kgcI, kgcO),
+  ds("kb.grant_revoke", "DELETE /kb/grants|runs:write|Revoke collection read access.", kgrI, kgrO),
   ro("settings.get", "GET /settings|settings:read|Read control settings.", setI, setO),
   idem("settings.update", "PATCH /settings|settings:write|Update control settings.", upI, setO),
   ro("providers.list", "GET /providers|settings:read|List connected model providers.", o({}), pvLO),
@@ -428,6 +637,12 @@ export const CORE_ACTIONS = [
   ds("tokens.revoke", "DELETE /tokens/:grantId|tokens:manage|Revoke policy grant.", trI, trO),
   ro("plugins.list", "GET /plugins|settings:read|List installed plugins.", o({}), plO),
   act("plugins.install", "POST /plugins/install|plugins:manage|Install plugin package.", paI, paO),
+  idem(
+    "plugins.set_enabled",
+    "PATCH /plugins/:name|settings:write|Enable or disable an installed plugin.",
+    pseI,
+    pseO,
+  ),
   ds("plugins.uninstall", `DELETE ${PP}|plugins:manage|Uninstall plugin package.`, pdI, pdO),
   act("terminal.input", "POST /runs/:runId/terminal|terminal:input|Send terminal input.", tmI, tmO),
 ] as const;

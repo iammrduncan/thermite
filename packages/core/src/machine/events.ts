@@ -5,6 +5,10 @@ export const DOMAIN_EVENT_TYPES = [
   "run.created",
   "run.status_changed",
   "run.config_updated",
+  "run.bootstrap_proposed",
+  "run.bootstrap_failed",
+  "run.bootstrap_confirmed",
+  "run.bootstrap_retry",
   "machine.enrolled",
   "machine.heartbeat",
   "machine.wall_checked",
@@ -57,12 +61,28 @@ type Devs = readonly T.DeviceInfo[];
 type Tels = readonly T.DeviceTelemetry[];
 
 export type DomainEvent =
-  | REv<"run.created", { campaignId: string; mode: T.RunMode; config: T.RunConfig }>
+  | REv<
+      "run.created",
+      {
+        campaignId: string;
+        mode: T.RunMode;
+        config: T.RunConfig;
+        initialStatus?: "running" | "bootstrapping";
+        bootstrap?: T.RunBootstrapState;
+      }
+    >
   | REv<"run.status_changed", { status: T.RunStatus; reason: string; actor: ActorRef }>
   | REv<
       "run.config_updated",
       { patch: T.RunConfigPatch; applyMode?: T.ModelApplyMode; actor: ActorRef }
     >
+  | REv<
+      "run.bootstrap_proposed",
+      { proposal: T.BootstrapProposal; model?: T.AttemptModelProvenance }
+    >
+  | REv<"run.bootstrap_failed", { error: string; model?: T.AttemptModelProvenance }>
+  | REv<"run.bootstrap_confirmed", { yaml: string; config?: T.RunConfigPatch; actor: ActorRef }>
+  | REv<"run.bootstrap_retry", { feedback?: string; actor: ActorRef }>
   | MEv<"machine.enrolled", { devices: Devs; wallPlugin: string; wallVersion: string }>
   | MEv<"machine.heartbeat", { devices: Tels; activeJobs: readonly string[] }>
   | MEv<"machine.wall_checked", { passed: boolean; proofDigest: string; detail?: string }>

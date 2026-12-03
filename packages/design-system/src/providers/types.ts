@@ -1,5 +1,7 @@
 export interface ProviderModel {
   id: string;
+  /** Optional unique option value (defaults to `id`). Use composite keys when models come from multiple providers. */
+  value?: string;
   name?: string;
   contextWindow?: number;
   supportsToolUse?: boolean;

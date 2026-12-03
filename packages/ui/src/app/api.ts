@@ -5,13 +5,43 @@ import { createThermiteClient, type ThermiteClient } from "@thermite/core/client
 import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
 
 export type {
+  AdvisorModelsConfig,
+  AdvisorModelsConfigPatch,
+  AdvisorRole,
   AttemptModelProvenance,
+  BootstrapProposal,
+  BootstrapStatus,
+  ComputeMachineRef,
+  ComputePoolValidationInput,
+  ComputePoolValidationResult,
+  ComputeRunRef,
+  GuardMetric,
+  GuardOp,
+  MachineResourceAllocation,
+  MetricDirection,
+  MetricSpec,
   ModelApplyMode,
   ModelRole,
   ModelSpec,
   ReasoningEffort,
+  RunBootstrapState,
+  RunBriefingEntry,
+  RunKbConfig,
   RunModelConfig,
   RunModelConfigPatch,
+  RunStatus,
+} from "@thermite/core/machine";
+export {
+  deviceMatchesPool,
+  getAllocationForMachine,
+  getMachineAllocations,
+  isGpuDevicePool,
+  machineMatchesDevicePool,
+  resolveAdvisorModelSpec,
+  resolveCombinerModelSpec,
+  resolveRunModelSpec,
+  resolveTeacherModelSpecs,
+  validateComputePoolMatch,
 } from "@thermite/core/machine";
 export type { DeviceInfo, ResourceAllocation };
 
@@ -23,12 +53,21 @@ export type AttemptSummary = OutputOf<"attempts.list">["attempts"][number];
 export type AttemptRow = AttemptSummary;
 export type StartRunInput = InputOf<"runs.start">;
 export type UpdateRunConfigInput = InputOf<"runs.update_config">;
+export type ConfirmBootstrapInput = InputOf<"runs.confirm_bootstrap">;
+export type ConfirmBootstrapResult = OutputOf<"runs.confirm_bootstrap">;
+export type RetryBootstrapInput = InputOf<"runs.retry_bootstrap">;
+export type RetryBootstrapResult = OutputOf<"runs.retry_bootstrap">;
+export type BootstrapLogResult = Readonly<{ runId: S; entries: readonly LiveMessage[] }>;
 export type NeedSummary = OutputOf<"needs.list">["needs"][number];
 export type MachineSummary = OutputOf<"machines.list">["machines"][number];
 export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
 export type KbHit = OutputOf<"kb.search">["hits"][number];
+export type KbItemDetail = OutputOf<"kb.item_get">["item"];
+export type KbGrant = OutputOf<"kb.grants_list">["grants"][number];
 export type PolicyGrant = OutputOf<"tokens.list">["grants"][number];
 export type PluginSummary = OutputOf<"plugins.list">["plugins"][number];
+export type PluginCatalogItem = NonNullable<OutputOf<"plugins.list">["available"]>[number];
+export type PluginsListResult = OutputOf<"plugins.list">;
 export type DryRunOut = OutputOf<"campaigns.dry_run">;
 export type HealthInfo = { ok: B; version: S; natsUrl: S; wsFallbackUrl: S };
 export type AuthStatus = {
@@ -236,6 +275,14 @@ export const updateProvider = (id: S, patch: UpdateProviderPatch) =>
     method: "PATCH",
     body: JSON.stringify(patch),
   });
+export const updateProviderEndpoint = (providerId: S, baseUrl: S) =>
+  reqJson<{ provider: ProviderRecord }>(
+    `/v1/providers/${encodeURIComponent(providerId)}/endpoint`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ baseUrl }),
+    },
+  );
 export const connectProvider = (body: ConnectProviderBody) =>
   post<{ provider: ProviderRecord }>("/v1/providers", body);
 export const startProviderSignIn = (body: {
@@ -291,6 +338,37 @@ export const removeRunDirective = (runId: S, directiveId: S) =>
     `/v1/runs/${encodeURIComponent(runId)}/directives`,
     { action: "remove", directiveId },
   );
+export const confirmBootstrap = (runId: S, body?: Omit<ConfirmBootstrapInput, "runId">) =>
+  post<ConfirmBootstrapResult>(
+    `/v1/runs/${encodeURIComponent(runId)}/bootstrap/confirm`,
+    body ?? {},
+  );
+export const retryBootstrap = (runId: S, body?: Omit<RetryBootstrapInput, "runId">) =>
+  post<RetryBootstrapResult>(`/v1/runs/${encodeURIComponent(runId)}/bootstrap/retry`, body ?? {});
+export const getBootstrapLog = (runId: S) =>
+  reqJson<BootstrapLogResult>(`/v1/runs/${encodeURIComponent(runId)}/bootstrap/log`);
+export const getKbItem = (itemId: S | number) =>
+  reqJson<OutputOf<"kb.item_get">>(`/v1/kb/items/${encodeURIComponent(String(itemId))}`);
+export const listKbGrants = (params?: InputOf<"kb.grants_list">) => {
+  const sp = new URLSearchParams();
+  if (params?.granteeCollection) sp.set("granteeCollection", params.granteeCollection);
+  if (params?.targetCollection) sp.set("targetCollection", params.targetCollection);
+  const qs = sp.toString();
+  return reqJson<OutputOf<"kb.grants_list">>(`/v1/kb/grants${qs ? `?${qs}` : ""}`);
+};
+export const grantKbCollection = (granteeCollection: S, targetCollection: S) =>
+  post<OutputOf<"kb.grant_create">>("/v1/kb/grants", { granteeCollection, targetCollection });
+export const revokeKbGrant = (granteeCollection: S, targetCollection: S) => {
+  const sp = new URLSearchParams({ granteeCollection, targetCollection });
+  return reqJson<OutputOf<"kb.grant_revoke">>(`/v1/kb/grants?${sp.toString()}`, {
+    method: "DELETE",
+  });
+};
+export const setPluginEnabled = (name: S, enabled: B) =>
+  reqJson<OutputOf<"plugins.set_enabled">>(`/v1/plugins/${encodeURIComponent(name)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
 
 function normalizeIsoTimestamp(raw: unknown): S {
   if (typeof raw === "number" && Number.isFinite(raw)) {
@@ -336,9 +414,18 @@ export function subscribeRunLive(
 }
 
 export const isOpenRun = (run: Pick<RunSummary, "status">): B =>
-  run.status === "running" || run.status === "paused";
+  run.status === "bootstrapping" ||
+  run.status === "awaiting_confirmation" ||
+  run.status === "running" ||
+  run.status === "paused";
 export const runTone = (s: S): Tone =>
-  s === "running" ? "working" : s === "completed" ? "good" : s === "paused" ? "needs" : "none";
+  s === "running" || s === "bootstrapping"
+    ? "working"
+    : s === "completed"
+      ? "good"
+      : s === "paused" || s === "awaiting_confirmation"
+        ? "needs"
+        : "none";
 export const machineTone = (s: S): Tone =>
   s === "online" ? "good" : s === "draining" ? "needs" : s === "offline" ? "wrong" : "none";
 
@@ -447,29 +534,57 @@ export function formatMachineResources(summary: MachineResourceSummary): S {
   return parts.join(" · ");
 }
 
-export function formatResourceAllocation(res?: ResourceAllocation | null): S {
-  if (!res) return "";
+function formatAllocationSlice(
+  cpuCores?: number,
+  memoryMb?: number,
+  gpuCount?: number,
+  gpuMemoryMb?: number,
+): S[] {
   const parts: S[] = [];
-  if (typeof res.cpuCores === "number" && Number.isFinite(res.cpuCores) && res.cpuCores > 0) {
-    const cores = Number.isInteger(res.cpuCores) ? res.cpuCores : Number(res.cpuCores.toFixed(1));
+  if (typeof cpuCores === "number" && Number.isFinite(cpuCores) && cpuCores > 0) {
+    const cores = Number.isInteger(cpuCores) ? cpuCores : Number(cpuCores.toFixed(1));
     parts.push(`${cores} ${cores === 1 ? "CPU core" : "CPU cores"}`);
   }
-  if (typeof res.memoryMb === "number" && Number.isFinite(res.memoryMb) && res.memoryMb > 0) {
-    parts.push(`${formatMemoryMb(res.memoryMb)} RAM`);
+  if (typeof memoryMb === "number" && Number.isFinite(memoryMb) && memoryMb > 0) {
+    parts.push(`${formatMemoryMb(memoryMb)} RAM`);
   }
-  if (typeof res.gpuCount === "number" && Number.isFinite(res.gpuCount) && res.gpuCount > 0) {
-    const gpuLabel = `${res.gpuCount} ${res.gpuCount === 1 ? "GPU" : "GPUs"}`;
+  if (typeof gpuCount === "number" && Number.isFinite(gpuCount) && gpuCount > 0) {
+    const gpuLabel = `${gpuCount} ${gpuCount === 1 ? "GPU" : "GPUs"}`;
     const vram =
-      typeof res.gpuMemoryMb === "number" && Number.isFinite(res.gpuMemoryMb) && res.gpuMemoryMb > 0
-        ? formatMemoryMb(res.gpuMemoryMb)
+      typeof gpuMemoryMb === "number" && Number.isFinite(gpuMemoryMb) && gpuMemoryMb > 0
+        ? formatMemoryMb(gpuMemoryMb)
         : "";
     parts.push(vram ? `${gpuLabel} (${vram} VRAM)` : gpuLabel);
-  } else if (
-    typeof res.gpuMemoryMb === "number" &&
-    Number.isFinite(res.gpuMemoryMb) &&
-    res.gpuMemoryMb > 0
-  ) {
-    parts.push(`${formatMemoryMb(res.gpuMemoryMb)} VRAM`);
+  } else if (typeof gpuMemoryMb === "number" && Number.isFinite(gpuMemoryMb) && gpuMemoryMb > 0) {
+    parts.push(`${formatMemoryMb(gpuMemoryMb)} VRAM`);
   }
-  return parts.join(" · ");
+  return parts;
+}
+
+export function formatResourceAllocation(res?: ResourceAllocation | null): S {
+  if (!res) return "";
+  if (res.machines && res.machines.length > 0) {
+    let cpuCores = 0;
+    let memoryMb = 0;
+    let gpuCount = 0;
+    let gpuMemoryMb = 0;
+    for (const m of res.machines) {
+      if (typeof m.cpuCores === "number" && Number.isFinite(m.cpuCores) && m.cpuCores > 0)
+        cpuCores += m.cpuCores;
+      if (typeof m.memoryMb === "number" && Number.isFinite(m.memoryMb) && m.memoryMb > 0)
+        memoryMb += m.memoryMb;
+      if (typeof m.gpuCount === "number" && Number.isFinite(m.gpuCount) && m.gpuCount > 0)
+        gpuCount += m.gpuCount;
+      if (typeof m.gpuMemoryMb === "number" && Number.isFinite(m.gpuMemoryMb) && m.gpuMemoryMb > 0)
+        gpuMemoryMb += m.gpuMemoryMb;
+    }
+    const parts = formatAllocationSlice(cpuCores, memoryMb, gpuCount, gpuMemoryMb);
+    if (res.machines.length > 1) {
+      parts.unshift(`${res.machines.length} machines`);
+    }
+    return parts.join(" · ");
+  }
+  return formatAllocationSlice(res.cpuCores, res.memoryMb, res.gpuCount, res.gpuMemoryMb).join(
+    " · ",
+  );
 }

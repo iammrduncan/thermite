@@ -32,7 +32,15 @@ type R3 = { advisorsPaused: boolean; advisorLastAt: AdvAt; activeDirectives: Dir
 type R4 = { pendingAudits: MapOf<PendingAuditState>; pendingRejudges: Strs; planner: PlannerState };
 type R5 = { lanes: MapOf<LaneState>; hypotheses: MapOf<HypothesisState> };
 export type RunState = R<
-  R1 & R2 & R3 & R4 & R5 & { lastGitSync?: T.GitSyncStatus; usage?: T.UsageTotals }
+  R1 &
+    R2 &
+    R3 &
+    R4 &
+    R5 & {
+      lastGitSync?: T.GitSyncStatus;
+      usage?: T.UsageTotals;
+      bootstrap?: T.RunBootstrapState;
+    }
 >;
 type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };
 type M2 = {
@@ -166,6 +174,27 @@ export function resolveRunModelSpec(
   const s = mergeSpec(def, m?.roles?.[role]);
   return role === "worker" && laneId && m?.lanes?.[laneId] ? mergeSpec(s, m.lanes[laneId]) : s;
 }
+export function resolveTeacherModelSpecs(c: T.RunConfig): readonly T.ModelSpec[] {
+  const m = c.models;
+  const advisorBase = mergeSpec(m?.default, m?.roles?.advisor);
+  const rawTeachers = m?.advisors?.teachers;
+  if (!rawTeachers?.length) return [advisorBase];
+  const first = mergeSpec(advisorBase, rawTeachers[0]);
+  return [first, ...rawTeachers.slice(1).map((spec) => mergeSpec(first, spec))];
+}
+
+export function resolveCombinerModelSpec(c: T.RunConfig): T.ModelSpec | null {
+  const teachers = resolveTeacherModelSpecs(c);
+  if (teachers.length < 2 || c.models?.advisors?.combinerEnabled === false) return null;
+  return mergeSpec(teachers[0], c.models?.advisors?.combiner);
+}
+
+export function resolveAdvisorModelSpec(c: T.RunConfig, role: T.AdvisorRole): T.ModelSpec {
+  const teacher0 = resolveTeacherModelSpecs(c)[0] ?? {};
+  if (role === "teacher") return teacher0;
+  return mergeSpec(teacher0, c.models?.advisors?.[role]);
+}
+
 function patchSpec(prev: T.ModelSpec | undefined, patch: MSpecVal) {
   if (patch === null) return undefined;
   const out: Record<string, string> = { ...mergeSpec(prev, pickSpec(patch)) };
@@ -187,6 +216,46 @@ function patchSpecMap<K extends string>(
   }
   return Object.keys(next).length ? next : undefined;
 }
+function patchAdvisorsConfig(
+  prev: T.AdvisorModelsConfig | undefined,
+  patch: T.AdvisorModelsConfigPatch | null | undefined,
+): T.AdvisorModelsConfig | undefined {
+  if (patch === undefined) return prev;
+  if (patch === null) return undefined;
+  const teachers =
+    patch.teachers === undefined
+      ? prev?.teachers
+      : patch.teachers === null
+        ? undefined
+        : patch.teachers.length > 0
+          ? patch.teachers.map((spec) => pickSpec(spec))
+          : undefined;
+  const combiner =
+    patch.combiner === undefined ? prev?.combiner : patchSpec(prev?.combiner, patch.combiner);
+  const combinerEnabled =
+    patch.combinerEnabled === undefined
+      ? prev?.combinerEnabled
+      : patch.combinerEnabled === null
+        ? undefined
+        : patch.combinerEnabled;
+  const auditor =
+    patch.auditor === undefined ? prev?.auditor : patchSpec(prev?.auditor, patch.auditor);
+  const strategist =
+    patch.strategist === undefined
+      ? prev?.strategist
+      : patchSpec(prev?.strategist, patch.strategist);
+  const reviewer =
+    patch.reviewer === undefined ? prev?.reviewer : patchSpec(prev?.reviewer, patch.reviewer);
+  const out: T.AdvisorModelsConfig = {
+    ...(teachers && { teachers }),
+    ...(combiner && { combiner }),
+    ...(combinerEnabled !== undefined && { combinerEnabled }),
+    ...(auditor && { auditor }),
+    ...(strategist && { strategist }),
+    ...(reviewer && { reviewer }),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
 export function patchRunModelConfig(
   prev: T.RunModelConfig | undefined,
   p: T.RunModelConfigPatch | null,
@@ -196,13 +265,377 @@ export function patchRunModelConfig(
   const f = p.fallback === undefined ? prev?.fallback : patchSpec(prev?.fallback, p.fallback);
   const roles = patchSpecMap(prev?.roles, p.roles);
   const lanes = patchSpecMap(prev?.lanes, p.lanes) as MapOf<T.ModelSpec> | undefined;
+  const advisors = patchAdvisorsConfig(prev?.advisors, p.advisors);
   const out = {
     ...(d && { default: d }),
     ...(f && { fallback: f }),
     ...(roles && { roles }),
     ...(lanes && { lanes }),
+    ...(advisors && { advisors }),
   };
   return Object.keys(out).length ? out : undefined;
+}
+
+const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
+const MIB = 1024 * 1024;
+
+function canonicalDevicePool(raw: string): string {
+  const p = raw.trim().toLowerCase();
+  if (p === "mps" || p === "mlx" || p === "metal") return "metal";
+  if (p === "vulkan" || p === "vulkan-gpu") return "vulkan";
+  return p;
+}
+
+export function isGpuDevicePool(pool: string): boolean {
+  const p = canonicalDevicePool(pool);
+  return Boolean(p) && p !== "cpu";
+}
+
+export function deviceMatchesPool(device: T.DeviceInfo, pool: string): boolean {
+  const target = canonicalDevicePool(pool);
+  if (!target) return false;
+  const kind = canonicalDevicePool(device.kind);
+  if (target === "gpu") {
+    return (
+      kind !== "cpu" ||
+      (device.capabilities?.some((c) => c.trim().toLowerCase() === "gpu") ?? false)
+    );
+  }
+  if (kind === target) return true;
+  return (device.capabilities ?? []).some((c) => canonicalDevicePool(c) === target);
+}
+
+export function machineMatchesDevicePool(
+  machine: Pick<MachineState, "devices">,
+  pool: string,
+): boolean {
+  const target = canonicalDevicePool(pool);
+  if (!target) return false;
+  if (machine.devices.length === 0) return target === "cpu";
+  return machine.devices.some((d) => deviceMatchesPool(d, target));
+}
+
+export function getMachineAllocations(
+  res?: T.ResourceAllocation,
+): readonly T.MachineResourceAllocation[] {
+  if (!res) return [];
+  if (res.machines?.length) return res.machines;
+  if (!res.machineId) return [];
+  return [
+    {
+      machineId: res.machineId,
+      ...(res.cpuCores !== undefined && { cpuCores: res.cpuCores }),
+      ...(res.memoryMb !== undefined && { memoryMb: res.memoryMb }),
+      ...(res.gpuCount !== undefined && { gpuCount: res.gpuCount }),
+      ...(res.gpuMemoryMb !== undefined && { gpuMemoryMb: res.gpuMemoryMb }),
+    },
+  ];
+}
+
+export function getAllocationForMachine(
+  res: T.ResourceAllocation | undefined,
+  machineId: string,
+): T.MachineResourceAllocation | undefined {
+  if (!res) return undefined;
+  if (res.machines?.length) return res.machines.find((m) => m.machineId === machineId);
+  if (res.machineId !== machineId) return undefined;
+  return getMachineAllocations(res)[0];
+}
+
+export type ComputeMachineRef = R<{
+  machineId: string;
+  name?: string;
+  status: T.MachineStatus;
+  wallPassed?: boolean;
+  degraded?: boolean;
+  devices: Devs;
+}>;
+export type ComputeRunRef = R<{
+  runId: string;
+  status: T.RunStatus;
+  resources?: T.ResourceAllocation;
+}>;
+export type ComputePoolValidationInput = R<{
+  mode: T.RunMode;
+  device: string;
+  resources?: T.ResourceAllocation;
+  machines: readonly ComputeMachineRef[];
+  runs?: readonly ComputeRunRef[];
+  excludeRunId?: string;
+  requireAttachedMachine?: boolean;
+}>;
+export type ComputePoolValidationResult = R<{
+  ok: boolean;
+  errors: Strs;
+  warnings: Strs;
+  matchedMachineIds: Strs;
+}>;
+
+function deviceCpuCores(d: T.DeviceInfo): number {
+  if (typeof d.cpuCores === "number" && Number.isFinite(d.cpuCores) && d.cpuCores > 0) {
+    return d.cpuCores;
+  }
+  const m = CPU_CORES_RE.exec(d.name);
+  const parsed = m ? Number(m[1]) : 0;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function machineCapacity(devices: Devs) {
+  let cpuCores = 0;
+  let ramBytes = 0;
+  const gpus: T.DeviceInfo[] = [];
+  for (const d of devices) {
+    const isGpu =
+      canonicalDevicePool(d.kind) !== "cpu" ||
+      (d.capabilities?.some((c) => c.trim().toLowerCase() === "gpu") ?? false);
+    if (canonicalDevicePool(d.kind) === "cpu") {
+      cpuCores += deviceCpuCores(d);
+      if (typeof d.memoryBytes === "number" && Number.isFinite(d.memoryBytes) && d.memoryBytes > 0)
+        ramBytes += d.memoryBytes;
+    }
+    if (isGpu) gpus.push(d);
+  }
+  return { cpuCores, ramMb: ramBytes > 0 ? Math.floor(ramBytes / MIB) : 0, gpus };
+}
+
+function isOpenRunStatus(status: T.RunStatus): boolean {
+  return (
+    status === "running" ||
+    status === "paused" ||
+    status === "bootstrapping" ||
+    status === "awaiting_confirmation"
+  );
+}
+
+function reservedOnMachine(
+  machineId: string,
+  isSoleOnline: boolean,
+  runs: readonly ComputeRunRef[],
+  excludeRunId?: string,
+) {
+  let cpuCores = 0;
+  let memoryMb = 0;
+  let gpuCount = 0;
+  let gpuMemoryMb = 0;
+  for (const r of runs) {
+    if (r.runId === excludeRunId || !isOpenRunStatus(r.status) || !r.resources) continue;
+    const alloc = getAllocationForMachine(r.resources, machineId);
+    const slice =
+      alloc ??
+      (!r.resources.machines?.length && !r.resources.machineId && isSoleOnline
+        ? r.resources
+        : undefined);
+    if (!slice) continue;
+    if (typeof slice.cpuCores === "number" && Number.isFinite(slice.cpuCores) && slice.cpuCores > 0)
+      cpuCores += slice.cpuCores;
+    if (typeof slice.memoryMb === "number" && Number.isFinite(slice.memoryMb) && slice.memoryMb > 0)
+      memoryMb += slice.memoryMb;
+    if (typeof slice.gpuCount === "number" && Number.isFinite(slice.gpuCount) && slice.gpuCount > 0)
+      gpuCount += slice.gpuCount;
+    if (
+      typeof slice.gpuMemoryMb === "number" &&
+      Number.isFinite(slice.gpuMemoryMb) &&
+      slice.gpuMemoryMb > 0
+    )
+      gpuMemoryMb += slice.gpuMemoryMb;
+  }
+  return { cpuCores, memoryMb, gpuCount, gpuMemoryMb };
+}
+
+function checkSliceAgainstMachine(
+  m: ComputeMachineRef,
+  label: string,
+  pool: string,
+  slice: Pick<
+    T.MachineResourceAllocation,
+    "cpuCores" | "memoryMb" | "gpuCount" | "gpuMemoryMb" | "deviceIds"
+  >,
+  isSoleOnline: boolean,
+  runs?: readonly ComputeRunRef[],
+  excludeRunId?: string,
+): string[] {
+  const errs: string[] = [];
+  const gpuPool = isGpuDevicePool(pool);
+  const cap = machineCapacity(m.devices);
+  const poolGpus = gpuPool ? cap.gpus.filter((d) => deviceMatchesPool(d, pool)) : cap.gpus;
+  if (gpuPool && slice.gpuCount === 0) {
+    errs.push(`Attached machine "${label}" has 0 GPUs allocated for "${pool}" target pool.`);
+    return errs;
+  }
+  if (slice.deviceIds?.length) {
+    const devById = new Map(m.devices.map((d) => [d.id, d]));
+    for (const did of slice.deviceIds) {
+      const dev = devById.get(did);
+      if (!dev) {
+        errs.push(`Device "${did}" was not found on machine "${label}".`);
+      } else if (gpuPool && !deviceMatchesPool(dev, pool)) {
+        errs.push(`Device "${did}" on machine "${label}" does not match target pool "${pool}".`);
+      }
+    }
+  }
+  if (slice.cpuCores !== undefined && cap.cpuCores > 0 && slice.cpuCores > cap.cpuCores) {
+    errs.push(`Machine "${label}" has ${cap.cpuCores} CPU cores (${slice.cpuCores} requested).`);
+  }
+  if (slice.memoryMb !== undefined && cap.ramMb > 0 && slice.memoryMb > cap.ramMb) {
+    errs.push(`Machine "${label}" has ${cap.ramMb} MiB RAM (${slice.memoryMb} MiB requested).`);
+  }
+  const needGpuCount = slice.gpuCount !== undefined && slice.gpuCount > 0;
+  const needGpuMem = slice.gpuMemoryMb !== undefined && slice.gpuMemoryMb > 0;
+  if (needGpuCount || needGpuMem) {
+    const reqCount = needGpuCount ? (slice.gpuCount ?? 1) : 1;
+    if (poolGpus.length < reqCount) {
+      errs.push(
+        `Machine "${label}" has ${poolGpus.length} "${pool}" GPU(s) (${reqCount} requested).`,
+      );
+    } else if (needGpuMem && slice.gpuMemoryMb !== undefined) {
+      const topGpus = [...poolGpus]
+        .sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
+        .slice(0, reqCount);
+      const totalVramMb = Math.floor(
+        topGpus.reduce((sum, d) => sum + (d.memoryBytes ?? 0), 0) / MIB,
+      );
+      if (totalVramMb > 0 && totalVramMb < slice.gpuMemoryMb) {
+        errs.push(
+          `Machine "${label}" has ${totalVramMb} MiB "${pool}" VRAM (${slice.gpuMemoryMb} MiB requested).`,
+        );
+      }
+    }
+  }
+  if (runs && errs.length === 0) {
+    const resv = reservedOnMachine(m.machineId, isSoleOnline, runs, excludeRunId);
+    const remCpu = Math.max(0, Math.round((cap.cpuCores - resv.cpuCores) * 1e6) / 1e6);
+    const remMem = Math.max(0, cap.ramMb - resv.memoryMb);
+    const remGpus = Math.max(0, poolGpus.length - resv.gpuCount);
+    const poolVramMb = Math.floor(poolGpus.reduce((sum, d) => sum + (d.memoryBytes ?? 0), 0) / MIB);
+    const remVram = Math.max(0, poolVramMb - resv.gpuMemoryMb);
+    if (slice.cpuCores !== undefined && cap.cpuCores > 0 && slice.cpuCores > remCpu) {
+      errs.push(`Not enough free CPU on "${label}" (${slice.cpuCores} requested, ${remCpu} free).`);
+    }
+    if (slice.memoryMb !== undefined && cap.ramMb > 0 && slice.memoryMb > remMem) {
+      errs.push(
+        `Not enough free RAM on "${label}" (${slice.memoryMb} MiB requested, ${remMem} MiB free).`,
+      );
+    }
+    if (needGpuCount && (slice.gpuCount ?? 0) > remGpus) {
+      errs.push(
+        `Not enough free "${pool}" GPUs on "${label}" (${slice.gpuCount} requested, ${remGpus} free).`,
+      );
+    }
+    if (needGpuMem && poolVramMb > 0 && (slice.gpuMemoryMb ?? 0) > remVram) {
+      errs.push(
+        `Not enough free "${pool}" VRAM on "${label}" (${slice.gpuMemoryMb} MiB requested, ${remVram} MiB free).`,
+      );
+    }
+  }
+  return errs;
+}
+
+export function validateComputePoolMatch(
+  input: ComputePoolValidationInput,
+): ComputePoolValidationResult {
+  if (input.mode === "research") {
+    return { ok: true, errors: [], warnings: [], matchedMachineIds: [] };
+  }
+  const pool = (input.device || "cpu").trim() || "cpu";
+  const gpuPool = isGpuDevicePool(pool);
+  const byId = new Map(input.machines.map((m) => [m.machineId, m]));
+  const online = input.machines.filter((m) => m.status === "online" && !m.degraded);
+  const soleOnlineId = online.length === 1 ? online[0]?.machineId : undefined;
+  const allocs = getMachineAllocations(input.resources);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const matchedMachineIds: string[] = [];
+
+  if (allocs.length > 0) {
+    const seen = new Set<string>();
+    for (const alloc of allocs) {
+      if (seen.has(alloc.machineId)) {
+        errors.push(`Machine "${alloc.machineId}" is attached more than once.`);
+        continue;
+      }
+      seen.add(alloc.machineId);
+      const m = byId.get(alloc.machineId);
+      const label = m?.name ? `${m.name} (${alloc.machineId})` : alloc.machineId;
+      if (!m) {
+        errors.push(`Attached machine "${alloc.machineId}" was not found.`);
+        continue;
+      }
+      if (m.status !== "online") {
+        errors.push(`Attached machine "${label}" is ${m.status} (must be online).`);
+        continue;
+      }
+      if (m.degraded) {
+        errors.push(`Attached machine "${label}" is degraded and cannot accept jobs.`);
+        continue;
+      }
+      if (!machineMatchesDevicePool(m, pool)) {
+        errors.push(`Attached machine "${label}" does not match target device pool "${pool}".`);
+        continue;
+      }
+      const sliceErrs = checkSliceAgainstMachine(
+        m,
+        label,
+        pool,
+        alloc,
+        soleOnlineId === m.machineId,
+        input.runs,
+        input.excludeRunId,
+      );
+      if (sliceErrs.length > 0) {
+        errors.push(...sliceErrs);
+      } else {
+        matchedMachineIds.push(m.machineId);
+      }
+    }
+    return { ok: errors.length === 0, errors, warnings, matchedMachineIds };
+  }
+
+  const matchingOnline = online.filter((m) => machineMatchesDevicePool(m, pool));
+  matchedMachineIds.push(...matchingOnline.map((m) => m.machineId));
+
+  if (input.requireAttachedMachine) {
+    if (matchingOnline.length === 0) {
+      errors.push(`No online machines match target device pool "${pool}".`);
+    } else {
+      errors.push(`Attach at least one online "${pool}" machine before launching.`);
+    }
+    return { ok: false, errors, warnings, matchedMachineIds };
+  }
+
+  if (gpuPool) {
+    if (matchingOnline.length === 0) {
+      errors.push(`No online machines match target device pool "${pool}".`);
+    } else if (input.resources?.gpuCount === 0) {
+      errors.push(`Target device pool "${pool}" requires at least 1 GPU (gpuCount cannot be 0).`);
+    }
+  } else if (online.length > 0 && matchingOnline.length === 0) {
+    errors.push(`No online machines match target device pool "${pool}".`);
+  } else if (online.length === 0) {
+    warnings.push(`No online machines match device "${pool}".`);
+  }
+
+  if (errors.length === 0 && input.resources && matchingOnline.length > 0) {
+    const res = input.resources;
+    const anyFits = matchingOnline.some(
+      (m) =>
+        checkSliceAgainstMachine(
+          m,
+          m.name ? `${m.name} (${m.machineId})` : m.machineId,
+          pool,
+          res,
+          soleOnlineId === m.machineId,
+          input.runs,
+          input.excludeRunId,
+        ).length === 0,
+    );
+    if (!anyFits) {
+      errors.push(
+        `No online "${pool}" machine has enough capacity or free headroom for the requested compute allocation.`,
+      );
+    }
+  }
+
+  return { ok: errors.length === 0, errors, warnings, matchedMachineIds };
 }
 
 const nnInt = (v: number | undefined): number =>

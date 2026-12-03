@@ -154,8 +154,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 22 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 22);
+test("all 26 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 26);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 8);
 
@@ -172,6 +172,41 @@ test("all 22 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         campaignId: "c1",
         mode: "hill_climb",
         config: baseConfig({ live: false }),
+        initialStatus: "bootstrapping",
+      },
+    },
+    {
+      now: 1002,
+      event: {
+        type: "run.bootstrap_failed",
+        runId: "r-priv",
+        error: "transient timeout",
+      },
+    },
+    {
+      now: 1004,
+      event: {
+        type: "run.bootstrap_retry",
+        runId: "r-priv",
+        feedback: "use make test",
+        actor: OWNER,
+      },
+    },
+    {
+      now: 1006,
+      event: {
+        type: "run.bootstrap_proposed",
+        runId: "r-priv",
+        proposal: { yaml: "name: c1\nmode: hill_climb\n", summary: "Detected make bench" },
+      },
+    },
+    {
+      now: 1008,
+      event: {
+        type: "run.bootstrap_confirmed",
+        runId: "r-priv",
+        yaml: "name: c1\nmode: hill_climb\n",
+        actor: OWNER,
       },
     },
     {
@@ -433,8 +468,8 @@ test("all 22 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
     }
   }
 
-  // Every single one of the 22 DomainEvents and 8 Effects was exercised!
-  assert.equal(seenEvents.size, 22);
+  // Every single one of the 26 DomainEvents and 8 Effects was exercised!
+  assert.equal(seenEvents.size, DOMAIN_EVENT_TYPES.length);
   assert.equal(seenEffects.size, 8);
   assert.equal(state.runs["r-priv"]?.config.caps, undefined, "no default research caps");
   assert.equal(state.runs["r-priv"]?.championAttemptId, undefined, "invalidated champion cleared");

@@ -291,7 +291,7 @@
   }
 }
 
-/* Procedural plugin icon: light and dark CSS variables selected by media query (plugin-icon.tsx). */
+/* Procedural plugin icon: light and dark CSS variables selected by media query or manual theme class (plugin-icon.tsx). */
 .plugin-icon {
   --c0: var(--l0);
   --c1: var(--l1);
@@ -305,6 +305,18 @@
     --c2: var(--d2);
     --c3: var(--d3);
   }
+}
+:root.light .plugin-icon {
+  --c0: var(--l0);
+  --c1: var(--l1);
+  --c2: var(--l2);
+  --c3: var(--l3);
+}
+:root.dark .plugin-icon {
+  --c0: var(--d0);
+  --c1: var(--d1);
+  --c2: var(--d2);
+  --c3: var(--d3);
 }
 
 /* A panel open beside the main view prints alone. */

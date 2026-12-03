@@ -20,10 +20,37 @@ export function aboutModel(m: ProviderModel): string {
     .join(" · ");
 }
 
+const optionValue = (m: ProviderModel): string => m.value ?? m.id;
+
 function orderByGroup(items: readonly ProviderModel[]): ProviderModel[] {
   const keys = [...new Set(items.map((m) => m.group ?? ""))];
   if (keys.length <= 1 && !keys[0]) return [...items];
   return keys.flatMap((k) => items.filter((m) => (m.group ?? "") === k));
+}
+
+function capOptions(items: readonly ProviderModel[], hasQuery: boolean): ProviderModel[] {
+  const limit = hasQuery ? 80 : 60;
+  if (items.length <= limit) return [...items];
+  const groups: string[] = [];
+  const byGroup = new Map<string, ProviderModel[]>();
+  for (const m of items) {
+    const g = m.group ?? "";
+    let list = byGroup.get(g);
+    if (!list) {
+      list = [];
+      byGroup.set(g, list);
+      groups.push(g);
+    }
+    list.push(m);
+  }
+  if (groups.length <= 1) return items.slice(0, limit);
+  const perGroup = Math.max(8, Math.floor(limit / groups.length));
+  const out: ProviderModel[] = [];
+  for (const g of groups) {
+    const list = byGroup.get(g) ?? [];
+    out.push(...list.slice(0, perGroup));
+  }
+  return out;
 }
 
 export interface ModelComboboxProps {
@@ -43,6 +70,8 @@ export interface ModelComboboxProps {
   onRefresh?: () => void;
   refreshing?: boolean;
   notice?: ReactNode;
+  renderGroupHeader?: (group: string) => ReactNode;
+  triggerLabel?: ReactNode;
   className?: string;
 }
 
@@ -63,20 +92,32 @@ export function ModelCombobox(props: ModelComboboxProps) {
   const available = models ?? [];
   const ordered = orderByGroup(available);
   const matched = q
-    ? ordered.filter((m) => m.id.toLowerCase().includes(q) || m.name?.toLowerCase().includes(q))
+    ? ordered.filter(
+        (m) =>
+          m.id.toLowerCase().includes(q) ||
+          m.name?.toLowerCase().includes(q) ||
+          m.group?.toLowerCase().includes(q),
+      )
     : ordered;
-  const shown = matched.slice(0, q ? 80 : 60);
-  const hasExact = !typed || available.some((m) => m.id === typed);
-  const options = hasExact ? shown : [...shown, { id: typed, name: "Use this id" }];
+  const shown = capOptions(matched, Boolean(q));
+  const hasExact = !typed || available.some((m) => m.id === typed || optionValue(m) === typed);
+  const options = hasExact ? shown : [...shown, { id: typed, value: typed, name: "Use this id" }];
   const safeActive = options.length ? Math.min(active, options.length - 1) : 0;
   const optionId = (i: number) => `models-${id}-${i}`;
   const showClear = (props.allowClear ?? true) && Boolean(value);
+  const selectedModel = available.find((m) => optionValue(m) === value);
+  const triggerContent =
+    props.triggerLabel !== undefined
+      ? props.triggerLabel
+      : value
+        ? (selectedModel?.id ?? value)
+        : (props.placeholder ?? "Pick a model");
 
   function toggle(next: boolean) {
     setOpen(next);
     if (!next) return;
     setQuery("");
-    const idx = ordered.slice(0, 60).findIndex((m) => m.id === value);
+    const idx = capOptions(ordered, false).findIndex((m) => optionValue(m) === value);
     setActive(Math.max(0, idx));
     props.onOpen?.();
   }
@@ -101,7 +142,7 @@ export function ModelCombobox(props: ModelComboboxProps) {
       const target = options[safeActive];
       if (!target) return;
       event.preventDefault();
-      pick(target.id);
+      pick(optionValue(target));
     }
   }
 
@@ -119,8 +160,13 @@ export function ModelCombobox(props: ModelComboboxProps) {
               props.size === "sm" ? "h-8 px-2.5 text-[13px]" : "h-(--control-h) px-3",
             )}
           >
-            <span className={cn("truncate", !value && "text-muted-foreground")}>
-              {value || (props.placeholder ?? "Pick a model")}
+            <span
+              className={cn(
+                "flex min-w-0 items-center gap-1.5 truncate",
+                !value && "text-muted-foreground",
+              )}
+            >
+              {triggerContent}
             </span>
             <ChevronsUpDownIcon className="shrink-0 text-muted-foreground" />
           </Button>
@@ -177,8 +223,11 @@ export function ModelCombobox(props: ModelComboboxProps) {
             {options.map((m, i) => {
               const prevGroup = i > 0 ? options[i - 1]?.group : undefined;
               const detail = [m.name !== m.id && m.name, aboutModel(m)].filter(Boolean).join(" · ");
+              const optVal = optionValue(m);
+              const isSelected = optVal === value;
+              const key = m.value ?? (m.group ? `${m.group}:${m.id}` : m.id);
               return (
-                <Fragment key={m.group ? `${m.group}:${m.id}` : m.id}>
+                <Fragment key={key}>
                   {m.group && m.group !== prevGroup && (
                     <div
                       role="presentation"
@@ -187,7 +236,7 @@ export function ModelCombobox(props: ModelComboboxProps) {
                         i > 0 ? "mt-1.5 border-t pt-2" : "pt-1",
                       )}
                     >
-                      {m.group}
+                      {props.renderGroupHeader ? props.renderGroupHeader(m.group) : m.group}
                     </div>
                   )}
                   {!m.group && prevGroup && <div role="presentation" className="my-1 border-t" />}
@@ -196,14 +245,14 @@ export function ModelCombobox(props: ModelComboboxProps) {
                   <div
                     id={optionId(i)}
                     role="option"
-                    aria-selected={m.id === value}
+                    aria-selected={isSelected}
                     className={cn(
                       "flex cursor-default items-center gap-2 rounded-md px-2 py-1.5",
                       i === safeActive && "bg-accent text-accent-foreground",
                     )}
                     onMouseMove={() => setActive(i)}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => pick(m.id)}
+                    onClick={() => pick(optVal)}
                   >
                     <span className="min-w-0 flex-1">
                       <span className="block truncate">{m.id}</span>
@@ -213,7 +262,7 @@ export function ModelCombobox(props: ModelComboboxProps) {
                         </span>
                       )}
                     </span>
-                    {m.id === value && <CheckIcon className="size-4 shrink-0" />}
+                    {isSelected && <CheckIcon className="size-4 shrink-0" />}
                   </div>
                 </Fragment>
               );
