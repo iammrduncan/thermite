@@ -214,7 +214,9 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
       await t.secrets.set("control_identity_v1", JSON.stringify({ controlId, ...identity }));
     }
     const roomId = K.deriveRoomId(identity.publicKey);
-    const controlSecret = randomBytes(24).toString("base64url");
+    // Deterministic secret bound to Control's persisted Ed25519 private key so restarts
+    // can cleanly replace a stale signaling slot without allowing unauthorized takeover.
+    const controlSecret = K.deriveControlSecret(identity.privateKeyB64);
     const defSig =
       opts?.signalingUrl ?? (t.settings.signalingUrl?.trim() || K.DEFAULT_SIGNALING_URL);
     const defTurn = opts?.turnUrl ?? (t.settings.turnUrl?.trim() || undefined);
@@ -302,7 +304,10 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
       let sdp: S;
       try {
         sdp = K.openSignalBox<{ sdp: S }>(identity.publicKey, payload).sdp;
-      } catch {
+      } catch (err) {
+        console.warn(
+          `[p2p-webrtc] rejected unreadable offer envelope: ${err instanceof Error ? err.message : String(err)}`,
+        );
         return;
       }
       sweepStaleOffers();
@@ -487,7 +492,11 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
           } else if (m.type === "error" && m.code) {
             console.warn(`[p2p-webrtc] signal server error: ${m.code}`);
           }
-        } catch {}
+        } catch (err) {
+          console.warn(
+            `[p2p-webrtc] failed to handle signal message: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       });
       ws.on("close", (code, reasonBuf) => {
         stopPing();

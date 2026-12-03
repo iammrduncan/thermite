@@ -574,6 +574,73 @@ describe("protocol (pure Sans-I/O)", () => {
     assert.equal(engine.stats().activeRooms, 0);
   });
 
+  it("does not extend a stale control TTL when control_occupied reconnects are rejected", () => {
+    const engine = new SignalRelayEngine();
+    const t0 = 3_000_000;
+    engine.handleRawMessage(
+      "ctrl-old",
+      JSON.stringify({
+        type: "register",
+        roomId: ROOM_HEX,
+        role: "control",
+        peerId: "control-main",
+        controlSecret: "old-secret",
+      }),
+      t0,
+    );
+    // Repeated rejected attempts every 20s must NOT keep ctrl-old alive past t0 + ROOM_TTL_MS.
+    const rej1 = engine.handleRawMessage(
+      "ctrl-new-1",
+      JSON.stringify({
+        type: "register",
+        roomId: ROOM_HEX,
+        role: "control",
+        peerId: "control-main",
+        controlSecret: "new-secret",
+      }),
+      t0 + 20_000,
+    );
+    assert.ok(
+      rej1.some((e) => e.kind === "send" && JSON.parse(e.payload).code === "control_occupied"),
+    );
+    const rej2 = engine.handleRawMessage(
+      "ctrl-new-2",
+      JSON.stringify({
+        type: "register",
+        roomId: ROOM_HEX,
+        role: "control",
+        peerId: "control-main",
+        controlSecret: "new-secret",
+      }),
+      t0 + 45_000,
+    );
+    assert.ok(
+      rej2.some((e) => e.kind === "send" && JSON.parse(e.payload).code === "control_occupied"),
+    );
+
+    // At t0 + ROOM_TTL_MS + 1, ctrl-old expires and ctrl-new-3 registers cleanly!
+    const okFx = engine.handleRawMessage(
+      "ctrl-new-3",
+      JSON.stringify({
+        type: "register",
+        roomId: ROOM_HEX,
+        role: "control",
+        peerId: "control-main",
+        controlSecret: "new-secret",
+      }),
+      t0 + ROOM_TTL_MS + 1,
+    );
+    assert.ok(okFx.some((e) => e.kind === "close" && e.connId === "ctrl-old"));
+    assert.ok(
+      okFx.some(
+        (e) =>
+          e.kind === "send" &&
+          e.connId === "ctrl-new-3" &&
+          JSON.parse(e.payload).type === "registered",
+      ),
+    );
+  });
+
   it("enforces sliding-window per-IP rate limits and prunes stale buckets", () => {
     const lim = new SlidingWindowRateLimiter({
       windowMs: 60_000,

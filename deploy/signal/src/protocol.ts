@@ -464,7 +464,11 @@ export class SignalRelayEngine {
       for (const [peerId, b] of room.budgets) {
         if (now >= b.expiresAt && !room.peers.has(peerId)) room.budgets.delete(peerId);
       }
-      if (room.control && room.peers.size === 0 && now - room.lastActivityAt >= this.roomTtlMs) {
+      if (
+        room.control &&
+        (now - room.control.lastSeenAt >= this.roomTtlMs ||
+          (room.peers.size === 0 && now - room.lastActivityAt >= this.roomTtlMs))
+      ) {
         this.conns.delete(room.control.connId);
         fx.push(closeFx(room.control.connId, WS_CLOSE_NORMAL, "Room TTL expired"));
         room.control = undefined;
@@ -526,28 +530,30 @@ export class SignalRelayEngine {
   ): RelayEffect[] {
     if (this.conns.has(connId))
       return this.fail(fx, connId, "already_registered", "Already registered");
+    const existingRoom = this.rooms.get(msg.roomId);
+    if (msg.role === "control" && existingRoom?.control && existingRoom.control.connId !== connId) {
+      const existingSecret = existingRoom.control.controlSecret;
+      const authorized =
+        existingSecret !== undefined &&
+        msg.controlSecret !== undefined &&
+        secretEquals(existingSecret, msg.controlSecret);
+      if (!authorized) {
+        return this.fail(
+          fx,
+          connId,
+          "control_occupied",
+          "Control slot already occupied",
+          WS_CLOSE_POLICY,
+        );
+      }
+      this.conns.delete(existingRoom.control.connId);
+      fx.push(closeFx(existingRoom.control.connId, WS_CLOSE_NORMAL, "Replaced by new control"));
+    }
+
     const room = this.room(msg.roomId, now);
     room.lastActivityAt = now;
 
     if (msg.role === "control") {
-      if (room.control && room.control.connId !== connId) {
-        const existingSecret = room.control.controlSecret;
-        const authorized =
-          existingSecret !== undefined &&
-          msg.controlSecret !== undefined &&
-          secretEquals(existingSecret, msg.controlSecret);
-        if (!authorized) {
-          return this.fail(
-            fx,
-            connId,
-            "control_occupied",
-            "Control slot already occupied",
-            WS_CLOSE_POLICY,
-          );
-        }
-        this.conns.delete(room.control.connId);
-        fx.push(closeFx(room.control.connId, WS_CLOSE_NORMAL, "Replaced by new control"));
-      }
       room.control = {
         connId,
         peerId: msg.peerId,
@@ -651,7 +657,6 @@ export class SignalRelayEngine {
         fx.push(sendFx(connId, errJson("invalid_target", { roomId: msg.roomId, to: msg.to })));
         return fx;
       }
-      room.control.lastSeenAt = now;
       this.relayTo(room.control.connId, wire, bytes, fx);
       return fx;
     }

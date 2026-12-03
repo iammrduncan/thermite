@@ -40,6 +40,7 @@ import {
   createP2pWebrtcPlugin,
   createRunnerTransport,
   decodePairToken,
+  deriveControlSecret,
   deriveRoomId,
   encodeHttpFrame,
   encodePairToken,
@@ -1328,6 +1329,15 @@ describe("plugins/p2p-webrtc — Door authz, C1/C2/C3/H2/H3/H4/H6/H7 & LIVE node
     try {
       const ctrlId = generateEd25519Identity();
       const peerId = generateEd25519Identity();
+      // Control secret is deterministic for the same persisted identity so restarts replace stale slots.
+      assert.equal(
+        deriveControlSecret(ctrlId.privateKeyB64),
+        deriveControlSecret(ctrlId.privateKeyB64),
+      );
+      assert.notEqual(
+        deriveControlSecret(ctrlId.privateKeyB64),
+        deriveControlSecret(peerId.privateKeyB64),
+      );
       await assert.rejects(
         negotiateTransportWaterfall({
           payload: {

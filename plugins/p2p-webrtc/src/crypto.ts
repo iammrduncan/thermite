@@ -112,6 +112,16 @@ const impPriv = (b64: S) =>
 export const formatEd25519Fingerprint = (pub: S): S =>
   `ed25519:${sha256Hex(b32(pub)).slice(0, 24)}`;
 export const deriveRoomId = (pub: S): S => sha256Hex(b32(pub));
+export const deriveControlSecret = (privateKeyB64: S): S =>
+  Buffer.from(
+    C.hkdfSync(
+      "sha256",
+      Buffer.from(privateKeyB64, "base64url"),
+      "thermite-signal-v1",
+      "control-secret",
+      32,
+    ),
+  ).toString("base64url");
 export function generateEd25519Identity(): Ed25519Identity {
   const { publicKey, privateKey } = C.generateKeyPairSync("ed25519");
   const pub = rawPub(publicKey);

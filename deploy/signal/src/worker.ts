@@ -241,8 +241,14 @@ export class SignalRoomDO {
     for (const e of effects) {
       const ws = this.sockets.get(e.connId);
       if (!ws) continue;
-      if (e.kind === "send") this.safeSend(ws, e.payload);
-      else {
+      if (e.kind === "send") {
+        if (!this.safeSend(ws, e.payload)) {
+          const att = ws.deserializeAttachment();
+          if (isAttachment(att)) this.detach(att, now);
+          else this.sockets.delete(e.connId);
+          this.safeClose(ws, WS_CLOSE_NORMAL, "Socket send failed");
+        }
+      } else {
         const att = ws.deserializeAttachment();
         if (isAttachment(att)) this.detach(att, now);
         else this.sockets.delete(e.connId);
@@ -274,11 +280,12 @@ export class SignalRoomDO {
     this.engine.handleDisconnect(att.connId);
   }
 
-  private safeSend(ws: CfWebSocket, payload: string): void {
+  private safeSend(ws: CfWebSocket, payload: string): boolean {
     try {
       ws.send(payload);
+      return true;
     } catch {
-      /* closed */
+      return false;
     }
   }
   private safeClose(ws: CfWebSocket, code: number, reason: string): void {
