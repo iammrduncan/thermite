@@ -104,7 +104,7 @@ export function Segmented<T extends string>({
     <span
       role="radiogroup"
       aria-label={label}
-      className="inline-flex self-start overflow-hidden rounded-md border border-edge"
+      className="inline-flex max-w-full self-start overflow-x-auto overflow-y-hidden rounded-md border border-edge"
     >
       {options.map((o, i) => (
         // biome-ignore lint/a11y/useSemanticElements: one control in the look of a segmented switch
@@ -115,7 +115,7 @@ export function Segmented<T extends string>({
           aria-checked={o.value === chosen}
           onClick={() => onChoose(o.value)}
           className={cn(
-            "inline-flex items-center outline-none focus-visible:bg-chosen",
+            "inline-flex shrink-0 items-center outline-none focus-visible:bg-chosen",
             small ? "h-7 px-2 text-xs" : "h-(--control-h) px-4 text-sm",
             i > 0 && "border-l border-edge",
             o.value === chosen

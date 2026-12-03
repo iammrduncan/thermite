@@ -4,7 +4,8 @@
 const SIG = "wss://signal.usethermite.com";
 const ZERO_RELAY_COPY =
   "Cloudflare Worker stateless signal server (not a data/TURN relay) · <= 4 KiB ICE/SDP handshakes only · 60s RAM TTL · Zero TURN hosted on Thermite servers.";
-const BOX = "min-w-0 overflow-x-auto rounded-md border bg-sidebar px-3 py-2 font-mono text-xs";
+const BOX =
+  "block min-w-0 max-w-full overflow-x-auto wrap-anywhere rounded-md border bg-sidebar px-3 py-2 font-mono text-xs leading-relaxed";
 const ADDR_ROWS = [
   ["lanUrl", "Local network (LAN IP)", "Control HTTP URL on LAN.", "http://203.0.113.10:8800"],
   [
@@ -454,8 +455,8 @@ function makeAddMachine(rt) {
         chosen: mode,
         onChoose: setMode,
         options: [
-          { value: "easy", label: "Easy · Auto / WebRTC P2P" },
-          { value: "advanced", label: "Advanced · Direct / Tailscale / WireGuard" },
+          { value: "easy", label: "Easy · Auto / P2P" },
+          { value: "advanced", label: "Advanced · Direct / VPN" },
         ],
       }),
       err && h(M.Wrong, { said: err }),
@@ -472,11 +473,11 @@ function makeAddMachine(rt) {
               "div",
               {
                 className:
-                  "flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-2 text-xs",
+                  "flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-2 text-xs",
               },
               h(
                 "span",
-                { className: "text-soft" },
+                { className: "min-w-0 break-words text-soft" },
                 h("strong", null, "Auto-filled from Setup: "),
                 summary(st?.endpoints, st?.signalingUrl ?? SIG),
               ),
@@ -484,7 +485,7 @@ function makeAddMachine(rt) {
             ),
             h(
               "div",
-              { className: "flex flex-wrap items-center justify-between gap-2" },
+              { className: "flex min-w-0 flex-wrap items-center justify-between gap-2" },
               h(M.Segmented, {
                 label: "Target machine install mode",
                 small: true,

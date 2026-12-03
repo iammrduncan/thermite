@@ -1086,7 +1086,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
         title="Add compute machine"
         description="Enroll a Linux, macOS, or CLI runner with a one-time join token."
       >
-        <div className="flex flex-col gap-4">
+        <div className="flex min-w-0 flex-col gap-4">
           {addSlots.length > 0 && (
             <M.Segmented
               label="Enrollment mode"
@@ -1100,9 +1100,11 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
           )}
 
           {showPluginSlot ? (
-            <div className="flex flex-col gap-4">
+            <div className="flex min-w-0 flex-col gap-4">
               {addSlots.map((s) => (
-                <div key={s.id}>{s.render(slotCtx(s.id))}</div>
+                <div key={s.id} className="min-w-0">
+                  {s.render(slotCtx(s.id))}
+                </div>
               ))}
             </div>
           ) : (
@@ -1243,7 +1245,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                   </M.Acts>
                 </M.Form>
               ) : (
-                <div className="flex flex-col gap-3.5">
+                <div className="flex min-w-0 flex-col gap-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-foreground">
                       One-time join token (copy-only)
@@ -1259,11 +1261,11 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                     label="join token"
                     className="w-full justify-between py-1.5"
                   />
-                  <div className="flex flex-col gap-1.5">
+                  <div className="flex min-w-0 flex-col gap-1.5">
                     <span className="text-xs font-semibold text-foreground">
                       Run on the target machine
                     </span>
-                    <code className="overflow-x-auto rounded-md border bg-sidebar px-3 py-2.5 font-mono text-xs leading-relaxed break-all text-foreground">
+                    <code className="block max-w-full overflow-x-auto rounded-md border bg-sidebar px-3 py-2.5 font-mono text-xs leading-relaxed wrap-anywhere text-foreground">
                       {maskedJoinCmd}
                     </code>
                     <p className="text-xs text-quiet">
