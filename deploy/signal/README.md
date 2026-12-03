@@ -1,12 +1,14 @@
-# Thermite Stateless WebRTC Signaling Relay
+# Thermite Stateless WebRTC Signal Server (Not a Data Relay)
 
-Minimal, auditable, stateless signaling relay shared by **`plugins/p2p-webrtc`** (remote runners) and separate **`plugins/web-pairing`** (browser remote access). Completely opaque to whether a joining peer is a runner or a browser.
+Minimal, auditable, stateless **handshake signal server** shared by **`plugins/p2p-webrtc`** (remote runners) and separate **`plugins/web-pairing`** (browser remote access). Completely opaque to whether a joining peer is a runner or a browser.
 
-Both runtimes — the **Cloudflare Worker + Durable Object** (`src/worker.ts`) and the **self-hostable Node 22 server** (`src/node-relay.ts`) — share the exact same pure Sans-I/O rules in `src/protocol.ts`.
+> **Not a data or TURN relay:** This server only exchanges ephemeral WebRTC handshake messages (`offer`, `answer`, `ice`) so two peers can establish a direct peer-to-peer connection. It drops out of the path as soon as ICE connects — zero user data, Git commits, or NATS traffic ever pass through it (`turnHosted: false`).
+
+Both runtimes — the **Cloudflare Worker + Durable Object** (`src/worker.ts`) and the **self-hostable Node 22 server** (`src/node-server.ts`) — share the exact same pure Sans-I/O rules in `src/protocol.ts`.
 
 ## Privacy & Abuse Invariants
 
-User data, code, prompts, NATS traffic, and Git packfiles **never** transit this relay:
+User data, code, prompts, NATS traffic, and Git packfiles **never** transit this server:
 
 - **Hard frame size cap (`4096` UTF-8 bytes):** Any frame over `4096` bytes is rejected and closed immediately with `1009 Message Too Big`.
 - **Ephemeral RAM TTL (`60_000 ms`):** Idle or unmatched room and peer entries expire after `60s`. Zero disk, SQLite, KV, R2, or D1 persistence.
@@ -54,18 +56,18 @@ Peers may only signal Control (star topology); Control routes messages to indivi
 Requires Node.js 22.19+ and `ws` (already installed in the repository root `node_modules`).
 
 ```sh
-HOST=0.0.0.0 PORT=8787 node --experimental-strip-types --disable-warning=ExperimentalWarning deploy/signal-relay/src/node-relay.ts
+HOST=0.0.0.0 PORT=8787 node --experimental-strip-types --disable-warning=ExperimentalWarning deploy/signal/src/node-server.ts
 ```
 
 Programmatic usage (self-hosted wrappers and integration tests):
 
 ```ts
-import { startSignalRelayServer } from "./src/node-relay.ts";
+import { startSignalServer } from "./src/node-server.ts";
 
-const relay = await startSignalRelayServer({ host: "127.0.0.1", port: 0 });
-// relay.url -> "ws://127.0.0.1:<port>/signal"
-// relay.httpUrl -> "http://127.0.0.1:<port>"
-await relay.close();
+const signal = await startSignalServer({ host: "127.0.0.1", port: 0 });
+// signal.url -> "ws://127.0.0.1:<port>/signal"
+// signal.httpUrl -> "http://127.0.0.1:<port>"
+await signal.close();
 ```
 
 Place TLS termination (for example Caddy or Nginx serving `wss://signal.example/signal`) in front of the Node process in production and set `TRUST_PROXY=1` only when running behind a trusted reverse proxy that sets `X-Forwarded-For`.
@@ -75,7 +77,7 @@ Place TLS termination (for example Caddy or Nginx serving `wss://signal.example/
 `wrangler.toml` configures a free-tier Durable Object (`SignalRoomDO`) using the WebSocket Hibernation API with zero storage writes and observability disabled:
 
 ```sh
-cd deploy/signal-relay
+cd deploy/signal
 npx wrangler deploy
 ```
 
@@ -84,6 +86,6 @@ Attach a custom domain (such as `signal.example`) in the Cloudflare dashboard ra
 ## Verification
 
 ```sh
-npx tsc --noEmit -p deploy/signal-relay/tsconfig.json
-node --experimental-strip-types --disable-warning=ExperimentalWarning --test deploy/signal-relay/tests/signal-relay.test.ts
+npx tsc --noEmit -p deploy/signal/tsconfig.json
+node --experimental-strip-types --disable-warning=ExperimentalWarning --test deploy/signal/tests/signal.test.ts
 ```

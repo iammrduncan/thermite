@@ -23,7 +23,7 @@ Runner-only WebRTC DataChannel P2P transport plugin with stateless zero-data-rel
 ## Requirements
 
 - Node.js `>= 22.19`, `node-datachannel` (`^0.33.7`, native addon in root `optionalDependencies`), and `ws` (`^8.18.0`).
-- A stateless signaling relay: either the default hosted Cloudflare Worker (`wss://signal.usethermite.com`) or a self-hosted instance from [`deploy/signal-relay/`](../../deploy/signal-relay/README.md) (Cloudflare Worker + Durable Object `SignalRoomDO` or standalone Node 22 server).
+- A stateless WebRTC handshake signal server (**not** a data or TURN relay): either the default hosted Cloudflare Worker (`wss://signal.usethermite.com`) or a self-hosted instance from [`deploy/signal/`](../../deploy/signal/README.md) (Cloudflare Worker + Durable Object `SignalRoomDO` or standalone Node 22 server).
 
 ## Configuration & usage
 
@@ -52,17 +52,17 @@ thermite join --pair thm_pair_v1_example \
   --turn turns:turn.example:5349
 ```
 
-Self-host the stateless relay with Node 22 or Cloudflare Workers (`deploy/signal-relay/`):
+Self-host the stateless signal server with Node 22 or Cloudflare Workers (`deploy/signal/`):
 
 ```sh
-HOST=0.0.0.0 PORT=8787 node --experimental-strip-types --disable-warning=ExperimentalWarning deploy/signal-relay/src/node-relay.ts
+HOST=0.0.0.0 PORT=8787 node --experimental-strip-types --disable-warning=ExperimentalWarning deploy/signal/src/node-server.ts
 ```
 
 Key exports (`src/index.ts`): `createP2pWebrtcPlugin`, `P2P_WEBRTC_MANIFEST`, `autoNegotiateAndJoin` (`pairRunner`, `joinWithPairToken`), `createRunnerTransport` (`runnerTransportFactory`), `negotiateTransportWaterfall`, `connectWebRtcOverSignal`, `createWebRtcPeerSession`, `attachControlBridges`, `createDataChannelWsFactory`, `startLoopbackHttpProxy`.
 
 ## Security & operational notes
 
-- **Zero-data-relay guarantee:** The signaling relay (`deploy/signal-relay/`) enforces `<= 4096` UTF-8 byte frames, `60s` ephemeral RAM TTL (zero disk, SQLite, KV, R2, or D1 storage), a `32`-message per-session cap, per-IP rate limits, zero payload/IP logging, and `turnHosted: false`. SDP/ICE payloads are AEAD-sealed (`ChaCha20-Poly1305`, HKDF key from `controlPubKey`), and the runner closes the signaling socket as soon as the direct P2P handshake completes.
+- **Zero-data-relay guarantee:** The signal server (`deploy/signal/`, handshake-only — **not** a data or TURN relay) enforces `<= 4096` UTF-8 byte frames, `60s` ephemeral RAM TTL (zero disk, SQLite, KV, R2, or D1 storage), a `32`-message per-session cap, per-IP rate limits, zero payload/IP logging, and `turnHosted: false`. SDP/ICE payloads are AEAD-sealed (`ChaCha20-Poly1305`, HKDF key from `controlPubKey`), and the runner closes the signaling socket as soon as the direct P2P handshake completes.
 - **Mutual DTLS-bound Noise/Ed25519 authentication:** Over `control-rpc`, peers complete an ephemeral X25519 + Ed25519 handshake binding local/remote DTLS certificate fingerprints, `peerId`, and `sha256(pairToken)`. Runners pin `controlPubKey` from the pair token; Control admits only unrevoked known keys or atomically consumes a single-use unexpired `pair_tokens.secret_hash` before promoting from `pendingOffers` (`<= 32` offers, `15s` TTL) to `active`. All DataChannel payloads are encrypted with per-channel `ChaCha20-Poly1305` and monotonic sequence counters.
 - **Strict runner-only Control bridge allowlists (`control-bridge.ts`):**
   - `control-rpc`: only `GET /v1/health`, `POST /v1/machines/preflight`, and `POST /v1/machines/enroll` (zero browser HTTP proxy or admin routes).
@@ -75,5 +75,5 @@ Key exports (`src/index.ts`): `createP2pWebrtcPlugin`, `P2P_WEBRTC_MANIFEST`, `a
 ```sh
 node scripts/test.mjs plugins/p2p-webrtc/tests/p2p-webrtc.test.ts
 npx tsc --noEmit -p plugins/p2p-webrtc/tsconfig.json
-node --experimental-strip-types --disable-warning=ExperimentalWarning --test deploy/signal-relay/tests/signal-relay.test.ts
+node --experimental-strip-types --disable-warning=ExperimentalWarning --test deploy/signal/tests/signal.test.ts
 ```

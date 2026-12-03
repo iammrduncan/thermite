@@ -1,9 +1,11 @@
-# Thermite stateless WebRTC signaling relay (Cloudflare Worker + Durable Object, Free Tier).
+# Thermite stateless WebRTC signal server (Cloudflare Worker + Durable Object, Free Tier).
+# Handshake signaling ONLY (NOT a data or TURN relay): exchanges <= 4 KiB ICE/SDP messages
+# in ephemeral RAM and drops out of the path as soon as direct P2P WebRTC opens.
 # Public-safe template: zero account IDs, zone IDs, custom private routes, or secrets.
 # Bind a custom domain (for example, signal.example) in the Cloudflare dashboard or a local
 # untracked override file during deployment.
 
-name = "thermite-signal-relay"
+name = "thermite-signal"
 main = "src/worker.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true

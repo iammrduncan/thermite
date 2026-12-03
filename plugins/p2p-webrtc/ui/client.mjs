@@ -3,7 +3,7 @@
 
 const SIG = "wss://signal.usethermite.com";
 const ZERO_RELAY_COPY =
-  "Cloudflare Worker stateless relay (fxbot pattern) · <= 4 KiB ICE/SDP handshakes only · 60s RAM TTL · Zero TURN hosted on Thermite servers.";
+  "Cloudflare Worker stateless signal server (not a data/TURN relay) · <= 4 KiB ICE/SDP handshakes only · 60s RAM TTL · Zero TURN hosted on Thermite servers.";
 const BOX = "min-w-0 overflow-x-auto rounded-md border bg-sidebar px-3 py-2 font-mono text-xs";
 const ADDR_ROWS = [
   ["lanUrl", "Local network (LAN IP)", "Control HTTP URL on LAN.", "http://203.0.113.10:8800"],
@@ -232,7 +232,7 @@ function makeSetup(rt) {
               M.Field,
               {
                 label: "Self-hosted signaling URL",
-                help: "Point Control and runners at your own stateless relay.",
+                help: "Point Control and runners at your own stateless signal server (handshake only, not a data relay).",
               },
               h(M.TextInput, {
                 value: sigUrl,

@@ -1,4 +1,4 @@
-// Open-source self-hostable Node 22 standalone WebSocket signaling relay.
+// Open-source self-hostable Node 22 standalone WebSocket signal server (handshake only, NOT a data/TURN relay).
 // Enforces the exact same wire protocol and privacy limits as worker.ts via protocol.ts.
 // Zero disk persistence, zero TURN, zero SDP/ICE/IP/payload logging.
 
@@ -300,20 +300,22 @@ export async function startSignalRelayServer(
   };
 }
 
+export const startSignalServer = startSignalRelayServer;
+
 if (
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-  const relay = await startSignalRelayServer({
+  const signal = await startSignalServer({
     host: process.env.HOST || "0.0.0.0",
     port: Number(process.env.PORT || "8787"),
     trustProxy: process.env.TRUST_PROXY === "1",
   });
   process.stdout.write(
-    `thermite signal-relay listening on ${relay.httpUrl} (stateless, maxFrame=${MAX_FRAME_BYTES}B, ttl=${ROOM_TTL_MS}ms, turn=false)\n`,
+    `thermite signal server listening on ${signal.httpUrl} (stateless, maxFrame=${MAX_FRAME_BYTES}B, ttl=${ROOM_TTL_MS}ms, turn=false)\n`,
   );
   const shutdown = () => {
-    void relay.close().finally(() => process.exit(0));
+    void signal.close().finally(() => process.exit(0));
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

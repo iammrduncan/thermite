@@ -1,5 +1,5 @@
-// Pure Sans-I/O wire validation, stateless room relay rules, and sliding-window rate limiting.
-// Zero I/O, zero disk persistence, zero payload logging. Shared by Worker and Node relays.
+// Pure Sans-I/O wire validation, stateless WebRTC handshake signal-room rules, and sliding-window rate limiting.
+// Zero I/O, zero disk persistence, zero payload logging. Shared by Worker and Node signal servers (NOT a data/TURN relay).
 
 export const MAX_FRAME_BYTES = 4096;
 export const ROOM_TTL_MS = 60_000;

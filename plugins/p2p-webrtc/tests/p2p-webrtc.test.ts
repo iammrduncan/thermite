@@ -18,14 +18,14 @@ import {
   loadRunnerPluginModule,
 } from "@thermite/runner";
 import { WebSocket, WebSocketServer } from "ws";
-import { startSignalRelayServer } from "../../../deploy/signal-relay/src/node-relay.ts";
+import { startSignalServer as startSignalRelayServer } from "../../../deploy/signal/src/node-server.ts";
 import {
   type CfDurableObjectState,
   type CfEnv,
   type CfWebSocket,
   createWorkerHandler,
   SignalRoomDO,
-} from "../../../deploy/signal-relay/src/worker.ts";
+} from "../../../deploy/signal/src/worker.ts";
 import { createTestBus } from "../../../packages/control/tests/helpers/bus-test.ts";
 import { createTestPgSql } from "../../../packages/control/tests/helpers/pg-test.ts";
 import {
@@ -155,7 +155,7 @@ async function startMockNatsWsServer() {
   };
 }
 
-// Live local WS harness backed by the real Cloudflare Worker + SignalRoomDO (`deploy/signal-relay/src/worker.ts`).
+// Live local WS harness backed by the real Cloudflare Worker + SignalRoomDO (`deploy/signal/src/worker.ts`).
 async function startCfWorkerRelayBridge() {
   const worker = createWorkerHandler();
   const rooms = new Map<string, { doInst: SignalRoomDO; socks: Set<CfWebSocket> }>();

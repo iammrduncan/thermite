@@ -1,4 +1,4 @@
-// Cloudflare Worker + Durable Object stateless WebRTC signaling relay (fxbot pattern).
+// Cloudflare Worker + Durable Object stateless WebRTC signal server (handshake only, NOT a data/TURN relay).
 // WebSocket Hibernation with strictly ephemeral RAM attachments: zero disk, KV, R2, D1,
 // or Durable Object storage writes, zero TURN, zero user data, zero payload logging.
 

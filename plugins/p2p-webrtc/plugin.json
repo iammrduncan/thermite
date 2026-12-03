@@ -15,7 +15,7 @@
       "settings": [
         {
           "name": "signalingUrl",
-          "description": "Stateless WebRTC signaling WebSocket URL (default hosted Cloudflare Worker relay or self-hosted override)",
+          "description": "Stateless WebRTC handshake signal server WebSocket URL (default hosted Cloudflare Worker or self-hosted override; never relays data or TURN)",
           "default": "wss://signal.usethermite.com"
         },
         {

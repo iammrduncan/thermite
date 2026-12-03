@@ -161,18 +161,18 @@ Thermite intentionally separates the **UI onboarding default** from the **runtim
 
 ### Zero user data through Thermite servers (and self-hosted signaling)
 
-By default, WebRTC pairing uses `wss://signal.usethermite.com`, an auditable stateless Cloudflare Worker + Durable Object signaling relay ([`deploy/signal-relay/README.md`](../deploy/signal-relay/README.md)):
+By default, WebRTC pairing uses `wss://signal.usethermite.com`, an auditable stateless Cloudflare Worker + Durable Object handshake signal server ([`deploy/signal/README.md`](../deploy/signal/README.md) — **not** a data or TURN relay):
 
 - **Handshakes only, zero data relay:** Enforces a hard `<= 4 KiB` UTF-8 frame cap, `60s` in-memory room TTL, `32`-message per-session cap, zero disk/KV/D1/R2 persistence, zero payload/IP logging, and **zero Thermite-hosted TURN**.
 - **Direct encrypted tunnel after ICE:** Signaling closes as soon as ICE connects. NATS JetStream (`JOBS`/`LIVE`/heartbeats) and authenticated Git-HTTP fetches (`127.0.0.1` loopback bridge) flow directly between Control and the runner with mutual Noise/Ed25519 authentication pinned to `controlPubKey`, DTLS fingerprint binding, runner Ed25519 NKeys, and short-lived `thm_git_*` bearer tokens.
-- **Self-host signaling:** Run your own Node 22 relay or deploy to your own Cloudflare account from [`deploy/signal-relay/`](../deploy/signal-relay/README.md), then set your URL in **Setup › P2P Runners** or pass `--signal-url wss://signal.example/signal`:
+- **Self-host signaling:** Run your own Node 22 signal server or deploy to your own Cloudflare account from [`deploy/signal/`](../deploy/signal/README.md), then set your URL in **Setup › P2P Runners** or pass `--signal-url wss://signal.example/signal`:
 
   ```sh
-  # Self-hosted Node 22 signaling relay (place TLS termination in front in production)
-  HOST=0.0.0.0 PORT=8787 node --experimental-strip-types deploy/signal-relay/src/node-relay.ts
+  # Self-hosted Node 22 signal server (handshake only, not a data relay; terminate TLS in front in production)
+  HOST=0.0.0.0 PORT=8787 node --experimental-strip-types deploy/signal/src/node-server.ts
 
   # Or deploy to your own Cloudflare Workers account
-  cd deploy/signal-relay && npx wrangler deploy
+  cd deploy/signal && npx wrangler deploy
   ```
 
 - **Strict symmetric NAT / UDP-blocked networks:** Thermite never falls back to a Thermite-hosted relay. Instead, it fails loudly with private fallback commands under your control — Direct WSS, Tailscale, WireGuard, or an optional strictly **user-owned** TURN server configured in **Setup › P2P Runners** or via `--turn turns:turn.example:5349`.
@@ -383,7 +383,7 @@ npm run runner
 
 ### Installing `v1` from a Git Checkout (Pre-Release VM Dogfooding)
 
-Before `v1.0.0` images and release tarballs are published to `ghcr.io`, install Control, remote runners, and the signaling relay directly from a `v1` checkout:
+Before `v1.0.0` images and release tarballs are published to `ghcr.io`, install Control, remote runners, and the signal server directly from a `v1` checkout:
 
 #### Control VM
 
@@ -410,21 +410,21 @@ docker compose -f deploy/compose.yaml run --rm --no-deps control \
 docker compose -f deploy/compose.yaml up -d --build
 ```
 
-#### Signaling relay (`deploy/signal-relay/`)
+#### Stateless signal server (`deploy/signal/` — not a data/TURN relay)
 
-Deploy the stateless signaling relay to your own Cloudflare Workers account (Free Tier Durable Object), or self-host it with Node 22:
+Deploy the stateless WebRTC handshake signal server to your own Cloudflare Workers account (Free Tier Durable Object), or self-host it with Node 22:
 
 ```sh
 # Option 1: Cloudflare Workers (attach your custom domain such as signal.example in Cloudflare)
-cd deploy/signal-relay
+cd deploy/signal
 npx wrangler deploy
 
-# Option 2: Self-hosted Node 22 relay (terminate TLS in front for wss://signal.example/signal)
+# Option 2: Self-hosted Node 22 signal server (terminate TLS in front for wss://signal.example/signal)
 HOST=0.0.0.0 PORT=8787 node --experimental-strip-types --disable-warning=ExperimentalWarning \
-  deploy/signal-relay/src/node-relay.ts
+  deploy/signal/src/node-server.ts
 ```
 
-Point Control at your relay URL in **Setup › P2P Runners**, or pass `--signal-url wss://signal.example/signal` when joining runners.
+Point Control at your signal server URL in **Setup › P2P Runners**, or pass `--signal-url wss://signal.example/signal` when joining runners.
 
 #### Remote Runner VM (Linux or macOS Apple Silicon)
 
@@ -437,7 +437,7 @@ npm ci
 THERMITE_SOURCE_DIR="$PWD" sh join.sh --pair thm_pair_v1_example
 ```
 
-Append `--signal-url wss://signal.example/signal` when using a self-hosted relay, `--name runner-vm` for a custom label, or `--wall host` when running without container isolation.
+Append `--signal-url wss://signal.example/signal` when using a self-hosted signal server, `--name runner-vm` for a custom label, or `--wall host` when running without container isolation.
 
 ### Useful dev scripts
 

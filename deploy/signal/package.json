@@ -1,0 +1,25 @@
+{
+  "name": "@thermite/signal",
+  "version": "1.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Stateless WebRTC handshake signal server for Thermite P2P runners and web pairing — NOT a data or TURN relay (Cloudflare Worker + self-hostable Node 22 server).",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    "./protocol": "./src/protocol.ts",
+    "./node-server": "./src/node-server.ts",
+    "./worker": "./src/worker.ts"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types --disable-warning=ExperimentalWarning src/node-server.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/signal.test.ts",
+    "deploy:cf": "wrangler deploy"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createConnection } from "node:net";
 import { describe, it } from "node:test";
 import { WebSocket } from "ws";
-import { startSignalRelayServer } from "../src/node-relay.ts";
+import { startSignalRelayServer } from "../src/node-server.ts";
 import {
   HEALTH_BODY,
   isValidPeerId,
@@ -553,7 +553,7 @@ describe("protocol (pure Sans-I/O)", () => {
   });
 });
 
-describe("node-relay (live WebSocket server)", () => {
+describe("node-server (live WebSocket signal server)", () => {
   it("serves GET /health, handles /signal and /v1/signal handshakes, and logs zero payloads", async () => {
     let nowMs = 2_000_000_000_000;
     const relay = await startSignalRelayServer({ host: "127.0.0.1", port: 0, now: () => nowMs });
