@@ -81,10 +81,15 @@ function resolveInside(rootDir: string, relPath: string, label: string): string 
   return full;
 }
 
+const UNEXPANDED_COMPOSE_DEFAULT_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}$/;
+
 export function parseEnablePluginsEnv(raw?: string): string[] {
   if (!raw) return [];
+  const trimmed = raw.trim();
+  // podman-compose 1.3.0 passes unexpanded "${VAR:-default}" literally when VAR is absent from .env.
+  const unwrapped = UNEXPANDED_COMPOSE_DEFAULT_RE.exec(trimmed)?.[1] ?? trimmed;
   const seen = new Set<string>();
-  for (const part of raw.split(",")) {
+  for (const part of unwrapped.split(",")) {
     const slug = part.trim();
     if (PLUGIN_SLUG_STRICT_RE.test(slug)) seen.add(slug);
   }

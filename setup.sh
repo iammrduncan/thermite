@@ -936,6 +936,26 @@ write_stack_env_file() {
     app_tarball_url="$(read_env_file_value "$env_file" "THERMITE_APP_TARBALL_URL")"
   fi
 
+  local enable_plugins=""
+  if [[ -n "${THERMITE_ENABLE_PLUGINS+x}" ]]; then
+    enable_plugins="${THERMITE_ENABLE_PLUGINS}"
+  elif [[ -f "$env_file" ]]; then
+    enable_plugins="$(read_env_file_value "$env_file" "THERMITE_ENABLE_PLUGINS")"
+  fi
+  if [[ -z "$enable_plugins" && -z "${THERMITE_ENABLE_PLUGINS+x}" ]]; then
+    enable_plugins="p2p-webrtc,net-wireguard"
+  fi
+
+  local no_auth_loopback=""
+  if [[ -n "${THERMITE_NO_AUTH_LOOPBACK+x}" ]]; then
+    no_auth_loopback="${THERMITE_NO_AUTH_LOOPBACK}"
+  elif [[ -f "$env_file" ]]; then
+    no_auth_loopback="$(read_env_file_value "$env_file" "THERMITE_NO_AUTH_LOOPBACK")"
+  fi
+  if [[ -z "$no_auth_loopback" ]]; then
+    no_auth_loopback="0"
+  fi
+
   local env_tmp
   env_tmp="$(umask 077 && mktemp "${env_dir}/.env.XXXXXX")"
   if ! {
@@ -948,6 +968,8 @@ write_stack_env_file() {
     printf 'THERMITE_PUBLIC_URL=%s\n' "$public_url"
     printf 'THERMITE_INSTALL_URL=%s\n' "$install_url"
     printf 'THERMITE_APP_TARBALL_URL=%s\n' "$app_tarball_url"
+    printf 'THERMITE_ENABLE_PLUGINS=%s\n' "$enable_plugins"
+    printf 'THERMITE_NO_AUTH_LOOPBACK=%s\n' "$no_auth_loopback"
     if [[ -n "$control_bind" ]]; then
       printf 'THERMITE_CONTROL_BIND=%s\n' "$control_bind"
     fi
@@ -964,6 +986,8 @@ write_stack_env_file() {
           managed["THERMITE_CONTROL_BIND"] = 1
           managed["THERMITE_INSTALL_URL"] = 1
           managed["THERMITE_APP_TARBALL_URL"] = 1
+          managed["THERMITE_ENABLE_PLUGINS"] = 1
+          managed["THERMITE_NO_AUTH_LOOPBACK"] = 1
         }
         { sub(/\r$/, "") }
         /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }

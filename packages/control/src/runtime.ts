@@ -1939,9 +1939,22 @@ export async function bootControlRuntime(
       bootRow && typeof bootRow.value === "string"
         ? (JSON.parse(bootRow.value) as Record<string, unknown>)
         : ((bootRow?.value ?? null) as Record<string, unknown> | null);
-    if (!bootVal?.seeded) {
+    const recordedSlugs = Array.isArray(bootVal?.slugs)
+      ? bootVal.slugs.filter((s): s is string => typeof s === "string")
+      : null;
+    const [existingCountRow] = await sql<{ n: string | number }>`
+      SELECT COUNT(*) AS n FROM thermite_plugins
+    `;
+    const existingPluginCount = Number(existingCountRow?.n ?? 0);
+    // Recover once if an earlier podman-compose boot marked seeded=true with 0 plugins seeded.
+    const needsBootstrap =
+      !bootVal?.seeded ||
+      (recordedSlugs === null && existingPluginCount === 0 && enablePlugins.length > 0);
+    if (needsBootstrap) {
+      const seededSlugs = new Set<string>(recordedSlugs ?? []);
       if (pluginsDir) {
         for (const slug of enablePlugins) {
+          if (seededSlugs.has(slug)) continue;
           let manifest = null;
           try {
             manifest = await readLocalPluginManifest(pluginsDir, slug);
@@ -1958,11 +1971,12 @@ export async function bootControlRuntime(
             VALUES (${manifest.name}, ${manifest.version}, ${manifest.description}, ${slug}, '{}'::jsonb, TRUE)
             ON CONFLICT (name) DO NOTHING
           `;
+          seededSlugs.add(slug);
         }
       }
       await sql`
         INSERT INTO thermite_settings (section, value, updated_at)
-        VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true })}::jsonb, NOW())
+        VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: [...seededSlugs] })}::jsonb, NOW())
         ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
       `;
     }

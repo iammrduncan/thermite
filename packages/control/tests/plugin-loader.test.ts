@@ -39,6 +39,10 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
     );
     assert.deepEqual(parseEnablePluginsEnv(undefined), []);
     assert.deepEqual(parseEnablePluginsEnv(""), []);
+    assert.deepEqual(
+      parseEnablePluginsEnv(`${"$"}{THERMITE_ENABLE_PLUGINS:-p2p-webrtc,net-wireguard}`),
+      ["p2p-webrtc", "net-wireguard"],
+    );
 
     assert.equal(derivePluginSlugFromSource("p2p-webrtc"), "p2p-webrtc");
     assert.equal(derivePluginSlugFromSource("@thermite/plugin-p2p-webrtc"), "p2p-webrtc");
@@ -436,6 +440,31 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
       } finally {
         await rt2.close();
         await bus2.close();
+      }
+
+      // 8. Legacy broken podman-compose state (seeded=true without slugs + 0 rows) self-heals on boot!
+      await sql`DELETE FROM thermite_plugins`;
+      await sql`
+        UPDATE thermite_settings SET value = '{"seeded":true}'::jsonb
+        WHERE section = 'plugins_bootstrap'
+      `;
+      const bus3 = createTestBus();
+      const rt3 = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus: bus3,
+        port: 0,
+        noAuthLoopback: true,
+        connectRetries: 1,
+        retryDelayMs: 10,
+        enablePlugins: ["p2p-webrtc"],
+      });
+      try {
+        assert.ok(rt3.pluginHost.getPlugin("p2p-webrtc"), "broken podman bootstrap must self-heal");
+        assert.ok(rt3.server.door.getAction("p2p.create_pair_token"));
+      } finally {
+        await rt3.close();
+        await bus3.close();
       }
     } finally {
       await bus1.close();
