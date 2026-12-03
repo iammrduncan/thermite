@@ -524,6 +524,56 @@ describe("protocol (pure Sans-I/O)", () => {
     assert.equal(engine.stats().activeConnections, 0);
   });
 
+  it("refreshes control room TTL on control ping->pong and rejects peer pings", () => {
+    const engine = new SignalRelayEngine();
+    const t0 = 2_000_000;
+    engine.handleRawMessage(
+      "ctrl-1",
+      JSON.stringify({
+        type: "register",
+        roomId: ROOM_HEX,
+        role: "control",
+        peerId: "control-main",
+      }),
+      t0,
+    );
+    const pongFx = engine.handleRawMessage(
+      "ctrl-1",
+      JSON.stringify({ type: "ping", roomId: ROOM_HEX }),
+      t0 + 45_000,
+    );
+    assert.equal(pongFx.length, 1);
+    assert.equal(pongFx[0]?.kind, "send");
+    assert.deepEqual(JSON.parse((pongFx[0] as { payload: string }).payload), {
+      type: "pong",
+      roomId: ROOM_HEX,
+    });
+    // Still alive at t0 + 90_000 (45s after ping, past original 60s register time).
+    assert.equal(engine.sweepExpired(t0 + 90_000).length, 0);
+    assert.equal(engine.stats().activeConnections, 1);
+
+    // Peer ping is rejected with ping_control_only.
+    engine.handleRawMessage(
+      "peer-1",
+      JSON.stringify({ type: "register", roomId: ROOM_HEX, role: "peer", peerId: "peer-1" }),
+      t0 + 91_000,
+    );
+    const peerPingFx = engine.handleRawMessage(
+      "peer-1",
+      JSON.stringify({ type: "ping", roomId: ROOM_HEX }),
+      t0 + 91_500,
+    );
+    assert.ok(
+      peerPingFx.some(
+        (e) => e.kind === "send" && JSON.parse(e.payload).code === "ping_control_only",
+      ),
+    );
+    // Once control stops pinging for 60s, it still sweeps out of RAM.
+    const swept = engine.sweepExpired(t0 + 91_500 + ROOM_TTL_MS);
+    assert.ok(swept.some((e) => e.kind === "close" && e.connId === "ctrl-1"));
+    assert.equal(engine.stats().activeRooms, 0);
+  });
+
   it("enforces sliding-window per-IP rate limits and prunes stale buckets", () => {
     const lim = new SlidingWindowRateLimiter({
       windowMs: 60_000,

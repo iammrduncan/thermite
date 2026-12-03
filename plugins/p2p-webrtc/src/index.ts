@@ -219,13 +219,13 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
       opts?.signalingUrl ?? (t.settings.signalingUrl?.trim() || K.DEFAULT_SIGNALING_URL);
     const defTurn = opts?.turnUrl ?? (t.settings.turnUrl?.trim() || undefined);
     const bindAddress = opts?.bindAddress ?? (t.settings.bindAddress?.trim() || undefined);
+    const parsedStuns = t.settings.stunServers
+      ?.split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
     const stuns =
       opts?.iceServers ??
-      t.settings.stunServers
-        ?.split(",")
-        .map((x) => x.trim())
-        .filter(Boolean) ??
-      K.DEFAULT_STUN_SERVERS;
+      (parsedStuns && parsedStuns.length > 0 ? parsedStuns : K.DEFAULT_STUN_SERVERS);
 
     const cfgRows = await qSql<{ value_json: unknown }>(
       t.sql,
@@ -267,8 +267,13 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
     const pendingBySignalFrom = new Map<S, S>();
     let sigWs: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
     let reconnectAttempt = 0;
     let [sigReady, sigWanted, unloaded] = [false, false, false];
+    const stopPing = () => {
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = null;
+    };
     const sendSig = (m: Record<S, unknown>) =>
       sigWs?.readyState === WebSocket.OPEN && sigWs.send(JSON.stringify(m));
     const seal = (v: unknown) => K.sealSignalBox(identity.publicKey, v);
@@ -307,6 +312,7 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
 
       const offerId = `${from}:${randomBytes(6).toString("hex")}`;
       let verifiedDbPeerId: S | null = null;
+      let sentHostCands = 0;
       const session = W.createWebRtcPeerSession({
         role: "answerer",
         peerName: `ctrl-${offerId}`,
@@ -366,14 +372,19 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
               to: from,
               payload: seal({ sdp: aSdp }),
             }),
-          onLocalCandidate: (candidate, mid) =>
+          onLocalCandidate: (candidate, mid) => {
+            if (/\btyp\s+host\b/i.test(candidate)) {
+              if (sentHostCands >= 10) return;
+              sentHostCands += 1;
+            }
             sendSig({
               type: "ice",
               roomId,
               from: controlId,
               to: from,
               payload: seal({ candidate, mid }),
-            }),
+            });
+          },
         },
         onClose: () => {
           void dropPending(offerId, false);
@@ -413,11 +424,19 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
           });
           active.set(dbPeerId, { peerId: dbPeerId, peerPubKey: v.peerPubKey, session, bridge });
         },
-        () => void dropPending(offerId, false),
+        (err) => {
+          console.warn(
+            `[p2p-webrtc] incoming peer handshake failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          void dropPending(offerId, false);
+        },
       );
       try {
         session.setRemoteDescription(sdp, "offer");
-      } catch {
+      } catch (err) {
+        console.warn(
+          `[p2p-webrtc] failed to apply remote offer: ${err instanceof Error ? err.message : String(err)}`,
+        );
         void dropPending(offerId, true);
       }
     };
@@ -442,10 +461,19 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
       ws.on("message", (raw) => {
         if (unloaded || sigWs !== ws) return;
         try {
-          const m = JSON.parse(String(raw)) as { type?: S; from?: S; payload?: S };
+          const m = JSON.parse(String(raw)) as { type?: S; from?: S; payload?: S; code?: S };
           if (m.type === "registered") {
             sigReady = true;
             reconnectAttempt = 0;
+            stopPing();
+            pingTimer = setInterval(() => {
+              if (!unloaded && sigWs === ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "ping", roomId }));
+              }
+            }, 25_000);
+            pingTimer.unref();
+          } else if (m.type === "pong") {
+            // Keepalive acknowledged by signal server.
           } else if (m.type === "offer" && m.from && m.payload) onOffer(m.from, m.payload);
           else if (m.type === "ice" && m.from && m.payload) {
             const offerId = pendingBySignalFrom.get(m.from);
@@ -456,14 +484,22 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
               m.payload,
             );
             p.session.addRemoteCandidate(candidate, mid);
+          } else if (m.type === "error" && m.code) {
+            console.warn(`[p2p-webrtc] signal server error: ${m.code}`);
           }
         } catch {}
       });
-      ws.on("close", () => {
+      ws.on("close", (code, reasonBuf) => {
+        stopPing();
         if (sigWs === ws) [sigWs, sigReady] = [null, false];
+        const reason = reasonBuf.toString("utf8");
         if (!unloaded && sigWanted && !timer) {
+          if (code === 1000 && reason === "Room TTL expired") reconnectAttempt = 0;
           // M4: exponential backoff (1s -> 2s -> 4s ... -> 30s) with ±20% jitter.
-          const baseDelay = Math.min(30_000, 1_000 * 2 ** Math.min(reconnectAttempt, 5));
+          const baseDelay =
+            code === 1000 && reason === "Room TTL expired"
+              ? 250
+              : Math.min(30_000, 1_000 * 2 ** Math.min(reconnectAttempt, 5));
           reconnectAttempt += 1;
           const jitter = baseDelay * (0.8 + Math.random() * 0.4);
           timer = setTimeout(() => {
@@ -691,6 +727,7 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
           net = { endpoints, signalingUrl, ...(turnUrl ? { turnUrl } : {}) };
           await qSql(t.sql, Q_CFG_UPSERT, ["network", JSON.stringify(net)]);
           if (changed && sigWs) {
+            stopPing();
             sigWs.removeAllListeners();
             sigWs.terminate();
             [sigWs, sigReady, reconnectAttempt] = [null, false, 0];
@@ -704,6 +741,7 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
     t.provide({ controlId, controlPubKey: identity.publicKey, roomId, ensureSignaling: ensureSig });
     return async () => {
       [unloaded, sigWanted] = [true, false];
+      stopPing();
       if (timer) clearTimeout(timer);
       timer = null;
       if (sigWs) {

@@ -19,6 +19,13 @@ const MAX_PENDING_HTTP = 32;
 const MAX_RESP_BYTES = 128 * 1024 * 1024;
 const DIRECT_SCH = new Set(["http:", "https:", "ws:", "wss:"]);
 
+class SignalHandshakeError extends Error {
+  constructor(message: S) {
+    super(message);
+    this.name = "SignalHandshakeError";
+  }
+}
+
 export type JoinViaMode = "auto" | "direct" | "tailscale" | "wireguard" | "webrtc";
 export type LoopbackHttpProxy = R<{
   url: S;
@@ -179,6 +186,7 @@ export async function negotiateTransportWaterfall(
   try {
     return { kind: "webrtc", transportLabel: "WebRTC P2P", session: await opts.connectWebRtc() };
   } catch (e) {
+    if (e instanceof SignalHandshakeError) throw e;
     throw new Error(formatSymmetricNatDiagnostic(e instanceof Error ? e.message : String(e)));
   }
 }
@@ -190,14 +198,14 @@ export async function connectWebRtcOverSignal(
   const peerId = opts.peerId ?? `p_${randomBytes(8).toString("hex")}`;
   // C1: include roomId in signaling URL path/query so CF Worker SignalRoomDO routes cleanly.
   const wsUrl = W.normalizeSignalUrl(opts.signalUrl, roomId);
-  const timeoutMs = opts.iceTimeoutMs ?? 10_000;
+  const timeoutMs = opts.iceTimeoutMs ?? 15_000;
   let sigClosed = false;
   const ws = await new Promise<WebSocket>((ok, rej) => {
     const s = new WebSocket(wsUrl);
     const t = setTimeout(
       () => {
         s.terminate();
-        rej(new Error(`Signaling timeout (${wsUrl}).`));
+        rej(new SignalHandshakeError(`Signaling timeout (${wsUrl}).`));
       },
       Math.min(timeoutMs, 5_000),
     );
@@ -208,7 +216,11 @@ export async function connectWebRtcOverSignal(
     });
     s.once("error", (e) => {
       clearTimeout(t);
-      rej(e);
+      rej(
+        new SignalHandshakeError(
+          `Signaling connection failed (${wsUrl}): ${e instanceof Error ? e.message : String(e)}`,
+        ),
+      );
     });
   });
   const sendSig = (m: Record<S, unknown>) => {
@@ -233,9 +245,23 @@ export async function connectWebRtcOverSignal(
     });
   };
   let session: W.WebRtcPeerSession | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRetry = () => {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+  };
+  let answerReceived = false;
+  let [localIce, localSrflx, remoteIce, remoteSrflx, localHostSent] = [0, 0, 0, 0, 0];
+  let lastOfferSdp: S | null = null;
+  const bufferedLocalIce: Array<{ candidate: S; mid: S }> = [];
+  let offlineRetries = 0;
+
   try {
     await new Promise<void>((ok, rej) => {
-      const t = setTimeout(() => rej(new Error("Signaling register timed out.")), 3_000);
+      const t = setTimeout(
+        () => rej(new SignalHandshakeError("Signaling register timed out.")),
+        3_000,
+      );
       t.unref();
       const onM = (raw: WebSocket.RawData) => {
         const m = JSON.parse(String(raw)) as { type?: S; code?: S };
@@ -243,16 +269,78 @@ export async function connectWebRtcOverSignal(
         clearTimeout(t);
         ws.off("message", onM);
         if (m.type === "registered") ok();
-        else rej(new Error(`Signaling error: ${m.code ?? "unknown"}`));
+        else rej(new SignalHandshakeError(`Signaling error: ${m.code ?? "unknown"}`));
       };
       ws.on("message", onM);
       ws.once("close", () => {
         clearTimeout(t);
-        rej(new Error("Signaling closed before registration."));
+        rej(new SignalHandshakeError("Signaling closed before registration."));
       });
       sendSig({ type: "register", roomId, role: "peer", peerId });
     });
     const seal = (v: unknown) => K.sealSignalBox(opts.controlPubKey, v);
+    ws.on("message", (raw) => {
+      if (sigClosed || !session) return;
+      try {
+        const m = JSON.parse(String(raw)) as { type?: S; payload?: S; code?: S };
+        if (m.type === "answer" && m.payload) {
+          clearRetry();
+          answerReceived = true;
+          const { sdp } = K.openSignalBox<{ sdp: S }>(opts.controlPubKey, m.payload);
+          session.setRemoteDescription(sdp, "answer");
+        } else if (m.type === "ice" && m.payload) {
+          const { candidate, mid } = K.openSignalBox<{ candidate: S; mid: S }>(
+            opts.controlPubKey,
+            m.payload,
+          );
+          remoteIce += 1;
+          if (/\btyp\s+srflx\b/i.test(candidate)) remoteSrflx += 1;
+          session.addRemoteCandidate(candidate, mid);
+        } else if (m.type === "error" && m.code === "control_offline") {
+          if (offlineRetries === 0 && lastOfferSdp && !retryTimer) {
+            offlineRetries = 1;
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              if (sigClosed || answerReceived || !lastOfferSdp) return;
+              sendSig({
+                type: "offer",
+                roomId,
+                from: peerId,
+                to: "control",
+                payload: seal({ sdp: lastOfferSdp }),
+              });
+              for (const c of bufferedLocalIce) {
+                sendSig({
+                  type: "ice",
+                  roomId,
+                  from: peerId,
+                  to: "control",
+                  payload: seal(c),
+                });
+              }
+            }, 2_000);
+            retryTimer.unref();
+          } else if (offlineRetries > 0 && !retryTimer) {
+            session.abort(
+              new SignalHandshakeError(
+                "Control is not connected to the signal server (control_offline). Verify Control is running and connected in Setup › P2P Runners.",
+              ),
+            );
+          }
+        } else if (m.type === "error" && m.code) {
+          session.abort(new SignalHandshakeError(`Signal server rejected handshake (${m.code}).`));
+        }
+      } catch {}
+    });
+    ws.on("close", (code, reasonBuf) => {
+      if (sigClosed || answerReceived || !session) return;
+      const reason = reasonBuf.toString("utf8");
+      session.abort(
+        new SignalHandshakeError(
+          `Signal server closed before Control answered (${code}${reason ? `: ${reason}` : ""}).`,
+        ),
+      );
+    });
     session = W.createWebRtcPeerSession({
       role: "offerer",
       peerName: `runner-${peerId}`,
@@ -265,44 +353,43 @@ export async function connectWebRtcOverSignal(
       bindAddress: opts.bindAddress,
       iceTimeoutMs: timeoutMs,
       signals: {
-        onLocalDescription: (sdp, type) =>
-          type === "offer" &&
-          sendSig({ type: "offer", roomId, from: peerId, to: "control", payload: seal({ sdp }) }),
-        onLocalCandidate: (candidate, mid) =>
-          sendSig({
-            type: "ice",
-            roomId,
-            from: peerId,
-            to: "control",
-            payload: seal({ candidate, mid }),
-          }),
+        onLocalDescription: (sdp, type) => {
+          if (type !== "offer") return;
+          lastOfferSdp = sdp;
+          sendSig({ type: "offer", roomId, from: peerId, to: "control", payload: seal({ sdp }) });
+        },
+        onLocalCandidate: (candidate, mid) => {
+          if (/\btyp\s+host\b/i.test(candidate)) {
+            if (localHostSent >= 10) return;
+            localHostSent += 1;
+          }
+          localIce += 1;
+          if (/\btyp\s+srflx\b/i.test(candidate)) localSrflx += 1;
+          bufferedLocalIce.push({ candidate, mid });
+          if (!retryTimer) {
+            sendSig({
+              type: "ice",
+              roomId,
+              from: peerId,
+              to: "control",
+              payload: seal({ candidate, mid }),
+            });
+          }
+        },
       },
     });
-    ws.on("message", (raw) => {
-      if (sigClosed || !session) return;
-      try {
-        const m = JSON.parse(String(raw)) as { type?: S; payload?: S; code?: S };
-        if (m.type === "answer" && m.payload) {
-          const { sdp } = K.openSignalBox<{ sdp: S }>(opts.controlPubKey, m.payload);
-          session.setRemoteDescription(sdp, "answer");
-        } else if (m.type === "ice" && m.payload) {
-          const { candidate, mid } = K.openSignalBox<{ candidate: S; mid: S }>(
-            opts.controlPubKey,
-            m.payload,
-          );
-          session.addRemoteCandidate(candidate, mid);
-        } else if (m.type === "error" && m.code === "control_offline") {
-          void session.close(false);
-        }
-      } catch {}
-    });
     await session.ready;
+    clearRetry();
     await closeSignal("connected");
     return session;
   } catch (e) {
+    clearRetry();
     await closeSignal("failed");
     await session?.close(true);
-    throw e;
+    if (e instanceof SignalHandshakeError) throw e;
+    const base = e instanceof Error ? e.message : String(e);
+    const stats = `answer=${answerReceived ? "yes" : "no"}, localIce=${localIce}[${localSrflx} srflx], remoteIce=${remoteIce}[${remoteSrflx} srflx]`;
+    throw new Error(`${base} [${stats}]`);
   }
 }
 
@@ -588,7 +675,7 @@ export const createRunnerTransport: RunnerTransportFactory = async (opts) => {
     str("peerKeyPath"),
     str("pairToken"),
   ];
-  const iceTimeoutMs = typeof c.iceTimeoutMs === "number" ? c.iceTimeoutMs : 10_000;
+  const iceTimeoutMs = typeof c.iceTimeoutMs === "number" ? c.iceTimeoutMs : 15_000;
   const identity = pPath ? await peerIdentity(pPath) : K.generateEd25519Identity();
   const payload: K.PairTokenPayloadV1 = {
     v: 1,

@@ -55,6 +55,7 @@ export type AnswerMessage = Readonly<{ type: "answer" } & SdpFields>;
 export type IceMessage = Readonly<
   PeerMeta & { type: "ice"; candidate?: IceCandidateValue; payload?: string }
 >;
+export type PingMessage = Readonly<{ type: "ping"; roomId: string }>;
 export type CloseMessage = Readonly<{
   type: "close";
   roomId: string;
@@ -64,6 +65,7 @@ export type CloseMessage = Readonly<{
 }>;
 export type SignalMessage =
   | RegisterMessage
+  | PingMessage
   | OfferMessage
   | AnswerMessage
   | IceMessage
@@ -206,6 +208,10 @@ export function parseSignalFrame(
         ...(sig ? { sig } : {}),
       },
     };
+  }
+
+  if (type === "ping") {
+    return { ok: true, bytes, message: { type: "ping", roomId } };
   }
 
   if (!isValidPeerId(parsed.from)) return bad("invalid_from", "Invalid from");
@@ -428,9 +434,10 @@ export class SignalRelayEngine {
     if (boundRoomId !== undefined && parsed.message.roomId !== boundRoomId) {
       return this.fail(fx, connId, "room_mismatch", "Room mismatch");
     }
-    return parsed.message.type === "register"
-      ? this.onRegister(connId, parsed.message, now, fx)
-      : this.onSignal(connId, parsed.message, parsed.bytes, now, fx);
+    if (parsed.message.type === "register")
+      return this.onRegister(connId, parsed.message, now, fx);
+    if (parsed.message.type === "ping") return this.onPing(connId, parsed.message, now, fx);
+    return this.onSignal(connId, parsed.message, parsed.bytes, now, fx);
   }
 
   handleDisconnect(connId: string): void {
@@ -583,6 +590,22 @@ export class SignalRelayEngine {
         }),
       ),
     );
+    return fx;
+  }
+
+  private onPing(connId: string, msg: PingMessage, now: number, fx: RelayEffect[]): RelayEffect[] {
+    const sender = this.conns.get(connId);
+    if (!sender) return this.fail(fx, connId, "not_registered", "Must register first");
+    if (sender.role !== "control") {
+      return this.fail(fx, connId, "ping_control_only", "Only control may send keepalive pings");
+    }
+    const room = this.rooms.get(sender.roomId);
+    if (!room || !room.control || room.control.connId !== connId || msg.roomId !== sender.roomId) {
+      return this.fail(fx, connId, "control_replaced", "Control replaced", WS_CLOSE_NORMAL, false);
+    }
+    room.lastActivityAt = now;
+    room.control.lastSeenAt = now;
+    fx.push(sendFx(connId, JSON.stringify({ type: "pong", roomId: msg.roomId })));
     return fx;
   }
 

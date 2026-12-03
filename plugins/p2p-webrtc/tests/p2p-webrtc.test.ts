@@ -526,6 +526,7 @@ describe("plugins/p2p-webrtc — pure Sans-I/O & security invariants", () => {
           closeCb = fn;
         },
         onBufferedAmountLow() {},
+        abort() {},
         close: async () => {
           open = false;
         },
@@ -1319,6 +1320,45 @@ describe("plugins/p2p-webrtc — Door authz, C1/C2/C3/H2/H3/H4/H6/H7 & LIVE node
       await relay.close();
       await sql.end();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("surfaces control_offline directly instead of misreporting symmetric NAT", async () => {
+    const relay = await startSignalRelayServer({ host: "127.0.0.1", port: 0 });
+    try {
+      const ctrlId = generateEd25519Identity();
+      const peerId = generateEd25519Identity();
+      await assert.rejects(
+        negotiateTransportWaterfall({
+          payload: {
+            v: 1,
+            controlId: "ctrl_offline_test",
+            controlPubKey: ctrlId.publicKey,
+            directUrls: [],
+            signalUrl: relay.url,
+            enrollToken: "thm_join_test_offline",
+            expiresAt: Math.floor(Date.now() / 1000) + 600,
+          },
+          via: "webrtc",
+          connectWebRtc: () =>
+            connectWebRtcOverSignal({
+              signalUrl: relay.url,
+              controlPubKey: ctrlId.publicKey,
+              identity: peerId,
+              peerId: "runner_offline_test",
+              bindAddress: "127.0.0.1",
+              iceTimeoutMs: 5_000,
+            }),
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /control_offline/i);
+          assert.doesNotMatch(err.message, /symmetric NAT/i);
+          return true;
+        },
+      );
+    } finally {
+      await relay.close();
     }
   });
 });

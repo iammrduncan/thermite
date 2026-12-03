@@ -60,6 +60,7 @@ export type WebRtcPeerSession = R<{
   onMessage(ch: P2pChannelName, fn: (data: Buffer) => void): void;
   onChannelClose(ch: P2pChannelName, fn: () => void): void;
   onBufferedAmountLow(ch: P2pChannelName, fn: () => void): void;
+  abort(err: Error): void;
   close(cleanupWhenIdle?: boolean): Promise<void>;
 }>;
 
@@ -168,6 +169,13 @@ export function normalizeSignalUrl(raw: S, roomId?: S): S {
 const toBuf = (m: S | Buffer | ArrayBuffer) =>
   Buffer.isBuffer(m) ? m : typeof m === "string" ? Buffer.from(m, "utf8") : Buffer.from(m);
 const toErr = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
+const NON_ROUTABLE_HOST_CAND_RE =
+  /\s(?:127\.\d+\.\d+\.\d+|169\.254\.\d+\.\d+|::1|fe80:[0-9a-f:]+)\s+\d+\s+typ\s+host\b/i;
+
+function shouldSendCandidate(candidate: S, bindAddress?: S): boolean {
+  if (bindAddress) return true;
+  return !NON_ROUTABLE_HOST_CAND_RE.test(candidate);
+}
 
 export function createWebRtcPeerSession(opts: PeerSessionOptions): WebRtcPeerSession {
   ensureInit();
@@ -198,6 +206,7 @@ export function createWebRtcPeerSession(opts: PeerSessionOptions): WebRtcPeerSes
   let initSt: K.NoiseInitState | null = null;
   let pendingHello: K.NoiseHelloInit | null = null;
   let info: PeerVerifyInfo | null = null;
+  let [iceState, peerState, gatheringState] = ["new", "new", "new"];
 
   let resReady!: (v: PeerVerifyInfo) => void;
   let rejReady!: (e: Error) => void;
@@ -205,8 +214,16 @@ export function createWebRtcPeerSession(opts: PeerSessionOptions): WebRtcPeerSes
     [resReady, rejReady] = [res, rej];
   });
   ready.catch(() => {});
-  const timeout = opts.iceTimeoutMs ?? 10_000;
-  const timer = setTimeout(() => fail(new Error(`WebRTC ICE timed out (${timeout}ms).`)), timeout);
+  const timeout = opts.iceTimeoutMs ?? 15_000;
+  const timer = setTimeout(
+    () =>
+      fail(
+        new Error(
+          `WebRTC ICE timed out (${timeout}ms; ice=${iceState}, peer=${peerState}, gather=${gatheringState}).`,
+        ),
+      ),
+    timeout,
+  );
   timer.unref();
 
   const wake = (ch: P2pChannelName) => {
@@ -403,12 +420,21 @@ export function createWebRtcPeerSession(opts: PeerSessionOptions): WebRtcPeerSes
       opts.signals.onLocalDescription(sdp, t);
     });
     pc.onLocalCandidate((c, mid) => {
-      if (!closed && c) opts.signals.onLocalCandidate(c, mid);
+      if (!closed && c && shouldSendCandidate(c, opts.bindAddress))
+        opts.signals.onLocalCandidate(c, mid);
     });
-    pc.onIceStateChange((st) => st === "failed" && !info && fail(new Error("ICE failed.")));
-    pc.onStateChange(
-      (st) => (st === "failed" || st === "closed") && !info && fail(new Error(`Peer ${st}.`)),
-    );
+    pc.onGatheringStateChange((st) => {
+      gatheringState = st;
+    });
+    pc.onIceStateChange((st) => {
+      iceState = st;
+      if (st === "failed" && !info) fail(new Error(`ICE failed (peer=${peerState}).`));
+    });
+    pc.onStateChange((st) => {
+      peerState = st;
+      if ((st === "failed" || st === "closed") && !info)
+        fail(new Error(`Peer ${st} (ice=${iceState}).`));
+    });
 
     if (opts.role === "offerer") {
       for (const ch of P2P_CHANNELS) attach(ch, pc.createDataChannel(ch, { unordered: false }));
@@ -508,6 +534,7 @@ export function createWebRtcPeerSession(opts: PeerSessionOptions): WebRtcPeerSes
     },
     onChannelClose: (ch, fn) => void onEnd.set(ch, fn),
     onBufferedAmountLow: (ch, fn) => void onLow.set(ch, [...(onLow.get(ch) ?? []), fn]),
+    abort: (err) => fail(err),
     close: closeSession,
   };
 }
