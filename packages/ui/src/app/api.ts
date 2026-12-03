@@ -9,6 +9,7 @@ export type {
   AdvisorModelsConfigPatch,
   AdvisorRole,
   AttemptModelProvenance,
+  BootstrapGoalSpec,
   BootstrapProposal,
   BootstrapStatus,
   ComputeMachineRef,

@@ -1438,6 +1438,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           'Hill-climb campaign must define "run" before confirming bootstrap.',
         );
       }
+      if (p.manifest.mode === "goal" && !p.manifest.goals?.length) {
+        return fail("VALIDATION_ERROR", "Confirmed goal campaign must define at least one goal.");
+      }
       const confirmedManifest = p.manifest;
       let nextPatch: M.RunConfigPatch | undefined;
       if (patch) {

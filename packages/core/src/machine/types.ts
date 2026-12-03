@@ -161,6 +161,14 @@ export type RunModelConfigPatch = R<
 type Prov1 = { providerId?: string; providerKind?: string; providerName?: string };
 type Prov2 = { modelId: string; effort?: string; harness?: string };
 export type AttemptModelProvenance = R<Prov1 & Prov2>;
+export type BootstrapGoalSpec = R<{
+  id: string;
+  run: string;
+  metric?: string;
+  op?: GuardOp;
+  value?: number;
+  review?: boolean;
+}>;
 type BProp1 = {
   yaml: string;
   summary: string;
@@ -173,6 +181,7 @@ type BProp2 = {
   check?: string;
   metric?: string;
   direction?: MetricDirection;
+  goals?: readonly BootstrapGoalSpec[];
   secondaryMetrics?: readonly MetricSpec[];
   tertiaryMetrics?: readonly MetricSpec[];
   guards?: readonly GuardMetric[];

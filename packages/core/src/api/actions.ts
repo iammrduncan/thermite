@@ -158,6 +158,14 @@ const GuardMetricS = o({
   value: z.number().finite(),
   label: opt,
 });
+const BootstrapGoalSpecS = o({
+  id,
+  run: id,
+  metric: opt,
+  op: GuardOpS.optional(),
+  value: z.number().finite().optional(),
+  review: ob,
+});
 const BootstrapStatusS = e(["running", "proposed", "confirmed", "failed"]);
 const BootstrapProposalS = o({
   yaml: s,
@@ -169,6 +177,7 @@ const BootstrapProposalS = o({
   check: opt,
   metric: opt,
   direction: MetricDir.optional(),
+  goals: arr(BootstrapGoalSpecS).readonly().optional(),
   secondaryMetrics: arr(MetricSpecS).readonly().optional(),
   tertiaryMetrics: arr(MetricSpecS).readonly().optional(),
   guards: arr(GuardMetricS).readonly().optional(),

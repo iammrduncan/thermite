@@ -585,4 +585,44 @@ describe("bootstrap reducer transitions", () => {
     assert.equal(r6.state, state);
     assert.equal(r6.effects.length, 0);
   });
+
+  it("accepts structured goals[] on BootstrapProposal in runs.get schema", () => {
+    const getAction = getCoreAction("runs.get");
+    const parsed = getAction.output.safeParse({
+      runId: "run-goal-boot",
+      campaignId: "cmp-goal",
+      mode: "goal",
+      status: "awaiting_confirmation",
+      live: true,
+      createdAt: "2026-12-03T00:00:00Z",
+      config: { mode: "goal", live: true, gitPolicy: { onChampion: "none" } },
+      bootstrap: {
+        status: "proposed",
+        objective: "Add FP16 support and reach >= 120 tok/s",
+        attempt: 1,
+        startedAt: 1000,
+        updatedAt: 2000,
+        proposal: {
+          yaml: "name: fp16\nmode: goal\ngoals:\n  - { id: tests, run: npm test }\n",
+          summary: "Verify unit tests and FP16 throughput",
+          goals: [
+            { id: "tests", run: "npm test" },
+            {
+              id: "speed",
+              run: "./bench --fp16",
+              metric: "tok_s",
+              op: ">=",
+              value: 120,
+              review: true,
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(parsed.success, true);
+    if (parsed.success) {
+      assert.equal(parsed.data.bootstrap?.proposal?.goals?.length, 2);
+      assert.equal(parsed.data.bootstrap?.proposal?.goals?.[1]?.review, true);
+    }
+  });
 });

@@ -505,11 +505,15 @@ const failYaml = (errors: S[], mode: RunMode = "hill_climb"): ParsedCampaignResu
   errors,
 });
 export function needsTeacherBootstrap(
-  manifest: Pick<CampaignManifest, "mode" | "objective" | "run">,
+  manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals">,
 ): boolean {
-  return (
-    manifest.mode === "hill_climb" && Boolean(manifest.objective?.trim()) && !manifest.run?.trim()
-  );
+  if (manifest.mode === "hill_climb") {
+    return Boolean(manifest.objective?.trim()) && !manifest.run?.trim();
+  }
+  if (manifest.mode === "goal") {
+    return Boolean(manifest.objective?.trim()) && !manifest.goals?.length && !manifest.run?.trim();
+  }
+  return false;
 }
 export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): ParsedCampaignResult {
   if (!yaml.trim()) return failYaml(["Empty campaign YAML."]);
@@ -534,7 +538,9 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
     ...(m.mode === "hill_climb" && !m.run && !needsTeacherBootstrap(m)
       ? ['Hill-climb campaign should define "run".']
       : []),
-    ...(m.mode === "goal" && !m.goals?.length ? ['Goal campaign needs non-empty "goals".'] : []),
+    ...(m.mode === "goal" && !m.goals?.length && !needsTeacherBootstrap(m)
+      ? ['Goal campaign needs non-empty "goals".']
+      : []),
     ...(m.mode === "research" && !m.topic ? ['Research campaign should define "topic".'] : []),
   ];
   const mw = m.modelWarnings ? [...m.modelWarnings] : [];

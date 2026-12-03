@@ -42,6 +42,16 @@ type GuardDraft = {
   label: string;
 };
 
+type GoalDraft = {
+  key: string;
+  id: string;
+  run: string;
+  metric: string;
+  op: "" | Api.GuardOp;
+  value: string;
+  review: boolean;
+};
+
 let bootstrapRowSeq = 0;
 const nextBootstrapRowKey = (prefix: string) => `${prefix}-${++bootstrapRowSeq}`;
 
@@ -51,6 +61,7 @@ type ProposalEditDraft = {
   check: string;
   metric: string;
   direction: Api.MetricDirection;
+  goals: GoalDraft[];
   secondaryMetrics: MetricDraft[];
   tertiaryMetrics: MetricDraft[];
   guards: GuardDraft[];
@@ -281,13 +292,25 @@ function reduceBootstrapStream(
   return { thinking, output, stage, stageMessage, seenStages, tools, error, ready };
 }
 
-function proposalToDraft(p?: Api.BootstrapProposal): ProposalEditDraft {
+function proposalToDraft(
+  p?: Api.BootstrapProposal,
+  mode?: Api.RunDetail["mode"],
+): ProposalEditDraft {
   return {
     build: p?.build ?? "",
     run: p?.run ?? "",
     check: p?.check ?? "",
-    metric: p?.metric ?? "time_ms",
+    metric: p?.metric ?? (mode === "goal" ? "" : "time_ms"),
     direction: p?.direction ?? "min",
+    goals: (p?.goals ?? []).map((g) => ({
+      key: nextBootstrapRowKey("goal"),
+      id: g.id,
+      run: g.run,
+      metric: g.metric ?? "",
+      op: g.op ?? "",
+      value: g.value !== undefined ? String(g.value) : "",
+      review: Boolean(g.review),
+    })),
     secondaryMetrics: (p?.secondaryMetrics ?? []).map((m) => ({
       key: nextBootstrapRowKey("sec"),
       metric: m.metric,
@@ -318,6 +341,7 @@ const MANAGED_TOP_KEYS = new Set([
   "run",
   "check",
   "score",
+  "goals",
   "secondary_metrics",
   "secondaryMetrics",
   "tertiary_metrics",
@@ -326,7 +350,11 @@ const MANAGED_TOP_KEYS = new Set([
   "editable_paths",
 ]);
 
-function applyProposalEditsToYaml(baseYaml: string, edits: ProposalEditDraft): string {
+function applyProposalEditsToYaml(
+  baseYaml: string,
+  edits: ProposalEditDraft,
+  mode: Api.RunDetail["mode"],
+): string {
   const kept: string[] = [];
   let liveLine = "";
   let skippingBlock = false;
@@ -362,8 +390,27 @@ function applyProposalEditsToYaml(baseYaml: string, edits: ProposalEditDraft): s
   if (edits.run.trim()) out.push(`run: ${yamlScalar(edits.run.trim())}`);
   if (edits.check.trim()) out.push(`check: ${yamlScalar(edits.check.trim())}`);
 
-  const metric = edits.metric.trim() || "time_ms";
-  out.push(`score: { metric: ${yamlScalar(metric, true)}, direction: ${edits.direction} }`);
+  if (mode !== "goal" || edits.metric.trim()) {
+    const metric = edits.metric.trim() || "time_ms";
+    out.push(`score: { metric: ${yamlScalar(metric, true)}, direction: ${edits.direction} }`);
+  }
+
+  const validGoals = edits.goals.filter((g) => g.id.trim() && g.run.trim());
+  if (validGoals.length > 0) {
+    out.push("goals:");
+    for (const g of validGoals) {
+      const parts = [
+        `id: ${yamlScalar(g.id.trim(), true)}`,
+        `run: ${yamlScalar(g.run.trim(), true)}`,
+      ];
+      if (g.metric.trim()) parts.push(`metric: ${yamlScalar(g.metric.trim(), true)}`);
+      if (g.op) parts.push(`op: ${JSON.stringify(g.op)}`);
+      const num = g.value.trim() !== "" ? Number(g.value.trim()) : Number.NaN;
+      if (Number.isFinite(num)) parts.push(`value: ${num}`);
+      if (g.review) parts.push("review: true");
+      out.push(`  - { ${parts.join(", ")} }`);
+    }
+  }
 
   const emitMetricList = (key: string, items: readonly MetricDraft[]) => {
     const valid = items.filter((m) => m.metric.trim());
@@ -512,11 +559,12 @@ export function BootstrapView({
   const isBootstrapping = run.status === "bootstrapping";
   const bootstrap = run.bootstrap;
   const proposal = bootstrap?.proposal;
+  const isGoalMode = run.mode === "goal" || Boolean(proposal?.goals?.length);
 
   const [entries, setEntries] = useState<Api.LiveMessage[]>([]);
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [edits, setEdits] = useState<ProposalEditDraft>(() => proposalToDraft(proposal));
+  const [edits, setEdits] = useState<ProposalEditDraft>(() => proposalToDraft(proposal, run.mode));
   const [rawYamlMode, setRawYamlMode] = useState(false);
   const [rawYaml, setRawYaml] = useState(proposal?.yaml ?? "");
   const [copiedYaml, setCopiedYaml] = useState(false);
@@ -536,10 +584,10 @@ export function BootstrapView({
 
   // Reset editable draft when a new proposal arrives (e.g. after retry)
   useEffect(() => {
-    setEdits(proposalToDraft(proposal));
+    setEdits(proposalToDraft(proposal, run.mode));
     setRawYaml(proposal?.yaml ?? "");
     setRawYamlMode(false);
-  }, [proposal]);
+  }, [proposal, run.mode]);
 
   // Hydrate persisted/buffered bootstrap log + subscribe to live SSE while bootstrapping
   useEffect(() => {
@@ -643,8 +691,8 @@ export function BootstrapView({
   }, [bootstrap?.model, providers, catalog, run.models, run.mode, run.live, run.activeModel]);
 
   const generatedYaml = useMemo(
-    () => (proposal?.yaml ? applyProposalEditsToYaml(proposal.yaml, edits) : ""),
-    [proposal?.yaml, edits],
+    () => (proposal?.yaml ? applyProposalEditsToYaml(proposal.yaml, edits, run.mode) : ""),
+    [proposal?.yaml, edits, run.mode],
   );
   const activeYaml = rawYamlMode ? rawYaml : generatedYaml;
 
@@ -714,8 +762,9 @@ export function BootstrapView({
                   </P.Badge>
                 </div>
                 <p className="text-xs text-quiet">
-                  Inspecting the repository in a read-only workspace to propose build, benchmark,
-                  check, and metric settings for your confirmation.
+                  {isGoalMode
+                    ? "Inspecting the repository in a read-only workspace to propose concrete verifiable goals, build, check, and guard settings for your confirmation."
+                    : "Inspecting the repository in a read-only workspace to propose build, benchmark, check, and metric settings for your confirmation."}
                 </p>
               </div>
 
@@ -850,6 +899,32 @@ export function BootstrapView({
       ],
     }));
 
+  const updateGoalRow = (idx: number, patch: Partial<GoalDraft>) =>
+    setEdits((prev) => ({
+      ...prev,
+      goals: prev.goals.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
+    }));
+
+  const removeGoalRow = (idx: number) =>
+    setEdits((prev) => ({ ...prev, goals: prev.goals.filter((_, i) => i !== idx) }));
+
+  const addGoalRow = () =>
+    setEdits((prev) => ({
+      ...prev,
+      goals: [
+        ...prev.goals,
+        {
+          key: nextBootstrapRowKey("goal"),
+          id: `goal-${prev.goals.length + 1}`,
+          run: "",
+          metric: "",
+          op: "",
+          value: "",
+          review: false,
+        },
+      ],
+    }));
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex max-w-[1160px] flex-col gap-5 px-5 py-6">
@@ -919,7 +994,9 @@ export function BootstrapView({
           <div className="flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
             <div className="flex items-center justify-between gap-2">
               <strong className="text-sm font-semibold text-foreground">
-                Proposed benchmark &amp; verifier configuration
+                {isGoalMode
+                  ? "Proposed goals & verifier configuration"
+                  : "Proposed benchmark & verifier configuration"}
               </strong>
               <M.Act
                 type="button"
@@ -945,6 +1022,117 @@ export function BootstrapView({
               />
             ) : (
               <>
+                {isGoalMode && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-semibold text-foreground">Goals</span>
+                        <span className="ml-2 text-[11px] text-quiet">
+                          Verifiable target criteria checked on each attempt
+                        </span>
+                      </div>
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={Boolean(submitting)}
+                        onClick={addGoalRow}
+                        className="h-6 gap-1 px-2 text-xs text-brand-accent"
+                      >
+                        <PlusIcon className="size-3" aria-hidden="true" />
+                        Add goal
+                      </P.Button>
+                    </div>
+                    {edits.goals.length === 0 ? (
+                      <p className="rounded-md border border-dashed bg-background px-3 py-2 text-xs text-quiet">
+                        No goals defined — add at least one goal with an ID and run command.
+                      </p>
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        {edits.goals.map((g, idx) => (
+                          <div
+                            key={g.key}
+                            className="flex flex-col gap-2 rounded-md border bg-background p-2.5"
+                          >
+                            <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_minmax(0,1fr)_28px]">
+                              <M.TextInput
+                                aria-label={`Goal id ${idx + 1}`}
+                                placeholder="goal-id"
+                                value={g.id}
+                                disabled={Boolean(submitting)}
+                                onChange={(e) => updateGoalRow(idx, { id: e.target.value })}
+                                className="h-7.5 max-w-none font-mono text-xs"
+                              />
+                              <M.TextInput
+                                aria-label={`Goal run command ${idx + 1}`}
+                                placeholder="npm test"
+                                value={g.run}
+                                disabled={Boolean(submitting)}
+                                onChange={(e) => updateGoalRow(idx, { run: e.target.value })}
+                                className="h-7.5 max-w-none font-mono text-xs"
+                              />
+                              <button
+                                type="button"
+                                disabled={Boolean(submitting)}
+                                onClick={() => removeGoalRow(idx)}
+                                aria-label={`Remove goal ${idx + 1}`}
+                                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong"
+                              >
+                                <XIcon className="size-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_96px_100px_auto]">
+                              <M.TextInput
+                                aria-label={`Goal metric ${idx + 1}`}
+                                placeholder="metric (optional)"
+                                value={g.metric}
+                                disabled={Boolean(submitting)}
+                                onChange={(e) => updateGoalRow(idx, { metric: e.target.value })}
+                                className="h-7.5 max-w-none font-mono text-xs"
+                              />
+                              <M.Select
+                                aria-label={`Goal op ${idx + 1}`}
+                                value={g.op}
+                                disabled={Boolean(submitting)}
+                                onChange={(e) =>
+                                  updateGoalRow(idx, { op: e.target.value as "" | Api.GuardOp })
+                                }
+                                className="max-w-none [&_select]:h-7.5 [&_select]:font-mono [&_select]:text-xs"
+                              >
+                                <P.NativeSelectOption value="">exit 0</P.NativeSelectOption>
+                                {GUARD_OPS.map((op) => (
+                                  <P.NativeSelectOption key={op} value={op}>
+                                    {op}
+                                  </P.NativeSelectOption>
+                                ))}
+                              </M.Select>
+                              <M.TextInput
+                                aria-label={`Goal value ${idx + 1}`}
+                                inputMode="decimal"
+                                placeholder="target"
+                                value={g.value}
+                                disabled={Boolean(submitting)}
+                                onChange={(e) => updateGoalRow(idx, { value: e.target.value })}
+                                className="h-7.5 max-w-none font-mono text-xs"
+                              />
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 px-1 text-xs text-soft">
+                                <input
+                                  type="checkbox"
+                                  checked={g.review}
+                                  disabled={Boolean(submitting)}
+                                  onChange={(e) => updateGoalRow(idx, { review: e.target.checked })}
+                                  className="size-3.5 accent-brand-accent"
+                                />
+                                <span>Review</span>
+                              </label>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-col gap-1.5">
                   <label
                     htmlFor={`${id}-b-build`}
@@ -962,19 +1150,24 @@ export function BootstrapView({
                   />
                 </div>
 
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor={`${id}-b-run`} className="text-xs font-semibold text-foreground">
-                    Measure / run command
-                  </label>
-                  <M.TextInput
-                    id={`${id}-b-run`}
-                    value={edits.run}
-                    disabled={Boolean(submitting)}
-                    placeholder="node bench.mjs"
-                    onChange={(e) => setEdits((p) => ({ ...p, run: e.target.value }))}
-                    className="max-w-none font-mono text-xs"
-                  />
-                </div>
+                {(!isGoalMode || edits.run.trim().length > 0) && (
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor={`${id}-b-run`}
+                      className="text-xs font-semibold text-foreground"
+                    >
+                      Measure / run command
+                    </label>
+                    <M.TextInput
+                      id={`${id}-b-run`}
+                      value={edits.run}
+                      disabled={Boolean(submitting)}
+                      placeholder="node bench.mjs"
+                      onChange={(e) => setEdits((p) => ({ ...p, run: e.target.value }))}
+                      className="max-w-none font-mono text-xs"
+                    />
+                  </div>
+                )}
 
                 <div className="flex flex-col gap-1.5">
                   <label
@@ -993,50 +1186,52 @@ export function BootstrapView({
                   />
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor={`${id}-b-metric`}
-                      className="text-xs font-semibold text-foreground"
-                    >
-                      Primary metric
-                    </label>
-                    <M.TextInput
-                      id={`${id}-b-metric`}
-                      value={edits.metric}
-                      disabled={Boolean(submitting)}
-                      onChange={(e) => setEdits((p) => ({ ...p, metric: e.target.value }))}
-                      className="max-w-none font-mono text-xs"
-                    />
+                {(!isGoalMode || edits.metric.trim().length > 0) && (
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div className="flex flex-col gap-1.5">
+                      <label
+                        htmlFor={`${id}-b-metric`}
+                        className="text-xs font-semibold text-foreground"
+                      >
+                        Primary metric
+                      </label>
+                      <M.TextInput
+                        id={`${id}-b-metric`}
+                        value={edits.metric}
+                        disabled={Boolean(submitting)}
+                        onChange={(e) => setEdits((p) => ({ ...p, metric: e.target.value }))}
+                        className="max-w-none font-mono text-xs"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label
+                        htmlFor={`${id}-b-dir`}
+                        className="text-xs font-semibold text-foreground"
+                      >
+                        Direction
+                      </label>
+                      <M.Select
+                        id={`${id}-b-dir`}
+                        value={edits.direction}
+                        disabled={Boolean(submitting)}
+                        onChange={(e) =>
+                          setEdits((p) => ({
+                            ...p,
+                            direction: e.target.value as Api.MetricDirection,
+                          }))
+                        }
+                        className="max-w-none"
+                      >
+                        <P.NativeSelectOption value="min">
+                          Minimize (lower is better)
+                        </P.NativeSelectOption>
+                        <P.NativeSelectOption value="max">
+                          Maximize (higher is better)
+                        </P.NativeSelectOption>
+                      </M.Select>
+                    </div>
                   </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor={`${id}-b-dir`}
-                      className="text-xs font-semibold text-foreground"
-                    >
-                      Direction
-                    </label>
-                    <M.Select
-                      id={`${id}-b-dir`}
-                      value={edits.direction}
-                      disabled={Boolean(submitting)}
-                      onChange={(e) =>
-                        setEdits((p) => ({
-                          ...p,
-                          direction: e.target.value as Api.MetricDirection,
-                        }))
-                      }
-                      className="max-w-none"
-                    >
-                      <P.NativeSelectOption value="min">
-                        Minimize (lower is better)
-                      </P.NativeSelectOption>
-                      <P.NativeSelectOption value="max">
-                        Maximize (higher is better)
-                      </P.NativeSelectOption>
-                    </M.Select>
-                  </div>
-                </div>
+                )}
 
                 {(
                   [
@@ -1337,7 +1532,11 @@ export function BootstrapView({
                   <M.TextArea
                     id={`${id}-feedback`}
                     rows={3}
-                    placeholder="Tell Teacher what to change (e.g. use cargo bench --release instead, add memory guard <= 2048 MB)…"
+                    placeholder={
+                      isGoalMode
+                        ? "Tell Teacher what to change (e.g. add an integration test goal, require throughput >= 150 tok/s)…"
+                        : "Tell Teacher what to change (e.g. use cargo bench --release instead, add memory guard <= 2048 MB)…"
+                    }
                     value={feedback}
                     disabled={Boolean(submitting)}
                     onChange={(e) => setFeedback(e.target.value)}

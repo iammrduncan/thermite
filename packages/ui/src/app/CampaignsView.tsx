@@ -469,6 +469,13 @@ function formatGuardFlow(g: GuardDraft): string | null {
   return `{ ${parts.join(", ")} }`;
 }
 
+function willDraftBootstrap(d: StructuredDraft): boolean {
+  if (!d.objective.trim()) return false;
+  if (d.mode === "hill_climb") return !d.run.trim();
+  if (d.mode === "goal") return !d.run.trim() && !d.goalTarget.trim();
+  return false;
+}
+
 function buildStructuredYaml(
   d: StructuredDraft,
   allocation: Api.ResourceAllocation,
@@ -484,7 +491,8 @@ function buildStructuredYaml(
   if (d.repoUrl.trim()) lines.push(`repo: ${yamlScalar(d.repoUrl.trim())}`);
 
   if (d.mode !== "research") {
-    if (d.mode === "hill_climb" && d.objective.trim()) {
+    const willBootstrap = willDraftBootstrap(d);
+    if (d.objective.trim()) {
       lines.push(`objective: ${yamlScalar(d.objective.trim())}`);
     }
     if (d.build.trim()) lines.push(`build: ${yamlScalar(d.build.trim())}`);
@@ -495,7 +503,7 @@ function buildStructuredYaml(
       for (const l of d.casesBlock.split(/\r?\n/)) lines.push(l);
     }
     const metric = d.metric.trim() || "time_ms";
-    if (d.run.trim() || d.mode === "goal" || !d.objective.trim()) {
+    if (!willBootstrap) {
       lines.push(`score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction} }`);
     }
     const secFlows = d.secondaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
@@ -513,7 +521,7 @@ function buildStructuredYaml(
       lines.push("guards:");
       for (const f of guardFlows) lines.push(`  - ${f}`);
     }
-    if (d.mode === "goal") {
+    if (d.mode === "goal" && !willBootstrap) {
       const op = d.direction === "min" ? "<=" : ">=";
       const goalRun = d.run.trim() || "npm test";
       const parsedVal = d.goalTarget.trim() !== "" ? Number(d.goalTarget.trim()) : Number.NaN;
@@ -1032,11 +1040,7 @@ export function CampaignsView({
       ? (poolValidation.errors[0] ?? `Selected compute does not satisfy "${draft.device}" pool.`)
       : null;
 
-  const isTeacherBootstrap =
-    !rawYamlMode &&
-    draft.mode === "hill_climb" &&
-    Boolean(draft.objective.trim()) &&
-    !draft.run.trim();
+  const isTeacherBootstrap = !rawYamlMode && willDraftBootstrap(draft);
 
   const toggleRawMode = () => {
     if (!rawYamlMode) {
@@ -1418,7 +1422,7 @@ export function CampaignsView({
                     </p>
                   </div>
 
-                  {draft.mode === "hill_climb" ? (
+                  {draft.mode === "hill_climb" || draft.mode === "goal" ? (
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={`${id}-objective`}
@@ -1429,35 +1433,16 @@ export function CampaignsView({
                       <M.TextArea
                         id={`${id}-objective`}
                         rows={4}
-                        placeholder="Describe what to optimize in plain English (e.g. reduce p99 latency of the inference kernel while keeping accuracy within 0.1%). If Measure / run is left blank, Teacher will inspect the repository and propose the build, benchmark, and check commands for your approval."
+                        placeholder={
+                          draft.mode === "goal"
+                            ? "Describe the target outcomes and acceptance criteria in plain English (e.g. add FP16 support so the full test suite passes and inference reaches >= 120 tok/s). If Measure / run and Goal threshold are left blank, Teacher will inspect the repository and propose verifiable goals for your approval."
+                            : "Describe what to optimize in plain English (e.g. reduce p99 latency of the inference kernel while keeping accuracy within 0.1%). If Measure / run is left blank, Teacher will inspect the repository and propose the build, benchmark, and check commands for your approval."
+                        }
                         value={draft.objective}
                         onChange={(e) => patchDraft({ objective: e.target.value })}
                         className="max-w-none"
                       />
                     </div>
-                  ) : draft.mode === "goal" ? (
-                    <>
-                      {buildRunCheckMetricsFields}
-
-                      <div className="flex flex-col gap-1.5">
-                        <label
-                          htmlFor={`${id}-goal-target`}
-                          className="text-xs font-semibold text-foreground"
-                        >
-                          Target threshold (optional)
-                        </label>
-                        <M.TextInput
-                          id={`${id}-goal-target`}
-                          inputMode="decimal"
-                          placeholder={draft.direction === "min" ? "e.g. 12.5" : "e.g. 1500"}
-                          value={draft.goalTarget}
-                          onChange={(e) => patchDraft({ goalTarget: e.target.value })}
-                          className="max-w-[240px] font-mono text-xs"
-                        />
-                      </div>
-
-                      {gitSyncSection}
-                    </>
                   ) : (
                     <>
                       <div className="flex flex-col gap-1.5">
@@ -1777,10 +1762,28 @@ export function CampaignsView({
                 </div>
               </div>
 
-              {!rawYamlMode && draft.mode === "hill_climb" && (
+              {!rawYamlMode && (draft.mode === "hill_climb" || draft.mode === "goal") && (
                 <M.Fold title="Advanced (build, metrics & guards)">
                   <div className="flex flex-col gap-4">
                     {buildRunCheckMetricsFields}
+                    {draft.mode === "goal" && (
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor={`${id}-goal-target`}
+                          className="text-xs font-semibold text-foreground"
+                        >
+                          Goal threshold (optional)
+                        </label>
+                        <M.TextInput
+                          id={`${id}-goal-target`}
+                          inputMode="decimal"
+                          placeholder={draft.direction === "min" ? "e.g. 12.5" : "e.g. 1500"}
+                          value={draft.goalTarget}
+                          onChange={(e) => patchDraft({ goalTarget: e.target.value })}
+                          className="max-w-[240px] font-mono text-xs"
+                        />
+                      </div>
+                    )}
                     <P.Separator />
                     <MetricSpecListEditor
                       title="Secondary metrics"
@@ -1846,35 +1849,9 @@ export function CampaignsView({
                 </M.Fold>
               )}
 
-              {!rawYamlMode && draft.mode !== "hill_climb" && (
+              {!rawYamlMode && draft.mode === "research" && (
                 <M.Fold title="Advanced defaults">
                   <div className="flex flex-col gap-4">
-                    {draft.mode === "goal" && (
-                      <>
-                        <MetricSpecListEditor
-                          title="Secondary metrics"
-                          hint="Tracked alongside primary metric"
-                          items={draft.secondaryMetrics}
-                          onChange={(secondaryMetrics) => patchDraft({ secondaryMetrics })}
-                          disabled={busy !== null}
-                          addLabel="Add secondary"
-                        />
-                        <MetricSpecListEditor
-                          title="Tertiary metrics"
-                          hint="Additional diagnostic metrics"
-                          items={draft.tertiaryMetrics}
-                          onChange={(tertiaryMetrics) => patchDraft({ tertiaryMetrics })}
-                          disabled={busy !== null}
-                          addLabel="Add tertiary"
-                        />
-                        <GuardMetricListEditor
-                          items={draft.guards}
-                          onChange={(guards) => patchDraft({ guards })}
-                          disabled={busy !== null}
-                        />
-                        <P.Separator />
-                      </>
-                    )}
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <div className="flex flex-col gap-1.5">
                         <label

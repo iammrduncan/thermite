@@ -1354,4 +1354,362 @@ models:
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("goal mode: objective-only YAML, dry-run, Teacher bootstrap generating goals[], and confirm_bootstrap validation", async () => {
+    // 1. YAML parsing & needsTeacherBootstrap rules for goal mode
+    const objGoalYaml = `name: fp16-goal
+mode: goal
+device: cpu
+objective: Pass the correctness verifier and bring matmul latency <= 50 ms
+`;
+    const parsedObj = parseCampaignYaml(objGoalYaml, { strict: true });
+    assert.equal(parsedObj.valid, true, `unexpected errors: ${parsedObj.errors.join("; ")}`);
+    assert.ok(parsedObj.manifest);
+    assert.equal(needsTeacherBootstrap(parsedObj.manifest), true);
+
+    // Goal with explicit goals[] does not trigger bootstrap
+    const explicitGoal = parseCampaignYaml(
+      `name: fp16-explicit
+mode: goal
+device: cpu
+objective: Pass tests
+goals:
+  - { id: tests, run: node check.mjs }
+`,
+      { strict: true },
+    );
+    assert.equal(explicitGoal.valid, true);
+    assert.ok(explicitGoal.manifest);
+    assert.equal(needsTeacherBootstrap(explicitGoal.manifest), false);
+
+    // Goal with objective + run (but no goals) does NOT bootstrap and fails strict validation
+    const goalWithRunOnly = parseCampaignYaml(
+      `name: bad-goal-run
+mode: goal
+device: cpu
+objective: Pass tests
+run: node check.mjs
+`,
+      { strict: true },
+    );
+    assert.equal(goalWithRunOnly.valid, false);
+    assert.ok(goalWithRunOnly.manifest);
+    assert.equal(needsTeacherBootstrap(goalWithRunOnly.manifest), false);
+
+    // Goal with neither objective nor goals fails strict validation
+    const emptyGoal = parseCampaignYaml(
+      `name: empty-goal
+mode: goal
+device: cpu
+`,
+      { strict: true },
+    );
+    assert.equal(emptyGoal.valid, false);
+
+    // 2. Unit test: runTeacherBootstrap for goal mode produces structured goals[] and rejects empty goals
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-goal-boot-"));
+    const sqlUnit = await createTestPgSql();
+    try {
+      await migrateControlDb(sqlUnit);
+      const record = await createControlRecord({ sql: sqlUnit });
+      const srcReposDir = path.join(root, "src-repos");
+      const mirrorsDir = path.join(root, "mirrors");
+      const worktreesDir = path.join(root, "worktrees");
+      const scratchRoot = path.join(root, "scratch");
+      const sampleRepo = await createMatmulSampleBareRepo(srcReposDir);
+      const worktrees = createWorktreeManager({ mirrorsDir, worktreesDir });
+      const wall = createWallToolsPlugin();
+
+      const goalBootYaml = `name: matmul-goal-auto
+mode: goal
+repo: ${sampleRepo.bareRepoPath}
+device: cpu
+objective: Ensure matmul passes check.mjs and reaches time_ms <= 50
+`;
+      const origGoal = parseCampaignYaml(goalBootYaml, { strict: true });
+      assert.equal(origGoal.valid, true);
+      assert.ok(origGoal.manifest);
+      assert.equal(needsTeacherBootstrap(origGoal.manifest), true);
+
+      const runId = "run-goal-unit-1";
+      await record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: "cmp-goal-unit",
+        mode: "goal",
+        initialStatus: "bootstrapping",
+        bootstrap: {
+          status: "running",
+          objective: origGoal.manifest.objective,
+          repoUrl: sampleRepo.bareRepoPath,
+          attempt: 1,
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+        config: manifestToRunConfig(origGoal.manifest),
+      });
+
+      const harness = makeScriptedHarness(async function* (spec, prompt) {
+        assert.ok(spec.instructions.includes("goal campaign"));
+        assert.ok(prompt.includes("goals[]"));
+        const prop = spec.tools.find((t) => t.name === "propose_campaign_config");
+        assert.ok(prop);
+        const schema = prop.inputSchema as { required?: string[] };
+        assert.ok(schema.required?.includes("goals"));
+
+        // Verify empty goals[] is rejected by propose_campaign_config
+        await assert.rejects(
+          () =>
+            prop.execute(
+              { goals: [], rationale: "Missing goals" },
+              { signal: new AbortController().signal, callId: "bad-g" },
+            ),
+          /non-empty "goals"/,
+        );
+
+        await prop.execute(
+          {
+            goals: [
+              { id: "correctness", run: "node check.mjs" },
+              {
+                id: "latency",
+                run: "node bench.mjs --size 64",
+                metric: "time_ms",
+                op: "<=",
+                value: 50,
+                review: true,
+              },
+            ],
+            guards: [{ metric: "rss_mb", op: "<=", value: 512, label: "Peak RSS" }],
+            editable_paths: ["src/matmul.mjs"],
+            summary: "Verify correctness and bring matmul latency <= 50 ms",
+            rationale: "Found check.mjs and bench.mjs in the sample repository.",
+          },
+          { signal: new AbortController().signal, callId: "ok-g" },
+        );
+        yield usageEvent("teacher-goal", 150, 60);
+        yield { type: "turn_end", stopReason: "end_turn" };
+      });
+
+      const bootRes = await runTeacherBootstrap(
+        {
+          record,
+          harness,
+          wall,
+          worktrees,
+          scratchRoot,
+          getCampaignYaml: async () => ({ yaml: goalBootYaml, repoUrl: sampleRepo.bareRepoPath }),
+          resolveModel: async () => ({
+            config: makeModelConfig("teacher-goal", "anthropic"),
+            provenance: {
+              providerId: "anthropic",
+              providerKind: "anthropic",
+              modelId: "teacher-goal",
+              harness: harness.id,
+            },
+          }),
+        },
+        runId,
+      );
+      assert.equal(bootRes.ok, true);
+      if (!bootRes.ok) throw new Error("expected goal bootstrap ok");
+      assert.equal(bootRes.proposal.goals?.length, 2);
+      assert.deepEqual(bootRes.proposal.goals?.[0], { id: "correctness", run: "node check.mjs" });
+      assert.deepEqual(bootRes.proposal.goals?.[1], {
+        id: "latency",
+        run: "node bench.mjs --size 64",
+        metric: "time_ms",
+        op: "<=",
+        value: 50,
+        review: true,
+      });
+      const parsedOut = parseCampaignYaml(bootRes.proposal.yaml, { strict: true });
+      assert.equal(parsedOut.valid, true, parsedOut.errors.join("; "));
+      assert.ok(parsedOut.manifest);
+      assert.equal(parsedOut.manifest.mode, "goal");
+      assert.equal(parsedOut.manifest.goals?.length, 2);
+      assert.equal(needsTeacherBootstrap(parsedOut.manifest), false);
+      assert.equal(record.getState().runs[runId]?.status, "awaiting_confirmation");
+    } finally {
+      await sqlUnit.end();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+
+    // 3. E2E Door test: campaigns.dry_run -> runs.start -> bootstrap -> runs.confirm_bootstrap rejects empty goals & accepts valid goals
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-goal-e2e-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const ownerCtx = () => ({
+      principalId: "owner:goal-e2e",
+      grant: createGrantFromProfile({
+        id: "grant-owner-goal",
+        label: "goal-e2e-owner",
+        profile: "owner",
+        grantedBy: "test",
+      }),
+      nowMs: Date.now(),
+    });
+    const waitFor = async (fn: () => boolean | Promise<boolean>, timeoutMs = 10_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await fn()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms`);
+    };
+
+    const e2eHarness = makeScriptedHarness(async function* (spec) {
+      const ac = new AbortController();
+      if (spec.sessionId.startsWith("boot-")) {
+        const proposeTool = spec.tools.find((t) => t.name === "propose_campaign_config");
+        assert.ok(proposeTool);
+        await proposeTool.execute(
+          {
+            goals: [
+              { id: "tests", run: "node check.mjs" },
+              {
+                id: "speed",
+                run: "node bench.mjs --size 64",
+                metric: "time_ms",
+                op: "<=",
+                value: 40,
+              },
+            ],
+            editable_paths: ["src/matmul.mjs"],
+            summary: "Check correctness and latency target <= 40 ms.",
+            rationale: "Detected check.mjs and bench.mjs in workspace.",
+          },
+          { signal: ac.signal, callId: "boot-goal-propose" },
+        );
+        yield usageEvent(spec.model.id, 100, 40);
+        yield { type: "turn_end", stopReason: "end_turn" };
+        return;
+      }
+      yield usageEvent(spec.model.id, 20, 10);
+      yield { type: "turn_end", stopReason: "end_turn" };
+    });
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      harness: e2eHarness,
+      maxAttemptsPerRun: 1,
+      trialPollMs: 25,
+    });
+
+    try {
+      assert.ok(rt.server.providerStore);
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
+      });
+
+      const nk = createUser();
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "goal-cpu-node", ttlSeconds: 300 },
+        ownerCtx(),
+      );
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          name: "goal-cpu-node",
+          publicKey: nk.getPublicKey(),
+          wallPlugin: "wall-tools",
+          wallVersion: "1.0.0",
+          devices: [
+            {
+              id: "cpu-0",
+              kind: "cpu",
+              name: "CPU 4c",
+              capabilities: ["cpu"],
+              memoryBytes: 8 * 1024 ** 3,
+            },
+          ],
+        },
+        ownerCtx(),
+      );
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId: enrolled.machineId,
+        passed: true,
+        proofDigest: "sha256:verified-goal-e2e",
+        detail: "ok",
+      });
+
+      const e2eGoalYaml = `name: matmul-cpu-goal
+mode: goal
+device: cpu
+objective: Pass the correctness verifier and bring matmul latency <= 50 ms
+`;
+      const dry = await rt.server.door.execute(
+        "campaigns.dry_run",
+        { yaml: e2eGoalYaml, machineIds: [enrolled.machineId] },
+        ownerCtx(),
+      );
+      assert.equal(dry.valid, true, dry.errors?.join("; "));
+      assert.equal(dry.mode, "goal");
+      assert.ok(
+        dry.planSummary.includes("goal on cpu — Teacher bootstrap from objective"),
+        `unexpected planSummary: ${dry.planSummary}`,
+      );
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu-goal", yaml: e2eGoalYaml },
+        ownerCtx(),
+      );
+      const started = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId },
+        ownerCtx(),
+      );
+      assert.equal(started.status, "bootstrapping");
+
+      await waitFor(
+        () => rt.server.record.getState().runs[started.runId]?.status === "awaiting_confirmation",
+      );
+
+      const detail = await rt.server.door.execute("runs.get", { runId: started.runId }, ownerCtx());
+      assert.equal(detail.mode, "goal");
+      assert.equal(
+        detail.bootstrap?.status,
+        "proposed",
+        `bootstrap error: ${detail.bootstrap?.error ?? "(none)"}`,
+      );
+      assert.equal(detail.bootstrap?.proposal?.goals?.length, 2);
+
+      // Confirming a goal YAML without goals[] must fail with VALIDATION_ERROR
+      await assert.rejects(
+        () =>
+          rt.server.door.execute(
+            "runs.confirm_bootstrap",
+            { runId: started.runId, yaml: e2eGoalYaml },
+            ownerCtx(),
+          ),
+        /Confirmed goal campaign must define at least one goal/,
+      );
+
+      // Confirming with valid goals succeeds
+      const confirmed = await rt.server.door.execute(
+        "runs.confirm_bootstrap",
+        { runId: started.runId },
+        ownerCtx(),
+      );
+      assert.equal(confirmed.status, "running");
+      assert.ok(confirmed.yaml?.includes("goals:"));
+    } finally {
+      await rt.close();
+      await sql.end();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

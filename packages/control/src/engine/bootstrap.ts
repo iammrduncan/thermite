@@ -140,14 +140,15 @@ export type TeacherBootstrapResult =
 
 type ProposedRaw = R<{
   build?: string;
-  run: string;
+  run?: string;
   check?: string;
-  score: R<{
+  score?: R<{
     metric: string;
     direction: M.MetricDirection;
     minEffect?: number;
     equivalenceBand?: number;
   }>;
+  goals?: readonly M.BootstrapGoalSpec[];
   secondaryMetrics?: readonly M.MetricSpec[];
   tertiaryMetrics?: readonly M.MetricSpec[];
   guards?: readonly M.GuardMetric[];
@@ -216,7 +217,7 @@ export function renderBootstrappedCampaignYaml(
   const runCmd = orig.run ?? proposed.run;
   const checkCmd = orig.check ?? proposed.check;
   if (buildCmd) lines.push(`build: ${yamlScalar(buildCmd)}`);
-  lines.push(`run: ${yamlScalar(runCmd)}`);
+  if (runCmd) lines.push(`run: ${yamlScalar(runCmd)}`);
   if (checkCmd) lines.push(`check: ${yamlScalar(checkCmd)}`);
 
   const defaultEditable = orig.editable_paths.length === 1 && orig.editable_paths[0] === "**";
@@ -229,17 +230,27 @@ export function renderBootstrappedCampaignYaml(
     lines.push(`editable_paths: [${editablePaths.map(yamlScalar).join(", ")}]`);
   }
 
-  const score = orig.scoreExplicit
-    ? orig.score
-    : {
-        metric: proposed.score.metric,
-        direction: proposed.score.direction,
-        minEffect: proposed.score.minEffect ?? orig.score.minEffect ?? 0.03,
-        ...(proposed.score.equivalenceBand !== undefined
-          ? { equivalenceBand: proposed.score.equivalenceBand }
-          : {}),
-      };
-  lines.push(`score: ${yamlFlowObj(score)}`);
+  if (orig.scoreExplicit || proposed.score || orig.mode !== "goal") {
+    const score = orig.scoreExplicit
+      ? orig.score
+      : proposed.score
+        ? {
+            metric: proposed.score.metric,
+            direction: proposed.score.direction,
+            minEffect: proposed.score.minEffect ?? orig.score.minEffect ?? 0.03,
+            ...(proposed.score.equivalenceBand !== undefined
+              ? { equivalenceBand: proposed.score.equivalenceBand }
+              : {}),
+          }
+        : orig.score;
+    lines.push(`score: ${yamlFlowObj(score)}`);
+  }
+
+  const goals = orig.goals?.length ? orig.goals : proposed.goals;
+  if (goals?.length) {
+    lines.push("goals:");
+    for (const g of goals) lines.push(`  - ${yamlFlowObj(g)}`);
+  }
 
   const secondary = orig.secondaryMetrics?.length
     ? orig.secondaryMetrics
@@ -399,37 +410,97 @@ function parseGuardMetrics(raw: unknown): M.GuardMetric[] | undefined {
   return out.length ? out : undefined;
 }
 
-function validateProposalInput(raw: unknown): ProposedRaw {
+function parseGoalSpecs(raw: unknown): M.BootstrapGoalSpec[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: M.BootstrapGoalSpec[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isObj(item)) continue;
+    const run = str(item.run);
+    if (!run) continue;
+    const baseId = str(item.id) || `goal-${i + 1}`;
+    const id = seenIds.has(baseId) ? `${baseId}-${i + 1}` : baseId;
+    seenIds.add(id);
+    const metric = str(item.metric) || undefined;
+    const rawOp = str(item.op) as M.GuardOp;
+    const op = GUARD_OPS.has(rawOp) ? rawOp : undefined;
+    const rawVal = item.value;
+    const numVal =
+      typeof rawVal === "number"
+        ? rawVal
+        : typeof rawVal === "string" && rawVal.trim() !== ""
+          ? Number(rawVal)
+          : Number.NaN;
+    const value = Number.isFinite(numVal) ? numVal : undefined;
+    const review = typeof item.review === "boolean" ? item.review : undefined;
+    out.push({
+      id,
+      run,
+      ...(metric ? { metric } : {}),
+      ...(op ? { op } : {}),
+      ...(value !== undefined ? { value } : {}),
+      ...(review !== undefined ? { review } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+function parseOptionalScore(rawScore: unknown): ProposedRaw["score"] {
+  if (!isObj(rawScore)) return undefined;
+  const metric = str(rawScore.metric);
+  const direction = str(rawScore.direction) as M.MetricDirection;
+  if (!metric || !DIRECTIONS.has(direction)) return undefined;
+  const rawMinEffect = rawScore.minEffect ?? rawScore.min_effect;
+  const minEffect =
+    typeof rawMinEffect === "number" && Number.isFinite(rawMinEffect) && rawMinEffect >= 0
+      ? rawMinEffect
+      : undefined;
+  const rawEq = rawScore.equivalenceBand ?? rawScore.equivalence_band;
+  const equivalenceBand =
+    typeof rawEq === "number" && Number.isFinite(rawEq) && rawEq >= 0 ? rawEq : undefined;
+  return {
+    metric,
+    direction,
+    ...(minEffect !== undefined ? { minEffect } : {}),
+    ...(equivalenceBand !== undefined ? { equivalenceBand } : {}),
+  };
+}
+
+function validateProposalInput(raw: unknown, mode: M.RunMode = "hill_climb"): ProposedRaw {
   if (!isObj(raw)) {
     throw new ThermiteError("VALIDATION_ERROR", "Proposal must be a JSON object.");
-  }
-  const runCmd = str(raw.run);
-  if (!runCmd) {
-    throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a non-empty "run" command.');
-  }
-  if (!isObj(raw.score)) {
-    throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a "score" object.');
-  }
-  const metric = str(raw.score.metric);
-  const direction = str(raw.score.direction) as M.MetricDirection;
-  if (!metric || !DIRECTIONS.has(direction)) {
-    throw new ThermiteError(
-      "VALIDATION_ERROR",
-      'Proposal "score" must include non-empty "metric" and "direction" ("min" or "max").',
-    );
   }
   const rationale = str(raw.rationale);
   if (!rationale) {
     throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a non-empty "rationale".');
   }
-  const rawMinEffect = raw.score.minEffect ?? raw.score.min_effect;
-  const minEffect =
-    typeof rawMinEffect === "number" && Number.isFinite(rawMinEffect) && rawMinEffect >= 0
-      ? rawMinEffect
-      : undefined;
-  const rawEq = raw.score.equivalenceBand ?? raw.score.equivalence_band;
-  const equivalenceBand =
-    typeof rawEq === "number" && Number.isFinite(rawEq) && rawEq >= 0 ? rawEq : undefined;
+  const runCmd = str(raw.run) || undefined;
+  const goals = parseGoalSpecs(raw.goals);
+  const score = parseOptionalScore(raw.score);
+
+  if (mode === "goal") {
+    if (!goals?.length) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        'Goal proposal requires a non-empty "goals" array (each with "id" and "run").',
+      );
+    }
+  } else {
+    if (!runCmd) {
+      throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a non-empty "run" command.');
+    }
+    if (!isObj(raw.score)) {
+      throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a "score" object.');
+    }
+    if (!score) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        'Proposal "score" must include non-empty "metric" and "direction" ("min" or "max").',
+      );
+    }
+  }
+
   const build = str(raw.build) || undefined;
   const check = str(raw.check) || undefined;
   const secondaryMetrics = parseMetricSpecs(raw.secondary_metrics ?? raw.secondaryMetrics);
@@ -439,18 +510,20 @@ function validateProposalInput(raw: unknown): ProposedRaw {
   const editablePaths = Array.isArray(rawEditable)
     ? rawEditable.map(str).filter(Boolean)
     : undefined;
-  const summary =
-    str(raw.summary) || `Optimize ${metric} (${direction}) via \`${runCmd.slice(0, 80)}\``;
+  const defaultSummary =
+    mode === "goal" && goals?.length
+      ? `Verify ${goals.length} goal${goals.length === 1 ? "" : "s"} (${goals
+          .map((g) => g.id)
+          .slice(0, 3)
+          .join(", ")})`
+      : `Optimize ${score?.metric ?? "metric"} (${score?.direction ?? "min"}) via \`${(runCmd ?? "").slice(0, 80)}\``;
+  const summary = str(raw.summary) || defaultSummary;
   return {
     ...(build ? { build } : {}),
-    run: runCmd,
+    ...(runCmd ? { run: runCmd } : {}),
     ...(check ? { check } : {}),
-    score: {
-      metric,
-      direction,
-      ...(minEffect !== undefined ? { minEffect } : {}),
-      ...(equivalenceBand !== undefined ? { equivalenceBand } : {}),
-    },
+    ...(score ? { score } : {}),
+    ...(goals?.length ? { goals } : {}),
     ...(secondaryMetrics ? { secondaryMetrics } : {}),
     ...(tertiaryMetrics ? { tertiaryMetrics } : {}),
     ...(guards ? { guards } : {}),
@@ -460,70 +533,95 @@ function validateProposalInput(raw: unknown): ProposedRaw {
   };
 }
 
-const PROPOSE_SCHEMA: Obj = {
-  type: "object",
-  properties: {
-    build: { type: "string", description: "Optional build command." },
-    run: {
-      type: "string",
-      description: "Required benchmark command that emits JSON metrics on its last stdout line.",
-    },
-    check: { type: "string", description: "Optional correctness check command." },
-    score: {
-      type: "object",
-      properties: {
-        metric: { type: "string" },
-        direction: { type: "string", enum: ["min", "max"] },
-        min_effect: { type: "number" },
-        equivalence_band: { type: "number" },
+function buildProposeSchema(mode: M.RunMode): Obj {
+  const isGoal = mode === "goal";
+  return {
+    type: "object",
+    properties: {
+      build: { type: "string", description: "Optional build command." },
+      run: {
+        type: "string",
+        description: isGoal
+          ? "Optional default command if shared outside goals."
+          : "Required benchmark command that emits JSON metrics on its last stdout line.",
       },
-      required: ["metric", "direction"],
-    },
-    secondary_metrics: {
-      type: "array",
-      items: {
+      check: { type: "string", description: "Optional correctness check command." },
+      goals: {
+        type: "array",
+        description:
+          "Concrete verifiable target criteria for goal mode. Each goal runs a command (pass/fail by exit code, or compares a JSON metric using op and value).",
+        items: {
+          type: "object",
+          properties: {
+            id: {
+              type: "string",
+              description: "Short unique goal identifier (e.g. tests, speed).",
+            },
+            run: { type: "string", description: "Command to execute and verify this goal." },
+            metric: { type: "string", description: "Optional JSON metric key emitted by run." },
+            op: { type: "string", enum: ["<", "<=", ">", ">=", "=="] },
+            value: { type: "number", description: "Optional numeric threshold for metric." },
+            review: { type: "boolean", description: "Optional flag requiring reviewer sign-off." },
+          },
+          required: ["id", "run"],
+        },
+      },
+      score: {
         type: "object",
         properties: {
           metric: { type: "string" },
           direction: { type: "string", enum: ["min", "max"] },
-          unit: { type: "string" },
-          label: { type: "string" },
+          min_effect: { type: "number" },
+          equivalence_band: { type: "number" },
         },
-        required: ["metric"],
+        required: ["metric", "direction"],
       },
-    },
-    tertiary_metrics: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          metric: { type: "string" },
-          direction: { type: "string", enum: ["min", "max"] },
-          unit: { type: "string" },
-          label: { type: "string" },
+      secondary_metrics: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            metric: { type: "string" },
+            direction: { type: "string", enum: ["min", "max"] },
+            unit: { type: "string" },
+            label: { type: "string" },
+          },
+          required: ["metric"],
         },
-        required: ["metric"],
       },
-    },
-    guards: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          metric: { type: "string" },
-          op: { type: "string", enum: ["<", "<=", ">", ">=", "=="] },
-          value: { type: "number" },
-          label: { type: "string" },
+      tertiary_metrics: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            metric: { type: "string" },
+            direction: { type: "string", enum: ["min", "max"] },
+            unit: { type: "string" },
+            label: { type: "string" },
+          },
+          required: ["metric"],
         },
-        required: ["metric", "op", "value"],
       },
+      guards: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            metric: { type: "string" },
+            op: { type: "string", enum: ["<", "<=", ">", ">=", "=="] },
+            value: { type: "number" },
+            label: { type: "string" },
+          },
+          required: ["metric", "op", "value"],
+        },
+      },
+      editable_paths: { type: "array", items: { type: "string" } },
+      summary: { type: "string" },
+      rationale: { type: "string" },
     },
-    editable_paths: { type: "array", items: { type: "string" } },
-    summary: { type: "string" },
-    rationale: { type: "string" },
-  },
-  required: ["run", "score", "rationale"],
-};
+    required: isGoal ? ["goals", "rationale"] : ["run", "score", "rationale"],
+  };
+}
 
 function buildBootstrapPrompt(manifest: CampaignManifest, run: M.RunState): string {
   const lines = [
@@ -544,7 +642,9 @@ function buildBootstrapPrompt(manifest: CampaignManifest, run: M.RunState): stri
     );
   }
   lines.push(
-    "\nInspect the repository using list_files and read_file, then call propose_campaign_config with a concrete, runnable benchmark setup matching this objective.",
+    manifest.mode === "goal"
+      ? "\nInspect the repository using list_files and read_file, then call propose_campaign_config with concrete, verifiable goals[] (each with id, run, and optional metric/op/value/review) plus optional build, check, guards, editable_paths, and rationale matching this objective."
+      : "\nInspect the repository using list_files and read_file, then call propose_campaign_config with a concrete, runnable benchmark setup matching this objective.",
   );
   return lines.join("\n");
 }
@@ -698,12 +798,14 @@ export async function runTeacherBootstrap(
       {
         name: "propose_campaign_config",
         description:
-          "Submit the proposed Thermite hill-climb configuration after inspecting the repository.",
-        inputSchema: PROPOSE_SCHEMA,
+          manifest.mode === "goal"
+            ? "Submit the proposed Thermite goal campaign configuration (with concrete verifiable goals) after inspecting the repository."
+            : "Submit the proposed Thermite hill-climb configuration after inspecting the repository.",
+        inputSchema: buildProposeSchema(manifest.mode),
         idempotent: true,
         writes: false,
         execute: async (input) => {
-          proposed = validateProposalInput(input);
+          proposed = validateProposalInput(input, manifest.mode);
           return { ok: true, summary: proposed.summary };
         },
       },
@@ -713,8 +815,11 @@ export async function runTeacherBootstrap(
     const readOnlyKbTools = kbTools.filter((t) => !t.writes);
     const kbBrief = (await deps.kbBriefForRole?.({ run, role: "teacher" }))?.trim();
     const baseInstructions =
-      "You are Thermite's Teacher setting up a hill-climb optimization campaign from a plain-English objective. " +
-      "Inspect the repository read-only with list_files and read_file, determine the exact build, benchmark run, correctness check, primary score metric/direction, optional secondary/tertiary metrics, safety guards, and editable paths, then call propose_campaign_config.";
+      manifest.mode === "goal"
+        ? "You are Thermite's Teacher setting up a goal campaign from a plain-English objective. " +
+          "Inspect the repository read-only with list_files and read_file, determine concrete verifiable goals[] (each with a short unique id, runnable command, and optional metric/op/value threshold or review flag), plus optional build command, correctness check, safety guards, and editable paths, then call propose_campaign_config."
+        : "You are Thermite's Teacher setting up a hill-climb optimization campaign from a plain-English objective. " +
+          "Inspect the repository read-only with list_files and read_file, determine the exact build, benchmark run, correctness check, primary score metric/direction, optional secondary/tertiary metrics, safety guards, and editable paths, then call propose_campaign_config.";
     const instructions = kbBrief ? `${baseInstructions}\n\n${kbBrief}` : baseInstructions;
     const prompt = buildBootstrapPrompt(manifest, run);
 
@@ -796,7 +901,16 @@ export async function runTeacherBootstrap(
         `Generated thermite.yaml failed validation: ${validated.errors.join("; ")}`,
       );
     }
+    if (validated.manifest.mode === "hill_climb" && !validated.manifest.run?.trim()) {
+      return await fail('Generated hill-climb thermite.yaml must define a non-empty "run".');
+    }
+    if (validated.manifest.mode === "goal" && !validated.manifest.goals?.length) {
+      return await fail("Generated goal thermite.yaml must define at least one goal.");
+    }
 
+    const includeScore =
+      validated.manifest.mode !== "goal" ||
+      Boolean(validated.manifest.scoreExplicit || acceptedProposal.score);
     const proposal: M.BootstrapProposal = {
       yaml,
       summary: acceptedProposal.summary,
@@ -805,8 +919,10 @@ export async function runTeacherBootstrap(
       ...(validated.manifest.build ? { build: validated.manifest.build } : {}),
       ...(validated.manifest.run ? { run: validated.manifest.run } : {}),
       ...(validated.manifest.check ? { check: validated.manifest.check } : {}),
-      metric: validated.manifest.score.metric,
-      direction: validated.manifest.score.direction,
+      ...(includeScore
+        ? { metric: validated.manifest.score.metric, direction: validated.manifest.score.direction }
+        : {}),
+      ...(validated.manifest.goals?.length ? { goals: validated.manifest.goals } : {}),
       ...(validated.manifest.secondaryMetrics?.length
         ? { secondaryMetrics: validated.manifest.secondaryMetrics }
         : {}),

@@ -212,18 +212,18 @@ On non-root hosts without `CAP_NET_ADMIN`, use Tailscale userspace mode or the P
 thermite init --mode hill_climb --name my-kernel
 ```
 
-Or write a minimal manifest directly — or lead a hill-climb campaign with just a `repo` and a plain-English `objective` and let Teacher inspect the repository to propose the build, benchmark, check, metrics, and safety guards:
+Or write a minimal manifest directly — or lead a `hill_climb` or `goal` campaign with just a `repo` and a plain-English `objective` and let Teacher inspect the repository to propose the build, benchmark/goals, check, metrics, and safety guards:
 
 ```yaml
-# Option A: Objective-first hill-climb (Teacher inspects repo and proposes full setup)
+# Option A: Objective-first hill-climb or goal (Teacher inspects repo and proposes full setup)
 name: my-kernel
-mode: hill_climb
+mode: hill_climb   # or: goal
 repo: https://github.com/org/my-kernel.git
 device: cpu
 objective: "Minimize p99 latency on the benchmark suite without degrading numerical accuracy."
 ```
 
-When an objective-only hill-climb starts, the run enters `bootstrapping`: Teacher 1 inspects the mirrored repo inside a read-only wall zone while streaming live thinking and tool calls to the Run Workspace (buffered at `GET /v1/runs/:runId/bootstrap/log` so refreshes never drop early steps). When Teacher submits its proposal, the run enters `awaiting_confirmation` with an editable form and live `thermite.yaml` preview — review or tweak it, then click **Approve & Start Run** (`runs.confirm_bootstrap`) or **Ask Teacher to revise** (`runs.retry_bootstrap`).
+When an objective-only `hill_climb` or `goal` campaign starts (with no `run` command, and no `goals` for `goal` mode), the run enters `bootstrapping`: Teacher 1 inspects the mirrored repo inside a read-only wall zone while streaming live thinking and tool calls to the Run Workspace (buffered at `GET /v1/runs/:runId/bootstrap/log` so refreshes never drop early steps). When Teacher submits its proposal (`run`/`score` for `hill_climb`, or structured `goals[]` for `goal`), the run enters `awaiting_confirmation` with an editable form and live `thermite.yaml` preview — review or tweak it, then click **Approve & Start Run** (`runs.confirm_bootstrap`) or **Ask Teacher to revise** (`runs.retry_bootstrap`).
 
 Or write the full hill-climb manifest up front (with optional `secondary_metrics`, `tertiary_metrics`, `guards`, multi-machine `resources.machines`, and `knowledge`):
 
