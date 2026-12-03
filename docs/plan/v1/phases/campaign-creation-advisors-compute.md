@@ -1,7 +1,7 @@
 # Campaign Creation, Multi-Advisor Models, Multi-Machine Compute, KB & Setup Polish
 
 **Track:** `Phase / Architecture`  
-**Status:** `Approved` (Researched & Swarm-Ready — 2026-12-03)  
+**Status:** `Built (2026-12-03)`  
 **Intake (Gate 1):** Owner review of v1 New Campaign, Model Picker, Compute, Knowledge Base, Providers & Plugins · Wave / Goal `v1.0`  
 **UX Mockup (Gate 4):** Update `docs/plan/v1/mockups/` or verify directly in real browser (`1440px` & `390px`, light & dark) · **LOC bound:** `<= 2,400` *(11 scoped work items across core, design-system, control, UI & docs)*
 
@@ -292,15 +292,15 @@
 ## 5. Checklist (Gate 6)
 
 **M1. Core logic / contract**
-- [ ] Pure Sans-I/O tests pass in `< 1s`: advisor model precedence (`auditor`/`strategist`/`reviewer`/`combiner` → `teacher[0]` → `roles.advisor` → `default`), cross-provider switching, `deviceMatchesPool` (`metal`/`mps`/`mlx` & `vulkan`), `validateComputePoolMatch`, and `bootstrapping` → `awaiting_confirmation` → `running` transitions.
-- [ ] Unified `core/api` parity verified across REST, policy-filtered MCP, typed client, and CLI (`npm run docs:generate` clean).
-- [ ] Security invariants verified: `run_worker`/`run_advisor` remain `403 FORBIDDEN` on all Door routes; MCP & delegated tokens remain blocked from changing provider `baseUrl` (`door.test.ts` & `providers-models.test.ts` pass unchanged); `PATCH /v1/providers/:id/endpoint` enforces `isOwnerSessionAuth` + `assertSafeProviderUrl`.
+- [x] Pure Sans-I/O tests pass in `< 1s`: advisor model precedence (`auditor`/`strategist`/`reviewer`/`combiner` → `teacher[0]` → `roles.advisor` → `default`), cross-provider switching, `deviceMatchesPool` (`metal`/`mps`/`mlx` & `vulkan`), `validateComputePoolMatch`, and `bootstrapping` → `awaiting_confirmation` → `running` transitions.
+- [x] Unified `core/api` parity verified across REST, policy-filtered MCP, typed client, and CLI (`npm run docs:generate` clean).
+- [x] Security invariants verified: `run_worker`/`run_advisor` remain `403 FORBIDDEN` on all Door routes; MCP & delegated tokens remain blocked from changing provider `baseUrl` (`door.test.ts` & `providers-models.test.ts` pass unchanged); `PATCH /v1/providers/:id/endpoint` enforces `isOwnerSessionAuth` + `assertSafeProviderUrl`.
 
 **M2. Integration, UI & docs**
-- [ ] Engine integration tests cover multi-teacher parallel fan-out + combiner + anti-loss, Teacher bootstrap streaming + confirm/retry, guard metric violation rejection, multi-machine headroom/dispatch, and singleton `KnowledgeStore` read/write + `isScopeEmpty` invalidation.
-- [ ] Real browser check at `1440px` & `390px` in light & dark (manual toggle): all 11 items verified, zero console errors, zero overflow, zero `"Value for this field."` tooltips anywhere in `packages/ui/src/`.
-- [ ] Full checks pass: `npm run check -- --all` (`typecheck`, `lint`, `check:public`, `check:design`, `test`, `build:ui`) + `node scripts/checks/public.mjs --untracked` (`0` hits in changed files).
-- [ ] Docs (`docs/_site/`, `docs/v1-quickstart.md`) updated in the same commit.
+- [x] Engine integration tests cover multi-teacher parallel fan-out + combiner + anti-loss, Teacher bootstrap streaming + confirm/retry, guard metric violation rejection, multi-machine headroom/dispatch, and singleton `KnowledgeStore` read/write + `isScopeEmpty` invalidation.
+- [x] Real browser check at `1440px` & `390px` in light & dark (manual toggle): all 11 items verified, zero console errors, zero overflow, zero `"Value for this field."` tooltips anywhere in `packages/ui/src/`.
+- [x] Full checks pass: `npm run check -- --all` (`typecheck`, `lint`, `check:public`, `check:design`, `test`, `build:ui`) + `node scripts/checks/public.mjs --untracked` (`0` hits in changed files).
+- [x] Docs (`docs/reference/api-mcp-cli.md`, `docs/v1-quickstart.md`) updated in the same commit.
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Create a hillclimb campaign with only a repo + plain-English objective, attach 2+ machines, pick models from 2 different providers across Worker / Teacher 1 / Teacher 2 / Combiner, watch Teacher's live thinking stream on the building screen, confirm the generated config, and verify findings appear in the campaign's Knowledge Base.
@@ -317,3 +317,21 @@
 4. **Provider custom URL edit security:** Keep `baseUrl` blocked on `providers.update` / MCP (`autonomous_delegate`), and expose in-place editing via an owner-session-only `PATCH /v1/providers/:providerId/endpoint` route with SSRF checks and model-cache invalidation.
 
 - **Owner Sign-Off:** `[x] Approved to build` — Owner · Date: `2026-12-03` · Ready for Wave 0 → Wave 1 (4-worker parallel swarm) → Wave 2 verification.
+
+---
+
+## 7. What the build changed
+
+**Commits on `v1` (`51 files changed, 14462 insertions(+), 1140 deletions(-)` across `8689f81d^..3d6f89fd`, including full unit/integration tests and regenerated API docs):**
+- `8689f81d` — Wave 0 contracts (`@thermite/core` advisor/multi-machine/bootstrap/KB schemas & state transitions, `@iammrduncan/magnesium` cross-provider `ModelCombobox`, empty-help `Field` guard, `:root.light`/`:root.dark` `.plugin-icon` variables, typed UI `api.ts`).
+- `5d5ab0a5` — Wave 1A (`packages/control`: YAML extensions for `models.advisors`/`merged_by`/`resources.machines`/metrics/guards/knowledge, `engine/advisors.ts` parallel multi-teacher fan-out + combiner anti-loss synthesis, `engine/bootstrap.ts` read-only wall Teacher bootstrap + `BootstrapLogBuffer`, judge guard evaluation, `scheduler.ts` KB hooks, `advisors-bootstrap.test.ts`).
+- `75bd773c` — Wave 1B (`packages/control`: multi-machine `resources.ts` headroom & pool validation, `engine/kb-bridge.ts` mediated agent KB tools & authoritative recording, singleton `KnowledgeStore` in `server.ts`/`runtime.ts`, owner-session-only `PATCH /v1/providers/:providerId/endpoint` + `GET /v1/runs/:runId/bootstrap/log`, Plugins catalog + `plugins.set_enabled` + unknown-source rejection, `compute-kb-endpoint.test.ts`).
+- `5fd887f6` — Wave 1C (`packages/ui`: cross-provider multi-advisor `ModelPicker`, multi-machine `+ Add machine` `ResourceAllocationPicker`, objective-first `CampaignsView` with `metal` pool fix & hard-block validation, live streaming `BootstrapView` + confirmation screen, `RunView` Journal tab & scrollable model popover, `ComputeView` multi-machine allocation).
+- `61cf2903` — Wave 1D (`packages/ui` & `plugins/net-wireguard`: removed `"Value for this field."` default from `useForm.bind`, fixed all 18 broken `[i]` tooltips, Installed vs. Available `PluginsTab` + `<M.PluginIcon>` across Setup/sidebar with manual light/dark CSS, `KnowledgeView` `itemCount`/auto-list/full `kb.item_get` reader/grants, `ProvidersTab` inline Edit endpoint).
+- `aed79726` — Wave 2 integration & docs (wired `createAdvisorRunner`, `runTeacherBootstrap` + `BootstrapLogBuffer`, `createKbBridge`, `needsTeacherBootstrap`, `guards`/`secondaryMetrics`/`tertiaryMetrics`, end-to-end runtime bootstrap + singleton KB test, regenerated `docs/reference/api-mcp-cli.md` with 45 `CORE_ACTIONS`, updated `docs/v1-quickstart.md`).
+- `3d6f89fd` — Wave 2 polish from browser screenshot review (`capitalizeStatus` humanizes underscores, `formatRunSidebarWord` shortens `awaiting_confirmation` → `confirm` and `bootstrapping` → `setup`, active sort rank `0` for bootstrap states, advisor branch in `packages/runner/tests/runtime.test.ts`).
+
+**Verification (`3d6f89fd`):**
+- `npm run check -- --all`: `check: ok in 43.99s` (`typecheck`: 17/17 configs, `lint`: 0 errors, `check:public`: 1020 tracked files / 0 hits, `check:design`: ok, `test`: **330/330 pass, 0 fail**, `build:ui`: 2519 modules).
+- `node --experimental-strip-types scripts/generate-api-docs.mjs --check`: `api-docs: ok`.
+- Headless Playwright verification at `1440px` and `390px` in both Light and Dark mode (via the UI manual theme toggle): **0 console errors, 0 uncaught page errors, 0 HTTP 5xx, 0 horizontal overflow, 0 occurrences of `"Value for this field."`** across New Campaign, Run Bootstrapping, Run Confirmation, Run Active/Journal, Knowledge, Setup (Providers, Plugins, Connectivity, Access tokens), and Onboarding; verified `<PluginIcon>` light/dark palette switch (`--c0` `#eaf4ff` Light → `#1b2f46` Dark) and all security invariants (`403 FORBIDDEN` for `run_worker`/`run_advisor`, `baseUrl` blocked on `providers.update`/MCP).
