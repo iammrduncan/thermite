@@ -5,6 +5,7 @@ import { ProviderMark } from "@iammrduncan/magnesium/providers";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
+  BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
@@ -28,6 +29,7 @@ import {
   useState,
 } from "react";
 import * as Api from "./api.ts";
+import { BootstrapView } from "./BootstrapView.tsx";
 import * as MP from "./ModelPicker.tsx";
 import {
   capitalizeStatus,
@@ -52,7 +54,37 @@ const RUN_TABS = [
   { id: "live", label: "Live trace" },
   { id: "attempts", label: "Attempts" },
   { id: "results", label: "Results" },
+  { id: "journal", label: "Journal" },
 ] as const;
+
+type JournalFilter = "all" | "records" | "workers" | "planner" | "advisors";
+
+const JOURNAL_FILTERS: readonly { id: JournalFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "records", label: "Records" },
+  { id: "workers", label: "Workers" },
+  { id: "planner", label: "Planner" },
+  { id: "advisors", label: "Advisors" },
+];
+
+function journalWriterBucket(hit: Api.KbHit): JournalFilter | "other" {
+  const slot = (hit.slot || "").trim().toLowerCase();
+  if (slot === "records" || hit.kind === "verdict") return "records";
+  if (slot === "planner") return "planner";
+  if (slot === "worker" || slot.startsWith("worker") || slot.startsWith("lane")) return "workers";
+  if (
+    slot === "advisor" ||
+    slot === "teacher" ||
+    slot === "auditor" ||
+    slot === "strategist" ||
+    slot === "reviewer" ||
+    slot === "combiner" ||
+    slot.startsWith("advisor")
+  ) {
+    return "advisors";
+  }
+  return "other";
+}
 
 type RunTab = (typeof RUN_TABS)[number]["id"];
 type InspectorTab = "trace" | "diff" | "steer";
@@ -102,7 +134,7 @@ function buildModelPatch(
   next: Api.RunModelConfig,
 ): Api.RunModelConfigPatch {
   const roles: Partial<Record<Api.ModelRole, Api.ModelSpec | null>> = {};
-  for (const k of ["worker", "planner", "advisor"] as const) {
+  for (const k of ["worker", "planner", "advisor", "research"] as const) {
     if (next.roles?.[k]?.modelId) roles[k] = next.roles[k];
     else if (prev?.roles?.[k]) roles[k] = null;
   }
@@ -111,10 +143,38 @@ function buildModelPatch(
     : prev?.fallback
       ? { fallback: null }
       : {};
+  const prevAdv = prev?.advisors;
+  const nextAdv = next.advisors;
+  let advisors: Api.AdvisorModelsConfigPatch | null | undefined;
+  if (nextAdv || prevAdv) {
+    const patchAdv: {
+      teachers?: readonly Api.ModelSpec[] | null;
+      combiner?: Api.ModelSpec | null;
+      combinerEnabled?: boolean | null;
+      auditor?: Api.ModelSpec | null;
+      strategist?: Api.ModelSpec | null;
+      reviewer?: Api.ModelSpec | null;
+    } = {};
+    if (nextAdv?.teachers && nextAdv.teachers.length > 0) {
+      patchAdv.teachers = nextAdv.teachers;
+    } else if (prevAdv?.teachers && prevAdv.teachers.length > 0) {
+      patchAdv.teachers = null;
+    }
+    if (nextAdv?.combiner?.modelId) patchAdv.combiner = nextAdv.combiner;
+    else if (prevAdv?.combiner) patchAdv.combiner = null;
+    if (nextAdv?.combinerEnabled !== undefined) patchAdv.combinerEnabled = nextAdv.combinerEnabled;
+    else if (prevAdv?.combinerEnabled !== undefined) patchAdv.combinerEnabled = null;
+    for (const k of ["auditor", "strategist", "reviewer"] as const) {
+      if (nextAdv?.[k]?.modelId) patchAdv[k] = nextAdv[k];
+      else if (prevAdv?.[k]) patchAdv[k] = null;
+    }
+    if (Object.keys(patchAdv).length > 0) advisors = patchAdv;
+  }
   return {
     ...(next.default && { default: next.default }),
     ...fb,
     ...(Object.keys(roles).length && { roles }),
+    ...(advisors !== undefined && { advisors }),
   };
 }
 
@@ -193,12 +253,37 @@ function readRunResources(run: Api.RunDetail): Api.ResourceAllocation | null {
   const gpuCount = num(raw.gpuCount);
   const gpuMemoryMb = num(raw.gpuMemoryMb);
   const machineId = str(raw.machineId);
+  const machines: Api.MachineResourceAllocation[] = [];
+  if (Array.isArray(raw.machines)) {
+    for (const item of raw.machines) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const mid = str(rec.machineId);
+      if (!mid) continue;
+      const mCpu = num(rec.cpuCores);
+      const mRam = num(rec.memoryMb);
+      const mGpu = num(rec.gpuCount);
+      const mVram = num(rec.gpuMemoryMb);
+      const deviceIds = Array.isArray(rec.deviceIds)
+        ? rec.deviceIds.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        : undefined;
+      machines.push({
+        machineId: mid,
+        ...(mCpu !== undefined ? { cpuCores: mCpu } : {}),
+        ...(mRam !== undefined ? { memoryMb: mRam } : {}),
+        ...(mGpu !== undefined ? { gpuCount: mGpu } : {}),
+        ...(mVram !== undefined ? { gpuMemoryMb: mVram } : {}),
+        ...(deviceIds && deviceIds.length > 0 ? { deviceIds } : {}),
+      });
+    }
+  }
   if (
     cpuCores === undefined &&
     memoryMb === undefined &&
     gpuCount === undefined &&
     gpuMemoryMb === undefined &&
-    machineId === undefined
+    machineId === undefined &&
+    machines.length === 0
   ) {
     return null;
   }
@@ -208,6 +293,7 @@ function readRunResources(run: Api.RunDetail): Api.ResourceAllocation | null {
     ...(gpuCount !== undefined ? { gpuCount } : {}),
     ...(gpuMemoryMb !== undefined ? { gpuMemoryMb } : {}),
     ...(machineId !== undefined ? { machineId } : {}),
+    ...(machines.length > 0 ? { machines } : {}),
   };
 }
 
@@ -815,6 +901,221 @@ function SteerPanel({
   );
 }
 
+function RunJournalTab({ runId, client }: { runId: string; client: ThermiteClient }) {
+  const [filter, setFilter] = useState<JournalFilter>("all");
+  const [selectedId, setSelectedId] = useState("");
+  const [itemCache, setItemCache] = useState<
+    Record<string, { loading: boolean; data?: Api.KbItemDetail; error?: string }>
+  >({});
+
+  const journal = useAsync(
+    async () => (await client.call("kb.search", { query: "", runId, limit: 50 })).hits,
+    runId,
+  );
+  const hits = journal.data ?? [];
+
+  const filtered = useMemo(
+    () => (filter === "all" ? hits : hits.filter((hit) => journalWriterBucket(hit) === filter)),
+    [hits, filter],
+  );
+
+  const loadItem = useCallback((itemId: string) => {
+    setSelectedId(itemId);
+    setItemCache((prev) => {
+      if (prev[itemId]?.data || prev[itemId]?.loading) return prev;
+      void Api.getKbItem(itemId).then(
+        (res) => setItemCache((cur) => ({ ...cur, [itemId]: { loading: false, data: res.item } })),
+        (err) =>
+          setItemCache((cur) => ({ ...cur, [itemId]: { loading: false, error: Api.errMsg(err) } })),
+      );
+      return { ...prev, [itemId]: { loading: true } };
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!filtered.length) return;
+    if (!selectedId || !filtered.some((h) => h.itemId === selectedId)) {
+      const first = filtered[0];
+      if (first) loadItem(first.itemId);
+    }
+  }, [filtered, selectedId, loadItem]);
+
+  const activeEntry = selectedId ? itemCache[selectedId] : undefined;
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex max-w-[1160px] flex-col gap-4 px-5 py-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {JOURNAL_FILTERS.map((f) => {
+              const count =
+                f.id === "all"
+                  ? hits.length
+                  : hits.filter((h) => journalWriterBucket(h) === f.id).length;
+              const active = filter === f.id;
+              return (
+                <P.Button
+                  key={f.id}
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  aria-pressed={active}
+                  onClick={() => setFilter(f.id)}
+                  className={
+                    active
+                      ? "border-brand-accent bg-brand-accent-tint text-brand-accent hover:bg-brand-accent-tint"
+                      : "bg-background text-soft hover:text-foreground"
+                  }
+                >
+                  {f.label} ({count})
+                </P.Button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2">
+            <M.Act
+              type="button"
+              icon={RefreshCwIcon}
+              disabled={journal.loading}
+              onClick={() => void journal.refresh()}
+              className="h-7.5 px-2.5 text-xs"
+            >
+              Refresh
+            </M.Act>
+            <M.Act icon={BookOpenIcon} href="#/knowledge" className="h-7.5 px-2.5 text-xs">
+              Open Knowledge Base →
+            </M.Act>
+          </div>
+        </div>
+
+        {journal.loading && <M.Loading what="Loading run journal" />}
+        {journal.error && <M.Failure said={journal.error} again={() => void journal.reload()} />}
+
+        {!journal.loading && !journal.error && filtered.length === 0 && (
+          <M.Empty
+            action={
+              <M.Act href="#/knowledge" icon={BookOpenIcon}>
+                Browse Knowledge Base
+              </M.Act>
+            }
+          >
+            {hits.length === 0
+              ? "No journal entries recorded for this run yet. Verdicts, advisor findings, and worker notes appear here automatically."
+              : `No ${filter} entries recorded for this run yet.`}
+          </M.Empty>
+        )}
+
+        {!journal.loading && !journal.error && filtered.length > 0 && (
+          <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[360px_minmax(0,1fr)]">
+            <div className="divide-y overflow-hidden rounded-md border bg-card">
+              {filtered.map((hit) => {
+                const selected = hit.itemId === selectedId;
+                return (
+                  <button
+                    key={hit.itemId}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => loadItem(hit.itemId)}
+                    className={`flex w-full cursor-pointer flex-col gap-1 px-3.5 py-2.5 text-left text-xs outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+                      selected
+                        ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
+                        : "bg-background"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="min-w-0 truncate text-[13px] font-semibold text-foreground">
+                        {hit.title}
+                      </strong>
+                      <P.Badge variant="outline" className="shrink-0 font-mono text-[10px]">
+                        {hit.kind}
+                      </P.Badge>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-quiet">
+                      {hit.slot && <span>{hit.slot}</span>}
+                      {hit.outcome && (
+                        <>
+                          <span>·</span>
+                          <span>{hit.outcome}</span>
+                        </>
+                      )}
+                    </div>
+                    {hit.snippet && (
+                      <p className="line-clamp-2 text-[11.5px] text-soft">{hit.snippet}</p>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <section className="flex min-w-0 flex-col gap-3 rounded-md border bg-card p-5">
+              {activeEntry?.loading ? (
+                <M.Loading what="Loading journal entry" />
+              ) : activeEntry?.error ? (
+                <M.Wrong said={activeEntry.error} />
+              ) : activeEntry?.data ? (
+                <>
+                  <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-3">
+                    <div className="min-w-0">
+                      <h3 className="text-base font-semibold text-foreground">
+                        {activeEntry.data.title}
+                      </h3>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-quiet">
+                        <span>slot: {activeEntry.data.slot}</span>
+                        <span>·</span>
+                        <span>kind: {activeEntry.data.kind}</span>
+                        {activeEntry.data.outcome && (
+                          <>
+                            <span>·</span>
+                            <span>outcome: {activeEntry.data.outcome}</span>
+                          </>
+                        )}
+                        <span>·</span>
+                        <span>v{activeEntry.data.version}</span>
+                        {activeEntry.data.updatedAt && (
+                          <>
+                            <span>·</span>
+                            <span>{Api.formatRelativeAge(activeEntry.data.updatedAt)}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <M.CopyId id={activeEntry.data.itemId} label="item ID" />
+                  </div>
+                  <pre className="m-0 overflow-x-auto rounded-md border bg-sidebar/50 p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                    {activeEntry.data.content || "(empty content)"}
+                  </pre>
+                  {activeEntry.data.versions && activeEntry.data.versions.length > 1 && (
+                    <M.Fold title={`Version history (${activeEntry.data.versions.length})`}>
+                      <div className="flex flex-col gap-2">
+                        {activeEntry.data.versions.map((v) => (
+                          <div
+                            key={v.version}
+                            className="rounded-md border bg-background p-2.5 text-xs"
+                          >
+                            <div className="mb-1 flex items-center justify-between gap-2 font-mono text-[11px] text-quiet">
+                              <span>
+                                v{v.version} · {v.by}
+                              </span>
+                              <span>{Api.formatRelativeAge(v.at)}</span>
+                            </div>
+                            <div className="font-medium text-foreground">{v.title}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </M.Fold>
+                  )}
+                </>
+              ) : (
+                <M.Nothing>Select an entry from the journal to read its full contents.</M.Nothing>
+              )}
+            </section>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function RunView({
   runId,
   client,
@@ -890,7 +1191,12 @@ export function RunView({
     };
   }, runId);
 
+  const run = view.data?.run ?? null;
+  const isBootstrapMode =
+    run?.status === "bootstrapping" || run?.status === "awaiting_confirmation";
+
   useEffect(() => {
+    if (!runId) return;
     setMessages([]);
     setNeedNotes({});
     setSelectedAttemptId("");
@@ -900,14 +1206,17 @@ export function RunView({
     setActErr("");
     setConfirmClose(false);
     diffRequestedRef.current.clear();
+  }, [runId]);
+
+  useEffect(() => {
+    if (isBootstrapMode) return;
     return Api.subscribeRunLive(
       runId,
       (m) => setMessages((p) => [...p.slice(-199), m]),
       setLiveStatus,
     );
-  }, [runId]);
+  }, [runId, isBootstrapMode]);
 
-  const run = view.data?.run ?? null;
   const openNeeds = view.data?.openNeeds ?? [];
   const persistedEvents = view.data?.events ?? [];
   const providers = view.data?.providers ?? [];
@@ -1727,7 +2036,7 @@ export function RunView({
                   <P.PopoverTrigger asChild>{modelTriggerBtn}</P.PopoverTrigger>
                   <P.PopoverContent
                     align="end"
-                    className="w-[380px] sm:w-[400px] gap-3 p-3.5 text-xs"
+                    className="max-h-[75vh] w-[380px] gap-3 overflow-y-auto p-3.5 text-xs sm:w-[400px]"
                   >
                     <strong className="text-[13px] font-semibold text-foreground">Run model</strong>
                     {modelEditorBody}
@@ -1919,46 +2228,50 @@ export function RunView({
         )}
       </M.WorkbenchBar>
 
-      <M.WorkbenchSubbar
-        tabs={
-          <M.Tabs
-            bare
-            label="Run views"
-            tabs={RUN_TABS.map((t) =>
-              t.id === "attempts" && chronologicalAttempts.length > 0
-                ? { ...t, count: chronologicalAttempts.length }
-                : t,
-            )}
-            chosen={tab}
-            onChoose={(id) => setTab(id as RunTab)}
-          />
-        }
-        end={
-          tab === "summary" || tab === "attempts" ? (
-            <button
-              type="button"
-              aria-pressed={tab === "attempts" ? attemptsDetailOpen : inspectorOpen}
-              onClick={() =>
-                tab === "attempts" ? setAttemptsDetailOpen((v) => !v) : setInspectorOpen((v) => !v)
-              }
-              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
-                (tab === "attempts" ? attemptsDetailOpen : inspectorOpen)
-                  ? "border-border bg-muted text-foreground"
-                  : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
-              }`}
-            >
-              <PanelRightIcon className="size-3.5" aria-hidden="true" />
-              <span>Inspector</span>
-            </button>
-          ) : run ? (
-            <span className="font-mono text-xs text-quiet">
-              {run.gitBranch || formatRunMode(run.mode)}
-            </span>
-          ) : undefined
-        }
-      />
+      {!isBootstrapMode && (
+        <M.WorkbenchSubbar
+          tabs={
+            <M.Tabs
+              bare
+              label="Run views"
+              tabs={RUN_TABS.map((t) =>
+                t.id === "attempts" && chronologicalAttempts.length > 0
+                  ? { ...t, count: chronologicalAttempts.length }
+                  : t,
+              )}
+              chosen={tab}
+              onChoose={(id) => setTab(id as RunTab)}
+            />
+          }
+          end={
+            tab === "summary" || tab === "attempts" ? (
+              <button
+                type="button"
+                aria-pressed={tab === "attempts" ? attemptsDetailOpen : inspectorOpen}
+                onClick={() =>
+                  tab === "attempts"
+                    ? setAttemptsDetailOpen((v) => !v)
+                    : setInspectorOpen((v) => !v)
+                }
+                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+                  (tab === "attempts" ? attemptsDetailOpen : inspectorOpen)
+                    ? "border-border bg-muted text-foreground"
+                    : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
+                }`}
+              >
+                <PanelRightIcon className="size-3.5" aria-hidden="true" />
+                <span>Inspector</span>
+              </button>
+            ) : run ? (
+              <span className="font-mono text-xs text-quiet">
+                {run.gitBranch || formatRunMode(run.mode)}
+              </span>
+            ) : undefined
+          }
+        />
+      )}
 
-      {run && (
+      {run && !isBootstrapMode && (
         <M.KpiStrip columns={5} label="Run summary metrics">
           <M.KpiCell
             label="Champion"
@@ -2044,7 +2357,23 @@ export function RunView({
         </div>
       )}
 
-      {!view.loading && !view.error && run && tab === "summary" && (
+      {!view.loading && !view.error && run && isBootstrapMode && (
+        <BootstrapView
+          run={run}
+          providers={providers}
+          catalog={catalog}
+          onRefresh={() => {
+            notifyRunsChanged();
+            onRunsChanged?.();
+            void view.refresh();
+          }}
+          onOpenModelPicker={() => openModelEditor(false)}
+          onCancelRun={() => setConfirmClose(true)}
+          busyAction={busy}
+        />
+      )}
+
+      {!view.loading && !view.error && run && !isBootstrapMode && tab === "summary" && (
         <M.BesideHost panel={inspectorPanel}>
           <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5">
             <div className="flex flex-col gap-4">
@@ -2159,7 +2488,7 @@ export function RunView({
         </M.BesideHost>
       )}
 
-      {!view.loading && !view.error && run && tab === "live" && (
+      {!view.loading && !view.error && run && !isBootstrapMode && tab === "live" && (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1040px] flex-col gap-4 px-5 py-5">
             <TraceFilterBar
@@ -2215,7 +2544,7 @@ export function RunView({
         </div>
       )}
 
-      {!view.loading && !view.error && run && tab === "attempts" && (
+      {!view.loading && !view.error && run && !isBootstrapMode && tab === "attempts" && (
         <M.BesideHost panel={attemptsDetailPanel}>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-4 md:overflow-hidden md:p-5">
             <AttemptsGridCard
@@ -2234,7 +2563,7 @@ export function RunView({
         </M.BesideHost>
       )}
 
-      {!view.loading && !view.error && run && tab === "results" && (
+      {!view.loading && !view.error && run && !isBootstrapMode && tab === "results" && (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1040px] flex-col gap-5 px-5 py-5">
             <M.StepChart
@@ -2404,6 +2733,10 @@ export function RunView({
             </M.Fold>
           </div>
         </div>
+      )}
+
+      {!view.loading && !view.error && run && !isBootstrapMode && tab === "journal" && (
+        <RunJournalTab runId={runId} client={client} />
       )}
 
       {isMobile && (

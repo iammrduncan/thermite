@@ -138,26 +138,29 @@ function summarizePoolAllocation(
   for (const r of openRuns) {
     const res = r.resources;
     if (!res) continue;
+    const slices = res.machines && res.machines.length > 0 ? res.machines : [res];
     let claimed = false;
-    if (typeof res.cpuCores === "number" && Number.isFinite(res.cpuCores) && res.cpuCores > 0) {
-      cpuCores += res.cpuCores;
-      claimed = true;
-    }
-    if (typeof res.memoryMb === "number" && Number.isFinite(res.memoryMb) && res.memoryMb > 0) {
-      memoryMb += res.memoryMb;
-      claimed = true;
-    }
-    if (typeof res.gpuCount === "number" && Number.isFinite(res.gpuCount) && res.gpuCount > 0) {
-      gpuCount += res.gpuCount;
-      claimed = true;
-    }
-    if (
-      typeof res.gpuMemoryMb === "number" &&
-      Number.isFinite(res.gpuMemoryMb) &&
-      res.gpuMemoryMb > 0
-    ) {
-      gpuMemoryMb += res.gpuMemoryMb;
-      claimed = true;
+    for (const s of slices) {
+      if (typeof s.cpuCores === "number" && Number.isFinite(s.cpuCores) && s.cpuCores > 0) {
+        cpuCores += s.cpuCores;
+        claimed = true;
+      }
+      if (typeof s.memoryMb === "number" && Number.isFinite(s.memoryMb) && s.memoryMb > 0) {
+        memoryMb += s.memoryMb;
+        claimed = true;
+      }
+      if (typeof s.gpuCount === "number" && Number.isFinite(s.gpuCount) && s.gpuCount > 0) {
+        gpuCount += s.gpuCount;
+        claimed = true;
+      }
+      if (
+        typeof s.gpuMemoryMb === "number" &&
+        Number.isFinite(s.gpuMemoryMb) &&
+        s.gpuMemoryMb > 0
+      ) {
+        gpuMemoryMb += s.gpuMemoryMb;
+        claimed = true;
+      }
     }
     if (claimed) runCount += 1;
   }
