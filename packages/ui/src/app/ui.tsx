@@ -13,7 +13,8 @@ export function notifyRunsChanged(): void {
 
 export function capitalizeStatus(status: string): string {
   if (!status) return "";
-  return status.charAt(0).toUpperCase() + status.slice(1);
+  const formatted = status.replace(/_/g, " ");
+  return formatted.charAt(0).toUpperCase() + formatted.slice(1);
 }
 
 export function formatRunMode(mode: string): string {
@@ -127,10 +128,14 @@ export function formatRunSidebarWord(r: Api.RunSummary): string {
     return `${r.promotedCount ?? 0}/${r.attemptsCount}`;
   }
   if (r.openNeedsCount) return "blocked";
-  return r.status;
+  if (r.status === "awaiting_confirmation") return "confirm";
+  if (r.status === "bootstrapping") return "setup";
+  return r.status.replace(/_/g, " ");
 }
 
 const RUN_STATUS_RANK: Record<string, number> = {
+  bootstrapping: 0,
+  awaiting_confirmation: 0,
   running: 0,
   paused: 1,
   completed: 2,

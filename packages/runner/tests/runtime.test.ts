@@ -270,6 +270,16 @@ describe("Runner production daemon runtime (bootRunnerDaemon)", () => {
         return {
           sessionId: spec.sessionId,
           async *runTurn(): AsyncIterable<HarnessEvent> {
+            if (spec.role === "advisor") {
+              yield {
+                type: "text_delta",
+                delta: JSON.stringify({
+                  finding: { kind: "clean", summary: "Scripted advisor check passed." },
+                }),
+              };
+              yield { type: "turn_end", stopReason: "end_turn" };
+              return;
+            }
             const writeTool = spec.tools.find((t) => t.name === "write_file");
             assert.ok(writeTool);
             const ac = new AbortController();
