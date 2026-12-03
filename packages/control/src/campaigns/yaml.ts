@@ -275,6 +275,7 @@ const KnowledgeS = o({
   collectionId: opt,
   readableCollections: arr(ne).optional(),
   ownRunOnly: b.optional(),
+  briefingItemIds: arr(n.int().positive()).optional(),
   briefing: arr(BriefingEntryS).optional(),
 });
 const S1 = { metric: ne.default("time_s"), direction: en(["min", "max"]).default("min") };
@@ -402,6 +403,10 @@ const normKnowledge = (v: unknown): unknown => {
     "collectionId:collection_id",
     "readableCollections:readable_collections",
     "ownRunOnly:own_run_only",
+    "briefingItemIds:briefing_items",
+    "briefingItemIds:briefing_item_ids",
+    "briefing:briefing_text",
+    "briefing:briefingText",
   );
   if (k.briefing !== undefined) k.briefing = normBriefing(k.briefing);
   return k;

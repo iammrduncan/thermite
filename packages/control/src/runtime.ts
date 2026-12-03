@@ -68,13 +68,23 @@ import {
   parseCampaignYaml,
 } from "./campaigns/index.ts";
 import {
+  BootstrapLogBuffer,
+  createAdvisorRunner,
   createCampaignEngine,
+  createKbBridge,
+  type EngineKbContext,
+  type EngineKbRole,
   type HarnessModelConfig,
   type JobRunContext,
   type JobRunner,
   type JobRunResult,
+  type KbBridgeRole,
+  type RecordAdvisorHookInput,
+  type RecordResearchHookInput,
+  type RecordVerdictHookInput,
   type ResolvedAttemptModel,
   registerDefaultJudge,
+  runTeacherBootstrap,
   type StatisticalJudgeOptions,
 } from "./engine/index.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
@@ -1020,9 +1030,13 @@ export async function bootControlRuntime(
     }:${port}`;
 
     const gitBaseUrl = () => (publicControlUrl ? publicControlUrl.replace(/\/+$/, "") : serverUrl);
-    const publishLive = (runId: string, payload: Record<string, unknown>) => {
+    const publishLive = (
+      runId: string,
+      payload: Readonly<Record<string, unknown>>,
+      channel = "control",
+    ) => {
       void rawBus
-        .publishLive(runLiveSubject(runId, "control"), { runId, at: Date.now(), ...payload })
+        .publishLive(runLiveSubject(runId, channel), { runId, at: Date.now(), ...payload })
         .catch(() => {});
     };
     const openNeed = async (runId: string, summary: string, tag: string) => {
@@ -1275,6 +1289,155 @@ export async function bootControlRuntime(
       return null;
     };
 
+    const kb = createKnowledgeStore({ sql, pluginHost: pluginHostProxy, bus: serverBus });
+    const kbBridge = createKbBridge(kb);
+    const bootstrapLogBuffer = new BootstrapLogBuffer();
+    const activeBootstraps = new Map<string, ActiveRun>();
+    const pendingBootstrapRestarts = new Set<string>();
+
+    const toKbBridgeRole = (role: EngineKbRole): KbBridgeRole =>
+      role === "combiner" || role === "advisor" ? "teacher" : role;
+    const kbToolsForRole = (ctx: EngineKbContext) =>
+      kbBridge.buildKbTools({
+        runId: ctx.run.runId,
+        campaignId: ctx.run.campaignId,
+        collectionId: ctx.run.config.kb?.collectionId,
+        readableCollections: ctx.run.config.kb?.readableCollections,
+        ownRunOnly: ctx.run.config.kb?.ownRunOnly,
+        role: toKbBridgeRole(ctx.role),
+        laneId: ctx.laneId,
+        attemptId: ctx.attemptId,
+        run: ctx.run,
+      });
+    const kbBriefForRole = async (ctx: EngineKbContext) => {
+      const text = await kbBridge.buildRoleBriefSection({
+        runId: ctx.run.runId,
+        campaignId: ctx.run.campaignId,
+        collectionId: ctx.run.config.kb?.collectionId,
+        readableCollections: ctx.run.config.kb?.readableCollections,
+        ownRunOnly: ctx.run.config.kb?.ownRunOnly,
+        role: toKbBridgeRole(ctx.role),
+        laneId: ctx.laneId,
+        attemptId: ctx.attemptId,
+        run: ctx.run,
+      });
+      return text || undefined;
+    };
+    const makeHarness = (runId: string, forwardLiveEvents = true): HarnessPlugin =>
+      opts.harness ??
+      (() => {
+        const base = createLibfxHarnessPlugin({
+          runId,
+          scratchDir: join(scratchDir, sanitizeId(runId, "run")),
+          fetch: opts.fetch,
+          ...(forwardLiveEvents
+            ? {
+                onLiveEvent: (subj, ev) => {
+                  void rawBus.publishLive(subj, ev).catch(() => {});
+                },
+              }
+            : {}),
+        });
+        return {
+          ...base,
+          openSession: (spec) =>
+            base.openSession({
+              ...spec,
+              persistence: spec.persistence ?? createPgHarnessPersistence(sql, spec.sessionId),
+            }),
+        };
+      })();
+
+    const runBootstrapCoordinator = async (runId: string, signal: AbortSignal): Promise<void> => {
+      const [rec, srv] = [recordRef, server];
+      if (!rec || !srv || signal.aborted || closed) return;
+      const initialRun = rec.getState().runs[runId];
+      if (initialRun?.status !== "bootstrapping") return;
+
+      const harness = makeHarness(runId, false);
+      await runTeacherBootstrap(
+        {
+          record: rec,
+          harness,
+          wall,
+          worktrees,
+          resolveModel: (req) =>
+            resolveAttemptModel({
+              run: rec.getState().runs[req.runId] ?? initialRun,
+              role: req.role,
+              laneId: req.laneId,
+              specOverride: req.specOverride,
+              harnessId: harness.id,
+              providerStore,
+              modelCache: srv.providerModelCache,
+              fetch: opts.fetch,
+              skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
+            }),
+          scratchRoot: scratchDir,
+          getCampaignYaml: async (campaignId) => {
+            const [row] = await sql<{ yaml: string; repo_url: string | null }>`
+              SELECT yaml, repo_url FROM thermite_campaigns WHERE campaign_id = ${campaignId}
+            `;
+            return row ? { yaml: String(row.yaml ?? ""), repoUrl: row.repo_url } : null;
+          },
+          resolveRepoSource: async (campaignId, manifest, repoUrl) => {
+            const cached = await resolveRepo(
+              {
+                campaign_id: campaignId,
+                name: manifest.name,
+                mode: manifest.mode,
+                yaml: "",
+                repo_url: repoUrl ?? null,
+              },
+              manifest,
+            );
+            return cached ? { repoId: cached.repoId } : null;
+          },
+          publishLive,
+          logBuffer: bootstrapLogBuffer,
+          kbToolsForRole,
+          kbBriefForRole,
+        },
+        runId,
+        signal,
+      );
+    };
+
+    const startBootstrapLoop = (runId: string) => {
+      if (closed) return;
+      const existing = activeBootstraps.get(runId);
+      if (existing) {
+        if (existing.ac.signal.aborted) pendingBootstrapRestarts.add(runId);
+        return;
+      }
+      pendingBootstrapRestarts.delete(runId);
+      const ac = new AbortController();
+      const entry: ActiveRun = { ac, done: Promise.resolve() };
+      const done = runBootstrapCoordinator(runId, ac.signal)
+        .catch((err) => {
+          if (!ac.signal.aborted && !closed) {
+            log(`run ${runId} bootstrap error: ${errMsg(err)}`);
+          }
+        })
+        .finally(() => {
+          if (activeBootstraps.get(runId) === entry) activeBootstraps.delete(runId);
+          if (
+            !closed &&
+            pendingBootstrapRestarts.delete(runId) &&
+            recordRef?.getState().runs[runId]?.status === "bootstrapping"
+          ) {
+            bootstrapLogBuffer.clear(runId);
+            startBootstrapLoop(runId);
+          }
+        });
+      entry.done = done;
+      activeBootstraps.set(runId, entry);
+    };
+    const stopBootstrapLoop = (runId: string, reason: string) => {
+      pendingBootstrapRestarts.delete(runId);
+      activeBootstraps.get(runId)?.ac.abort(reason);
+    };
+
     const runCoordinator = async (runId: string, signal: AbortSignal): Promise<void> => {
       const [rec, srv] = [recordRef, server];
       if (!rec || !srv || signal.aborted || closed) return;
@@ -1331,50 +1494,110 @@ export async function bootControlRuntime(
         return;
       }
 
-      const harness: HarnessPlugin =
-        opts.harness ??
-        (() => {
-          const base = createLibfxHarnessPlugin({
-            runId,
-            scratchDir: join(scratchDir, sanitizeId(runId, "run")),
-            fetch: opts.fetch,
-            onLiveEvent: (subj, ev) => {
-              void rawBus.publishLive(subj, ev).catch(() => {});
-            },
-          });
-          return {
-            ...base,
-            openSession: (spec) =>
-              base.openSession({
-                ...spec,
-                persistence: spec.persistence ?? createPgHarnessPersistence(sql, spec.sessionId),
-              }),
-          };
-        })();
+      const harness = makeHarness(runId, true);
 
       const runTurnControllers = new Set<AbortController>();
       const onTurnDone = (rid: string) => {
         for (const ac of runTurnControllers) unregisterWorkerTurn(rid, ac);
         runTurnControllers.clear();
       };
+      const resolveModel = (req: {
+        runId: string;
+        role: ModelRole;
+        laneId?: string;
+        specOverride?: ModelSpec;
+      }) =>
+        resolveAttemptModel({
+          run: rec.getState().runs[req.runId] ?? initialRun,
+          role: req.role,
+          laneId: req.laneId,
+          specOverride: req.specOverride,
+          harnessId: harness.id,
+          providerStore,
+          modelCache: srv.providerModelCache,
+          fetch: opts.fetch,
+          skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
+        });
+      const advisorRunner = createAdvisorRunner({
+        harness,
+        resolveModel,
+        dispatch: (ev) => rec.dispatch(ev),
+        runSignal: signal,
+        publishLive,
+        kbToolsForRole,
+        kbBriefForRole,
+      });
+      const onRecordVerdict = async (input: RecordVerdictHookInput) => {
+        const curState = rec.getState();
+        const curRun = curState.runs[input.runId];
+        if (!curRun) return;
+        const att = curState.attempts[input.attemptId];
+        await kbBridge.recordAttemptVerdict({
+          collectionId: curRun.config.kb?.collectionId,
+          campaignId: curRun.campaignId,
+          runId: input.runId,
+          attemptId: input.attemptId,
+          laneId: input.laneId ?? att?.laneId,
+          commitRef: att?.commitRef,
+          summary: att?.summary,
+          verdict: input.verdict,
+          promoted: input.promoted,
+        });
+      };
+      const onRecordAdvisor = async (input: RecordAdvisorHookInput) => {
+        const curRun = rec.getState().runs[input.runId];
+        if (!curRun) return;
+        await kbBridge.recordAdvisorOutcome({
+          collectionId: curRun.config.kb?.collectionId,
+          campaignId: curRun.campaignId,
+          runId: input.runId,
+          role: input.role,
+          targetId: input.targetId,
+          finding: input.finding,
+          directives: input.directives,
+        });
+      };
+      const onRecordResearch = async (input: RecordResearchHookInput) => {
+        const curRun = rec.getState().runs[input.runId];
+        if (!curRun) return;
+        const collectionId = curRun.config.kb?.collectionId;
+        for (const s of input.archived) {
+          await kbBridge.recordResearchArtifact({
+            collectionId,
+            campaignId: curRun.campaignId,
+            runId: input.runId,
+            kind: "source",
+            ref: `source:${s.sourceId}`,
+            title: s.title || s.url,
+            content: `URL: ${s.url}\nSHA-256: ${s.sha256}\n\n${s.text}`,
+            meta: { sourceId: s.sourceId, url: s.url, sha256: s.sha256, bytes: s.bytes },
+          });
+        }
+        await kbBridge.recordResearchArtifact({
+          collectionId,
+          campaignId: curRun.campaignId,
+          runId: input.runId,
+          kind: "doc",
+          ref: `report:${input.attemptId}`,
+          title: `Research report: ${input.topic}`,
+          content: input.report,
+          outcome: input.verdict.outcome,
+          meta: {
+            attemptId: input.attemptId,
+            topic: input.topic,
+            verifiedCitations: input.verifiedCitations.length,
+            archivedSources: input.archived.length,
+          },
+        });
+      };
       const engineHooks = {
-        modelConfig: (req: {
-          runId: string;
-          role: ModelRole;
-          laneId?: string;
-          specOverride?: ModelSpec;
-        }) =>
-          resolveAttemptModel({
-            run: rec.getState().runs[req.runId] ?? initialRun,
-            role: req.role,
-            laneId: req.laneId,
-            specOverride: req.specOverride,
-            harnessId: harness.id,
-            providerStore,
-            modelCache: srv.providerModelCache,
-            fetch: opts.fetch,
-            skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
-          }),
+        modelConfig: resolveModel,
+        onAdvisor: advisorRunner.onAdvisor,
+        kbToolsForRole,
+        kbBriefForRole,
+        onRecordVerdict,
+        onRecordAdvisor,
+        onRecordResearch,
         runSignal: signal,
         getTurnSignal: (rid: string) => {
           const ac = new AbortController();
@@ -1726,6 +1949,13 @@ export async function bootControlRuntime(
                       minEffect: manifest.score?.minEffect,
                       blocks: opts.hillClimbBlocks ?? 4,
                       heldOutCases: Object.keys(snapshot.hiddenCases),
+                      ...(manifest.guards?.length ? { guards: manifest.guards } : {}),
+                      ...(manifest.secondaryMetrics?.length
+                        ? { secondaryMetrics: manifest.secondaryMetrics }
+                        : {}),
+                      ...(manifest.tertiaryMetrics?.length
+                        ? { tertiaryMetrics: manifest.tertiaryMetrics }
+                        : {}),
                     });
               if (res.abortedBySwitch) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
@@ -1832,12 +2062,28 @@ export async function bootControlRuntime(
       if (ef.kind !== "persist_pg") return;
       for (const { event: ev } of ef.events) {
         if (ev.type === "run.created") {
-          if (ev.initialStatus !== "bootstrapping") startRunLoop(ev.runId);
+          if (ev.initialStatus === "bootstrapping") startBootstrapLoop(ev.runId);
+          else startRunLoop(ev.runId);
+        } else if (ev.type === "run.bootstrap_retry") {
+          const existing = activeBootstraps.get(ev.runId);
+          if (existing) {
+            pendingBootstrapRestarts.add(ev.runId);
+            existing.ac.abort("retry");
+          } else {
+            bootstrapLogBuffer.clear(ev.runId);
+            startBootstrapLoop(ev.runId);
+          }
         } else if (ev.type === "run.bootstrap_confirmed") {
+          stopBootstrapLoop(ev.runId, "confirmed");
           startRunLoop(ev.runId);
         } else if (ev.type === "run.status_changed") {
-          if (ev.status === "running") startRunLoop(ev.runId);
-          else stopRunLoop(ev.runId, ev.status);
+          if (ev.status === "running") {
+            startRunLoop(ev.runId);
+          } else {
+            stopRunLoop(ev.runId, ev.status);
+            stopBootstrapLoop(ev.runId, ev.status);
+            if (ev.status === "closed") bootstrapLogBuffer.clear(ev.runId);
+          }
         } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
           abortActiveWorkerTurn(ev.runId);
         } else if (ev.type === "need.resolved") {
@@ -1949,8 +2195,6 @@ export async function bootControlRuntime(
       });
     };
 
-    const kb = createKnowledgeStore({ sql, pluginHost: pluginHostProxy, bus: serverBus });
-
     // 10. Boot Control server first so bound port is known for PluginHost.localUrl (#17)
     server = await createControlServer({
       sql,
@@ -1986,6 +2230,7 @@ export async function bootControlRuntime(
       onPluginUninstall,
       onPluginSetEnabled,
       onReverifyMachine: reverifyMachineWall,
+      getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
     });
     doorRef = server.door;
     recordRef = server.record;
@@ -2193,6 +2438,7 @@ export async function bootControlRuntime(
     if (opts.autoResumeRuns !== false) {
       for (const r of Object.values(server.record.getState().runs)) {
         if (r.status === "running") startRunLoop(r.runId);
+        else if (r.status === "bootstrapping") startBootstrapLoop(r.runId);
       }
     }
 
@@ -2202,11 +2448,13 @@ export async function bootControlRuntime(
         closePromise = (async () => {
           closed = true;
           pendingRestarts.clear();
+          pendingBootstrapRestarts.clear();
           for (const wake of [...hbWaiters]) wake();
           hbWaiters.clear();
           for (const probe of selfTestJobs.values()) clearTimeout(probe.timer);
           selfTestJobs.clear();
           for (const active of activeRuns.values()) active.ac.abort("shutdown");
+          for (const active of activeBootstraps.values()) active.ac.abort("shutdown");
           for (const set of activeWorkerTurns.values()) {
             for (const ac of set) ac.abort("shutdown");
           }
@@ -2216,8 +2464,12 @@ export async function bootControlRuntime(
             pendingJobs.delete(jid);
             p.reject(new ThermiteError("CONFLICT", `Control shutting down; job ${jid} aborted.`));
           }
-          await Promise.allSettled([...activeRuns.values()].map((a) => a.done));
+          await Promise.allSettled([
+            ...[...activeRuns.values()].map((a) => a.done),
+            ...[...activeBootstraps.values()].map((a) => a.done),
+          ]);
           activeRuns.clear();
+          activeBootstraps.clear();
           await Promise.allSettled([...pendingResumes]);
           pendingResumes.clear();
           await unloadAllPlugins();

@@ -376,14 +376,16 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
         assert.deepEqual(inst2, { name: "p2p-webrtc", version: "1.0.0", installed: true });
         assert.ok(rt1.pluginHost.getPlugin("p2p-webrtc"));
 
-        // 4. Non-disk mock install preserves existing DB insert behavior cleanly
-        const mockInst = await rt1.server.door.execute(
-          "plugins.install",
-          { source: "@thermite/plugin-example" },
-          auth,
+        // 4. Unknown non-disk plugin source is rejected cleanly instead of inserting a fake row
+        await assert.rejects(
+          () =>
+            rt1.server.door.execute(
+              "plugins.install",
+              { source: "@thermite/plugin-example" },
+              auth,
+            ),
+          (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
         );
-        assert.deepEqual(mockInst, { name: "plugin-example", version: "1.0.0", installed: true });
-        await rt1.server.door.execute("plugins.uninstall", { pluginName: "plugin-example" }, auth);
 
         // 5. Uninstall p2p-webrtc live -> action gone, UI route 404, pluginHost.getPlugin is null
         const uninst = await rt1.server.door.execute(

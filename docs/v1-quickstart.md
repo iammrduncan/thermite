@@ -65,7 +65,7 @@ What `setup.sh` provisions:
 Onboarding state persists in PostgreSQL so refreshing or restarting resumes where you left off:
 
 1. **Create owner account:** Pick a username and password (`POST /v1/auth/bootstrap`). Issues an `HttpOnly` session cookie.
-2. **Connect a model provider:** Choose from the embedded catalog (Anthropic, OpenAI, OpenRouter, or a keyless LAN HTTP local server such as Ollama, vLLM, or llama.cpp). Click **Test** to run an SSRF-hardened live check before saving (`Skip for now` stays available for judge-only runs). Later, use **Setup › Providers** to set a **Default model** per provider, refresh its live `/models` list, or choose the **Workspace default** provider.
+2. **Connect a model provider:** Choose from the embedded catalog (Anthropic, OpenAI, OpenRouter, or a keyless LAN HTTP local server such as Ollama, vLLM, or llama.cpp). Click **Test** to run an SSRF-hardened live check before saving (`Skip for now` stays available for judge-only runs). Later, use **Setup › Providers** to set a **Default model** per provider, refresh its live `/models` list, edit a custom provider endpoint (`baseUrl`) in place via the owner-session-only **Edit endpoint** form (`PATCH /v1/providers/:providerId/endpoint`), or choose the **Workspace default** provider.
 3. **Run something real (`matmul-cpu`):** Click **Run `matmul-cpu` sample** to baseline and launch the pre-bundled 60-second CPU matrix-multiplication campaign on your local runner, or switch to **Point at your own repository**.
 
 ---
@@ -212,9 +212,23 @@ On non-root hosts without `CAP_NET_ADMIN`, use Tailscale userspace mode or the P
 thermite init --mode hill_climb --name my-kernel
 ```
 
-Or write a minimal 12-line manifest directly:
+Or write a minimal manifest directly — or lead a hill-climb campaign with just a `repo` and a plain-English `objective` and let Teacher inspect the repository to propose the build, benchmark, check, metrics, and safety guards:
 
 ```yaml
+# Option A: Objective-first hill-climb (Teacher inspects repo and proposes full setup)
+name: my-kernel
+mode: hill_climb
+repo: https://github.com/org/my-kernel.git
+device: cpu
+objective: "Minimize p99 latency on the benchmark suite without degrading numerical accuracy."
+```
+
+When an objective-only hill-climb starts, the run enters `bootstrapping`: Teacher 1 inspects the mirrored repo inside a read-only wall zone while streaming live thinking and tool calls to the Run Workspace (buffered at `GET /v1/runs/:runId/bootstrap/log` so refreshes never drop early steps). When Teacher submits its proposal, the run enters `awaiting_confirmation` with an editable form and live `thermite.yaml` preview — review or tweak it, then click **Approve & Start Run** (`runs.confirm_bootstrap`) or **Ask Teacher to revise** (`runs.retry_bootstrap`).
+
+Or write the full hill-climb manifest up front (with optional `secondary_metrics`, `tertiary_metrics`, `guards`, multi-machine `resources.machines`, and `knowledge`):
+
+```yaml
+# Option B: Explicit hill-climb manifest
 name: my-kernel
 mode: hill_climb
 repo: https://github.com/org/my-kernel.git
@@ -227,8 +241,29 @@ cases:
   large: { size: 512 }
   held: { size: 384, hidden: true }
 score: { metric: time_ms, direction: min }
+secondary_metrics:
+  - { metric: peak_mb, direction: min, unit: MiB }
+guards:
+  - { metric: max_err, op: "<=", value: 1e-6, label: "Accuracy guard" }
 git: { onChampion: push, branch: thermite/my-kernel }
 ```
+
+### Multi-Machine Compute Allocation & Hard Device-Pool Validation
+
+In **Campaigns › New campaign**, use **Compute allocation** (`+ Add machine`) to attach one or more online runners (`cpu`, `cuda`, `metal` — also matching `mps`/`mlx` aliases — `rocm`, or `vulkan-gpu`) with per-machine CPU, RAM, and GPU slices (`resources.machines[]`). Multi-machine runs schedule concurrent worker lanes across the attached machines. Both the UI and Control (`campaigns.dry_run`, `campaigns.create`, `runs.start`) hard-block launch whenever attached machines are offline, lack the target device pool, allocate `0` GPUs for a GPU pool, or exceed remaining headroom (research campaigns run on Control and skip runner pool checks).
+
+```yaml
+resources:
+  machines:
+    - { machine_id: mach_gpu_a, cpu_cores: 8, memory_mb: 16384, gpu_count: 1 }
+    - { machine_id: mach_gpu_b, cpu_cores: 8, memory_mb: 16384, gpu_count: 1 }
+```
+
+### Knowledge Base Auto-Collections, Briefings & Run Journal
+
+- **Campaign collection & grants:** `campaigns.create` automatically creates a campaign KB collection and applies any `readableCollectionIds` (or YAML `knowledge.readable_collections`) grants. Use **Knowledge** to browse collection item counts and recent items immediately without typing a query, inspect full item bodies and version history (`kb.item_get`), and manage **Reads** / **Read by** grants (`kb.grants_list`, `kb.grant_create`, `kb.grant_revoke`).
+- **Briefings & mediated agent tools:** Attach readable collections, KB briefing items (`briefing_items`), or a briefing note (`briefing_text`) under **Knowledge & briefing** on New Campaign (or `runs.start`). Control mediates `kb_search`, `kb_read`, and `kb_write` in-process with server-bound `collectionId`/`runId`/`slot` (`auditor` and `reviewer` stay read-only and never see worker self-justification notes, while internal `run_worker`/`run_advisor` tokens stay `403 FORBIDDEN` on all Door/MCP routes).
+- **Authoritative records:** The engine automatically records judged/promoted verdicts, advisor findings/directives, and archived research sources/reports into the campaign collection (`slot: "records"`), viewable live on the Run Workspace **Journal** tab.
 
 Goal and Research campaigns use the same manifest format:
 
@@ -288,13 +323,23 @@ model:
   model: claude-sonnet-4-5
   effort: high
 
-# Or split roles / fallback / lanes under models:
+# Or split roles / advisors / fallback / lanes across ANY connected provider under models:
 # models:
 #   default: { provider_kind: anthropic, model: claude-sonnet-4-5, effort: medium }
 #   fallback: { provider_kind: openai, model: gpt-5.4, effort: low }
 #   roles:
 #     planner: { provider_kind: anthropic, model: claude-opus-4-1, effort: high }
+#   advisors:
+#     teachers:
+#       - { provider_kind: anthropic, model: claude-opus-4-1, effort: high }
+#       - { provider_kind: openai, model: gpt-5.4, effort: high }
+#     combiner: { provider_kind: anthropic, model: claude-sonnet-4-5 } # defaults to Teacher 1 when >=2 teachers; set combiner: false to disable
+#     auditor: { provider_kind: openai, model: gpt-5.4 }               # defaults to Teacher 1
+#     strategist: { provider_kind: anthropic, model: claude-opus-4-1 } # defaults to Teacher 1
+#     reviewer: { provider_kind: openai, model: gpt-5.4 }              # defaults to Teacher 1
 ```
+
+Advisor model precedence cascades cleanly without cross-provider model-ID bleed: `auditor`, `strategist`, `reviewer`, and `combiner` inherit from **Teacher 1** (`teachers[0]`), which inherits from `roles.advisor` and then `default`. When 2–5 teachers are configured, Control fans them out in parallel (tolerating partial failures) and runs the combiner with an anti-loss check so unique teacher directives are never silently dropped.
 
 3. **Per-run selection at launch & live mid-run switching (authoritative):** `runs.start` snapshots the resolved `{ providerId, providerKind, modelId, effort }` into `run.created`, and every submitted attempt stamps immutable `{ providerId, providerKind, providerName, modelId, effort, harness }` provenance in `EVENTS` (visible in **Attempts**, **Attempt Diff**, **Results**, and the **Explorer** `Model` facet).
 
@@ -320,7 +365,11 @@ thermite runs update-config <runId> \
   --apply-mode apply_now
 ```
 
-In the Web UI, pick models in **Campaigns › New campaign** (`Model` section above Compute allocation) or switch live from the **Run Workspace** topbar Model button (with collapsed `Role overrides & fallback`, auto-clearing `Next attempt` strip + `Undo`, and 1-click **Change model → Save & resume** recovery if a provider rejects a model with `model_not_found`). Raw provider credentials and `baseUrl` remain outside MCP and `providers.update`, and internal `run_worker` / `run_advisor` agents stay structurally blocked from the Control Door and Judge.
+In the Web UI, pick models across **any connected provider** in **Campaigns › New campaign** (`Model` section with collapsed `Role overrides & fallback` covering `Worker`, `Planner`, `Teacher 1..5`, `Combiner`, `Auditor`, `Strategist`, `Reviewer`, and `Fallback`) or switch live from the **Run Workspace** topbar Model button (with auto-clearing `Next attempt` strip + `Undo`, and 1-click **Change model → Save & resume** recovery if a provider rejects a model with `model_not_found`). Raw provider credentials and `baseUrl` remain strictly rejected by `providers.update` and MCP; editing a provider's custom `baseUrl` in place is restricted to the owner-session-only **Setup › Providers › Edit endpoint** route (`PATCH /v1/providers/:providerId/endpoint`). Internal `run_worker` / `run_advisor` agents stay structurally blocked from the Control Door and Judge.
+
+### Setup › Plugins (Installed vs. Available & Deterministic Fingerprints)
+
+**Setup › Plugins** separates **Installed plugins** (with Enable/Disable toggles via `plugins.set_enabled`, Uninstall, and a `Default` badge for plugins seeded via `THERMITE_ENABLE_PLUGINS`) from **Available bundled plugins** discovered from `plugins/` (with 1-click Install). Unknown plugin sources are rejected by `plugins.install` instead of inserting placeholder rows. Every plugin row, Setup plugin tab, and sidebar plugin tab renders a deterministic `<PluginIcon>` bloom fingerprint that adapts automatically to both Light and Dark themes.
 
 ---
 

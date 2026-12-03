@@ -18,6 +18,7 @@ import {
   type CampaignManifest,
   computeHostProportionalLimits,
   manifestToRunConfig,
+  needsTeacherBootstrap,
   parseCampaignYaml,
 } from "../campaigns/index.ts";
 import { createKnowledgeStore, type KbCollection, type KnowledgeStore } from "../kb/index.ts";
@@ -598,6 +599,41 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         if (!firstOverrideErr) firstOverrideErr = msg;
       }
     }
+    const willBootstrap = Boolean(manifest && needsTeacherBootstrap(manifest));
+    if (willBootstrap) {
+      const baseModels: M.RunModelConfig = {
+        default: {
+          providerId: prov.id,
+          providerKind: prov.kind,
+          modelId,
+          ...(effort ? { effort } : {}),
+        },
+        ...(manifest?.models?.roles ? { roles: manifest.models.roles } : {}),
+        ...(manifest?.models?.advisors ? { advisors: manifest.models.advisors } : {}),
+      };
+      const teacher1 = M.resolveAdvisorModelSpec(
+        {
+          mode: manifest?.mode ?? "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          models: baseModels,
+        },
+        "teacher",
+      );
+      if (teacher1 && (teacher1.providerId || teacher1.providerKind)) {
+        const tProv = pickProvider(ps.enabled, ps.wsDef, teacher1);
+        if (!tProv) {
+          const target = teacher1.providerKind ?? teacher1.providerId ?? "enabled provider";
+          const msg = `No enabled provider matches Teacher 1 bootstrap model ("${target}").`;
+          if (!warnings.includes(msg)) warnings.push(msg);
+          if (!firstOverrideErr) firstOverrideErr = msg;
+        } else if (!(teacher1.modelId ?? defaultModelOf(tProv))) {
+          const msg = `Teacher 1 provider "${tProv.name}" has no default model configured for bootstrap.`;
+          if (!warnings.includes(msg)) warnings.push(msg);
+          if (!firstOverrideErr) firstOverrideErr = msg;
+        }
+      }
+    }
     if (firstOverrideErr) {
       return { ok: false, ...base, modelId, summary: firstOverrideErr };
     }
@@ -1059,7 +1095,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       const modelCheck = p.valid ? await buildDryRunModelCheck(p.manifest, warnings) : undefined;
       const hwPart = hwSummary ? `; ${hwSummary}` : "";
-      const planSummary = `${p.mode} on ${dev} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
+      const bootPart =
+        p.valid && p.manifest && needsTeacherBootstrap(p.manifest)
+          ? " — Teacher bootstrap from objective"
+          : "";
+      const planSummary = `${p.mode} on ${dev}${bootPart} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
       const valid = p.valid && errors.length === 0;
       return {
         valid,
@@ -1081,7 +1121,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       assertComputePool(st(), p.mode, dev, p.manifest?.resources, {
         checkHeadroomOnAttached: false,
       });
-      const verifiedReadable = await verifyReadableCollectionIds(readableCollectionIds, grant);
+      const mfReadable = p.manifest?.knowledge?.readableCollections ?? [];
+      const verifiedReadable = await verifyReadableCollectionIds(
+        [...mfReadable, ...(readableCollectionIds ?? [])],
+        grant,
+      );
       const [campaignId, createdAt] = [rnd("cmp"), iso(nowMs)];
       await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${repoUrl ?? null},${createdAt})`;
       const col = await ensureCampaignCollection(campaignId, name);
@@ -1239,21 +1283,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
 
       const campCol = await ensureCampaignCollection(campaignId, cmpName);
-      const mfRaw = mf as Record<S, unknown> | undefined;
-      const mfKb =
-        mfRaw?.knowledge && typeof mfRaw.knowledge === "object" && !Array.isArray(mfRaw.knowledge)
-          ? (mfRaw.knowledge as Record<S, unknown>)
-          : undefined;
-      const mfReadable = Array.isArray(mfKb?.readableCollections)
-        ? mfKb.readableCollections.filter((x): x is S => typeof x === "string")
-        : [];
+      const mfKb = mf?.knowledge;
+      const mfReadable = mfKb?.readableCollections ?? [];
       const verifiedExtraCols = await verifyReadableCollectionIds(
         [...mfReadable, ...(readableCollectionIds ?? [])],
         grant,
       );
       const scopeCollections = [...new Set([campCol.collectionId, ...verifiedExtraCols])];
-      const effOwnRunOnly =
-        ownRunOnly ?? (typeof mfKb?.ownRunOnly === "boolean" ? mfKb.ownRunOnly : false);
+      const effOwnRunOnly = ownRunOnly ?? mfKb?.ownRunOnly ?? false;
 
       const runId = rnd("run");
       await kb.setRunScope(runId, { ownRunOnly: effOwnRunOnly, collections: scopeCollections });
@@ -1261,7 +1298,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const readableSet = new Set(resolvedScope.collectionIds);
 
       const briefing: M.RunBriefingEntry[] = [];
-      for (const itemId of [...new Set(briefingItemIds ?? [])]) {
+      const seenItemIds = new Set<number>();
+      for (const itemId of [
+        ...new Set([...(mfKb?.briefingItemIds ?? []), ...(briefingItemIds ?? [])]),
+      ]) {
         const item = must(
           (await kb.getItem(itemId)) ?? undefined,
           `Briefing KB item "${itemId}" not found.`,
@@ -1276,6 +1316,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           "VALIDATION_ERROR",
           `Transcript KB item "${itemId}" cannot be attached as a run briefing.`,
         );
+        seenItemIds.add(item.itemId);
         briefing.push({
           itemId: item.itemId,
           collectionId: item.collectionId,
@@ -1285,8 +1326,20 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           version: item.version,
         });
       }
-      const trimmedBrief =
-        briefingText?.trim() || (typeof mfKb?.briefing === "string" ? mfKb.briefing.trim() : "");
+      const trimmedBrief = briefingText?.trim() ?? "";
+      for (const entry of mfKb?.briefing ?? []) {
+        if (entry.itemId !== undefined && seenItemIds.has(entry.itemId)) continue;
+        const c = entry.content.trim();
+        if (!c || (trimmedBrief && c === trimmedBrief)) continue;
+        briefing.push({
+          ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
+          ...(entry.collectionId !== undefined ? { collectionId: entry.collectionId } : {}),
+          title: entry.title,
+          content: c.slice(0, 16_000),
+          ...(entry.kind !== undefined ? { kind: entry.kind } : { kind: "note" }),
+          ...(entry.version !== undefined ? { version: entry.version } : {}),
+        });
+      }
       if (trimmedBrief) {
         briefing.push({
           title: "Run briefing",
@@ -1305,8 +1358,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(mergedModels ? { ...baseCfg, models: mergedModels } : baseCfg),
         kb: kbCfg,
       };
-      const objective = typeof mfRaw?.objective === "string" ? mfRaw.objective.trim() : "";
-      const needsBootstrap = cfg.mode === "hill_climb" && Boolean(objective) && !mf?.run;
+      const objective = mf?.objective?.trim() ?? "";
+      const needsBootstrap = Boolean(mf && needsTeacherBootstrap(mf));
       const initialStatus: "running" | "bootstrapping" = needsBootstrap
         ? "bootstrapping"
         : "running";
@@ -1378,6 +1431,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const p = parseCampaignYaml(finalYaml, { strict: true });
       if (!p.valid || !p.manifest) {
         return fail("VALIDATION_ERROR", p.errors.join(" ") || "Invalid campaign YAML.");
+      }
+      if (p.manifest.mode === "hill_climb" && !p.manifest.run?.trim()) {
+        return fail(
+          "VALIDATION_ERROR",
+          'Hill-climb campaign must define "run" before confirming bootstrap.',
+        );
       }
       const confirmedManifest = p.manifest;
       let nextPatch: M.RunConfigPatch | undefined;

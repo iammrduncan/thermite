@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { createUser } from "@nats-io/nkeys";
 import type * as M from "@thermite/core/machine";
 import {
   createPluginHost,
@@ -11,8 +12,10 @@ import {
   type HarnessSession,
   type HarnessSessionSpec,
 } from "@thermite/core/plugin";
+import { createGrantFromProfile } from "@thermite/core/policy";
 import {
   createMatmulSampleBareRepo,
+  MATMUL_CPU_OPTIMIZED_KERNEL,
   manifestToRunConfig,
   needsTeacherBootstrap,
   parseCampaignYaml,
@@ -31,7 +34,9 @@ import {
   type ModelResolveRequest,
 } from "../src/engine/scheduler.ts";
 import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
+import { bootControlRuntime } from "../src/runtime.ts";
 import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const OWNER = { principalId: "owner-test", principalKind: "owner_session" as const };
@@ -974,6 +979,379 @@ models:
     } finally {
       await sql.end();
       await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 2 E2E: objective-only campaign -> runtime bootstrap -> HTTP log -> confirm -> worker KB tools + verdict searchable without stale emptyScope", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-w2-e2e-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const ownerCtx = () => ({
+      principalId: "owner:e2e",
+      grant: createGrantFromProfile({
+        id: "grant-owner-w2",
+        label: "w2-e2e-owner",
+        profile: "owner",
+        grantedBy: "test",
+      }),
+      nowMs: Date.now(),
+    });
+    const waitFor = async (fn: () => boolean | Promise<boolean>, timeoutMs = 10_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await fn()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms`);
+    };
+
+    let workerSawBriefing = false;
+    let workerSawKbTools = false;
+    let workerWroteKb = false;
+    const advisorSessions: Array<{ sessionId: string; hasKbWrite: boolean }> = [];
+
+    const harness: HarnessPlugin = {
+      id: "scripted-w2-e2e",
+      name: "Scripted Wave 2 E2E Harness",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: true,
+      },
+      supportsAuth: () => true,
+      async openSession(spec: HarnessSessionSpec): Promise<HarnessSession> {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(): AsyncIterable<HarnessEvent> {
+            const ac = new AbortController();
+            if (spec.sessionId.startsWith("boot-")) {
+              yield { type: "reasoning_delta", delta: "Inspecting matmul " };
+              yield { type: "reasoning_delta", delta: "repository..." };
+              const lsTool = spec.tools.find((t) => t.name === "list_files");
+              const readTool = spec.tools.find((t) => t.name === "read_file");
+              const proposeTool = spec.tools.find((t) => t.name === "propose_campaign_config");
+              assert.ok(lsTool && readTool && proposeTool);
+              await lsTool.execute({ path: "." }, { signal: ac.signal, callId: "boot-ls" });
+              await readTool.execute(
+                { path: "src/matmul.mjs" },
+                { signal: ac.signal, callId: "boot-read" },
+              );
+              await proposeTool.execute(
+                {
+                  run: "node bench.mjs --size 64",
+                  check: "node check.mjs",
+                  score: { metric: "time_s", direction: "min", minEffect: 0.03 },
+                  secondaryMetrics: [{ metric: "mem_mb", direction: "min" }],
+                  guards: [{ metric: "max_err", op: "<=", value: 1e-6, label: "Accuracy guard" }],
+                  editablePaths: ["src/matmul.mjs"],
+                  summary: "Benchmark matmul time_s with accuracy guard.",
+                  rationale: "Found src/matmul.mjs and bench.mjs.",
+                },
+                { signal: ac.signal, callId: "boot-propose" },
+              );
+              yield usageEvent(spec.model.id, 210, 95);
+              yield { type: "turn_end", stopReason: "end_turn" };
+              return;
+            }
+
+            if (spec.role === "advisor") {
+              advisorSessions.push({
+                sessionId: spec.sessionId,
+                hasKbWrite: spec.tools.some((t) => t.name === "kb_write"),
+              });
+              const submitTool = spec.tools.find((t) => t.name === "submit_advisor_output");
+              if (submitTool) {
+                await submitTool.execute(
+                  {
+                    finding: { kind: "clean", summary: "Verified loop reorder improvement." },
+                    summary: "Verified clean promotion.",
+                  },
+                  { signal: ac.signal, callId: "adv-submit" },
+                );
+              }
+              yield { type: "text_delta", delta: "Verified clean promotion." };
+              yield usageEvent(spec.model.id, 80, 30);
+              yield { type: "turn_end", stopReason: "end_turn" };
+              return;
+            }
+
+            // Worker trial session
+            workerSawBriefing = spec.instructions.includes("Keep numerical error <= 1e-6.");
+            const kbSearch = spec.tools.find((t) => t.name === "kb_search");
+            const kbRead = spec.tools.find((t) => t.name === "kb_read");
+            const kbWrite = spec.tools.find((t) => t.name === "kb_write");
+            workerSawKbTools = Boolean(kbSearch && kbRead && kbWrite);
+            assert.ok(kbWrite, "worker must receive kb_write tool");
+            await kbWrite.execute(
+              {
+                kind: "note",
+                title: "Loop reorder hypothesis",
+                content: "Switch from i-j-k to i-k-j loop order to improve cache locality.",
+              },
+              { signal: ac.signal, callId: "worker-kb-write" },
+            );
+            workerWroteKb = true;
+            const writeTool = spec.tools.find((t) => t.name === "write_file");
+            assert.ok(writeTool, "worker must receive write_file tool");
+            await writeTool.execute(
+              { path: "src/matmul.mjs", content: MATMUL_CPU_OPTIMIZED_KERNEL },
+              { signal: ac.signal, callId: "worker-write" },
+            );
+            yield { type: "text_delta", delta: "Applied i-k-j loop reordering." };
+            yield usageEvent(spec.model.id, 140, 60);
+            yield { type: "turn_end", stopReason: "end_turn" };
+          },
+          async steer(_text, id) {
+            return { id: id ?? "s1", mode: "queued" };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      harness,
+      hillClimbBlocks: 2,
+      maxAttemptsPerRun: 1,
+      trialPollMs: 25,
+    });
+
+    try {
+      assert.ok(rt.server.providerStore, "providerStore must exist");
+      await rt.server.providerStore.connectProvider({
+        kind: "ollama",
+        name: "Local Ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "llama3.1" },
+      });
+
+      // Enroll an online wall-verified CPU runner and consume dispatched jobs via runnerPort
+      const nk = createUser();
+      const { token } = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "cpu-node-e2e", ttlSeconds: 300 },
+        ownerCtx(),
+      );
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token,
+          name: "cpu-node-e2e",
+          publicKey: nk.getPublicKey(),
+          wallPlugin: "wall-tools",
+          wallVersion: "1.0.0",
+          devices: [
+            {
+              id: "cpu-0",
+              kind: "cpu",
+              name: "CPU 8c",
+              capabilities: ["cpu"],
+              memoryBytes: 8 * 1024 ** 3,
+            },
+          ],
+        },
+        ownerCtx(),
+      );
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId: enrolled.machineId,
+        passed: true,
+        proofDigest: "sha256:verified-w2-e2e",
+        detail: "all probes blocked",
+      });
+      await rt.server.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: enrolled.machineId,
+        devices: [{ id: "cpu-0", utilizationPct: 5, drained: true }],
+        activeJobs: [],
+      });
+
+      const runnerPort = bus.createRunnerPort(enrolled.machineId);
+      const runnerStop = new AbortController();
+      const runnerLoop = (async () => {
+        while (!runnerStop.signal.aborted) {
+          const pulled = await runnerPort.pullJob(30);
+          if (!pulled) continue;
+          const { job } = pulled;
+          if (job.kind === "self_test") {
+            await pulled.ack();
+            continue;
+          }
+          const role = job.env?.THERMITE_JOB_ROLE;
+          const timeS = role === "baseline" ? 1.0 : 0.4;
+          await runnerPort.publishJobResult({
+            jobId: job.jobId,
+            machineId: enrolled.machineId,
+            runId: job.runId,
+            outcome: "ok",
+            exitCode: 0,
+            metrics: {
+              primary: timeS,
+              extra: { time_s: timeS, max_err: 0, mem_mb: 32 },
+            },
+            artifactsDigest: `sha256:art-${job.jobId}`,
+          });
+          await pulled.ack();
+        }
+      })();
+
+      try {
+        const objYaml = [
+          "name: matmul-cpu",
+          "mode: hill_climb",
+          "device: cpu",
+          'objective: "Minimize matmul latency while keeping numerical error <= 1e-6"',
+          "knowledge:",
+          '  briefing_text: "Keep numerical error <= 1e-6."',
+        ].join("\n");
+
+        // 1. Dry-run recognizes Teacher bootstrap from objective
+        const dry = await rt.server.door.execute(
+          "campaigns.dry_run",
+          { yaml: objYaml, machineIds: [enrolled.machineId] },
+          ownerCtx(),
+        );
+        assert.equal(dry.valid, true, dry.errors?.join("; "));
+        assert.ok(
+          dry.planSummary.includes("Teacher bootstrap from objective"),
+          `unexpected planSummary: ${dry.planSummary}`,
+        );
+
+        // 2. Create campaign -> auto-creates campaign KB collection
+        const cmp = await rt.server.door.execute(
+          "campaigns.create",
+          { name: "matmul-cpu", yaml: objYaml },
+          ownerCtx(),
+        );
+        assert.ok(cmp.collectionId, "campaigns.create must return auto-created collectionId");
+
+        // Prime singleton KnowledgeStore empty-scope cache BEFORE run writes anything
+        const initialKb = await rt.server.door.execute(
+          "kb.search",
+          { query: "", collectionIds: [cmp.collectionId], limit: 20 },
+          ownerCtx(),
+        );
+        assert.equal(initialKb.hits.length, 0);
+
+        // 3. Start run -> enters bootstrapping
+        const started = await rt.server.door.execute(
+          "runs.start",
+          { campaignId: cmp.campaignId },
+          ownerCtx(),
+        );
+        assert.equal(started.status, "bootstrapping");
+
+        // Wait for Teacher bootstrap to finish and enter awaiting_confirmation
+        await waitFor(
+          () => rt.server.record.getState().runs[started.runId]?.status === "awaiting_confirmation",
+        );
+
+        // 4. Verify GET /v1/runs/:runId/bootstrap/log returns coalesced buffered entries
+        const logRes = await fetch(
+          `${rt.url}/v1/runs/${encodeURIComponent(started.runId)}/bootstrap/log`,
+        );
+        assert.equal(logRes.status, 200);
+        const logJson = (await logRes.json()) as {
+          runId: string;
+          entries: Array<{ data?: { type?: string; delta?: string } }>;
+        };
+        assert.equal(logJson.runId, started.runId);
+        assert.ok(
+          logJson.entries.some(
+            (e) =>
+              e.data?.type === "reasoning_delta" &&
+              e.data.delta === "Inspecting matmul repository...",
+          ),
+          "bootstrap log must contain coalesced reasoning_delta",
+        );
+        assert.ok(
+          logJson.entries.some((e) => e.data?.type === "bootstrap.ready"),
+          "bootstrap log must contain bootstrap.ready",
+        );
+
+        // 5. Confirm bootstrap -> transitions to running & executes 1 hillclimb attempt
+        const confirmed = await rt.server.door.execute(
+          "runs.confirm_bootstrap",
+          { runId: started.runId },
+          ownerCtx(),
+        );
+        assert.equal(confirmed.status, "running");
+
+        await waitFor(
+          () => rt.server.record.getState().runs[started.runId]?.status === "completed",
+          4_000,
+        ).catch((err) => {
+          const st = rt.server.record.getState();
+          throw new Error(
+            `${err instanceof Error ? err.message : String(err)} | run=${JSON.stringify(st.runs[started.runId])} | needs=${JSON.stringify(Object.values(st.needs))} | attempts=${JSON.stringify(Object.values(st.attempts))}`,
+          );
+        });
+
+        assert.equal(workerSawBriefing, true, "worker must see YAML briefing_text");
+        assert.equal(workerSawKbTools, true, "worker must receive kb_search/kb_read/kb_write");
+        assert.equal(workerWroteKb, true, "worker must have written a KB note");
+        for (const s of advisorSessions) {
+          if (s.sessionId.includes("adv-auditor") || s.sessionId.includes("adv-reviewer")) {
+            assert.equal(s.hasKbWrite, false, `${s.sessionId} must receive read-only KB tools`);
+          }
+        }
+
+        // 6. Singleton KnowledgeStore must NOT return stale emptyScope after engine/worker writes
+        const afterKb = await rt.server.door.execute(
+          "kb.search",
+          { query: "", collectionIds: [cmp.collectionId], limit: 20 },
+          ownerCtx(),
+        );
+        const rawAfter = await rt.kb.search({
+          query: "",
+          scope: {
+            collectionIds: [cmp.collectionId],
+            ownRunOnly: false,
+            includeTranscripts: false,
+          },
+          limit: 20,
+        });
+        assert.equal(rawAfter.emptyScope, false, "singleton KB must not return stale emptyScope");
+        assert.ok(
+          afterKb.hits.length >= 2,
+          "Door kb.search must return both verdict and worker note",
+        );
+        assert.ok(
+          afterKb.hits.some((h) => h.slot === "records" && h.kind === "verdict"),
+          "campaign KB collection must contain authoritative verdict record",
+        );
+        assert.ok(
+          afterKb.hits.some((h) => h.slot === "worker:lane-1" && h.kind === "note"),
+          "campaign KB collection must contain worker note",
+        );
+        const verdictHit = afterKb.hits.find((h) => h.slot === "records" && h.kind === "verdict");
+        assert.ok(verdictHit);
+        const fullItem = await rt.server.door.execute(
+          "kb.item_get",
+          { itemId: verdictHit.itemId },
+          ownerCtx(),
+        );
+        assert.ok(fullItem.item.content.includes("Outcome: promoted"));
+      } finally {
+        runnerStop.abort();
+        await runnerLoop;
+      }
+    } finally {
+      await rt.close();
+      await sql.end();
+      await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
 });
