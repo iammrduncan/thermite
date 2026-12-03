@@ -197,12 +197,34 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
     id: wallId,
     version: "1.0.0",
     capabilities: { boundary, localShell: true, externalCli: true, networkProxy: true },
-    probeAvailable: async () => ((await detect()) ? { ok: true } : { ok: false, reason: lastErr }),
+    probeAvailable: async () =>
+      (await detect())
+        ? { ok: true }
+        : {
+            ok: false,
+            reason: `No container engine (podman or docker) found (${lastErr}). Install podman/docker or join with --wall host.`,
+          },
     createZone,
     async selfTest(t: P.WallSelfTestTargets) {
-      if (!(await detect())) {
+      const engine = await detect();
+      if (!engine) {
         const skipped = [...FPROBES, "orphan_kill"];
-        return { ok: false, wallId, boundary, probes: { engine: lastErr }, skipped };
+        return {
+          ok: false,
+          wallId,
+          boundary,
+          probes: {
+            engine: `No container engine (podman or docker) found (${lastErr}). Install podman/docker or join with --wall host.`,
+          },
+          skipped,
+        };
+      }
+      // Pre-pull self-test image before the tight 3s per-probe timeouts on fresh machines.
+      const hasImg = await exec([engine, "image", "inspect", image], { timeoutMs: 5_000 }).catch(
+        () => null,
+      );
+      if (hasImg?.exitCode !== 0) {
+        await exec([engine, "pull", image], { timeoutMs: 60_000 }).catch(() => null);
       }
       return runSelfTest(wallId, boundary, createZone, async (z) => {
         const tcp = t.blockedTcp.flatMap((x) => [x.host, String(x.port)]);

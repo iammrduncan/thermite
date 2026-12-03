@@ -3037,3 +3037,131 @@ exit 0
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("join.sh Linux --wall container auto-installs podman, generates NVIDIA CDI spec, and pre-pulls wall image", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Linux-only container wall bootstrap test");
+    return;
+  }
+  const dir = await mkdtemp(join(tmpdir(), "thermite-join-podman-"));
+  const fakeBin = join(dir, "bin");
+  const actionLog = join(dir, "actions.log");
+  const cdiPath = join(dir, "cdi", "nvidia.yaml");
+  const fakeCli = join(dir, "fake-thermite");
+  await mkdir(fakeBin, { recursive: true });
+
+  // Fake id returns 0 (root) for root auto-install path, or 1000 when FAKE_UID=1000.
+  await writeFile(
+    join(fakeBin, "id"),
+    `#!/bin/sh\nif [ "\${1:-}" = "-u" ]; then printf "%s\\n" "\${FAKE_UID:-0}"; else exec /usr/bin/id "$@"; fi\n`,
+    "utf8",
+  );
+  await writeFile(
+    join(fakeBin, "apt-get"),
+    `#!/bin/sh\nprintf 'apt-get %s\\n' "$*" >> "${actionLog}"\nfor a in "$@"; do\n  if [ "$a" = "podman" ]; then\n    cat > "${fakeBin}/podman" <<'P'\n#!/bin/sh\nprintf 'podman %s\\n' "$*" >> "${actionLog}"\nif [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 1; fi\nexit 0\nP\n    chmod 0755 "${fakeBin}/podman"\n  fi\ndone\nexit 0\n`,
+    "utf8",
+  );
+  await writeFile(
+    join(fakeBin, "nvidia-ctk"),
+    `#!/bin/sh\nprintf 'nvidia-ctk %s\\n' "$*" >> "${actionLog}"\nfor a in "$@"; do\n  case "$a" in --output=*) printf 'cdiVersion: 0.5.0\\n' > "\${a#--output=}" ;; esac\ndone\nexit 0\n`,
+    "utf8",
+  );
+  await writeFile(
+    fakeCli,
+    `#!/bin/sh\nprintf 'thermite %s\\n' "$*" >> "${actionLog}"\nexit 0\n`,
+    "utf8",
+  );
+  for (const f of ["id", "apt-get", "nvidia-ctk"]) await chmod(join(fakeBin, f), 0o755);
+  await chmod(fakeCli, 0o755);
+
+  // Build isolated PATH with only standard utils + node (no real podman/docker).
+  const shimDir = join(dir, "shim");
+  await mkdir(shimDir, { recursive: true });
+  for (const cmd of [
+    "sh",
+    "uname",
+    "dirname",
+    "basename",
+    "mkdir",
+    "rm",
+    "mv",
+    "cat",
+    "chmod",
+    "ln",
+    "sed",
+    "tr",
+    "awk",
+    "mktemp",
+    "hostname",
+  ]) {
+    const found = await runCmd("sh", ["-c", `command -v ${cmd}`]);
+    if (found.status === 0 && found.stdout.trim()) {
+      await runCmd("ln", ["-sf", found.stdout.trim(), join(shimDir, cmd)]);
+    }
+  }
+  await runCmd("ln", ["-sf", process.execPath, join(shimDir, "node")]);
+
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${fakeBin}:${shimDir}`,
+    THERMITE_BIN: fakeCli,
+    THERMITE_CDI_OUTPUT: cdiPath,
+  };
+
+  try {
+    // 1. Dry-run as root shows container engine auto-install + CDI + image pull in Join plan.
+    const dryRoot = await runCmd(
+      "sh",
+      [repoFile("join.sh"), "--pair", "thm_pair_v1_podman_dry", "--wall", "container", "--dry-run"],
+      { env: baseEnv },
+    );
+    assert.equal(dryRoot.status, 0, dryRoot.stderr);
+    assert.ok(dryRoot.stdout.includes("Container engine: install podman via apt-get"));
+    assert.ok(dryRoot.stdout.includes("nvidia-ctk"));
+    assert.ok(dryRoot.stdout.includes("docker.io/library/alpine:3.20"));
+
+    // 2. Non-root without podman/docker refuses cleanly BEFORE calling thermite join (zero silent sudo).
+    const nonRoot = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_podman_nonroot",
+        "--wall",
+        "container",
+        "--config-dir",
+        join(dir, "cfg-nonroot"),
+        "--yes",
+      ],
+      { env: { ...baseEnv, FAKE_UID: "1000" } },
+    );
+    assert.notEqual(nonRoot.status, 0);
+    assert.match(nonRoot.stderr, /Re-run with sudo.*--wall host/);
+    assert.equal(existsSync(actionLog), false);
+
+    // 3. Root with --yes installs podman, generates CDI spec, pre-pulls alpine, and runs thermite join!
+    const rootOk = await runCmd(
+      "sh",
+      [
+        repoFile("join.sh"),
+        "--pair",
+        "thm_pair_v1_podman_ok",
+        "--wall",
+        "container",
+        "--config-dir",
+        join(dir, "cfg-root"),
+        "--yes",
+      ],
+      { env: baseEnv },
+    );
+    assert.equal(rootOk.status, 0, rootOk.stderr);
+    const log = await readFile(actionLog, "utf8");
+    assert.ok(log.includes("apt-get install -y -qq podman"), log);
+    assert.ok(log.includes(`nvidia-ctk cdi generate --output=${cdiPath}`), log);
+    assert.ok(log.includes("podman pull docker.io/library/alpine:3.20"), log);
+    assert.ok(log.includes("thermite join --pair thm_pair_v1_podman_ok --wall container"), log);
+    assert.equal(existsSync(cdiPath), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

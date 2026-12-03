@@ -20,6 +20,8 @@ THERMITE_APP_TARBALL_URL="${THERMITE_APP_TARBALL_URL:-}"
 THERMITE_BIN_LINK="${THERMITE_BIN_LINK:-/usr/local/bin/thermite}"
 THERMITE_NODE_VERSION="${THERMITE_NODE_VERSION:-22.22.0}"
 THERMITE_NODE_DIST_URL="${THERMITE_NODE_DIST_URL:-https://nodejs.org/dist}"
+THERMITE_WALL_IMAGE="${THERMITE_WALL_IMAGE:-docker.io/library/alpine:3.20}"
+THERMITE_CDI_OUTPUT="${THERMITE_CDI_OUTPUT:-/etc/cdi/nvidia.yaml}"
 
 usage() {
   cat <<'EOF'
@@ -229,6 +231,30 @@ else
   THERMITE_BIN=""
 fi
 
+detect_pkg_mgr() {
+  if command -v apt-get >/dev/null 2>&1; then
+    printf 'apt-get'
+  elif command -v dnf >/dev/null 2>&1; then
+    printf 'dnf'
+  elif command -v zypper >/dev/null 2>&1; then
+    printf 'zypper'
+  elif command -v pacman >/dev/null 2>&1; then
+    printf 'pacman'
+  else
+    printf ''
+  fi
+}
+
+detect_container_engine() {
+  if command -v podman >/dev/null 2>&1; then
+    printf 'podman'
+  elif command -v docker >/dev/null 2>&1; then
+    printf 'docker'
+  else
+    printf ''
+  fi
+}
+
 print_join_plan() {
   _plan_node_ver="${THERMITE_NODE_VERSION#v}"
   _plan_dist_url="${THERMITE_NODE_DIST_URL%/}"
@@ -274,10 +300,33 @@ print_join_plan() {
     _plan_target="${CONTROL_URL}"
   fi
 
+  _plan_engine_line=""
+  if [ "$OS_NAME" = "Linux" ] && [ "$WALL_MODE" = "container" ]; then
+    _plan_eng="$(detect_container_engine)"
+    _plan_cdi=""
+    if command -v nvidia-ctk >/dev/null 2>&1 && [ ! -f "$THERMITE_CDI_OUTPUT" ] && [ "$(id -u)" -eq 0 ]; then
+      _plan_cdi=" + generate ${THERMITE_CDI_OUTPUT} via nvidia-ctk"
+    fi
+    if [ -n "$_plan_eng" ]; then
+      _plan_engine="already installed (${_plan_eng})${_plan_cdi}"
+    elif [ "$(id -u)" -eq 0 ]; then
+      _plan_pm="$(detect_pkg_mgr)"
+      if [ -n "$_plan_pm" ]; then
+        _plan_engine="install podman via ${_plan_pm}${_plan_cdi} + pull ${THERMITE_WALL_IMAGE}"
+      else
+        _plan_engine="missing (install podman or docker manually, or pass --wall host)"
+      fi
+    else
+      _plan_engine="missing (re-run with sudo so join.sh can install podman, install podman/docker manually, or pass --wall host)"
+    fi
+    _plan_engine_line="
+  Container engine: ${_plan_engine}"
+  fi
+
   cat <<EOF
 
 Join plan (changes to be made on this machine):
-  Node.js: ${_plan_node}
+  Node.js: ${_plan_node}${_plan_engine_line}
   Thermite runner CLI: ${_plan_cli}
   Enrollment target: ${CONFIG_DIR} (wall: ${WALL_MODE}, service: ${SERVICE_KIND}, control: ${_plan_target})
 EOF
@@ -514,6 +563,63 @@ install_official_node22() {
 
 # Step 2: Confirm join/install plan before downloading runtimes, writing files, or burning the token.
 confirm_join_plan
+
+ensure_container_engine() {
+  [ "$OS_NAME" = "Linux" ] && [ "$WALL_MODE" = "container" ] || return 0
+  _eng="$(detect_container_engine)"
+  if [ -z "$_eng" ]; then
+    if [ "$(id -u)" -ne 0 ]; then
+      die "Container wall requires podman or docker (neither found). Re-run with sudo so join.sh can install podman, install podman/docker manually, or pass --wall host."
+    fi
+    _pm="$(detect_pkg_mgr)"
+    case "$_pm" in
+      apt-get)
+        info "installing podman via apt-get"
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+          && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq podman \
+          || die "Failed to install podman via apt-get. Install podman/docker manually or pass --wall host."
+        ;;
+      dnf)
+        info "installing podman via dnf"
+        dnf install -y -q podman \
+          || die "Failed to install podman via dnf. Install podman/docker manually or pass --wall host."
+        ;;
+      zypper)
+        info "installing podman via zypper"
+        zypper --non-interactive install -y podman \
+          || die "Failed to install podman via zypper. Install podman/docker manually or pass --wall host."
+        ;;
+      pacman)
+        info "installing podman via pacman"
+        pacman -Sy --noconfirm --needed podman \
+          || die "Failed to install podman via pacman. Install podman/docker manually or pass --wall host."
+        ;;
+      *)
+        die "Container wall requires podman or docker (neither found and no supported package manager detected). Install podman/docker manually or pass --wall host."
+        ;;
+    esac
+    hash -r 2>/dev/null || true
+    _eng="$(detect_container_engine)"
+    [ -n "$_eng" ] || die "podman installation completed, but neither podman nor docker was found on PATH."
+  fi
+
+  if command -v nvidia-ctk >/dev/null 2>&1 && [ ! -f "$THERMITE_CDI_OUTPUT" ] && [ "$(id -u)" -eq 0 ]; then
+    info "generating NVIDIA CDI spec at ${THERMITE_CDI_OUTPUT}"
+    mkdir -p -- "$(dirname -- "$THERMITE_CDI_OUTPUT")"
+    if ! nvidia-ctk cdi generate --output="$THERMITE_CDI_OUTPUT" >/dev/null 2>&1; then
+      info "warning: nvidia-ctk cdi generate failed (continuing; run manually if GPU container passthrough is needed)"
+    fi
+  fi
+
+  if ! "$_eng" image inspect "$THERMITE_WALL_IMAGE" >/dev/null 2>&1; then
+    info "pulling container wall self-test image ${THERMITE_WALL_IMAGE} via ${_eng}"
+    if ! "$_eng" pull "$THERMITE_WALL_IMAGE" >/dev/null 2>&1; then
+      info "warning: pre-pull of ${THERMITE_WALL_IMAGE} failed; wall self-test will retry"
+    fi
+  fi
+}
+
+ensure_container_engine
 
 # Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
 if ! check_node_version; then
