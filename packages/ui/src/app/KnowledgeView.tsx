@@ -1,28 +1,83 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
-import { FileTextIcon, FolderIcon, FolderOpenIcon, PlusIcon, SearchIcon } from "lucide-react";
-import { type FormEvent, useCallback, useId, useMemo, useState } from "react";
+import {
+  FileTextIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  PlusIcon,
+  SearchIcon,
+  XIcon,
+} from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
 import { FieldInput, FieldSelect, useAsync, useForm } from "./ui.tsx";
 
 const hitKey = (h: Pick<Api.KbHit, "collectionId" | "itemId">) => `${h.collectionId}:${h.itemId}`;
+const ITEM_KINDS = ["finding", "note", "decision", "doc", "source"] as const;
+type ManualItemKind = (typeof ITEM_KINDS)[number];
+
+function outcomeTone(outcome?: string | null): M.Tone {
+  const v = (outcome ?? "").trim().toLowerCase();
+  if (!v) return "none";
+  if (
+    v === "promote" ||
+    v === "promoted" ||
+    v === "improve" ||
+    v === "pass" ||
+    v === "support" ||
+    v === "clean"
+  ) {
+    return "good";
+  }
+  if (
+    v === "regress" ||
+    v === "held" ||
+    v === "hold" ||
+    v === "pivot" ||
+    v === "inconclusive" ||
+    v === "defect"
+  ) {
+    return "needs";
+  }
+  if (v === "invalid" || v === "fail" || v === "error" || v === "refute" || v === "gaming") {
+    return "wrong";
+  }
+  return "none";
+}
 
 export function KnowledgeView({ client }: { client: ThermiteClient }) {
   const id = useId();
   const [selected, setSelected] = useState("");
   const [query, setQuery] = useState("");
+  const [activeQuery, setActiveQuery] = useState("");
   const [transcripts, setTranscripts] = useState(false);
   const [hits, setHits] = useState<Api.KbHit[] | null>(null);
   const [selectedHitKey, setSelectedHitKey] = useState("");
-  const [writtenBodies, setWrittenBodies] = useState<Record<string, string>>({});
   const [sSt, setSSt] = useState({ busy: false, err: "" });
+  const [itemSt, setItemSt] = useState<{
+    loading: boolean;
+    err: string;
+    item: Api.KbItemDetail | null;
+  }>({ loading: false, err: "", item: null });
+  const [grantsSt, setGrantsSt] = useState<{
+    loading: boolean;
+    busy: boolean;
+    err: string;
+    reads: Api.KbGrant[];
+    readBy: Api.KbGrant[];
+  }>({ loading: false, busy: false, err: "", reads: [], readBy: [] });
+  const [grantTargetId, setGrantTargetId] = useState("");
   const [dlg, setDlg] = useState<"col" | "item" | null>(null);
   const [dSt, setDSt] = useState({ busy: false, err: "" });
+  const searchSeqRef = useRef(0);
+  const itemSeqRef = useRef(0);
+  const grantsSeqRef = useRef(0);
+
   const colF = useForm({ name: "", kind: "shared" as "shared" | "campaign", cid: "", desc: "" });
   const itF = useForm({
     colId: "",
-    kind: "finding" as "note" | "finding" | "source",
+    kind: "finding" as ManualItemKind,
     title: "",
     content: "",
   });
@@ -37,29 +92,154 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
     () => cols.find((c) => c.collectionId === selected) ?? null,
     [cols, selected],
   );
+  const totalItems = useMemo(
+    () =>
+      cols.some((c) => typeof c.itemCount === "number")
+        ? cols.reduce((sum, c) => sum + (c.itemCount ?? 0), 0)
+        : cols.length,
+    [cols],
+  );
 
   const search = useCallback(
-    async (q: string, colId: string, withTx: boolean) => {
-      if (!q.trim()) return;
+    async (q: string, colId: string, withTx: boolean, preferKey?: string) => {
+      const seq = ++searchSeqRef.current;
+      const trimmed = q.trim();
       setSSt({ busy: true, err: "" });
+      setActiveQuery(trimmed);
       try {
         const res = await client.call("kb.search", {
-          query: q.trim(),
+          query: trimmed,
           ...(colId ? { collectionIds: [colId] } : {}),
           include_transcripts: withTx,
-          limit: 20,
+          limit: 30,
         });
+        if (seq !== searchSeqRef.current) return;
         setHits(res.hits);
-        setSelectedHitKey((prev) =>
-          res.hits.some((h) => hitKey(h) === prev) ? prev : res.hits[0] ? hitKey(res.hits[0]) : "",
-        );
+        setSelectedHitKey((prev) => {
+          if (preferKey && res.hits.some((h) => hitKey(h) === preferKey)) return preferKey;
+          return res.hits.some((h) => hitKey(h) === prev)
+            ? prev
+            : res.hits[0]
+              ? hitKey(res.hits[0])
+              : "";
+        });
         setSSt({ busy: false, err: "" });
       } catch (e) {
+        if (seq !== searchSeqRef.current) return;
         setSSt({ busy: false, err: Api.errMsg(e) });
       }
     },
     [client],
   );
+
+  useEffect(() => {
+    void search("", "", false);
+  }, [search]);
+
+  const activeHit = useMemo(
+    () =>
+      hits && hits.length > 0
+        ? (hits.find((h) => hitKey(h) === selectedHitKey) ?? hits[0] ?? null)
+        : null,
+    [hits, selectedHitKey],
+  );
+
+  const loadItemDetail = useCallback(async (itemId: string) => {
+    const seq = ++itemSeqRef.current;
+    setItemSt((prev) => ({
+      loading: true,
+      err: "",
+      item: prev.item?.itemId === itemId ? prev.item : null,
+    }));
+    try {
+      const res = await Api.getKbItem(itemId);
+      if (seq !== itemSeqRef.current) return;
+      setItemSt({ loading: false, err: "", item: res.item });
+    } catch (e) {
+      if (seq !== itemSeqRef.current) return;
+      setItemSt({ loading: false, err: Api.errMsg(e), item: null });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeHit) {
+      itemSeqRef.current += 1;
+      setItemSt({ loading: false, err: "", item: null });
+      return;
+    }
+    void loadItemDetail(activeHit.itemId);
+  }, [activeHit, loadItemDetail]);
+
+  const loadGrants = useCallback(async (collectionId: string) => {
+    const seq = ++grantsSeqRef.current;
+    setGrantsSt((prev) => ({ ...prev, loading: true, err: "" }));
+    try {
+      const [readsRes, readByRes] = await Promise.all([
+        Api.listKbGrants({ granteeCollection: collectionId }),
+        Api.listKbGrants({ targetCollection: collectionId }),
+      ]);
+      if (seq !== grantsSeqRef.current) return;
+      setGrantsSt({
+        loading: false,
+        busy: false,
+        err: "",
+        reads: readsRes.grants,
+        readBy: readByRes.grants,
+      });
+    } catch (e) {
+      if (seq !== grantsSeqRef.current) return;
+      setGrantsSt((prev) => ({ ...prev, loading: false, busy: false, err: Api.errMsg(e) }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedCol?.kind !== "campaign") {
+      grantsSeqRef.current += 1;
+      setGrantsSt({ loading: false, busy: false, err: "", reads: [], readBy: [] });
+      setGrantTargetId("");
+      return;
+    }
+    void loadGrants(selectedCol.collectionId);
+  }, [selectedCol, loadGrants]);
+
+  const grantableCols = useMemo(() => {
+    if (selectedCol?.kind !== "campaign") return [];
+    const grantedTargets = new Set(grantsSt.reads.map((g) => g.targetCollection));
+    return cols.filter(
+      (c) => c.collectionId !== selectedCol.collectionId && !grantedTargets.has(c.collectionId),
+    );
+  }, [cols, grantsSt.reads, selectedCol]);
+
+  useEffect(() => {
+    if (!grantableCols.length) {
+      if (grantTargetId) setGrantTargetId("");
+      return;
+    }
+    if (!grantableCols.some((c) => c.collectionId === grantTargetId)) {
+      setGrantTargetId(grantableCols[0]?.collectionId ?? "");
+    }
+  }, [grantableCols, grantTargetId]);
+
+  const onAddGrant = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedCol || !grantTargetId) return;
+    setGrantsSt((prev) => ({ ...prev, busy: true, err: "" }));
+    try {
+      await Api.grantKbCollection(selectedCol.collectionId, grantTargetId);
+      await loadGrants(selectedCol.collectionId);
+    } catch (er) {
+      setGrantsSt((prev) => ({ ...prev, busy: false, err: Api.errMsg(er) }));
+    }
+  };
+
+  const onRevokeGrant = (granteeCollection: string, targetCollection: string) => () => {
+    if (!selectedCol) return;
+    setGrantsSt((prev) => ({ ...prev, busy: true, err: "" }));
+    void Api.revokeKbGrant(granteeCollection, targetCollection).then(
+      () => loadGrants(selectedCol.collectionId),
+      (er) => setGrantsSt((prev) => ({ ...prev, busy: false, err: Api.errMsg(er) })),
+    );
+  };
 
   const openDialog = (next: "col" | "item" | null) => {
     setDSt({ busy: false, err: "" });
@@ -98,23 +278,19 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
     e.preventDefault();
     setDSt({ busy: true, err: "" });
     const v = itF.values;
-    const savedContent = v.content;
     void client
       .call("kb.item_write", {
         collectionId: v.colId,
         kind: v.kind,
         title: v.title.trim(),
-        content: savedContent,
+        content: v.content,
       })
       .then(
         async (created) => {
-          setWrittenBodies((prev) => ({
-            ...prev,
-            [`${created.collectionId}:${created.itemId}`]: savedContent,
-          }));
           itF.set({ title: "", content: "" });
           setDlg(null);
-          if (query.trim()) await search(query, selected, transcripts);
+          const createdKey = `${created.collectionId}:${created.itemId}`;
+          await Promise.all([view.reload(), search(query, selected, transcripts, createdKey)]);
         },
         (er) => setDSt({ busy: false, err: Api.errMsg(er) }),
       )
@@ -123,7 +299,7 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
 
   const onSelectCollection = (nextId: string) => {
     setSelected(nextId);
-    if (query.trim()) void search(query, nextId, transcripts);
+    void search(query, nextId, transcripts);
   };
 
   const onSearch = (e: FormEvent) => {
@@ -131,17 +307,24 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
     void search(query, selected, transcripts);
   };
 
+  const onClearQuery = () => {
+    setQuery("");
+    void search("", selected, transcripts);
+  };
+
   const onToggleTx = (includeTx: boolean) => {
     setTranscripts(includeTx);
-    if (query.trim()) void search(query, selected, includeTx);
+    void search(query, selected, includeTx);
   };
 
   const colOpts = cols.map((c) => ({ value: c.collectionId, label: `${c.name} (${c.kind})` }));
-  const activeHit =
-    hits && hits.length > 0
-      ? (hits.find((h) => hitKey(h) === selectedHitKey) ?? hits[0] ?? null)
-      : null;
   const scopeLabel = selectedCol ? selectedCol.name : "All collections";
+  const detail =
+    itemSt.item && activeHit && itemSt.item.itemId === activeHit.itemId ? itemSt.item : null;
+  const readerSlot = detail?.slot ?? activeHit?.slot;
+  const readerOutcome = detail?.outcome ?? activeHit?.outcome;
+  const readerRunId = detail?.runId ?? activeHit?.runId;
+  const readerVersions = detail?.versions ?? [];
 
   const renderRailButton = (
     key: string,
@@ -218,7 +401,7 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
           ) : (
             <div className="flex flex-col gap-1">
               <div className="px-2.5 py-1 text-[11.5px] font-semibold text-quiet">Collections</div>
-              {renderRailButton("__all", "", "All collections", undefined, cols.length, false)}
+              {renderRailButton("__all", "", "All collections", undefined, totalItems, false)}
 
               {!cols.length ? (
                 <p className="px-2.5 py-2 text-xs text-quiet">
@@ -237,7 +420,7 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
                           c.collectionId,
                           c.name,
                           c.description,
-                          undefined,
+                          c.itemCount,
                           true,
                         ),
                       )}
@@ -255,7 +438,7 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
                           c.collectionId,
                           c.name,
                           c.description,
-                          undefined,
+                          c.itemCount,
                           true,
                         ),
                       )}
@@ -270,21 +453,143 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
         {/* Right search + hairline results + reader pane */}
         <div className="flex min-w-0 flex-1 flex-col gap-5 overflow-y-auto p-5">
           {selectedCol && (
-            <div className="flex flex-wrap items-baseline justify-between gap-2 border-b pb-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <strong className="text-sm font-semibold text-foreground">
-                    {selectedCol.name}
-                  </strong>
-                  <P.Badge variant="outline" className="text-[11px]">
-                    {selectedCol.kind}
-                  </P.Badge>
+            <div className="flex flex-col gap-3 border-b pb-3.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="text-sm font-semibold text-foreground">
+                      {selectedCol.name}
+                    </strong>
+                    <P.Badge variant="outline" className="text-[11px]">
+                      {selectedCol.kind}
+                    </P.Badge>
+                    {selectedCol.itemCount !== undefined && (
+                      <span className="font-mono text-xs text-quiet tabular-nums">
+                        {selectedCol.itemCount} {selectedCol.itemCount === 1 ? "item" : "items"}
+                      </span>
+                    )}
+                  </div>
+                  {selectedCol.description && (
+                    <p className="mt-0.5 text-xs text-quiet">{selectedCol.description}</p>
+                  )}
                 </div>
-                {selectedCol.description && (
-                  <p className="mt-0.5 text-xs text-quiet">{selectedCol.description}</p>
-                )}
+                <M.CopyId id={selectedCol.collectionId} label="collection ID" />
               </div>
-              <M.CopyId id={selectedCol.collectionId} label="collection ID" />
+
+              {selectedCol.kind === "campaign" && (
+                <div className="flex flex-col gap-3 rounded-md border bg-sidebar/40 p-3 text-xs">
+                  {grantsSt.loading ? (
+                    <M.Loading what="Loading collection grants" />
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                        <div className="flex flex-col gap-1.5">
+                          <div className="font-semibold text-soft">
+                            Reads ({grantsSt.reads.length})
+                          </div>
+                          {!grantsSt.reads.length ? (
+                            <p className="text-quiet">Only reads its own campaign collection.</p>
+                          ) : (
+                            <div className="flex flex-col gap-1">
+                              {grantsSt.reads.map((g) => (
+                                <div
+                                  key={`${g.granteeCollection}->${g.targetCollection}`}
+                                  className="flex items-center justify-between gap-2 rounded-sm border bg-card px-2.5 py-1.5"
+                                >
+                                  <span className="min-w-0 truncate font-medium text-foreground">
+                                    {colNames.get(g.targetCollection) ?? g.targetCollection}
+                                  </span>
+                                  <P.Button
+                                    type="button"
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={grantsSt.busy}
+                                    onClick={onRevokeGrant(g.granteeCollection, g.targetCollection)}
+                                    className="text-wrong hover:bg-wrong-tint hover:text-wrong"
+                                  >
+                                    Revoke
+                                  </P.Button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-col gap-1.5">
+                          <div className="font-semibold text-soft">
+                            Read by ({grantsSt.readBy.length})
+                          </div>
+                          {!grantsSt.readBy.length ? (
+                            <p className="text-quiet">
+                              No other campaigns can read this collection.
+                            </p>
+                          ) : (
+                            <div className="flex flex-col gap-1">
+                              {grantsSt.readBy.map((g) => (
+                                <div
+                                  key={`${g.granteeCollection}->${g.targetCollection}`}
+                                  className="flex items-center justify-between gap-2 rounded-sm border bg-card px-2.5 py-1.5"
+                                >
+                                  <span className="min-w-0 truncate font-medium text-foreground">
+                                    {colNames.get(g.granteeCollection) ?? g.granteeCollection}
+                                  </span>
+                                  <P.Button
+                                    type="button"
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={grantsSt.busy}
+                                    onClick={onRevokeGrant(g.granteeCollection, g.targetCollection)}
+                                    className="text-wrong hover:bg-wrong-tint hover:text-wrong"
+                                  >
+                                    Revoke
+                                  </P.Button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {grantableCols.length > 0 && (
+                        <form
+                          onSubmit={(e) => void onAddGrant(e)}
+                          className="flex flex-wrap items-center gap-2 border-t pt-2.5"
+                        >
+                          <label
+                            htmlFor={`${id}-grant-target`}
+                            className="shrink-0 font-medium text-soft"
+                          >
+                            Allow reading
+                          </label>
+                          <M.Select
+                            id={`${id}-grant-target`}
+                            value={grantTargetId}
+                            onChange={(e) => setGrantTargetId(e.target.value)}
+                            disabled={grantsSt.busy}
+                            className="min-w-[180px] flex-1"
+                          >
+                            {grantableCols.map((c) => (
+                              <P.NativeSelectOption key={c.collectionId} value={c.collectionId}>
+                                {c.name} ({c.kind})
+                              </P.NativeSelectOption>
+                            ))}
+                          </M.Select>
+                          <P.Button
+                            type="submit"
+                            size="xs"
+                            variant="outline"
+                            disabled={grantsSt.busy || !grantTargetId}
+                          >
+                            {grantsSt.busy ? "Granting..." : "Grant read"}
+                          </P.Button>
+                        </form>
+                      )}
+
+                      {grantsSt.err && <M.FormError>{grantsSt.err}</M.FormError>}
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -297,19 +602,19 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
                 />
                 <M.TextInput
                   aria-label="Search knowledge"
-                  placeholder="Search findings, notes, and sources..."
+                  placeholder="Search findings, notes, verdicts, and sources (or leave blank for recent)..."
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   className="w-full max-w-none pl-8.5"
                 />
               </div>
-              <M.Act
-                look="main"
-                type="submit"
-                icon={SearchIcon}
-                disabled={sSt.busy || !query.trim()}
-              >
-                {sSt.busy ? "Searching..." : "Search"}
+              {query.trim() && (
+                <M.Act type="button" icon={XIcon} disabled={sSt.busy} onClick={onClearQuery}>
+                  Clear
+                </M.Act>
+              )}
+              <M.Act look="main" type="submit" icon={SearchIcon} disabled={sSt.busy}>
+                {sSt.busy ? "Searching..." : query.trim() ? "Search" : "Refresh"}
               </M.Act>
             </div>
 
@@ -329,7 +634,9 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
               </div>
               <span className="font-mono tabular-nums">
                 {hits !== null
-                  ? `${hits.length} ${hits.length === 1 ? "hit" : "hits"} · ${scopeLabel}`
+                  ? activeQuery
+                    ? `${hits.length} ${hits.length === 1 ? "hit" : "hits"} · ${scopeLabel}`
+                    : `${hits.length} recent ${hits.length === 1 ? "item" : "items"} · ${scopeLabel}`
                   : `PostgreSQL FTS · ${scopeLabel}`}
               </span>
             </div>
@@ -338,17 +645,17 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
           {sSt.err && <M.Wrong said={sSt.err} />}
 
           {hits === null ? (
-            <M.Nothing>
-              Enter a query to search ranked findings, notes, and sources across {scopeLabel}.
-            </M.Nothing>
+            <M.Loading what={`Loading items in ${scopeLabel}`} />
           ) : !hits.length ? (
             <M.Empty>
-              No matches for "{query}" in {scopeLabel}.
+              {activeQuery
+                ? `No matches for "${activeQuery}" in ${scopeLabel}.`
+                : `No items in ${scopeLabel} yet.`}
               {!transcripts ? " Compaction transcripts are excluded by default." : ""}
             </M.Empty>
           ) : (
             <>
-              <M.HairlineList label="Search results">
+              <M.HairlineList label={activeQuery ? "Search results" : "Recent knowledge items"}>
                 {hits.map((h) => {
                   const key = hitKey(h);
                   const isSelected = activeHit ? hitKey(activeHit) === key : false;
@@ -372,11 +679,20 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
                           <P.Badge variant="outline" className="text-[11px]">
                             {h.kind}
                           </P.Badge>
+                          {h.slot && (
+                            <P.Badge variant="outline" className="font-mono text-[11px] text-quiet">
+                              {h.slot}
+                            </P.Badge>
+                          )}
+                          {h.outcome && (
+                            <M.Status tone={outcomeTone(h.outcome)}>{h.outcome}</M.Status>
+                          )}
                           <span className="font-mono text-[11.5px] text-quiet">{colName}</span>
                         </div>
-                        <span className="font-mono text-xs text-quiet tabular-nums">
-                          {h.score.toFixed(3)}
-                        </span>
+                        <div className="flex items-center gap-2 font-mono text-xs text-quiet tabular-nums">
+                          {h.runId && <span>{h.runId}</span>}
+                          {(activeQuery || h.score > 0) && <span>{h.score.toFixed(3)}</span>}
+                        </div>
                       </div>
                       <p className="line-clamp-2 text-[12.5px] text-soft">{h.snippet}</p>
                     </M.HairlineRow>
@@ -386,29 +702,97 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
 
               {activeHit && (
                 <article
-                  aria-label="Selected finding"
+                  aria-label="Selected knowledge item"
                   className="flex flex-col gap-3 rounded-md border bg-card p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5 text-xs text-quiet">
                     <div className="flex flex-wrap items-center gap-2">
-                      <strong className="font-semibold text-soft">Selected finding</strong>
-                      <span aria-hidden="true">·</span>
                       <span className="font-mono text-foreground">
                         {colNames.get(activeHit.collectionId) ?? activeHit.collectionId}
                       </span>
                       <P.Badge variant="outline" className="text-[11px]">
-                        {activeHit.kind}
+                        {detail?.kind ?? activeHit.kind}
                       </P.Badge>
+                      {readerSlot && (
+                        <P.Badge variant="outline" className="font-mono text-[11px]">
+                          slot: {readerSlot}
+                        </P.Badge>
+                      )}
+                      {readerOutcome && (
+                        <M.Status tone={outcomeTone(readerOutcome)}>{readerOutcome}</M.Status>
+                      )}
+                      {readerRunId && (
+                        <a
+                          href={`#/runs/${encodeURIComponent(readerRunId)}`}
+                          className="font-mono text-brand-accent underline-offset-2 hover:underline"
+                        >
+                          {readerRunId}
+                        </a>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2.5 font-mono tabular-nums">
-                      <span>score {activeHit.score.toFixed(3)}</span>
+                    <div className="flex flex-wrap items-center gap-2.5 font-mono tabular-nums">
+                      {detail && <span>v{detail.version}</span>}
+                      {detail?.updatedAt && <span>{Api.formatRelativeAge(detail.updatedAt)}</span>}
+                      {(activeQuery || activeHit.score > 0) && (
+                        <span>score {activeHit.score.toFixed(3)}</span>
+                      )}
                       <M.CopyId id={activeHit.itemId} label="item ID" />
                     </div>
                   </div>
-                  <h2 className="text-base font-semibold text-foreground">{activeHit.title}</h2>
-                  <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-foreground">
-                    {writtenBodies[hitKey(activeHit)] ?? activeHit.snippet}
-                  </div>
+
+                  <h2 className="text-base font-semibold text-foreground">
+                    {detail?.title ?? activeHit.title}
+                  </h2>
+
+                  {itemSt.loading && !detail ? (
+                    <M.Loading what="Loading full item" />
+                  ) : itemSt.err && !detail ? (
+                    <div className="flex flex-col gap-2">
+                      <M.Failure
+                        said={itemSt.err}
+                        again={() => void loadItemDetail(activeHit.itemId)}
+                      />
+                      <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-soft">
+                        {activeHit.snippet}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-foreground">
+                      {detail ? detail.content : activeHit.snippet}
+                    </div>
+                  )}
+
+                  {readerVersions.length > 0 && (
+                    <div className="border-t pt-2">
+                      <M.Fold title={`Version history (${readerVersions.length})`}>
+                        <div className="flex flex-col gap-2.5">
+                          {readerVersions.map((ver) => (
+                            <div
+                              key={ver.version}
+                              className="flex flex-col gap-1.5 rounded-sm border bg-sidebar/40 p-3 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-quiet">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <strong className="font-mono font-semibold text-foreground">
+                                    v{ver.version}
+                                  </strong>
+                                  <span className="font-medium text-soft">{ver.title}</span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2 font-mono">
+                                  <span>{ver.by}</span>
+                                  <span>·</span>
+                                  <span>{Api.formatRelativeAge(ver.at)}</span>
+                                </div>
+                              </div>
+                              <div className="whitespace-pre-wrap text-xs leading-relaxed text-soft">
+                                {ver.body}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </M.Fold>
+                    </div>
+                  )}
                 </article>
               )}
             </>
@@ -423,12 +807,41 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
         description="Group campaign notes, findings, and sources."
       >
         <M.Form onSubmit={onCreateCol}>
-          <FieldInput f={colF.bind("name", "Name")} req ph="kernel-notes" />
-          <FieldSelect f={colF.bind("kind", "Kind")} options={["shared", "campaign"]} />
+          <FieldInput
+            f={colF.bind(
+              "name",
+              "Name",
+              "Short name for this collection shown in the left rail and grant controls (for example, kernel-notes).",
+            )}
+            req
+            ph="kernel-notes"
+          />
+          <FieldSelect
+            f={colF.bind(
+              "kind",
+              "Kind",
+              "Shared collections can be attached to any campaign; campaign collections store findings scoped to one campaign.",
+            )}
+            options={["shared", "campaign"]}
+          />
           {colF.values.kind === "campaign" && (
-            <FieldInput f={colF.bind("cid", "Campaign ID")} req ph="cmp_..." />
+            <FieldInput
+              f={colF.bind(
+                "cid",
+                "Campaign ID",
+                "Identifier of the campaign that owns this collection (for example, cmp_...).",
+              )}
+              req
+              ph="cmp_..."
+            />
           )}
-          <FieldInput f={colF.bind("desc", "Description (optional)")} />
+          <FieldInput
+            f={colF.bind(
+              "desc",
+              "Description (optional)",
+              "Brief summary of what belongs in this collection so people and agents know when to search it.",
+            )}
+          />
           {dSt.err && <M.FormError>{dSt.err}</M.FormError>}
           <M.Acts>
             <M.Act type="button" onClick={() => openDialog(null)}>
@@ -448,10 +861,40 @@ export function KnowledgeView({ client }: { client: ThermiteClient }) {
         description="Indexed immediately for Postgres full-text search."
       >
         <M.Form onSubmit={onWriteItem}>
-          <FieldSelect f={itF.bind("colId", "Collection")} options={colOpts} />
-          <FieldSelect f={itF.bind("kind", "Kind")} options={["finding", "note", "source"]} />
-          <FieldInput f={itF.bind("title", "Title")} req ph="Cache blocking improves L2 reuse" />
-          <FieldInput f={itF.bind("content", "Markdown content")} req rows={5} />
+          <FieldSelect
+            f={itF.bind(
+              "colId",
+              "Collection",
+              "Target knowledge collection where this item will be stored and indexed.",
+            )}
+            options={colOpts}
+          />
+          <FieldSelect
+            f={itF.bind(
+              "kind",
+              "Kind",
+              "Category used for filtering and ranking: finding, note, decision, doc, or source.",
+            )}
+            options={ITEM_KINDS}
+          />
+          <FieldInput
+            f={itF.bind(
+              "title",
+              "Title",
+              "Concise headline summarizing the finding or note for search results and run briefings.",
+            )}
+            req
+            ph="Cache blocking improves L2 reuse"
+          />
+          <FieldInput
+            f={itF.bind(
+              "content",
+              "Markdown content",
+              "Full Markdown body indexed for Postgres full-text search and displayed in the item reader.",
+            )}
+            req
+            rows={5}
+          />
           {dSt.err && <M.FormError>{dSt.err}</M.FormError>}
           <M.Acts>
             <M.Act type="button" onClick={() => openDialog(null)}>

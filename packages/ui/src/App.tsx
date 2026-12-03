@@ -1,4 +1,5 @@
 import * as M from "@iammrduncan/magnesium/parts";
+import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
@@ -10,7 +11,6 @@ import {
   type LucideIcon,
   MoonIcon,
   PlusIcon,
-  PuzzleIcon,
   SettingsIcon,
   SunIcon,
 } from "lucide-react";
@@ -46,6 +46,33 @@ import "./portal/theme.css";
 
 const THEME_KEY = "thermite-theme";
 const SIMPLE = new Set(["onboarding", "compute", "knowledge", "campaigns", "setup", "profile"]);
+
+function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean }) {
+  const { setOpenMobile } = P.useSidebar();
+  const href = `#/plugins/${encodeURIComponent(tab.id)}`;
+  if (tab.icon) {
+    return (
+      <M.NavLine href={href} icon={tab.icon as LucideIcon} label={tab.label} chosen={chosen} />
+    );
+  }
+  return (
+    <a
+      href={href}
+      onClick={() => setOpenMobile(false)}
+      aria-current={chosen ? "page" : undefined}
+      className={
+        chosen
+          ? "flex h-8.5 w-full items-center gap-2.5 rounded-sm bg-chosen px-2.5 text-left text-[13.5px] font-semibold text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+          : "flex h-8.5 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-[13.5px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      }
+    >
+      <span className="inline-flex w-4 flex-none justify-center">
+        <M.PluginIcon iconKey={`com.usethermite/${tab.pluginName}`} size={16} />
+      </span>
+      <span className="min-w-0 flex-1 truncate">{tab.label}</span>
+    </a>
+  );
+}
 
 type Route =
   | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" | "profile" }
@@ -463,11 +490,9 @@ export function App() {
             <>
               <M.NavDivider />
               {pluginTabs.map((t) => (
-                <M.NavLine
+                <PluginNavLine
                   key={`p-${t.id}`}
-                  href={`#/plugins/${encodeURIComponent(t.id)}`}
-                  icon={(t.icon as LucideIcon | undefined) ?? PuzzleIcon}
-                  label={t.label}
+                  tab={t}
                   chosen={route.kind === "plugin" && route.pluginId === t.id}
                 />
               ))}

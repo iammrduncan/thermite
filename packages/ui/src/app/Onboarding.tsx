@@ -177,7 +177,17 @@ export function Onboarding({
       </p>
       {step === 1 && (
         <M.Form onSubmit={onAuth}>
-          <FieldInput f={creds.bind("u", "Username")} req ac="username" />
+          <FieldInput
+            f={creds.bind(
+              "u",
+              "Username",
+              auth.hasOwner
+                ? "Your Thermite owner account username."
+                : "Username for the initial Thermite owner account (for example, owner).",
+            )}
+            req
+            ac="username"
+          />
           <FieldInput
             f={creds.bind(
               "p",
@@ -270,12 +280,33 @@ export function Onboarding({
           </M.Acts>
           <M.Fold title="Use your own repo or YAML">
             <M.Form onSubmit={onCustom}>
-              <FieldInput f={custom.bind("name", "Campaign name")} req ph="my-campaign" />
               <FieldInput
-                f={custom.bind("repo", "Repository URL (optional)")}
+                f={custom.bind(
+                  "name",
+                  "Campaign name",
+                  "Short display name for this campaign in the sidebar and run history.",
+                )}
+                req
+                ph="my-campaign"
+              />
+              <FieldInput
+                f={custom.bind(
+                  "repo",
+                  "Repository URL (optional)",
+                  "HTTPS or SSH Git repository URL to mirror and optimize; leave blank for a self-contained or research YAML.",
+                )}
                 ph="https://github.com/org/repo"
               />
-              <FieldInput f={custom.bind("yaml", "Campaign YAML")} req rows={5} mono />
+              <FieldInput
+                f={custom.bind(
+                  "yaml",
+                  "Campaign YAML",
+                  "Full thermite.yaml specification defining mode, target device pool, commands, and scoring metric.",
+                )}
+                req
+                rows={5}
+                mono
+              />
               <M.Acts>
                 <M.Act look="main" type="submit" disabled={busy}>
                   Create & Start Run

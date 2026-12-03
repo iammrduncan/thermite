@@ -409,7 +409,7 @@ export function useForm<T extends Record<string, string>>(init: T) {
   const bind = <K extends keyof T & string>(
     k: K,
     label: string,
-    help = "Value for this field.",
+    help: string,
   ): FieldBind<T[K]> => ({
     id: `${id}-${k}`,
     label,

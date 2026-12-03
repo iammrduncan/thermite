@@ -10,7 +10,12 @@ const NOTE =
 const FIELDS = [
   ["peerPublicKey", "Runner public key", "44-char wg genkey | wg pubkey.", "Curve25519 key"],
   ["allowedIpCidr", "Runner /32 CIDR", "Strict IPv4 /32 only.", "198.51.100.2/32"],
-  ["label", "Label (optional)", "", "gpu-wg-01"],
+  [
+    "label",
+    "Label (optional)",
+    "Optional friendly name written as a comment in the generated WireGuard peer stanza (for example, gpu-wg-01).",
+    "gpu-wg-01",
+  ],
   ["controlEndpoint", "Control endpoint", "host:port (optional).", "203.0.113.10:51820"],
 ];
 

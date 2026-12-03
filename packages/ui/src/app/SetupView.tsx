@@ -44,10 +44,14 @@ function normalizeTabId(raw: string | null): string {
   return raw;
 }
 
-function ProvidersTab({ setErr }: Feedback) {
+function ProvidersTab({ setErr, setNote }: Feedback) {
   const [tests, setTests] = useState<Record<string, Api.ProviderTestResult>>({});
   const [testingId, setTestingId] = useState("");
   const [savingId, setSavingId] = useState("");
+  const [editingEpId, setEditingEpId] = useState("");
+  const [epDraft, setEpDraft] = useState("");
+  const [epErr, setEpErr] = useState("");
+  const [savingEpId, setSavingEpId] = useState("");
   const view = useAsync(async () => {
     const [c, l] = await Promise.all([Api.getProviderCatalog(), Api.listProviders()]);
     return { cat: c.providers, list: l.providers };
@@ -57,6 +61,7 @@ function ProvidersTab({ setErr }: Feedback) {
 
   const onPatch = (id: string, patch: Api.UpdateProviderPatch) => {
     setErr("");
+    setNote("");
     setSavingId(id);
     void Api.updateProvider(id, patch)
       .then(
@@ -64,6 +69,57 @@ function ProvidersTab({ setErr }: Feedback) {
         (e) => setErr(Api.errMsg(e)),
       )
       .finally(() => setSavingId(""));
+  };
+
+  const openEditEndpoint = (p: Api.ProviderRecord) => {
+    if (editingEpId === p.id) {
+      setEditingEpId("");
+      setEpErr("");
+      return;
+    }
+    setEditingEpId(p.id);
+    setEpDraft(p.baseUrl ?? "");
+    setEpErr("");
+  };
+
+  const onSaveEndpoint = (p: Api.ProviderRecord) => (e: FormEvent) => {
+    e.preventDefault();
+    const nextUrl = epDraft.trim();
+    if (!nextUrl) {
+      setEpErr("Enter a valid http:// or https:// endpoint URL.");
+      return;
+    }
+    try {
+      const parsed = new URL(nextUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        setEpErr("Endpoint URL must start with http:// or https://.");
+        return;
+      }
+    } catch {
+      setEpErr("Enter a valid http:// or https:// endpoint URL.");
+      return;
+    }
+    setErr("");
+    setNote("");
+    setEpErr("");
+    setSavingEpId(p.id);
+    void Api.updateProviderEndpoint(p.id, nextUrl)
+      .then(
+        async () => {
+          setEditingEpId("");
+          setEpErr("");
+          setTests((m) => {
+            if (!(p.id in m)) return m;
+            const next = { ...m };
+            delete next[p.id];
+            return next;
+          });
+          await view.refresh();
+          setNote(`Updated endpoint for ${p.name}.`);
+        },
+        (er) => setEpErr(Api.errMsg(er)),
+      )
+      .finally(() => setSavingEpId(""));
   };
 
   const onTest = (p: Api.ProviderRecord) => () => {
@@ -101,6 +157,7 @@ function ProvidersTab({ setErr }: Feedback) {
           <div className="divide-y overflow-hidden rounded-md border bg-card">
             {list.map((p) => {
               const r = tests[p.id];
+              const isEditingEp = editingEpId === p.id;
               return (
                 <div key={p.id} className="flex flex-col gap-2 px-4 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -131,7 +188,7 @@ function ProvidersTab({ setErr }: Feedback) {
                         </div>
                       )}
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       {list.length > 1 && !p.isDefault && (
                         <P.Button
                           type="button"
@@ -143,6 +200,15 @@ function ProvidersTab({ setErr }: Feedback) {
                           Set default
                         </P.Button>
                       )}
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={savingEpId === p.id}
+                        onClick={() => openEditEndpoint(p)}
+                      >
+                        {isEditingEp ? "Close" : "Edit endpoint"}
+                      </P.Button>
                       <P.Button
                         type="button"
                         size="xs"
@@ -163,6 +229,54 @@ function ProvidersTab({ setErr }: Feedback) {
                       </P.Button>
                     </div>
                   </div>
+                  {isEditingEp && (
+                    <form
+                      onSubmit={onSaveEndpoint(p)}
+                      className="flex flex-col gap-2 rounded-sm border bg-sidebar/50 p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <label htmlFor={`ep-${p.id}`} className="font-medium text-foreground">
+                          Endpoint base URL
+                        </label>
+                        <span className="truncate font-mono text-quiet">
+                          Current: {p.baseUrl || "provider default"}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <M.TextInput
+                          id={`ep-${p.id}`}
+                          value={epDraft}
+                          onChange={(e) => {
+                            setEpDraft(e.target.value);
+                            if (epErr) setEpErr("");
+                          }}
+                          placeholder="https://api.example.com/v1"
+                          className="min-w-[220px] flex-1 font-mono text-xs"
+                          disabled={savingEpId === p.id}
+                        />
+                        <P.Button
+                          type="submit"
+                          size="xs"
+                          disabled={savingEpId === p.id || !epDraft.trim()}
+                        >
+                          {savingEpId === p.id ? "Saving..." : "Save"}
+                        </P.Button>
+                        <P.Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={savingEpId === p.id}
+                          onClick={() => {
+                            setEditingEpId("");
+                            setEpErr("");
+                          }}
+                        >
+                          Cancel
+                        </P.Button>
+                      </div>
+                      {epErr && <M.FormError>{epErr}</M.FormError>}
+                    </form>
+                  )}
                   <div className="flex flex-wrap items-center gap-2 border-t pt-2">
                     <span className="shrink-0 text-xs font-medium text-soft">Default model</span>
                     <MP.ProviderModelBox
@@ -239,8 +353,22 @@ function GitTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedba
     >
       {view.error && <M.Failure said={view.error} again={() => void view.reload()} />}
       <M.Form onSubmit={onSubmit}>
-        <FieldSelect f={f.bind("mode", "On champion promotion")} options={GIT_OPTS} />
-        <FieldInput f={f.bind("remote", "Remote name")} ph="origin" />
+        <FieldSelect
+          f={f.bind(
+            "mode",
+            "On champion promotion",
+            "Choose how Control publishes promoted champions: keep local bundles only, push a branch, open a pull request, or push a git tag.",
+          )}
+          options={GIT_OPTS}
+        />
+        <FieldInput
+          f={f.bind(
+            "remote",
+            "Remote name",
+            "Git remote name on the mirrored repository used when pushing branches, tags, or pull requests (typically origin).",
+          )}
+          ph="origin"
+        />
         <M.Acts>
           <M.Act look="main" type="submit" disabled={saving}>
             {saving ? "Saving..." : "Save Git settings"}
@@ -448,13 +576,29 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
       >
         {!dlg.secret ? (
           <M.Form onSubmit={onCreate}>
-            <FieldInput f={f.bind("label", "Label")} req ph="ci-runner" />
+            <FieldInput
+              f={f.bind(
+                "label",
+                "Label",
+                "Human-readable name for this token shown in the active tokens list and audit log (for example, ci-runner).",
+              )}
+              req
+              ph="ci-runner"
+            />
             <FieldSelect
-              f={f.bind("kind", "Principal kind")}
+              f={f.bind(
+                "kind",
+                "Principal kind",
+                "Caller identity recorded on requests: operator_token for humans, delegated_agent for external orchestrators, or ci_token for automation.",
+              )}
               options={["operator_token", "delegated_agent", "ci_token"]}
             />
             <FieldSelect
-              f={f.bind("profile", "Capability profile")}
+              f={f.bind(
+                "profile",
+                "Capability profile",
+                "Permission tier for this token; see the role matrix above. Internal run workers remain structurally blocked from the Door and Judge.",
+              )}
               options={["viewer", "operator", "autonomous_delegate", "owner"]}
             />
             {dlg.err && <M.FormError>{dlg.err}</M.FormError>}
@@ -489,55 +633,106 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
   );
 }
 
-function PluginsTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
+function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Feedback) {
   const f = useForm({ source: "" });
   const [busy, setBusy] = useState(false);
+  const [installErr, setInstallErr] = useState("");
+  const [installingSource, setInstallingSource] = useState("");
+  const [togglingName, setTogglingName] = useState("");
+  const [uninstallingName, setUninstallingName] = useState("");
   const uiTabs = Bridge.usePluginTabs();
-  const view = useAsync(async () => (await client.call("plugins.list", {})).plugins);
-  const plugins = view.data ?? [];
+  const view = useAsync(async () => client.call("plugins.list", {}));
+  const plugins = view.data?.plugins ?? [];
+  const installedNames = new Set(plugins.map((p) => p.name));
+  const available = (view.data?.available ?? []).filter(
+    (a) => !a.installed && !installedNames.has(a.name),
+  );
+
+  const installFromSource = (source: string, fromForm: boolean) => {
+    const trimmed = source.trim();
+    if (!trimmed) return;
+    setErr("");
+    setNote("");
+    setInstallErr("");
+    if (fromForm) setBusy(true);
+    else setInstallingSource(trimmed);
+    void client
+      .call("plugins.install", { source: trimmed })
+      .then(
+        async (res) => {
+          if (fromForm) f.reset();
+          await view.reload();
+          window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+          setNote(`Installed ${res.name} v${res.version}.`);
+        },
+        (er) => setInstallErr(Api.errMsg(er)),
+      )
+      .finally(() => {
+        if (fromForm) setBusy(false);
+        else setInstallingSource("");
+      });
+  };
 
   const onInstall = (e: FormEvent) => {
     e.preventDefault();
-    const source = f.values.source.trim();
-    if (!source) return;
-    setBusy(true);
+    installFromSource(f.values.source, true);
+  };
+
+  const onToggleEnabled = (p: Api.PluginSummary) => () => {
     setErr("");
-    void client
-      .call("plugins.install", { source })
+    setNote("");
+    setInstallErr("");
+    setTogglingName(p.name);
+    const nextEnabled = !p.enabled;
+    void Api.setPluginEnabled(p.name, nextEnabled)
       .then(
         async () => {
-          f.reset();
-          await view.reload();
+          if (!nextEnabled) Bridge.unregisterPlugin(p.name);
           window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+          await view.reload();
+          setNote(`${p.name} ${nextEnabled ? "enabled" : "disabled"}.`);
         },
-        (er) => setErr(Api.errMsg(er)),
+        (e) => setErr(Api.errMsg(e)),
       )
-      .finally(() => setBusy(false));
+      .finally(() => setTogglingName(""));
   };
+
   const onUninstall = (pluginName: string) => () => {
     setErr("");
-    void client.call("plugins.uninstall", { pluginName }).then(
-      async () => {
-        Bridge.unregisterPlugin(pluginName);
-        window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
-        await view.reload();
-      },
-      (e) => setErr(Api.errMsg(e)),
-    );
+    setNote("");
+    setInstallErr("");
+    setUninstallingName(pluginName);
+    void client
+      .call("plugins.uninstall", { pluginName })
+      .then(
+        async () => {
+          Bridge.unregisterPlugin(pluginName);
+          window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+          await view.reload();
+          setNote(`Uninstalled ${pluginName}.`);
+        },
+        (e) => setErr(Api.errMsg(e)),
+      )
+      .finally(() => setUninstallingName(""));
   };
 
   return (
     <>
       <M.Group
-        title="Plugin manager"
+        title="Installed plugins"
         about="Disabled plugins load zero processes and zero UI bytes. Enabled UI plugins mount strictly into bounded Magnesium slots."
       >
         <M.Form onSubmit={onInstall}>
           <FieldInput
-            f={f.bind("source", "Install from source")}
+            f={f.bind(
+              "source",
+              "Install from source",
+              "Bundled plugin slug (for example, net-wireguard), npm package name (for example, @thermite/plugin-example), or a local filesystem path on Control.",
+            )}
             req
-            ph="@thermite/plugin-example"
+            ph="net-wireguard or @thermite/plugin-example"
           />
+          {installErr && <M.FormError>{installErr}</M.FormError>}
           <M.Acts>
             <M.Act look="main" type="submit" disabled={busy || !f.values.source.trim()}>
               {busy ? "Installing..." : "Install plugin"}
@@ -552,34 +747,118 @@ function PluginsTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
           <M.Nothing>No plugins installed in Control.</M.Nothing>
         ) : (
           <div className="divide-y overflow-hidden rounded-md border bg-card">
-            {plugins.map((p) => (
-              <div
-                key={p.name}
-                className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="font-mono text-[13.5px] font-semibold text-foreground">
-                      {p.name}
-                    </strong>
-                    <span className="font-mono text-xs text-quiet">v{p.version}</span>
-                    <M.Status tone={p.enabled ? "good" : "none"}>
-                      {p.enabled ? "Enabled" : "Disabled"}
-                    </M.Status>
-                  </div>
-                  {p.description && <p className="mt-1 text-xs text-soft">{p.description}</p>}
-                </div>
-                <P.Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={onUninstall(p.name)}
-                  className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+            {plugins.map((p) => {
+              const isToggling = togglingName === p.name;
+              const isRemoving = uninstallingName === p.name;
+              const rowBusy = isToggling || isRemoving;
+              return (
+                <div
+                  key={p.name}
+                  className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
                 >
-                  Uninstall
-                </P.Button>
-              </div>
-            ))}
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <M.PluginIcon iconKey={`com.usethermite/${p.name}`} size={32} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <strong className="font-mono text-[13.5px] font-semibold text-foreground">
+                          {p.name}
+                        </strong>
+                        <span className="font-mono text-xs text-quiet">v{p.version}</span>
+                        <M.Status tone={p.enabled ? "good" : "none"}>
+                          {p.enabled ? "Enabled" : "Disabled"}
+                        </M.Status>
+                        {p.seededByDefault && (
+                          <P.Badge variant="outline" className="text-[11px] text-quiet">
+                            Default
+                          </P.Badge>
+                        )}
+                      </div>
+                      {p.description && <p className="mt-1 text-xs text-soft">{p.description}</p>}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={rowBusy}
+                      onClick={onToggleEnabled(p)}
+                    >
+                      {isToggling
+                        ? p.enabled
+                          ? "Disabling..."
+                          : "Enabling..."
+                        : p.enabled
+                          ? "Disable"
+                          : "Enable"}
+                    </P.Button>
+                    <P.Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={rowBusy}
+                      onClick={onUninstall(p.name)}
+                      className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
+                    >
+                      {isRemoving ? "Removing..." : "Uninstall"}
+                    </P.Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </M.Group>
+      <P.Separator />
+      <M.Group
+        title="Available bundled plugins"
+        about="Optional plugins bundled with Control. Install any plugin in one click; nothing runs until installed."
+      >
+        {view.loading ? (
+          <M.Loading what="Loading bundled plugins" />
+        ) : view.error ? (
+          <M.Failure said={view.error} again={() => void view.reload()} />
+        ) : !available.length ? (
+          <M.Nothing>All bundled plugins are currently installed.</M.Nothing>
+        ) : (
+          <div className="divide-y overflow-hidden rounded-md border bg-card">
+            {available.map((a) => {
+              const source = a.source || a.name;
+              const isInstalling = installingSource === source;
+              return (
+                <div
+                  key={a.name}
+                  className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <M.PluginIcon iconKey={`com.usethermite/${a.name}`} size={32} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <strong className="font-mono text-[13.5px] font-semibold text-foreground">
+                          {a.name}
+                        </strong>
+                        <span className="font-mono text-xs text-quiet">v{a.version}</span>
+                        {a.seededByDefault && (
+                          <P.Badge variant="outline" className="text-[11px] text-quiet">
+                            Default
+                          </P.Badge>
+                        )}
+                      </div>
+                      {a.description && <p className="mt-1 text-xs text-soft">{a.description}</p>}
+                    </div>
+                  </div>
+                  <P.Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={isInstalling || Boolean(installingSource) || busy}
+                    onClick={() => installFromSource(source, false)}
+                  >
+                    {isInstalling ? "Installing..." : "Install"}
+                  </P.Button>
+                </div>
+              );
+            })}
           </div>
         )}
       </M.Group>
@@ -597,11 +876,14 @@ function PluginsTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
                 key={t.id}
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
               >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13.5px] font-semibold text-foreground">
-                    {t.label}
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <M.PluginIcon iconKey={`com.usethermite/${t.pluginName}`} size={32} />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13.5px] font-semibold text-foreground">
+                      {t.label}
+                    </div>
+                    <div className="font-mono text-xs text-quiet">{t.pluginName}</div>
                   </div>
-                  <div className="font-mono text-xs text-quiet">{t.pluginName}</div>
                 </div>
                 <M.Act look="text" href={`#/plugins/${encodeURIComponent(t.id)}`}>
                   Open
@@ -697,9 +979,13 @@ export function SetupView({
   const fb: Feedback = { setErr: setError, setNote: setNotice };
   const activeSlot = extra.find((s) => s.id === rawTab);
   const tab = TABS.some((t) => t.id === rawTab) || activeSlot ? rawTab : "providers";
-  const items = [
+  const items: M.SettingsNavItem[] = [
     ...TABS,
-    ...extra.map((s) => ({ id: s.id, label: s.label ?? s.pluginName, icon: s.icon ?? PuzzleIcon })),
+    ...extra.map((s) => ({
+      id: s.id,
+      label: s.label ?? s.pluginName,
+      ...(s.icon ? { icon: s.icon } : { iconKey: `com.usethermite/${s.pluginName}` }),
+    })),
   ];
   const onSelect = (id: string) => {
     setTab(normalizeTabId(id));
