@@ -18,14 +18,21 @@ import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
   type AttemptModelProvenance,
   type ControlState,
+  deviceMatchesPool,
   type Effect,
+  getAllocationForMachine,
+  getMachineAllocations,
   hasOpenNeed,
+  isGpuDevicePool,
   isMachineEligible,
   type JobSpec,
+  type MachineResourceAllocation,
   type MachineState,
   type MetricSamples,
   type ModelApplyMode,
   type ModelRole,
+  type ModelSpec,
+  machineMatchesDevicePool,
   type ResourceAllocation,
   type RunState,
   resolveRunModelSpec,
@@ -70,6 +77,7 @@ import {
   registerDefaultJudge,
   type StatisticalJudgeOptions,
 } from "./engine/index.ts";
+import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import { createGitSyncPlugin } from "./plugins/git-sync/index.ts";
 import {
   derivePluginSlugFromSource,
@@ -151,6 +159,7 @@ export type ControlRuntimeOptions = Readonly<{
 
 export type ControlRuntimeHandle = Readonly<{
   server: ControlServer;
+  kb: KnowledgeStore;
   url: string;
   port: number;
   dataDir: string;
@@ -366,46 +375,124 @@ async function resolveControlWall(wallMode: ControlWallMode, override?: WallPlug
   if (!wall) throw new ThermiteError("INTERNAL", `Control wall "${wallMode}" is not available.`);
   return wall;
 }
-const deviceMatches = (m: MachineState, dev: string) =>
-  m.devices.length === 0
-    ? dev === "cpu"
-    : m.devices.some((d) => d.kind === dev || (d.capabilities?.includes(dev) ?? false));
+const deviceMatches = (m: MachineState, dev: string) => machineMatchesDevicePool(m, dev);
+const sortMachinesByLoad = (
+  machines: readonly MachineState[],
+  state: ControlState,
+  excludeRunId?: string,
+): MachineState[] =>
+  [...machines].sort((a, b) => {
+    const jobsDiff = a.activeJobs.length - b.activeJobs.length;
+    if (jobsDiff !== 0) return jobsDiff;
+    const remA = computeRemainingResources(a, state, excludeRunId);
+    const remB = computeRemainingResources(b, state, excludeRunId);
+    const reservedDiff = remA.reserved.runCount - remB.reserved.runCount;
+    if (reservedDiff !== 0) return reservedDiff;
+    const cpuDiff = remB.cpuCores - remA.cpuCores;
+    if (cpuDiff !== 0) return cpuDiff;
+    return a.machineId.localeCompare(b.machineId);
+  });
+const selectEligibleMachinesForRun = (
+  state: ControlState,
+  device: string,
+  resources?: ResourceAllocation,
+  excludeRunId?: string,
+): MachineState[] => {
+  const allocs = getMachineAllocations(resources);
+  if (allocs.length > 0) {
+    const eligible: MachineState[] = [];
+    for (const alloc of allocs) {
+      const m = state.machines[alloc.machineId];
+      if (
+        m &&
+        isMachineEligible(m) &&
+        deviceMatches(m, device) &&
+        machineMatchesResources(m, device, alloc) &&
+        machineHasRemainingHeadroom(m, state, alloc, excludeRunId).ok
+      ) {
+        eligible.push(m);
+      }
+    }
+    return sortMachinesByLoad(eligible, state, excludeRunId);
+  }
+  const eligible = Object.values(state.machines).filter(
+    (m) =>
+      isMachineEligible(m) &&
+      deviceMatches(m, device) &&
+      machineMatchesResources(m, device, resources) &&
+      machineHasRemainingHeadroom(m, state, resources, excludeRunId).ok,
+  );
+  return sortMachinesByLoad(eligible, state, excludeRunId);
+};
 const selectMachineForDevice = (
   state: ControlState,
   device: string,
   resources?: ResourceAllocation,
   excludeRunId?: string,
+  preferredMachineId?: string,
 ): MachineState | undefined => {
-  if (resources?.machineId) {
-    const pinned = state.machines[resources.machineId];
-    return pinned &&
-      isMachineEligible(pinned) &&
-      deviceMatches(pinned, device) &&
-      machineMatchesResources(pinned, device, resources) &&
-      machineHasRemainingHeadroom(pinned, state, resources, excludeRunId).ok
-      ? pinned
-      : undefined;
+  const eligible = selectEligibleMachinesForRun(state, device, resources, excludeRunId);
+  if (preferredMachineId) {
+    const pref = eligible.find((m) => m.machineId === preferredMachineId);
+    if (pref) return pref;
   }
-  return Object.values(state.machines)
-    .filter(
-      (m) =>
-        isMachineEligible(m) &&
-        deviceMatches(m, device) &&
-        machineMatchesResources(m, device, resources) &&
-        machineHasRemainingHeadroom(m, state, resources, excludeRunId).ok,
-    )
-    .sort((a, b) => {
-      const jobsDiff = a.activeJobs.length - b.activeJobs.length;
-      if (jobsDiff !== 0) return jobsDiff;
-      const remA = computeRemainingResources(a, state, excludeRunId);
-      const remB = computeRemainingResources(b, state, excludeRunId);
-      const reservedDiff = remA.reserved.runCount - remB.reserved.runCount;
-      if (reservedDiff !== 0) return reservedDiff;
-      const cpuDiff = remB.cpuCores - remA.cpuCores;
-      if (cpuDiff !== 0) return cpuDiff;
-      return a.machineId.localeCompare(b.machineId);
-    })[0];
+  return eligible[0];
 };
+function resolveDeviceIdsForMachine(
+  m: MachineState,
+  device: string,
+  slice?: Pick<MachineResourceAllocation, "gpuCount" | "gpuMemoryMb" | "deviceIds">,
+): string[] {
+  if (slice?.deviceIds?.length) {
+    const existing = new Set(m.devices.map((d) => d.id));
+    const matched = slice.deviceIds.filter((id) => existing.has(id));
+    return matched.length > 0 ? matched : [...slice.deviceIds];
+  }
+  const matchingDevs = m.devices.filter((d) => deviceMatchesPool(d, device));
+  if (slice?.gpuCount && slice.gpuCount > 0) {
+    const gpus = getMatchingGpuDevices(m, device);
+    const orderedGpus = slice.gpuMemoryMb
+      ? [...gpus].sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
+      : gpus;
+    return orderedGpus.slice(0, slice.gpuCount).map((d) => d.id);
+  }
+  if (slice?.gpuMemoryMb && isGpuDevicePool(device)) {
+    const gpus = [...getMatchingGpuDevices(m, device)].sort(
+      (a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0),
+    );
+    return gpus.length
+      ? [gpus[0]?.id ?? "cpu-0"]
+      : matchingDevs.length
+        ? [matchingDevs[0]?.id ?? "cpu-0"]
+        : [];
+  }
+  return matchingDevs.length ? [matchingDevs[0]?.id ?? "cpu-0"] : [];
+}
+function explainPinnedAllocation(
+  state: ControlState,
+  device: string,
+  alloc: MachineResourceAllocation,
+  reqDesc: string,
+  excludeRunId?: string,
+): string {
+  const pinned = state.machines[alloc.machineId];
+  if (!pinned) {
+    return `Pinned runner "${alloc.machineId}" was not found. Join that runner or update run resources, then resume this run.`;
+  }
+  if (pinned.status !== "online" || !pinned.wallPassed || pinned.degraded) {
+    return `Pinned runner "${alloc.machineId}" is not eligible (status=${pinned.status}, wallPassed=${pinned.wallPassed}, degraded=${pinned.degraded}).`;
+  }
+  if (!deviceMatches(pinned, device)) {
+    return `Pinned runner "${alloc.machineId}" does not match device "${device}".`;
+  }
+  if (!machineMatchesResources(pinned, device, alloc)) {
+    const avail = formatMachineResourcesSummary([pinned]) || "no hardware capacity reported";
+    return `Pinned runner "${alloc.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`;
+  }
+  const headroom = machineHasRemainingHeadroom(pinned, state, alloc, excludeRunId);
+  const remText = formatRemainingResourcesSummary(headroom.remaining) || "none";
+  return `Not enough free compute on pinned runner "${alloc.machineId}" for ${reqDesc} (remaining: ${remText}). Close another run, reduce requested resources, or add another machine.`;
+}
 function explainNoMachine(
   state: ControlState,
   device: string,
@@ -414,24 +501,23 @@ function explainNoMachine(
   excludeRunId?: string,
 ): string {
   const reqDesc = resources ? formatRequestedResources(resources) : "";
-  if (resources?.machineId) {
-    const pinned = state.machines[resources.machineId];
-    if (!pinned) {
-      return `Pinned runner "${resources.machineId}" was not found. Join that runner or update run resources, then resume this run.`;
-    }
-    if (pinned.status !== "online" || !pinned.wallPassed || pinned.degraded) {
-      return `Pinned runner "${resources.machineId}" is not eligible (status=${pinned.status}, wallPassed=${pinned.wallPassed}, degraded=${pinned.degraded}).`;
-    }
-    if (!deviceMatches(pinned, device)) {
-      return `Pinned runner "${resources.machineId}" does not match device "${device}".`;
-    }
-    if (!machineMatchesResources(pinned, device, resources)) {
-      const avail = formatMachineResourcesSummary([pinned]) || "no hardware capacity reported";
-      return `Pinned runner "${resources.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`;
-    }
-    const headroom = machineHasRemainingHeadroom(pinned, state, resources, excludeRunId);
-    const remText = formatRemainingResourcesSummary(headroom.remaining) || "none";
-    return `Not enough free compute on pinned runner "${resources.machineId}" for ${reqDesc} (remaining: ${remText}). Close another run, reduce requested resources, or add another machine.`;
+  const allocs = getMachineAllocations(resources);
+  if (allocs.length === 1 && allocs[0]) {
+    return explainPinnedAllocation(state, device, allocs[0], reqDesc, excludeRunId);
+  }
+  if (allocs.length > 1) {
+    const details = allocs
+      .slice(0, 4)
+      .map((a) =>
+        explainPinnedAllocation(
+          state,
+          device,
+          a,
+          formatRequestedResources({ machines: [a] }),
+          excludeRunId,
+        ),
+      );
+    return `None of the ${allocs.length} attached runners are eligible for "${device}": ${details.join(" | ")}`;
   }
   if (!reqDesc) {
     return midRun
@@ -534,13 +620,20 @@ export function classifyModelTurnError(err: unknown) {
   return MODEL_ERR_RE.test(msg) ? { reason: "model_not_found" as const, tag: "model" } : null;
 }
 
-type RMO1 = { run: RunState; role: ModelRole; laneId?: string; harnessId: string };
+type RMO1 = {
+  run: RunState;
+  role: ModelRole;
+  laneId?: string;
+  harnessId: string;
+  specOverride?: ModelSpec;
+};
 type RMO2 = { providerStore: ProviderStore; modelCache: ProviderModelCache; fetch?: typeof fetch };
 export async function resolveAttemptModel(
   opts: Readonly<RMO1 & RMO2 & { skipUnmockedProbe?: boolean }>,
 ): Promise<ResolvedAttemptModel> {
   const { run, role, laneId, providerStore, modelCache } = opts;
-  const spec = resolveRunModelSpec(run.config, role, laneId, run.planner.usedFallback);
+  const spec =
+    opts.specOverride ?? resolveRunModelSpec(run.config, role, laneId, run.planner.usedFallback);
   const enabled = (await providerStore.listProviders()).filter((p) => p.enabled);
   const noProv = "No enabled model provider configured. Connect a provider in Setup, then resume.";
   if (!enabled.length) throw modelBlock("no_provider", "provider", noProv);
@@ -615,13 +708,14 @@ function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNu
       prompt: `Attempt #${attemptNum} for run ${run.runId}. Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to satisfy every goal:\n${lines.join("\n")}`,
     };
   }
-  const dir = manifest.score.direction === "min" ? "minimize" : "maximize";
+  const dir = (manifest.score?.direction ?? "min") === "min" ? "minimize" : "maximize";
+  const metricName = manifest.score?.metric ?? "time_s";
   const champ = run.championAttemptId
     ? `Current champion: ${run.championAttemptId}. Build on it to further improve.`
     : "No champion yet; establish the first statistically verified improvement over baseline.";
   return {
-    instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${manifest.score.metric}". Editable paths: ${editable}. ${toolGuide}`,
-    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to ${dir} "${manifest.score.metric}".`,
+    instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${metricName}". Editable paths: ${editable}. ${toolGuide}`,
+    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to ${dir} "${metricName}".`,
   };
 }
 
@@ -877,9 +971,25 @@ export async function bootControlRuntime(
     // 9. Orchestrator state, pending JOBS map, and single-consumer bus adapter
     const pendingJobs = new Map<string, PendingJob>();
     const activeRuns = new Map<string, ActiveRun>();
-    const activeWorkerTurns = new Map<string, AbortController>();
-    const abortActiveWorkerTurn = (runId: string) =>
-      activeWorkerTurns.get(runId)?.abort("apply_now");
+    const activeWorkerTurns = new Map<string, Set<AbortController>>();
+    const registerWorkerTurn = (runId: string, ac: AbortController) => {
+      let set = activeWorkerTurns.get(runId);
+      if (!set) {
+        set = new Set();
+        activeWorkerTurns.set(runId, set);
+      }
+      set.add(ac);
+    };
+    const unregisterWorkerTurn = (runId: string, ac?: AbortController) => {
+      const set = activeWorkerTurns.get(runId);
+      if (!set) return;
+      if (ac) set.delete(ac);
+      else set.clear();
+      if (set.size === 0) activeWorkerTurns.delete(runId);
+    };
+    const abortActiveWorkerTurn = (runId: string) => {
+      for (const ac of activeWorkerTurns.get(runId) ?? []) ac.abort("apply_now");
+    };
     const pendingRestarts = new Set<string>();
     const campaignRepos = new Map<string, CachedRepo>();
     const selfTestJobs = new Map<
@@ -1242,17 +1352,23 @@ export async function bootControlRuntime(
           };
         })();
 
-      let curTurnAc: AbortController | null = null;
+      const runTurnControllers = new Set<AbortController>();
       const onTurnDone = (rid: string) => {
-        if (curTurnAc && activeWorkerTurns.get(rid) === curTurnAc) activeWorkerTurns.delete(rid);
-        curTurnAc = null;
+        for (const ac of runTurnControllers) unregisterWorkerTurn(rid, ac);
+        runTurnControllers.clear();
       };
       const engineHooks = {
-        modelConfig: (req: { runId: string; role: ModelRole; laneId?: string }) =>
+        modelConfig: (req: {
+          runId: string;
+          role: ModelRole;
+          laneId?: string;
+          specOverride?: ModelSpec;
+        }) =>
           resolveAttemptModel({
             run: rec.getState().runs[req.runId] ?? initialRun,
             role: req.role,
             laneId: req.laneId,
+            specOverride: req.specOverride,
             harnessId: harness.id,
             providerStore,
             modelCache: srv.providerModelCache,
@@ -1261,9 +1377,10 @@ export async function bootControlRuntime(
           }),
         runSignal: signal,
         getTurnSignal: (rid: string) => {
-          curTurnAc = new AbortController();
-          activeWorkerTurns.set(rid, curTurnAc);
-          return curTurnAc.signal;
+          const ac = new AbortController();
+          runTurnControllers.add(ac);
+          registerWorkerTurn(rid, ac);
+          return ac.signal;
         },
         onTurnDone,
       };
@@ -1385,42 +1502,48 @@ export async function bootControlRuntime(
           const targetMachine = curState.machines[targetMid] ?? machine;
           const curRun = curState.runs[runId];
           const resources = curRun?.config.resources;
+          const machineSlice =
+            getAllocationForMachine(resources, targetMid) ??
+            (!resources?.machines?.length ? resources : undefined);
           const targetRes = extractMachineResources(targetMachine.devices);
           const runnerRamBytes =
             targetRes.ramBytes > 0
               ? targetRes.ramBytes
               : targetMachine.devices.find(
-                  (d) =>
-                    (d.kind === manifest.device ||
-                      (d.capabilities?.includes(manifest.device) ?? false)) &&
-                    d.memoryBytes,
+                  (d) => deviceMatchesPool(d, manifest.device) && d.memoryBytes,
                 )?.memoryBytes;
           const hostLim = computeHostProportionalLimits({
             runnerRamBytes,
             overrides: manifest.limits,
           });
           const limits: JobDispatchLimits = {
-            memoryMb: resources?.memoryMb ?? hostLim.memoryMb,
-            ...(resources?.cpuCores !== undefined ? { cpuCores: resources.cpuCores } : {}),
-            ...(resources?.gpuCount !== undefined ? { gpuCount: resources.gpuCount } : {}),
-            ...(resources?.gpuMemoryMb !== undefined ? { gpuMemoryMb: resources.gpuMemoryMb } : {}),
+            memoryMb: machineSlice?.memoryMb ?? hostLim.memoryMb,
+            ...(machineSlice?.cpuCores !== undefined ? { cpuCores: machineSlice.cpuCores } : {}),
+            ...(machineSlice?.gpuCount !== undefined ? { gpuCount: machineSlice.gpuCount } : {}),
+            ...(machineSlice?.gpuMemoryMb !== undefined
+              ? { gpuMemoryMb: machineSlice.gpuMemoryMb }
+              : {}),
           };
           let deviceIds = job.deviceIds;
-          if (resources?.gpuCount && resources.gpuCount > 0) {
+          if (machineSlice && "deviceIds" in machineSlice && machineSlice.deviceIds?.length) {
+            const existing = new Set(targetMachine.devices.map((d) => d.id));
+            const matched = machineSlice.deviceIds.filter((id) => existing.has(id));
+            deviceIds = matched.length > 0 ? matched : [...machineSlice.deviceIds];
+          } else if (machineSlice?.gpuCount && machineSlice.gpuCount > 0) {
             const gpus = getMatchingGpuDevices(targetMachine, manifest.device);
             const gpuIds = (
-              resources.gpuMemoryMb
+              machineSlice.gpuMemoryMb
                 ? [...gpus].sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
                 : gpus
             ).map((d) => d.id);
             if (
               gpuIds.length > 0 &&
-              (deviceIds.length === 0 || deviceIds.length > resources.gpuCount)
+              (deviceIds.length === 0 || deviceIds.length > machineSlice.gpuCount)
             ) {
               const matchedInJob = deviceIds.filter((id) => gpuIds.includes(id));
               deviceIds = (matchedInJob.length > 0 ? matchedInJob : gpuIds).slice(
                 0,
-                resources.gpuCount,
+                machineSlice.gpuCount,
               );
             }
           }
@@ -1463,7 +1586,7 @@ export async function bootControlRuntime(
             }
             const r = await waiter;
             await waitForDevicesDrained(targetMid, deviceIds, signal);
-            const metrics = normalizeMetrics(r.metrics, manifest.score.metric);
+            const metrics = normalizeMetrics(r.metrics, manifest.score?.metric ?? "time_s");
             return {
               outcome: r.outcome,
               ...(r.errorHash ? { errorHash: r.errorHash } : {}),
@@ -1503,161 +1626,156 @@ export async function bootControlRuntime(
         const startedAt = Date.now();
         const maxAttempts = opts.maxAttemptsPerRun ?? initialRun.config.caps?.maxAttempts;
         const maxDurationMs = initialRun.config.caps?.maxDurationMs;
-        const laneId = "lane-1";
         const prior = Object.values(rec.getState().attempts).filter((a) => a.runId === runId);
         let attemptSeq = prior.length;
         let completedAttempts = prior.filter((a) => a.verdict !== undefined).length;
+        let claimedAttempts = completedAttempts;
         let errStreak = 0;
+        let completionDispatched = false;
 
-        while (!signal.aborted && !closed) {
-          const curRun = rec.getState().runs[runId];
-          if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
-          if (maxAttempts !== undefined && completedAttempts >= maxAttempts) {
-            await rec.dispatch({
-              type: "run.status_changed",
-              runId,
-              status: "completed",
-              reason: "max_attempts_reached",
-              actor: CONTROL_ACTOR,
-            });
-            break;
-          }
-          if (maxDurationMs !== undefined && Date.now() - startedAt >= maxDurationMs) {
-            await rec.dispatch({
-              type: "run.status_changed",
-              runId,
-              status: "completed",
-              reason: "max_duration_reached",
-              actor: CONTROL_ACTOR,
-            });
-            break;
-          }
-
-          const curMachine = selectMachineForDevice(
-            rec.getState(),
-            manifest.device,
-            curRun.config.resources,
+        const markCompletedOnce = async (reason: string) => {
+          if (completionDispatched || signal.aborted || closed) return;
+          if (rec.getState().runs[runId]?.status !== "running") return;
+          completionDispatched = true;
+          await rec.dispatch({
+            type: "run.status_changed",
             runId,
-          );
-          if (!curMachine) {
-            const summary = explainNoMachine(
+            status: "completed",
+            reason,
+            actor: CONTROL_ACTOR,
+          });
+        };
+
+        const runLaneLoop = async (laneId: string, preferredMachineId?: string) => {
+          while (!signal.aborted && !closed) {
+            const curRun = rec.getState().runs[runId];
+            if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
+            if (maxAttempts !== undefined && claimedAttempts >= maxAttempts) {
+              if (completedAttempts >= maxAttempts) await markCompletedOnce("max_attempts_reached");
+              break;
+            }
+            if (maxDurationMs !== undefined && Date.now() - startedAt >= maxDurationMs) {
+              await markCompletedOnce("max_duration_reached");
+              break;
+            }
+
+            const curMachine = selectMachineForDevice(
               rec.getState(),
               manifest.device,
               curRun.config.resources,
-              true,
               runId,
+              preferredMachineId,
             );
-            publishLive(runId, { type: "control.blocked", reason: "no_machine", summary });
-            await blockRun(runId, summary, "machine", "no_machine");
-            break;
-          }
-          const curResources = curRun.config.resources;
-          const matchingDevs = curMachine.devices.filter(
-            (d) =>
-              d.kind === manifest.device || (d.capabilities?.includes(manifest.device) ?? false),
-          );
-          let deviceIds: string[];
-          if (curResources?.gpuCount && curResources.gpuCount > 0) {
-            const gpus = getMatchingGpuDevices(curMachine, manifest.device);
-            const orderedGpus = curResources.gpuMemoryMb
-              ? [...gpus].sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
-              : gpus;
-            deviceIds = orderedGpus.slice(0, curResources.gpuCount).map((d) => d.id);
-          } else if (curResources?.gpuMemoryMb && manifest.device !== "cpu") {
-            const gpus = [...getMatchingGpuDevices(curMachine, manifest.device)].sort(
-              (a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0),
-            );
-            deviceIds = gpus.length
-              ? [gpus[0]?.id ?? "cpu-0"]
-              : matchingDevs.length
-                ? [matchingDevs[0]?.id ?? "cpu-0"]
-                : [];
-          } else {
-            deviceIds = matchingDevs.length ? [matchingDevs[0]?.id ?? "cpu-0"] : [];
-          }
-          await waitForDevicesDrained(curMachine.machineId, deviceIds, signal);
-          if (signal.aborted || closed) break;
-          attemptSeq += 1;
-          const attemptId = `att_${sanitizeId(runId.slice(-10), "run")}_${attemptSeq}_${randomBytes(3).toString("hex")}`;
-          const champId = curRun.championAttemptId;
-          const baseRef =
-            (champId ? rec.getState().attempts[champId]?.commitRef : undefined) ?? "HEAD";
-          const { instructions, prompt } = buildWorkerPrompts(manifest, curRun, attemptSeq);
-          const baseReq = {
-            runId,
-            laneId,
-            attemptId,
-            repoId: repo.repoId,
-            baseRef,
-            parentId: champId,
-            machineId: curMachine.machineId,
-            deviceIds,
-            editablePaths: manifest.editable_paths,
-            instructions,
-            prompt,
-            snapshotDir: snapshot.dir,
-          };
-
-          try {
-            const res =
-              manifest.mode === "goal"
-                ? await engine.runGoalAttempt({
-                    ...baseReq,
-                    goals: manifest.goals ?? [],
-                    reviewPanel: manifest.reviewPanel,
-                  })
-                : await engine.runHillClimbAttempt({
-                    ...baseReq,
-                    direction: manifest.score.direction,
-                    minEffect: manifest.score.minEffect,
-                    blocks: opts.hillClimbBlocks ?? 4,
-                    heldOutCases: Object.keys(snapshot.hiddenCases),
-                  });
-            if (res.abortedBySwitch) {
-              publishLive(runId, { type: "control.attempt_switched", attemptId });
-              continue;
-            }
-            completedAttempts += 1;
-            errStreak = 0;
-            publishLive(runId, {
-              type: "control.attempt_done",
-              attemptId,
-              verdict: res.verdict?.outcome ?? "failed",
-              promoted: res.promoted,
-            });
-            if (
-              manifest.mode === "goal" &&
-              res.promoted &&
-              !signal.aborted &&
-              rec.getState().runs[runId]?.status === "running"
-            ) {
-              await rec.dispatch({
-                type: "run.status_changed",
+            if (!curMachine) {
+              const summary = explainNoMachine(
+                rec.getState(),
+                manifest.device,
+                curRun.config.resources,
+                true,
                 runId,
-                status: "completed",
-                reason: "goal_achieved",
-                actor: CONTROL_ACTOR,
-              });
-              break;
-            }
-          } catch (err) {
-            if (signal.aborted || closed) break;
-            if (await handleModelBlock(err, attemptId)) break;
-            errStreak += 1;
-            const message = errMsg(err);
-            log(`run ${runId} attempt ${attemptId} error (${errStreak}/3): ${message}`);
-            publishLive(runId, { type: "control.trial_error", attemptId, message });
-            if (errStreak >= 3) {
-              await blockRun(
-                runId,
-                `Trial loop paused after ${errStreak} errors: ${message}`,
-                "trial_err",
-                "trial_err",
               );
+              publishLive(runId, { type: "control.blocked", reason: "no_machine", summary });
+              await blockRun(runId, summary, "machine", "no_machine");
               break;
             }
+            const curResources = curRun.config.resources;
+            const curSlice =
+              getAllocationForMachine(curResources, curMachine.machineId) ??
+              (!curResources?.machines?.length ? curResources : undefined);
+            const deviceIds = resolveDeviceIdsForMachine(curMachine, manifest.device, curSlice);
+            await waitForDevicesDrained(curMachine.machineId, deviceIds, signal);
+            if (signal.aborted || closed) break;
+            if (maxAttempts !== undefined && claimedAttempts >= maxAttempts) {
+              if (completedAttempts >= maxAttempts) await markCompletedOnce("max_attempts_reached");
+              break;
+            }
+            claimedAttempts += 1;
+            attemptSeq += 1;
+            const thisAttemptSeq = attemptSeq;
+            const attemptId = `att_${sanitizeId(runId.slice(-10), "run")}_${thisAttemptSeq}_${randomBytes(3).toString("hex")}`;
+            const champId = rec.getState().runs[runId]?.championAttemptId;
+            const baseRef =
+              (champId ? rec.getState().attempts[champId]?.commitRef : undefined) ?? "HEAD";
+            const { instructions, prompt } = buildWorkerPrompts(manifest, curRun, thisAttemptSeq);
+            const baseReq = {
+              runId,
+              laneId,
+              attemptId,
+              repoId: repo.repoId,
+              baseRef,
+              parentId: champId,
+              machineId: curMachine.machineId,
+              deviceIds,
+              editablePaths: manifest.editable_paths,
+              instructions,
+              prompt,
+              snapshotDir: snapshot.dir,
+            };
+
+            try {
+              const res =
+                manifest.mode === "goal"
+                  ? await engine.runGoalAttempt({
+                      ...baseReq,
+                      goals: manifest.goals ?? [],
+                      reviewPanel: manifest.reviewPanel,
+                    })
+                  : await engine.runHillClimbAttempt({
+                      ...baseReq,
+                      direction: manifest.score?.direction ?? "min",
+                      minEffect: manifest.score?.minEffect,
+                      blocks: opts.hillClimbBlocks ?? 4,
+                      heldOutCases: Object.keys(snapshot.hiddenCases),
+                    });
+              if (res.abortedBySwitch) {
+                claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+                publishLive(runId, { type: "control.attempt_switched", attemptId });
+                continue;
+              }
+              completedAttempts += 1;
+              errStreak = 0;
+              publishLive(runId, {
+                type: "control.attempt_done",
+                attemptId,
+                verdict: res.verdict?.outcome ?? "failed",
+                promoted: res.promoted,
+              });
+              if (manifest.mode === "goal" && res.promoted) {
+                await markCompletedOnce("goal_achieved");
+                break;
+              }
+            } catch (err) {
+              claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+              if (signal.aborted || closed) break;
+              if (await handleModelBlock(err, attemptId)) break;
+              errStreak += 1;
+              const message = errMsg(err);
+              log(`run ${runId} attempt ${attemptId} error (${errStreak}/3): ${message}`);
+              publishLive(runId, { type: "control.trial_error", attemptId, message });
+              if (errStreak >= 3) {
+                await blockRun(
+                  runId,
+                  `Trial loop paused after ${errStreak} errors: ${message}`,
+                  "trial_err",
+                  "trial_err",
+                );
+                break;
+              }
+            }
+            await sleep(opts.trialPollMs ?? 200, signal);
           }
-          await sleep(opts.trialPollMs ?? 200, signal);
+        };
+
+        const attachedAllocs = getMachineAllocations(initialRun.config.resources);
+        if (attachedAllocs.length > 1) {
+          await Promise.all(
+            attachedAllocs.map((alloc, idx) => runLaneLoop(`lane-${idx + 1}`, alloc.machineId)),
+          );
+          if (maxAttempts !== undefined && completedAttempts >= maxAttempts) {
+            await markCompletedOnce("max_attempts_reached");
+          }
+        } else {
+          await runLaneLoop("lane-1", attachedAllocs[0]?.machineId);
         }
       } finally {
         onTurnDone(runId);
@@ -1713,8 +1831,11 @@ export async function bootControlRuntime(
     const onEffect = async (ef: Effect) => {
       if (ef.kind !== "persist_pg") return;
       for (const { event: ev } of ef.events) {
-        if (ev.type === "run.created") startRunLoop(ev.runId);
-        else if (ev.type === "run.status_changed") {
+        if (ev.type === "run.created") {
+          if (ev.initialStatus !== "bootstrapping") startRunLoop(ev.runId);
+        } else if (ev.type === "run.bootstrap_confirmed") {
+          startRunLoop(ev.runId);
+        } else if (ev.type === "run.status_changed") {
           if (ev.status === "running") startRunLoop(ev.runId);
           else stopRunLoop(ev.runId, ev.status);
         } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
@@ -1793,11 +1914,48 @@ export async function bootControlRuntime(
         await realPluginHost.unload(pluginName);
       }
     };
+    const onPluginSetEnabled = async (pluginName: string, enabled: boolean) => {
+      if (!realPluginHost) return;
+      if (!enabled) {
+        if (realPluginHost.getPlugin(pluginName)) {
+          await realPluginHost.unload(pluginName);
+        }
+        return;
+      }
+      if (realPluginHost.getPlugin(pluginName)) return;
+      if (!pluginsDir) return;
+      const [row] = await sql<{ source: string; settings: unknown }>`
+        SELECT source, settings FROM thermite_plugins WHERE name = ${pluginName}
+      `;
+      if (!row) return;
+      const slug = PLUGIN_SLUG_STRICT_RE.test(pluginName)
+        ? pluginName
+        : derivePluginSlugFromSource(String(row.source ?? ""));
+      if (!slug || !hasLocalPluginManifest(pluginsDir, slug)) return;
+      const rawSettings =
+        typeof row.settings === "string"
+          ? (JSON.parse(row.settings) as Record<string, unknown>)
+          : row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
+            ? (row.settings as Record<string, unknown>)
+            : {};
+      await loadPluginFromDisk({
+        pluginsDir,
+        slug,
+        sql,
+        secrets,
+        pluginHost: realPluginHost,
+        settings: rawSettings,
+        onLog: log,
+      });
+    };
+
+    const kb = createKnowledgeStore({ sql, pluginHost: pluginHostProxy, bus: serverBus });
 
     // 10. Boot Control server first so bound port is known for PluginHost.localUrl (#17)
     server = await createControlServer({
       sql,
       bus: serverBus,
+      kb,
       secrets,
       providerStore,
       providerModelCache,
@@ -1813,6 +1971,7 @@ export async function bootControlRuntime(
       controlRequestsDir: opts.controlRequestsDir,
       noAuthLoopback,
       portalDistDir: opts.portalDistDir,
+      pluginsDir,
       natsUsersConfig: {
         configPath: natsUsersConfigPath,
         controlPubKey: controlKey.publicKey,
@@ -1825,6 +1984,7 @@ export async function bootControlRuntime(
         mode === "apply_now" ? abortActiveWorkerTurn(rid) : undefined,
       onPluginInstall,
       onPluginUninstall,
+      onPluginSetEnabled,
       onReverifyMachine: reverifyMachineWall,
     });
     doorRef = server.door;
@@ -2047,7 +2207,9 @@ export async function bootControlRuntime(
           for (const probe of selfTestJobs.values()) clearTimeout(probe.timer);
           selfTestJobs.clear();
           for (const active of activeRuns.values()) active.ac.abort("shutdown");
-          for (const ac of activeWorkerTurns.values()) ac.abort("shutdown");
+          for (const set of activeWorkerTurns.values()) {
+            for (const ac of set) ac.abort("shutdown");
+          }
           activeWorkerTurns.clear();
           for (const [jid, p] of [...pendingJobs.entries()]) {
             p.cleanup();
@@ -2069,6 +2231,7 @@ export async function bootControlRuntime(
 
     return {
       server,
+      kb,
       url: server.url,
       port: server.port,
       dataDir,

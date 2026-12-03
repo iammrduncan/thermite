@@ -55,7 +55,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const noDemo = await fetch(`${ctl.url}/v1/dev/demo-tokens`);
     assert.equal(noDemo.status, 404);
 
-    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 38 CORE_ACTIONS + special routes
+    // 2. GET /v1/openapi.json — valid OpenAPI 3.1.0 with all 45 CORE_ACTIONS + special routes
     const oaRes = await fetch(`${ctl.url}/v1/openapi.json`);
     assert.equal(oaRes.status, 200);
     const oa = (await oaRes.json()) as OpenApiDoc;
@@ -95,6 +95,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/providers", "post"],
       ["/v1/providers/test", "post"],
       ["/v1/providers/{providerId}", "delete"],
+      ["/v1/providers/{providerId}/endpoint", "patch"],
       ["/v1/providers/signin/start", "post"],
       ["/v1/providers/signin/{id}", "get"],
       ["/v1/providers/signin/{id}/finish", "post"],
@@ -102,6 +103,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/samples/matmul-cpu", "get"],
       ["/v1/campaigns", "get"],
       ["/v1/events", "get"],
+      ["/v1/runs/{runId}/bootstrap/log", "get"],
       ["/v1/runs/{runId}/attempts/{attemptId}/diff", "get"],
       ["/v1/runs/{runId}/directives", "post"],
       ["/mcp", "post"],
@@ -113,11 +115,11 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
-    assert.equal(cat.actions.length, 38);
+    assert.equal(cat.actions.length, 45);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 31);
+    assert.equal(cat.summary.nonMcpEndpoints, 33);
     const actionRoutes = new Set(cat.actions.map((a) => `${a.http.method} ${a.http.path}`));
     for (const sp of cat.specialEndpoints) {
       assert.equal(
@@ -216,6 +218,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/machines/local-host/configure",
       "POST /v1/machines/:machineId/reverify",
       "GET /v1/runs/:runId/live",
+      "GET /v1/runs/:runId/bootstrap/log",
       "GET /v1/campaigns",
       "GET /v1/events",
       "GET /v1/runs/:runId/attempts/:attemptId/diff",
@@ -224,6 +227,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/providers",
       "POST /v1/providers/test",
       "DELETE /v1/providers/:providerId",
+      "PATCH /v1/providers/:providerId/endpoint",
       "POST /v1/providers/signin/start",
       "GET /v1/providers/signin/:id",
       "POST /v1/providers/signin/:id/finish",

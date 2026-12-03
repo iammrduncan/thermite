@@ -11,8 +11,10 @@ import {
   createControlDoor,
   createRestHandler,
   flatHeaders,
+  type GetBootstrapLog,
   matchPath,
   type OnPluginInstall,
+  type OnPluginSetEnabled,
   type OnPluginUninstall,
   type OnReverifyMachine,
   type ResolveProviderHost,
@@ -20,6 +22,7 @@ import {
   type TestProviderResult,
 } from "./door/index.ts";
 import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
+import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
 import { createProviderStore, type ProviderStore } from "./providers/index.ts";
 import { type ControlRecord, createControlRecord, migrateControlDb } from "./record/index.ts";
@@ -47,9 +50,13 @@ type O5 = {
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
   onRunConfigUpdated?: (runId: S, applyMode?: ModelApplyMode) => void;
+  kb?: KnowledgeStore;
+  pluginsDir?: S | null;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
+  onPluginSetEnabled?: OnPluginSetEnabled;
   onReverifyMachine?: OnReverifyMachine;
+  getBootstrapLog?: GetBootstrapLog;
   installUrl?: S;
   appTarballUrl?: S;
 };
@@ -57,6 +64,7 @@ export type ControlServerOptions = Readonly<O1 & O2 & O3 & O4 & O5>;
 type S1 = { server: Server; url: S; port: number; natsUrl: S; wsFallbackUrl: S };
 type S2 = { door: DoorExecutor; record: ControlRecord; sql: PluginSql; bus?: B.ControlBus };
 type S3 = {
+  kb: KnowledgeStore;
   secrets?: SecretsStore;
   providerStore?: ProviderStore;
   providerModelCache: ProviderModelCache;
@@ -135,12 +143,13 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     });
   const record =
     opts.record ?? (await createControlRecord({ sql, bus, now, onEffect: opts.onEffect }));
+  const kb = opts.kb ?? createKnowledgeStore({ sql, pluginHost, bus });
   const jobTokens = opts.jobTokens ?? createJobTokenStore({ now });
   const git = reposDir && createGitHttpHandler({ reposDir, validateToken: jobTokens.validate });
   const natsUrl = opts.natsUrl ?? "nats://127.0.0.1:4222";
   const [wsPath, host] = [opts.natsWsPath ?? "/nats", opts.host ?? "127.0.0.1"];
   const mt = new Map<S, S>();
-  const d1 = { record, sql, bus, pluginHost, natsUrl, machineTransports: mt };
+  const d1 = { record, sql, bus, kb, pluginHost, natsUrl, machineTransports: mt };
   const door = createControlDoor({
     ...d1,
     natsUsersConfig: opts.natsUsersConfig,
@@ -148,8 +157,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     providerModelCache,
     resolveProviderHost: opts.resolveProviderHost,
     onRunConfigUpdated: opts.onRunConfigUpdated,
+    pluginsDir: opts.pluginsDir,
     onPluginInstall: opts.onPluginInstall,
     onPluginUninstall: opts.onPluginUninstall,
+    onPluginSetEnabled: opts.onPluginSetEnabled,
     installUrl: opts.installUrl,
     appTarballUrl: opts.appTarballUrl,
   });
@@ -220,11 +231,13 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     testProvider: opts.testProvider,
     resolveProviderHost: opts.resolveProviderHost,
     onReverifyMachine: opts.onReverifyMachine,
+    getBootstrapLog: opts.getBootstrapLog,
   });
   const c1 = { server, url, port, natsUrl, wsFallbackUrl, door, record };
   const c2 = {
     sql,
     bus,
+    kb,
     secrets,
     providerStore,
     providerModelCache,

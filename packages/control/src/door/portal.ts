@@ -327,6 +327,21 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { tryable: false },
   ),
   sp(
+    "runs.bootstrap_log|GET|/v1/runs/:runId/bootstrap/log|runs|runs:read",
+    "Fetch buffered Teacher bootstrap live log entries for late-joining clients.",
+    "Read-only SSE backfill snapshot for Teacher bootstrap streams outside MCP.",
+    {
+      outputSchema: {
+        type: "object",
+        properties: {
+          runId: { type: "string" },
+          entries: { type: "array", items: { type: "object" } },
+        },
+        required: ["runId", "entries"],
+      },
+    },
+  ),
+  sp(
     "campaigns.list|GET|/v1/campaigns|runs|runs:read",
     "List stored campaign manifests ordered by newest first.",
     "Read-only campaign catalog query over thermite_campaigns powering the Campaigns and Explorer screens.",
@@ -435,6 +450,16 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { outputSchema: strObj("providerId removed") },
   ),
   sp(
+    "providers.endpoint_update|PATCH|/v1/providers/:providerId/endpoint|settings|session_cookie",
+    "Update a connected model provider's custom base URL endpoint.",
+    "Owner browser session route outside MCP so bearer tokens cannot redirect sealed provider credentials.",
+    {
+      exampleInput: { baseUrl: "http://127.0.0.1:11434/v1" },
+      inputSchema: strObj("baseUrl"),
+      outputSchema: strObj("provider"),
+    },
+  ),
+  sp(
     "providers.signin_start|POST|/v1/providers/signin/start|settings|settings:write",
     "Start an OAuth or device-code provider sign-in session.",
     "Initiates interactive browser or device-code sign-in inside Control; OAuth secrets never leave Control.",
@@ -505,6 +530,11 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "campaigns.create": { name: "matmul-cpu-demo", yaml: YAML },
   "runs.start": { campaignId: "cmp_demo", live: true },
   "runs.update_config": { runId: "run_demo", patch: { live: true } },
+  "runs.confirm_bootstrap": { runId: "run_demo", yaml: YAML },
+  "runs.retry_bootstrap": {
+    runId: "run_demo",
+    feedback: "Use make bench instead of python3 bench.py",
+  },
   "needs.resolve": { needId: "need_demo", resolution: "approve", note: "Verified in portal" },
   "machines.token_create": { label: "workstation-runner", ttlSeconds: 900 },
   "machines.enroll": {
@@ -523,10 +553,15 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
     content: "Vectorized loop.",
     kind: "finding",
   },
+  "kb.item_get": { itemId: "1" },
+  "kb.grants_list": { granteeCollection: "kbc_demo" },
+  "kb.grant_create": { granteeCollection: "kbc_demo", targetCollection: "kbc_shared" },
+  "kb.grant_revoke": { granteeCollection: "kbc_demo", targetCollection: "kbc_shared" },
   "settings.update": { patch: { theme: { preset: "magnesium" } } },
   "providers.update": { providerId: "prv_demo", defaultModel: "gpt-5", defaultEffort: "high" },
   "tokens.create": { label: "portal-viewer", principalKind: "operator_token", profile: "viewer" },
   "plugins.install": { source: "demo/git-sync" },
+  "plugins.set_enabled": { name: "p2p-webrtc", enabled: false },
   "terminal.input": { runId: "run_demo", laneId: "lane-1", data: "status\n" },
 };
 const HINTS: Readonly<Record<S, S>> = {
@@ -537,8 +572,12 @@ const HINTS: Readonly<Record<S, S>> = {
   machineId: "m_demo",
   providerId: "prv_demo",
   collectionId: "kbc_demo",
+  granteeCollection: "kbc_demo",
+  targetCollection: "kbc_shared",
+  itemId: "1",
   grantId: "gr_demo",
   pluginName: "git-sync",
+  name: "p2p-webrtc",
   reason: "portal check",
   note: "approved",
   yaml: YAML,

@@ -100,6 +100,9 @@ const TEST_PROVIDER_SCHEMA = z.object({
   apiKey: z.string().optional(),
   accessToken: z.string().optional(),
 });
+const UPDATE_PROVIDER_ENDPOINT_SCHEMA = z.object({
+  baseUrl: z.string().max(2048),
+});
 const UPDATE_OWNER_PROFILE_SCHEMA = z.object({
   username: z.string().optional(),
   displayName: z.string().nullable().optional(),
@@ -127,6 +130,8 @@ export type TestProviderResult = Readonly<{
 }>;
 export type { ResolveProviderHost };
 export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
+export type BootstrapLogResponse = Readonly<{ entries: readonly Obj[] }>;
+export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
 type O1 = {
   door: Api.DoorExecutor;
   record?: ControlRecord;
@@ -152,6 +157,7 @@ type O2 = {
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
   onReverifyMachine?: OnReverifyMachine;
+  getBootstrapLog?: GetBootstrapLog;
 };
 export type RestHandlerOptions = Readonly<O1 & O2>;
 const str = String;
@@ -664,6 +670,43 @@ export function createRestHandler(opts: RestHandlerOptions) {
           : await defaultTestProvider(inp, opts.providerStore, opts.resolveProviderHost);
         return send(200, out);
       }
+      const updProvEp =
+        method === "PATCH" ? matchPath("/v1/providers/:providerId/endpoint", p) : null;
+      if (updProvEp) {
+        const auth = await A.authenticateRequest(req, sql, authOpts());
+        if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
+        if (!isOwnerSessionAuth(auth))
+          throw new ThermiteError(
+            "FORBIDDEN",
+            "Owner session required to update a provider endpoint.",
+          );
+        if (!opts.providerStore)
+          throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
+        const parsed = UPDATE_PROVIDER_ENDPOINT_SCHEMA.safeParse(await readJson(req));
+        if (!parsed.success)
+          throw new ThermiteError("VALIDATION_ERROR", "Invalid provider endpoint payload.", {
+            issues: parsed.error.issues,
+          });
+        const providerId = updProvEp.providerId ?? "";
+        const existing = await opts.providerStore.getProvider(providerId);
+        if (!existing) throw new ThermiteError("NOT_FOUND", `Provider "${providerId}" not found.`);
+        const allowLan = existing.authKind === "local_http";
+        const trimmed = parsed.data.baseUrl.trim();
+        const safeUrl = trimmed ? assertSafeProviderUrl(trimmed, allowLan) : "";
+        const provider = await opts.providerStore.updateProviderBaseUrl(providerId, safeUrl);
+        opts.providerModelCache?.invalidate(providerId);
+        const defaultId = await opts.providerStore.getWorkspaceDefaultProviderId();
+        return send(
+          200,
+          {
+            provider: {
+              ...provider,
+              isDefault: provider.enabled && defaultId === provider.id,
+            },
+          },
+          { "cache-control": "no-store" },
+        );
+      }
       const delProv = method === "DELETE" ? matchPath("/v1/providers/:providerId", p) : null;
       if (delProv) {
         await requirePolicy(req, "settings:write");
@@ -731,6 +774,13 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const runId = liveMatch.runId ?? "";
         await requirePolicy(req, "runs:read", { runId });
         return await streamRunLive(req, res, runId, opts.bus);
+      }
+      const bootLogMatch = method === "GET" ? matchPath("/v1/runs/:runId/bootstrap/log", p) : null;
+      if (bootLogMatch) {
+        const runId = bootLogMatch.runId ?? "";
+        await requirePolicy(req, "runs:read", { runId });
+        const logRes = (await opts.getBootstrapLog?.(runId)) ?? { entries: [] };
+        return send(200, { runId, entries: logRes.entries }, { "cache-control": "no-store" });
       }
       if (key === "GET /v1/machines/local-host") {
         const auth = await requirePolicy(req, "compute:read");

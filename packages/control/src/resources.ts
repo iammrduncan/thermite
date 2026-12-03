@@ -1,8 +1,16 @@
-import type {
-  ControlState,
-  DeviceInfo,
-  MachineState,
-  ResourceAllocation,
+import {
+  type ComputePoolValidationResult,
+  type ControlState,
+  type DeviceInfo,
+  deviceMatchesPool,
+  getAllocationForMachine,
+  getMachineAllocations,
+  isGpuDevicePool,
+  type MachineResourceAllocation,
+  type MachineState,
+  type ResourceAllocation,
+  type RunMode,
+  validateComputePoolMatch,
 } from "@thermite/core/machine";
 
 const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
@@ -100,33 +108,62 @@ export function getMatchingGpuDevices(
   device: string,
 ): readonly DeviceInfo[] {
   const { gpus } = extractMachineResources(m.devices);
-  if (device === "cpu") return gpus;
-  return gpus.filter((d) => d.kind === device || (d.capabilities?.includes(device) ?? false));
+  if (device.trim().toLowerCase() === "cpu") return gpus;
+  return gpus.filter((d) => deviceMatchesPool(d, device));
+}
+
+type ResourceSlice = Pick<
+  MachineResourceAllocation,
+  "cpuCores" | "memoryMb" | "gpuCount" | "gpuMemoryMb" | "deviceIds"
+>;
+
+function resolveSliceForMachine(
+  machineId: string | undefined,
+  resources?: ResourceAllocation | MachineResourceAllocation,
+): ResourceSlice | undefined {
+  if (!resources) return undefined;
+  if ("machines" in resources && resources.machines?.length) {
+    if (!machineId) return undefined;
+    return getAllocationForMachine(resources, machineId);
+  }
+  return resources;
 }
 
 export function machineMatchesResources(
-  m: Pick<MachineState, "devices">,
+  m: Pick<MachineState, "devices"> & { readonly machineId?: string },
   device: string,
-  resources?: ResourceAllocation,
+  resources?: ResourceAllocation | MachineResourceAllocation,
 ): boolean {
   if (!resources) return true;
+  const slice = resolveSliceForMachine(m.machineId, resources);
+  if (!slice) return false;
+  const gpuPool = isGpuDevicePool(device);
+  if (gpuPool && slice.gpuCount === 0) return false;
+  if (slice.deviceIds?.length) {
+    const byId = new Map(m.devices.map((d) => [d.id, d]));
+    for (const did of slice.deviceIds) {
+      const dev = byId.get(did);
+      if (!dev) return false;
+      if (gpuPool && !deviceMatchesPool(dev, device)) return false;
+    }
+  }
   const cap = extractMachineResources(m.devices);
-  if (resources.cpuCores !== undefined && cap.cpuCores < resources.cpuCores) return false;
-  if (resources.memoryMb !== undefined && cap.ramMb < resources.memoryMb) return false;
+  if (slice.cpuCores !== undefined && cap.cpuCores < slice.cpuCores) return false;
+  if (slice.memoryMb !== undefined && cap.ramMb < slice.memoryMb) return false;
 
-  const needGpuCount = resources.gpuCount !== undefined && resources.gpuCount > 0;
-  const needGpuMem = resources.gpuMemoryMb !== undefined;
+  const needGpuCount = slice.gpuCount !== undefined && slice.gpuCount > 0;
+  const needGpuMem = slice.gpuMemoryMb !== undefined;
   if (needGpuCount || needGpuMem) {
     const matchingGpus = getMatchingGpuDevices(m, device);
-    const reqCount = needGpuCount ? (resources.gpuCount ?? 1) : 1;
+    const reqCount = needGpuCount ? (slice.gpuCount ?? 1) : 1;
     if (matchingGpus.length < reqCount) return false;
-    if (needGpuMem && resources.gpuMemoryMb !== undefined) {
+    if (needGpuMem && slice.gpuMemoryMb !== undefined) {
       const topGpus = [...matchingGpus]
         .sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
         .slice(0, reqCount);
       const totalVramBytes = topGpus.reduce((sum, d) => sum + (d.memoryBytes ?? 0), 0);
       const availVramMb = Math.floor(totalVramBytes / MIB);
-      if (availVramMb < resources.gpuMemoryMb) return false;
+      if (availVramMb < slice.gpuMemoryMb) return false;
     }
   }
   return true;
@@ -152,32 +189,52 @@ export function computeRemainingResources(
 
   for (const r of Object.values(state.runs)) {
     if (r.runId === excludeRunId) continue;
-    if (r.status !== "running" && r.status !== "paused") continue;
+    if (
+      r.status !== "running" &&
+      r.status !== "paused" &&
+      r.status !== "bootstrapping" &&
+      r.status !== "awaiting_confirmation"
+    ) {
+      continue;
+    }
     const res = r.config.resources;
     if (!res) continue;
-    const pinnedHere = res.machineId === machine.machineId;
-    const unpinnedOnSole = !res.machineId && isSoleOnlineMachine;
-    if (!pinnedHere && !unpinnedOnSole) continue;
+    const alloc = getAllocationForMachine(res, machine.machineId);
+    const slice =
+      alloc ?? (!res.machines?.length && !res.machineId && isSoleOnlineMachine ? res : undefined);
+    if (!slice) continue;
 
     let reservedAny = false;
-    if (typeof res.cpuCores === "number" && Number.isFinite(res.cpuCores) && res.cpuCores > 0) {
-      reservedCpuCores += res.cpuCores;
-      reservedAny = true;
-    }
-    if (typeof res.memoryMb === "number" && Number.isFinite(res.memoryMb) && res.memoryMb > 0) {
-      reservedMemoryMb += res.memoryMb;
-      reservedAny = true;
-    }
-    if (typeof res.gpuCount === "number" && Number.isFinite(res.gpuCount) && res.gpuCount > 0) {
-      reservedGpuCount += res.gpuCount;
+    if (
+      typeof slice.cpuCores === "number" &&
+      Number.isFinite(slice.cpuCores) &&
+      slice.cpuCores > 0
+    ) {
+      reservedCpuCores += slice.cpuCores;
       reservedAny = true;
     }
     if (
-      typeof res.gpuMemoryMb === "number" &&
-      Number.isFinite(res.gpuMemoryMb) &&
-      res.gpuMemoryMb > 0
+      typeof slice.memoryMb === "number" &&
+      Number.isFinite(slice.memoryMb) &&
+      slice.memoryMb > 0
     ) {
-      reservedGpuMemoryMb += res.gpuMemoryMb;
+      reservedMemoryMb += slice.memoryMb;
+      reservedAny = true;
+    }
+    if (
+      typeof slice.gpuCount === "number" &&
+      Number.isFinite(slice.gpuCount) &&
+      slice.gpuCount > 0
+    ) {
+      reservedGpuCount += slice.gpuCount;
+      reservedAny = true;
+    }
+    if (
+      typeof slice.gpuMemoryMb === "number" &&
+      Number.isFinite(slice.gpuMemoryMb) &&
+      slice.gpuMemoryMb > 0
+    ) {
+      reservedGpuMemoryMb += slice.gpuMemoryMb;
       reservedAny = true;
     }
     if (reservedAny) runCount += 1;
@@ -230,27 +287,35 @@ export function formatRemainingResourcesSummary(remaining: RemainingResources): 
 export function machineHasRemainingHeadroom(
   machine: MachineState,
   state: ControlState,
-  requested?: ResourceAllocation,
+  requested?: ResourceAllocation | MachineResourceAllocation,
   excludeRunId?: string,
 ): RemainingHeadroomCheck {
   const remaining = computeRemainingResources(machine, state, excludeRunId);
   if (!requested) return { ok: true, remaining };
+  const slice = resolveSliceForMachine(machine.machineId, requested);
+  if (!slice) {
+    return {
+      ok: false,
+      reason: `Machine "${machine.machineId}" is not in the requested allocation.`,
+      remaining,
+    };
+  }
 
   const deficits: string[] = [];
-  if (requested.cpuCores !== undefined && remaining.cpuCores < requested.cpuCores) {
+  if (slice.cpuCores !== undefined && remaining.cpuCores < slice.cpuCores) {
     deficits.push(
-      `CPU ${requested.cpuCores} requested, ${remaining.cpuCores} free of ${remaining.total.cpuCores}`,
+      `CPU ${slice.cpuCores} requested, ${remaining.cpuCores} free of ${remaining.total.cpuCores}`,
     );
   }
-  if (requested.memoryMb !== undefined && remaining.memoryMb < requested.memoryMb) {
+  if (slice.memoryMb !== undefined && remaining.memoryMb < slice.memoryMb) {
     deficits.push(
-      `RAM ${formatMb(requested.memoryMb)} requested, ${formatMb(remaining.memoryMb)} free of ${formatMb(remaining.total.ramMb)}`,
+      `RAM ${formatMb(slice.memoryMb)} requested, ${formatMb(remaining.memoryMb)} free of ${formatMb(remaining.total.ramMb)}`,
     );
   }
-  const needGpuCount = requested.gpuCount !== undefined && requested.gpuCount > 0;
-  const needGpuMem = requested.gpuMemoryMb !== undefined && requested.gpuMemoryMb > 0;
+  const needGpuCount = slice.gpuCount !== undefined && slice.gpuCount > 0;
+  const needGpuMem = slice.gpuMemoryMb !== undefined && slice.gpuMemoryMb > 0;
   if (needGpuCount || needGpuMem) {
-    const reqGpuCount = needGpuCount ? (requested.gpuCount ?? 1) : 1;
+    const reqGpuCount = needGpuCount ? (slice.gpuCount ?? 1) : 1;
     if (remaining.gpuCount < reqGpuCount) {
       deficits.push(
         `GPU ${reqGpuCount} requested, ${remaining.gpuCount} free of ${remaining.total.gpuCount}`,
@@ -258,11 +323,11 @@ export function machineHasRemainingHeadroom(
     }
     if (
       needGpuMem &&
-      requested.gpuMemoryMb !== undefined &&
-      remaining.gpuMemoryMb < requested.gpuMemoryMb
+      slice.gpuMemoryMb !== undefined &&
+      remaining.gpuMemoryMb < slice.gpuMemoryMb
     ) {
       deficits.push(
-        `GPU VRAM ${formatMb(requested.gpuMemoryMb)} requested, ${formatMb(remaining.gpuMemoryMb)} free of ${formatMb(remaining.total.gpuVramMb)}`,
+        `GPU VRAM ${formatMb(slice.gpuMemoryMb)} requested, ${formatMb(remaining.gpuMemoryMb)} free of ${formatMb(remaining.total.gpuVramMb)}`,
       );
     }
   }
@@ -309,14 +374,75 @@ export function formatMachineResourcesSummary(
   return parts.join(", ");
 }
 
-export function formatRequestedResources(resources: ResourceAllocation): string {
+function formatSlice(slice: ResourceSlice & { readonly machineId?: string }): string {
   const parts: string[] = [];
-  if (resources.machineId) parts.push(`machine=${resources.machineId}`);
-  if (resources.cpuCores !== undefined) parts.push(`cpuCores>=${resources.cpuCores}`);
-  if (resources.memoryMb !== undefined) parts.push(`memoryMb>=${resources.memoryMb} MiB`);
-  if (resources.gpuCount !== undefined && resources.gpuCount > 0) {
-    parts.push(`gpuCount>=${resources.gpuCount}`);
+  if (slice.machineId) parts.push(`machine=${slice.machineId}`);
+  if (slice.cpuCores !== undefined) parts.push(`cpuCores>=${slice.cpuCores}`);
+  if (slice.memoryMb !== undefined) parts.push(`memoryMb>=${slice.memoryMb} MiB`);
+  if (slice.gpuCount !== undefined && slice.gpuCount > 0) {
+    parts.push(`gpuCount>=${slice.gpuCount}`);
   }
-  if (resources.gpuMemoryMb !== undefined) parts.push(`gpuMemoryMb>=${resources.gpuMemoryMb} MiB`);
+  if (slice.gpuMemoryMb !== undefined) parts.push(`gpuMemoryMb>=${slice.gpuMemoryMb} MiB`);
+  if (slice.deviceIds?.length) parts.push(`devices=${slice.deviceIds.join(",")}`);
   return parts.join(", ");
+}
+
+export function formatRequestedResources(resources: ResourceAllocation): string {
+  if (resources.machines?.length) {
+    return resources.machines.map((m) => formatSlice(m)).join("; ");
+  }
+  return formatSlice(resources);
+}
+
+export type ValidateRunComputeOptions = Readonly<{
+  checkHeadroom?: boolean;
+  requireAttachedMachine?: boolean;
+}>;
+
+export function validateRunComputeAllocation(
+  state: ControlState,
+  mode: RunMode,
+  device: string,
+  resources?: ResourceAllocation,
+  excludeRunId?: string,
+  opts?: ValidateRunComputeOptions,
+): ComputePoolValidationResult {
+  const checkHeadroom = opts?.checkHeadroom !== false;
+  const runs = checkHeadroom
+    ? Object.values(state.runs).map((r) => ({
+        runId: r.runId,
+        status: r.status,
+        resources: r.config.resources,
+      }))
+    : undefined;
+  const base = validateComputePoolMatch({
+    mode,
+    device,
+    resources,
+    machines: Object.values(state.machines),
+    runs,
+    excludeRunId,
+    requireAttachedMachine: opts?.requireAttachedMachine,
+  });
+  if (!checkHeadroom || !base.ok || mode === "research") return base;
+
+  const allocs = getMachineAllocations(resources);
+  if (allocs.length === 0) return base;
+
+  const extraErrors: string[] = [];
+  for (const alloc of allocs) {
+    const m = state.machines[alloc.machineId];
+    if (!m) continue;
+    const headroom = machineHasRemainingHeadroom(m, state, alloc, excludeRunId);
+    if (!headroom.ok && headroom.reason) {
+      extraErrors.push(`Not enough free compute on "${alloc.machineId}": ${headroom.reason}.`);
+    }
+  }
+  if (extraErrors.length === 0) return base;
+  return {
+    ok: false,
+    errors: [...base.errors, ...extraErrors],
+    warnings: base.warnings,
+    matchedMachineIds: base.matchedMachineIds,
+  };
 }

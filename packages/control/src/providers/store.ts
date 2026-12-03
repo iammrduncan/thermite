@@ -33,6 +33,7 @@ type S3 = { removeProvider(id: S): P<void>; resolveCredentials(id: S): P<Provide
 type S4 = { updateCredentials(id: S, next: R<Rec>): P<ProviderCredentials> };
 type S5 = {
   updateProviderConfig(id: S, patch: UpdateProviderConfigInput): P<ProviderRecord>;
+  updateProviderBaseUrl(id: S, baseUrl: S): P<ProviderRecord>;
   getWorkspaceDefaultProviderId(): P<S | null>;
   setWorkspaceDefaultProviderId(providerId: S | null): P<S | null>;
 };
@@ -228,6 +229,26 @@ export function createProviderStore(sql: PluginSql, secrets: SecretsStore): Prov
     if (!updated) throw new ThermiteError("INTERNAL", `Failed to load provider "${id}".`);
     return updated;
   };
+  const updateProviderBaseUrl = async (id: S, rawUrl: S): P<ProviderRecord> => {
+    const existing = await getProvider(id);
+    if (!existing) throw new ThermiteError("NOT_FOUND", `Provider "${id}" not found.`);
+    const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    const entry = C.getProviderCatalogEntry(existing.kind);
+    const lan = existing.authKind === "local_http";
+    let nextBaseUrl: S | null;
+    if (!trimmed) {
+      if (entry?.connect === "url") throw bad(`Provider "${existing.kind}" requires a baseUrl.`);
+      nextBaseUrl = entry?.baseUrl
+        ? C.normalizeProviderBaseUrl(entry.baseUrl, { allowHttpLan: lan })
+        : null;
+    } else {
+      nextBaseUrl = C.normalizeProviderBaseUrl(trimmed, { allowHttpLan: lan });
+    }
+    await sql`UPDATE thermite_providers SET base_url=${nextBaseUrl},updated_at=NOW() WHERE id=${id}`;
+    const updated = await getProvider(id);
+    if (!updated) throw new ThermiteError("INTERNAL", `Failed to load provider "${id}".`);
+    return updated;
+  };
   const removeProvider = async (id: S): P<void> => {
     if (!(await sql`DELETE FROM thermite_providers WHERE id=${id} RETURNING id`).length)
       throw new ThermiteError("NOT_FOUND", `Provider "${id}" not found.`);
@@ -249,6 +270,6 @@ export function createProviderStore(sql: PluginSql, secrets: SecretsStore): Prov
     return merged as ProviderCredentials;
   };
   const m1 = { connectProvider, listProviders, getProvider, removeProvider };
-  const m2 = { resolveCredentials, updateCredentials, updateProviderConfig };
+  const m2 = { resolveCredentials, updateCredentials, updateProviderConfig, updateProviderBaseUrl };
   return { ...m1, ...m2, getWorkspaceDefaultProviderId, setWorkspaceDefaultProviderId };
 }

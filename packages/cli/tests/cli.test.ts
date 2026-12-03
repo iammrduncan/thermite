@@ -61,13 +61,13 @@ async function invokeCli(
   return { code, stdout, stderr, json };
 }
 
-test("@thermite/cli resolves workspace @thermite/core version and covers all 38 CORE_ACTIONS", async () => {
+test("@thermite/cli resolves workspace @thermite/core version and covers all 45 CORE_ACTIONS", async () => {
   assert.equal(PACKAGE.name, "@thermite/cli");
   assert.equal(PACKAGE.version, THERMITE_VERSION);
 
   const generated = buildGeneratedCommands();
   assert.equal(generated.length, CORE_ACTIONS.length);
-  assert.equal(generated.length, 38);
+  assert.equal(generated.length, 45);
   const names = new Set(generated.map((c) => c.def.name));
   for (const def of CORE_ACTIONS) {
     assert.equal(names.has(def.name), true, `missing generated command for ${def.name}`);

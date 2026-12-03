@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { readdir } from "node:fs/promises";
 import { fromPublic } from "@nats-io/nkeys";
 import {
   type CoreActionHandlers,
@@ -19,7 +20,13 @@ import {
   manifestToRunConfig,
   parseCampaignYaml,
 } from "../campaigns/index.ts";
-import { createKnowledgeStore, type KbCollection } from "../kb/index.ts";
+import { createKnowledgeStore, type KbCollection, type KnowledgeStore } from "../kb/index.ts";
+import {
+  derivePluginSlugFromSource,
+  PLUGIN_SLUG_STRICT_RE,
+  readLocalPluginManifest,
+  resolvePluginsDir,
+} from "../plugins/loader.ts";
 import { createProviderModelCache, type ProviderModelCache } from "../providers/cache.ts";
 import { getProviderCatalogEntry } from "../providers/catalog.ts";
 import type { ResolveProviderHost } from "../providers/ssrf.ts";
@@ -37,6 +44,7 @@ import {
   getMatchingGpuDevices,
   machineHasRemainingHeadroom,
   machineMatchesResources,
+  validateRunComputeAllocation,
 } from "../resources.ts";
 import { listVisibleDirectives } from "./run-data.ts";
 
@@ -48,7 +56,8 @@ export type OnPluginInstall = (input: {
   settings?: Readonly<Record<S, S>>;
 }) => Promise<PluginInstallHookResult | null | undefined>;
 export type OnPluginUninstall = (pluginName: S) => Promise<void>;
-type D1 = { record: ControlRecord; sql: PluginSql; bus?: ControlBus };
+export type OnPluginSetEnabled = (pluginName: S, enabled: boolean) => Promise<void>;
+type D1 = { record: ControlRecord; sql: PluginSql; bus?: ControlBus; kb?: KnowledgeStore };
 type D2 = { pluginHost?: PluginHost; natsUrl: S; installedPluginPrefixes?: readonly S[] };
 type NUC = Omit<SyncUsersConfigOptions, "runners">;
 type D3 = {
@@ -58,19 +67,38 @@ type D3 = {
   providerModelCache?: ProviderModelCache;
   resolveProviderHost?: ResolveProviderHost;
   onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
+  pluginsDir?: S | null;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
+  onPluginSetEnabled?: OnPluginSetEnabled;
   installUrl?: S;
   appTarballUrl?: S;
 };
 export type DoorHandlerDeps = Readonly<D1 & D2 & D3>;
-type PR = { name: S; version: S; description: S; enabled: boolean; uiEntry?: S };
-const toKbCol = ({ collectionId, name, kind, campaignId, description }: KbCollection) => ({
+type PR = {
+  name: S;
+  version: S;
+  description: S;
+  enabled: boolean;
+  uiEntry?: S;
+  seededByDefault?: boolean;
+};
+const toKbCol = ({
+  collectionId,
+  name,
+  kind,
+  campaignId,
+  description,
+  itemCount,
+  updatedAt,
+}: KbCollection) => ({
   collectionId,
   name,
   kind,
   ...(campaignId !== undefined ? { campaignId } : {}),
   ...(description !== undefined ? { description } : {}),
+  itemCount,
+  updatedAt,
 });
 const str = String;
 const rnd = (p: S) => `${p}_${randomBytes(8).toString("hex")}`;
@@ -90,10 +118,7 @@ const must = <T>(v: T | undefined, m: S): T => v ?? fail("NOT_FOUND", m);
 const check = (ok: unknown, c: ThermiteErrorCode, m: S) => {
   if (!ok) fail(c, m);
 };
-const devMatches = (m: M.MachineState, dev: S) =>
-  m.devices.length === 0
-    ? dev === "cpu"
-    : m.devices.some((d) => d.kind === dev || (d.capabilities?.includes(dev) ?? false));
+const devMatches = (m: M.MachineState, dev: S) => M.machineMatchesDevicePool(m, dev);
 const finNum = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
 const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh"]);
@@ -164,6 +189,32 @@ function validateSpecRef<T extends M.ModelSpec | M.ModelSpecPatch>(
   check(p.enabled, "VALIDATION_ERROR", `Provider "${pid}" is disabled.`);
   return spec.providerKind === undefined ? ({ ...spec, providerKind: p.kind } as T) : spec;
 }
+function validateAdvisorsPatch(
+  adv: M.AdvisorModelsConfigPatch | null | undefined,
+  byId: ReadonlyMap<S, ProviderRecord>,
+): M.AdvisorModelsConfigPatch | null | undefined {
+  if (adv === undefined || adv === null) return adv;
+  return {
+    ...(adv.teachers !== undefined && {
+      teachers: adv.teachers
+        ? adv.teachers.map((spec) => validateSpecRef(spec, byId))
+        : adv.teachers,
+    }),
+    ...(adv.combiner !== undefined && {
+      combiner: adv.combiner ? validateSpecRef(adv.combiner, byId) : adv.combiner,
+    }),
+    ...(adv.combinerEnabled !== undefined && { combinerEnabled: adv.combinerEnabled }),
+    ...(adv.auditor !== undefined && {
+      auditor: adv.auditor ? validateSpecRef(adv.auditor, byId) : adv.auditor,
+    }),
+    ...(adv.strategist !== undefined && {
+      strategist: adv.strategist ? validateSpecRef(adv.strategist, byId) : adv.strategist,
+    }),
+    ...(adv.reviewer !== undefined && {
+      reviewer: adv.reviewer ? validateSpecRef(adv.reviewer, byId) : adv.reviewer,
+    }),
+  };
+}
 function validateModelsPatch(
   m: M.RunModelConfigPatch,
   byId: ReadonlyMap<S, ProviderRecord>,
@@ -183,6 +234,7 @@ function validateModelsPatch(
     }),
     ...(m.roles !== undefined && { roles: mapObj(m.roles) as M.RunModelConfigPatch["roles"] }),
     ...(m.lanes !== undefined && { lanes: mapObj(m.lanes) as M.RunModelConfigPatch["lanes"] }),
+    ...(m.advisors !== undefined && { advisors: validateAdvisorsPatch(m.advisors, byId) }),
   };
 }
 function resolveActiveModel(
@@ -250,8 +302,16 @@ function extractAttemptMetrics(a: M.AttemptState, direction?: "min" | "max", mod
 function formatAssignedDeviceLabel(
   m: M.MachineState,
   targetDevice: S,
-  resources?: M.ResourceAllocation,
+  resources?: Pick<M.MachineResourceAllocation, "gpuCount" | "deviceIds">,
 ): S {
+  if (resources?.deviceIds?.length) {
+    const firstDev = m.devices.find((d) => d.id === resources.deviceIds?.[0]);
+    if (firstDev) {
+      return resources.deviceIds.length > 1
+        ? `${resources.deviceIds.length}x ${firstDev.name}`
+        : firstDev.name;
+    }
+  }
   if (resources?.gpuCount && resources.gpuCount > 0) {
     const gpus = getMatchingGpuDevices(m, targetDevice);
     if (gpus.length > 0) {
@@ -259,9 +319,7 @@ function formatAssignedDeviceLabel(
       return resources.gpuCount > 1 ? `${resources.gpuCount}x ${first}` : first;
     }
   }
-  const matched = m.devices.filter(
-    (d) => d.kind === targetDevice || (d.capabilities?.includes(targetDevice) ?? false),
-  );
+  const matched = m.devices.filter((d) => M.deviceMatchesPool(d, targetDevice));
   if (matched.length > 0) {
     const first = matched[0]?.name ?? targetDevice;
     return matched.length > 1 && targetDevice !== "cpu" ? `${matched.length}x ${first}` : first;
@@ -277,18 +335,29 @@ function assertNKey(pk: S): void {
     fail("VALIDATION_ERROR", "Invalid Ed25519 NKey public key.");
   }
 }
-function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ThermiteError("VALIDATION_ERROR", "resources must be an object.");
+function sanitizeMachineSlice(
+  raw: unknown,
+  prefix: S,
+  requireMachineId: boolean,
+): {
+  machineId?: S;
+  cpuCores?: number;
+  memoryMb?: number;
+  gpuCount?: number;
+  gpuMemoryMb?: number;
+  deviceIds?: S[];
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ThermiteError("VALIDATION_ERROR", `${prefix} must be an object.`);
   }
   const src = raw as Record<S, unknown>;
   const out: {
+    machineId?: S;
     cpuCores?: number;
     memoryMb?: number;
     gpuCount?: number;
     gpuMemoryMb?: number;
-    machineId?: S;
+    deviceIds?: S[];
   } = {};
   if (src.cpuCores !== undefined) {
     if (
@@ -299,14 +368,14 @@ function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
     ) {
       throw new ThermiteError(
         "VALIDATION_ERROR",
-        "resources.cpuCores must be a positive number (<= 1024).",
+        `${prefix}.cpuCores must be a positive number (<= 1024).`,
       );
     }
     out.cpuCores = src.cpuCores;
   }
   if (src.memoryMb !== undefined) {
     if (typeof src.memoryMb !== "number" || !Number.isInteger(src.memoryMb) || src.memoryMb <= 0) {
-      throw new ThermiteError("VALIDATION_ERROR", "resources.memoryMb must be a positive integer.");
+      throw new ThermiteError("VALIDATION_ERROR", `${prefix}.memoryMb must be a positive integer.`);
     }
     out.memoryMb = src.memoryMb;
   }
@@ -319,7 +388,7 @@ function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
     ) {
       throw new ThermiteError(
         "VALIDATION_ERROR",
-        "resources.gpuCount must be a non-negative integer (<= 64).",
+        `${prefix}.gpuCount must be a non-negative integer (<= 64).`,
       );
     }
     out.gpuCount = src.gpuCount;
@@ -332,17 +401,87 @@ function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
     ) {
       throw new ThermiteError(
         "VALIDATION_ERROR",
-        "resources.gpuMemoryMb must be a positive integer.",
+        `${prefix}.gpuMemoryMb must be a positive integer.`,
       );
     }
     out.gpuMemoryMb = src.gpuMemoryMb;
   }
   if (src.machineId !== undefined) {
     if (typeof src.machineId !== "string") {
-      throw new ThermiteError("VALIDATION_ERROR", "resources.machineId must be a string.");
+      throw new ThermiteError("VALIDATION_ERROR", `${prefix}.machineId must be a string.`);
     }
     const trimmed = src.machineId.trim();
     if (trimmed) out.machineId = trimmed;
+  }
+  if (requireMachineId && !out.machineId) {
+    throw new ThermiteError("VALIDATION_ERROR", `${prefix}.machineId is required.`);
+  }
+  if (src.deviceIds !== undefined) {
+    if (!Array.isArray(src.deviceIds) || src.deviceIds.length > 64) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        `${prefix}.deviceIds must be an array of up to 64 device IDs.`,
+      );
+    }
+    const cleaned: S[] = [];
+    for (const did of src.deviceIds) {
+      if (typeof did !== "string" || !did.trim()) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `${prefix}.deviceIds entries must be non-empty strings.`,
+        );
+      }
+      const t = did.trim();
+      if (!cleaned.includes(t)) cleaned.push(t);
+    }
+    if (cleaned.length > 0) out.deviceIds = cleaned;
+  }
+  return out;
+}
+function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ThermiteError("VALIDATION_ERROR", "resources must be an object.");
+  }
+  const src = raw as Record<S, unknown>;
+  const { deviceIds: _ignoreTopDevices, ...flat } = sanitizeMachineSlice(src, "resources", false);
+  const out: {
+    cpuCores?: number;
+    memoryMb?: number;
+    gpuCount?: number;
+    gpuMemoryMb?: number;
+    machineId?: S;
+    machines?: M.MachineResourceAllocation[];
+  } = { ...flat };
+  if (src.machines !== undefined) {
+    if (!Array.isArray(src.machines) || src.machines.length === 0 || src.machines.length > 64) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        "resources.machines must be a non-empty array (<= 64 machines).",
+      );
+    }
+    const seen = new Set<S>();
+    const machines: M.MachineResourceAllocation[] = [];
+    for (let idx = 0; idx < src.machines.length; idx += 1) {
+      const m = sanitizeMachineSlice(src.machines[idx], `resources.machines[${idx}]`, true);
+      const mid = m.machineId ?? "";
+      if (seen.has(mid)) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `Duplicate machineId "${mid}" in resources.machines.`,
+        );
+      }
+      seen.add(mid);
+      machines.push({
+        machineId: mid,
+        ...(m.cpuCores !== undefined ? { cpuCores: m.cpuCores } : {}),
+        ...(m.memoryMb !== undefined ? { memoryMb: m.memoryMb } : {}),
+        ...(m.gpuCount !== undefined ? { gpuCount: m.gpuCount } : {}),
+        ...(m.gpuMemoryMb !== undefined ? { gpuMemoryMb: m.gpuMemoryMb } : {}),
+        ...(m.deviceIds?.length ? { deviceIds: m.deviceIds } : {}),
+      });
+    }
+    out.machines = machines;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -351,7 +490,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const st = () => record.getState();
   const disp = (ev: M.DomainEvent) => record.dispatch(ev);
   const runAt = new Map<S, S>();
-  const kb = createKnowledgeStore({ sql: q, pluginHost, bus });
+  const kb = deps.kb ?? createKnowledgeStore({ sql: q, pluginHost, bus });
+  const resolvedPluginsDir = deps.pluginsDir === undefined ? resolvePluginsDir() : deps.pluginsDir;
   const modelCache =
     deps.providerModelCache ??
     createProviderModelCache(
@@ -430,6 +570,37 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     }
     const ef = effort && effort !== "default" ? ` (${effort})` : "";
     const pfx = spec ? "Model from YAML" : "Workspace default";
+    const overrides: Array<[S, M.ModelSpec | undefined]> = [
+      ["models.fallback", manifest?.models?.fallback],
+      ...Object.entries(manifest?.models?.roles ?? {}).map(
+        ([k, v]) => [`models.roles.${k}`, v] as [S, M.ModelSpec | undefined],
+      ),
+      ...Object.entries(manifest?.models?.lanes ?? {}).map(
+        ([k, v]) => [`models.lanes.${k}`, v] as [S, M.ModelSpec | undefined],
+      ),
+      ...(manifest?.models?.advisors?.teachers ?? []).map(
+        (v, idx) => [`models.advisors.teachers[${idx}]`, v] as [S, M.ModelSpec | undefined],
+      ),
+      ["models.advisors.combiner", manifest?.models?.advisors?.combiner],
+      ["models.advisors.auditor", manifest?.models?.advisors?.auditor],
+      ["models.advisors.strategist", manifest?.models?.advisors?.strategist],
+      ["models.advisors.reviewer", manifest?.models?.advisors?.reviewer],
+    ];
+    let firstOverrideErr: S | undefined;
+    for (const [loc, ovSpec] of overrides) {
+      if (!ovSpec) continue;
+      if (!ovSpec.providerId && !ovSpec.providerKind) continue;
+      const matchedProv = pickProvider(ps.enabled, ps.wsDef, ovSpec);
+      if (!matchedProv) {
+        const target = ovSpec.providerKind ?? ovSpec.providerId ?? "enabled provider";
+        const msg = `No enabled provider matches ${loc} ("${target}").`;
+        if (!warnings.includes(msg)) warnings.push(msg);
+        if (!firstOverrideErr) firstOverrideErr = msg;
+      }
+    }
+    if (firstOverrideErr) {
+      return { ok: false, ...base, modelId, summary: firstOverrideErr };
+    }
     return { ok: true, ...base, modelId, summary: `${pfx}: ${prov.name} / ${modelId}${ef}` };
   };
   const syncRunners = async () => {
@@ -575,27 +746,39 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       rawDelta !== undefined && Number.isFinite(rawDelta) ? Number(rawDelta.toFixed(2)) : undefined;
 
     const targetDevice = manifest?.device ?? "cpu";
-    let assignedId = r.config.resources?.machineId;
-    if (!assignedId) {
-      const runJobs = Object.values(curState.jobs).filter((j) => j.runId === runId);
-      const activeJob =
-        runJobs.find((j) => j.status === "running" || j.status === "cancelling") ??
-        runJobs[runJobs.length - 1];
-      assignedId = activeJob?.machineId;
+    const allocs = M.getMachineAllocations(r.config.resources);
+    let assignedMachineName: S | undefined;
+    let assignedDeviceLabel: S | undefined;
+    if (allocs.length > 1) {
+      const names = allocs.map((a) => machineNames.get(a.machineId) ?? a.machineId);
+      assignedMachineName =
+        names.length <= 3 ? names.join(", ") : `${names[0]}, ${names[1]} +${names.length - 2}`;
+      const firstMach = curState.machines[allocs[0]?.machineId ?? ""];
+      if (firstMach) {
+        const baseLbl = formatAssignedDeviceLabel(firstMach, targetDevice, allocs[0]);
+        assignedDeviceLabel = `${baseLbl} (${allocs.length} nodes)`;
+      }
+    } else {
+      let assignedId = allocs[0]?.machineId;
+      if (!assignedId) {
+        const runJobs = Object.values(curState.jobs).filter((j) => j.runId === runId);
+        const activeJob =
+          runJobs.find((j) => j.status === "running" || j.status === "cancelling") ??
+          runJobs[runJobs.length - 1];
+        assignedId = activeJob?.machineId;
+      }
+      if (!assignedId) {
+        const onlineMatching = Object.values(curState.machines).filter(
+          (m) => m.status === "online" && devMatches(m, targetDevice),
+        );
+        if (onlineMatching.length === 1) assignedId = onlineMatching[0]?.machineId;
+      }
+      const assignedMachine = assignedId ? curState.machines[assignedId] : undefined;
+      assignedMachineName = assignedId ? (machineNames.get(assignedId) ?? assignedId) : undefined;
+      assignedDeviceLabel = assignedMachine
+        ? formatAssignedDeviceLabel(assignedMachine, targetDevice, allocs[0] ?? r.config.resources)
+        : undefined;
     }
-    if (!assignedId) {
-      const onlineMatching = Object.values(curState.machines).filter(
-        (m) => m.status === "online" && devMatches(m, targetDevice),
-      );
-      if (onlineMatching.length === 1) assignedId = onlineMatching[0]?.machineId;
-    }
-    const assignedMachine = assignedId ? curState.machines[assignedId] : undefined;
-    const assignedMachineName = assignedId
-      ? (machineNames.get(assignedId) ?? assignedId)
-      : undefined;
-    const assignedDeviceLabel = assignedMachine
-      ? formatAssignedDeviceLabel(assignedMachine, targetDevice, r.config.resources)
-      : undefined;
     const activeModel = resolveActiveModel(r, runAttempts, providersById);
 
     return {
@@ -625,6 +808,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(r.config.models ? { models: r.config.models } : {}),
       ...(activeModel ? { activeModel } : {}),
       ...(r.usage ? { usage: r.usage } : {}),
+      ...(r.bootstrap ? { bootstrap: r.bootstrap } : {}),
     };
   };
   const reqRun = (id: S) => must(st().runs[id], `Run "${id}" not found.`);
@@ -650,6 +834,83 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const f = sec ? rows.filter((x) => x.section === sec) : rows;
     return { settings: Object.fromEntries(f.map((r) => [str(r.section), jp(r.value)])) };
   };
+  const ensureCampaignCollection = async (
+    campaignId: S,
+    campaignName: S,
+  ): Promise<KbCollection> => {
+    const existing = await kb.listCollections({ kind: "campaign", campaignId });
+    if (existing[0]) return existing[0];
+    return kb.createCollection({
+      name: campaignName.trim() || campaignId,
+      kind: "campaign",
+      campaignId,
+      description: `Knowledge collection for campaign "${campaignName.trim() || campaignId}".`,
+    });
+  };
+  const assertComputePool = (
+    curState: M.ControlState,
+    mode: M.RunMode,
+    device: S,
+    resources: M.ResourceAllocation | undefined,
+    opts?: { excludeRunId?: S; checkHeadroomOnAttached?: boolean },
+  ) => {
+    if (mode === "research") return;
+    const allocs = M.getMachineAllocations(resources);
+    if (allocs.length > 0) {
+      const v = validateRunComputeAllocation(
+        curState,
+        mode,
+        device,
+        resources,
+        opts?.excludeRunId,
+        {
+          checkHeadroom: opts?.checkHeadroomOnAttached ?? false,
+        },
+      );
+      check(v.ok, "VALIDATION_ERROR", v.errors.join(" "));
+      return;
+    }
+    const v = M.validateComputePoolMatch({
+      mode,
+      device,
+      machines: Object.values(curState.machines),
+      resources:
+        M.isGpuDevicePool(device) && resources?.gpuCount === 0 ? { gpuCount: 0 } : undefined,
+    });
+    check(v.ok, "VALIDATION_ERROR", v.errors.join(" "));
+  };
+  const verifyReadableCollectionIds = async (
+    ids: readonly S[] | undefined,
+    grant: PolicyGrant,
+  ): Promise<S[]> => {
+    const uniqIds = [...new Set((ids ?? []).map((x) => x.trim()).filter(Boolean))];
+    if (uniqIds.length === 0) return [];
+    const gCamps = grant.scope?.campaignIds;
+    const allowed = gCamps
+      ? new Set((await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds)
+      : null;
+    for (const cid of uniqIds) {
+      const col = await kb.getCollection(cid);
+      check(col, "NOT_FOUND", `KB collection "${cid}" not found.`);
+      if (allowed) {
+        check(
+          allowed.has(cid),
+          "FORBIDDEN",
+          `KB collection "${cid}" is outside grant readable scope.`,
+        );
+      }
+    }
+    return uniqIds;
+  };
+  const loadSeededPluginSlugs = async (): Promise<Set<S>> => {
+    const [bootRow] =
+      await q`SELECT value FROM thermite_settings WHERE section='plugins_bootstrap'`;
+    const val = bootRow ? jp<Record<S, unknown>>(bootRow.value) : null;
+    const slugs = Array.isArray(val?.slugs)
+      ? val.slugs.filter((x): x is S => typeof x === "string")
+      : [];
+    return new Set(slugs);
+  };
   const handlers: CoreActionHandlers = {
     "campaigns.validate": ({ yaml }) => {
       const { valid, errors, warnings } = parseCampaignYaml(yaml);
@@ -665,13 +926,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const matchedMachines = matched.map((m) => m.machineId);
       const ram = matched
         .flatMap((m) => m.devices)
-        .find(
-          (d) => (d.kind === dev || d.capabilities?.includes(dev)) && d.memoryBytes,
-        )?.memoryBytes;
+        .find((d) => M.deviceMatchesPool(d, dev) && d.memoryBytes)?.memoryBytes;
       const lim = computeHostProportionalLimits({
         runnerRamBytes: ram,
         overrides: p.manifest?.limits,
       });
+      const errors: S[] = [...p.errors];
       const warnings = [
         ...p.warnings,
         ...p.errors,
@@ -679,28 +939,62 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ];
       const hwSummary = formatMachineResourcesSummary(matched);
       const reqRes = p.manifest?.resources;
-      const effectiveMemMb = reqRes?.memoryMb ?? lim.memoryMb;
+      const allocs = M.getMachineAllocations(reqRes);
+      const effectiveMemMb = allocs[0]?.memoryMb ?? reqRes?.memoryMb ?? lim.memoryMb;
+      if (p.valid && p.mode !== "research") {
+        if (allocs.length > 0) {
+          const pv = validateRunComputeAllocation(curState, p.mode, dev, reqRes, undefined, {
+            checkHeadroom: false,
+          });
+          for (const e of pv.errors) if (!errors.includes(e)) errors.push(e);
+        } else if (ids?.length) {
+          const synRes: M.ResourceAllocation = {
+            machines: ids.map((machineId) => ({
+              machineId,
+              ...(reqRes?.cpuCores !== undefined ? { cpuCores: reqRes.cpuCores } : {}),
+              ...(reqRes?.memoryMb !== undefined ? { memoryMb: reqRes.memoryMb } : {}),
+              ...(reqRes?.gpuCount !== undefined ? { gpuCount: reqRes.gpuCount } : {}),
+              ...(reqRes?.gpuMemoryMb !== undefined ? { gpuMemoryMb: reqRes.gpuMemoryMb } : {}),
+            })),
+          };
+          const pv = validateRunComputeAllocation(curState, p.mode, dev, synRes, undefined, {
+            checkHeadroom: false,
+          });
+          for (const e of pv.errors) if (!errors.includes(e)) errors.push(e);
+        } else {
+          const pv = M.validateComputePoolMatch({
+            mode: p.mode,
+            device: dev,
+            machines: Object.values(curState.machines),
+            resources:
+              M.isGpuDevicePool(dev) && reqRes?.gpuCount === 0 ? { gpuCount: 0 } : undefined,
+          });
+          for (const e of pv.errors) if (!errors.includes(e)) errors.push(e);
+        }
+      }
       if (p.valid && matched.length > 0) {
         if (reqRes) {
           const reqDesc = formatRequestedResources(reqRes);
-          if (reqRes.machineId) {
-            const pinned = matched.find((m) => m.machineId === reqRes.machineId);
-            if (!pinned) {
-              warnings.push(
-                `Pinned runner "${reqRes.machineId}" is not among matched online "${dev}" machines.`,
-              );
-            } else if (!machineMatchesResources(pinned, dev, reqRes)) {
-              const avail = formatMachineResourcesSummary([pinned]) || "no capacity reported";
-              warnings.push(
-                `Pinned runner "${reqRes.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`,
-              );
-            } else {
-              const headroom = machineHasRemainingHeadroom(pinned, curState, reqRes);
-              if (!headroom.ok) {
-                const remText = formatRemainingResourcesSummary(headroom.remaining) || "none";
+          if (allocs.length > 0) {
+            for (const alloc of allocs) {
+              const pinned = matched.find((m) => m.machineId === alloc.machineId);
+              if (!pinned) {
                 warnings.push(
-                  `Not enough free compute on pinned runner "${reqRes.machineId}" for requested resources (${reqDesc}) (remaining: ${remText}). Close another run, reduce requested resources, or add another machine.`,
+                  `Pinned runner "${alloc.machineId}" is not among matched online "${dev}" machines.`,
                 );
+              } else if (!machineMatchesResources(pinned, dev, alloc)) {
+                const avail = formatMachineResourcesSummary([pinned]) || "no capacity reported";
+                warnings.push(
+                  `Pinned runner "${alloc.machineId}" does not satisfy requested resources (${reqDesc}); available: ${avail}.`,
+                );
+              } else {
+                const headroom = machineHasRemainingHeadroom(pinned, curState, alloc);
+                if (!headroom.ok) {
+                  const remText = formatRemainingResourcesSummary(headroom.remaining) || "none";
+                  warnings.push(
+                    `Not enough free compute on pinned runner "${alloc.machineId}" for requested resources (${reqDesc}) (remaining: ${remText}). Close another run, reduce requested resources, or add another machine.`,
+                  );
+                }
               }
             }
           } else {
@@ -766,21 +1060,36 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const modelCheck = p.valid ? await buildDryRunModelCheck(p.manifest, warnings) : undefined;
       const hwPart = hwSummary ? `; ${hwSummary}` : "";
       const planSummary = `${p.mode} on ${dev} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
+      const valid = p.valid && errors.length === 0;
       return {
-        valid: p.valid,
+        valid,
         mode: p.mode,
         matchedMachines,
         planSummary,
         warnings,
+        ...(errors.length > 0 ? { errors } : {}),
         ...(modelCheck ? { modelCheck } : {}),
       };
     },
-    "campaigns.create": async ({ name, yaml, repoUrl }, { nowMs }) => {
+    "campaigns.create": async (
+      { name, yaml, repoUrl, readableCollectionIds },
+      { nowMs, actor, grant },
+    ) => {
       const p = parseCampaignYaml(yaml);
       check(p.valid, "VALIDATION_ERROR", p.errors.join(" "));
+      const dev = p.manifest?.device ?? "cpu";
+      assertComputePool(st(), p.mode, dev, p.manifest?.resources, {
+        checkHeadroomOnAttached: false,
+      });
+      const verifiedReadable = await verifyReadableCollectionIds(readableCollectionIds, grant);
       const [campaignId, createdAt] = [rnd("cmp"), iso(nowMs)];
       await q`INSERT INTO thermite_campaigns (campaign_id,name,mode,yaml,repo_url,created_at) VALUES (${campaignId},${name},${p.mode},${yaml},${repoUrl ?? null},${createdAt})`;
-      return { campaignId, name, mode: p.mode, createdAt };
+      const col = await ensureCampaignCollection(campaignId, name);
+      for (const targetId of verifiedReadable) {
+        if (targetId === col.collectionId) continue;
+        await kb.grantCollection(col.collectionId, targetId, actor.principalId);
+      }
+      return { campaignId, name, mode: p.mode, createdAt, collectionId: col.collectionId };
     },
     "runs.list": async ({ campaignId: c, status: s, limit }) => {
       const curState = st();
@@ -847,11 +1156,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(gitSync ? { gitSync } : {}),
       };
     },
-    "runs.start": async ({ campaignId, live, resources, models, configOverrides }, { nowMs }) => {
+    "runs.start": async (
+      {
+        campaignId,
+        live,
+        resources,
+        models,
+        configOverrides,
+        readableCollectionIds,
+        briefingItemIds,
+        briefingText,
+        ownRunOnly,
+      },
+      { nowMs, grant },
+    ) => {
       const [cmp] =
-        await q`SELECT mode,yaml FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
+        await q`SELECT name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
       const row = must(cmp, `Campaign "${campaignId}" not found.`);
       const mode = row.mode as M.RunMode;
+      const cmpName = str(row.name ?? "");
       const parsed = parseCampaignYaml(str(row.yaml ?? ""));
       const ov = configOverrides as Partial<M.RunConfig> | undefined;
       const ovRes = sanitizeResources(ov?.resources);
@@ -910,11 +1233,107 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...ovRest,
             ...(mergedRes ? { resources: mergedRes } : {}),
           };
-      const cfg: M.RunConfig = mergedModels ? { ...baseCfg, models: mergedModels } : baseCfg;
+      const dev = mf?.device ?? "cpu";
+      assertComputePool(st(), baseCfg.mode, dev, baseCfg.resources, {
+        checkHeadroomOnAttached: true,
+      });
+
+      const campCol = await ensureCampaignCollection(campaignId, cmpName);
+      const mfRaw = mf as Record<S, unknown> | undefined;
+      const mfKb =
+        mfRaw?.knowledge && typeof mfRaw.knowledge === "object" && !Array.isArray(mfRaw.knowledge)
+          ? (mfRaw.knowledge as Record<S, unknown>)
+          : undefined;
+      const mfReadable = Array.isArray(mfKb?.readableCollections)
+        ? mfKb.readableCollections.filter((x): x is S => typeof x === "string")
+        : [];
+      const verifiedExtraCols = await verifyReadableCollectionIds(
+        [...mfReadable, ...(readableCollectionIds ?? [])],
+        grant,
+      );
+      const scopeCollections = [...new Set([campCol.collectionId, ...verifiedExtraCols])];
+      const effOwnRunOnly =
+        ownRunOnly ?? (typeof mfKb?.ownRunOnly === "boolean" ? mfKb.ownRunOnly : false);
+
       const runId = rnd("run");
+      await kb.setRunScope(runId, { ownRunOnly: effOwnRunOnly, collections: scopeCollections });
+      const resolvedScope = await kb.resolveReadableCollections({ runId });
+      const readableSet = new Set(resolvedScope.collectionIds);
+
+      const briefing: M.RunBriefingEntry[] = [];
+      for (const itemId of [...new Set(briefingItemIds ?? [])]) {
+        const item = must(
+          (await kb.getItem(itemId)) ?? undefined,
+          `Briefing KB item "${itemId}" not found.`,
+        );
+        check(
+          readableSet.has(item.collectionId),
+          "FORBIDDEN",
+          `Briefing KB item "${itemId}" is outside this run's readable KB collections.`,
+        );
+        check(
+          item.kind !== "transcript",
+          "VALIDATION_ERROR",
+          `Transcript KB item "${itemId}" cannot be attached as a run briefing.`,
+        );
+        briefing.push({
+          itemId: item.itemId,
+          collectionId: item.collectionId,
+          title: item.title,
+          content: item.content.slice(0, 8_000),
+          kind: item.kind,
+          version: item.version,
+        });
+      }
+      const trimmedBrief =
+        briefingText?.trim() || (typeof mfKb?.briefing === "string" ? mfKb.briefing.trim() : "");
+      if (trimmedBrief) {
+        briefing.push({
+          title: "Run briefing",
+          content: trimmedBrief.slice(0, 16_000),
+          kind: "note",
+        });
+      }
+      const kbCfg: M.RunKbConfig = {
+        collectionId: campCol.collectionId,
+        readableCollections: scopeCollections,
+        ownRunOnly: effOwnRunOnly,
+        ...(briefing.length > 0 ? { briefing } : {}),
+      };
+
+      const cfg: M.RunConfig = {
+        ...(mergedModels ? { ...baseCfg, models: mergedModels } : baseCfg),
+        kb: kbCfg,
+      };
+      const objective = typeof mfRaw?.objective === "string" ? mfRaw.objective.trim() : "";
+      const needsBootstrap = cfg.mode === "hill_climb" && Boolean(objective) && !mf?.run;
+      const initialStatus: "running" | "bootstrapping" = needsBootstrap
+        ? "bootstrapping"
+        : "running";
+      const repoUrl =
+        (row.repo_url == null ? "" : str(row.repo_url)).trim() || mf?.repo?.trim() || undefined;
+      const bootstrap: M.RunBootstrapState | undefined = needsBootstrap
+        ? {
+            status: "running",
+            objective,
+            ...(repoUrl ? { repoUrl } : {}),
+            stage: "queued",
+            attempt: 1,
+            startedAt: nowMs,
+            updatedAt: nowMs,
+          }
+        : undefined;
+
       runAt.set(runId, iso(nowMs));
-      await disp({ type: "run.created", runId, campaignId, mode: cfg.mode, config: cfg });
-      return { runId, campaignId, status: "running" };
+      await disp({
+        type: "run.created",
+        runId,
+        campaignId,
+        mode: cfg.mode,
+        config: cfg,
+        ...(needsBootstrap ? { initialStatus, bootstrap } : {}),
+      });
+      return { runId, campaignId, status: initialStatus };
     },
     "runs.pause": (i, c) => setRun(i.runId, "paused", c.actor, i.reason),
     "runs.resume": (i, c) => setRun(i.runId, "running", c.actor, i.reason),
@@ -942,6 +1361,91 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       });
       deps.onRunConfigUpdated?.(runId, applyMode);
       return { runId, config: { ...(res.state.runs[runId]?.config ?? {}) } };
+    },
+    "runs.confirm_bootstrap": async ({ runId, yaml, patch }, { actor }) => {
+      const run = reqRun(runId);
+      check(
+        run.status === "awaiting_confirmation",
+        "CONFLICT",
+        `Run "${runId}" is not awaiting bootstrap confirmation.`,
+      );
+      const finalYaml = (yaml?.trim() ? yaml : run.bootstrap?.proposal?.yaml) ?? "";
+      check(
+        finalYaml.trim().length > 0,
+        "VALIDATION_ERROR",
+        "Campaign YAML is required to confirm.",
+      );
+      const p = parseCampaignYaml(finalYaml, { strict: true });
+      if (!p.valid || !p.manifest) {
+        return fail("VALIDATION_ERROR", p.errors.join(" ") || "Invalid campaign YAML.");
+      }
+      const confirmedManifest = p.manifest;
+      let nextPatch: M.RunConfigPatch | undefined;
+      if (patch) {
+        for (const k of Object.keys(patch)) {
+          if (SECRET_PATCH_KEYS.has(k))
+            fail("VALIDATION_ERROR", `Field "${k}" is not allowed in run config patch.`);
+        }
+        const rawPatch = { ...patch } as Record<S, unknown>;
+        if (rawPatch.resources !== undefined) {
+          rawPatch.resources = sanitizeResources(rawPatch.resources);
+        }
+        nextPatch = rawPatch as M.RunConfigPatch;
+        if (patch.models && deps.providerStore) {
+          const byId = await loadProvidersById();
+          nextPatch = {
+            ...nextPatch,
+            models: validateModelsPatch(patch.models, byId),
+          };
+        }
+      }
+      const effectiveRes =
+        (nextPatch?.resources as M.ResourceAllocation | undefined) ??
+        run.config.resources ??
+        confirmedManifest.resources;
+      assertComputePool(st(), p.mode, confirmedManifest.device, effectiveRes, {
+        excludeRunId: runId,
+        checkHeadroomOnAttached: true,
+      });
+      await q`UPDATE thermite_campaigns SET yaml=${finalYaml},mode=${p.mode} WHERE campaign_id=${run.campaignId}`;
+      await disp({
+        type: "run.bootstrap_confirmed",
+        runId,
+        yaml: finalYaml,
+        ...(nextPatch ? { config: nextPatch } : {}),
+        actor,
+      });
+      return { runId, status: "running" as const, yaml: finalYaml };
+    },
+    "runs.retry_bootstrap": async ({ runId, feedback, models }, { actor }) => {
+      const run = reqRun(runId);
+      check(
+        run.status === "awaiting_confirmation" || run.status === "bootstrapping",
+        "CONFLICT",
+        `Run "${runId}" is not in bootstrap.`,
+      );
+      if (models !== undefined) {
+        let nextModels = models;
+        if (nextModels && deps.providerStore) {
+          const byId = await loadProvidersById();
+          nextModels = validateModelsPatch(nextModels, byId);
+        }
+        await disp({
+          type: "run.config_updated",
+          runId,
+          patch: { models: nextModels },
+          actor,
+        });
+      }
+      const res = await disp({
+        type: "run.bootstrap_retry",
+        runId,
+        ...(feedback !== undefined ? { feedback } : {}),
+        actor,
+      });
+      const attempt =
+        res.state.runs[runId]?.bootstrap?.attempt ?? (run.bootstrap?.attempt ?? 0) + 1;
+      return { runId, status: "bootstrapping" as const, attempt };
     },
     "attempts.list": async ({ runId, limit }) => {
       const curState = st();
@@ -1104,6 +1608,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           snippet: h.snippet,
           score: h.score,
           kind: h.kind,
+          runId: h.runId,
+          slot: h.slot,
+          outcome: h.outcome,
+          authority: h.authority,
         })),
       };
     },
@@ -1142,6 +1650,117 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         versionId: `kbv_${res.itemId}_${res.version}`,
         collectionId: res.collectionId,
       };
+    },
+    "kb.item_get": async ({ itemId }, { grant }) => {
+      const numId = Number(itemId);
+      check(
+        Number.isSafeInteger(numId) && numId > 0,
+        "VALIDATION_ERROR",
+        `Invalid KB itemId "${itemId}".`,
+      );
+      const item = must((await kb.getItem(numId)) ?? undefined, `KB item "${itemId}" not found.`);
+      const gCamps = grant.scope?.campaignIds;
+      if (gCamps) {
+        const allowed = new Set(
+          (await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds,
+        );
+        check(
+          allowed.has(item.collectionId),
+          "FORBIDDEN",
+          `KB item "${itemId}" is outside grant campaign scope.`,
+        );
+      }
+      const gRuns = grant.scope?.runIds;
+      if (gRuns && item.runId) {
+        check(gRuns.includes(item.runId), "FORBIDDEN", `KB item "${itemId}" is outside run scope.`);
+      }
+      const versions = await kb.listVersions(numId);
+      return {
+        item: {
+          itemId: str(item.itemId),
+          collectionId: item.collectionId,
+          runId: item.runId,
+          slot: item.slot,
+          kind: item.kind,
+          ref: item.ref,
+          version: item.version,
+          title: item.title,
+          content: item.content,
+          outcome: item.outcome,
+          authority: item.authority,
+          meta: { ...item.meta },
+          updatedAt: item.updatedAt,
+          versions: versions.map((v) => ({
+            version: v.version,
+            title: v.title,
+            body: v.body,
+            by: v.by,
+            at: v.at,
+            meta: { ...v.meta },
+          })),
+        },
+      };
+    },
+    "kb.grants_list": async ({ granteeCollection, targetCollection }, { grant }) => {
+      let grants = await kb.listGrants(granteeCollection);
+      if (targetCollection) {
+        grants = grants.filter((g) => g.targetCollection === targetCollection);
+      }
+      const gCamps = grant.scope?.campaignIds;
+      if (gCamps) {
+        const allowed = new Set(
+          (await kb.resolveReadableCollections({ campaignIds: gCamps })).collectionIds,
+        );
+        grants = grants.filter((g) => allowed.has(g.granteeCollection));
+      }
+      return { grants };
+    },
+    "kb.grant_create": async ({ granteeCollection, targetCollection }, { actor, grant }) => {
+      check(
+        granteeCollection !== targetCollection,
+        "VALIDATION_ERROR",
+        "Cannot grant a KB collection to itself.",
+      );
+      const gCamps = grant.scope?.campaignIds;
+      if (gCamps) {
+        const grantee = must(
+          (await kb.getCollection(granteeCollection)) ?? undefined,
+          `Collection "${granteeCollection}" not found.`,
+        );
+        check(
+          grantee.campaignId !== undefined && gCamps.includes(grantee.campaignId),
+          "FORBIDDEN",
+          `Collection "${granteeCollection}" is outside grant campaign scope.`,
+        );
+        await verifyReadableCollectionIds([targetCollection], grant);
+      }
+      const created = await kb.grantCollection(
+        granteeCollection,
+        targetCollection,
+        actor.principalId,
+      );
+      return { grant: created };
+    },
+    "kb.grant_revoke": async ({ granteeCollection, targetCollection }, { grant }) => {
+      const gCamps = grant.scope?.campaignIds;
+      if (gCamps) {
+        const grantee = must(
+          (await kb.getCollection(granteeCollection)) ?? undefined,
+          `Collection "${granteeCollection}" not found.`,
+        );
+        check(
+          grantee.campaignId !== undefined && gCamps.includes(grantee.campaignId),
+          "FORBIDDEN",
+          `Collection "${granteeCollection}" is outside grant campaign scope.`,
+        );
+      }
+      const removed = await kb.revokeGrant(granteeCollection, targetCollection);
+      check(
+        removed,
+        "NOT_FOUND",
+        `KB grant from "${granteeCollection}" to "${targetCollection}" not found.`,
+      );
+      return { granteeCollection, targetCollection, revoked: true };
     },
     "settings.get": (i) => getSet(i.section),
     "settings.update": async ({ patch }) => {
@@ -1209,8 +1828,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "tokens.revoke": (i) => A.revokeGrant(q, i.grantId),
     "plugins.list": async () => {
-      const rows =
-        await q<PR>`SELECT name,version,description,enabled FROM thermite_plugins ORDER BY name`;
+      const [rows, seeded] = await Promise.all([
+        q<PR>`SELECT name,version,description,enabled FROM thermite_plugins ORDER BY name`,
+        loadSeededPluginSlugs(),
+      ]);
       const uiOf = (name: S): S | undefined => {
         const u = pluginHost?.getPlugin(name)?.extensions["com.usethermite"].uiEntry;
         return u?.startsWith(`/v1/plugins/${name}/`) ? u : undefined;
@@ -1218,7 +1839,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const byName = new Map<S, PR>();
       for (const r of rows) {
         const uiEntry = r.enabled ? uiOf(r.name) : undefined;
-        byName.set(r.name, uiEntry ? { ...r, uiEntry } : r);
+        byName.set(r.name, {
+          ...r,
+          ...(uiEntry ? { uiEntry } : {}),
+          ...(seeded.has(r.name) ? { seededByDefault: true } : {}),
+        });
       }
       if (pluginHost) {
         for (const ep of pluginHost.routes.values()) {
@@ -1232,21 +1857,84 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             description: m.description,
             enabled: true,
             uiEntry,
+            ...(seeded.has(m.name) ? { seededByDefault: true } : {}),
           });
         }
       }
-      return { plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+      const available: Array<{
+        name: S;
+        version: S;
+        description: S;
+        source: S;
+        installed: boolean;
+        seededByDefault?: boolean;
+      }> = [];
+      if (resolvedPluginsDir) {
+        const entries = await readdir(resolvedPluginsDir, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          if (!entry.isDirectory() || !PLUGIN_SLUG_STRICT_RE.test(entry.name)) continue;
+          if (byName.has(entry.name)) continue;
+          const manifest = await readLocalPluginManifest(resolvedPluginsDir, entry.name).catch(
+            () => null,
+          );
+          if (!manifest) continue;
+          available.push({
+            name: manifest.name,
+            version: manifest.version,
+            description: manifest.description,
+            source: manifest.name,
+            installed: false,
+            ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
+          });
+        }
+        available.sort((a, b) => a.name.localeCompare(b.name));
+      }
+      return {
+        plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
+        available,
+      };
     },
     "plugins.install": async ({ source, settings }) => {
-      const loaded = deps.onPluginInstall ? await deps.onPluginInstall({ source, settings }) : null;
-      if (loaded) {
+      if (deps.onPluginInstall) {
+        const loaded = await deps.onPluginInstall({ source, settings });
+        if (!loaded) {
+          return fail(
+            "VALIDATION_ERROR",
+            `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
+          );
+        }
         await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${loaded.name},${loaded.version},${loaded.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
         return { name: loaded.name, version: loaded.version, installed: true };
+      }
+      if (deps.pluginsDir) {
+        const slug = derivePluginSlugFromSource(source);
+        const manifest = slug
+          ? await readLocalPluginManifest(deps.pluginsDir, slug).catch(() => null)
+          : null;
+        if (!manifest) {
+          return fail(
+            "VALIDATION_ERROR",
+            `Unknown or missing plugin source "${source}". Use a bundled plugin slug or valid plugin package.`,
+          );
+        }
+        await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${manifest.name},${manifest.version},${manifest.description},${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
+        return { name: manifest.name, version: manifest.version, installed: true };
       }
       const tail = source.split("/").pop() ?? "";
       const name = tail.replace(/[^a-z0-9-]/gi, "-").toLowerCase() || rnd("plg");
       await q`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled) VALUES (${name},'1.0.0','',${source},${JSON.stringify(settings ?? {})}::jsonb,TRUE) ON CONFLICT (name) DO UPDATE SET source=EXCLUDED.source,settings=EXCLUDED.settings,enabled=TRUE`;
       return { name, version: "1.0.0", installed: true };
+    },
+    "plugins.set_enabled": async ({ name, enabled }) => {
+      const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${name}`;
+      check(row, "NOT_FOUND", `Plugin "${name}" not found.`);
+      await q`UPDATE thermite_plugins SET enabled=${enabled} WHERE name=${name}`;
+      if (deps.onPluginSetEnabled) {
+        await deps.onPluginSetEnabled(name, enabled);
+      } else if (!enabled && pluginHost?.getPlugin(name)) {
+        await pluginHost.unload(name);
+      }
+      return { name, enabled };
     },
     "plugins.uninstall": async ({ pluginName }) => {
       const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${pluginName}`;
