@@ -1,4 +1,4 @@
-import type { Verdict } from "@thermite/core/machine";
+import type { GuardMetric, GuardOp, MetricSpec, Verdict } from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
   type AABlock,
@@ -14,7 +14,26 @@ type Bks = readonly AABlock[];
 type O1 = { direction?: ScoreDirection; minEffect?: number; equivalenceBand?: number };
 type O2 = { alpha?: number; looks?: number; maxFalsePositiveRate?: number; maxNoiseFloor?: number };
 type O3 = { aaBlocks?: Bks; runAABlocks?: () => Promise<Bks> | Bks };
-export type StatisticalJudgeOptions = R<O1 & O2 & O3>;
+type O4 = {
+  guards?: readonly GuardMetric[];
+  secondaryMetrics?: readonly MetricSpec[];
+  tertiaryMetrics?: readonly MetricSpec[];
+};
+export type JudgeEvalExtras = R<O4>;
+export type StatisticalJudgeOptions = R<O1 & O2 & O3 & O4>;
+export type GuardViolation = R<{
+  metric: string;
+  label?: string;
+  op: GuardOp;
+  expected: number;
+  actual?: number;
+  reason: string;
+}>;
+export type GuardEvaluationResult = R<{
+  ok: boolean;
+  violations: readonly GuardViolation[];
+  checked: R<Record<string, number>>;
+}>;
 
 const IDX_RE = /^([bc])_(\d+)$/;
 const inv = (summary: string): Verdict => ({
@@ -23,6 +42,61 @@ const inv = (summary: string): Verdict => ({
   score: 0,
   summary,
 });
+
+function checkGuardOp(actual: number, op: GuardOp, expected: number): boolean {
+  if (!Number.isFinite(actual) || !Number.isFinite(expected)) return false;
+  if (op === "<") return actual < expected;
+  if (op === "<=") return actual <= expected;
+  if (op === ">") return actual > expected;
+  return op === ">=" ? actual >= expected : actual === expected;
+}
+
+export function evaluateGuards(
+  guards: readonly GuardMetric[],
+  metrics: R<Record<string, number>> | undefined,
+): GuardEvaluationResult {
+  const violations: GuardViolation[] = [];
+  const checked: Record<string, number> = {};
+  for (const g of guards) {
+    const name = g.label?.trim() || g.metric;
+    const actual = metrics?.[g.metric];
+    if (actual === undefined || !Number.isFinite(actual)) {
+      violations.push({
+        metric: g.metric,
+        ...(g.label ? { label: g.label } : {}),
+        op: g.op,
+        expected: g.value,
+        reason: `Guard "${name}" failed: missing numeric metric "${g.metric}" (required ${g.op} ${g.value})`,
+      });
+      continue;
+    }
+    checked[g.metric] = actual;
+    if (!checkGuardOp(actual, g.op, g.value)) {
+      violations.push({
+        metric: g.metric,
+        ...(g.label ? { label: g.label } : {}),
+        op: g.op,
+        expected: g.value,
+        actual,
+        reason: `Guard "${name}" violated: ${g.metric}=${actual} (required ${g.op} ${g.value})`,
+      });
+    }
+  }
+  return { ok: violations.length === 0, violations, checked };
+}
+
+export function extractExtraMetrics(
+  specs: readonly MetricSpec[] | undefined,
+  metrics: R<Record<string, number>> | undefined,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!specs?.length || !metrics) return out;
+  for (const s of specs) {
+    const val = metrics[s.metric];
+    if (val !== undefined && Number.isFinite(val)) out[s.metric] = val;
+  }
+  return out;
+}
 
 function extractBlocks(m: R<Record<string, number>> | undefined, pref: "b" | "c"): number[] {
   if (!m) return [];
@@ -36,16 +110,66 @@ function extractBlocks(m: R<Record<string, number>> | undefined, pref: "b" | "c"
   if (rows.length) return rows.sort((a, b) => a[0] - b[0]).map(([, v]) => v);
   return m.primary !== undefined ? [m.primary] : [];
 }
-function evalHillClimb(ctx: P.JudgeEvalContext, opts?: StatisticalJudgeOptions): Verdict {
+function evalHillClimb(
+  ctx: P.JudgeEvalContext & JudgeEvalExtras,
+  opts?: StatisticalJudgeOptions,
+): Verdict {
   const [base, cand] = [ctx.baselineMetrics, ctx.candidateMetrics];
+  const guards = ctx.guards ?? opts?.guards;
+  const secondarySpecs = ctx.secondaryMetrics ?? opts?.secondaryMetrics;
+  const tertiarySpecs = ctx.tertiaryMetrics ?? opts?.tertiaryMetrics;
+  const extraReadings = {
+    ...extractExtraMetrics(secondarySpecs, cand),
+    ...extractExtraMetrics(tertiarySpecs, cand),
+  };
   if (cand?.heldOutOk === 0) {
-    const extra: Record<string, number> = { heldOutOk: 0 };
+    const extra: Record<string, number> = { ...extraReadings, heldOutOk: 0 };
     if (base?.primary !== undefined && Number.isFinite(base.primary)) {
       extra.baselinePrimary = base.primary;
     }
     const m = { primary: cand.primary, extra };
     const b = { outcome: "regress" as const, metricDelta: 0, score: 0 };
     return { ...b, summary: "Held-out case failed", metrics: m };
+  }
+  let guardChecked: R<Record<string, number>> = {};
+  if (guards?.length) {
+    const gRes = evaluateGuards(guards, cand);
+    guardChecked = gRes.checked;
+    if (!gRes.ok) {
+      const extra: Record<string, number> = {
+        ...extraReadings,
+        ...guardChecked,
+        guardsOk: 0,
+        heldOutOk: cand?.heldOutOk ?? 1,
+      };
+      if (base?.primary !== undefined && Number.isFinite(base.primary)) {
+        extra.baselinePrimary = base.primary;
+      }
+      const summary = gRes.violations.map((v) => v.reason).join("; ");
+      return {
+        outcome: "regress",
+        metricDelta: 0,
+        score: 0,
+        summary,
+        metrics: { primary: cand?.primary, extra },
+      };
+    }
+  } else if (cand?.guardsOk === 0) {
+    const extra: Record<string, number> = {
+      ...extraReadings,
+      guardsOk: 0,
+      heldOutOk: cand?.heldOutOk ?? 1,
+    };
+    if (base?.primary !== undefined && Number.isFinite(base.primary)) {
+      extra.baselinePrimary = base.primary;
+    }
+    return {
+      outcome: "regress",
+      metricDelta: 0,
+      score: 0,
+      summary: "Guard metric check failed",
+      metrics: { primary: cand.primary, extra },
+    };
   }
   const [bVals, cVals] = [extractBlocks(base, "b"), extractBlocks(cand, "c")];
   if (!bVals.length || bVals.length !== cVals.length)
@@ -63,11 +187,14 @@ function evalHillClimb(ctx: P.JudgeEvalContext, opts?: StatisticalJudgeOptions):
     const candMean = cVals.reduce((s, v) => s + v, 0) / cVals.length;
     const e1 = { meanLogRatio: r.mean, pctDelta: r.pctDelta, pValue: r.pValue, ciLow: r.ciLow };
     const extra: Record<string, number> = {
+      ...extraReadings,
+      ...guardChecked,
       ...e1,
       ciHigh: r.ciHigh,
       n: r.n,
       heldOutOk: cand?.heldOutOk ?? 1,
       baselinePrimary: baseMean,
+      ...(guards?.length || cand?.guardsOk !== undefined ? { guardsOk: 1 } : {}),
     };
     const summary = `${r.outcome} (${r.reason}): delta=${r.pctDelta.toFixed(2)}%, p=${r.pValue.toFixed(4)}, n=${r.n}`;
     const v = { outcome: r.outcome, metricDelta: Number(r.pctDelta.toFixed(4)), score: r.mean };

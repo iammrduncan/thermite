@@ -1,0 +1,839 @@
+import { createHash, randomBytes } from "node:crypto";
+import path from "node:path";
+import { ThermiteError } from "@thermite/core/errors";
+import * as M from "@thermite/core/machine";
+import type * as P from "@thermite/core/plugin";
+import { type CampaignManifest, parseCampaignYaml } from "../campaigns/yaml.ts";
+import type { ControlRecord } from "../record/index.ts";
+import type { WorktreeManager } from "../walls/index.ts";
+import {
+  aggregateModelUsage,
+  type EngineKbBriefFn,
+  type EngineKbToolsFn,
+  type ModelConfigResolver,
+} from "./scheduler.ts";
+
+type R<T> = Readonly<T>;
+type Obj = Record<string, unknown>;
+
+const SAFE_PLAIN_RE = /^[A-Za-z0-9._/@+-]+$/;
+const GUARD_OPS = new Set<M.GuardOp>(["<", "<=", ">", ">=", "=="]);
+const DIRECTIONS = new Set<M.MetricDirection>(["min", "max"]);
+
+export type BootstrapLogEntry = R<{
+  id: number;
+  subject: string;
+  data: unknown;
+  at: string;
+}>;
+
+export type BootstrapLogSnapshot = R<{
+  runId: string;
+  entries: readonly BootstrapLogEntry[];
+}>;
+
+export type BootstrapLogAppendInput = R<{
+  subject?: string;
+  data: unknown;
+  at?: string;
+}>;
+
+export class BootstrapLogBuffer {
+  readonly #maxPerRun: number;
+  readonly #logs = new Map<string, BootstrapLogEntry[]>();
+  #seq = 0;
+
+  constructor(maxPerRun = 500) {
+    this.#maxPerRun = Math.max(10, maxPerRun);
+  }
+
+  append(runId: string, entry: BootstrapLogAppendInput): BootstrapLogEntry {
+    const subject = entry.subject ?? `t.run.${runId}.live.bootstrap`;
+    const at = entry.at ?? new Date().toISOString();
+    let list = this.#logs.get(runId);
+    if (!list) {
+      list = [];
+      this.#logs.set(runId, list);
+    }
+    const prev = list.at(-1);
+    if (
+      prev &&
+      prev.subject === subject &&
+      isDeltaObj(prev.data) &&
+      isDeltaObj(entry.data) &&
+      prev.data.type === entry.data.type
+    ) {
+      const merged: BootstrapLogEntry = {
+        ...prev,
+        data: {
+          ...prev.data,
+          delta: `${prev.data.delta}${entry.data.delta}`,
+        },
+        at,
+      };
+      list[list.length - 1] = merged;
+      return merged;
+    }
+    const next: BootstrapLogEntry = { id: ++this.#seq, subject, data: entry.data, at };
+    list.push(next);
+    if (list.length > this.#maxPerRun) {
+      list.splice(0, list.length - this.#maxPerRun);
+    }
+    return next;
+  }
+
+  getLog(runId: string): BootstrapLogSnapshot {
+    return { runId, entries: [...(this.#logs.get(runId) ?? [])] };
+  }
+
+  clear(runId: string): void {
+    this.#logs.delete(runId);
+  }
+}
+
+function isDeltaObj(v: unknown): v is { type: "reasoning_delta" | "text_delta"; delta: string } {
+  if (!isObj(v)) return false;
+  return (v.type === "reasoning_delta" || v.type === "text_delta") && typeof v.delta === "string";
+}
+
+export type BootstrapRepoSource = R<{
+  repoId: string;
+  src?: string;
+  ref?: string;
+}>;
+
+export type TeacherBootstrapDeps = R<{
+  record: ControlRecord;
+  harness: P.HarnessPlugin;
+  wall: P.WallPlugin;
+  worktrees: WorktreeManager;
+  resolveModel: ModelConfigResolver;
+  scratchRoot: string;
+  getCampaignYaml: (
+    campaignId: string,
+  ) => Promise<R<{ yaml: string; repoUrl?: string | null }> | null>;
+  resolveRepoSource?: (
+    campaignId: string,
+    manifest: CampaignManifest,
+    repoUrl?: string | null,
+  ) => Promise<BootstrapRepoSource | null>;
+  publishLive?: (runId: string, payload: R<Obj>, channel?: string) => void;
+  logBuffer?: BootstrapLogBuffer;
+  now?: () => number;
+  kbToolsForRole?: EngineKbToolsFn;
+  kbBriefForRole?: EngineKbBriefFn;
+}>;
+
+export type TeacherBootstrapResult =
+  | R<{
+      ok: true;
+      proposal: M.BootstrapProposal;
+      model: M.AttemptModelProvenance;
+      usage?: M.UsageTotals;
+    }>
+  | R<{
+      ok: false;
+      error: string;
+      model?: M.AttemptModelProvenance;
+      usage?: M.UsageTotals;
+    }>;
+
+type ProposedRaw = R<{
+  build?: string;
+  run: string;
+  check?: string;
+  score: R<{
+    metric: string;
+    direction: M.MetricDirection;
+    minEffect?: number;
+    equivalenceBand?: number;
+  }>;
+  secondaryMetrics?: readonly M.MetricSpec[];
+  tertiaryMetrics?: readonly M.MetricSpec[];
+  guards?: readonly M.GuardMetric[];
+  editablePaths?: readonly string[];
+  summary: string;
+  rationale: string;
+}>;
+
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const sanitizeId = (raw: string, fallback = "repo") => {
+  const clean = raw.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return (clean || fallback).slice(0, 64);
+};
+
+function yamlScalar(v: string | number | boolean): string {
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "0";
+  if (
+    v.length > 0 &&
+    SAFE_PLAIN_RE.test(v) &&
+    v !== "true" &&
+    v !== "false" &&
+    v !== "null" &&
+    v !== "~" &&
+    !/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v)
+  ) {
+    return v;
+  }
+  return JSON.stringify(v);
+}
+
+function yamlFlowObj(obj: R<Record<string, unknown>>): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined || v === null) continue;
+    if (Array.isArray(v)) {
+      parts.push(`${k}: [${v.map((x) => yamlScalar(x as string | number | boolean)).join(", ")}]`);
+    } else if (isObj(v)) {
+      parts.push(`${k}: ${yamlFlowObj(v)}`);
+    } else {
+      parts.push(`${k}: ${yamlScalar(v as string | number | boolean)}`);
+    }
+  }
+  return `{ ${parts.join(", ")} }`;
+}
+
+function appendModelSpecBlock(lines: string[], indent: string, key: string, spec: M.ModelSpec) {
+  lines.push(`${indent}${key}: ${yamlFlowObj(spec)}`);
+}
+
+export function renderBootstrappedCampaignYaml(
+  orig: CampaignManifest,
+  proposed: ProposedRaw,
+): string {
+  const lines: string[] = [];
+  lines.push(`name: ${yamlScalar(orig.name)}`);
+  lines.push(`mode: ${yamlScalar(orig.mode)}`);
+  if (orig.repo) lines.push(`repo: ${yamlScalar(orig.repo)}`);
+  if (orig.kit) lines.push(`kit: ${yamlScalar(orig.kit)}`);
+  lines.push(`device: ${yamlScalar(orig.device)}`);
+  if (orig.objective) lines.push(`objective: ${yamlScalar(orig.objective)}`);
+
+  const buildCmd = orig.build ?? proposed.build;
+  const runCmd = orig.run ?? proposed.run;
+  const checkCmd = orig.check ?? proposed.check;
+  if (buildCmd) lines.push(`build: ${yamlScalar(buildCmd)}`);
+  lines.push(`run: ${yamlScalar(runCmd)}`);
+  if (checkCmd) lines.push(`check: ${yamlScalar(checkCmd)}`);
+
+  const defaultEditable = orig.editable_paths.length === 1 && orig.editable_paths[0] === "**";
+  const editablePaths = !defaultEditable
+    ? orig.editable_paths
+    : proposed.editablePaths?.length
+      ? proposed.editablePaths
+      : orig.editable_paths;
+  if (editablePaths.length) {
+    lines.push(`editable_paths: [${editablePaths.map(yamlScalar).join(", ")}]`);
+  }
+
+  const score = orig.scoreExplicit
+    ? orig.score
+    : {
+        metric: proposed.score.metric,
+        direction: proposed.score.direction,
+        minEffect: proposed.score.minEffect ?? orig.score.minEffect ?? 0.03,
+        ...(proposed.score.equivalenceBand !== undefined
+          ? { equivalenceBand: proposed.score.equivalenceBand }
+          : {}),
+      };
+  lines.push(`score: ${yamlFlowObj(score)}`);
+
+  const secondary = orig.secondaryMetrics?.length
+    ? orig.secondaryMetrics
+    : proposed.secondaryMetrics;
+  if (secondary?.length) {
+    lines.push("secondary_metrics:");
+    for (const s of secondary) lines.push(`  - ${yamlFlowObj(s)}`);
+  }
+
+  const tertiary = orig.tertiaryMetrics?.length ? orig.tertiaryMetrics : proposed.tertiaryMetrics;
+  if (tertiary?.length) {
+    lines.push("tertiary_metrics:");
+    for (const t of tertiary) lines.push(`  - ${yamlFlowObj(t)}`);
+  }
+
+  const guards = orig.guards?.length ? orig.guards : proposed.guards;
+  if (guards?.length) {
+    lines.push("guards:");
+    for (const g of guards) lines.push(`  - ${yamlFlowObj(g)}`);
+  }
+
+  if (orig.cases && Object.keys(orig.cases).length) {
+    lines.push("cases:");
+    for (const [k, v] of Object.entries(orig.cases)) {
+      lines.push(`  ${yamlScalar(k)}: ${yamlFlowObj(v)}`);
+    }
+  }
+
+  lines.push(`git: ${yamlFlowObj(orig.git)}`);
+  lines.push(`live: ${orig.live ? "true" : "false"}`);
+
+  if (orig.limits && Object.keys(orig.limits).length) {
+    lines.push(`limits: ${yamlFlowObj(orig.limits)}`);
+  }
+
+  if (orig.resources) {
+    const { machines, ...flatRes } = orig.resources;
+    const hasFlat = Object.values(flatRes).some((v) => v !== undefined);
+    if (hasFlat || machines?.length) {
+      lines.push("resources:");
+      for (const [k, v] of Object.entries(flatRes)) {
+        if (v !== undefined) lines.push(`  ${k}: ${yamlScalar(v as string | number | boolean)}`);
+      }
+      if (machines?.length) {
+        lines.push("  machines:");
+        for (const m of machines) lines.push(`    - ${yamlFlowObj(m)}`);
+      }
+    }
+  }
+
+  if (orig.model) appendModelSpecBlock(lines, "", "model", orig.model);
+  if (orig.models) {
+    const m = orig.models;
+    const hasRoles = Boolean(m.roles && Object.keys(m.roles).length);
+    const hasLanes = Boolean(m.lanes && Object.keys(m.lanes).length);
+    const hasAdv = Boolean(m.advisors && Object.keys(m.advisors).length);
+    if (m.default || m.fallback || hasRoles || hasLanes || hasAdv) {
+      lines.push("models:");
+      if (m.default) appendModelSpecBlock(lines, "  ", "default", m.default);
+      if (m.fallback) appendModelSpecBlock(lines, "  ", "fallback", m.fallback);
+      if (m.roles && hasRoles) {
+        lines.push("  roles:");
+        for (const [rk, rv] of Object.entries(m.roles)) {
+          if (rv) appendModelSpecBlock(lines, "    ", rk, rv);
+        }
+      }
+      if (m.lanes && hasLanes) {
+        lines.push("  lanes:");
+        for (const [lk, lv] of Object.entries(m.lanes)) {
+          if (lv) appendModelSpecBlock(lines, "    ", lk, lv);
+        }
+      }
+      if (m.advisors && hasAdv) {
+        const adv = m.advisors;
+        lines.push("  advisors:");
+        if (adv.teachers?.length) {
+          lines.push("    teachers:");
+          for (const t of adv.teachers) lines.push(`      - ${yamlFlowObj(t)}`);
+        }
+        if (adv.combinerEnabled !== undefined) {
+          lines.push(`    combinerEnabled: ${adv.combinerEnabled ? "true" : "false"}`);
+        }
+        if (adv.combiner) appendModelSpecBlock(lines, "    ", "combiner", adv.combiner);
+        if (adv.auditor) appendModelSpecBlock(lines, "    ", "auditor", adv.auditor);
+        if (adv.strategist) appendModelSpecBlock(lines, "    ", "strategist", adv.strategist);
+        if (adv.reviewer) appendModelSpecBlock(lines, "    ", "reviewer", adv.reviewer);
+      }
+    }
+  }
+
+  if (orig.knowledge) {
+    const kb = orig.knowledge;
+    const hasKb =
+      kb.collectionId !== undefined ||
+      kb.readableCollections?.length ||
+      kb.ownRunOnly !== undefined ||
+      kb.briefing?.length;
+    if (hasKb) {
+      lines.push("knowledge:");
+      if (kb.collectionId) lines.push(`  collectionId: ${yamlScalar(kb.collectionId)}`);
+      if (kb.readableCollections?.length) {
+        lines.push(`  readableCollections: [${kb.readableCollections.map(yamlScalar).join(", ")}]`);
+      }
+      if (kb.ownRunOnly !== undefined) {
+        lines.push(`  ownRunOnly: ${kb.ownRunOnly ? "true" : "false"}`);
+      }
+      if (kb.briefing?.length) {
+        lines.push("  briefing:");
+        for (const b of kb.briefing) lines.push(`    - ${yamlFlowObj(b)}`);
+      }
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+function parseMetricSpecs(raw: unknown): M.MetricSpec[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: M.MetricSpec[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const metric = item.trim();
+      if (metric) out.push({ metric });
+      continue;
+    }
+    if (!isObj(item)) continue;
+    const metric = str(item.metric ?? item.name);
+    if (!metric) continue;
+    const dir = str(item.direction);
+    const direction = DIRECTIONS.has(dir as M.MetricDirection)
+      ? (dir as M.MetricDirection)
+      : undefined;
+    const unit = str(item.unit) || undefined;
+    const label = str(item.label) || undefined;
+    out.push({
+      metric,
+      ...(direction ? { direction } : {}),
+      ...(unit ? { unit } : {}),
+      ...(label ? { label } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+function parseGuardMetrics(raw: unknown): M.GuardMetric[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: M.GuardMetric[] = [];
+  for (const item of raw) {
+    if (!isObj(item)) continue;
+    const metric = str(item.metric);
+    const op = str(item.op) as M.GuardOp;
+    const value = typeof item.value === "number" ? item.value : Number(item.value);
+    if (!metric || !GUARD_OPS.has(op) || !Number.isFinite(value)) continue;
+    const label = str(item.label) || undefined;
+    out.push({ metric, op, value, ...(label ? { label } : {}) });
+  }
+  return out.length ? out : undefined;
+}
+
+function validateProposalInput(raw: unknown): ProposedRaw {
+  if (!isObj(raw)) {
+    throw new ThermiteError("VALIDATION_ERROR", "Proposal must be a JSON object.");
+  }
+  const runCmd = str(raw.run);
+  if (!runCmd) {
+    throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a non-empty "run" command.');
+  }
+  if (!isObj(raw.score)) {
+    throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a "score" object.');
+  }
+  const metric = str(raw.score.metric);
+  const direction = str(raw.score.direction) as M.MetricDirection;
+  if (!metric || !DIRECTIONS.has(direction)) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      'Proposal "score" must include non-empty "metric" and "direction" ("min" or "max").',
+    );
+  }
+  const rationale = str(raw.rationale);
+  if (!rationale) {
+    throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a non-empty "rationale".');
+  }
+  const rawMinEffect = raw.score.minEffect ?? raw.score.min_effect;
+  const minEffect =
+    typeof rawMinEffect === "number" && Number.isFinite(rawMinEffect) && rawMinEffect >= 0
+      ? rawMinEffect
+      : undefined;
+  const rawEq = raw.score.equivalenceBand ?? raw.score.equivalence_band;
+  const equivalenceBand =
+    typeof rawEq === "number" && Number.isFinite(rawEq) && rawEq >= 0 ? rawEq : undefined;
+  const build = str(raw.build) || undefined;
+  const check = str(raw.check) || undefined;
+  const secondaryMetrics = parseMetricSpecs(raw.secondary_metrics ?? raw.secondaryMetrics);
+  const tertiaryMetrics = parseMetricSpecs(raw.tertiary_metrics ?? raw.tertiaryMetrics);
+  const guards = parseGuardMetrics(raw.guards ?? raw.guard_metrics);
+  const rawEditable = raw.editable_paths ?? raw.editablePaths;
+  const editablePaths = Array.isArray(rawEditable)
+    ? rawEditable.map(str).filter(Boolean)
+    : undefined;
+  const summary =
+    str(raw.summary) || `Optimize ${metric} (${direction}) via \`${runCmd.slice(0, 80)}\``;
+  return {
+    ...(build ? { build } : {}),
+    run: runCmd,
+    ...(check ? { check } : {}),
+    score: {
+      metric,
+      direction,
+      ...(minEffect !== undefined ? { minEffect } : {}),
+      ...(equivalenceBand !== undefined ? { equivalenceBand } : {}),
+    },
+    ...(secondaryMetrics ? { secondaryMetrics } : {}),
+    ...(tertiaryMetrics ? { tertiaryMetrics } : {}),
+    ...(guards ? { guards } : {}),
+    ...(editablePaths?.length ? { editablePaths } : {}),
+    summary,
+    rationale,
+  };
+}
+
+const PROPOSE_SCHEMA: Obj = {
+  type: "object",
+  properties: {
+    build: { type: "string", description: "Optional build command." },
+    run: {
+      type: "string",
+      description: "Required benchmark command that emits JSON metrics on its last stdout line.",
+    },
+    check: { type: "string", description: "Optional correctness check command." },
+    score: {
+      type: "object",
+      properties: {
+        metric: { type: "string" },
+        direction: { type: "string", enum: ["min", "max"] },
+        min_effect: { type: "number" },
+        equivalence_band: { type: "number" },
+      },
+      required: ["metric", "direction"],
+    },
+    secondary_metrics: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          metric: { type: "string" },
+          direction: { type: "string", enum: ["min", "max"] },
+          unit: { type: "string" },
+          label: { type: "string" },
+        },
+        required: ["metric"],
+      },
+    },
+    tertiary_metrics: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          metric: { type: "string" },
+          direction: { type: "string", enum: ["min", "max"] },
+          unit: { type: "string" },
+          label: { type: "string" },
+        },
+        required: ["metric"],
+      },
+    },
+    guards: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          metric: { type: "string" },
+          op: { type: "string", enum: ["<", "<=", ">", ">=", "=="] },
+          value: { type: "number" },
+          label: { type: "string" },
+        },
+        required: ["metric", "op", "value"],
+      },
+    },
+    editable_paths: { type: "array", items: { type: "string" } },
+    summary: { type: "string" },
+    rationale: { type: "string" },
+  },
+  required: ["run", "score", "rationale"],
+};
+
+function buildBootstrapPrompt(manifest: CampaignManifest, run: M.RunState): string {
+  const lines = [
+    `Campaign: "${manifest.name}" (mode=${manifest.mode}, device=${manifest.device})`,
+    `Objective: ${manifest.objective ?? run.bootstrap?.objective ?? "(none specified)"}`,
+  ];
+  if (manifest.repo) lines.push(`Repository: ${manifest.repo}`);
+  if (manifest.build) lines.push(`User-supplied build command: ${manifest.build}`);
+  if (manifest.check) lines.push(`User-supplied check command: ${manifest.check}`);
+  if (manifest.scoreExplicit) {
+    lines.push(
+      `User-supplied primary metric: ${manifest.score.metric} (${manifest.score.direction})`,
+    );
+  }
+  if (run.bootstrap?.feedback) {
+    lines.push(
+      `\nOwner revision feedback (attempt #${run.bootstrap.attempt}): ${run.bootstrap.feedback}`,
+    );
+  }
+  lines.push(
+    "\nInspect the repository using list_files and read_file, then call propose_campaign_config with a concrete, runnable benchmark setup matching this objective.",
+  );
+  return lines.join("\n");
+}
+
+export async function runTeacherBootstrap(
+  deps: TeacherBootstrapDeps,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<TeacherBootstrapResult> {
+  const emit = (data: R<Obj>, channel = "bootstrap") => {
+    deps.publishLive?.(runId, data, channel);
+    deps.logBuffer?.append(runId, { subject: `t.run.${runId}.live.${channel}`, data });
+  };
+
+  let provenance: M.AttemptModelProvenance | undefined;
+  let usage: M.UsageTotals | undefined;
+  let wt: Awaited<ReturnType<WorktreeManager["createTrialWorktree"]>> | null = null;
+  let zone: P.Zone | null = null;
+
+  const fail = async (message: string): Promise<TeacherBootstrapResult> => {
+    emit({ type: "bootstrap.error", error: message, ...(provenance ? { model: provenance } : {}) });
+    if (!signal?.aborted) {
+      await deps.record
+        .dispatch({
+          type: "run.bootstrap_failed",
+          runId,
+          error: message,
+          ...(provenance ? { model: provenance } : {}),
+        })
+        .catch(() => undefined);
+    }
+    return {
+      ok: false,
+      error: message,
+      ...(provenance ? { model: provenance } : {}),
+      ...(usage ? { usage } : {}),
+    };
+  };
+
+  try {
+    const run = deps.record.getState().runs[runId];
+    if (!run) throw new ThermiteError("NOT_FOUND", `Run "${runId}" not found.`);
+    const campaign = await deps.getCampaignYaml(run.campaignId);
+    if (!campaign) {
+      throw new ThermiteError("NOT_FOUND", `Campaign "${run.campaignId}" not found.`);
+    }
+    const parsedOrig = parseCampaignYaml(campaign.yaml);
+    if (!parsedOrig.valid || !parsedOrig.manifest) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        `Invalid campaign YAML: ${parsedOrig.errors.join("; ")}`,
+      );
+    }
+    const manifest = parsedOrig.manifest;
+    const attempt = run.bootstrap?.attempt ?? 1;
+
+    emit({ type: "bootstrap.stage", stage: "mirroring", message: "Mirroring repository..." });
+    let repoSource: BootstrapRepoSource | null = null;
+    if (deps.resolveRepoSource) {
+      repoSource = await deps.resolveRepoSource(run.campaignId, manifest, campaign.repoUrl);
+    }
+    if (!repoSource) {
+      const src = str(campaign.repoUrl) || str(manifest.repo);
+      if (!src) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          "Repository URL is required for Teacher bootstrap.",
+        );
+      }
+      const hash = createHash("sha256").update(src).digest("hex").slice(0, 10);
+      repoSource = { repoId: `boot_${sanitizeId(run.campaignId, "cmp")}_${hash}`, src };
+    }
+    if (repoSource.src) {
+      await deps.worktrees.ensureBareMirror(repoSource.repoId, repoSource.src);
+    }
+
+    const trialId = `boot_${sanitizeId(runId, "run")}_${attempt}_${randomBytes(3).toString("hex")}`;
+    wt = await deps.worktrees.createTrialWorktree({
+      repoId: repoSource.repoId,
+      trialId,
+      ref: repoSource.ref,
+    });
+    const scratchDir = path.join(deps.scratchRoot, `bootstrap-${trialId}`);
+    zone = await deps.wall.createZone({
+      runId,
+      laneId: "bootstrap",
+      workspaceDir: wt.worktreeDir,
+      scratchDir,
+      limits: { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 },
+    });
+
+    const teacherSpec = M.resolveAdvisorModelSpec(run.config, "teacher");
+    const resolved = await deps.resolveModel({
+      runId,
+      role: "advisor",
+      attemptId: `bootstrap-${attempt}`,
+      specOverride: teacherSpec,
+    });
+    provenance = resolved.provenance;
+
+    emit({
+      type: "bootstrap.stage",
+      stage: "inspecting",
+      message: "Teacher inspecting repository...",
+      model: provenance,
+    });
+
+    const inspectedFiles = new Set<string>();
+    let proposed: ProposedRaw | null = null;
+    const activeZone = zone;
+    const tools: P.HarnessTool[] = [
+      {
+        name: "list_files",
+        description: "List files in the repository workspace (read-only).",
+        inputSchema: {
+          type: "object",
+          properties: { path: { type: "string" } },
+        },
+        idempotent: true,
+        writes: false,
+        execute: (input) => activeZone.listFiles(isObj(input) ? str(input.path) || "." : "."),
+      },
+      {
+        name: "read_file",
+        description: "Read a file from the repository workspace (read-only).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            offset: { type: "number" },
+            limit: { type: "number" },
+          },
+          required: ["path"],
+        },
+        idempotent: true,
+        writes: false,
+        execute: async (input) => {
+          if (!isObj(input)) throw new ThermiteError("VALIDATION_ERROR", "Missing path.");
+          const p = str(input.path);
+          if (!p) throw new ThermiteError("VALIDATION_ERROR", "Path must be non-empty.");
+          const offset = typeof input.offset === "number" ? input.offset : undefined;
+          const limit = typeof input.limit === "number" ? input.limit : undefined;
+          const content = await activeZone.readFile(p, {
+            ...(offset !== undefined ? { offset } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
+          inspectedFiles.add(p);
+          return content;
+        },
+      },
+      {
+        name: "propose_campaign_config",
+        description:
+          "Submit the proposed Thermite hill-climb configuration after inspecting the repository.",
+        inputSchema: PROPOSE_SCHEMA,
+        idempotent: true,
+        writes: false,
+        execute: async (input) => {
+          proposed = validateProposalInput(input);
+          return { ok: true, summary: proposed.summary };
+        },
+      },
+    ];
+
+    const kbTools = (await deps.kbToolsForRole?.({ run, role: "teacher" })) ?? [];
+    const readOnlyKbTools = kbTools.filter((t) => !t.writes);
+    const kbBrief = (await deps.kbBriefForRole?.({ run, role: "teacher" }))?.trim();
+    const baseInstructions =
+      "You are Thermite's Teacher setting up a hill-climb optimization campaign from a plain-English objective. " +
+      "Inspect the repository read-only with list_files and read_file, determine the exact build, benchmark run, correctness check, primary score metric/direction, optional secondary/tertiary metrics, safety guards, and editable paths, then call propose_campaign_config.";
+    const instructions = kbBrief ? `${baseInstructions}\n\n${kbBrief}` : baseInstructions;
+    const prompt = buildBootstrapPrompt(manifest, run);
+
+    const events: P.HarnessEvent[] = [];
+    let turnEnd: Extract<P.HarnessEvent, { type: "turn_end" }> | undefined;
+    let session: P.HarnessSession | null = null;
+    const onAbort = () => {
+      void session?.cancel("abort").catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const { model, provider, credentials, onCredentials, limits } = resolved.config;
+      session = await deps.harness.openSession({
+        sessionId: `boot-${sanitizeId(runId, "run")}-${attempt}`,
+        role: "advisor",
+        model,
+        provider,
+        credentials,
+        ...(onCredentials ? { onCredentials } : {}),
+        instructions,
+        tools: [...tools, ...readOnlyKbTools],
+        workspaceDir: activeZone.workspaceDir,
+      });
+      const turnOpts = signal ? { limits, signal } : { limits };
+      for await (const ev of session.runTurn(prompt, turnOpts)) {
+        events.push(ev);
+        if (
+          ev.type === "reasoning_delta" ||
+          ev.type === "text_delta" ||
+          ev.type === "tool_start" ||
+          ev.type === "tool_end"
+        ) {
+          emit(ev, "harness");
+        } else if (ev.type === "turn_end") {
+          turnEnd = ev;
+        }
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (session) await session.close();
+    }
+
+    usage = aggregateModelUsage(events);
+    if (usage && usage.calls > 0) {
+      await deps.record
+        .dispatch({
+          type: "usage.recorded",
+          runId,
+          role: "advisor",
+          model: provenance,
+          usage,
+        })
+        .catch(() => undefined);
+    }
+
+    if (turnEnd?.stopReason === "error" || turnEnd?.stopReason === "cancelled") {
+      return await fail(
+        turnEnd.error
+          ? `Teacher bootstrap turn failed: ${turnEnd.error}`
+          : `Teacher bootstrap turn stopped (${turnEnd.stopReason}).`,
+      );
+    }
+    if (!proposed) {
+      return await fail(
+        "Teacher finished without calling propose_campaign_config. Retry with more specific guidance.",
+      );
+    }
+
+    const acceptedProposal = proposed as ProposedRaw;
+    emit({
+      type: "bootstrap.stage",
+      stage: "validating",
+      message: "Validating proposed thermite.yaml...",
+    });
+    const yaml = renderBootstrappedCampaignYaml(manifest, acceptedProposal);
+    const validated = parseCampaignYaml(yaml, { strict: true });
+    if (!validated.valid || !validated.manifest) {
+      return await fail(
+        `Generated thermite.yaml failed validation: ${validated.errors.join("; ")}`,
+      );
+    }
+
+    const proposal: M.BootstrapProposal = {
+      yaml,
+      summary: acceptedProposal.summary,
+      rationale: acceptedProposal.rationale,
+      inspectedFiles: [...inspectedFiles].sort(),
+      ...(validated.manifest.build ? { build: validated.manifest.build } : {}),
+      ...(validated.manifest.run ? { run: validated.manifest.run } : {}),
+      ...(validated.manifest.check ? { check: validated.manifest.check } : {}),
+      metric: validated.manifest.score.metric,
+      direction: validated.manifest.score.direction,
+      ...(validated.manifest.secondaryMetrics?.length
+        ? { secondaryMetrics: validated.manifest.secondaryMetrics }
+        : {}),
+      ...(validated.manifest.tertiaryMetrics?.length
+        ? { tertiaryMetrics: validated.manifest.tertiaryMetrics }
+        : {}),
+      ...(validated.manifest.guards?.length ? { guards: validated.manifest.guards } : {}),
+      editablePaths: validated.manifest.editable_paths,
+    };
+
+    await deps.record.dispatch({
+      type: "run.bootstrap_proposed",
+      runId,
+      proposal,
+      model: provenance,
+    });
+    emit({ type: "bootstrap.ready", proposal, model: provenance });
+    return {
+      ok: true,
+      proposal,
+      model: provenance,
+      ...(usage ? { usage } : {}),
+    };
+  } catch (err) {
+    return await fail(errMsg(err));
+  } finally {
+    if (zone) await zone.destroy().catch(() => undefined);
+    if (wt) await wt.destroy().catch(() => undefined);
+  }
+}

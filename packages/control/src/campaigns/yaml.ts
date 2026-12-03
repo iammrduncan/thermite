@@ -5,9 +5,12 @@ import path from "node:path";
 import { ModelSpecSchema, RunModelConfigSchema } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import {
+  type MachineResourceAllocation,
   type ModelSpec,
   patchRunModelConfig,
+  type RunBriefingEntry,
   type RunConfig,
+  type RunKbConfig,
   type RunMode,
 } from "@thermite/core/machine";
 import { z } from "zod";
@@ -225,12 +228,54 @@ const G_ACT = en(["push", "pr", "tag", "none"]).default("none");
 const GitS = o({ onChampion: G_ACT, branch: opt, base: opt });
 const L1 = { memoryMb: pos, timeoutMs: pos, maxTurns: pi, maxAttempts: pi };
 const LimS = o({ ...L1, maxDurationMs: pos, maxSpendUsd: pos });
+const MachineResS = o({
+  machineId: ne,
+  cpuCores: n.positive().max(1024).optional(),
+  memoryMb: pi,
+  gpuCount: n.int().nonnegative().max(64).optional(),
+  gpuMemoryMb: pi,
+  deviceIds: arr(ne).max(64).optional(),
+});
 const ResS = o({
   cpuCores: n.positive().max(1024).optional(),
   memoryMb: pi,
   gpuCount: n.int().nonnegative().max(64).optional(),
   gpuMemoryMb: pi,
   machineId: opt,
+  machines: arr(MachineResS)
+    .min(1)
+    .max(64)
+    .refine(
+      (ms) => new Set(ms.map((m) => m.machineId)).size === ms.length,
+      "Duplicate machineId in resources.machines",
+    )
+    .optional(),
+});
+const MetricSpecS = o({
+  metric: ne,
+  direction: en(["min", "max"]).optional(),
+  unit: opt,
+  label: opt,
+});
+const GuardMetricS = o({
+  metric: ne,
+  op: en(["<", "<=", ">", ">=", "=="]),
+  value: n.finite(),
+  label: opt,
+});
+const BriefingEntryS = o({
+  itemId: pi,
+  collectionId: opt,
+  title: ne,
+  content: ne,
+  kind: opt,
+  version: pi,
+});
+const KnowledgeS = o({
+  collectionId: opt,
+  readableCollections: arr(ne).optional(),
+  ownRunOnly: b.optional(),
+  briefing: arr(BriefingEntryS).optional(),
 });
 const S1 = { metric: ne.default("time_s"), direction: en(["min", "max"]).default("min") };
 const ScoreS = o({ ...S1, minEffect: nn.default(0.03), equivalenceBand: nn.optional() });
@@ -248,10 +293,21 @@ const M3 = {
   build: opt,
 };
 const M4 = { run: opt, check: opt, cases: z.record(ne, CaseS).optional() };
-const M5 = { score: ScoreS.default(DEF_SC), goals: arr(GoalS).optional() };
+const M5 = {
+  score: ScoreS.default(DEF_SC),
+  scoreExplicit: b.optional(),
+  goals: arr(GoalS).optional(),
+};
 const M6 = { reviewPanel: b.optional(), topic: opt, questions: arr(ne).optional() };
 const M7 = { seeds: arr(SeedS).optional(), maxRounds: pi };
 const M8 = { model: ModelSpecSchema.optional(), models: RunModelConfigSchema.optional() };
+const M9 = {
+  objective: opt,
+  secondaryMetrics: arr(MetricSpecS).optional(),
+  tertiaryMetrics: arr(MetricSpecS).optional(),
+  guards: arr(GuardMetricS).optional(),
+  knowledge: KnowledgeS.optional(),
+};
 const M_AL =
   "providerKind:provider_kind providerId:provider_id modelId:model_id modelId:model".split(" ");
 const M_DROP = new Set("provider_kind provider_id model_id model".split(" "));
@@ -261,6 +317,29 @@ const normSpec = (v: unknown): unknown =>
     : isObj(v)
       ? Object.fromEntries(Object.entries(al(v, ...M_AL)).filter(([k]) => !M_DROP.has(k)))
       : v;
+const normAdvisors = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const o1: Obj = { ...v };
+  if (o1.combinerEnabled === undefined && o1.combiner_enabled !== undefined)
+    o1.combinerEnabled = o1.combiner_enabled;
+  delete o1.combiner_enabled;
+  if (o1.combiner === undefined && o1.merged_by !== undefined) o1.combiner = o1.merged_by;
+  delete o1.merged_by;
+  if (typeof o1.combiner === "boolean") {
+    if (o1.combiner === false || o1.combinerEnabled === undefined) o1.combinerEnabled = o1.combiner;
+    delete o1.combiner;
+  } else if (o1.combiner !== undefined) {
+    o1.combiner = normSpec(o1.combiner);
+  }
+  if (o1.teachers === undefined && o1.teacher !== undefined) {
+    o1.teachers = Array.isArray(o1.teacher) ? o1.teacher : [o1.teacher];
+  }
+  delete o1.teacher;
+  if (Array.isArray(o1.teachers)) o1.teachers = o1.teachers.map(normSpec);
+  for (const k of ["auditor", "strategist", "reviewer"])
+    if (o1[k] !== undefined) o1[k] = normSpec(o1[k]);
+  return o1;
+};
 const normModels = (v: unknown): unknown => {
   if (!isObj(v)) return v;
   const o1: Obj = { ...v };
@@ -268,7 +347,64 @@ const normModels = (v: unknown): unknown => {
   for (const k of ["roles", "lanes"])
     if (isObj(o1[k]))
       o1[k] = Object.fromEntries(Object.entries(o1[k]).map(([mk, mv]) => [mk, normSpec(mv)]));
+  if (o1.advisors !== undefined) o1.advisors = normAdvisors(o1.advisors);
   return o1;
+};
+const normMachineRes = (v: unknown): unknown =>
+  isObj(v)
+    ? al(
+        v,
+        "machineId:machine_id",
+        "cpuCores:cpu_cores",
+        "memoryMb:memory_mb",
+        "gpuCount:gpu_count",
+        "gpuMemoryMb:gpu_memory_mb",
+        "deviceIds:device_ids",
+      )
+    : v;
+const normResources = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const r = al(
+    v,
+    "cpuCores:cpu_cores",
+    "memoryMb:memory_mb",
+    "gpuCount:gpu_count",
+    "gpuMemoryMb:gpu_memory_mb",
+    "machineId:machine_id",
+  );
+  if (Array.isArray(r.machines)) r.machines = r.machines.map(normMachineRes);
+  return r;
+};
+const normMetrics = (v: unknown): unknown =>
+  Array.isArray(v)
+    ? v.map((x) =>
+        typeof x === "string" ? { metric: x.trim() } : isObj(x) ? al(x, "metric:name") : x,
+      )
+    : v;
+const normBriefing = (v: unknown): unknown => {
+  if (typeof v === "string") {
+    const t = v.trim();
+    return t ? [{ title: "Campaign briefing", content: t }] : undefined;
+  }
+  if (!Array.isArray(v)) return v;
+  return v.map((x) =>
+    typeof x === "string"
+      ? { title: "Campaign briefing", content: x.trim() }
+      : isObj(x)
+        ? al(x, "itemId:item_id", "collectionId:collection_id")
+        : x,
+  );
+};
+const normKnowledge = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const k = al(
+    v,
+    "collectionId:collection_id",
+    "readableCollections:readable_collections",
+    "ownRunOnly:own_run_only",
+  );
+  if (k.briefing !== undefined) k.briefing = normBriefing(k.briefing);
+  return k;
 };
 const al = (d: Obj, ...ps: S[]) => {
   const r: Obj = { ...d };
@@ -280,25 +416,41 @@ const al = (d: Obj, ...ps: S[]) => {
 };
 const normManifest = (i: unknown) => {
   if (!isObj(i)) return i;
-  const o1 = al(i, "device:target", "reviewPanel:review_panel", "maxRounds:max_rounds");
+  const o1 = al(
+    i,
+    "device:target",
+    "reviewPanel:review_panel",
+    "maxRounds:max_rounds",
+    "secondaryMetrics:secondary_metrics",
+    "tertiaryMetrics:tertiary_metrics",
+    "guards:guard_metrics",
+    "knowledge:kb",
+  );
+  if (o1.score !== undefined && o1.score !== null && o1.scoreExplicit === undefined)
+    o1.scoreExplicit = true;
   if (isObj(o1.git)) o1.git = al(o1.git, "onChampion:on_champion");
   if (isObj(o1.score))
     o1.score = al(o1.score, "minEffect:min_effect", "equivalenceBand:equivalence_band");
-  if (isObj(o1.resources))
-    o1.resources = al(
-      o1.resources,
-      "cpuCores:cpu_cores",
+  if (isObj(o1.limits))
+    o1.limits = al(
+      o1.limits,
       "memoryMb:memory_mb",
-      "gpuCount:gpu_count",
-      "gpuMemoryMb:gpu_memory_mb",
-      "machineId:machine_id",
+      "timeoutMs:timeout_ms",
+      "maxTurns:max_turns",
+      "maxAttempts:max_attempts",
+      "maxDurationMs:max_duration_ms",
+      "maxSpendUsd:max_spend_usd",
     );
+  if (o1.resources !== undefined) o1.resources = normResources(o1.resources);
+  if (o1.secondaryMetrics !== undefined) o1.secondaryMetrics = normMetrics(o1.secondaryMetrics);
+  if (o1.tertiaryMetrics !== undefined) o1.tertiaryMetrics = normMetrics(o1.tertiaryMetrics);
+  if (o1.knowledge !== undefined) o1.knowledge = normKnowledge(o1.knowledge);
   if (o1.model !== undefined) o1.model = normSpec(o1.model);
   if (o1.models !== undefined) o1.models = normModels(o1.models);
   return o1;
 };
 
-const M_ALL = o({ ...M1, ...M2, ...M3, ...M4, ...M5, ...M6, ...M7, ...M8 });
+const M_ALL = o({ ...M1, ...M2, ...M3, ...M4, ...M5, ...M6, ...M7, ...M8, ...M9 });
 type RawManifest = z.output<typeof M_ALL>;
 export function validateManifestModelWarnings(m: Pick<RawManifest, "model" | "models">): S[] {
   const out: S[] = [];
@@ -311,6 +463,15 @@ export function validateManifestModelWarnings(m: Pick<RawManifest, "model" | "mo
   chk("models.fallback", m.models?.fallback);
   for (const [r, s] of Object.entries(m.models?.roles ?? {})) chk(`models.roles.${r}`, s);
   for (const [l, s] of Object.entries(m.models?.lanes ?? {})) chk(`models.lanes.${l}`, s);
+  const adv = m.models?.advisors;
+  if (adv) {
+    for (const [idx, s] of (adv.teachers ?? []).entries())
+      chk(`models.advisors.teachers[${idx}]`, s);
+    chk("models.advisors.combiner", adv.combiner);
+    chk("models.advisors.auditor", adv.auditor);
+    chk("models.advisors.strategist", adv.strategist);
+    chk("models.advisors.reviewer", adv.reviewer);
+  }
   return out;
 }
 export const CampaignManifestSchema = z.preprocess(normManifest, M_ALL).transform((m) => {
@@ -338,6 +499,13 @@ const failYaml = (errors: S[], mode: RunMode = "hill_climb"): ParsedCampaignResu
   mode,
   errors,
 });
+export function needsTeacherBootstrap(
+  manifest: Pick<CampaignManifest, "mode" | "objective" | "run">,
+): boolean {
+  return (
+    manifest.mode === "hill_climb" && Boolean(manifest.objective?.trim()) && !manifest.run?.trim()
+  );
+}
 export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): ParsedCampaignResult {
   if (!yaml.trim()) return failYaml(["Empty campaign YAML."]);
   let raw: Obj;
@@ -358,7 +526,9 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
   }
   const m = p.data;
   const miss = [
-    ...(m.mode === "hill_climb" && !m.run ? ['Hill-climb campaign should define "run".'] : []),
+    ...(m.mode === "hill_climb" && !m.run && !needsTeacherBootstrap(m)
+      ? ['Hill-climb campaign should define "run".']
+      : []),
     ...(m.mode === "goal" && !m.goals?.length ? ['Goal campaign needs non-empty "goals".'] : []),
     ...(m.mode === "research" && !m.topic ? ['Research campaign should define "topic".'] : []),
   ];
@@ -439,10 +609,47 @@ export async function createJudgeSnapshot(
   const cleanup = () => unlock(dir).then(() => fs.rm(dir, { recursive: true, force: true }));
   return { snapshotId, digest, dir, manifest, hiddenCases, visibleCases, cleanup };
 }
+function cleanMachineRes(m: MachineResourceAllocation): MachineResourceAllocation {
+  const out: Record<string, unknown> = { machineId: m.machineId };
+  if (m.cpuCores !== undefined) out.cpuCores = m.cpuCores;
+  if (m.memoryMb !== undefined) out.memoryMb = m.memoryMb;
+  if (m.gpuCount !== undefined) out.gpuCount = m.gpuCount;
+  if (m.gpuMemoryMb !== undefined) out.gpuMemoryMb = m.gpuMemoryMb;
+  if (m.deviceIds?.length) out.deviceIds = [...m.deviceIds];
+  return out as MachineResourceAllocation;
+}
 function cleanResources(r: RunConfig["resources"] | undefined): RunConfig["resources"] {
   if (!r) return undefined;
-  const entries = Object.entries(r).filter(([, v]) => v !== undefined);
-  return entries.length ? (Object.fromEntries(entries) as RunConfig["resources"]) : undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(r)) {
+    if (v === undefined) continue;
+    if (k === "machines" && Array.isArray(v)) {
+      const cleaned = (v as readonly MachineResourceAllocation[]).map(cleanMachineRes);
+      if (cleaned.length) out.machines = cleaned;
+    } else {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length ? (out as RunConfig["resources"]) : undefined;
+}
+function cleanBriefingEntry(b0: RunBriefingEntry): RunBriefingEntry {
+  return {
+    ...(b0.itemId !== undefined && { itemId: b0.itemId }),
+    ...(b0.collectionId !== undefined && { collectionId: b0.collectionId }),
+    title: b0.title,
+    content: b0.content,
+    ...(b0.kind !== undefined && { kind: b0.kind }),
+    ...(b0.version !== undefined && { version: b0.version }),
+  };
+}
+function cleanKb(k: RunKbConfig | undefined): RunKbConfig | undefined {
+  if (!k) return undefined;
+  const out: Record<string, unknown> = {};
+  if (k.collectionId !== undefined) out.collectionId = k.collectionId;
+  if (k.readableCollections?.length) out.readableCollections = [...k.readableCollections];
+  if (k.ownRunOnly !== undefined) out.ownRunOnly = k.ownRunOnly;
+  if (k.briefing?.length) out.briefing = k.briefing.map(cleanBriefingEntry);
+  return Object.keys(out).length ? (out as RunKbConfig) : undefined;
 }
 export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>): RunConfig {
   const lim = m.limits;
@@ -457,6 +664,8 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
       ? patchRunModelConfig(m.model ? { default: m.model } : undefined, m.models ?? {})
       : undefined;
   const bm = baseModels ? { models: baseModels } : {};
+  const baseKb = cleanKb(m.knowledge);
+  const bk = baseKb ? { kb: baseKb } : {};
   const base: RunConfig = {
     mode: m.mode,
     live: m.live,
@@ -465,15 +674,18 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
     ...bc,
     ...br,
     ...bm,
+    ...bk,
   };
   if (!ov) return base;
   const pairs = Object.entries(ov).filter(([, v]) => v !== undefined);
   const cl = Object.fromEntries(pairs) as Partial<RunConfig>;
-  const { resources: clResRaw, models: clModels, ...clRest } = cl;
+  const { resources: clResRaw, models: clModels, kb: clKbRaw, ...clRest } = cl;
   const caps = cl.caps || base.caps ? { caps: { ...base.caps, ...cl.caps } } : {};
   const ovRes = cleanResources(clResRaw);
   const mergedRes = baseRes || ovRes ? { ...baseRes, ...ovRes } : undefined;
   const mergedModels = clModels ? patchRunModelConfig(baseModels, clModels) : baseModels;
+  const ovKb = cleanKb(clKbRaw);
+  const mergedKb = baseKb || ovKb ? { ...baseKb, ...ovKb } : undefined;
   return {
     ...base,
     ...clRest,
@@ -481,5 +693,6 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
     ...caps,
     ...(mergedRes ? { resources: mergedRes } : {}),
     ...(mergedModels ? { models: mergedModels } : {}),
+    ...(mergedKb ? { kb: mergedKb } : {}),
   };
 }

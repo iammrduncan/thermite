@@ -6,7 +6,7 @@ import type * as P from "@thermite/core/plugin";
 import type { ActorRef } from "@thermite/core/policy";
 import type { ControlRecord } from "../record/index.ts";
 import { commitTrialChanges, isInsideRoot, type WorktreeManager } from "../walls/index.ts";
-import { STATISTICAL_JUDGE_ID } from "./judge.ts";
+import { type JudgeEvalExtras, STATISTICAL_JUDGE_ID } from "./judge.ts";
 import * as Res from "./research.ts";
 import type { ScoreDirection } from "./stats.ts";
 
@@ -34,12 +34,57 @@ type MC2 = {
   limits?: P.TurnLimits;
 };
 export type HarnessModelConfig = R<MC1 & MC2>;
-type MR1 = { runId: string; role: M.ModelRole; laneId?: string; attemptId: string };
+type MR1 = {
+  runId: string;
+  role: M.ModelRole;
+  laneId?: string;
+  attemptId: string;
+  specOverride?: M.ModelSpec;
+};
 export type ModelResolveRequest = R<MR1>;
 type RAM = { config: HarnessModelConfig; provenance: M.AttemptModelProvenance };
 export type ResolvedAttemptModel = R<RAM>;
 type MRes = Promise<ResolvedAttemptModel> | ResolvedAttemptModel;
 export type ModelConfigResolver = (req: ModelResolveRequest) => MRes;
+export type EngineKbRole = M.ModelRole | M.AdvisorRole | "combiner";
+export type EngineKbContext = R<{
+  run: M.RunState;
+  role: EngineKbRole;
+  laneId?: string;
+  attemptId?: string;
+}>;
+export type EngineKbToolsFn = (
+  ctx: EngineKbContext,
+) => Promise<readonly P.HarnessTool[]> | readonly P.HarnessTool[];
+export type EngineKbBriefFn = (
+  ctx: EngineKbContext,
+) => Promise<string | undefined> | string | undefined;
+export type RecordVerdictHookInput = R<{
+  runId: string;
+  attemptId: string;
+  laneId?: string;
+  verdict: M.Verdict;
+  promoted: boolean;
+  held: boolean;
+  rejudgeOf?: string;
+}>;
+export type RecordAdvisorHookInput = R<{
+  runId: string;
+  role: M.AdvisorRole;
+  targetId?: string;
+  reason: string;
+  finding?: M.AuditFinding;
+  directives?: readonly M.ScopedDirective[];
+}>;
+export type RecordResearchHookInput = R<{
+  runId: string;
+  attemptId: string;
+  topic: string;
+  archived: readonly Res.ArchivedSource[];
+  verifiedCitations: readonly Res.VerifiedCitation[];
+  report: ReturnType<typeof Res.synthesizeResearchReport>;
+  verdict: M.Verdict;
+}>;
 type D1 = { record: ControlRecord; pluginHost: P.PluginHost; harness: P.HarnessPlugin };
 type D2 = { wall: P.WallPlugin; worktrees: WorktreeManager; runJob: JobRunner };
 type MCfg = HarnessModelConfig | ModelConfigResolver;
@@ -47,13 +92,26 @@ type D3 = { modelConfig: MCfg; scratchRoot: string; onAdvisor?: AdvisorHandler }
 type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string; runSignal?: AbortSignal };
 type TurnSigFn = (runId: string) => AbortSignal | undefined;
 type D5 = { getTurnSignal?: TurnSigFn; onTurnDone?: (runId: string) => void };
-export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5>;
+type D6 = {
+  kbToolsForRole?: EngineKbToolsFn;
+  kbBriefForRole?: EngineKbBriefFn;
+  onRecordVerdict?: (input: RecordVerdictHookInput) => Promise<void> | void;
+  onRecordAdvisor?: (input: RecordAdvisorHookInput) => Promise<void> | void;
+  onRecordResearch?: (input: RecordResearchHookInput) => Promise<void> | void;
+};
+export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5 & D6>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
 type TB2 = { parentId?: string; machineId: string; deviceIds?: Strs; editablePaths?: Strs };
 type TB3 = { instructions: string; prompt: string; commitMessage?: string; judgeId?: string };
 type TrialBase = TB1 & TB2 & TB3 & { turnSignal?: AbortSignal; runSignal?: AbortSignal };
 type MS1 = { snapshotDir: string; direction?: ScoreDirection; minEffect?: number };
-type MSpec = MS1 & { blocks?: number; heldOutCases?: Strs };
+type MSpec = MS1 & {
+  blocks?: number;
+  heldOutCases?: Strs;
+  guards?: readonly M.GuardMetric[];
+  secondaryMetrics?: readonly M.MetricSpec[];
+  tertiaryMetrics?: readonly M.MetricSpec[];
+};
 export type HillClimbAttemptRequest = R<TrialBase & MSpec>;
 type RJ1 = { runId: string; attemptId: string; reason: string; baselineCommitRef?: string };
 export type RejudgeAttemptRequest = R<RJ1 & MSpec & { actor?: ActorRef; judgeId?: string }>;
@@ -214,9 +272,32 @@ function buildResearchTools(sources: readonly Res.ArchivedSource[], out: Res.Res
   ];
   return defs.map(mkTool);
 }
-function packMetrics(b: number[], c: number[], heldOutOk: number, o: R<MS1>) {
-  const baselineMetrics: Record<string, number> = { primary: avg(b) };
-  const candidateMetrics: Record<string, number> = { primary: avg(c), heldOutOk };
+const RESERVED_METRIC_KEYS = new Set([
+  "primary",
+  "heldOutOk",
+  "direction_max",
+  "min_effect",
+  "looks",
+]);
+const BLOCK_KEY_RE = /^[bc]_\d+$/;
+function avgBuckets(buckets: Map<string, number[]>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, vals] of buckets.entries()) {
+    if (!vals.length || RESERVED_METRIC_KEYS.has(k) || BLOCK_KEY_RE.test(k)) continue;
+    out[k] = avg(vals);
+  }
+  return out;
+}
+function packMetrics(
+  b: number[],
+  c: number[],
+  heldOutOk: number,
+  o: R<MS1>,
+  baseExtras?: R<Record<string, number>>,
+  candExtras?: R<Record<string, number>>,
+) {
+  const baselineMetrics: Record<string, number> = { ...baseExtras, primary: avg(b) };
+  const candidateMetrics: Record<string, number> = { ...candExtras, primary: avg(c), heldOutOk };
   if (o.direction === "max") candidateMetrics.direction_max = 1;
   if (o.minEffect !== undefined) candidateMetrics.min_effect = o.minEffect;
   for (let i = 0; i < b.length; i += 1) baselineMetrics[`b_${i}`] = b[i] ?? 0;
@@ -240,6 +321,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         if (!out) continue;
         const { runId, role, targetId } = ef;
         await dispatch({ type: "advisor.completed", runId, role, targetId, ...out }, depth + 1);
+        if (deps.onRecordAdvisor) {
+          await Promise.resolve(
+            deps.onRecordAdvisor({
+              runId,
+              role,
+              targetId,
+              reason: ef.reason,
+              finding: out.finding,
+              directives: out.directives,
+            }),
+          ).catch(() => undefined);
+        }
       }
     }
     return res;
@@ -389,10 +482,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
       const zone = await deps.wall.createZone(zSpec);
       try {
-        const instr = buildTurnInstructions(req.instructions, run, laneId, now());
+        const kbCtx: EngineKbContext = { run, role: "worker", laneId, attemptId };
+        const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
+        const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+        const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now());
+        const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
         const t1 = { runId, attemptId, laneId, sid: safeSid(runId, attemptId) };
         const t2 = { role: "worker" as const, instr, prompt: req.prompt };
-        const t3 = { tools: buildZoneTools(zone), ws: zone.workspaceDir };
+        const t3 = { tools: [...buildZoneTools(zone), ...kbTools], ws: zone.workspaceDir };
         turn = await runTurn({
           ...t1,
           ...t2,
@@ -468,7 +565,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       throw e;
     }
   }
-  async function judgeAndPromote(j: P.JudgePlugin, ctx: JCtx, ref: string, on?: M.VerdictOutcome) {
+  async function judgeAndPromote(
+    j: P.JudgePlugin,
+    ctx: JCtx & JudgeEvalExtras,
+    ref: string,
+    on?: M.VerdictOutcome,
+  ) {
     const { verdict, judgePlugin, judgeVersion } = await j.evaluate(ctx);
     const { runId, attemptId, rejudgeOf } = ctx;
     const jEv = { type: "attempt.judged" as const, runId, attemptId, verdict, judgePlugin };
@@ -480,12 +582,27 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const pEv = { type: "attempt.promoted" as const, runId, attemptId, commitRef: ref };
       await dispatch({ ...pEv, metricDelta: verdict.metricDelta ?? 0, actor });
     }
+    if (deps.onRecordVerdict) {
+      await Promise.resolve(
+        deps.onRecordVerdict({
+          runId,
+          attemptId,
+          laneId: att?.laneId,
+          verdict,
+          promoted,
+          held,
+          rejudgeOf,
+        }),
+      ).catch(() => undefined);
+    }
     return { verdict, promoted, held };
   }
   async function measureInterleaved(opts: MeasureOpts) {
     const { runId, attemptId, laneId, machineId, deviceIds, snapshotDir, rejudgeOf } = opts;
     const schedule = scheduleInterleavedBlocks(opts.blocks ?? 4);
     const [bVals, cVals]: [number[], number[]] = [[], []];
+    const baseExtraBuckets = new Map<string, number[]>();
+    const candExtraBuckets = new Map<string, number[]>();
     const jBase = { runId, attemptId, laneId, deviceIds, kind: "measure" as const, rejudgeOf };
     for (let i = 0; i < schedule.length; i += 1) {
       const blockOrder = schedule[i] ?? "AB";
@@ -499,6 +616,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         if (res.outcome !== "ok" || res.metrics?.primary === undefined)
           return { ok: false as const, schedule, outcome: res.outcome };
         (role === "baseline" ? bVals : cVals).push(res.metrics.primary);
+        if (res.metrics.extra) {
+          const buckets = role === "baseline" ? baseExtraBuckets : candExtraBuckets;
+          for (const [k, v] of Object.entries(res.metrics.extra)) {
+            if (typeof v !== "number" || !Number.isFinite(v)) continue;
+            const list = buckets.get(k);
+            if (list) list.push(v);
+            else buckets.set(k, [v]);
+          }
+        }
       }
     }
     let heldOutOk = 1;
@@ -508,7 +634,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const h = await execJob({ ...jBase, commitRef }, machineId, c);
       if (h.outcome !== "ok" || h.passed === false) heldOutOk = 0;
     }
-    const packed = packMetrics(bVals, cVals, heldOutOk, opts);
+    const packed = packMetrics(
+      bVals,
+      cVals,
+      heldOutOk,
+      opts,
+      avgBuckets(baseExtraBuckets),
+      avgBuckets(candExtraBuckets),
+    );
     return { ok: true as const, schedule, ...packed, heldOutOk };
   }
   const switchedBase = (attemptId: string, harnessEvents: P.HarnessEvent[]) => {
@@ -545,7 +678,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       }
       const j1 = { runId, attemptId, mode: "hill_climb" as const };
       const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
-      const res = await judgeAndPromote(judge, { ...j1, ...j2 }, commit.commitRef, "improve");
+      const j3: JudgeEvalExtras = {
+        ...(req.guards?.length ? { guards: req.guards } : {}),
+        ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
+        ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
+      };
+      const res = await judgeAndPromote(
+        judge,
+        { ...j1, ...j2, ...j3 },
+        commit.commitRef,
+        "improve",
+      );
       return { ...b1, ...res, ...tail };
     } finally {
       await wt.destroy();
@@ -586,7 +729,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const mode = st().runs[runId]?.mode ?? "hill_climb";
     const j1 = { runId, attemptId, mode, rejudgeOf: attemptId };
     const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
-    const { verdict } = await judgeAndPromote(judge, { ...j1, ...j2 }, prev.commitRef);
+    const j3: JudgeEvalExtras = {
+      ...(req.guards?.length ? { guards: req.guards } : {}),
+      ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
+      ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
+    };
+    const { verdict } = await judgeAndPromote(judge, { ...j1, ...j2, ...j3 }, prev.commitRef);
     return { jobId: job.jobId, verdict, attempt: st().attempts[attemptId] };
   }
   async function runGoalAttempt(req: GoalAttemptRequest) {
@@ -626,6 +774,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         if (out) {
           const a = { type: "advisor.completed" as const, runId, role: "reviewer" as const };
           await dispatch({ ...a, targetId: attemptId, ...out });
+          if (deps.onRecordAdvisor) {
+            await Promise.resolve(
+              deps.onRecordAdvisor({
+                runId,
+                role: "reviewer",
+                targetId: attemptId,
+                reason: "goal_review_panel",
+                finding: out.finding,
+                directives: out.directives,
+              }),
+            ).catch(() => undefined);
+          }
         }
         const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
@@ -646,10 +806,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const { archived, blocked } = await Res.fetchAndArchiveSeeds(seeds, req.fetchOptions);
     const collected: Res.ResearchCitation[] = [];
     const [aid, laneId] = [req.attemptId ?? `${runId}:report`, req.laneId ?? "research"];
-    const instr = buildTurnInstructions(req.instructions, run, laneId, now());
+    const kbCtx: EngineKbContext = { run, role: "research", laneId, attemptId: aid };
+    const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
+    const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+    const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now());
+    const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
     const t1 = { runId, attemptId: aid, laneId, sid: safeSid(runId, "research") };
     const t2 = { role: "research" as const, instr, prompt: req.prompt };
-    const turn = await runTurn({ ...t1, ...t2, tools: buildResearchTools(archived, collected) });
+    const turn = await runTurn({
+      ...t1,
+      ...t2,
+      tools: [...buildResearchTools(archived, collected), ...kbTools],
+    });
     await recordUsage({
       runId,
       attemptId: aid,
@@ -676,6 +844,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const cm = { verifiedQuotes: vq, fabricatedQuotes: fq, sourcesArchived: sa };
     const rCtx = { runId, attemptId: aid, mode: "research" as const, candidateMetrics: cm };
     const { verdict } = await judge.evaluate(rCtx);
+    if (deps.onRecordResearch) {
+      await Promise.resolve(
+        deps.onRecordResearch({
+          runId,
+          attemptId: aid,
+          topic,
+          archived,
+          verifiedCitations: verified,
+          report,
+          verdict,
+        }),
+      ).catch(() => undefined);
+    }
     const out1 = { archived, blocked, verifiedCitations: verified, rejectedCitations: rejected };
     return { ...out1, report, verdict, harnessEvents: turn.events };
   }

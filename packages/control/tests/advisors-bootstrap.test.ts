@@ -1,0 +1,979 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+import type * as M from "@thermite/core/machine";
+import {
+  createPluginHost,
+  type HarnessEvent,
+  type HarnessPlugin,
+  type HarnessSession,
+  type HarnessSessionSpec,
+} from "@thermite/core/plugin";
+import {
+  createMatmulSampleBareRepo,
+  manifestToRunConfig,
+  needsTeacherBootstrap,
+  parseCampaignYaml,
+  validateManifestModelWarnings,
+} from "../src/campaigns/index.ts";
+import { createAdvisorRunner, preserveOmittedDirectives } from "../src/engine/advisors.ts";
+import { BootstrapLogBuffer, runTeacherBootstrap } from "../src/engine/bootstrap.ts";
+import {
+  createStatisticalJudgePlugin,
+  evaluateGuards,
+  registerDefaultJudge,
+} from "../src/engine/judge.ts";
+import {
+  createCampaignEngine,
+  type HarnessModelConfig,
+  type ModelResolveRequest,
+} from "../src/engine/scheduler.ts";
+import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
+import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
+import { createTestPgSql } from "./helpers/pg-test.ts";
+
+const OWNER = { principalId: "owner-test", principalKind: "owner_session" as const };
+
+function makeModelConfig(modelId: string, providerId = "prov-openai"): HarnessModelConfig {
+  return {
+    model: { id: modelId },
+    provider: {
+      id: providerId,
+      authKind: "api_key",
+      apiShape: "openai_chat",
+      baseUrl: "http://127.0.0.1/mock",
+    },
+    credentials: async () => ({ apiKey: "mock-key" }),
+  };
+}
+
+function makeScriptedHarness(
+  handler: (spec: HarnessSessionSpec, prompt: string) => AsyncIterable<HarnessEvent>,
+): HarnessPlugin {
+  return {
+    id: "scripted-harness",
+    name: "scripted-harness",
+    version: "1.0.0",
+    capabilities: {
+      tools: "host_fn",
+      steering: "none",
+      durableResume: false,
+      interactiveTerminal: false,
+      supportsResearch: true,
+      compactionControl: "native_only",
+    },
+    supportsAuth: () => true,
+    async openSession(spec): Promise<HarnessSession> {
+      return {
+        sessionId: spec.sessionId,
+        runTurn(input) {
+          return handler(spec, input);
+        },
+        async steer() {
+          return { id: "s1", mode: "queued" };
+        },
+        async cancel() {},
+        async close() {},
+      };
+    },
+  };
+}
+
+function usageEvent(modelId: string, tokensIn = 100, tokensOut = 40): HarnessEvent {
+  return {
+    type: "model_usage",
+    usage: {
+      at: new Date().toISOString(),
+      calls: 1,
+      tokensIn,
+      cachedIn: 0,
+      cacheWriteIn: 0,
+      tokensOut,
+      reasoning: 12,
+      firstTokenMs: 10,
+      callMs: 50,
+      purpose: "agent",
+      modelId,
+      costUsd: 0.002,
+    },
+  };
+}
+
+describe("Wave 1A: YAML extensions, multi-advisor runner, judge guards & Teacher bootstrap", () => {
+  test("yaml: parses models.advisors, merged_by, combiner: false, resources.machines, metrics/guards/knowledge & bootstrap detection", () => {
+    const richYaml = `name: multi-adv-demo
+mode: hill_climb
+repo: https://github.com/org/demo.git
+device: cuda
+objective: Speed up kernel throughput without raising VRAM usage
+secondary_metrics:
+  - { metric: gflops, direction: max, unit: "GFLOP/s", label: Throughput }
+  - bandwidth_gbps
+tertiary_metrics:
+  - { metric: compile_ms, direction: min, unit: ms }
+guard_metrics:
+  - { metric: memory_mb, op: "<=", value: 4096, label: "Peak VRAM" }
+  - { metric: max_err, op: "<", value: 0.0001 }
+resources:
+  machines:
+    - { machine_id: mach-a, cpu_cores: 8, memory_mb: 16384, gpu_count: 1, gpu_memory_mb: 12288, device_ids: [cuda-0] }
+    - { machine_id: mach-b, cpu_cores: 4, gpu_count: 1, device_ids: [cuda-1] }
+models:
+  default: { provider_kind: openai, model_id: gpt-4o }
+  advisors:
+    teachers:
+      - { provider_kind: anthropic, model_id: claude-sonnet-4 }
+      - { provider_id: prv_local_123, model_id: o3-mini }
+    merged_by: { provider_kind: google, model_id: gemini-2.5-pro }
+    auditor: { provider_id: prv_audit_999, model_id: claude-opus-4 }
+    strategist: gpt-4.1
+    reviewer: { provider_kind: openai, model_id: gpt-4.1-mini }
+kb:
+  readable_collections: [col-shared-1, col-shared-2]
+  own_run_only: false
+  briefing: "Avoid unaligned shared-memory loads on Ampere GPUs."
+`;
+
+    const parsed = parseCampaignYaml(richYaml, { strict: true });
+    assert.equal(parsed.valid, true, `unexpected errors: ${parsed.errors.join("; ")}`);
+    assert.ok(parsed.manifest);
+    const m = parsed.manifest;
+
+    // Objective-only hillclimb without run triggers bootstrap and passes strict YAML check
+    assert.equal(needsTeacherBootstrap(m), true);
+    assert.equal(m.scoreExplicit, undefined);
+    assert.equal(m.objective, "Speed up kernel throughput without raising VRAM usage");
+
+    // Metrics & guards
+    assert.deepEqual(m.secondaryMetrics, [
+      { metric: "gflops", direction: "max", unit: "GFLOP/s", label: "Throughput" },
+      { metric: "bandwidth_gbps" },
+    ]);
+    assert.deepEqual(m.tertiaryMetrics, [{ metric: "compile_ms", direction: "min", unit: "ms" }]);
+    assert.deepEqual(m.guards, [
+      { metric: "memory_mb", op: "<=", value: 4096, label: "Peak VRAM" },
+      { metric: "max_err", op: "<", value: 0.0001 },
+    ]);
+
+    // Advisor models & merged_by alias
+    assert.equal(m.models?.advisors?.teachers?.length, 2);
+    assert.deepEqual(m.models?.advisors?.combiner, {
+      providerKind: "google",
+      modelId: "gemini-2.5-pro",
+    });
+    assert.deepEqual(m.models?.advisors?.strategist, { modelId: "gpt-4.1" });
+    assert.deepEqual(m.models?.advisors?.reviewer, {
+      providerKind: "openai",
+      modelId: "gpt-4.1-mini",
+    });
+
+    // Model warnings walk models.advisors.*
+    const warnings = validateManifestModelWarnings(m);
+    assert.ok(
+      warnings.some(
+        (w) => w.includes("models.advisors.teachers[1]") && w.includes("prv_local_123"),
+      ),
+    );
+    assert.ok(
+      warnings.some((w) => w.includes("models.advisors.auditor") && w.includes("prv_audit_999")),
+    );
+
+    // Resources machines & knowledge carried into RunConfig
+    const cfg = manifestToRunConfig(m);
+    assert.equal(cfg.resources?.machines?.length, 2);
+    assert.deepEqual(cfg.resources?.machines?.[0], {
+      machineId: "mach-a",
+      cpuCores: 8,
+      memoryMb: 16384,
+      gpuCount: 1,
+      gpuMemoryMb: 12288,
+      deviceIds: ["cuda-0"],
+    });
+    assert.equal(cfg.models?.advisors?.teachers?.length, 2);
+    assert.deepEqual(cfg.kb, {
+      readableCollections: ["col-shared-1", "col-shared-2"],
+      ownRunOnly: false,
+      briefing: [
+        {
+          title: "Campaign briefing",
+          content: "Avoid unaligned shared-memory loads on Ampere GPUs.",
+        },
+      ],
+    });
+
+    // Singular teacher alias & combiner: false
+    const disabledComb = parseCampaignYaml(
+      `name: single-t
+mode: hill_climb
+run: ./bench
+models:
+  advisors:
+    teacher: { provider_kind: openai, model_id: gpt-4o }
+    combiner: false
+`,
+      { strict: true },
+    );
+    assert.equal(disabledComb.valid, true);
+    assert.ok(disabledComb.manifest);
+    assert.equal(needsTeacherBootstrap(disabledComb.manifest), false);
+    assert.equal(disabledComb.manifest.models?.advisors?.teachers?.length, 1);
+    assert.equal(disabledComb.manifest.models?.advisors?.combiner, undefined);
+    assert.equal(disabledComb.manifest.models?.advisors?.combinerEnabled, false);
+
+    // >5 teachers rejected; duplicate machineId rejected
+    const tooMany = parseCampaignYaml(
+      `name: bad-t
+mode: hill_climb
+run: ./bench
+models:
+  advisors:
+    teachers: [m1, m2, m3, m4, m5, m6]
+`,
+      { strict: true },
+    );
+    assert.equal(tooMany.valid, false);
+
+    const dupMach = parseCampaignYaml(
+      `name: bad-m
+mode: hill_climb
+run: ./bench
+resources:
+  machines:
+    - { machine_id: m1, cpu_cores: 2 }
+    - { machine_id: m1, cpu_cores: 4 }
+`,
+      { strict: true },
+    );
+    assert.equal(dupMach.valid, false);
+  });
+
+  test("advisors: single-advisor resolution, multi-teacher fan-out, partial failure tolerance, combiner synthesis & anti-loss invariant", async () => {
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const runId = "run-adv-1";
+      const runConfig: M.RunConfig = {
+        mode: "hill_climb",
+        live: false,
+        gitPolicy: { onChampion: "none" },
+        models: {
+          default: { providerKind: "openai", modelId: "gpt-4o" },
+          advisors: {
+            teachers: [
+              { providerKind: "anthropic", modelId: "teacher-1-model" },
+              { providerKind: "openai", modelId: "teacher-2-model" },
+              { providerKind: "google", modelId: "teacher-3-model" },
+            ],
+            combiner: { providerKind: "anthropic", modelId: "combiner-model" },
+            auditor: { providerKind: "openai", modelId: "auditor-override" },
+          },
+        },
+      };
+      await record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: "cmp-adv",
+        mode: "hill_climb",
+        config: runConfig,
+      });
+
+      const resolvedSpecs: ModelResolveRequest[] = [];
+      const kbRolesSeen: string[] = [];
+      const recordedAdvisors: string[] = [];
+
+      const harness = makeScriptedHarness(async function* (spec, prompt) {
+        const modelId = spec.model.id;
+        // Verify KB brief & tool arrived
+        assert.ok(spec.instructions.includes("KB-BRIEF-TOKEN"));
+        assert.ok(spec.tools.some((t) => t.name === "kb_search_mock"));
+
+        if (modelId === "auditor-override") {
+          const tool = spec.tools.find((t) => t.name === "submit_advisor_output");
+          assert.ok(tool);
+          await tool.execute(
+            {
+              finding: { kind: "clean", summary: "Verified no benchmark gaming.", severity: "low" },
+              directives: [{ kind: "constraint", instruction: "Keep deterministic RNG seeds" }],
+            },
+            { signal: new AbortController().signal, callId: "c-aud" },
+          );
+          yield usageEvent(modelId, 120, 30);
+          yield { type: "turn_end", stopReason: "end_turn" };
+          return;
+        }
+        if (modelId === "teacher-1-model") {
+          const tool = spec.tools.find((t) => t.name === "submit_advisor_output");
+          assert.ok(tool);
+          await tool.execute(
+            {
+              summary: "Teacher 1 recommends cache tiling",
+              directives: [
+                {
+                  id: "t1-tile",
+                  kind: "focus",
+                  instruction: "Use 64x64 cache tiling in inner loop",
+                },
+              ],
+            },
+            { signal: new AbortController().signal, callId: "c-t1" },
+          );
+          yield usageEvent(modelId, 200, 50);
+          yield { type: "turn_end", stopReason: "end_turn" };
+          return;
+        }
+        if (modelId === "teacher-2-model") {
+          // Simulate partial teacher failure
+          yield usageEvent(modelId, 40, 5);
+          yield { type: "turn_end", stopReason: "error", error: "upstream rate limit" };
+          return;
+        }
+        if (modelId === "teacher-3-model") {
+          const tool = spec.tools.find((t) => t.name === "submit_advisor_output");
+          assert.ok(tool);
+          await tool.execute(
+            {
+              summary: "Teacher 3 recommends SIMD vectorization",
+              directives: [
+                {
+                  id: "t3-simd",
+                  kind: "focus",
+                  instruction: "Vectorize accumulator with AVX2 SIMD intrinsics",
+                },
+                {
+                  id: "t3-avoid",
+                  kind: "avoid",
+                  instruction: "Avoid dynamic heap allocations inside benchmark kernel",
+                },
+              ],
+            },
+            { signal: new AbortController().signal, callId: "c-t3" },
+          );
+          yield usageEvent(modelId, 180, 45);
+          yield { type: "turn_end", stopReason: "end_turn" };
+          return;
+        }
+        if (modelId === "combiner-model") {
+          // Combiner sees both succeeding teachers, merges t1-tile + t3-simd,
+          // and INTENTIONALLY omits t3-avoid to test the 0.2.x anti-loss invariant!
+          assert.ok(prompt.includes("t1-tile"));
+          assert.ok(prompt.includes("t3-simd"));
+          assert.ok(prompt.includes("t3-avoid"));
+          const tool = spec.tools.find((t) => t.name === "submit_combined_directives");
+          assert.ok(tool);
+          await tool.execute(
+            {
+              summary: "Synthesized tiling and SIMD guidance",
+              coveredIds: ["t1-tile", "t3-simd"],
+              directives: [
+                {
+                  id: "comb-1",
+                  kind: "focus",
+                  instruction: "Combine 64x64 cache tiling with AVX2 SIMD vectorization",
+                },
+              ],
+            },
+            { signal: new AbortController().signal, callId: "c-comb" },
+          );
+          yield usageEvent(modelId, 260, 70);
+          yield { type: "turn_end", stopReason: "end_turn" };
+          return;
+        }
+        throw new Error(`Unexpected model: ${modelId}`);
+      });
+
+      const runner = createAdvisorRunner({
+        harness,
+        resolveModel: async (req) => {
+          resolvedSpecs.push(req);
+          const modelId = req.specOverride?.modelId ?? "fallback-model";
+          const providerId = req.specOverride?.providerKind ?? "openai";
+          return {
+            config: makeModelConfig(modelId, providerId),
+            provenance: { providerId, providerKind: providerId, modelId, harness: harness.id },
+          };
+        },
+        dispatch: (ev) => record.dispatch(ev),
+        kbBriefForRole: (ctx) => {
+          kbRolesSeen.push(ctx.role);
+          return "KB-BRIEF-TOKEN: prior findings";
+        },
+        kbToolsForRole: () => [
+          {
+            name: "kb_search_mock",
+            description: "mock kb search",
+            inputSchema: { type: "object", properties: {} },
+            idempotent: true,
+            writes: false,
+            execute: async () => [],
+          },
+        ],
+        onRecordAdvisor: (entry) => {
+          recordedAdvisors.push(entry.role);
+        },
+      });
+
+      // 1. Single advisor (auditor) resolves override spec
+      const audRes = await runner.runAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "auditor",
+          targetId: "att-1",
+          reason: "candidate_audit",
+          deadlineAt: Date.now() + 60_000,
+        },
+        record.getState(),
+      );
+      assert.ok(audRes);
+      assert.equal(audRes.finding?.kind, "clean");
+      assert.equal(audRes.model?.modelId, "auditor-override");
+      assert.equal(audRes.directives?.length, 1);
+
+      // 2. Multi-teacher round with 1 failed teacher + 2 succeeded + combiner + anti-loss invariant
+      const tRes = await runner.runTeacherRound(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "teacher",
+          reason: "scheduled_round",
+          deadlineAt: Date.now() + 60_000,
+        },
+        record.getState(),
+      );
+      assert.equal(tRes.teachers?.length, 3);
+      assert.equal(tRes.teachers?.filter((t) => t.ok).length, 2);
+      assert.equal(tRes.teachers?.[1]?.ok, false);
+      assert.equal(tRes.combinerUsed, true);
+      assert.equal(tRes.combinerModel?.modelId, "combiner-model");
+
+      // Anti-loss invariant preserved the omitted t3-avoid directive!
+      assert.equal(tRes.preservedDirectives?.length, 1);
+      assert.equal(tRes.preservedDirectives?.[0]?.id, "t3-avoid");
+      assert.equal(tRes.directives?.length, 2);
+      assert.ok(tRes.directives?.some((d) => d.id === "comb-1"));
+      assert.ok(tRes.directives?.some((d) => d.id === "t3-avoid"));
+
+      // Usage recorded across auditor + all 3 teachers (including partial failed teacher) + combiner = 5 calls
+      const runUsage = record.getState().runs[runId]?.usage;
+      assert.ok(runUsage);
+      assert.equal(runUsage.calls, 5);
+      assert.equal(runUsage.inputTokens, 120 + 200 + 40 + 180 + 260);
+      assert.ok(kbRolesSeen.includes("auditor"));
+      assert.ok(kbRolesSeen.includes("teacher"));
+      assert.ok(kbRolesSeen.includes("combiner"));
+      assert.deepEqual(recordedAdvisors, ["auditor", "teacher"]);
+
+      // 3. Pure anti-loss helper check: matching idea words are NOT duplicated
+      const pure = preserveOmittedDirectives(
+        [{ id: "c1", kind: "focus", instruction: "Use cache tiling for matmul" }],
+        [
+          { id: "t1", kind: "focus", instruction: "cache tiling use matmul!" },
+          { id: "t2", kind: "avoid", instruction: "Do not unroll outer loop excessively" },
+        ],
+      );
+      assert.equal(pure.preserved.length, 1);
+      assert.equal(pure.preserved[0]?.id, "t2");
+      assert.equal(pure.directives.length, 2);
+
+      // 4. All teachers fail -> rejects cleanly
+      const failHarness = makeScriptedHarness(async function* () {
+        yield { type: "turn_end", stopReason: "error", error: "provider down" };
+      });
+      const failRunner = createAdvisorRunner({
+        harness: failHarness,
+        resolveModel: async (req) => ({
+          config: makeModelConfig(req.specOverride?.modelId ?? "m"),
+          provenance: { modelId: req.specOverride?.modelId ?? "m" },
+        }),
+        dispatch: (ev) => record.dispatch(ev),
+      });
+      await assert.rejects(
+        () =>
+          failRunner.runTeacherRound(
+            {
+              kind: "trigger_advisor",
+              runId,
+              role: "teacher",
+              reason: "all_fail_test",
+              deadlineAt: Date.now() + 60_000,
+            },
+            record.getState(),
+          ),
+        /All 3 teacher\(s\) failed/,
+      );
+    } finally {
+      await sql.end();
+    }
+  });
+
+  test("judge & scheduler: guard violations reject otherwise-improving candidates and attach secondary/tertiary metrics + engine KB hooks", async () => {
+    // 1. Direct guard evaluation + judge plugin test
+    const gCheck = evaluateGuards(
+      [
+        { metric: "memory_mb", op: "<=", value: 1024, label: "Peak RAM" },
+        { metric: "accuracy", op: ">=", value: 0.99 },
+      ],
+      { memory_mb: 1500, accuracy: 0.995 },
+    );
+    assert.equal(gCheck.ok, false);
+    assert.equal(gCheck.violations.length, 1);
+    assert.ok(gCheck.violations[0]?.reason.includes("Peak RAM"));
+
+    const judge = createStatisticalJudgePlugin({
+      direction: "min",
+      guards: [{ metric: "memory_mb", op: "<=", value: 1024, label: "Peak RAM" }],
+      secondaryMetrics: [{ metric: "gflops", direction: "max" }],
+      tertiaryMetrics: [{ metric: "compile_ms", direction: "min" }],
+    });
+
+    // Primary improved 2x (10 -> 5), but memory_mb=1500 violates guard <= 1024!
+    const rejected = await judge.evaluate({
+      runId: "r1",
+      attemptId: "a1",
+      mode: "hill_climb",
+      baselineMetrics: { primary: 10, b_0: 10, b_1: 10.1, b_2: 9.9, b_3: 10 },
+      candidateMetrics: {
+        primary: 5,
+        c_0: 5,
+        c_1: 5.05,
+        c_2: 4.95,
+        c_3: 5,
+        heldOutOk: 1,
+        memory_mb: 1500,
+        gflops: 88.4,
+        compile_ms: 420,
+      },
+    });
+    assert.equal(rejected.verdict.outcome, "regress");
+    assert.equal(rejected.verdict.metrics?.extra?.guardsOk, 0);
+    assert.equal(rejected.verdict.metrics?.extra?.gflops, 88.4);
+    assert.equal(rejected.verdict.metrics?.extra?.compile_ms, 420);
+    assert.ok(rejected.verdict.summary?.includes("Peak RAM"));
+
+    // 2. End-to-end through createCampaignEngine (measureInterleaved -> judge -> hooks)
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-guard-e2e-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const host = createPluginHost({
+        thermiteVersion: "1.0.0",
+        callAction: async () => {
+          throw new Error("unexpected");
+        },
+      });
+      await registerDefaultJudge(host, {
+        aaBlocks: [
+          { a1: [10.0, 10.02, 9.98, 10.01], a2: [10.01, 9.99, 10.0, 10.0] },
+          { a1: [9.99, 10.01, 10.0, 10.02], a2: [10.0, 9.98, 10.01, 10.0] },
+          { a1: [10.02, 9.99, 10.01, 9.98], a2: [10.0, 10.01, 9.99, 10.0] },
+          { a1: [10.0, 10.01, 9.99, 10.0], a2: [9.99, 10.0, 10.01, 10.0] },
+        ],
+      });
+
+      const reposDir = path.join(root, "repos");
+      const wtDir = path.join(root, "wt");
+      const scratchRoot = path.join(root, "scratch");
+      const snapDir = path.join(root, "snap");
+      await fs.mkdir(snapDir, { recursive: true });
+      const repo = await createMatmulSampleBareRepo(reposDir);
+      const worktrees = createWorktreeManager({ mirrorsDir: reposDir, worktreesDir: wtDir });
+      const wall = createWallToolsPlugin();
+
+      await record.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-1",
+        wallPlugin: wall.id,
+        wallVersion: wall.version,
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU (8 cores)", cpuCores: 8 }],
+      });
+      await record.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-1",
+        passed: true,
+        proofDigest: "sha256:ok",
+      });
+      await record.dispatch({
+        type: "run.created",
+        runId: "run-g",
+        campaignId: "cmp-g",
+        mode: "hill_climb",
+        config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+      });
+
+      const verdictsRecorded: Array<{ attemptId: string; promoted: boolean; outcome: string }> = [];
+      let workerSawKbBrief = false;
+      let workerSawKbTool = false;
+      let candidateMemoryMb = 2048;
+
+      const harness = makeScriptedHarness(async function* (spec) {
+        workerSawKbBrief = spec.instructions.includes("WORKER-KB-BRIEF");
+        workerSawKbTool = spec.tools.some((t) => t.name === "kb_read_mock");
+        const wr = spec.tools.find((t) => t.name === "write_file");
+        assert.ok(wr);
+        await wr.execute(
+          {
+            path: "src/matmul.mjs",
+            content: `// attempt ${spec.sessionId}\nexport const v = 1;\n`,
+          },
+          { signal: new AbortController().signal, callId: "w1" },
+        );
+        yield usageEvent("worker-m", 60, 20);
+        yield { type: "turn_end", stopReason: "end_turn" };
+      });
+
+      const engine = createCampaignEngine({
+        record,
+        pluginHost: host,
+        harness,
+        wall,
+        worktrees,
+        scratchRoot,
+        modelConfig: makeModelConfig("worker-m"),
+        kbBriefForRole: (ctx) => (ctx.role === "worker" ? "WORKER-KB-BRIEF" : undefined),
+        kbToolsForRole: () => [
+          {
+            name: "kb_read_mock",
+            description: "mock kb read",
+            inputSchema: { type: "object", properties: {} },
+            idempotent: true,
+            writes: false,
+            execute: async () => ({}),
+          },
+        ],
+        onRecordVerdict: (v) => {
+          verdictsRecorded.push({
+            attemptId: v.attemptId,
+            promoted: v.promoted,
+            outcome: v.verdict.outcome,
+          });
+        },
+        runJob: async (_job, ctx) => ({
+          outcome: "ok",
+          metrics:
+            ctx.role === "baseline"
+              ? { primary: 10.0, extra: { memory_mb: 512, gflops: 20, compile_ms: 100 } }
+              : {
+                  primary: 4.5,
+                  extra: { memory_mb: candidateMemoryMb, gflops: 44.5, compile_ms: 110 },
+                },
+        }),
+      });
+
+      const guards: readonly M.GuardMetric[] = [
+        { metric: "memory_mb", op: "<=", value: 1024, label: "Max Memory" },
+      ];
+      const secondaryMetrics: readonly M.MetricSpec[] = [{ metric: "gflops", direction: "max" }];
+      const tertiaryMetrics: readonly M.MetricSpec[] = [{ metric: "compile_ms", direction: "min" }];
+
+      // Attempt 1 violates guard (memory_mb = 2048 > 1024) -> regress, not promoted
+      const r1 = await engine.runHillClimbAttempt({
+        runId: "run-g",
+        laneId: "lane-1",
+        attemptId: "att-guard-fail",
+        repoId: repo.repoId,
+        machineId: "m-1",
+        deviceIds: ["cpu-0"],
+        snapshotDir: snapDir,
+        blocks: 4,
+        direction: "min",
+        guards,
+        secondaryMetrics,
+        tertiaryMetrics,
+        instructions: "Optimize matmul",
+        prompt: "Try faster kernel",
+      });
+      assert.equal(workerSawKbBrief, true);
+      assert.equal(workerSawKbTool, true);
+      assert.equal(r1.promoted, false);
+      assert.equal(r1.verdict?.outcome, "regress");
+      assert.equal(r1.verdict?.metrics?.extra?.guardsOk, 0);
+      assert.equal(r1.verdict?.metrics?.extra?.gflops, 44.5);
+      assert.ok(r1.verdict?.summary?.includes("Max Memory"));
+
+      // Attempt 2 satisfies guard (memory_mb = 768 <= 1024) -> improve & promoted
+      candidateMemoryMb = 768;
+      const r2 = await engine.runHillClimbAttempt({
+        runId: "run-g",
+        laneId: "lane-1",
+        attemptId: "att-guard-pass",
+        repoId: repo.repoId,
+        machineId: "m-1",
+        deviceIds: ["cpu-0"],
+        snapshotDir: snapDir,
+        blocks: 4,
+        direction: "min",
+        guards,
+        secondaryMetrics,
+        tertiaryMetrics,
+        instructions: "Optimize matmul",
+        prompt: "Try memory-safe faster kernel",
+      });
+      assert.equal(r2.promoted, true);
+      assert.equal(r2.verdict?.outcome, "improve");
+      assert.equal(r2.verdict?.metrics?.extra?.guardsOk, 1);
+      assert.equal(r2.verdict?.metrics?.extra?.gflops, 44.5);
+      assert.equal(r2.verdict?.metrics?.extra?.compile_ms, 110);
+      assert.deepEqual(verdictsRecorded, [
+        { attemptId: "att-guard-fail", promoted: false, outcome: "regress" },
+        { attemptId: "att-guard-pass", promoted: true, outcome: "improve" },
+      ]);
+    } finally {
+      await sql.end();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("bootstrap: BootstrapLogBuffer coalescing + runTeacherBootstrap happy path, retry & failure path", async () => {
+    // 1. Log buffer coalescing and clearing
+    const buf = new BootstrapLogBuffer(50);
+    buf.append("r-buf", { data: { type: "bootstrap.stage", stage: "mirroring" } });
+    buf.append("r-buf", {
+      subject: "t.run.r-buf.live.harness",
+      data: { type: "reasoning_delta", delta: "Think " },
+    });
+    buf.append("r-buf", {
+      subject: "t.run.r-buf.live.harness",
+      data: { type: "reasoning_delta", delta: "more." },
+    });
+    buf.append("r-buf", {
+      subject: "t.run.r-buf.live.harness",
+      data: { type: "tool_start", name: "list_files" },
+    });
+    buf.append("r-buf", {
+      subject: "t.run.r-buf.live.harness",
+      data: { type: "text_delta", delta: "Hello " },
+    });
+    buf.append("r-buf", {
+      subject: "t.run.r-buf.live.harness",
+      data: { type: "text_delta", delta: "world" },
+    });
+    const snap = buf.getLog("r-buf");
+    assert.equal(snap.runId, "r-buf");
+    assert.equal(snap.entries.length, 4);
+    assert.deepEqual(snap.entries[1]?.data, { type: "reasoning_delta", delta: "Think more." });
+    assert.deepEqual(snap.entries[3]?.data, { type: "text_delta", delta: "Hello world" });
+    buf.clear("r-buf");
+    assert.equal(buf.getLog("r-buf").entries.length, 0);
+
+    // 2. End-to-end Teacher bootstrap on real bare git repo
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-boot-test-"));
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const srcReposDir = path.join(root, "src-repos");
+      const mirrorsDir = path.join(root, "mirrors");
+      const worktreesDir = path.join(root, "worktrees");
+      const scratchRoot = path.join(root, "scratch");
+      const sampleRepo = await createMatmulSampleBareRepo(srcReposDir);
+      const worktrees = createWorktreeManager({ mirrorsDir, worktreesDir });
+      const wall = createWallToolsPlugin();
+
+      const objectiveYaml = `name: matmul-auto
+mode: hill_climb
+repo: ${sampleRepo.bareRepoPath}
+device: cpu
+objective: Minimize matrix multiplication latency in src/matmul.mjs while keeping peak RSS under 512 MB
+resources:
+  machines:
+    - { machine_id: mach-1, cpu_cores: 4, memory_mb: 4096 }
+models:
+  default: { provider_kind: openai, model_id: gpt-4o }
+  advisors:
+    teachers:
+      - { provider_kind: anthropic, model_id: teacher-boot-1 }
+`;
+      const origParsed = parseCampaignYaml(objectiveYaml, { strict: true });
+      assert.equal(origParsed.valid, true);
+      assert.ok(origParsed.manifest);
+      const origManifest = origParsed.manifest;
+      assert.equal(needsTeacherBootstrap(origManifest), true);
+
+      const runId = "run-boot-1";
+      await record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: "cmp-boot",
+        mode: "hill_climb",
+        initialStatus: "bootstrapping",
+        bootstrap: {
+          status: "running",
+          objective: origManifest.objective,
+          repoUrl: sampleRepo.bareRepoPath,
+          attempt: 1,
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+        config: manifestToRunConfig(origManifest),
+      });
+
+      const liveEvents: Array<{ channel?: string; data: Record<string, unknown> }> = [];
+      const logBuffer = new BootstrapLogBuffer();
+      const promptsSeen: string[] = [];
+      let shouldSkipProposal = false;
+
+      const harness = makeScriptedHarness(async function* (spec, prompt) {
+        promptsSeen.push(prompt);
+        // Must resolve Teacher 1 model!
+        assert.equal(spec.model.id, "teacher-boot-1");
+        // Must expose read-only tools ONLY (no write_file/edit_file/bash)
+        const names = spec.tools.map((t) => t.name).sort();
+        assert.deepEqual(names, ["list_files", "propose_campaign_config", "read_file"]);
+
+        yield { type: "reasoning_delta", delta: "Inspecting " };
+        yield { type: "reasoning_delta", delta: "repository structure..." };
+
+        const ls = spec.tools.find((t) => t.name === "list_files");
+        const rd = spec.tools.find((t) => t.name === "read_file");
+        const prop = spec.tools.find((t) => t.name === "propose_campaign_config");
+        assert.ok(ls && rd && prop);
+
+        yield { type: "tool_start", callId: "tc-1", name: "list_files" };
+        const files = (await ls.execute(
+          {},
+          { signal: new AbortController().signal, callId: "tc-1" },
+        )) as string[];
+        assert.ok(files.includes("src/matmul.mjs"));
+        yield { type: "tool_end", callId: "tc-1", name: "list_files", isError: false };
+
+        yield { type: "tool_start", callId: "tc-2", name: "read_file" };
+        const src = (await rd.execute(
+          { path: "src/matmul.mjs" },
+          { signal: new AbortController().signal, callId: "tc-2" },
+        )) as string;
+        assert.ok(src.includes("matmul"));
+        yield { type: "tool_end", callId: "tc-2", name: "read_file", isError: false };
+
+        if (!shouldSkipProposal) {
+          yield { type: "tool_start", callId: "tc-3", name: "propose_campaign_config" };
+          await prop.execute(
+            {
+              run: "node bench.mjs --size 64",
+              check: "node check.mjs",
+              score: { metric: "time_ms", direction: "min", min_effect: 0.03 },
+              secondary_metrics: [{ metric: "gflops", direction: "max", unit: "GFLOP/s" }],
+              tertiary_metrics: [{ metric: "alloc_kb", direction: "min", unit: "KB" }],
+              guards: [{ metric: "rss_mb", op: "<=", value: 512, label: "Peak RSS" }],
+              editable_paths: ["src/matmul.mjs"],
+              summary: "Optimize src/matmul.mjs for time_ms with RSS <= 512 MB guard.",
+              rationale: "src/matmul.mjs contains the naive triple loop matmul kernel.",
+            },
+            { signal: new AbortController().signal, callId: "tc-3" },
+          );
+          yield {
+            type: "tool_end",
+            callId: "tc-3",
+            name: "propose_campaign_config",
+            isError: false,
+          };
+        }
+
+        yield { type: "text_delta", delta: "Proposal " };
+        yield { type: "text_delta", delta: "submitted." };
+        yield usageEvent("teacher-boot-1", 320, 110);
+        yield { type: "turn_end", stopReason: "end_turn" };
+      });
+
+      const bootDeps = {
+        record,
+        harness,
+        wall,
+        worktrees,
+        scratchRoot,
+        logBuffer,
+        getCampaignYaml: async () => ({ yaml: objectiveYaml, repoUrl: sampleRepo.bareRepoPath }),
+        resolveModel: async (req: ModelResolveRequest) => {
+          const modelId = req.specOverride?.modelId ?? "default";
+          return {
+            config: makeModelConfig(modelId, req.specOverride?.providerKind ?? "anthropic"),
+            provenance: {
+              providerId: req.specOverride?.providerKind ?? "anthropic",
+              providerKind: req.specOverride?.providerKind ?? "anthropic",
+              modelId,
+              harness: harness.id,
+            },
+          };
+        },
+        publishLive: (_rid: string, data: Readonly<Record<string, unknown>>, channel?: string) => {
+          liveEvents.push({ channel, data: { ...data } });
+        },
+      };
+
+      // Happy path
+      const res = await runTeacherBootstrap(bootDeps, runId);
+      assert.equal(res.ok, true);
+      if (!res.ok) throw new Error("expected ok");
+      assert.equal(res.model.modelId, "teacher-boot-1");
+      assert.equal(res.proposal.run, "node bench.mjs --size 64");
+      assert.equal(res.proposal.check, "node check.mjs");
+      assert.equal(res.proposal.metric, "time_ms");
+      assert.equal(res.proposal.direction, "min");
+      assert.deepEqual(res.proposal.inspectedFiles, ["src/matmul.mjs"]);
+      assert.deepEqual(res.proposal.editablePaths, ["src/matmul.mjs"]);
+      assert.equal(res.proposal.guards?.length, 1);
+
+      // Generated YAML parses strictly and preserves user resources + advisors + objective
+      const parsedOut = parseCampaignYaml(res.proposal.yaml, { strict: true });
+      assert.equal(parsedOut.valid, true, parsedOut.errors.join("; "));
+      assert.equal(parsedOut.manifest?.resources?.machines?.[0]?.machineId, "mach-1");
+      assert.equal(parsedOut.manifest?.models?.advisors?.teachers?.[0]?.modelId, "teacher-boot-1");
+      assert.equal(parsedOut.manifest?.objective, origParsed.manifest?.objective);
+
+      // Run state transitioned to awaiting_confirmation + usage recorded
+      const runAfter = record.getState().runs[runId];
+      assert.equal(runAfter?.status, "awaiting_confirmation");
+      assert.equal(runAfter?.bootstrap?.status, "proposed");
+      assert.equal(runAfter?.usage?.calls, 1);
+      assert.equal(runAfter?.usage?.inputTokens, 320);
+
+      // Live events & coalesced BootstrapLogBuffer
+      assert.ok(
+        liveEvents.some((e) => e.data.type === "bootstrap.stage" && e.data.stage === "mirroring"),
+      );
+      assert.ok(
+        liveEvents.some((e) => e.data.type === "bootstrap.stage" && e.data.stage === "inspecting"),
+      );
+      assert.ok(liveEvents.some((e) => e.data.type === "bootstrap.ready"));
+      const buffered = logBuffer.getLog(runId);
+      assert.ok(
+        buffered.entries.some(
+          (e) =>
+            typeof e.data === "object" &&
+            e.data !== null &&
+            (e.data as { type?: string }).type === "reasoning_delta" &&
+            (e.data as { delta?: string }).delta === "Inspecting repository structure...",
+        ),
+      );
+
+      // Worktree directory was cleaned up
+      const remainingWt = await fs.readdir(worktreesDir);
+      assert.deepEqual(remainingWt, []);
+
+      // Failure path via retry (Teacher omits propose_campaign_config)
+      await record.dispatch({
+        type: "run.bootstrap_retry",
+        runId,
+        feedback: "Use size 128 instead of 64",
+        actor: OWNER,
+      });
+      shouldSkipProposal = true;
+      const failRes = await runTeacherBootstrap(bootDeps, runId);
+      assert.equal(failRes.ok, false);
+      assert.ok(promptsSeen[1]?.includes("Use size 128 instead of 64"));
+      assert.equal(record.getState().runs[runId]?.status, "awaiting_confirmation");
+      assert.equal(record.getState().runs[runId]?.bootstrap?.status, "failed");
+      assert.ok(
+        record.getState().runs[runId]?.bootstrap?.error?.includes("propose_campaign_config"),
+      );
+      assert.ok(liveEvents.some((e) => e.data.type === "bootstrap.error"));
+      assert.deepEqual(await fs.readdir(worktreesDir), []);
+    } finally {
+      await sql.end();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
