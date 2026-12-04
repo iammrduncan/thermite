@@ -6,12 +6,14 @@ import type { ThermiteClient } from "@thermite/core/client";
 import {
   GitBranchIcon,
   KeyRoundIcon,
+  PaletteIcon,
   PlusIcon,
   PuzzleIcon,
   ServerIcon,
   ShieldIcon,
 } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
+import { Mark } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import * as MP from "./ModelPicker.tsx";
 import { ProviderPanel } from "./ProviderPanel.tsx";
@@ -23,8 +25,71 @@ const TABS = [
   { id: "git", label: "Git & Sync", icon: GitBranchIcon },
   { id: "tokens", label: "Policy & Grants", icon: ShieldIcon },
   { id: "plugins", label: "Plugins", icon: PuzzleIcon },
+  { id: "appearance", label: "Appearance", icon: PaletteIcon },
   { id: "system", label: "System", icon: ServerIcon },
 ] as const;
+
+type ColorMode = "system" | "light" | "dark";
+const COLOR_MODE_OPTIONS = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+] as const;
+
+type SwatchSpec = { hex: string; label: string };
+
+const DEFAULT_LIGHT_SWATCHES: readonly SwatchSpec[] = [
+  { hex: "#ffffff", label: "Background" },
+  { hex: "#f6f6f6", label: "Card" },
+  { hex: "#f2f2f2", label: "Header" },
+  { hex: "#b83c0a", label: "Accent" },
+];
+
+const DEFAULT_DARK_SWATCHES: readonly SwatchSpec[] = [
+  { hex: "#0a0a0a", label: "Background" },
+  { hex: "#171717", label: "Card" },
+  { hex: "#202020", label: "Header" },
+  { hex: "#f0712a", label: "Accent" },
+];
+
+function readActiveThemePlugin(settings: Record<string, unknown>): string | null {
+  const theme = settings.theme;
+  if (!theme || typeof theme !== "object") return null;
+  const plugin = (theme as { plugin?: unknown }).plugin;
+  return typeof plugin === "string" && plugin ? plugin : null;
+}
+
+function formatThemeModes(modes?: readonly ("light" | "dark")[]): string {
+  if (!modes || modes.length === 0 || (modes.includes("light") && modes.includes("dark"))) {
+    return "Light & Dark";
+  }
+  return modes[0] === "dark" ? "Dark only" : "Light only";
+}
+
+function swatchesFromThemeMeta(swatches?: Api.ThemeMeta["swatches"]): SwatchSpec[] {
+  if (!swatches) return [];
+  const items: SwatchSpec[] = [{ hex: swatches.bg, label: "Background" }];
+  if (swatches.card) items.push({ hex: swatches.card, label: "Card" });
+  items.push({ hex: swatches.fg, label: "Foreground" });
+  items.push({ hex: swatches.accent, label: "Accent" });
+  return items;
+}
+
+function ThemeSwatches({ swatches }: { swatches: readonly SwatchSpec[] }) {
+  if (!swatches.length) return null;
+  return (
+    <div className="flex items-center gap-1.5" aria-hidden="true">
+      {swatches.map((s) => (
+        <span
+          key={`${s.label}-${s.hex}`}
+          title={`${s.label}: ${s.hex}`}
+          className="size-4 rounded-sm border border-foreground/15"
+          style={{ backgroundColor: s.hex }}
+        />
+      ))}
+    </div>
+  );
+}
 
 type GitMode = "push" | "pr" | "tag" | "none";
 type TokKind = "operator_token" | "delegated_agent" | "ci_token";
@@ -422,13 +487,13 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
     >
       {/* Role capability matrix matching mockup Screen 6b */}
       <div className="overflow-hidden rounded-md border bg-card">
-        <div className="border-b bg-sidebar px-3 py-1.5 text-[11.5px] text-quiet sm:hidden">
+        <div className="border-b bg-surface-header px-3 py-1.5 text-[11.5px] text-quiet sm:hidden">
           Swipe horizontally to compare all roles →
         </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[520px] border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b bg-sidebar/50 text-[11.5px] font-semibold text-quiet">
+              <tr className="border-b bg-surface-header text-[11.5px] font-semibold text-quiet">
                 <th scope="col" className="px-3 py-2 font-semibold">
                   Role / Profile
                 </th>
@@ -454,7 +519,7 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
                 <td className="px-3 py-2 text-good">Full</td>
                 <td className="px-3 py-2 text-soft">External to worker</td>
               </tr>
-              <tr className="bg-sidebar shadow-[inset_2px_0_0_var(--brand-accent)]">
+              <tr className="bg-surface-header shadow-[inset_2px_0_0_var(--brand-accent)]">
                 <td className="px-3 py-2 font-mono font-semibold text-brand-accent">
                   autonomous_delegate
                 </td>
@@ -483,7 +548,7 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
                 <td className="px-3 py-2 text-quiet">None</td>
                 <td className="px-3 py-2 text-soft">External to worker</td>
               </tr>
-              <tr className="bg-sidebar/70">
+              <tr className="bg-surface-header/70">
                 <td className="px-3 py-2 font-mono font-semibold">run_worker / advisor</td>
                 <td className="px-3 py-2 text-wrong">Structurally blocked</td>
                 <td className="px-3 py-2 text-wrong">Structurally blocked</td>
@@ -497,7 +562,7 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
 
       {/* Active PolicyGrant tokens card */}
       <div className="overflow-hidden rounded-md border bg-card">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-sidebar/50 px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2.5">
           <div className="min-w-0">
             <strong className="block text-[13px] font-semibold text-foreground">
               Active API / MCP PolicyGrant tokens
@@ -640,9 +705,22 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
   const [installingSource, setInstallingSource] = useState("");
   const [togglingName, setTogglingName] = useState("");
   const [uninstallingName, setUninstallingName] = useState("");
+  const [applyingThemeName, setApplyingThemeName] = useState("");
   const uiTabs = Bridge.usePluginTabs();
-  const view = useAsync(async () => client.call("plugins.list", {}));
+  const view = useAsync(async () => {
+    const [listRes, settingsRes] = await Promise.all([
+      client.call("plugins.list", {}),
+      client
+        .call("settings.get", { section: "theme" })
+        .catch(() => ({ settings: {} as Record<string, unknown> })),
+    ]);
+    return {
+      ...listRes,
+      activeTheme: readActiveThemePlugin(settingsRes.settings),
+    };
+  });
   const plugins = view.data?.plugins ?? [];
+  const activeTheme = view.data?.activeTheme ?? null;
   const installedNames = new Set(plugins.map((p) => p.name));
   const available = (view.data?.available ?? []).filter(
     (a) => !a.installed && !installedNames.has(a.name),
@@ -678,17 +756,45 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
     installFromSource(f.values.source, true);
   };
 
+  const onApplyTheme = (p: Api.PluginSummary) => () => {
+    setErr("");
+    setNote("");
+    setInstallErr("");
+    setApplyingThemeName(p.name);
+    void client
+      .call("settings.update", { patch: { theme: { plugin: p.name } } })
+      .then(
+        async () => {
+          window.dispatchEvent(
+            new CustomEvent("thermite:theme-changed", {
+              detail: { plugin: p.name, cssEntry: p.cssEntry ?? null },
+            }),
+          );
+          await view.refresh();
+          setNote(`Applied ${p.theme?.label ?? p.name} theme.`);
+        },
+        (e) => setErr(Api.errMsg(e)),
+      )
+      .finally(() => setApplyingThemeName(""));
+  };
+
   const onToggleEnabled = (p: Api.PluginSummary) => () => {
     setErr("");
     setNote("");
     setInstallErr("");
     setTogglingName(p.name);
     const nextEnabled = !p.enabled;
+    const wasActiveTheme = activeTheme === p.name;
     void Api.setPluginEnabled(p.name, nextEnabled)
       .then(
         async () => {
           if (!nextEnabled) Bridge.unregisterPlugin(p.name);
           window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+          if (!nextEnabled && wasActiveTheme) {
+            window.dispatchEvent(
+              new CustomEvent("thermite:theme-changed", { detail: { plugin: null } }),
+            );
+          }
           await view.reload();
           setNote(`${p.name} ${nextEnabled ? "enabled" : "disabled"}.`);
         },
@@ -702,12 +808,18 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
     setNote("");
     setInstallErr("");
     setUninstallingName(pluginName);
+    const wasActiveTheme = activeTheme === pluginName;
     void client
       .call("plugins.uninstall", { pluginName })
       .then(
         async () => {
           Bridge.unregisterPlugin(pluginName);
           window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+          if (wasActiveTheme) {
+            window.dispatchEvent(
+              new CustomEvent("thermite:theme-changed", { detail: { plugin: null } }),
+            );
+          }
           await view.reload();
           setNote(`Uninstalled ${pluginName}.`);
         },
@@ -750,7 +862,10 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
             {plugins.map((p) => {
               const isToggling = togglingName === p.name;
               const isRemoving = uninstallingName === p.name;
-              const rowBusy = isToggling || isRemoving;
+              const isApplying = applyingThemeName === p.name;
+              const rowBusy = isToggling || isRemoving || isApplying;
+              const isTheme = Boolean(p.theme || p.cssEntry);
+              const isActiveTheme = isTheme && p.enabled && activeTheme === p.name;
               return (
                 <div
                   key={p.name}
@@ -767,6 +882,19 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                         <M.Status tone={p.enabled ? "good" : "none"}>
                           {p.enabled ? "Enabled" : "Disabled"}
                         </M.Status>
+                        {isTheme && (
+                          <P.Badge variant="outline" className="text-[11px] text-soft">
+                            Theme
+                          </P.Badge>
+                        )}
+                        {isActiveTheme && (
+                          <P.Badge
+                            variant="outline"
+                            className="border-brand-accent/40 text-[11px] text-brand-accent"
+                          >
+                            Active
+                          </P.Badge>
+                        )}
                         {p.seededByDefault && (
                           <P.Badge variant="outline" className="text-[11px] text-quiet">
                             Default
@@ -777,6 +905,17 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {isTheme && p.enabled && !isActiveTheme && (
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={rowBusy}
+                        onClick={onApplyTheme(p)}
+                      >
+                        {isApplying ? "Applying..." : "Apply"}
+                      </P.Button>
+                    )}
                     <P.Button
                       type="button"
                       size="xs"
@@ -825,6 +964,7 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
             {available.map((a) => {
               const source = a.source || a.name;
               const isInstalling = installingSource === source;
+              const isTheme = Boolean(a.theme || a.cssEntry);
               return (
                 <div
                   key={a.name}
@@ -838,6 +978,11 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                           {a.name}
                         </strong>
                         <span className="font-mono text-xs text-quiet">v{a.version}</span>
+                        {isTheme && (
+                          <P.Badge variant="outline" className="text-[11px] text-soft">
+                            Theme
+                          </P.Badge>
+                        )}
                         {a.seededByDefault && (
                           <P.Badge variant="outline" className="text-[11px] text-quiet">
                             Default
@@ -890,6 +1035,310 @@ function PluginsTab({ client, setErr, setNote }: { client: ThermiteClient } & Fe
                 </M.Act>
               </div>
             ))}
+          </div>
+        )}
+      </M.Group>
+    </>
+  );
+}
+
+function AppearanceTab({
+  client,
+  colorMode,
+  onColorModeChange,
+  onOpenPlugins,
+  setErr,
+  setNote,
+}: {
+  client: ThermiteClient;
+  colorMode: ColorMode;
+  onColorModeChange: (mode: ColorMode) => void;
+  onOpenPlugins: () => void;
+} & Feedback) {
+  const [applyingSlug, setApplyingSlug] = useState<string | null>(null);
+  const [installingSlug, setInstallingSlug] = useState<string | null>(null);
+
+  const view = useAsync(async () => {
+    const [settingsRes, pluginsRes] = await Promise.all([
+      client
+        .call("settings.get", { section: "theme" })
+        .catch(() => ({ settings: {} as Record<string, unknown> })),
+      client.call("plugins.list", {}),
+    ]);
+    return {
+      activePlugin: readActiveThemePlugin(settingsRes.settings),
+      plugins: pluginsRes.plugins,
+      available: pluginsRes.available ?? [],
+    };
+  });
+
+  useEffect(() => {
+    const onRefresh = () => void view.refresh();
+    window.addEventListener("thermite:plugins-changed", onRefresh);
+    window.addEventListener("thermite:theme-changed", onRefresh);
+    return () => {
+      window.removeEventListener("thermite:plugins-changed", onRefresh);
+      window.removeEventListener("thermite:theme-changed", onRefresh);
+    };
+  }, [view.refresh]);
+
+  const plugins = view.data?.plugins ?? [];
+  const installedNames = new Set(plugins.map((p) => p.name));
+  const enabledThemePlugins = plugins.filter((p) => p.enabled && Boolean(p.theme || p.cssEntry));
+  const availableThemes = (view.data?.available ?? []).filter(
+    (a) => !a.installed && !installedNames.has(a.name) && Boolean(a.theme),
+  );
+  const rawActive = view.data?.activePlugin ?? null;
+  const activePlugin = enabledThemePlugins.some((p) => p.name === rawActive) ? rawActive : null;
+
+  const prefersDark =
+    typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const isDarkPreview = colorMode === "dark" || (colorMode === "system" && prefersDark);
+  const defaultSwatches = isDarkPreview ? DEFAULT_DARK_SWATCHES : DEFAULT_LIGHT_SWATCHES;
+  const busy = applyingSlug !== null || installingSlug !== null;
+
+  const applyTheme = (plugin: string | null, cssEntry?: string, label?: string) => {
+    setErr("");
+    setNote("");
+    setApplyingSlug(plugin ?? "__default__");
+    void client
+      .call("settings.update", { patch: { theme: { plugin } } })
+      .then(
+        async () => {
+          window.dispatchEvent(
+            new CustomEvent("thermite:theme-changed", {
+              detail: { plugin, cssEntry: cssEntry ?? null },
+            }),
+          );
+          await view.refresh();
+          setNote(plugin ? `Applied ${label ?? plugin} theme.` : "Switched to Thermite (Default).");
+        },
+        (e) => setErr(Api.errMsg(e)),
+      )
+      .finally(() => setApplyingSlug(null));
+  };
+
+  const installAndApplyTheme = (item: Api.PluginCatalogItem) => {
+    setErr("");
+    setNote("");
+    setInstallingSlug(item.name);
+    const source = item.source || item.name;
+    void (async () => {
+      try {
+        await client.call("plugins.install", { source });
+        try {
+          await client.call("settings.update", { patch: { theme: { plugin: item.name } } });
+        } catch (err) {
+          window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+          await view.reload();
+          setErr(Api.errMsg(err));
+          return;
+        }
+        await view.reload();
+        window.dispatchEvent(new CustomEvent("thermite:plugins-changed"));
+        window.dispatchEvent(
+          new CustomEvent("thermite:theme-changed", { detail: { plugin: item.name } }),
+        );
+        setNote(`Installed and applied ${item.theme?.label ?? item.name} theme.`);
+      } catch (err) {
+        setErr(Api.errMsg(err));
+      } finally {
+        setInstallingSlug(null);
+      }
+    })();
+  };
+
+  return (
+    <>
+      <M.Group
+        title="Color mode"
+        about="Choose whether Thermite follows your system setting or stays in Light or Dark mode on this browser."
+      >
+        <div className="flex flex-col gap-2">
+          <M.Segmented
+            label="Color mode"
+            options={COLOR_MODE_OPTIONS}
+            chosen={colorMode}
+            onChoose={onColorModeChange}
+          />
+          <p className="text-xs text-quiet">
+            Stored per browser and shared across the main app and Docs &amp; API.
+          </p>
+        </div>
+      </M.Group>
+      <P.Separator />
+      <M.Group
+        title="Theme"
+        about="Workspace theme applied across all browsers and Docs & API. Theme plugins are pure CSS tokens with zero JavaScript."
+      >
+        {view.loading ? (
+          <M.Loading what="Loading themes" />
+        ) : view.error ? (
+          <M.Failure said={view.error} again={() => void view.reload()} />
+        ) : (
+          <div className="flex flex-col gap-5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <button
+                type="button"
+                aria-pressed={activePlugin === null}
+                disabled={busy}
+                onClick={() => applyTheme(null)}
+                className={
+                  activePlugin === null
+                    ? "flex flex-col gap-3 rounded-md border border-brand-accent bg-card p-3.5 text-left ring-1 ring-brand-accent/40 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                    : "flex flex-col gap-3 rounded-md border bg-card p-3.5 text-left outline-none transition-colors hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                }
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Mark className="size-7 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="truncate text-[13.5px] font-semibold text-foreground">
+                        Thermite (Default)
+                      </div>
+                      <div className="text-[11px] text-quiet">Light &amp; Dark</div>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                    <P.Badge variant="outline" className="text-[11px] text-quiet">
+                      Built-in
+                    </P.Badge>
+                    {activePlugin === null && (
+                      <P.Badge
+                        variant="outline"
+                        className="border-brand-accent/40 text-[11px] text-brand-accent"
+                      >
+                        Active
+                      </P.Badge>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <ThemeSwatches swatches={defaultSwatches} />
+                  {applyingSlug === "__default__" && (
+                    <span className="text-xs text-quiet">Applying...</span>
+                  )}
+                </div>
+              </button>
+
+              {enabledThemePlugins.map((p) => {
+                const isActive = activePlugin === p.name;
+                const label = p.theme?.label ?? p.name;
+                const swatches = swatchesFromThemeMeta(p.theme?.swatches);
+                return (
+                  <button
+                    key={p.name}
+                    type="button"
+                    aria-pressed={isActive}
+                    disabled={busy}
+                    onClick={() => applyTheme(p.name, p.cssEntry, label)}
+                    className={
+                      isActive
+                        ? "flex flex-col gap-3 rounded-md border border-brand-accent bg-card p-3.5 text-left ring-1 ring-brand-accent/40 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                        : "flex flex-col gap-3 rounded-md border bg-card p-3.5 text-left outline-none transition-colors hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                    }
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <M.PluginIcon iconKey={`com.usethermite/${p.name}`} size={28} />
+                        <div className="min-w-0">
+                          <div className="truncate text-[13.5px] font-semibold text-foreground">
+                            {label}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-quiet">{p.name}</div>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1">
+                        <P.Badge variant="outline" className="text-[11px] text-quiet">
+                          {formatThemeModes(p.theme?.modes)}
+                        </P.Badge>
+                        {isActive && (
+                          <P.Badge
+                            variant="outline"
+                            className="border-brand-accent/40 text-[11px] text-brand-accent"
+                          >
+                            Active
+                          </P.Badge>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <ThemeSwatches swatches={swatches} />
+                      {applyingSlug === p.name && (
+                        <span className="text-xs text-quiet">Applying...</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {availableThemes.length > 0 && (
+              <div className="flex flex-col gap-2.5">
+                <div className="text-xs font-semibold text-soft">Available bundled themes</div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {availableThemes.map((a) => {
+                    const label = a.theme?.label ?? a.name;
+                    const swatches = swatchesFromThemeMeta(a.theme?.swatches);
+                    const isInstalling = installingSlug === a.name;
+                    return (
+                      <div
+                        key={a.name}
+                        className="flex flex-col justify-between gap-3 rounded-md border bg-card p-3.5"
+                      >
+                        <div className="flex flex-col gap-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <M.PluginIcon iconKey={`com.usethermite/${a.name}`} size={28} />
+                              <div className="min-w-0">
+                                <div className="truncate text-[13.5px] font-semibold text-foreground">
+                                  {label}
+                                </div>
+                                <div className="truncate font-mono text-[11px] text-quiet">
+                                  {a.name}
+                                </div>
+                              </div>
+                            </div>
+                            <P.Badge variant="outline" className="shrink-0 text-[11px] text-quiet">
+                              {formatThemeModes(a.theme?.modes)}
+                            </P.Badge>
+                          </div>
+                          {a.description && (
+                            <p className="text-xs leading-relaxed text-soft">{a.description}</p>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <ThemeSwatches swatches={swatches} />
+                          <P.Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() => installAndApplyTheme(a)}
+                          >
+                            {isInstalling ? "Installing..." : "Install & apply"}
+                          </P.Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <p className="text-xs text-quiet">
+              Want to install a custom or third-party theme plugin? Open{" "}
+              <M.TextLink
+                href="#/setup/plugins"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenPlugins();
+                }}
+              >
+                Setup › Plugins
+              </M.TextLink>{" "}
+              to install from a package name or local path.
+            </p>
           </div>
         )}
       </M.Group>
@@ -965,9 +1414,13 @@ function SystemTab({ onRestart, setErr }: { onRestart: () => Promise<void> } & F
 
 export function SetupView({
   client,
+  colorMode,
+  onColorModeChange,
   onRestartOnboarding,
 }: {
   client: ThermiteClient;
+  colorMode: ColorMode;
+  onColorModeChange: (mode: ColorMode) => void;
   onRestartOnboarding: () => Promise<void>;
 }) {
   const extra = Bridge.usePluginSlots("setup.section").filter(
@@ -1003,7 +1456,7 @@ export function SetupView({
       header={
         <M.WorkbenchBar
           title="Setup"
-          meta="Providers, git sync, policy grants, plugins, and control health"
+          meta="Providers, git sync, policy grants, plugins, appearance, and control health"
         />
       }
     >
@@ -1016,6 +1469,15 @@ export function SetupView({
       {tab === "git" && <GitTab client={client} {...fb} />}
       {tab === "tokens" && <TokensTab client={client} {...fb} />}
       {tab === "plugins" && <PluginsTab client={client} {...fb} />}
+      {tab === "appearance" && (
+        <AppearanceTab
+          client={client}
+          colorMode={colorMode}
+          onColorModeChange={onColorModeChange}
+          onOpenPlugins={() => onSelect("plugins")}
+          {...fb}
+        />
+      )}
       {tab === "system" && <SystemTab onRestart={onRestartOnboarding} {...fb} />}
       {activeSlot?.render({
         client,

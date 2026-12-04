@@ -28,7 +28,49 @@ import {
   type TryResponse,
 } from "./types.ts";
 
-const THEME_STORAGE_KEY = "thermite-portal-theme";
+const THEME_STORAGE_KEY = "thermite-theme";
+const LEGACY_PORTAL_THEME_KEY = "thermite-portal-theme";
+const THEME_PLUGIN_CACHE_KEY = "thermite-theme-plugin";
+const THEME_LINK_ID = "thermite-theme-css";
+
+type ActiveThemePlugin = { plugin: string; cssEntry: string };
+
+function isSafePluginCssHref(href: unknown): href is string {
+  return (
+    typeof href === "string" &&
+    href.startsWith("/v1/plugins/") &&
+    !href.includes("//") &&
+    !/(?:^|\/)\.\.(?:\/|$)/.test(href)
+  );
+}
+
+function readThemePluginCache(raw: string | null): ActiveThemePlugin | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { plugin?: unknown; cssEntry?: unknown };
+    if (
+      typeof parsed.plugin === "string" &&
+      parsed.plugin &&
+      isSafePluginCssHref(parsed.cssEntry)
+    ) {
+      return { plugin: parsed.plugin, cssEntry: parsed.cssEntry };
+    }
+  } catch {
+    // Ignore malformed cache payloads.
+  }
+  return null;
+}
+
+function clearPluginThemeDom() {
+  const root = document.documentElement;
+  const existing = document.getElementById(THEME_LINK_ID);
+  if (!existing && !root.hasAttribute("data-theme")) return;
+  root.setAttribute("data-theme-switching", "");
+  existing?.remove();
+  root.removeAttribute("data-theme");
+  void root.offsetHeight;
+  root.removeAttribute("data-theme-switching");
+}
 
 type PortalRoute =
   | { readonly view: "docs"; readonly docSlug: string; readonly anchor?: string }
@@ -80,26 +122,31 @@ function setLocationHash(nextHash: string) {
 function readInitialTheme(): { mode: "system" | "light" | "dark"; isDark: boolean } {
   const prefersDark =
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const saved =
-    typeof window !== "undefined" ? window.localStorage.getItem(THEME_STORAGE_KEY) : null;
+  if (typeof window === "undefined") return { mode: "system", isDark: false };
+  let saved: string | null = null;
+  try {
+    saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (!saved) {
+      const legacy = window.localStorage.getItem(LEGACY_PORTAL_THEME_KEY);
+      if (legacy === "light" || legacy === "dark") {
+        saved = legacy;
+        window.localStorage.setItem(THEME_STORAGE_KEY, legacy);
+        window.localStorage.removeItem(LEGACY_PORTAL_THEME_KEY);
+      }
+    }
+  } catch {
+    // Storage unavailable; fall back to system preference.
+  }
   if (saved === "light") return { mode: "light", isDark: false };
   if (saved === "dark") return { mode: "dark", isDark: true };
   return { mode: "system", isDark: prefersDark };
 }
 
-function applyThemeClasses(mode: "system" | "light" | "dark", isDark: boolean) {
+function applyThemeClasses(isDark: boolean) {
   const root = document.documentElement;
   root.setAttribute("data-theme-switching", "");
-  if (mode === "light") {
-    root.classList.remove("dark");
-    root.classList.add("light");
-  } else if (mode === "dark") {
-    root.classList.remove("light");
-    root.classList.add("dark");
-  } else {
-    root.classList.remove("light");
-    root.classList.toggle("dark", isDark);
-  }
+  root.classList.toggle("dark", isDark);
+  root.classList.toggle("light", !isDark);
   void root.offsetHeight;
   root.removeAttribute("data-theme-switching");
 }
@@ -162,6 +209,62 @@ export function PortalApp() {
   selectedKeyRef.current = selectedKey;
   const docSlugRef = useRef(docSlug);
   docSlugRef.current = docSlug;
+  const themeSwapSeq = useRef(0);
+  const pendingThemeLink = useRef<HTMLLinkElement | null>(null);
+
+  const applyPluginTheme = useCallback((next: ActiveThemePlugin | null) => {
+    const swapSeq = ++themeSwapSeq.current;
+    pendingThemeLink.current?.remove();
+    pendingThemeLink.current = null;
+
+    if (!next || !isSafePluginCssHref(next.cssEntry)) {
+      clearPluginThemeDom();
+      return;
+    }
+
+    const current = document.getElementById(THEME_LINK_ID) as HTMLLinkElement | null;
+    if (current && current.getAttribute("href") === next.cssEntry) {
+      current.dataset.themePlugin = next.plugin;
+      document.documentElement.setAttribute("data-theme", next.plugin);
+      return;
+    }
+
+    const nextLink = document.createElement("link");
+    nextLink.rel = "stylesheet";
+    nextLink.href = next.cssEntry;
+    nextLink.dataset.themePlugin = next.plugin;
+    nextLink.dataset.themePreload = "1";
+    pendingThemeLink.current = nextLink;
+
+    nextLink.onload = () => {
+      if (swapSeq !== themeSwapSeq.current) {
+        nextLink.remove();
+        return;
+      }
+      pendingThemeLink.current = null;
+      const root = document.documentElement;
+      root.setAttribute("data-theme-switching", "");
+      const prev = document.getElementById(THEME_LINK_ID);
+      if (prev && prev !== nextLink) prev.remove();
+      nextLink.id = THEME_LINK_ID;
+      delete nextLink.dataset.themePreload;
+      root.setAttribute("data-theme", next.plugin);
+      void root.offsetHeight;
+      root.removeAttribute("data-theme-switching");
+    };
+
+    nextLink.onerror = () => {
+      if (swapSeq !== themeSwapSeq.current) {
+        nextLink.remove();
+        return;
+      }
+      pendingThemeLink.current = null;
+      nextLink.remove();
+      clearPluginThemeDom();
+    };
+
+    document.head.appendChild(nextLink);
+  }, []);
 
   // Measure sticky top chrome height dynamically so desktop sidebars never clip or overhang.
   useEffect(() => {
@@ -178,9 +281,31 @@ export function PortalApp() {
     return () => observer.disconnect();
   }, []);
 
+  // Sync server-injected theme plugin attribute and keep cross-tab theme updates live.
+  useEffect(() => {
+    const existing = document.getElementById(THEME_LINK_ID) as HTMLLinkElement | null;
+    const plugin = existing?.dataset.themePlugin;
+    if (plugin) {
+      document.documentElement.setAttribute("data-theme", plugin);
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY || event.key === null) {
+        setTheme(readInitialTheme());
+      } else if (event.key === THEME_PLUGIN_CACHE_KEY) {
+        applyPluginTheme(readThemePluginCache(event.newValue));
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      pendingThemeLink.current?.remove();
+      pendingThemeLink.current = null;
+    };
+  }, [applyPluginTheme]);
+
   // Apply light/dark classes and listen for OS theme changes when in system mode.
   useEffect(() => {
-    applyThemeClasses(theme.mode, theme.isDark);
+    applyThemeClasses(theme.isDark);
     if (theme.mode !== "system") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = (event: MediaQueryListEvent) => {
@@ -195,7 +320,12 @@ export function PortalApp() {
   function toggleTheme() {
     const nextDark = !theme.isDark;
     const nextMode = nextDark ? "dark" : "light";
-    window.localStorage.setItem(THEME_STORAGE_KEY, nextMode);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, nextMode);
+      window.localStorage.removeItem(LEGACY_PORTAL_THEME_KEY);
+    } catch {
+      // Storage unavailable; apply in-memory only.
+    }
     setTheme({ mode: nextMode, isDark: nextDark });
   }
 

@@ -10,20 +10,50 @@
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0a0a" />
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <title>Thermite — Docs, API &amp; MCP</title>
+    <script>
+      (() => {
+        let m = null;
+        try {
+          m =
+            localStorage.getItem("thermite-theme") ||
+            localStorage.getItem("thermite-portal-theme");
+        } catch {}
+        const dark =
+          m === "dark" ||
+          (m !== "light" &&
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches);
+        const r = document.documentElement;
+        r.classList.remove("light", "dark");
+        r.classList.add(dark ? "dark" : "light");
+      })();
+    </script>
     <style>
-      :root {
+      :where(:root) {
         color-scheme: light dark;
         --splash-bg: #ffffff;
         --splash-fg: #0a0a0a;
-        --splash-muted: #737373;
+        --splash-muted: #636363;
         --radius: 0.375rem;
       }
       @media (prefers-color-scheme: dark) {
-        :root {
+        :where(:root:not(.light)) {
           --splash-bg: #0a0a0a;
           --splash-fg: #fafafa;
-          --splash-muted: #a3a3a3;
+          --splash-muted: #a8a8a8;
         }
+      }
+      :where(:root.light) {
+        color-scheme: light;
+        --splash-bg: #ffffff;
+        --splash-fg: #0a0a0a;
+        --splash-muted: #636363;
+      }
+      :where(:root.dark) {
+        color-scheme: dark;
+        --splash-bg: #0a0a0a;
+        --splash-fg: #fafafa;
+        --splash-muted: #a8a8a8;
       }
       html,
       body {
@@ -46,7 +76,7 @@
       .thermite-splash-label {
         font-size: 13px;
         font-weight: 500;
-        color: var(--splash-muted);
+        color: var(--muted-foreground, var(--splash-muted));
       }
     </style>
   </head>

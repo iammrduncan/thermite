@@ -1,9 +1,17 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
-import { CameraIcon, LogOutIcon, Trash2Icon } from "lucide-react";
+import { CameraIcon, LogOutIcon, PaletteIcon, Trash2Icon } from "lucide-react";
 import { type ChangeEvent, type FormEvent, useId, useRef, useState } from "react";
 import * as Api from "./api.ts";
 import { useAsync, useForm } from "./ui.tsx";
+
+type ColorMode = "system" | "light" | "dark";
+
+const COLOR_MODE_OPTIONS = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+] as const;
 
 const MAX_AVATAR_FILE_BYTES = 10 * 1024 * 1024;
 const AVATAR_SIZE = 160;
@@ -97,10 +105,14 @@ async function encodeAvatarDataUrl(file: File): Promise<string> {
 
 export function ProfileView({
   auth,
+  colorMode,
+  onColorModeChange,
   onProfileUpdated,
   onSignOut,
 }: {
   auth: Api.AuthStatus;
+  colorMode: ColorMode;
+  onColorModeChange: (mode: ColorMode) => void;
   onProfileUpdated: (profile: Api.OwnerProfile) => void;
   onSignOut: () => void;
 }) {
@@ -281,27 +293,56 @@ export function ProfileView({
   const newPwId = `${idPrefix}-new-password`;
   const confirmPwId = `${idPrefix}-confirm-password`;
 
+  const appearanceSection = (
+    <M.Section title="Appearance">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-card px-4 py-3">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="text-sm font-semibold text-foreground">Color mode</span>
+          <span className="text-xs text-quiet">
+            Applies to this browser across the app and Docs &amp; API.
+          </span>
+        </div>
+        <M.Segmented
+          label="Color mode"
+          small
+          options={COLOR_MODE_OPTIONS}
+          chosen={colorMode}
+          onChoose={onColorModeChange}
+        />
+      </div>
+      <M.Acts>
+        <M.Act href="#/setup/appearance" icon={PaletteIcon}>
+          Manage themes →
+        </M.Act>
+      </M.Acts>
+    </M.Section>
+  );
+
   return (
     <M.Screen
       kind="form"
       title={displayTitle}
       state={<M.Chip tone="none">{isLoopbackWithoutOwner ? "Loopback" : "Account"}</M.Chip>}
-      sentence="Update your profile photo, display name, sign-in username, and password."
+      sentence="Update your profile photo, display name, appearance, sign-in username, and password."
     >
       {view.loading && !profile && <M.Loading what="Loading profile" />}
 
       {!view.loading && isLoopbackWithoutOwner && (
-        <M.Empty
-          action={
-            <M.Act look="main" href="#/home">
-              Back to Home
-            </M.Act>
-          }
-        >
-          Control is running in local loopback mode without an owner account configured yet. Profile
-          photo, display name, username, and password become available once an owner account is
-          created.
-        </M.Empty>
+        <>
+          <M.Empty
+            action={
+              <M.Act look="main" href="#/home">
+                Back to Home
+              </M.Act>
+            }
+          >
+            Control is running in local loopback mode without an owner account configured yet.
+            Profile photo, display name, username, and password become available once an owner
+            account is created.
+          </M.Empty>
+          <P.Separator />
+          {appearanceSection}
+        </>
       )}
 
       {!view.loading && !isLoopbackWithoutOwner && view.error && !profile && (
@@ -430,6 +471,10 @@ export function ProfileView({
               </M.Acts>
             </M.Form>
           </M.Section>
+
+          <P.Separator />
+
+          {appearanceSection}
 
           <P.Separator />
 

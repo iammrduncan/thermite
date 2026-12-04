@@ -45,7 +45,62 @@ import { Mark } from "./brand/index.ts";
 import "./portal/theme.css";
 
 const THEME_KEY = "thermite-theme";
+const LEGACY_PORTAL_THEME_KEY = "thermite-portal-theme";
+const THEME_PLUGIN_CACHE_KEY = "thermite-theme-plugin";
+const THEME_LINK_ID = "thermite-theme-css";
 const SIMPLE = new Set(["onboarding", "compute", "knowledge", "campaigns", "setup", "profile"]);
+
+type ColorMode = "system" | "light" | "dark";
+type ActiveThemePlugin = { plugin: string; cssEntry: string };
+
+function isSafePluginCssHref(href: unknown): href is string {
+  return (
+    typeof href === "string" &&
+    href.startsWith("/v1/plugins/") &&
+    !href.includes("//") &&
+    !/(?:^|\/)\.\.(?:\/|$)/.test(href)
+  );
+}
+
+function writeThemePluginCache(val: ActiveThemePlugin | null) {
+  try {
+    if (val) {
+      window.localStorage.setItem(THEME_PLUGIN_CACHE_KEY, JSON.stringify(val));
+    } else {
+      window.localStorage.removeItem(THEME_PLUGIN_CACHE_KEY);
+    }
+  } catch {
+    // Storage unavailable; skip mirroring cache.
+  }
+}
+
+function readThemePluginCache(raw: string | null): ActiveThemePlugin | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { plugin?: unknown; cssEntry?: unknown };
+    if (
+      typeof parsed.plugin === "string" &&
+      parsed.plugin &&
+      isSafePluginCssHref(parsed.cssEntry)
+    ) {
+      return { plugin: parsed.plugin, cssEntry: parsed.cssEntry };
+    }
+  } catch {
+    // Ignore malformed cache payloads.
+  }
+  return null;
+}
+
+function clearPluginThemeDom() {
+  const root = document.documentElement;
+  const existing = document.getElementById(THEME_LINK_ID);
+  if (!existing && !root.hasAttribute("data-theme")) return;
+  root.setAttribute("data-theme-switching", "");
+  existing?.remove();
+  root.removeAttribute("data-theme");
+  void root.offsetHeight;
+  root.removeAttribute("data-theme-switching");
+}
 
 function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean }) {
   const { setOpenMobile } = P.useSidebar();
@@ -121,13 +176,27 @@ function parseHash(raw: string): Route {
   return { kind: "home" };
 }
 
-function readTheme(): { mode: "system" | "light" | "dark"; isDark: boolean } {
+function readTheme(): { mode: ColorMode; isDark: boolean } {
   const prefersDark =
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const saved = typeof window !== "undefined" ? window.localStorage.getItem(THEME_KEY) : null;
-  return saved === "light" || saved === "dark"
-    ? { mode: saved, isDark: saved === "dark" }
-    : { mode: "system", isDark: prefersDark };
+  if (typeof window === "undefined") return { mode: "system", isDark: false };
+  let saved: string | null = null;
+  try {
+    saved = window.localStorage.getItem(THEME_KEY);
+    if (!saved) {
+      const legacy = window.localStorage.getItem(LEGACY_PORTAL_THEME_KEY);
+      if (legacy === "light" || legacy === "dark") {
+        saved = legacy;
+        window.localStorage.setItem(THEME_KEY, legacy);
+        window.localStorage.removeItem(LEGACY_PORTAL_THEME_KEY);
+      }
+    }
+  } catch {
+    // Storage unavailable; fall back to system preference.
+  }
+  if (saved === "light") return { mode: "light", isDark: false };
+  if (saved === "dark") return { mode: "dark", isDark: true };
+  return { mode: "system", isDark: prefersDark };
 }
 
 class PluginErrorBoundary extends Component<
@@ -198,6 +267,66 @@ export function App() {
   const everLoadedEntries = useRef(new Set<string>());
   const pluginLoadGen = useRef(0);
   const sidebarSyncSeq = useRef(0);
+  const themeSwapSeq = useRef(0);
+  const pendingThemeLink = useRef<HTMLLinkElement | null>(null);
+
+  const applyPluginTheme = useCallback((next: ActiveThemePlugin | null, mirrorCache = true) => {
+    const swapSeq = ++themeSwapSeq.current;
+    pendingThemeLink.current?.remove();
+    pendingThemeLink.current = null;
+
+    if (!next || !isSafePluginCssHref(next.cssEntry)) {
+      clearPluginThemeDom();
+      if (mirrorCache) writeThemePluginCache(null);
+      return;
+    }
+
+    const current = document.getElementById(THEME_LINK_ID) as HTMLLinkElement | null;
+    if (current && current.getAttribute("href") === next.cssEntry) {
+      current.dataset.themePlugin = next.plugin;
+      document.documentElement.setAttribute("data-theme", next.plugin);
+      if (mirrorCache) writeThemePluginCache(next);
+      return;
+    }
+
+    const nextLink = document.createElement("link");
+    nextLink.rel = "stylesheet";
+    nextLink.href = next.cssEntry;
+    nextLink.dataset.themePlugin = next.plugin;
+    nextLink.dataset.themePreload = "1";
+    pendingThemeLink.current = nextLink;
+
+    nextLink.onload = () => {
+      if (swapSeq !== themeSwapSeq.current) {
+        nextLink.remove();
+        return;
+      }
+      pendingThemeLink.current = null;
+      const root = document.documentElement;
+      root.setAttribute("data-theme-switching", "");
+      const prev = document.getElementById(THEME_LINK_ID);
+      if (prev && prev !== nextLink) prev.remove();
+      nextLink.id = THEME_LINK_ID;
+      delete nextLink.dataset.themePreload;
+      root.setAttribute("data-theme", next.plugin);
+      void root.offsetHeight;
+      root.removeAttribute("data-theme-switching");
+      if (mirrorCache) writeThemePluginCache(next);
+    };
+
+    nextLink.onerror = () => {
+      if (swapSeq !== themeSwapSeq.current) {
+        nextLink.remove();
+        return;
+      }
+      pendingThemeLink.current = null;
+      nextLink.remove();
+      clearPluginThemeDom();
+      if (mirrorCache) writeThemePluginCache(null);
+    };
+
+    document.head.appendChild(nextLink);
+  }, []);
 
   const syncSidebar = useCallback(() => {
     const seq = ++sidebarSyncSeq.current;
@@ -301,13 +430,84 @@ export function App() {
   }, [client, auth?.authenticated]);
 
   useEffect(() => {
+    const existing = document.getElementById(THEME_LINK_ID) as HTMLLinkElement | null;
+    const plugin = existing?.dataset.themePlugin;
+    if (plugin) {
+      document.documentElement.setAttribute("data-theme", plugin);
+    }
+    return () => {
+      pendingThemeLink.current?.remove();
+      pendingThemeLink.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    let cancelled = false;
+    let syncSeq = 0;
+
+    const syncPluginTheme = () => {
+      const seq = ++syncSeq;
+      void Promise.all([
+        client.call("settings.get", { section: "theme" }),
+        client.call("plugins.list", {}),
+      ])
+        .then(([settingsRes, pluginsRes]) => {
+          if (cancelled || seq !== syncSeq) return;
+          const themeSetting = (settingsRes.settings.theme ?? {}) as { plugin?: unknown };
+          const activeName =
+            typeof themeSetting.plugin === "string" && themeSetting.plugin
+              ? themeSetting.plugin
+              : null;
+          if (!activeName) {
+            applyPluginTheme(null);
+            return;
+          }
+          const match = pluginsRes.plugins.find(
+            (p) => p.name === activeName && p.enabled && isSafePluginCssHref(p.cssEntry),
+          );
+          if (match?.cssEntry) {
+            applyPluginTheme({ plugin: match.name, cssEntry: match.cssEntry });
+          } else {
+            applyPluginTheme(null);
+          }
+        })
+        .catch(() => {
+          // Keep existing stylesheet intact on transient network failure.
+        });
+    };
+
+    const onThemeChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ plugin?: string | null; cssEntry?: string | null }>)
+        .detail;
+      if (detail && detail.plugin === null) {
+        applyPluginTheme(null);
+        return;
+      }
+      if (detail && typeof detail.plugin === "string" && isSafePluginCssHref(detail.cssEntry)) {
+        applyPluginTheme({ plugin: detail.plugin, cssEntry: detail.cssEntry });
+        return;
+      }
+      syncPluginTheme();
+    };
+
+    const onPluginsChanged = () => syncPluginTheme();
+
+    syncPluginTheme();
+    window.addEventListener("thermite:theme-changed", onThemeChanged);
+    window.addEventListener("thermite:plugins-changed", onPluginsChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("thermite:theme-changed", onThemeChanged);
+      window.removeEventListener("thermite:plugins-changed", onPluginsChanged);
+    };
+  }, [client, auth?.authenticated, applyPluginTheme]);
+
+  useEffect(() => {
     const root = document.documentElement;
     root.setAttribute("data-theme-switching", "");
-    root.classList.toggle("light", theme.mode === "light");
-    root.classList.toggle(
-      "dark",
-      theme.mode === "dark" || (theme.mode === "system" && theme.isDark),
-    );
+    root.classList.toggle("dark", theme.isDark);
+    root.classList.toggle("light", !theme.isDark);
     void root.offsetHeight;
     root.removeAttribute("data-theme-switching");
     if (theme.mode !== "system") return;
@@ -317,6 +517,36 @@ export function App() {
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, [theme.mode, theme.isDark]);
+
+  useEffect(() => {
+    const onModeEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mode?: ColorMode }>).detail;
+      if (detail?.mode === "system" || detail?.mode === "light" || detail?.mode === "dark") {
+        const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        const nextDark = detail.mode === "dark" || (detail.mode === "system" && prefersDark);
+        try {
+          window.localStorage.setItem(THEME_KEY, detail.mode);
+          window.localStorage.removeItem(LEGACY_PORTAL_THEME_KEY);
+        } catch {
+          // ignore storage errors
+        }
+        setTheme({ mode: detail.mode, isDark: nextDark });
+      }
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === THEME_KEY || ev.key === null) {
+        setTheme(readTheme());
+      } else if (ev.key === THEME_PLUGIN_CACHE_KEY) {
+        applyPluginTheme(readThemePluginCache(ev.newValue), false);
+      }
+    };
+    window.addEventListener("thermite:theme-mode-changed", onModeEvent);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("thermite:theme-mode-changed", onModeEvent);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [applyPluginTheme]);
 
   useEffect(() => {
     const sync = () => setRoute(parseHash(window.location.hash));
@@ -370,11 +600,20 @@ export function App() {
 
   useEffect(() => void loadSession(false), [loadSession]);
 
-  const toggleTheme = () => {
-    const nextDark = !theme.isDark;
-    const nextMode = nextDark ? "dark" : "light";
-    window.localStorage.setItem(THEME_KEY, nextMode);
+  const setColorMode = useCallback((nextMode: ColorMode) => {
+    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const nextDark = nextMode === "dark" || (nextMode === "system" && prefersDark);
+    try {
+      window.localStorage.setItem(THEME_KEY, nextMode);
+      window.localStorage.removeItem(LEGACY_PORTAL_THEME_KEY);
+    } catch {
+      // Storage unavailable; apply in-memory only.
+    }
     setTheme({ mode: nextMode, isDark: nextDark });
+  }, []);
+
+  const toggleTheme = () => {
+    setColorMode(theme.isDark ? "light" : "dark");
   };
   const signOut = () =>
     void Api.logoutOwner()
@@ -548,12 +787,20 @@ export function App() {
         <RunView runId={route.runId} client={client} onRunsChanged={syncSidebar} />
       )}
       {route.kind === "profile" && (
-        <ProfileView auth={auth} onProfileUpdated={handleProfileUpdated} onSignOut={signOut} />
+        <ProfileView
+          auth={auth}
+          colorMode={theme.mode}
+          onColorModeChange={setColorMode}
+          onProfileUpdated={handleProfileUpdated}
+          onSignOut={signOut}
+        />
       )}
       {route.kind === "setup" && (
         <SetupView
           key={route.section ?? "setup"}
           client={client}
+          colorMode={theme.mode}
+          onColorModeChange={setColorMode}
           onRestartOnboarding={restartOnboarding}
         />
       )}
