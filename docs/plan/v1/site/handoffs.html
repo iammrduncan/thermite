@@ -1340,19 +1340,19 @@
           </div>
         </div>
 
-        <!-- Built: Live Trace: Agent Thread View & Viewport-Locked Steering Composer (Post-MVP Core) -->
-        <div id="agent-thread-package" class="honest-box" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Built Package for Live Trace Agent Thread View and Viewport-Locked Steering Composer">
+        <!-- Completed: Live Trace: Agent Thread View & Viewport-Locked Steering Composer (Post-MVP Core) -->
+        <div id="agent-thread-package" class="honest-box" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Completed Package for Live Trace Agent Thread View and Viewport-Locked Steering Composer">
           <div style="flex:1 1 260px;min-width:0;max-width:100%;">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">
               <strong style="color:var(--ink);font-size:14px;">Live Trace: Agent Thread View &amp; Viewport-Locked Steering Composer (Post-MVP Core)</strong>
-              <span class="chip chip-good">Built · Gate 6 M1/M2 Verified (2026-12-04 — ready for owner checks)</span>
+              <span class="chip chip-good">Completed &amp; Verified · Gate 6 Archived (2026-12-04)</span>
             </div>
             <p style="font-size:13px;margin:0;">
-              <code>REQ-055</code>–<code>REQ-057</code>: Run Workspace <code>Live trace</code> <code>Agent | Events</code> toggle (single-lane CLI Agent view over streaming <code>Markdown</code> &amp; 1-line <code>TraceSteps</code> with durations + chronological coalesced 300-row Events view), zero-gap hydration via persisted <code>DomainEvent</code>s + bounded in-memory <code>RunLiveBuffer</code> (<code>25</code> turns / <code>256 KiB</code>) emitted inline as the first SSE <code>snapshot</code> frame on <code>GET /v1/runs/:runId/live</code>, bottom-docked <code>ThreadViewport</code> / <code>SteeringComposer</code> anchored across both views (wired to live <code>HarnessSession.steer()</code> via <code>RunSteeringRegistry</code> &amp; <code>terminal.input</code> with <code>delivery: "live" | "queued"</code>, opt-in auto-resetting <code>Keep as active rule</code> via <code>runs.directives_mutate</code>, hidden <code>M.KpiStrip</code>, and <code>Diff</code>-only Inspector deduplication + in-place topbar <code>Rules</code> popover on <code>Live trace</code>) — <strong><code>0</code> SQL migrations</strong>; awaiting owner live-run &amp; mobile human checks.
+              <code>REQ-055</code>–<code>REQ-057</code> (<code>Verified</code>): Run Workspace <code>Live trace</code> <code>Agent | Events</code> toggle (single-lane CLI Agent view over streaming <code>Markdown</code> &amp; 1-line <code>TraceSteps</code> with durations + chronological coalesced 300-row Events view), zero-gap hydration via persisted <code>DomainEvent</code>s + bounded in-memory <code>RunLiveBuffer</code> (<code>25</code> turns / <code>256 KiB</code>) emitted inline as the first SSE <code>snapshot</code> frame on <code>GET /v1/runs/:runId/live</code>, bottom-docked <code>ThreadViewport</code> / <code>SteeringComposer</code> anchored across both views (wired to live <code>HarnessSession.steer()</code> via <code>RunSteeringRegistry</code> &amp; <code>terminal.input</code> with <code>delivery: "live" | "queued"</code>, opt-in auto-resetting <code>Keep as active rule</code> via <code>runs.directives_mutate</code>, hidden <code>M.KpiStrip</code>, and <code>Diff</code>-only Inspector deduplication + in-place topbar <code>Rules</code> popover on <code>Live trace</code>) — <strong><code>0</code> SQL migrations</strong>; <code>4,108</code> new prod LOC, <code>2,635</code> new test/check LOC, <code>419/419</code> tests, Playwright <code>1440×900</code> &amp; <code>390×844</code> Light/Dark, and owner human checks signed off.
             </p>
           </div>
           <div class="quick-launch-links" style="max-width:100%;">
-            <a class="btn btn-primary btn-sm" href="../phases/agent-thread.md">Phase Plan &amp; Scorecard</a>
+            <a class="btn btn-primary btn-sm" href="../phases/_completed/agent-thread.md">Phase Plan &amp; Scorecard</a>
             <a class="btn btn-sm" href="../../../reference/api-mcp-cli.md">API / MCP / CLI Ref</a>
             <a class="btn btn-sm" href="../mockups/agent-thread.html">Agent Thread Mockup</a>
           </div>
