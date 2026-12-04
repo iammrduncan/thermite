@@ -9,10 +9,10 @@ Thermite v1 defines one typed action registry in `packages/core/src/api/actions.
 | Metric | Value |
 | --- | --- |
 | Schema / Core version | `1.0.0-alpha.0` |
-| Core actions (`CORE_ACTIONS`) | **55** |
-| MCP tool coverage | **55 / 55 (100%)** |
+| Core actions (`CORE_ACTIONS`) | **57** |
+| MCP tool coverage | **57 / 57 (100%)** |
 | Special non-MCP endpoints | **23** |
-| First-class ergonomic CLI commands | **18** |
+| First-class ergonomic CLI commands | **19** |
 
 ## Policy Profile Coverage Matrix
 
@@ -20,15 +20,15 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 | Profile / Principal | Kind | Allowed Core Actions | Coverage | Summary |
 | --- | --- | --- | --- | --- |
-| `viewer` | Read-only token | **23 / 55** | 42% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
-| `operator` | Day-to-day operator | **42 / 55** | 76% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
-| `autonomous_delegate` | Full campaign delegation | **50 / 55** | 91% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
-| `owner` | Full control (`*`) | **55 / 55** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
-| `run_worker` | Internal agent (blocked) | **0 / 55** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
-| `run_advisor` | Internal agent (blocked) | **0 / 55** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
+| `viewer` | Read-only token | **24 / 57** | 42% | Inspect campaigns, runs, attempts, needs, machines, KB, settings, providers, and plugins. |
+| `operator` | Day-to-day operator | **44 / 57** | 77% | Viewer capabilities plus starting/pausing runs, rejudging attempts, and managing compute. |
+| `autonomous_delegate` | Full campaign delegation | **52 / 57** | 91% | End-to-end campaign operations (including promotions, needs, settings, terminal, and plugins) excluding `tokens:manage` and `plugins:manage`. |
+| `owner` | Full control (`*`) | **57 / 57** | 100% | Unrestricted access including policy grant token lifecycle and plugin install/uninstall. |
+| `run_worker` | Internal agent (blocked) | **0 / 57** | 0% | Structurally denied all Control Door actions regardless of grant; interacts only through sandboxed tools. |
+| `run_advisor` | Internal agent (blocked) | **0 / 57** | 0% | Structurally denied all Control Door actions regardless of grant; emits advisory directives only. |
 
 <details>
-<summary>Per-action PolicyGrant matrix (55 actions across 4 profiles + 2 blocked internal principals)</summary>
+<summary>Per-action PolicyGrant matrix (57 actions across 4 profiles + 2 blocked internal principals)</summary>
 
 | Action | Capability | `viewer` | `operator` | `autonomous_delegate` | `owner` | `run_worker` | `run_advisor` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -44,6 +44,8 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 | `runs.resume` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.close` | `runs:close` | — | — | Yes | Yes | — | — |
 | `runs.update_config` | `runs:write` | — | Yes | Yes | Yes | — | — |
+| `runs.get_campaign` | `runs:read` | Yes | Yes | Yes | Yes | — | — |
+| `runs.update_campaign` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.directives_mutate` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.confirm_bootstrap` | `runs:write` | — | Yes | Yes | Yes | — | — |
 | `runs.retry_bootstrap` | `runs:write` | — | Yes | Yes | Yes | — | — |
@@ -90,7 +92,7 @@ Every Core action checks a single capability through `@thermite/core/policy` (`e
 
 </details>
 
-## Core Actions (55)
+## Core Actions (57)
 
 All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mcp`, filtered per caller `PolicyGrant`), and CLI (`thermite <group> <subcommand>` with `--json` output and `--camelCase` / `--kebab-case` / `--snake_case` flags).
 
@@ -103,7 +105,7 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`campaigns.dry_run`**<br>Dry-run campaign plan. | `POST /v1/campaigns/dry-run` | `campaigns_dry_run` | `thermite campaigns dry-run` | `runs:read`<br>read-only | `yaml` (string, required)<br>`machineIds` (string[], optional)<br>`repoUrl` (string, optional)<br>`gitCredentialId` (string, optional) |
 | **`campaigns.create`**<br>Create a campaign. | `POST /v1/campaigns` | `campaigns_create` | `thermite campaigns create` | `runs:write`<br>mutating | `name` (string, required)<br>`yaml` (string, required)<br>`repoUrl` (string, optional)<br>`gitCredentialId` (string, optional)<br>`readableCollectionIds` (string[], optional) |
 
-### `runs` (11)
+### `runs` (13)
 
 | Action | HTTP | MCP Tool | CLI Command | Capability & Mode | Input Fields |
 | --- | --- | --- | --- | --- | --- |
@@ -114,6 +116,8 @@ All Core actions are exposed simultaneously via REST (`/v1/...`), MCP (`POST /mc
 | **`runs.resume`**<br>Resume a paused run. | `POST /v1/runs/:runId/resume` | `runs_resume` | `thermite runs resume` | `runs:write`<br>idempotent | `runId` (string, required)<br>`reason` (string, optional) |
 | **`runs.close`**<br>Permanently close a run. | `POST /v1/runs/:runId/close` | `runs_close` | `thermite runs close` | `runs:close`<br>idempotent, destructive | `runId` (string, required)<br>`reason` (string, optional) |
 | **`runs.update_config`**<br>Patch run config. | `PATCH /v1/runs/:runId/config` | `runs_update_config` | `thermite runs update-config` | `runs:write`<br>idempotent | `runId` (string, required)<br>`patch` (Record<string, unknown>, required)<br>`applyMode` (`next_attempt` \| `apply_now`, optional) |
+| **`runs.get_campaign`**<br>Inspect run campaign manifest, mutability, and history. | `GET /v1/runs/:runId/campaign` | `runs_get_campaign` | `thermite runs get-campaign` | `runs:read`<br>read-only | `runId` (string, required)<br>`includeHistory` (boolean, optional) |
+| **`runs.update_campaign`**<br>Edit a run campaign manifest in place with tiered mutability. | `PATCH /v1/runs/:runId/campaign` | `runs_update_campaign` | `thermite runs update-campaign` | `runs:write`<br>idempotent | `runId` (string, required)<br>`yaml` (string, optional)<br>`patch` (object, optional)<br>`expectedRevision` (integer, optional)<br>`applyMode` (`next_attempt` \| `apply_now`, optional)<br>`confirmComparabilityBreak` (boolean, optional)<br>`calibrateAA` (boolean, optional)<br>`resume` (boolean, optional)<br>`resolveBlockingNeeds` (boolean, optional)<br>`reason` (string, optional)<br>`dryRun` (boolean, optional) |
 | **`runs.directives_mutate`**<br>Add or dismiss scoped steering directives on a run. | `POST /v1/runs/:runId/directives` | `runs_directives_mutate` | `thermite runs directives-mutate` | `runs:write`<br>mutating | `runId` (string, required)<br>`action` (`add` \| `remove`, required)<br>`kind` (`avoid` \| `focus` \| `constraint`, optional)<br>`instruction` (string, optional)<br>`laneId` (string, optional)<br>`pathPattern` (string, optional)<br>`condition` (string, optional)<br>`directiveId` (string, optional) |
 | **`runs.confirm_bootstrap`**<br>Confirm Teacher bootstrap config and start run. | `POST /v1/runs/:runId/bootstrap/confirm` | `runs_confirm_bootstrap` | `thermite runs confirm-bootstrap` | `runs:write`<br>idempotent | `runId` (string, required)<br>`yaml` (string, optional)<br>`patch` (Record<string, unknown>, optional) |
 | **`runs.retry_bootstrap`**<br>Ask Teacher to revise the bootstrap config. | `POST /v1/runs/:runId/bootstrap/retry` | `runs_retry_bootstrap` | `thermite runs retry-bootstrap` | `runs:write`<br>mutating | `runId` (string, required)<br>`feedback` (string, optional)<br>`models` (object \| null, optional) |
@@ -249,14 +253,15 @@ The Control server exposes 23 non-MCP HTTP/WebSocket endpoints for unauthenticat
 | `GET/POST /git/:repoId.git/*`<br>(`system.git`) | `system` | `job_token` | Read-only Git Smart HTTP fetch gated by short-lived job tokens. | Binary Git Smart HTTP wire transport for runner clones; pushes (git-receive-pack) are disabled. |
 | `WS /nats`<br>(`system.nats`) | `system` | `nats_nkey` | WebSocket fallback tunnel proxying runner NATS/JetStream frames. | Full-duplex binary WebSocket framing for runner bus connectivity, not a Control RPC action. |
 
-## First-Class Ergonomic CLI Commands (18)
+## First-Class Ergonomic CLI Commands (19)
 
-In addition to auto-generating commands for all 55 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
+In addition to auto-generating commands for all 57 Core actions, the `thermite` CLI (`packages/cli`) and host lifecycle wrapper (`deploy/thermite`, installed to `/usr/local/bin/thermite` by `setup.sh`) ship first-class workflows for campaign authoring, runner enrollment, and day-2 host operations. Pass `--json` to CLI commands for machine-readable output.
 
 | Command | Usage | Layer | Purpose |
 | --- | --- | --- | --- |
 | **`thermite init`** | `thermite init [--mode hill_climb\|goal\|research] [--name <name>] [--out <file>] [--force]` | CLI (`packages/cli`) | Scaffold a minimal starter `thermite.yaml` campaign manifest. |
 | **`thermite run`** | `thermite run [file] [--dry-run] [--name <name>] [--repo-url <url>] [--no-live] [--machine-ids <ids>] [--provider <id>] [--model <id>] [--effort <level>]` | CLI (`packages/cli`) | Validate, dry-run, or create and start a campaign run from `thermite.yaml` (with optional per-run provider, model, and effort overrides). |
+| **`thermite edit`** | `thermite edit <runId> [--yaml <file\|->] [--editable-paths <glob,...>] [--apply-mode next_attempt\|apply_now] [--confirm-comparability-break] [--calibrate-aa] [--resume] [--resolve-blocking-needs] [--dry-run] [--reason <text>] [--json]` | CLI (`packages/cli`) | Inspect and edit a run's per-run campaign manifest in place (interactive `$VISUAL`/`$EDITOR` with `--dry-run` diff preview, or non-interactive flags/stdin with `expectedRevision` CAS and paused-run recovery). |
 | **`thermite status`** | `thermite status [--json] [--url <url>] [--token <tok>]` | CLI / Host | Show Control health, active runs, open needs, and enrolled compute machines (host wrapper forwards `--json`/`--url`/`--token` to Node CLI). |
 | **`thermite pull`** | `thermite pull <runId> [--since <commit>] [--out <file.bundle>]` | CLI (`packages/cli`) | Fetch an incremental Git bundle of champion commits from Control's `git-sync` mirror. |
 | **`thermite machine token`** | `thermite machine token --label <label> [--ttl <seconds>]` | CLI (`packages/cli`) | Mint a single-use runner join token and print the copyable `thermite join` command. |

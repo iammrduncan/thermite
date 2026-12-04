@@ -1,9 +1,17 @@
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
+import {
+  type CampaignManifest,
+  isDefaultEditablePaths,
+  normalizeEditablePath,
+  normalizeEditablePaths,
+  parseCampaignYaml,
+  yamlFlowObj,
+  yamlScalar,
+} from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
-import { type CampaignManifest, parseCampaignYaml } from "../campaigns/yaml.ts";
 import type { ControlRecord } from "../record/index.ts";
 import { matchesEditablePaths, type WorktreeManager } from "../walls/index.ts";
 import {
@@ -16,7 +24,6 @@ import {
 type R<T> = Readonly<T>;
 type Obj = Record<string, unknown>;
 
-const SAFE_PLAIN_RE = /^[A-Za-z0-9._/@+-]+$/;
 const GUARD_OPS = new Set<M.GuardOp>(["<", "<=", ">", ">=", "=="]);
 const DIRECTIONS = new Set<M.MetricDirection>(["min", "max"]);
 
@@ -165,79 +172,10 @@ const sanitizeId = (raw: string, fallback = "repo") => {
   return (clean || fallback).slice(0, 64);
 };
 
-function yamlScalar(v: string | number | boolean): string {
-  if (typeof v === "boolean") return v ? "true" : "false";
-  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "0";
-  if (
-    v.length > 0 &&
-    SAFE_PLAIN_RE.test(v) &&
-    v !== "true" &&
-    v !== "false" &&
-    v !== "null" &&
-    v !== "~" &&
-    !/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v)
-  ) {
-    return v;
-  }
-  return JSON.stringify(v);
-}
-
-function yamlFlowObj(obj: R<Record<string, unknown>>): string {
-  const parts: string[] = [];
-  for (const [k, v] of Object.entries(obj)) {
-    if (v === undefined || v === null) continue;
-    if (Array.isArray(v)) {
-      parts.push(`${k}: [${v.map((x) => yamlScalar(x as string | number | boolean)).join(", ")}]`);
-    } else if (isObj(v)) {
-      parts.push(`${k}: ${yamlFlowObj(v)}`);
-    } else {
-      parts.push(`${k}: ${yamlScalar(v as string | number | boolean)}`);
-    }
-  }
-  return `{ ${parts.join(", ")} }`;
-}
+export { isDefaultEditablePaths, normalizeEditablePath, normalizeEditablePaths };
 
 function appendModelSpecBlock(lines: string[], indent: string, key: string, spec: M.ModelSpec) {
   lines.push(`${indent}${key}: ${yamlFlowObj(spec)}`);
-}
-
-const BAD_EDITABLE_SEG = new Set(["", ".", "..", ".git", ".thermite"]);
-
-export function normalizeEditablePath(raw: string): string {
-  const trimmed = raw.trim().replaceAll("\\", "/");
-  if (!trimmed || trimmed.includes("\0")) return "";
-  const collapsed = trimmed.replace(/\/{2,}/g, "/");
-  if (collapsed === "." || /^(?:\.\/)+$/.test(collapsed)) return "**";
-  const strippedLeading = collapsed.replace(/^(?:\.\/)+/, "");
-  if (!strippedLeading || strippedLeading.startsWith("/")) return "";
-  const trailingSlash = strippedLeading.endsWith("/");
-  const withoutTrailing = strippedLeading.replace(/\/+$/, "");
-  if (!withoutTrailing) return "";
-  if (withoutTrailing === "**" || withoutTrailing === ".") return "**";
-  if (withoutTrailing.split("/").some((s) => BAD_EDITABLE_SEG.has(s.toLowerCase()))) {
-    return "";
-  }
-  if (trailingSlash && !withoutTrailing.endsWith("/**")) {
-    return `${withoutTrailing}/**`;
-  }
-  return withoutTrailing;
-}
-
-export function normalizeEditablePaths(paths: readonly string[]): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of paths) {
-    const norm = normalizeEditablePath(raw);
-    if (!norm || seen.has(norm)) continue;
-    seen.add(norm);
-    out.push(norm);
-  }
-  return out;
-}
-
-export function isDefaultEditablePaths(paths: readonly string[]): boolean {
-  if (paths.length === 0) return true;
-  return paths.every((p) => !p.trim() || normalizeEditablePath(p) === "**");
 }
 
 export function renderBootstrappedCampaignYaml(

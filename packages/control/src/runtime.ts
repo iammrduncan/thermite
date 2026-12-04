@@ -18,6 +18,7 @@ import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
   type AttemptModelProvenance,
   type ControlState,
+  DEFAULT_BREAKER_CONFIG,
   deviceMatchesPool,
   type Effect,
   getAllocationForMachine,
@@ -68,6 +69,7 @@ import {
   parseCampaignYaml,
 } from "./campaigns/index.ts";
 import {
+  type AABlock,
   BootstrapLogBuffer,
   classifyModelTurnError,
   createAdvisorRunner,
@@ -76,6 +78,9 @@ import {
   createTrialRecoveryTracker,
   type EngineKbContext,
   type EngineKbRole,
+  evaluateGuards,
+  evaluateThreshold,
+  fetchAndArchiveSeeds,
   formatModelSpecLabel,
   type HarnessModelConfig,
   type JobRunContext,
@@ -89,6 +94,7 @@ import {
   RunLiveBuffer,
   RunSteeringRegistry,
   registerDefaultJudge,
+  runAACalibration,
   runTeacherBootstrap,
   type StatisticalJudgeOptions,
   sleepWithAbort,
@@ -1000,6 +1006,7 @@ export async function bootControlRuntime(
       for (const ac of activeWorkerTurns.get(runId) ?? []) ac.abort("apply_now");
     };
     const pendingRestarts = new Set<string>();
+    const calibrateAARuns = new Map<string, number>();
     const campaignRepos = new Map<string, CachedRepo>();
     const selfTestJobs = new Map<
       string,
@@ -1274,25 +1281,41 @@ export async function bootControlRuntime(
         pendingJobs.set(jobId, { resolve: res, reject: rej, cleanup });
       });
 
-    const resolveRepo = async (c: CampaignRow, m: CampaignManifest): Promise<CachedRepo | null> => {
-      const remoteUrl = c.repo_url?.trim() || m.repo?.trim() || null;
+    const resolveRepo = async (
+      c: CampaignRow | undefined,
+      m: CampaignManifest,
+      pinnedRepoId?: string,
+    ): Promise<CachedRepo | null> => {
+      const remoteUrl = c?.repo_url?.trim() || m.repo?.trim() || null;
+      const cid = c?.campaign_id ?? pinnedRepoId ?? "repo";
       if (remoteUrl) {
-        const repoId = sanitizeId(m.name || c.campaign_id, c.campaign_id);
+        const repoId = pinnedRepoId
+          ? sanitizeId(pinnedRepoId, cid)
+          : sanitizeId(m.name || cid, cid);
         const mirrored = await worktrees.ensureBareMirror(repoId, remoteUrl);
         const entry: CachedRepo = { repoId, bareRepoPath: mirrored.mirrorDir, remoteUrl };
-        campaignRepos.set(c.campaign_id, entry);
+        if (c) campaignRepos.set(c.campaign_id, entry);
         return entry;
       }
+      const ids: string[] = [];
+      const addId = (raw: string) => {
+        const s = sanitizeId(raw, "");
+        if (s && !ids.includes(s)) ids.push(s);
+      };
+      if (pinnedRepoId) {
+        addId(pinnedRepoId);
+        if (pinnedRepoId.startsWith("matmul-cpu")) addId("matmul-cpu");
+      }
       const slug = sanitizeId(m.name, "");
-      const ids = [
-        ...(slug ? [slug] : []),
-        ...(slug.startsWith("matmul-cpu") ? ["matmul-cpu"] : []),
-      ];
+      if (slug) {
+        addId(slug);
+        if (slug.startsWith("matmul-cpu")) addId("matmul-cpu");
+      }
       for (const repoId of ids) {
         const bareRepoPath = join(reposDir, `${repoId}.git`);
         if (await isFile(join(bareRepoPath, "HEAD"))) {
           const entry: CachedRepo = { repoId, bareRepoPath, remoteUrl: null };
-          campaignRepos.set(c.campaign_id, entry);
+          if (c) campaignRepos.set(c.campaign_id, entry);
           return entry;
         }
       }
@@ -1416,9 +1439,13 @@ export async function bootControlRuntime(
             }),
           scratchRoot: scratchDir,
           getCampaignYaml: async (campaignId) => {
+            const runSnap = rec.getState().runs[runId]?.campaignYaml;
             const [row] = await sql<{ yaml: string; repo_url: string | null }>`
               SELECT yaml, repo_url FROM thermite_campaigns WHERE campaign_id = ${campaignId}
             `;
+            if (runSnap !== undefined) {
+              return { yaml: runSnap, repoUrl: row?.repo_url ?? null };
+            }
             return row ? { yaml: String(row.yaml ?? ""), repoUrl: row.repo_url } : null;
           },
           resolveRepoSource: async (campaignId, manifest, repoUrl) => {
@@ -1489,20 +1516,44 @@ export async function bootControlRuntime(
         SELECT campaign_id, name, mode, yaml, repo_url
         FROM thermite_campaigns WHERE campaign_id = ${initialRun.campaignId}
       `;
-      if (!campaign) {
+      if (!campaign && initialRun.campaignYaml === undefined) {
         const summary = `Campaign "${initialRun.campaignId}" not found.`;
         publishLive(runId, { type: "control.blocked", reason: "missing_campaign", summary });
         await blockRun(runId, summary, "campaign", "missing_campaign");
         return;
       }
-      const parsed = parseCampaignYaml(String(campaign.yaml ?? ""));
+      const effectiveInitialYaml =
+        initialRun.campaignYaml !== undefined
+          ? initialRun.campaignYaml
+          : String(campaign?.yaml ?? "");
+      const parsed = parseCampaignYaml(effectiveInitialYaml);
       if (!parsed.valid || !parsed.manifest) {
         const summary = `Invalid thermite.yaml: ${parsed.errors.join("; ")}`;
         publishLive(runId, { type: "control.blocked", reason: "invalid_yaml", summary });
         await blockRun(runId, summary, "yaml", "invalid_yaml");
         return;
       }
-      const manifest = parsed.manifest;
+      const epochManifest = parsed.manifest;
+      let activeRevision = initialRun.campaignRevision ?? 0;
+      let activeManifest = epochManifest;
+      const coordinatorEpoch = initialRun.judgeEpoch ?? 1;
+      const coordinatorDigest = initialRun.judgeContractDigest;
+      const refreshManifest = (curRun: RunState): CampaignManifest | null => {
+        const curRev = curRun.campaignRevision ?? 0;
+        if (curRev !== activeRevision && curRun.campaignYaml !== undefined) {
+          const reparsed = parseCampaignYaml(curRun.campaignYaml);
+          if (!reparsed.valid || !reparsed.manifest) return null;
+          activeRevision = curRev;
+          activeManifest = reparsed.manifest;
+        }
+        return activeManifest;
+      };
+      const laneTopologyKey = (r: RunState): string => {
+        const allocs = getMachineAllocations(r.config.resources);
+        if (allocs.length <= 1) return `1:${allocs[0]?.machineId ?? ""}`;
+        return `${allocs.length}:${allocs.map((a) => a.machineId).join(",")}`;
+      };
+      const initialTopologyKey = laneTopologyKey(initialRun);
 
       const handleModelBlock = async (err: unknown, attemptId?: string): Promise<boolean> => {
         const d =
@@ -1653,7 +1704,7 @@ export async function bootControlRuntime(
         steering: steeringRegistry,
       };
 
-      if (manifest.mode === "research") {
+      if (epochManifest.mode === "research") {
         const engine = createCampaignEngine({
           record: rec,
           pluginHost: pluginHostProxy,
@@ -1665,14 +1716,60 @@ export async function bootControlRuntime(
           scratchRoot: scratchDir,
         });
         publishLive(runId, { type: "control.started", mode: "research" });
-        const topic = manifest.topic ?? manifest.name;
-        const questions = manifest.questions?.length ? manifest.questions : [topic];
+        const pendingResBase = rec.getState().runs[runId]?.epochBaseline;
+        if (
+          pendingResBase &&
+          pendingResBase.status === "pending" &&
+          pendingResBase.judgeEpoch === coordinatorEpoch
+        ) {
+          try {
+            const archivedSeeds = await fetchAndArchiveSeeds(
+              activeManifest.seeds ?? [],
+              opts.fetch ? { fetch: opts.fetch } : undefined,
+            );
+            await rec.dispatch({
+              type: "run.epoch_baseline_recorded",
+              runId,
+              judgeEpoch: coordinatorEpoch,
+              campaignRevision: activeRevision,
+              baseCommitRef: pendingResBase.baseCommitRef || "HEAD",
+              status: "measured",
+              ...(coordinatorDigest ? { judgeDigest: coordinatorDigest } : {}),
+              metrics: {
+                sourcesArchived: archivedSeeds.archived.length,
+                sourcesBlocked: archivedSeeds.blocked.length,
+              },
+              detail: `Re-archived ${archivedSeeds.archived.length} seed(s) (${archivedSeeds.blocked.length} blocked)`,
+            });
+          } catch (err) {
+            const detail = `Research epoch baseline failed: ${errMsg(err)}`;
+            await rec.dispatch({
+              type: "run.epoch_baseline_recorded",
+              runId,
+              judgeEpoch: coordinatorEpoch,
+              campaignRevision: activeRevision,
+              baseCommitRef: pendingResBase.baseCommitRef || "HEAD",
+              status: "failed",
+              ...(coordinatorDigest ? { judgeDigest: coordinatorDigest } : {}),
+              detail,
+            });
+            publishLive(runId, {
+              type: "control.blocked",
+              reason: "epoch_baseline_failed",
+              summary: detail,
+            });
+            await blockRun(runId, detail, "epoch_baseline", "epoch_baseline_failed");
+            return;
+          }
+        }
+        const topic = activeManifest.topic ?? activeManifest.name;
+        const questions = activeManifest.questions?.length ? activeManifest.questions : [topic];
         try {
           const res = await engine.runResearchSession({
             runId,
             topic,
             questions,
-            seeds: manifest.seeds ?? [],
+            seeds: activeManifest.seeds ?? [],
             instructions: `Research "${topic}" using archived sources and record verbatim citations.`,
             prompt: `Investigate: ${questions.join("; ")}`,
             rounds: [
@@ -1709,14 +1806,14 @@ export async function bootControlRuntime(
 
       const machine = selectMachineForDevice(
         rec.getState(),
-        manifest.device,
+        epochManifest.device,
         initialRun.config.resources,
         runId,
       );
       if (!machine) {
         const summary = explainNoMachine(
           rec.getState(),
-          manifest.device,
+          epochManifest.device,
           initialRun.config.resources,
           false,
           runId,
@@ -1724,26 +1821,30 @@ export async function bootControlRuntime(
         publishLive(runId, {
           type: "control.blocked",
           reason: "no_machine",
-          device: manifest.device,
+          device: epochManifest.device,
           summary,
         });
         await blockRun(runId, summary, "machine", "no_machine");
         return;
       }
-      const repo = await resolveRepo(campaign, manifest);
+      const repo = await resolveRepo(campaign, epochManifest, initialRun.repoId);
       if (!repo) {
-        const summary = `No repository configured or mirrored for campaign "${manifest.name}".`;
+        const summary = `No repository configured or mirrored for campaign "${epochManifest.name}".`;
         publishLive(runId, { type: "control.blocked", reason: "no_repo", summary });
         await blockRun(runId, summary, "repo", "no_repo");
         return;
       }
 
-      const matmulJudge = repo.repoId === "matmul-cpu" || manifest.name === "matmul-cpu";
-      const snapshot = await createJudgeSnapshot(manifest, {
+      const matmulJudge =
+        repo.repoId === "matmul-cpu" ||
+        initialRun.repoId === "matmul-cpu" ||
+        (!initialRun.repoId && epochManifest.name === "matmul-cpu");
+      const snapshot = await createJudgeSnapshot(epochManifest, {
         snapshotRoot: snapshotsDir,
         ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
         forbiddenRoots: [worktreesDir],
       });
+      let needsCoordinatorRestart = false;
 
       try {
         const jobEpoch = randomBytes(3).toString("hex");
@@ -1778,11 +1879,11 @@ export async function bootControlRuntime(
             targetRes.ramBytes > 0
               ? targetRes.ramBytes
               : targetMachine.devices.find(
-                  (d) => deviceMatchesPool(d, manifest.device) && d.memoryBytes,
+                  (d) => deviceMatchesPool(d, epochManifest.device) && d.memoryBytes,
                 )?.memoryBytes;
           const hostLim = computeHostProportionalLimits({
             runnerRamBytes,
-            overrides: manifest.limits,
+            overrides: activeManifest.limits,
           });
           const limits: JobDispatchLimits = {
             memoryMb: machineSlice?.memoryMb ?? hostLim.memoryMb,
@@ -1798,7 +1899,7 @@ export async function bootControlRuntime(
             const matched = machineSlice.deviceIds.filter((id) => existing.has(id));
             deviceIds = matched.length > 0 ? matched : [...machineSlice.deviceIds];
           } else if (machineSlice?.gpuCount && machineSlice.gpuCount > 0) {
-            const gpus = getMatchingGpuDevices(targetMachine, manifest.device);
+            const gpus = getMatchingGpuDevices(targetMachine, epochManifest.device);
             const gpuIds = (
               machineSlice.gpuMemoryMb
                 ? [...gpus].sort((a, b) => (b.memoryBytes ?? 0) - (a.memoryBytes ?? 0))
@@ -1826,7 +1927,7 @@ export async function bootControlRuntime(
               ttlMs: Math.max(30_000, timeoutMs + 15_000),
             });
             const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
-            const { command, env } = buildJobCommand(manifest, ctx, matmulJudge);
+            const { command, env } = buildJobCommand(epochManifest, ctx, matmulJudge);
             const payload: JobDispatchPayload = {
               ...job,
               jobId,
@@ -1854,7 +1955,7 @@ export async function bootControlRuntime(
             }
             const r = await waiter;
             await waitForDevicesDrained(targetMid, deviceIds, signal);
-            const metrics = normalizeMetrics(r.metrics, manifest.score?.metric ?? "time_s");
+            const metrics = normalizeMetrics(r.metrics, epochManifest.score?.metric ?? "time_s");
             return {
               outcome: r.outcome,
               ...(r.errorHash ? { errorHash: r.errorHash } : {}),
@@ -1886,14 +1987,328 @@ export async function bootControlRuntime(
         });
         publishLive(runId, {
           type: "control.started",
-          mode: manifest.mode,
+          mode: epochManifest.mode,
           machineId: machine.machineId,
           repoId: repo.repoId,
+          judgeEpoch: coordinatorEpoch,
+          campaignRevision: activeRevision,
         });
 
+        // Judge-only Epoch Baseline before dispatching any worker LLM turn
+        const pendingBaseline = rec.getState().runs[runId]?.epochBaseline;
+        if (
+          pendingBaseline &&
+          pendingBaseline.status === "pending" &&
+          pendingBaseline.judgeEpoch === coordinatorEpoch
+        ) {
+          const baseCommitRef =
+            pendingBaseline.baseCommitRef || initialRun.epochBaseCommitRef || "HEAD";
+          const baseResources = rec.getState().runs[runId]?.config.resources;
+          const baseSlice =
+            getAllocationForMachine(baseResources, machine.machineId) ??
+            (!baseResources?.machines?.length ? baseResources : undefined);
+          const baseDeviceIds = resolveDeviceIdsForMachine(
+            machine,
+            epochManifest.device,
+            baseSlice,
+          );
+          await waitForDevicesDrained(machine.machineId, baseDeviceIds, signal);
+          if (signal.aborted || closed) return;
+          const baseTimeoutMs =
+            opts.jobTimeoutMs ??
+            rec.getState().runs[runId]?.config.defaultJobTimeoutMs ??
+            DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+
+          if (epochManifest.mode === "goal") {
+            try {
+              const goals = epochManifest.goals ?? [];
+              let vOk = 1;
+              let tOk = 1;
+              let passedCount = 0;
+              let primary: number | undefined;
+              for (let gi = 0; gi < goals.length; gi += 1) {
+                const g = goals[gi];
+                if (!g) continue;
+                const jSpec: JobSpec = {
+                  jobId: `job:${runId}:eb_${coordinatorEpoch}_g${gi}`,
+                  runId,
+                  laneId: "epoch-baseline",
+                  deviceIds: baseDeviceIds,
+                  kind: "experiment",
+                  commitRef: baseCommitRef,
+                  deadlineAt: Date.now() + baseTimeoutMs,
+                };
+                const res = await runJob(jSpec, {
+                  snapshotDir: snapshot.dir,
+                  commitRef: baseCommitRef,
+                  role: "goal_check",
+                  goalId: g.id,
+                  command: g.run,
+                });
+                const ok = res.outcome === "ok" && res.passed !== false;
+                if (ok) passedCount += 1;
+                else vOk = 0;
+                if (g.metric && g.op && g.value !== undefined) {
+                  const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
+                  if (Number.isFinite(val)) primary = val;
+                  if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+                }
+              }
+              await rec.dispatch({
+                type: "run.epoch_baseline_recorded",
+                runId,
+                judgeEpoch: coordinatorEpoch,
+                campaignRevision: activeRevision,
+                baseCommitRef,
+                status: "measured",
+                ...(primary !== undefined ? { primary } : {}),
+                judgeDigest: snapshot.digest,
+                metrics: {
+                  verifiersPassed: vOk,
+                  thresholdsPassed: tOk,
+                  passedCount,
+                  totalGoals: goals.length,
+                },
+                detail: `Goal baseline: ${passedCount}/${goals.length} verifiers passed`,
+              });
+            } catch (err) {
+              if (signal.aborted || closed) return;
+              const detail = `Goal epoch baseline failed: ${errMsg(err)}`;
+              await rec.dispatch({
+                type: "run.epoch_baseline_recorded",
+                runId,
+                judgeEpoch: coordinatorEpoch,
+                campaignRevision: activeRevision,
+                baseCommitRef,
+                status: "failed",
+                judgeDigest: snapshot.digest,
+                detail,
+              });
+              publishLive(runId, {
+                type: "control.blocked",
+                reason: "epoch_baseline_failed",
+                summary: detail,
+              });
+              await blockRun(runId, detail, "epoch_baseline", "epoch_baseline_failed");
+              return;
+            }
+          } else {
+            const wantAA = calibrateAARuns.get(runId) === coordinatorEpoch;
+            if (wantAA) calibrateAARuns.delete(runId);
+            const runLeg = async (
+              idx: number,
+              role: "baseline" | "candidate",
+              blockIndex: number,
+            ) =>
+              runJob(
+                {
+                  jobId: `job:${runId}:eb_${coordinatorEpoch}_${idx}`,
+                  runId,
+                  laneId: "epoch-baseline",
+                  deviceIds: baseDeviceIds,
+                  kind: "measure",
+                  commitRef: baseCommitRef,
+                  deadlineAt: Date.now() + baseTimeoutMs,
+                },
+                {
+                  snapshotDir: snapshot.dir,
+                  commitRef: baseCommitRef,
+                  role,
+                  blockOrder: "AB",
+                  blockIndex,
+                },
+              );
+            const failBaseline = async (detail: string) => {
+              await rec.dispatch({
+                type: "run.epoch_baseline_recorded",
+                runId,
+                judgeEpoch: coordinatorEpoch,
+                campaignRevision: activeRevision,
+                baseCommitRef,
+                status: "failed",
+                judgeDigest: snapshot.digest,
+                detail,
+              });
+              publishLive(runId, {
+                type: "control.blocked",
+                reason: "epoch_baseline_failed",
+                summary: detail,
+              });
+              await blockRun(runId, detail, "epoch_baseline", "epoch_baseline_failed");
+            };
+            try {
+              const allPrimaries: number[] = [];
+              const extraBuckets = new Map<string, number[]>();
+              const collectLeg = (res: JobRunResult): number | null => {
+                const p = res.metrics?.primary;
+                if (res.outcome !== "ok" || p === undefined || !Number.isFinite(p) || p <= 0) {
+                  return null;
+                }
+                allPrimaries.push(p);
+                for (const [k, v] of Object.entries(res.metrics?.extra ?? {})) {
+                  if (typeof v !== "number" || !Number.isFinite(v)) continue;
+                  const arr = extraBuckets.get(k);
+                  if (arr) arr.push(v);
+                  else extraBuckets.set(k, [v]);
+                }
+                return p;
+              };
+              let noiseFloor: number | undefined;
+              let falsePositiveRate: number | undefined;
+              const detailParts: string[] = [];
+
+              if (wantAA) {
+                const blocks: AABlock[] = [];
+                let legCounter = 0;
+                for (let b = 0; b < 3; b += 1) {
+                  const a1: number[] = [];
+                  const a2: number[] = [];
+                  for (let pair = 0; pair < 2; pair += 1) {
+                    const r1 = await runLeg(legCounter++, "baseline", b);
+                    const v1 = collectLeg(r1);
+                    if (v1 === null) {
+                      await failBaseline(
+                        `Epoch ${coordinatorEpoch} A/A baseline failed on block ${b + 1} leg A1 (outcome=${r1.outcome}, primary=${String(r1.metrics?.primary)}).`,
+                      );
+                      return;
+                    }
+                    const r2 = await runLeg(legCounter++, "candidate", b);
+                    const v2 = collectLeg(r2);
+                    if (v2 === null) {
+                      await failBaseline(
+                        `Epoch ${coordinatorEpoch} A/A baseline failed on block ${b + 1} leg A2 (outcome=${r2.outcome}, primary=${String(r2.metrics?.primary)}).`,
+                      );
+                      return;
+                    }
+                    a1.push(v1);
+                    a2.push(v2);
+                  }
+                  blocks.push({ a1, a2 });
+                }
+                const cal = runAACalibration(blocks, { minBlocks: 3 });
+                noiseFloor = Number.isFinite(cal.noiseFloor) ? cal.noiseFloor : undefined;
+                falsePositiveRate = cal.falsePositiveRate;
+                detailParts.push(cal.detail);
+              } else {
+                const r1 = await runLeg(0, "baseline", 0);
+                const v1 = collectLeg(r1);
+                if (v1 === null) {
+                  await failBaseline(
+                    `Epoch ${coordinatorEpoch} baseline failed on leg 1 (outcome=${r1.outcome}, primary=${String(r1.metrics?.primary)}).`,
+                  );
+                  return;
+                }
+                const r2 = await runLeg(1, "candidate", 0);
+                const v2 = collectLeg(r2);
+                if (v2 === null) {
+                  await failBaseline(
+                    `Epoch ${coordinatorEpoch} baseline failed on leg 2 (outcome=${r2.outcome}, primary=${String(r2.metrics?.primary)}).`,
+                  );
+                  return;
+                }
+                noiseFloor = Math.abs(Math.log(v1 / v2));
+                detailParts.push(
+                  `1-block baseline: primary=${((v1 + v2) / 2).toFixed(4)}, spread=${noiseFloor.toFixed(4)}`,
+                );
+              }
+
+              let heldOutOk = 1;
+              for (const caseName of Object.keys(snapshot.hiddenCases)) {
+                const h = await runJob(
+                  {
+                    jobId: `job:${runId}:eb_${coordinatorEpoch}_ho_${sanitizeId(caseName, "case")}`,
+                    runId,
+                    laneId: "epoch-baseline",
+                    deviceIds: baseDeviceIds,
+                    kind: "measure",
+                    commitRef: baseCommitRef,
+                    deadlineAt: Date.now() + baseTimeoutMs,
+                  },
+                  {
+                    snapshotDir: snapshot.dir,
+                    commitRef: baseCommitRef,
+                    role: "held_out",
+                    caseName,
+                  },
+                );
+                if (h.outcome !== "ok" || h.passed === false) heldOutOk = 0;
+              }
+              if (heldOutOk === 0) {
+                detailParts.push("warning: held-out case failed on baseline commit");
+              }
+
+              const primary =
+                allPrimaries.reduce((sum, v) => sum + v, 0) / Math.max(1, allPrimaries.length);
+              const avgExtras: Record<string, number> = { primary };
+              for (const [k, vals] of extraBuckets.entries()) {
+                avgExtras[k] = vals.reduce((s, v) => s + v, 0) / vals.length;
+              }
+              let guardsOk: number | undefined;
+              if (epochManifest.guards?.length) {
+                const gRes = evaluateGuards(epochManifest.guards, avgExtras);
+                guardsOk = gRes.ok ? 1 : 0;
+                if (!gRes.ok) {
+                  const warn = gRes.violations.map((v) => v.reason).join("; ");
+                  detailParts.push(`warning: baseline guard failed (${warn})`);
+                  publishLive(runId, {
+                    type: "baseline_guard_warning",
+                    judgeEpoch: coordinatorEpoch,
+                    violations: gRes.violations,
+                    detail: warn,
+                  });
+                }
+              }
+
+              const minEffect = activeManifest.score?.minEffect ?? 0.03;
+              if (noiseFloor !== undefined && noiseFloor > minEffect) {
+                detailParts.push(
+                  `warning: noiseFloor (${noiseFloor.toFixed(4)}) > minEffect (${minEffect})`,
+                );
+                publishLive(runId, {
+                  type: "baseline_noise_warning",
+                  judgeEpoch: coordinatorEpoch,
+                  noiseFloor,
+                  minEffect,
+                  ...(falsePositiveRate !== undefined ? { falsePositiveRate } : {}),
+                });
+              }
+
+              await rec.dispatch({
+                type: "run.epoch_baseline_recorded",
+                runId,
+                judgeEpoch: coordinatorEpoch,
+                campaignRevision: activeRevision,
+                baseCommitRef,
+                status: "measured",
+                primary,
+                ...(noiseFloor !== undefined ? { noiseFloor } : {}),
+                ...(falsePositiveRate !== undefined ? { falsePositiveRate } : {}),
+                judgeDigest: snapshot.digest,
+                metrics: {
+                  ...(guardsOk !== undefined ? { guardsOk } : {}),
+                  heldOutOk,
+                  calibratedAA: wantAA ? 1 : 0,
+                },
+                detail: detailParts.join("; "),
+              });
+            } catch (err) {
+              if (signal.aborted || closed) return;
+              await failBaseline(`Epoch ${coordinatorEpoch} baseline error: ${errMsg(err)}`);
+              return;
+            }
+          }
+        }
+
         const startedAt = Date.now();
-        const maxAttempts = opts.maxAttemptsPerRun ?? initialRun.config.caps?.maxAttempts;
-        const maxDurationMs = initialRun.config.caps?.maxDurationMs;
+        const effectiveMaxAttempts = (r: RunState | undefined): number | undefined => {
+          const runCap = r?.config.caps?.maxAttempts;
+          if (opts.maxAttemptsPerRun !== undefined && runCap !== undefined) {
+            return Math.min(opts.maxAttemptsPerRun, runCap);
+          }
+          return opts.maxAttemptsPerRun ?? runCap;
+        };
+        const effectiveMaxDurationMs = (r: RunState | undefined): number | undefined =>
+          r?.config.caps?.maxDurationMs;
         const prior = Object.values(rec.getState().attempts).filter((a) => a.runId === runId);
         let attemptSeq = prior.length;
         let completedAttempts = prior.filter((a) => a.verdict !== undefined).length;
@@ -1919,6 +2334,29 @@ export async function bootControlRuntime(
           while (!signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
+
+            // Check Tier 3 epoch cutover, judge contract digest change, or lane topology change
+            if (
+              (curRun.judgeEpoch ?? 1) !== coordinatorEpoch ||
+              (coordinatorDigest !== undefined &&
+                curRun.judgeContractDigest !== undefined &&
+                curRun.judgeContractDigest !== coordinatorDigest) ||
+              laneTopologyKey(curRun) !== initialTopologyKey
+            ) {
+              needsCoordinatorRestart = true;
+              break;
+            }
+
+            const curManifest = refreshManifest(curRun);
+            if (!curManifest) {
+              const summary = "Invalid campaign YAML snapshot on run.";
+              publishLive(runId, { type: "control.blocked", reason: "invalid_yaml", summary });
+              await blockRun(runId, summary, "yaml", "invalid_yaml");
+              break;
+            }
+            const attemptRevision = activeRevision;
+            const maxAttempts = effectiveMaxAttempts(curRun);
+            const maxDurationMs = effectiveMaxDurationMs(curRun);
             if (maxAttempts !== undefined && claimedAttempts >= maxAttempts) {
               if (completedAttempts >= maxAttempts) await markCompletedOnce("max_attempts_reached");
               break;
@@ -1930,7 +2368,7 @@ export async function bootControlRuntime(
 
             const curMachine = selectMachineForDevice(
               rec.getState(),
-              manifest.device,
+              epochManifest.device,
               curRun.config.resources,
               runId,
               preferredMachineId,
@@ -1938,7 +2376,7 @@ export async function bootControlRuntime(
             if (!curMachine) {
               const summary = explainNoMachine(
                 rec.getState(),
-                manifest.device,
+                epochManifest.device,
                 curRun.config.resources,
                 true,
                 runId,
@@ -1951,58 +2389,86 @@ export async function bootControlRuntime(
             const curSlice =
               getAllocationForMachine(curResources, curMachine.machineId) ??
               (!curResources?.machines?.length ? curResources : undefined);
-            const deviceIds = resolveDeviceIdsForMachine(curMachine, manifest.device, curSlice);
+            const deviceIds = resolveDeviceIdsForMachine(
+              curMachine,
+              epochManifest.device,
+              curSlice,
+            );
             await waitForDevicesDrained(curMachine.machineId, deviceIds, signal);
             if (signal.aborted || closed) break;
-            if (maxAttempts !== undefined && claimedAttempts >= maxAttempts) {
-              if (completedAttempts >= maxAttempts) await markCompletedOnce("max_attempts_reached");
+            const postDrainRun = rec.getState().runs[runId];
+            if (
+              postDrainRun?.status !== "running" ||
+              (postDrainRun.judgeEpoch ?? 1) !== coordinatorEpoch ||
+              (coordinatorDigest !== undefined &&
+                postDrainRun.judgeContractDigest !== undefined &&
+                postDrainRun.judgeContractDigest !== coordinatorDigest) ||
+              laneTopologyKey(postDrainRun) !== initialTopologyKey
+            ) {
+              if (postDrainRun?.status === "running") needsCoordinatorRestart = true;
+              break;
+            }
+            const latestMaxAttempts = effectiveMaxAttempts(postDrainRun);
+            if (latestMaxAttempts !== undefined && claimedAttempts >= latestMaxAttempts) {
+              if (completedAttempts >= latestMaxAttempts)
+                await markCompletedOnce("max_attempts_reached");
               break;
             }
             claimedAttempts += 1;
             attemptSeq += 1;
             const thisAttemptSeq = attemptSeq;
             const attemptId = `att_${sanitizeId(runId.slice(-10), "run")}_${thisAttemptSeq}_${randomBytes(3).toString("hex")}`;
-            const champId = rec.getState().runs[runId]?.championAttemptId;
+            const champId = postDrainRun.championAttemptId;
             const baseRef =
-              (champId ? rec.getState().attempts[champId]?.commitRef : undefined) ?? "HEAD";
-            const { instructions, prompt } = buildWorkerPrompts(manifest, curRun, thisAttemptSeq);
-            const specOverride = recovery.activeSpecOverride(curRun.config, laneId);
+              (champId ? rec.getState().attempts[champId]?.commitRef : undefined) ??
+              postDrainRun.epochBaseCommitRef ??
+              "HEAD";
+            const parentId = champId ?? postDrainRun.epochBaseAttemptId;
+            const { instructions, prompt } = buildWorkerPrompts(
+              curManifest,
+              postDrainRun,
+              thisAttemptSeq,
+            );
+            const specOverride = recovery.activeSpecOverride(postDrainRun.config, laneId);
             const baseReq = {
               runId,
               laneId,
               attemptId,
               repoId: repo.repoId,
               baseRef,
-              parentId: champId,
+              parentId,
               machineId: curMachine.machineId,
               deviceIds,
-              editablePaths: manifest.editable_paths,
+              editablePaths: curManifest.editable_paths,
               instructions,
               prompt,
               snapshotDir: snapshot.dir,
+              campaignRevision: attemptRevision,
+              judgeEpoch: coordinatorEpoch,
+              judgeDigest: snapshot.digest,
               ...(specOverride ? { specOverride } : {}),
             };
 
             try {
               const res =
-                manifest.mode === "goal"
+                epochManifest.mode === "goal"
                   ? await engine.runGoalAttempt({
                       ...baseReq,
-                      goals: manifest.goals ?? [],
-                      reviewPanel: manifest.reviewPanel,
+                      goals: epochManifest.goals ?? [],
+                      reviewPanel: epochManifest.reviewPanel,
                     })
                   : await engine.runHillClimbAttempt({
                       ...baseReq,
-                      direction: manifest.score?.direction ?? "min",
-                      minEffect: manifest.score?.minEffect,
+                      direction: epochManifest.score?.direction ?? "min",
+                      minEffect: curManifest.score?.minEffect,
                       blocks: opts.hillClimbBlocks ?? 4,
                       heldOutCases: Object.keys(snapshot.hiddenCases),
-                      ...(manifest.guards?.length ? { guards: manifest.guards } : {}),
-                      ...(manifest.secondaryMetrics?.length
-                        ? { secondaryMetrics: manifest.secondaryMetrics }
+                      ...(epochManifest.guards?.length ? { guards: epochManifest.guards } : {}),
+                      ...(curManifest.secondaryMetrics?.length
+                        ? { secondaryMetrics: curManifest.secondaryMetrics }
                         : {}),
-                      ...(manifest.tertiaryMetrics?.length
-                        ? { tertiaryMetrics: manifest.tertiaryMetrics }
+                      ...(curManifest.tertiaryMetrics?.length
+                        ? { tertiaryMetrics: curManifest.tertiaryMetrics }
                         : {}),
                     });
               if (res.abortedBySwitch) {
@@ -2019,7 +2485,7 @@ export async function bootControlRuntime(
                 verdict: res.verdict?.outcome ?? "failed",
                 promoted: res.promoted,
               });
-              if (manifest.mode === "goal" && res.promoted) {
+              if (epochManifest.mode === "goal" && res.promoted) {
                 await markCompletedOnce("goal_achieved");
                 break;
               }
@@ -2143,7 +2609,8 @@ export async function bootControlRuntime(
           await Promise.all(
             attachedAllocs.map((alloc, idx) => runLaneLoop(`lane-${idx + 1}`, alloc.machineId)),
           );
-          if (maxAttempts !== undefined && completedAttempts >= maxAttempts) {
+          const finalMax = effectiveMaxAttempts(rec.getState().runs[runId]);
+          if (finalMax !== undefined && completedAttempts >= finalMax) {
             await markCompletedOnce("max_attempts_reached");
           }
         } else {
@@ -2152,6 +2619,14 @@ export async function bootControlRuntime(
       } finally {
         onTurnDone(runId);
         await snapshot.cleanup().catch(() => {});
+        if (
+          needsCoordinatorRestart &&
+          !signal.aborted &&
+          !closed &&
+          rec.getState().runs[runId]?.status === "running"
+        ) {
+          pendingRestarts.add(runId);
+        }
       }
     };
 
@@ -2225,8 +2700,10 @@ export async function bootControlRuntime(
             stopRunLoop(ev.runId, ev.status);
             stopBootstrapLoop(ev.runId, ev.status);
             if (ev.status === "completed") {
+              calibrateAARuns.delete(ev.runId);
               steeringRegistry.clearRun(ev.runId);
             } else if (ev.status === "closed") {
+              calibrateAARuns.delete(ev.runId);
               bootstrapLogBuffer.clear(ev.runId);
               runLiveBuffer.clear(ev.runId);
               steeringRegistry.clearRun(ev.runId);
@@ -2234,6 +2711,10 @@ export async function bootControlRuntime(
           }
         } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
           abortActiveWorkerTurn(ev.runId);
+        } else if (ev.type === "run.campaign_updated") {
+          if (ev.applyMode === "apply_now") {
+            abortActiveWorkerTurn(ev.runId);
+          }
         } else if (ev.type === "need.resolved") {
           const rec = recordRef;
           const runId = ev.runId ?? rec?.getState().needs[ev.needId]?.runId;
@@ -2374,6 +2855,9 @@ export async function bootControlRuntime(
       onEffect,
       onRunConfigUpdated: (rid: string, mode?: ModelApplyMode) =>
         mode === "apply_now" ? abortActiveWorkerTurn(rid) : undefined,
+      onRunCampaignUpdated: (info) => {
+        if (info.calibrateAA) calibrateAARuns.set(info.runId, info.judgeEpoch);
+      },
       onPluginInstall,
       onPluginUninstall,
       onPluginSetEnabled,
@@ -2464,6 +2948,10 @@ export async function bootControlRuntime(
 
     // 12. Load bundled git-sync plugin & warm campaign repo cache (including remote repos, #12)
     const resolveBareRepoPath = (run: RunState): string | null => {
+      if (run.repoId) {
+        const pinned = join(reposDir, `${sanitizeId(run.repoId, "repo")}.git`);
+        if (existsSync(join(pinned, "HEAD"))) return pinned;
+      }
       const cached = campaignRepos.get(run.campaignId);
       if (cached) return cached.bareRepoPath;
       const matmul = join(reposDir, "matmul-cpu.git");
@@ -2598,6 +3086,7 @@ export async function bootControlRuntime(
         closePromise = (async () => {
           closed = true;
           pendingRestarts.clear();
+          calibrateAARuns.clear();
           pendingBootstrapRestarts.clear();
           for (const wake of [...hbWaiters]) wake();
           hbWaiters.clear();

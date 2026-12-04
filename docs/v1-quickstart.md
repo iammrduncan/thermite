@@ -200,7 +200,7 @@ Skip auto-probing with `--via direct | tailscale | wireguard | webrtc`, or use t
   thermite join --pair thm_pair_v1_example --via wireguard
   ```
 
-On non-root hosts without `CAP_NET_ADMIN`, use Tailscale userspace mode or the Phase A WebRTC P2P default instead. See [`docs/plan/v1/phases/p2p-runners.md`](plan/v1/phases/p2p-runners.md) for architecture and benchmark details.
+On non-root hosts without `CAP_NET_ADMIN`, use Tailscale userspace mode or the Phase A WebRTC P2P default instead. See [`docs/plan/v1/phases/_completed/p2p-runners.md`](plan/v1/phases/_completed/p2p-runners.md) for architecture and benchmark details.
 
 ---
 
@@ -385,6 +385,30 @@ thermite terminal input --run-id <runId> --lane-id lane-1 --data "Focus on regis
 
 # Save or dismiss a persistent prompt directive
 thermite runs directives-mutate --run-id <runId> --action add --kind focus --instruction "Avoid unaligned loads"
+```
+
+### Editing an Existing Run In Place (`⋯ → Config`, `thermite edit`, REST & MCP)
+
+Every run snapshots its own authoritative campaign manifest (`campaignYaml`, `campaignRevision`, `judgeEpoch`, `judgeContractDigest`, and pinned `repoId`) inside `thermite_events` so editing a run never mutates `thermite_campaigns.yaml` or sibling runs. All edits follow a 4-tier mutability contract (`@thermite/core/campaign`):
+
+- **Tier 1 (`runtime`) & Tier 2 (`scope`):** Live runtime knobs (`models`, `resources`, `limits`, `git`, `live`) and execution scope (`editable_paths`, `objective`, `limits.{timeoutMs,memoryMb}`, `score.{minEffect,equivalenceBand}`, observational metrics, `knowledge` scope) preserve numerical comparability and save in one step (`next_attempt` by default, or opt-in `apply_now` which aborts only in-flight worker turns and never interrupts Judge jobs).
+- **Tier 3 (`judge`):** Evaluation contract edits (`build`, `run`, `check`, `score.{metric,direction}`, `goals`, `guards`, `cases`, `reviewPanel`, `device`, research `topic`/`questions`/`seeds`) require the `runs:edit_judge` capability (matched automatically by `autonomous_delegate`'s `runs:*` and `owner`'s `*`; denied to default `operator` unless granted) and `confirmComparabilityBreak: true` when the current epoch has attempts. Control bumps `judgeEpoch`, re-materializes the read-only Judge snapshot outside worker worktrees, carries forward champion code while scoping KPI rollups to the active epoch, and runs a Judge-only Epoch Baseline (1 paired block by default, or 3-block `runAACalibration` with `--calibrate-aa`) before spending Epoch `E+1` worker tokens.
+- **Tier 4 (`immutable`):** Identity fields (`mode`, `repo`, `campaignId`, `knowledge.collectionId`) stay immutable — use **Clone as new run** to launch a fresh run pre-hydrated with the modified YAML.
+
+In the Web UI, open **`⋯ → Config`** in the Run Workspace topbar (or follow deep link `#/runs/<runId>?config=paths|commands|limits|yaml|history`) for the lossless **Structured ↔ Raw YAML ↔ History (N)** slide-over drawer. When a run pauses on `Disallowed editable path(s)`, `build_loop`, or `invalid_yaml`, a top recovery banner offers a 2-click **`Edit editable paths` → `+ Add <path>` → `Save & resume`** flow that resolves eligible non-audit blocker needs cleanly without touching `audit_hold` or `approval` holds. Read-only `viewer` grants and `completed`/`closed` runs open a clean **`Overview | YAML | History (N)`** inspection drawer.
+
+```sh
+# Interactive TTY edit ($VISUAL / $EDITOR) with server --dry-run diff preview and confirmation
+thermite edit <runId>
+
+# Non-interactive paused-run recovery: widen editable_paths, clear non-audit trial_err blockers, and resume
+thermite edit <runId> --editable-paths "src/**,build.zig" --resume --resolve-blocking-needs --json
+
+# Tier 3 judge edit from file (or stdin via --yaml -) with explicit comparability break + 3-block A/A calibration
+thermite edit <runId> --yaml updated.yaml --confirm-comparability-break --calibrate-aa --reason "Fix bench flags"
+
+# Inspect effective campaign YAML, mutability flags, and revision history via CORE_ACTIONS
+thermite runs get-campaign <runId> --json
 ```
 
 ### Setup › Plugins (Installed vs. Available & Deterministic Fingerprints)

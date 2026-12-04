@@ -13,6 +13,9 @@ type I1 = {
   env?: Env;
   cwd?: S;
   signal?: AbortSignal;
+  isTty?: boolean;
+  readStdin?: () => Promise<S>;
+  prompt?: (question: S) => Promise<S>;
 };
 type I2 = {
   fetch?: typeof fetch;
@@ -22,10 +25,8 @@ type I2 = {
   detectHostHardware?: typeof detectHostHardware;
 };
 export type CliIo = R<I1 & I2>;
-export type ResolvedCliIo = R<
-  Required<Omit<CliIo, "signal" | "detectHostHardware">> &
-    Pick<CliIo, "signal" | "detectHostHardware">
->;
+type OptIoKey = "signal" | "detectHostHardware" | "isTty" | "readStdin" | "prompt";
+export type ResolvedCliIo = R<Required<Omit<CliIo, OptIoKey>> & Pick<CliIo, OptIoKey>>;
 type C1 = { baseUrl: S; explicitUrl: boolean; token?: S; cliTokens: readonly S[]; envToken?: S };
 export type CliContext = R<C1 & { json: boolean; io: ResolvedCliIo }>;
 export class CliUsageError extends Error {

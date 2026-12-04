@@ -1,3 +1,5 @@
+import type { ActorRef } from "../policy/index.ts";
+
 export type RunMode = "hill_climb" | "goal" | "research";
 export type RunStatus =
   | "bootstrapping"
@@ -24,6 +26,10 @@ export type GitAction = "push" | "pr" | "tag" | "none";
 export type ReasoningEffort = "default" | "off" | "low" | "medium" | "high" | "xhigh";
 export type ModelRole = "worker" | "planner" | "advisor" | "research";
 export type ModelApplyMode = "next_attempt" | "apply_now";
+export type CampaignEditTier = "none" | "runtime" | "scope" | "judge" | "immutable";
+export type CampaignRevisionTier = "initial" | "bootstrap" | "runtime" | "scope" | "judge";
+export type EpochBaselineStatus = "pending" | "measured" | "failed";
+export const MAX_CAMPAIGN_REVISIONS = 50;
 
 type PT = "runs" | "lanes" | "machines" | "jobs" | "attempts" | "hypotheses" | "needs";
 export type ProjectionTable = PT;
@@ -61,7 +67,7 @@ export type RunCaps = R<Caps1 & { maxSpendUsd?: number }>;
 type Metrics = { primary?: number; unit?: string; values?: readonly number[]; extra?: Nums };
 export type MetricSamples = R<Metrics>;
 type Verd = { outcome: VerdictOutcome; score?: number; metricDelta?: number; summary?: string };
-export type Verdict = R<Verd & { metrics?: MetricSamples }>;
+export type Verdict = R<Verd & { metrics?: MetricSamples; details?: Meta }>;
 type Dev = {
   id: string;
   kind: string;
@@ -110,7 +116,37 @@ export type GitSyncStatus = R<Sync & { syncedAt: number }>;
 type Proj = { table: ProjectionTable; op: "upsert" | "delete"; id: string; runId?: string };
 export type ProjectionOp = R<Proj & { data: unknown }>;
 type JRec = { verdict: Verdict; judgePlugin: string; judgeVersion: string; judgedAt: number };
-export type JudgedVerdictRecord = R<JRec & { rejudgeOf?: string }>;
+export type JudgedVerdictRecord = R<
+  JRec & {
+    rejudgeOf?: string;
+    campaignRevision?: number;
+    judgeEpoch?: number;
+    judgeDigest?: string;
+  }
+>;
+export type EpochBaselineState = R<{
+  judgeEpoch: number;
+  campaignRevision: number;
+  baseCommitRef: string;
+  status: EpochBaselineStatus;
+  primary?: number;
+  noiseFloor?: number;
+  falsePositiveRate?: number;
+  judgeDigest?: string;
+  metrics?: Meta;
+  detail?: string;
+  measuredAt?: number;
+}>;
+export type CampaignRevisionEntry = R<{
+  revision: number;
+  judgeEpoch: number;
+  tier: CampaignRevisionTier;
+  changedFields: Strs;
+  reason?: string;
+  actor: ActorRef;
+  at: number;
+  yamlSha256: string;
+}>;
 type Task = { laneId: string; harness?: string; goal: string; parentAttemptId?: string };
 export type LaneTask = R<Task & { editablePaths?: Strs; metadata?: Meta }>;
 type TurnBase = { runId: string; epoch: number; mode: RunMode; model?: string };
@@ -120,7 +156,7 @@ type Dir2 = { pathPattern?: string; condition?: string; sourceRole?: AdvisorRole
 export type ScopedDirective = R<Dir1 & Dir2 & { createdAt?: number; expiresAt?: number }>;
 type Job1 = { jobId: string; runId: string; attemptId?: string; laneId?: string };
 type Job2 = { commitRef?: string; deviceIds: Strs; kind: JobKind; deadlineAt: number };
-export type JobSpec = R<Job1 & Job2 & { rejudgeOf?: string; reason?: string }>;
+export type JobSpec = R<Job1 & Job2 & { goalId?: string; rejudgeOf?: string; reason?: string }>;
 type MS1 = { providerId?: string; providerKind?: string; modelId?: string };
 type MSpec = MS1 & { effort?: ReasoningEffort };
 export type ModelSpec = R<MSpec>;

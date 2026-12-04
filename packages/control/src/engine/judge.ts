@@ -1,4 +1,4 @@
-import type { GuardMetric, GuardOp, MetricSpec, Verdict } from "@thermite/core/machine";
+import type { GuardMetric, GuardOp, JobOutcome, MetricSpec, Verdict } from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
   type AABlock,
@@ -19,7 +19,44 @@ type O4 = {
   secondaryMetrics?: readonly MetricSpec[];
   tertiaryMetrics?: readonly MetricSpec[];
 };
-export type JudgeEvalExtras = R<O4>;
+export type GoalCheckOutcome = R<{
+  goalId: string;
+  command: string;
+  jobOutcome: JobOutcome;
+  passed: boolean;
+  metric?: string;
+  op?: GuardOp;
+  target?: number;
+  actual?: number;
+  detail?: string;
+}>;
+export type ResearchVerdictDetails = R<{
+  topic?: string;
+  reportRef?: string;
+  archived: readonly R<{
+    sourceId: string;
+    title: string;
+    url: string;
+    sha256Short: string;
+    bytes: number;
+  }>[];
+  blocked: readonly R<{ url: string; reason: string }>[];
+  verifiedCitations: readonly R<{
+    sourceId: string;
+    title: string;
+    url: string;
+    quote: string;
+    claim?: string;
+  }>[];
+  rejectedCitations: readonly R<{ sourceId: string; quote: string; reason: string }>[];
+}>;
+type O5 = {
+  goalChecks?: readonly GoalCheckOutcome[];
+  reviewRequired?: boolean;
+  reviewStatus?: "passed" | "failed" | "pending";
+  researchDetails?: ResearchVerdictDetails;
+};
+export type JudgeEvalExtras = R<O4 & O5>;
 export type StatisticalJudgeOptions = R<O1 & O2 & O3 & O4>;
 export type GuardViolation = R<{
   metric: string;
@@ -203,19 +240,36 @@ function evalHillClimb(
     return inv(`Invalid samples: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
-function evalGoal(ctx: P.JudgeEvalContext): Verdict {
+function evalGoal(ctx: P.JudgeEvalContext & JudgeEvalExtras): Verdict {
   const cm = ctx.candidateMetrics ?? {};
   const [vOk, tOk] = [cm.verifiersPassed === 1, cm.thresholdsPassed === 1];
-  const rOk = !(cm.reviewRequired === 1 || cm.reviewPassed !== undefined) || cm.reviewPassed === 1;
+  const revReq = ctx.reviewRequired ?? (cm.reviewRequired === 1 || cm.reviewPassed !== undefined);
+  const rOk = !revReq || cm.reviewPassed === 1;
   const ok = vOk && tOk && rOk;
   const failed = [!vOk && "verifiers", !tOk && "thresholds", !rOk && "review"].filter(Boolean);
   const extra = { verifiersPassed: +vOk, thresholdsPassed: +tOk, reviewPassed: +rOk };
   const summary = ok ? "All goal checks passed" : `Goal checks failed: ${failed.join(", ")}`;
-  const outcome = ok ? ("pass" as const) : ("fail" as const);
-  const m = { primary: cm.primary, extra };
-  return { outcome, score: +ok, metricDelta: cm.metricDelta ?? +ok, summary, metrics: m };
+  const cs = ctx.goalChecks?.slice(0, 50);
+  const details = cs
+    ? {
+        goalChecks: cs,
+        metCount: cs.filter((c) => c.passed).length,
+        totalCount: cs.length,
+        reviewRequired: revReq,
+        reviewPassed: rOk,
+        ...(ctx.reviewStatus ? { reviewStatus: ctx.reviewStatus } : {}),
+      }
+    : undefined;
+  return {
+    outcome: ok ? ("pass" as const) : ("fail" as const),
+    score: +ok,
+    ...(cm.metricDelta !== undefined ? { metricDelta: cm.metricDelta } : {}),
+    summary,
+    metrics: { primary: cm.primary, extra },
+    ...(details ? { details } : {}),
+  };
 }
-function evalResearch(ctx: P.JudgeEvalContext): Verdict {
+function evalResearch(ctx: P.JudgeEvalContext & JudgeEvalExtras): Verdict {
   const cm = ctx.candidateMetrics ?? {};
   const [vq, fq, sa] = [cm.verifiedQuotes ?? 0, cm.fabricatedQuotes ?? 0, cm.sourcesArchived ?? 0];
   const ok = vq >= 1 && fq === 0 && sa >= 1;
@@ -224,7 +278,8 @@ function evalResearch(ctx: P.JudgeEvalContext): Verdict {
     ? `Research verified (${vq} quotes across ${sa} sources)`
     : `Research rejected (verified=${vq}, fabricated=${fq}, sources=${sa})`;
   const outcome = ok ? ("pass" as const) : ("fail" as const);
-  return { outcome, score: ok ? vq : 0, metricDelta: vq, summary, metrics: { primary: vq, extra } };
+  const det = ctx.researchDetails ? { details: { research: ctx.researchDetails } } : {};
+  return { outcome, score: ok ? vq : 0, summary, metrics: { primary: vq, extra }, ...det };
 }
 export function createStatisticalJudgePlugin(opts?: StatisticalJudgeOptions): P.JudgePlugin {
   const [id, version] = [STATISTICAL_JUDGE_ID, STATISTICAL_JUDGE_VERSION];

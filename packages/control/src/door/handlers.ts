@@ -1,28 +1,47 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { fromPublic } from "@nats-io/nkeys";
 import {
+  type CampaignProgressOut,
   type CoreActionHandlers,
   createDoorExecutor,
   type DoorExecutor,
   resolveInstallUrls,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
-import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
-import * as M from "@thermite/core/machine";
-import type { PluginHost, PluginSql, ThemeMeta } from "@thermite/core/plugin";
-import { type ActorRef, evaluatePolicy, type PolicyGrant } from "@thermite/core/policy";
-import * as A from "../auth/index.ts";
-import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
 import {
+  applyCampaignManifestPatch,
+  buildUnifiedDiff,
   type CampaignManifest,
-  computeHostProportionalLimits,
-  MATMUL_CPU_SAMPLE_YAML,
+  canonicalizeJudgeContract,
+  classifyCampaignDiff,
+  getCampaignFieldTiers,
   manifestToRunConfig,
   needsTeacherBootstrap,
   parseCampaignYaml,
-} from "../campaigns/index.ts";
+  parseSimpleYaml,
+  patchCampaignYamlTopLevel,
+  validateEditablePaths,
+} from "@thermite/core/campaign";
+import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
+import * as M from "@thermite/core/machine";
+import type { PluginHost, PluginSql, ThemeMeta } from "@thermite/core/plugin";
+import {
+  type ActorRef,
+  type CoreCapability,
+  evaluatePolicy,
+  type InternalPrincipalKind,
+  type PolicyGrant,
+  type PrincipalKind,
+} from "@thermite/core/policy";
+import * as A from "../auth/index.ts";
+import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
+import { computeHostProportionalLimits, MATMUL_CPU_SAMPLE_YAML } from "../campaigns/index.ts";
+import * as Prog from "../campaigns/progress.ts";
 import { createKnowledgeStore, type KbCollection, type KnowledgeStore } from "../kb/index.ts";
+import { normalizeBranchRef } from "../plugins/git-sync/pull.ts";
 import {
   derivePluginSlugFromSource,
   getLoadedPluginCssEntry,
@@ -55,6 +74,15 @@ import * as RD from "./run-data.ts";
 type S = string;
 type Row = Record<S, unknown>;
 export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
+export type OnRunCampaignUpdated = (info: {
+  runId: S;
+  tier: M.CampaignEditTier;
+  applyMode?: M.ModelApplyMode;
+  calibrateAA: boolean;
+  epochBumped: boolean;
+  requiresRebaseline: boolean;
+  judgeEpoch: number;
+}) => void;
 export type BootstrapLogResponse = Readonly<{ entries: readonly Row[] }>;
 export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
 export type PluginInstallHookResult = Readonly<{ name: S; version: S; description: S }>;
@@ -88,6 +116,7 @@ type D3 = {
   providerModelCache?: ProviderModelCache;
   resolveProviderHost?: ResolveProviderHost;
   onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
+  onRunCampaignUpdated?: OnRunCampaignUpdated;
   pluginsDir?: S | null;
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
@@ -152,6 +181,58 @@ const EFFORTS = new Set<S>(["default", "off", "low", "medium", "high", "xhigh"])
 const SECRET_PATCH_KEYS = new Set(
   "apiKey accessToken refreshToken serviceAccount privateKey private_key".split(" "),
 );
+const SECRET_ENV_KEY_RE =
+  /(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH|CREDENTIAL)S?(?:$|_)/i;
+const EMBEDDED_URL_CREDS_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
+const MAX_CAMPAIGN_YAML_BYTES = 65_536;
+const BLOCKER_NEED_TAG_RE =
+  /(?:^|[_:-])(trial_err|yaml|campaign|epoch_baseline|build_loop)(?:$|[_:-])/i;
+const BLOCKER_NEED_SUMMARY_RE =
+  /disallowed editable path|invalid thermite\.yaml|campaign .* not found|epoch baseline|build_loop/i;
+const sha256Hex = (text: S): S => createHash("sha256").update(text, "utf8").digest("hex");
+const computeJudgeDigest = (manifest: CampaignManifest, rawExtra?: Record<S, unknown>): S =>
+  `sha256:${sha256Hex(canonicalizeJudgeContract(manifest, rawExtra))}`;
+const sanitizeRepoId = (raw: S, fallback: S): S => {
+  const clean = raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return clean && clean !== "." && !clean.includes("..") ? clean.slice(0, 64) : fallback;
+};
+function assertNoSecretsOrUrlCreds(val: unknown, pathLabel = "", inEnv = false, depth = 0): void {
+  if (depth > 10 || val === null || val === undefined) return;
+  if (typeof val === "string") {
+    if (EMBEDDED_URL_CREDS_RE.test(val)) {
+      fail(
+        "VALIDATION_ERROR",
+        `Embedded URL credentials are not allowed${pathLabel ? ` in "${pathLabel}"` : ""}.`,
+      );
+    }
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i += 1) {
+      assertNoSecretsOrUrlCreds(val[i], `${pathLabel}[${i}]`, inEnv, depth + 1);
+    }
+    return;
+  }
+  if (typeof val === "object") {
+    for (const [k, v] of Object.entries(val as Record<S, unknown>)) {
+      const nextPath = pathLabel ? `${pathLabel}.${k}` : k;
+      if (SECRET_PATCH_KEYS.has(k)) {
+        fail("VALIDATION_ERROR", `Secret key "${nextPath}" is not allowed in campaign config.`);
+      }
+      if (inEnv && SECRET_ENV_KEY_RE.test(k)) {
+        fail("VALIDATION_ERROR", `Secret-shaped env key "${nextPath}" is not allowed.`);
+      }
+      assertNoSecretsOrUrlCreds(v, nextPath, inEnv || k === "env", depth + 1);
+    }
+  }
+}
+function isEligibleConfigBlockerNeed(n: M.NeedState): boolean {
+  if (n.status !== "open") return false;
+  if (n.kind === "audit_hold" || n.kind === "audit_timeout" || n.kind === "approval") return false;
+  if (n.kind === "build_loop") return true;
+  if (n.kind !== "custom" || n.scope.attemptId !== undefined) return false;
+  return BLOCKER_NEED_TAG_RE.test(n.needId) || BLOCKER_NEED_SUMMARY_RE.test(n.summary);
+}
 const asEffort = (v: unknown): M.ReasoningEffort | undefined =>
   typeof v === "string" && EFFORTS.has(v) ? (v as M.ReasoningEffort) : undefined;
 const trimOpt = (v: unknown): S | undefined =>
@@ -299,7 +380,7 @@ type CampaignMeta = Readonly<{
   manifest?: CampaignManifest;
 }>;
 
-function extractAttemptMetrics(a: M.AttemptState, direction?: "min" | "max", mode?: M.RunMode) {
+function extractAttemptMetrics(a: M.AttemptState, direction?: "min" | "max", mode?: S) {
   const extra = a.verdict?.metrics?.extra;
   const candidatePrimary = finNum(a.verdict?.metrics?.primary) ?? finNum(extra?.candidatePrimary);
   const metricDelta = finNum(a.metricDelta) ?? finNum(a.verdict?.metricDelta);
@@ -745,6 +826,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       if (rid && Number.isFinite(at) && !runAt.has(rid)) runAt.set(rid, iso(at));
     }
   };
+  const effManifest = (r: M.RunState, campaigns: ReadonlyMap<S, CampaignMeta>) =>
+    (r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml).manifest : undefined) ??
+    campaigns.get(r.campaignId)?.manifest;
   const toRun = (
     r: M.RunState,
     ctx: {
@@ -752,19 +836,31 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       campaigns: ReadonlyMap<S, CampaignMeta>;
       machineNames: ReadonlyMap<S, S>;
       providersById: ReadonlyMap<S, ProviderRecord>;
+      pluginProgress?: CampaignProgressOut;
+      pluginProgressResolved?: boolean;
     },
   ) => {
     const { runId, campaignId, mode, status } = r;
     const { curState, campaigns, machineNames, providersById } = ctx;
     const cmp = campaigns.get(campaignId);
-    const manifest = cmp?.manifest;
-    const campaignName = cmp?.name || manifest?.name || undefined;
-    const metricName = manifest?.score?.metric;
-    const metricDirection = manifest?.score?.direction;
+    const runParsed = r.campaignYaml !== undefined ? parseCampaignYaml(r.campaignYaml) : undefined;
+    const manifest = runParsed?.manifest ?? cmp?.manifest;
+    const campaignName =
+      (r.campaignRevision && r.campaignRevision > 0 && runParsed?.manifest?.name) ||
+      cmp?.name ||
+      manifest?.name ||
+      undefined;
+    const primaryEnabled = Prog.hasPrimaryMetric(mode, manifest);
+    const metricName = primaryEnabled ? manifest?.score?.metric : undefined;
+    const metricDirection = primaryEnabled ? manifest?.score?.direction : undefined;
     const gitOnChampion = r.config.gitPolicy?.onChampion ?? manifest?.git?.onChampion;
     const gitBranch = r.config.gitPolicy?.branch ?? manifest?.git?.branch;
+    const currentEpoch = r.judgeEpoch ?? 1;
 
     const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
+    const epochAttempts = runAttempts.filter(
+      (a) => (a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1) === currentEpoch,
+    );
     const attemptsCount = runAttempts.length;
     const promotedCount = runAttempts.filter((a) => a.status === "promoted").length;
     const heldCount = runAttempts.filter((a) => a.status === "held").length;
@@ -776,36 +872,60 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       (n) => n.runId === runId && n.status === "open",
     ).length;
 
-    const judged = runAttempts.filter((a) => a.verdict !== undefined);
-    const sparkPoints: number[] = [];
-    let baselineMetric: number | undefined;
-    for (const a of judged) {
-      const m = extractAttemptMetrics(a, metricDirection, mode);
-      if (baselineMetric === undefined && m.baselinePrimary !== undefined) {
-        baselineMetric = m.baselinePrimary;
-      }
-      if (m.sparkPoint !== undefined) sparkPoints.push(m.sparkPoint);
-    }
-    if (baselineMetric === undefined && sparkPoints.length > 0) {
-      baselineMetric = sparkPoints[0];
-    }
-    const sparkline = sparkPoints.length > 0 ? sparkPoints.slice(-40) : undefined;
-    const champAttempt =
-      (r.championAttemptId ? curState.attempts[r.championAttemptId] : undefined) ??
-      [...runAttempts].reverse().find((a) => a.status === "promoted");
-    const championMetric = champAttempt
-      ? extractAttemptMetrics(champAttempt, metricDirection, mode).sparkPoint
-      : undefined;
-    const rawDelta =
-      baselineMetric !== undefined && championMetric !== undefined && baselineMetric !== 0
-        ? metricDirection === "min"
-          ? ((baselineMetric - championMetric) / Math.abs(baselineMetric)) * 100
-          : ((championMetric - baselineMetric) / Math.abs(baselineMetric)) * 100
-        : champAttempt
-          ? (finNum(champAttempt.metricDelta) ?? finNum(champAttempt.verdict?.metricDelta))
+    let [baselineMetric, championMetric, championDeltaPct, sparkline] = [
+      undefined as number | undefined,
+      undefined as number | undefined,
+      undefined as number | undefined,
+      undefined as number[] | undefined,
+    ];
+    if (primaryEnabled) {
+      const judged = epochAttempts.filter((a) => a.verdict !== undefined);
+      const sparkPoints: number[] = [];
+      baselineMetric =
+        r.epochBaseline?.judgeEpoch === currentEpoch && r.epochBaseline.status === "measured"
+          ? finNum(r.epochBaseline.primary)
           : undefined;
-    const championDeltaPct =
-      rawDelta !== undefined && Number.isFinite(rawDelta) ? Number(rawDelta.toFixed(2)) : undefined;
+      for (const a of judged) {
+        const m = extractAttemptMetrics(a, metricDirection, mode);
+        if (baselineMetric === undefined && m.baselinePrimary !== undefined) {
+          baselineMetric = m.baselinePrimary;
+        }
+        if (m.sparkPoint !== undefined) sparkPoints.push(m.sparkPoint);
+      }
+      if (baselineMetric === undefined && sparkPoints.length > 0) baselineMetric = sparkPoints[0];
+      sparkline = sparkPoints.length > 0 ? sparkPoints.slice(-40) : undefined;
+      const champAttempt =
+        (r.championAttemptId ? curState.attempts[r.championAttemptId] : undefined) ??
+        [...epochAttempts].reverse().find((a) => a.status === "promoted");
+      championMetric = champAttempt
+        ? extractAttemptMetrics(champAttempt, metricDirection, mode).sparkPoint
+        : undefined;
+      const rawDelta =
+        baselineMetric !== undefined && championMetric !== undefined && baselineMetric !== 0
+          ? metricDirection === "min"
+            ? ((baselineMetric - championMetric) / Math.abs(baselineMetric)) * 100
+            : ((championMetric - baselineMetric) / Math.abs(baselineMetric)) * 100
+          : champAttempt
+            ? (finNum(champAttempt.metricDelta) ?? finNum(champAttempt.verdict?.metricDelta))
+            : undefined;
+      championDeltaPct =
+        rawDelta !== undefined && Number.isFinite(rawDelta)
+          ? Number(rawDelta.toFixed(2))
+          : undefined;
+    }
+    const listProg = Prog.summarizeRunForList({
+      run: r,
+      state: curState,
+      manifest,
+      repoUrl: cmp?.repoUrl ?? null,
+      pluginHost,
+      metricName,
+      baselineMetric,
+      championMetric,
+      championDeltaPct,
+      pluginProgress: ctx.pluginProgress,
+      pluginProgressResolved: ctx.pluginProgressResolved,
+    });
 
     const targetDevice = manifest?.device ?? "cpu";
     const allocs = M.getMachineAllocations(r.config.resources);
@@ -871,6 +991,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(activeModel ? { activeModel } : {}),
       ...(r.usage ? { usage: r.usage } : {}),
       ...(r.bootstrap ? { bootstrap: r.bootstrap } : {}),
+      campaignRevision: r.campaignRevision ?? 0,
+      judgeEpoch: currentEpoch,
+      ...(r.judgeContractDigest ? { judgeContractDigest: r.judgeContractDigest } : {}),
+      ...listProg,
     };
   };
   const reqRun = (id: S) => must(st().runs[id], `Run "${id}" not found.`);
@@ -980,6 +1104,69 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     if (val && typeof val === "object" && !Array.isArray(val) && val.plugin === pluginName) {
       await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES ('theme',${JSON.stringify({ plugin: null })}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
     }
+  };
+  const evalRunPolicy = (
+    grant: PolicyGrant,
+    actor: ActorRef,
+    callerKind: PrincipalKind | InternalPrincipalKind | undefined,
+    capability: CoreCapability,
+    run: M.RunState,
+    nowMs: number,
+  ) =>
+    evaluatePolicy(
+      grant,
+      {
+        capability,
+        principalId: actor.principalId,
+        ...(callerKind ? { callerKind } : {}),
+        runId: run.runId,
+        campaignId: run.campaignId,
+      },
+      nowMs,
+    );
+  const resolveRunCampaign = async (run: M.RunState) => {
+    const [row] =
+      await q`SELECT name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${run.campaignId}`;
+    const hasSnapshot = run.campaignYaml !== undefined;
+    if (!hasSnapshot && !row) {
+      fail("NOT_FOUND", `Campaign "${run.campaignId}" not found.`);
+    }
+    const source: "run_snapshot" | "campaign_template" = hasSnapshot
+      ? "run_snapshot"
+      : "campaign_template";
+    const yaml = hasSnapshot ? (run.campaignYaml ?? "") : str(row?.yaml ?? "");
+    const revision = hasSnapshot ? (run.campaignRevision ?? 0) : 0;
+    const judgeEpoch = run.judgeEpoch ?? 1;
+    let rawObj: Record<S, unknown> = {};
+    try {
+      rawObj = parseSimpleYaml(yaml);
+    } catch {
+      rawObj = {};
+    }
+    const parsed = parseCampaignYaml(yaml);
+    const yamlSha256 = sha256Hex(yaml);
+    const judgeContractDigest =
+      run.judgeContractDigest ??
+      (parsed.manifest ? computeJudgeDigest(parsed.manifest, rawObj) : `sha256:${yamlSha256}`);
+    const rowRepoUrl = row?.repo_url == null ? null : str(row.repo_url);
+    const repoUrl = rowRepoUrl || parsed.manifest?.repo || null;
+    const campaignName =
+      (revision > 0 && parsed.manifest?.name) ||
+      (row ? str(row.name ?? "") : "") ||
+      parsed.manifest?.name ||
+      run.campaignId;
+    return {
+      source,
+      yaml,
+      yamlSha256,
+      revision,
+      judgeEpoch,
+      judgeContractDigest,
+      repoUrl,
+      campaignName,
+      rawObj,
+      parsed,
+    };
   };
   let door!: DoorExecutor;
   const handlers: CoreActionHandlers = {
@@ -1193,29 +1380,47 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         loadProvidersById(),
         hydrateRunCreatedAt(runs.map((r) => r.runId)),
       ]);
+      const pluginProg = await Prog.resolvePluginProgressMap(
+        runs,
+        curState,
+        (r) => effManifest(r, campaigns),
+        pluginHost,
+      );
+      const baseCtx = {
+        curState,
+        campaigns,
+        machineNames,
+        providersById,
+        pluginProgressResolved: true,
+      };
       return {
-        runs: runs.map((r) => toRun(r, { curState, campaigns, machineNames, providersById })),
+        runs: runs.map((r) => toRun(r, { ...baseCtx, pluginProgress: pluginProg.get(r.runId) })),
       };
     },
     "runs.get": async ({ runId }, { nowMs }) => {
       const curState = st();
       const r = must(curState.runs[runId], `Run "${runId}" not found.`);
-      const [campaigns, machineNames, providersById] = await Promise.all([
+      const [campaigns, machineNames, providersById, kbRows] = await Promise.all([
         loadCampaignMeta(r.campaignId),
         loadMachineNames(),
         loadProvidersById(),
+        r.mode === "research"
+          ? q`SELECT id,kind,ref,title FROM kb_items WHERE run_id=${runId} AND slot='records' AND kind IN ('source','doc') ORDER BY id DESC LIMIT 80`
+          : Promise.resolve([]),
         hydrateRunCreatedAt([runId]),
       ]);
       const activeJobByLane = new Map<S, S>();
       for (const j of Object.values(curState.jobs)) {
-        if (
-          j.runId === runId &&
-          j.laneId &&
-          (j.status === "running" || j.status === "cancelling")
-        ) {
+        if (j.runId === runId && j.laneId && (j.status === "running" || j.status === "cancelling"))
           activeJobByLane.set(j.laneId, j.jobId);
-        }
       }
+      const detailProg = await Prog.buildRunDetailProgress({
+        run: r,
+        state: curState,
+        manifest: effManifest(r, campaigns),
+        kbRows,
+        pluginHost,
+      });
       const lanes = Object.values(r.lanes).map((l) => {
         const activeJobId = activeJobByLane.get(l.laneId);
         return {
@@ -1237,13 +1442,21 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           }
         : undefined;
       return {
-        ...toRun(r, { curState, campaigns, machineNames, providersById }),
+        ...toRun(r, {
+          curState,
+          campaigns,
+          machineNames,
+          providersById,
+          pluginProgress: detailProg.campaignProgress,
+          pluginProgressResolved: true,
+        }),
         config: { ...r.config },
         ...(r.championAttemptId !== undefined ? { championAttemptId: r.championAttemptId } : {}),
         infraCrashStreak: Math.max(0, Math.trunc(r.infraCrashStreak)),
         lanes,
         directives,
         ...(gitSync ? { gitSync } : {}),
+        ...detailProg,
       };
     },
     "runs.start": async (
@@ -1258,14 +1471,21 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         briefingText,
         ownRunOnly,
       },
-      { nowMs, grant },
+      { nowMs, grant, actor },
     ) => {
       const [cmp] =
         await q`SELECT name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
       const row = must(cmp, `Campaign "${campaignId}" not found.`);
       const mode = row.mode as M.RunMode;
       const cmpName = str(row.name ?? "");
-      const parsed = parseCampaignYaml(str(row.yaml ?? ""));
+      const initialYaml = str(row.yaml ?? "");
+      const parsed = parseCampaignYaml(initialYaml);
+      let initialRaw: Record<S, unknown> = {};
+      try {
+        initialRaw = parseSimpleYaml(initialYaml);
+      } catch {
+        initialRaw = {};
+      }
       const ov = configOverrides as Partial<M.RunConfig> | undefined;
       const ovRes = sanitizeResources(ov?.resources);
       const topRes = sanitizeResources(resources);
@@ -1423,6 +1643,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           }
         : undefined;
 
+      const rawRepoSlug = sanitizeRepoId(mf?.name || cmpName || campaignId, campaignId);
+      let pinnedRepoId = rawRepoSlug;
+      if (!repoUrl && rawRepoSlug.startsWith("matmul-cpu")) {
+        const exactHead = deps.reposDir ? join(deps.reposDir, `${rawRepoSlug}.git`, "HEAD") : "";
+        if (!exactHead || !existsSync(exactHead)) pinnedRepoId = "matmul-cpu";
+      }
+      const initialYamlSha256 = sha256Hex(initialYaml);
+      const initialJudgeDigest = mf
+        ? computeJudgeDigest(mf, initialRaw)
+        : `sha256:${initialYamlSha256}`;
+
       runAt.set(runId, iso(nowMs));
       await disp({
         type: "run.created",
@@ -1430,6 +1661,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         campaignId,
         mode: cfg.mode,
         config: cfg,
+        campaignYaml: initialYaml,
+        yamlSha256: initialYamlSha256,
+        judgeContractDigest: initialJudgeDigest,
+        repoId: pinnedRepoId,
+        actor,
         ...(needsBootstrap ? { initialStatus, bootstrap } : {}),
       });
       return { runId, campaignId, status: initialStatus };
@@ -1438,28 +1674,646 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "runs.resume": (i, c) => setRun(i.runId, "running", c.actor, i.reason),
     "runs.close": (i, c) => setRun(i.runId, "closed", c.actor, i.reason),
     "runs.update_config": async ({ runId, patch, applyMode }, { actor }) => {
-      reqRun(runId);
+      const run = reqRun(runId);
       for (const k of Object.keys(patch)) {
+        if (k === "mode")
+          fail("VALIDATION_ERROR", 'Field "mode" is immutable and cannot be patched.');
         if (SECRET_PATCH_KEYS.has(k))
           fail("VALIDATION_ERROR", `Field "${k}" is not allowed in run config patch.`);
       }
-      let nextPatch = patch as M.RunConfigPatch;
+      const nextPatch = { ...patch } as Record<S, unknown>;
+      if (Object.hasOwn(patch, "resources") && patch.resources !== undefined) {
+        const sanitizedRes = sanitizeResources(patch.resources);
+        const curCamp = await resolveRunCampaign(run).catch(() => null);
+        const dev = curCamp?.parsed.manifest?.device ?? "cpu";
+        assertComputePool(st(), run.mode, dev, sanitizedRes, {
+          excludeRunId: runId,
+          checkHeadroomOnAttached: true,
+        });
+        nextPatch.resources = sanitizedRes;
+      }
+      let typedPatch = nextPatch as M.RunConfigPatch;
       if (patch.models && deps.providerStore) {
         const byId = await loadProvidersById();
-        nextPatch = {
-          ...nextPatch,
+        typedPatch = {
+          ...typedPatch,
           models: validateModelsPatch(patch.models, byId),
         };
       }
       const res = await disp({
         type: "run.config_updated",
         runId,
-        patch: nextPatch,
+        patch: typedPatch,
         ...(applyMode !== undefined ? { applyMode } : {}),
         actor,
       });
       deps.onRunConfigUpdated?.(runId, applyMode);
       return { runId, config: { ...(res.state.runs[runId]?.config ?? {}) } };
+    },
+    "runs.get_campaign": async ({ runId, includeHistory }, { actor, auth, grant, nowMs }) => {
+      const curState = st();
+      const run = must(curState.runs[runId], `Run "${runId}" not found.`);
+      const readDec = evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs);
+      if (!readDec.ok) fail(readDec.code, readDec.reason);
+      const cur = await resolveRunCampaign(run);
+      const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
+      const currentEpoch = cur.judgeEpoch;
+      const hasCurrentEpochAttempts = runAttempts.some(
+        (a) =>
+          (a.judgeEpoch ?? 1) === currentEpoch || a.verdicts.at(-1)?.judgeEpoch === currentEpoch,
+      );
+      const requiresJudgeConfirmation =
+        hasCurrentEpochAttempts || run.championAttemptId !== undefined;
+      const isTerminal = run.status === "completed" || run.status === "closed";
+      const isBootstrap = run.status === "bootstrapping" || run.status === "awaiting_confirmation";
+      const hasWrite = evalRunPolicy(grant, actor, auth.callerKind, "runs:write", run, nowMs).ok;
+      const hasJudge = evalRunPolicy(
+        grant,
+        actor,
+        auth.callerKind,
+        "runs:edit_judge",
+        run,
+        nowMs,
+      ).ok;
+      const canEditScope = !isTerminal && !isBootstrap && hasWrite;
+      const canEditJudge = canEditScope && hasJudge;
+      const blockedReason = isTerminal
+        ? `Run is ${run.status}; clone as a new run to make changes.`
+        : isBootstrap
+          ? `Run is ${run.status}; confirm or retry bootstrap first.`
+          : !hasWrite
+            ? "Grant lacks runs:write permission for this run."
+            : undefined;
+      const tiers = getCampaignFieldTiers(run.mode, runAttempts.length);
+      const manifestObj: Record<S, unknown> = cur.parsed.manifest
+        ? ({ ...cur.parsed.manifest } as Record<S, unknown>)
+        : { ...cur.rawObj };
+      const eb = run.epochBaseline;
+      const epochBaseline = eb
+        ? {
+            judgeEpoch: eb.judgeEpoch,
+            campaignRevision: eb.campaignRevision,
+            baseCommitRef: eb.baseCommitRef,
+            status: eb.status,
+            ...(eb.primary !== undefined ? { primary: eb.primary } : {}),
+            ...(eb.noiseFloor !== undefined ? { noiseFloor: eb.noiseFloor } : {}),
+            ...(eb.falsePositiveRate !== undefined
+              ? { falsePositiveRate: eb.falsePositiveRate }
+              : {}),
+            ...(eb.judgeDigest !== undefined ? { judgeDigest: eb.judgeDigest } : {}),
+            ...(eb.metrics !== undefined ? { metrics: { ...eb.metrics } } : {}),
+            ...(eb.detail !== undefined ? { detail: eb.detail } : {}),
+            ...(eb.measuredAt !== undefined ? { measuredAt: iso(eb.measuredAt) } : {}),
+          }
+        : undefined;
+      const revisions =
+        includeHistory !== false
+          ? (run.campaignRevisions ?? []).map((rev) => ({
+              revision: rev.revision,
+              judgeEpoch: rev.judgeEpoch,
+              tier: rev.tier,
+              changedFields: [...rev.changedFields],
+              ...(rev.reason !== undefined ? { reason: rev.reason } : {}),
+              actor: {
+                principalId: rev.actor.principalId,
+                principalKind: rev.actor.principalKind,
+                ...(rev.actor.grantId !== undefined ? { grantId: rev.actor.grantId } : {}),
+              },
+              at: iso(rev.at),
+              yamlSha256: rev.yamlSha256,
+            }))
+          : undefined;
+      return {
+        runId,
+        campaignId: run.campaignId,
+        campaignName: cur.campaignName,
+        mode: run.mode,
+        status: run.status,
+        repoUrl: cur.repoUrl,
+        revision: cur.revision,
+        judgeEpoch: currentEpoch,
+        judgeContractDigest: cur.judgeContractDigest,
+        source: cur.source,
+        yaml: cur.yaml,
+        yamlSha256: cur.yamlSha256,
+        manifest: manifestObj,
+        mutability: {
+          canEdit: canEditScope,
+          canEditScope,
+          canEditJudge,
+          ...(blockedReason !== undefined ? { blockedReason } : {}),
+          hasCurrentEpochAttempts,
+          requiresJudgeConfirmation,
+          runtimeFields: [...tiers.runtimeFields],
+          scopeFields: [...tiers.scopeFields],
+          judgeFields: [...tiers.judgeFields],
+          immutableFields: [...tiers.immutableFields],
+        },
+        ...(epochBaseline ? { epochBaseline } : {}),
+        ...(revisions !== undefined ? { revisions } : {}),
+      };
+    },
+    "runs.update_campaign": async (
+      {
+        runId,
+        yaml,
+        patch,
+        expectedRevision,
+        applyMode,
+        confirmComparabilityBreak,
+        calibrateAA,
+        resume,
+        resolveBlockingNeeds,
+        reason,
+        dryRun,
+      },
+      { actor, auth, grant, nowMs },
+    ) => {
+      const curState = st();
+      const run = must(curState.runs[runId], `Run "${runId}" not found.`);
+      const writeDec = evalRunPolicy(grant, actor, auth.callerKind, "runs:write", run, nowMs);
+      if (!writeDec.ok) fail(writeDec.code, writeDec.reason);
+      if (run.status === "closed" || run.status === "completed") {
+        fail(
+          "CONFLICT",
+          `Run "${runId}" is ${run.status} and cannot be edited; clone as a new run instead.`,
+        );
+      }
+      if (run.status === "bootstrapping" || run.status === "awaiting_confirmation") {
+        fail(
+          "CONFLICT",
+          `Run "${runId}" is ${run.status}; use runs.confirm_bootstrap or runs.retry_bootstrap instead.`,
+        );
+      }
+
+      const cur = await resolveRunCampaign(run);
+      const prevRev = cur.revision;
+      const prevEpoch = cur.judgeEpoch;
+      if (expectedRevision !== undefined && expectedRevision !== prevRev) {
+        fail(
+          "CONFLICT",
+          `Revision conflict on run "${runId}": expected revision ${expectedRevision}, current revision is ${prevRev}.`,
+        );
+      }
+
+      let nextYaml: S;
+      let nextManifest: CampaignManifest;
+      let nextRaw: Record<S, unknown>;
+      const warnings: S[] = [];
+
+      if (yaml !== undefined) {
+        check(
+          Buffer.byteLength(yaml, "utf8") <= MAX_CAMPAIGN_YAML_BYTES,
+          "VALIDATION_ERROR",
+          `Campaign YAML exceeds ${MAX_CAMPAIGN_YAML_BYTES} byte limit.`,
+        );
+        try {
+          nextRaw = parseSimpleYaml(yaml);
+        } catch (err) {
+          return fail("VALIDATION_ERROR", err instanceof Error ? err.message : String(err));
+        }
+        assertNoSecretsOrUrlCreds(nextRaw);
+        const rawEp = nextRaw.editable_paths ?? nextRaw.editablePaths;
+        if (Array.isArray(rawEp)) {
+          const epChk = validateEditablePaths(rawEp.map((x) => (typeof x === "string" ? x : "")));
+          if (!epChk.valid) {
+            return fail(
+              "VALIDATION_ERROR",
+              `Invalid editable_paths entry: ${epChk.invalid.map((x) => JSON.stringify(x)).join(", ")}.`,
+            );
+          }
+        }
+        const parsedNext = parseCampaignYaml(yaml, { strict: true });
+        if (!parsedNext.valid || !parsedNext.manifest) {
+          return fail("VALIDATION_ERROR", parsedNext.errors.join("; ") || "Invalid campaign YAML.");
+        }
+        nextManifest = parsedNext.manifest;
+        nextYaml = yaml;
+        warnings.push(...parsedNext.warnings);
+      } else {
+        if (!cur.parsed.valid || !cur.parsed.manifest) {
+          return fail(
+            "VALIDATION_ERROR",
+            'Current campaign YAML is invalid; provide full "yaml" to replace it.',
+          );
+        }
+        assertNoSecretsOrUrlCreds(patch);
+        const patchedManifest = applyCampaignManifestPatch(cur.parsed.manifest, patch ?? {});
+        const preDiff = classifyCampaignDiff(cur.parsed.manifest, patchedManifest, {
+          prevRaw: cur.rawObj,
+        });
+        const topKeys = [...new Set([...preDiff.changedFields, ...Object.keys(patch ?? {})])];
+        nextYaml = patchCampaignYamlTopLevel(cur.yaml, topKeys, patchedManifest);
+        check(
+          Buffer.byteLength(nextYaml, "utf8") <= MAX_CAMPAIGN_YAML_BYTES,
+          "VALIDATION_ERROR",
+          `Campaign YAML exceeds ${MAX_CAMPAIGN_YAML_BYTES} byte limit.`,
+        );
+        nextRaw = parseSimpleYaml(nextYaml);
+        const reParsed = parseCampaignYaml(nextYaml, { strict: true });
+        if (!reParsed.valid || !reParsed.manifest) {
+          return fail(
+            "VALIDATION_ERROR",
+            reParsed.errors.join("; ") || "Invalid patched campaign YAML.",
+          );
+        }
+        nextManifest = reParsed.manifest;
+        warnings.push(...reParsed.warnings);
+      }
+
+      const prevManifestBase: CampaignManifest = cur.parsed.manifest ?? {
+        name: cur.campaignName,
+        mode: run.mode,
+        ...(cur.repoUrl ? { repo: cur.repoUrl } : {}),
+        device: "cpu",
+        editable_paths: ["**"],
+        score: { metric: "time_s", direction: "min", minEffect: 0.03 },
+        scoreExplicit: false,
+        git: { onChampion: "none" },
+        live: false,
+      };
+      const prevForDiff: CampaignManifest = {
+        ...prevManifestBase,
+        ...(prevManifestBase.repo === undefined && cur.repoUrl ? { repo: cur.repoUrl } : {}),
+      };
+      const nextForDiff: CampaignManifest = {
+        ...nextManifest,
+        ...(nextManifest.repo === undefined && prevManifestBase.repo === undefined && cur.repoUrl
+          ? { repo: cur.repoUrl }
+          : {}),
+      };
+
+      const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
+      const hasCurrentEpochAttempts = runAttempts.some(
+        (a) => (a.judgeEpoch ?? 1) === prevEpoch || a.verdicts.at(-1)?.judgeEpoch === prevEpoch,
+      );
+      const hasChampion = run.championAttemptId !== undefined;
+      const classification = classifyCampaignDiff(prevForDiff, nextForDiff, {
+        attemptsCount: runAttempts.length,
+        hasCurrentEpochAttempts,
+        hasChampion,
+        prevRaw: cur.rawObj,
+        nextRaw,
+      });
+
+      const immutableList = [...classification.immutableFields];
+      if (nextManifest.mode !== run.mode && !immutableList.includes("mode")) {
+        immutableList.push("mode");
+      }
+      if (immutableList.length > 0) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `Immutable field(s) cannot be edited in place: ${immutableList.join(", ")}. Clone as a new run instead.`,
+          { immutableFields: immutableList },
+        );
+      }
+
+      const isDryRun = dryRun === true;
+      if (classification.tier === "judge") {
+        const judgeDec = evalRunPolicy(
+          grant,
+          actor,
+          auth.callerKind,
+          "runs:edit_judge",
+          run,
+          nowMs,
+        );
+        if (!judgeDec.ok) {
+          if (isDryRun) {
+            warnings.push(
+              'Grant lacks "runs:edit_judge"; committing this Tier 3 edit requires runs:edit_judge.',
+            );
+          } else {
+            fail(judgeDec.code, judgeDec.reason);
+          }
+        }
+        if (!isDryRun && classification.requiresJudgeConfirmation && !confirmComparabilityBreak) {
+          fail(
+            "CONFLICT",
+            "Tier 3 judge/evaluation contract edit breaks comparability with existing attempts. Re-submit with confirmComparabilityBreak: true.",
+          );
+        }
+      }
+
+      const changedSet = new Set(classification.changedFields);
+      const changed = classification.changed || (!cur.parsed.valid && cur.yaml !== nextYaml);
+
+      // Domain validations: models, resources/device, git refs, KB collections & briefing items
+      let validatedModels: M.RunModelConfig | null | undefined;
+      if (changedSet.has("models")) {
+        const rawModels =
+          nextManifest.models ?? (nextManifest.model ? { default: nextManifest.model } : undefined);
+        if (rawModels) {
+          if (deps.providerStore) {
+            const byId = await loadProvidersById();
+            validatedModels = validateModelsPatch(rawModels, byId) as M.RunModelConfig;
+          } else {
+            validatedModels = rawModels;
+          }
+        } else {
+          validatedModels = null;
+        }
+      }
+
+      let sanitizedResources: M.ResourceAllocation | undefined;
+      const resourcesChanged = changedSet.has("resources");
+      const deviceChanged = changedSet.has("device");
+      if (resourcesChanged || deviceChanged) {
+        sanitizedResources = resourcesChanged
+          ? sanitizeResources(nextManifest.resources)
+          : run.config.resources;
+        assertComputePool(curState, run.mode, nextManifest.device, sanitizedResources, {
+          excludeRunId: runId,
+          checkHeadroomOnAttached: true,
+        });
+      }
+
+      if (changedSet.has("git.branch") && nextManifest.git.branch) {
+        normalizeBranchRef(nextManifest.git.branch, "branch");
+      }
+      if (changedSet.has("git.base") && nextManifest.git.base) {
+        normalizeBranchRef(nextManifest.git.base, "base");
+      }
+
+      const kbChanged =
+        changedSet.has("knowledge.readableCollections") ||
+        changedSet.has("knowledge.ownRunOnly") ||
+        changedSet.has("knowledge.briefing") ||
+        changedSet.has("knowledge.briefingItemIds");
+      let nextKbScope:
+        | {
+            collectionId: S;
+            collections: S[];
+            ownRunOnly: boolean;
+            briefing: M.RunBriefingEntry[];
+          }
+        | undefined;
+      if (kbChanged) {
+        const campColId =
+          run.config.kb?.collectionId ??
+          (await ensureCampaignCollection(run.campaignId, cur.campaignName)).collectionId;
+        const verifiedReadable = await verifyReadableCollectionIds(
+          nextManifest.knowledge?.readableCollections ?? [],
+          grant,
+        );
+        const collections = [...new Set([campColId, ...verifiedReadable])];
+        const ownRunOnly = nextManifest.knowledge?.ownRunOnly ?? run.config.kb?.ownRunOnly ?? false;
+        const allowedSet = new Set(collections);
+        const briefing: M.RunBriefingEntry[] = [];
+        const seenItemIds = new Set<number>();
+        for (const itemId of nextManifest.knowledge?.briefingItemIds ?? []) {
+          const item = must(
+            (await kb.getItem(itemId)) ?? undefined,
+            `Briefing KB item "${itemId}" not found.`,
+          );
+          check(
+            allowedSet.has(item.collectionId),
+            "FORBIDDEN",
+            `Briefing KB item "${itemId}" is outside this run's readable KB collections.`,
+          );
+          check(
+            item.kind !== "transcript",
+            "VALIDATION_ERROR",
+            `Transcript KB item "${itemId}" cannot be attached as a run briefing.`,
+          );
+          seenItemIds.add(item.itemId);
+          briefing.push({
+            itemId: item.itemId,
+            collectionId: item.collectionId,
+            title: item.title,
+            content: item.content.slice(0, 8_000),
+            kind: item.kind,
+            version: item.version,
+          });
+        }
+        for (const entry of nextManifest.knowledge?.briefing ?? []) {
+          if (entry.itemId !== undefined && seenItemIds.has(entry.itemId)) continue;
+          const content = entry.content.trim();
+          if (!content) continue;
+          briefing.push({
+            ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
+            ...(entry.collectionId !== undefined ? { collectionId: entry.collectionId } : {}),
+            title: entry.title,
+            content: content.slice(0, 16_000),
+            ...(entry.kind !== undefined ? { kind: entry.kind } : { kind: "note" }),
+            ...(entry.version !== undefined ? { version: entry.version } : {}),
+          });
+        }
+        nextKbScope = { collectionId: campColId, collections, ownRunOnly, briefing };
+      }
+
+      const unifiedDiff = buildUnifiedDiff(cur.yaml, nextYaml, "thermite.yaml");
+      const nextYamlSha256 = sha256Hex(nextYaml);
+      const nextJudgeDigest = computeJudgeDigest(nextManifest, nextRaw);
+      const nextRev = changed ? prevRev + 1 : prevRev;
+      const nextEpoch = classification.epochBumped ? prevEpoch + 1 : prevEpoch;
+      const appliedTier: M.CampaignEditTier =
+        changed && classification.tier === "none" ? "scope" : classification.tier;
+
+      if (isDryRun) {
+        return {
+          runId,
+          dryRun: true,
+          changed,
+          revision: nextRev,
+          previousRevision: prevRev,
+          judgeEpoch: nextEpoch,
+          previousJudgeEpoch: prevEpoch,
+          epochBumped: classification.epochBumped,
+          requiresRebaseline: classification.requiresRebaseline,
+          appliedTier,
+          changedFields: [...classification.changedFields],
+          diff: classification.diff.map((d) => ({ ...d })),
+          unifiedDiff,
+          yaml: nextYaml,
+          yamlSha256: nextYamlSha256,
+          judgeContractDigest: nextJudgeDigest,
+          status: run.status,
+          resumed: false,
+          resolvedNeedIds: [],
+          warnings,
+        };
+      }
+
+      if (changed) {
+        const configPatch: Record<S, unknown> = {};
+        if (changedSet.has("models")) configPatch.models = validatedModels;
+        if (resourcesChanged) {
+          configPatch.resources = sanitizedResources
+            ? {
+                cpuCores: sanitizedResources.cpuCores,
+                memoryMb: sanitizedResources.memoryMb,
+                gpuCount: sanitizedResources.gpuCount,
+                gpuMemoryMb: sanitizedResources.gpuMemoryMb,
+                machineId: sanitizedResources.machineId,
+                machines: sanitizedResources.machines,
+              }
+            : {
+                cpuCores: undefined,
+                memoryMb: undefined,
+                gpuCount: undefined,
+                gpuMemoryMb: undefined,
+                machineId: undefined,
+                machines: undefined,
+              };
+        }
+        if (
+          changedSet.has("limits.maxTurns") ||
+          changedSet.has("limits.maxAttempts") ||
+          changedSet.has("limits.maxDurationMs") ||
+          changedSet.has("limits.maxSpendUsd")
+        ) {
+          configPatch.caps = {
+            maxTurns: nextManifest.limits?.maxTurns,
+            maxAttempts: nextManifest.limits?.maxAttempts,
+            maxDurationMs: nextManifest.limits?.maxDurationMs,
+            maxSpendUsd: nextManifest.limits?.maxSpendUsd,
+          };
+        }
+        if (changedSet.has("limits.timeoutMs")) {
+          configPatch.defaultJobTimeoutMs =
+            nextManifest.limits?.timeoutMs ?? M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+        }
+        if (changedSet.has("live")) configPatch.live = nextManifest.live;
+        if (
+          changedSet.has("git.onChampion") ||
+          changedSet.has("git.branch") ||
+          changedSet.has("git.base")
+        ) {
+          configPatch.gitPolicy = {
+            onChampion: nextManifest.git.onChampion,
+            branch: nextManifest.git.branch,
+            base: nextManifest.git.base,
+          };
+        }
+        if (nextKbScope) {
+          await kb.setRunScope(runId, {
+            ownRunOnly: nextKbScope.ownRunOnly,
+            collections: nextKbScope.collections,
+          });
+          configPatch.kb = {
+            collectionId: nextKbScope.collectionId,
+            readableCollections: nextKbScope.collections,
+            ownRunOnly: nextKbScope.ownRunOnly,
+            briefing: nextKbScope.briefing.length ? nextKbScope.briefing : undefined,
+          };
+        }
+
+        const evTier: Exclude<M.CampaignRevisionTier, "initial" | "bootstrap"> =
+          appliedTier === "judge" ? "judge" : appliedTier === "runtime" ? "runtime" : "scope";
+        if (evTier === "judge" && calibrateAA) {
+          deps.onRunCampaignUpdated?.({
+            runId,
+            tier: evTier,
+            applyMode,
+            calibrateAA: true,
+            epochBumped: classification.epochBumped,
+            requiresRebaseline: classification.requiresRebaseline,
+            judgeEpoch: nextEpoch,
+          });
+        }
+        await disp({
+          type: "run.campaign_updated",
+          runId,
+          yaml: nextYaml,
+          yamlSha256: nextYamlSha256,
+          revision: nextRev,
+          tier: evTier,
+          changedFields: [...classification.changedFields],
+          judgeEpoch: nextEpoch,
+          epochBumped: classification.epochBumped,
+          judgeContractDigest: nextJudgeDigest,
+          requiresRebaseline: classification.requiresRebaseline,
+          ...(Object.keys(configPatch).length > 0
+            ? { configPatch: configPatch as M.RunConfigPatch }
+            : {}),
+          ...(applyMode !== undefined ? { applyMode } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+          actor,
+        });
+        if (evTier === "judge") {
+          const judgeScope = {
+            runId,
+            campaignId: run.campaignId,
+            revision: nextRev,
+            judgeEpoch: nextEpoch,
+            changedFields: [...classification.changedFields],
+            yamlSha256: nextYamlSha256,
+          };
+          await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'runs.update_campaign.judge','runs:edit_judge',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(judgeScope)}::jsonb)`;
+        }
+        if (!(evTier === "judge" && calibrateAA)) {
+          deps.onRunCampaignUpdated?.({
+            runId,
+            tier: evTier,
+            applyMode,
+            calibrateAA: false,
+            epochBumped: classification.epochBumped,
+            requiresRebaseline: classification.requiresRebaseline,
+            judgeEpoch: nextEpoch,
+          });
+        }
+        if (applyMode === "apply_now" && !deps.onRunCampaignUpdated) {
+          deps.onRunConfigUpdated?.(runId, applyMode);
+        }
+      }
+
+      const resolvedNeedIds: S[] = [];
+      if (resolveBlockingNeeds) {
+        const eligibleNeeds = filt(
+          st().needs,
+          (n) => n.runId === runId && isEligibleConfigBlockerNeed(n),
+        );
+        for (const need of eligibleNeeds) {
+          const resKind: M.NeedResolution = need.kind === "build_loop" ? "override" : "dismiss";
+          await disp({
+            type: "need.resolved",
+            needId: need.needId,
+            runId,
+            resolution: resKind,
+            note: reason || "Resolved via runs.update_campaign",
+            actor,
+          });
+          resolvedNeedIds.push(need.needId);
+        }
+      }
+
+      let resumed = false;
+      const latestRun = st().runs[runId];
+      if (resume && latestRun?.status === "paused") {
+        await disp({
+          type: "run.status_changed",
+          runId,
+          status: "running",
+          reason: reason || "campaign_updated_resume",
+          actor,
+        });
+        resumed = true;
+      }
+
+      const finalStatus = st().runs[runId]?.status ?? run.status;
+      return {
+        runId,
+        dryRun: false,
+        changed,
+        revision: nextRev,
+        previousRevision: prevRev,
+        judgeEpoch: nextEpoch,
+        previousJudgeEpoch: prevEpoch,
+        epochBumped: classification.epochBumped,
+        requiresRebaseline: classification.requiresRebaseline,
+        appliedTier,
+        changedFields: [...classification.changedFields],
+        diff: classification.diff.map((d) => ({ ...d })),
+        unifiedDiff,
+        yaml: nextYaml,
+        yamlSha256: nextYamlSha256,
+        judgeContractDigest: nextJudgeDigest,
+        status: finalStatus,
+        resumed,
+        resolvedNeedIds,
+        warnings,
+      };
     },
     "runs.confirm_bootstrap": async ({ runId, yaml, patch }, { actor }) => {
       const run = reqRun(runId);
@@ -1515,11 +2369,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         excludeRunId: runId,
         checkHeadroomOnAttached: true,
       });
-      await q`UPDATE thermite_campaigns SET yaml=${finalYaml},mode=${p.mode} WHERE campaign_id=${run.campaignId}`;
+      let confirmedRaw: Record<S, unknown> = {};
+      try {
+        confirmedRaw = parseSimpleYaml(finalYaml);
+      } catch {
+        confirmedRaw = {};
+      }
       await disp({
         type: "run.bootstrap_confirmed",
         runId,
         yaml: finalYaml,
+        yamlSha256: sha256Hex(finalYaml),
+        judgeContractDigest: computeJudgeDigest(confirmedManifest, confirmedRaw),
         ...(nextPatch ? { config: nextPatch } : {}),
         actor,
       });
@@ -1582,13 +2443,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const at = Number(row.at);
         if (aid && Number.isFinite(at) && !createdByAtt.has(aid)) createdByAtt.set(aid, iso(at));
       }
-      const direction = campaigns.get(run.campaignId)?.manifest?.score?.direction;
+      const manifest = effManifest(run, campaigns);
+      const primaryEnabled = Prog.hasPrimaryMetric(run.mode, manifest);
+      const direction = manifest?.score?.direction;
       return {
         attempts: arr.map((a) => {
           const m = extractAttemptMetrics(a, direction, run.mode);
+          const extraMetrics = Prog.extractAttemptExtraMetrics(a);
+          const goalChecks = Prog.extractAttemptGoalChecks(a);
           const createdAt =
             createdByAtt.get(a.attemptId) ??
             (a.verdicts[0]?.judgedAt !== undefined ? iso(a.verdicts[0].judgedAt) : undefined);
+          const lastVerdict = a.verdicts.at(-1);
           return {
             attemptId: a.attemptId,
             runId: a.runId,
@@ -1600,13 +2466,22 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...(a.parentId !== undefined ? { parentId: a.parentId } : {}),
             ...(a.judgePlugin !== undefined ? { judgePlugin: a.judgePlugin } : {}),
             ...(a.verdict?.outcome !== undefined ? { verdictOutcome: a.verdict.outcome } : {}),
-            ...(m.metricDelta !== undefined ? { metricDelta: m.metricDelta } : {}),
+            ...(primaryEnabled && m.metricDelta !== undefined
+              ? { metricDelta: m.metricDelta }
+              : {}),
             ...(m.baselinePrimary !== undefined ? { baselinePrimary: m.baselinePrimary } : {}),
             ...(m.candidatePrimary !== undefined ? { candidatePrimary: m.candidatePrimary } : {}),
             ...(a.verdict?.summary !== undefined ? { verdictSummary: a.verdict.summary } : {}),
             ...(createdAt !== undefined ? { createdAt } : {}),
             ...(a.model !== undefined ? { model: a.model } : {}),
             ...(a.usage !== undefined ? { usage: a.usage } : {}),
+            campaignRevision: lastVerdict?.campaignRevision ?? a.campaignRevision ?? 0,
+            judgeEpoch: lastVerdict?.judgeEpoch ?? a.judgeEpoch ?? 1,
+            ...(lastVerdict?.judgeDigest !== undefined
+              ? { judgeDigest: lastVerdict.judgeDigest }
+              : {}),
+            ...(extraMetrics ? { extraMetrics } : {}),
+            ...(goalChecks ? { goalChecks } : {}),
           };
         }),
       };
@@ -1633,9 +2508,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       return { attemptId, runId, invalidated: true };
     },
     "promotions.approve": async ({ runId, attemptId }, { actor }) => {
+      const run = reqRun(runId);
       const a = reqAtt(runId, attemptId);
       const ok = !["held", "invalidated", "declined"].includes(a.status) && !a.pendingNeedId;
       check(ok, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
+      const attEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+      const runEpoch = run.judgeEpoch ?? 1;
+      check(
+        attEpoch === runEpoch,
+        "CONFLICT",
+        `Attempt "${attemptId}" was judged under Epoch ${attEpoch}; rejudge under current Epoch ${runEpoch} (attempts.rejudge) before promoting.`,
+      );
       const ev1 = { type: "attempt.promoted" as const, runId, attemptId, commitRef: a.commitRef };
       await disp({ ...ev1, metricDelta: a.metricDelta ?? a.verdict?.metricDelta ?? 0, actor });
       return { attemptId, runId, promoted: true };
@@ -2272,7 +3155,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     handlers,
     installedPluginPrefixes: deps.installedPluginPrefixes,
     onAudit: async (e) => {
-      await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok) VALUES (${iso(e.at)},${e.action},${e.capability},${e.principalId},${e.principalKind},${e.grantId},TRUE)`;
+      if (e.scope) {
+        await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(e.at)},${e.action},${e.capability},${e.principalId},${e.principalKind},${e.grantId},TRUE,${JSON.stringify(e.scope)}::jsonb)`;
+      } else {
+        await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok) VALUES (${iso(e.at)},${e.action},${e.capability},${e.principalId},${e.principalKind},${e.grantId},TRUE)`;
+      }
     },
   });
   return door;

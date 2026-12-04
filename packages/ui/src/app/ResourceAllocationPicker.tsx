@@ -1100,6 +1100,7 @@ export function ResourceAllocationPicker({
   disabled = false,
   compact = false,
   multiMachine = false,
+  autoAttachDefault = true,
   targetDevice = "cpu",
   validationError,
 }: {
@@ -1111,6 +1112,7 @@ export function ResourceAllocationPicker({
   disabled?: boolean;
   compact?: boolean;
   multiMachine?: boolean;
+  autoAttachDefault?: boolean;
   targetDevice?: string;
   validationError?: string | null;
 }) {
@@ -1130,7 +1132,12 @@ export function ResourceAllocationPicker({
   // auto-set gpuCount >= 1 when switching to a GPU pool on an attached matching machine.
   useEffect(() => {
     if (!multiMachine || disabled) return;
-    if (attached.length === 0 && !userRemovedAllRef.current && onlineMachines.length > 0) {
+    if (
+      autoAttachDefault &&
+      attached.length === 0 &&
+      !userRemovedAllRef.current &&
+      onlineMachines.length > 0
+    ) {
       const def = defaultMultiMachineAllocation(machines, pool, openRuns);
       if (def.machines?.length) {
         onChange(def);
@@ -1157,6 +1164,7 @@ export function ResourceAllocationPicker({
     }
   }, [
     multiMachine,
+    autoAttachDefault,
     disabled,
     attached,
     machines,

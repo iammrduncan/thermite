@@ -11,7 +11,12 @@ import {
   matchesEditablePaths,
   type WorktreeManager,
 } from "../walls/index.ts";
-import { type JudgeEvalExtras, STATISTICAL_JUDGE_ID } from "./judge.ts";
+import {
+  type GoalCheckOutcome,
+  type JudgeEvalExtras,
+  type ResearchVerdictDetails,
+  STATISTICAL_JUDGE_ID,
+} from "./judge.ts";
 import * as Res from "./research.ts";
 import type { ScoreDirection } from "./stats.ts";
 
@@ -359,9 +364,11 @@ export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5 & D6>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
 type TB2 = { parentId?: string; machineId: string; deviceIds?: Strs; editablePaths?: Strs };
 type TB3 = { instructions: string; prompt: string; commitMessage?: string; judgeId?: string };
+type EpochProv = { campaignRevision?: number; judgeEpoch?: number; judgeDigest?: string };
 type TrialBase = TB1 &
   TB2 &
-  TB3 & { turnSignal?: AbortSignal; runSignal?: AbortSignal; specOverride?: M.ModelSpec };
+  TB3 &
+  EpochProv & { turnSignal?: AbortSignal; runSignal?: AbortSignal; specOverride?: M.ModelSpec };
 type MS1 = { snapshotDir: string; direction?: ScoreDirection; minEffect?: number };
 type MSpec = MS1 & {
   blocks?: number;
@@ -372,7 +379,9 @@ type MSpec = MS1 & {
 };
 export type HillClimbAttemptRequest = R<TrialBase & MSpec>;
 type RJ1 = { runId: string; attemptId: string; reason: string; baselineCommitRef?: string };
-export type RejudgeAttemptRequest = R<RJ1 & MSpec & { actor?: ActorRef; judgeId?: string }>;
+export type RejudgeAttemptRequest = R<
+  RJ1 & MSpec & EpochProv & { actor?: ActorRef; judgeId?: string }
+>;
 type GC1 = { id: string; run: string; metric?: string; op?: ThresholdOp };
 export type GoalCheckSpec = R<GC1 & { value?: number; review?: boolean }>;
 type GA1 = { snapshotDir?: string; goals: readonly GoalCheckSpec[]; reviewPanel?: boolean };
@@ -909,6 +918,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         summary,
         model: turn.provenance,
         ...uOpt,
+        ...(req.campaignRevision !== undefined ? { campaignRevision: req.campaignRevision } : {}),
+        ...(req.judgeEpoch !== undefined ? { judgeEpoch: req.judgeEpoch } : {}),
       });
       return { abortedBySwitch: false as const, wt, turn, commit };
     } catch (e) {
@@ -935,11 +946,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     ctx: JCtx & JudgeEvalExtras,
     ref: string,
     on?: M.VerdictOutcome,
+    prov?: EpochProv,
   ) {
     const { verdict, judgePlugin, judgeVersion } = await j.evaluate(ctx);
     const { runId, attemptId, rejudgeOf } = ctx;
     const jEv = { type: "attempt.judged" as const, runId, attemptId, verdict, judgePlugin };
-    await dispatch({ ...jEv, judgeVersion, rejudgeOf });
+    await dispatch({
+      ...jEv,
+      judgeVersion,
+      rejudgeOf,
+      ...(prov?.campaignRevision !== undefined ? { campaignRevision: prov.campaignRevision } : {}),
+      ...(prov?.judgeEpoch !== undefined ? { judgeEpoch: prov.judgeEpoch } : {}),
+      ...(prov?.judgeDigest !== undefined ? { judgeDigest: prov.judgeDigest } : {}),
+    });
     const att = st().attempts[attemptId];
     const held = att?.status === "held" || att?.pendingNeedId !== undefined;
     const promoted = !rejudgeOf && Boolean(on && verdict.outcome === on && !held);
@@ -1053,6 +1072,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         { ...j1, ...j2, ...j3 },
         commit.commitRef,
         "improve",
+        {
+          campaignRevision: req.campaignRevision,
+          judgeEpoch: req.judgeEpoch,
+          judgeDigest: req.judgeDigest,
+        },
       );
       return { ...b1, ...res, ...tail };
     } finally {
@@ -1099,7 +1123,18 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
       ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
     };
-    const { verdict } = await judgeAndPromote(judge, { ...j1, ...j2, ...j3 }, prev.commitRef);
+    const curRun = st().runs[runId];
+    const { verdict } = await judgeAndPromote(
+      judge,
+      { ...j1, ...j2, ...j3 },
+      prev.commitRef,
+      undefined,
+      {
+        campaignRevision: req.campaignRevision ?? curRun?.campaignRevision,
+        judgeEpoch: req.judgeEpoch ?? curRun?.judgeEpoch,
+        judgeDigest: req.judgeDigest,
+      },
+    );
     return { jobId: job.jobId, verdict, attempt: st().attempts[attemptId] };
   }
   async function runGoalAttempt(req: GoalAttemptRequest) {
@@ -1116,21 +1151,45 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const { wt, turn, commit } = trial;
     try {
       let [vOk, tOk, primary] = [1, 1, undefined as number | undefined];
+      const goalChecks: GoalCheckOutcome[] = [];
       for (const g of req.goals) {
-        const j1 = { runId, attemptId, laneId, deviceIds: req.deviceIds ?? [] };
+        const j1 = { runId, attemptId, laneId, deviceIds: req.deviceIds ?? [], goalId: g.id };
         const j = { ...j1, kind: "experiment" as const, commitRef: commit.commitRef };
         const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
         const c2 = { role: "goal_check" as const, goalId: g.id, command: g.run };
         const res = await execJob(j, machineId, { ...c1, ...c2 });
-        if (res.outcome !== "ok" || res.passed === false) vOk = 0;
+        const vPass = res.outcome === "ok" && res.passed !== false;
+        if (!vPass) vOk = 0;
+        let [actual, tPass] = [undefined as number | undefined, true];
         if (g.metric && g.op && g.value !== undefined) {
           const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
-          if (Number.isFinite(val)) primary = val;
-          if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+          if (Number.isFinite(val)) [primary, actual] = [val, val];
+          tPass = evaluateThreshold(val, g.op, g.value);
+          if (!tPass) tOk = 0;
+        }
+        const passed = vPass && tPass;
+        const detail = !vPass
+          ? `Job ${res.outcome}${res.errorHash ? ` (${res.errorHash})` : ""}`.slice(0, 200)
+          : !tPass
+            ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
+            : undefined;
+        if (goalChecks.length < 50) {
+          goalChecks.push({
+            goalId: g.id,
+            command: g.run.slice(0, 200),
+            jobOutcome: res.outcome,
+            passed,
+            ...(g.metric ? { metric: g.metric } : {}),
+            ...(g.op ? { op: g.op } : {}),
+            ...(g.value !== undefined ? { target: g.value } : {}),
+            ...(actual !== undefined ? { actual } : {}),
+            ...(detail ? { detail } : {}),
+          });
         }
       }
       const reviewReq = Boolean(req.reviewPanel || req.goals.some((g) => g.review));
       const cm: Record<string, number> = { verifiersPassed: vOk, thresholdsPassed: tOk };
+      let reviewStatus: "passed" | "failed" | "pending" | undefined;
       if (reviewReq) {
         const dl = now() + M.DEFAULT_BREAKER_CONFIG.auditTimeoutMs;
         const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
@@ -1153,11 +1212,24 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           }
         }
         const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
+        reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
       }
       if (primary !== undefined) cm.primary = primary;
-      const jCtx = { runId, attemptId, mode: "goal" as const, candidateMetrics: cm };
-      const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass");
+      const jCtx: JCtx & JudgeEvalExtras = {
+        runId,
+        attemptId,
+        mode: "goal",
+        candidateMetrics: cm,
+        goalChecks,
+        reviewRequired: reviewReq,
+        ...(reviewStatus ? { reviewStatus } : {}),
+      };
+      const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass", {
+        campaignRevision: req.campaignRevision,
+        judgeEpoch: req.judgeEpoch,
+        judgeDigest: req.judgeDigest,
+      });
       const tail = doneTail(turn.events, commit.changedFiles);
       return { attemptId, commitRef: commit.commitRef, ...res, ...tail };
     } finally {
@@ -1170,7 +1242,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const run = requireActiveRun(runId);
     const { archived, blocked } = await Res.fetchAndArchiveSeeds(seeds, req.fetchOptions);
     const collected: Res.ResearchCitation[] = [];
-    const [aid, laneId] = [req.attemptId ?? `${runId}:report`, req.laneId ?? "research"];
+    const baseAid = `${runId}:report`;
+    let aid = req.attemptId ?? baseAid;
+    if (!req.attemptId && st().attempts[aid]) {
+      let n = 2;
+      while (st().attempts[`${baseAid}:${n}`]) n += 1;
+      aid = `${baseAid}:${n}`;
+    }
+    const laneId = req.laneId ?? "research";
     const kbCtx: EngineKbContext = { run, role: "research", laneId, attemptId: aid };
     const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
     const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
@@ -1182,6 +1261,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ...t1,
       ...t2,
       tools: [...buildResearchTools(archived, collected), ...kbTools],
+    });
+    await dispatch({
+      type: "attempt.submitted",
+      runId,
+      laneId,
+      attemptId: aid,
+      commitRef: "",
+      summary: `Research synthesis: ${topic}`.slice(0, 200),
+      model: turn.provenance,
     });
     await recordUsage({
       runId,
@@ -1207,8 +1295,47 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const report = Res.synthesizeResearchReport({ ...repIn, rounds: reportRounds });
     const [vq, fq, sa] = [verified.length, rejected.length, archived.length];
     const cm = { verifiedQuotes: vq, fabricatedQuotes: fq, sourcesArchived: sa };
-    const rCtx = { runId, attemptId: aid, mode: "research" as const, candidateMetrics: cm };
-    const { verdict } = await judge.evaluate(rCtx);
+    const researchDetails: ResearchVerdictDetails = {
+      topic: topic.slice(0, 200),
+      reportRef: `report:${aid}`,
+      archived: archived.slice(0, 40).map((s) => ({
+        sourceId: s.sourceId,
+        title: (s.title || s.url).slice(0, 200),
+        url: s.url.slice(0, 500),
+        sha256Short: s.sha256.slice(0, 12),
+        bytes: s.bytes,
+      })),
+      blocked: blocked
+        .slice(0, 40)
+        .map((b) => ({ url: b.url.slice(0, 500), reason: b.reason.slice(0, 200) })),
+      verifiedCitations: verified.slice(0, 20).map((c) => ({
+        sourceId: c.sourceId,
+        title: (c.title || c.url).slice(0, 200),
+        url: c.url.slice(0, 500),
+        quote: c.quote.slice(0, 300),
+        ...(c.claim ? { claim: c.claim.slice(0, 200) } : {}),
+      })),
+      rejectedCitations: rejected.slice(0, 20).map((c) => ({
+        sourceId: c.sourceId,
+        quote: c.quote.slice(0, 300),
+        reason: c.reason.slice(0, 200),
+      })),
+    };
+    const { verdict, judgePlugin, judgeVersion } = await judge.evaluate({
+      runId,
+      attemptId: aid,
+      mode: "research",
+      candidateMetrics: cm,
+      researchDetails,
+    } as JCtx);
+    await dispatch({
+      type: "attempt.judged",
+      runId,
+      attemptId: aid,
+      verdict,
+      judgePlugin,
+      judgeVersion,
+    });
     if (deps.onRecordResearch) {
       await Promise.resolve(
         deps.onRecordResearch({
@@ -1223,7 +1350,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ).catch(() => undefined);
     }
     const out1 = { archived, blocked, verifiedCitations: verified, rejectedCitations: rejected };
-    return { ...out1, report, verdict, harnessEvents: turn.events };
+    return { ...out1, attemptId: aid, report, verdict, harnessEvents: turn.events };
   }
   return { dispatch, runHillClimbAttempt, rejudgeAttempt, runGoalAttempt, runResearchSession };
 }

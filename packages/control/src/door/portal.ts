@@ -387,6 +387,13 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "campaigns.create": { name: "matmul-cpu-demo", yaml: YAML },
   "runs.start": { campaignId: "cmp_demo", live: true },
   "runs.update_config": { runId: "run_demo", patch: { live: true } },
+  "runs.get_campaign": { runId: "run_demo" },
+  "runs.update_campaign": {
+    runId: "run_demo",
+    patch: { editable_paths: ["src/**", "build.zig"] },
+    dryRun: true,
+    reason: "Allow build.zig edits",
+  },
   "runs.directives_mutate": {
     runId: "run_demo",
     action: "add",

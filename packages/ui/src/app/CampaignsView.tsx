@@ -6,27 +6,26 @@ import {
   CircleAlertIcon,
   CopyIcon,
   PlayIcon,
-  PlusIcon,
   SearchIcon,
   SparklesIcon,
-  XIcon,
 } from "lucide-react";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
 import {
+  CommandsAndScoreFields,
+  EditablePathsField,
+  GitSyncFields,
+  GuardMetricListEditor,
+  MetricSpecListEditor,
+} from "./CampaignFields.tsx";
+import {
   buildStructuredYaml,
   EMPTY_KNOWLEDGE,
-  GIT_SYNC_OPTIONS,
-  type GoalDirection,
-  GUARD_OPS,
-  type GuardDraft,
   hasAnyModelConfig,
   INITIAL_DRAFT,
   isDefaultModel,
   type KnowledgeDraft,
-  type MetricDraft,
   MODE_OPTIONS,
-  nextRowKey,
   parseYamlToStructured,
   STANDARD_DEVICE_POOLS,
   type StructuredDraft,
@@ -38,6 +37,7 @@ import {
   defaultMultiMachineAllocation,
   ResourceAllocationPicker,
 } from "./ResourceAllocationPicker.tsx";
+import { consumeCloneCampaignDraft } from "./run-config-errors.ts";
 import { RunList, useAsync } from "./ui.tsx";
 
 function buildDevicePoolOptions(
@@ -65,216 +65,20 @@ function buildDevicePoolOptions(
   });
 }
 
-function MetricSpecListEditor({
-  title,
-  hint,
-  items,
-  onChange,
-  disabled,
-  addLabel,
-}: {
-  title: string;
-  hint: string;
-  items: readonly MetricDraft[];
-  onChange: (next: MetricDraft[]) => void;
-  disabled?: boolean;
-  addLabel: string;
-}) {
-  const update = (idx: number, patch: Partial<MetricDraft>) =>
-    onChange(items.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
-  const remove = (idx: number) => onChange(items.filter((_, i) => i !== idx));
-  const add = () =>
-    onChange([
-      ...items,
-      { key: nextRowKey("metric"), metric: "", direction: "min", unit: "", label: "" },
-    ]);
-
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <span className="text-xs font-semibold text-foreground">{title}</span>
-          <span className="ml-2 text-[11px] text-quiet">{hint}</span>
-        </div>
-        <P.Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          disabled={disabled}
-          onClick={add}
-          className="h-6 gap-1 px-2 text-xs text-brand-accent"
-        >
-          <PlusIcon className="size-3" aria-hidden="true" />
-          {addLabel}
-        </P.Button>
-      </div>
-      {items.length > 0 && (
-        <div className="flex flex-col gap-2">
-          {items.map((item, idx) => (
-            <div
-              key={item.key}
-              className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1.2fr)_110px_80px_minmax(0,1fr)_28px]"
-            >
-              <M.TextInput
-                aria-label={`${title} metric key ${idx + 1}`}
-                placeholder="metric_key"
-                value={item.metric}
-                disabled={disabled}
-                onChange={(e) => update(idx, { metric: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-xs"
-              />
-              <M.Select
-                aria-label={`${title} direction ${idx + 1}`}
-                value={item.direction}
-                disabled={disabled}
-                onChange={(e) => update(idx, { direction: e.target.value as GoalDirection })}
-                className="max-w-none [&_select]:h-7.5 [&_select]:text-xs"
-              >
-                <P.NativeSelectOption value="min">Minimize</P.NativeSelectOption>
-                <P.NativeSelectOption value="max">Maximize</P.NativeSelectOption>
-              </M.Select>
-              <M.TextInput
-                aria-label={`${title} unit ${idx + 1}`}
-                placeholder="unit"
-                value={item.unit}
-                disabled={disabled}
-                onChange={(e) => update(idx, { unit: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-xs"
-              />
-              <M.TextInput
-                aria-label={`${title} label ${idx + 1}`}
-                placeholder="Label (optional)"
-                value={item.label}
-                disabled={disabled}
-                onChange={(e) => update(idx, { label: e.target.value })}
-                className="h-7.5 max-w-none text-xs"
-              />
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => remove(idx)}
-                aria-label={`Remove ${title} row ${idx + 1}`}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
-              >
-                <XIcon className="size-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function GuardMetricListEditor({
-  items,
-  onChange,
-  disabled,
-}: {
-  items: readonly GuardDraft[];
-  onChange: (next: GuardDraft[]) => void;
-  disabled?: boolean;
-}) {
-  const update = (idx: number, patch: Partial<GuardDraft>) =>
-    onChange(items.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
-  const remove = (idx: number) => onChange(items.filter((_, i) => i !== idx));
-  const add = () =>
-    onChange([...items, { key: nextRowKey("guard"), metric: "", op: "<=", value: "", label: "" }]);
-
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <span className="text-xs font-semibold text-foreground">Guard metrics</span>
-          <span className="ml-2 text-[11px] text-quiet">
-            Hard constraints that reject any attempt violating them
-          </span>
-        </div>
-        <P.Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          disabled={disabled}
-          onClick={add}
-          className="h-6 gap-1 px-2 text-xs text-brand-accent"
-        >
-          <PlusIcon className="size-3" aria-hidden="true" />
-          Add guard
-        </P.Button>
-      </div>
-      {items.length > 0 && (
-        <div className="flex flex-col gap-2">
-          {items.map((item, idx) => (
-            <div
-              key={item.key}
-              className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1.2fr)_72px_96px_minmax(0,1fr)_28px]"
-            >
-              <M.TextInput
-                aria-label={`Guard metric key ${idx + 1}`}
-                placeholder="max_ram_mb"
-                value={item.metric}
-                disabled={disabled}
-                onChange={(e) => update(idx, { metric: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-xs"
-              />
-              <M.Select
-                aria-label={`Guard operator ${idx + 1}`}
-                value={item.op}
-                disabled={disabled}
-                onChange={(e) => update(idx, { op: e.target.value as Api.GuardOp })}
-                className="max-w-none [&_select]:h-7.5 [&_select]:font-mono [&_select]:text-xs"
-              >
-                {GUARD_OPS.map((op) => (
-                  <P.NativeSelectOption key={op} value={op}>
-                    {op}
-                  </P.NativeSelectOption>
-                ))}
-              </M.Select>
-              <M.TextInput
-                aria-label={`Guard threshold value ${idx + 1}`}
-                inputMode="decimal"
-                placeholder="e.g. 4096"
-                value={item.value}
-                disabled={disabled}
-                onChange={(e) => update(idx, { value: e.target.value })}
-                className="h-7.5 max-w-none font-mono text-xs"
-              />
-              <M.TextInput
-                aria-label={`Guard label ${idx + 1}`}
-                placeholder="Label (optional)"
-                value={item.label}
-                disabled={disabled}
-                onChange={(e) => update(idx, { label: e.target.value })}
-                className="h-7.5 max-w-none text-xs"
-              />
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => remove(idx)}
-                aria-label={`Remove guard ${idx + 1}`}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
-              >
-                <XIcon className="size-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function CampaignsView({
   client,
   onNavigate,
+  isNew,
 }: {
   client: ThermiteClient;
   onNavigate: (hash: string) => void;
+  isNew?: boolean;
 }) {
   const id = useId();
   const [draft, setDraft] = useState<StructuredDraft>(INITIAL_DRAFT);
   const [rawYamlMode, setRawYamlMode] = useState(false);
   const [rawYaml, setRawYaml] = useState("");
+  const [clonedFromRunId, setClonedFromRunId] = useState("");
   const [dryRun, setDryRun] = useState<Api.DryRunOut | null>(null);
   const [formErr, setFormErr] = useState("");
   const [busy, setBusy] = useState<"sample" | "dry" | "create" | null>(null);
@@ -296,6 +100,27 @@ export function CampaignsView({
     },
     [],
   );
+
+  // Hydrate pre-filled draft when navigated via "Clone as new run"
+  useEffect(() => {
+    const cloned = isNew === false ? null : consumeCloneCampaignDraft();
+    if (!cloned) return;
+    const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
+    if (cloned.name) parsed.name = cloned.name;
+    if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
+    setDraft(parsed);
+    const updatedYaml =
+      cloned.name && /^name\s*:/m.test(cloned.yaml)
+        ? cloned.yaml.replace(/^name\s*:.*$/m, `name: ${JSON.stringify(cloned.name)}`)
+        : cloned.yaml;
+    setRawYaml(updatedYaml);
+    // Preserve complex manifests (cases:, limits:, multi-goals) directly in Raw YAML mode
+    const hasComplexSections = /^\s*(?:cases|limits)\s*:/m.test(cloned.yaml);
+    setRawYamlMode(hasComplexSections);
+    setClonedFromRunId(cloned.sourceRunId ?? "");
+    setDryRun(null);
+    setFormErr("");
+  }, [isNew]);
 
   const runs = useAsync(async () => (await client.call("runs.list", {})).runs);
   const compute = useAsync(async () => {
@@ -568,116 +393,6 @@ export function CampaignsView({
                   label: `${dryRun.warnings.length} warning${dryRun.warnings.length === 1 ? "" : "s"}`,
                 };
 
-  const gitSyncSection = (
-    <div className="flex flex-col gap-2">
-      <span className="text-xs font-semibold text-foreground">
-        Git auto-sync on promoted champion (
-        <span className="font-mono font-normal text-quiet">git.onChampion</span>)
-      </span>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {GIT_SYNC_OPTIONS.map((opt) => {
-          const selected = draft.gitMode === opt.id;
-          return (
-            <button
-              key={opt.id}
-              type="button"
-              aria-pressed={selected}
-              onClick={() => patchDraft({ gitMode: opt.id })}
-              className={
-                selected
-                  ? "flex flex-col gap-0.5 rounded-md border border-brand-accent bg-sidebar px-3 py-2 text-left outline-none ring-1 ring-brand-accent/25 focus-visible:ring-2 focus-visible:ring-ring"
-                  : "flex flex-col gap-0.5 rounded-md border border-border bg-background px-3 py-2 text-left outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring"
-              }
-            >
-              <span
-                className={
-                  selected
-                    ? "text-[13px] font-semibold text-brand-accent"
-                    : "text-[13px] font-semibold text-foreground"
-                }
-              >
-                {opt.label}
-              </span>
-              <span className="text-[11.5px] text-quiet">{opt.sub}</span>
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-
-  const buildRunCheckMetricsFields = (
-    <>
-      <div className="flex flex-col gap-1.5">
-        <label htmlFor={`${id}-build`} className="text-xs font-semibold text-foreground">
-          Build command (optional)
-        </label>
-        <M.TextInput
-          id={`${id}-build`}
-          placeholder="npm run build"
-          value={draft.build}
-          onChange={(e) => patchDraft({ build: e.target.value })}
-          className="max-w-none font-mono text-xs"
-        />
-      </div>
-
-      <div className="flex flex-col gap-1.5">
-        <label htmlFor={`${id}-run`} className="text-xs font-semibold text-foreground">
-          Measure / run command
-        </label>
-        <M.TextInput
-          id={`${id}-run`}
-          placeholder="node bench.mjs --size {size} --out {out}/res.json"
-          value={draft.run}
-          onChange={(e) => patchDraft({ run: e.target.value })}
-          className="max-w-none font-mono text-xs"
-        />
-      </div>
-
-      <div className="flex flex-col gap-1.5">
-        <label htmlFor={`${id}-check`} className="text-xs font-semibold text-foreground">
-          Check / verifier script
-        </label>
-        <M.TextInput
-          id={`${id}-check`}
-          placeholder="node check.mjs {out}/res.json"
-          value={draft.check}
-          onChange={(e) => patchDraft({ check: e.target.value })}
-          className="max-w-none font-mono text-xs"
-        />
-      </div>
-
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor={`${id}-metric`} className="text-xs font-semibold text-foreground">
-            Primary metric key
-          </label>
-          <M.TextInput
-            id={`${id}-metric`}
-            placeholder="time_ms or tok_s"
-            value={draft.metric}
-            onChange={(e) => patchDraft({ metric: e.target.value })}
-            className="max-w-none font-mono text-xs"
-          />
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor={`${id}-dir`} className="text-xs font-semibold text-foreground">
-            Goal direction
-          </label>
-          <M.Select
-            id={`${id}-dir`}
-            value={draft.direction}
-            onChange={(e) => patchDraft({ direction: e.target.value as GoalDirection })}
-            className="max-w-none"
-          >
-            <P.NativeSelectOption value="min">Minimize (lower is better)</P.NativeSelectOption>
-            <P.NativeSelectOption value="max">Maximize (higher is better)</P.NativeSelectOption>
-          </M.Select>
-        </div>
-      </div>
-    </>
-  );
-
   const kbSelectedCount =
     knowledge.readableCollectionIds.length +
     knowledge.briefingItemIds.length +
@@ -702,6 +417,23 @@ export function CampaignsView({
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-[1160px] flex-col gap-7 px-5 py-6">
+          {clonedFromRunId && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-brand-accent bg-sidebar px-3.5 py-2 text-xs text-foreground">
+              <span>
+                Cloned configuration from run{" "}
+                <strong className="font-mono">{clonedFromRunId}</strong>. Review fields and launch
+                as a new run.
+              </span>
+              <M.Act
+                type="button"
+                look="text"
+                onClick={() => setClonedFromRunId("")}
+                className="h-auto text-xs"
+              >
+                Dismiss
+              </M.Act>
+            </div>
+          )}
           <form
             onSubmit={onSubmit}
             className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_360px]"
@@ -1130,7 +862,17 @@ export function CampaignsView({
               {!rawYamlMode && (draft.mode === "hill_climb" || draft.mode === "goal") && (
                 <M.Fold title="Advanced (build, metrics & guards)">
                   <div className="flex flex-col gap-4">
-                    {buildRunCheckMetricsFields}
+                    <CommandsAndScoreFields
+                      idPrefix={id}
+                      mode={draft.mode}
+                      build={draft.build}
+                      run={draft.run}
+                      check={draft.check}
+                      metric={draft.metric}
+                      direction={draft.direction}
+                      disabled={busy !== null}
+                      onChange={patchDraft}
+                    />
                     {draft.mode === "goal" && (
                       <div className="flex flex-col gap-1.5">
                         <label
@@ -1172,44 +914,23 @@ export function CampaignsView({
                       disabled={busy !== null}
                     />
                     <P.Separator />
-                    {gitSyncSection}
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <div className="flex flex-col gap-1.5">
-                        <label
-                          htmlFor={`${id}-editable`}
-                          className="text-xs font-semibold text-foreground"
-                        >
-                          Editable paths (optional)
-                        </label>
-                        <M.TextInput
-                          id={`${id}-editable`}
-                          placeholder="Auto (blank) or e.g. src/**, zig/**"
-                          value={draft.editablePaths}
-                          onChange={(e) => patchDraft({ editablePaths: e.target.value })}
-                          className="max-w-none font-mono text-xs"
-                        />
-                        <p className="text-[11.5px] text-quiet">
-                          Leave blank so Teacher bootstrap proposes editable paths automatically (or
-                          allows <span className="font-mono">**</span> if non-bootstrap). Enter
-                          comma-separated globs to restrict edits.
-                        </p>
-                      </div>
-                      <div className="flex flex-col gap-1.5">
-                        <label
-                          htmlFor={`${id}-branch`}
-                          className="text-xs font-semibold text-foreground"
-                        >
-                          Git branch
-                        </label>
-                        <M.TextInput
-                          id={`${id}-branch`}
-                          placeholder="thermite/champion"
-                          value={draft.gitBranch}
-                          onChange={(e) => patchDraft({ gitBranch: e.target.value })}
-                          className="max-w-none font-mono text-xs"
-                        />
-                      </div>
-                    </div>
+                    <GitSyncFields
+                      idPrefix={id}
+                      mode={draft.gitMode}
+                      onModeChange={(gitMode) => patchDraft({ gitMode })}
+                      branch={draft.gitBranch}
+                      onBranchChange={(gitBranch) => patchDraft({ gitBranch })}
+                      disabled={busy !== null}
+                    />
+                    <EditablePathsField
+                      id={`${id}-editable`}
+                      label="Editable paths (optional)"
+                      value={draft.editablePaths}
+                      onChange={(editablePaths) => patchDraft({ editablePaths })}
+                      disabled={busy !== null}
+                      placeholder="Auto (blank) or e.g. src/**, zig/**"
+                      hint="Leave blank so Teacher bootstrap proposes editable paths automatically (or allows ** if non-bootstrap). Enter comma-separated globs to restrict edits."
+                    />
                     <p className="text-xs text-quiet">
                       Safety circuit breakers active: 3 infra crashes or 5 identical build errors
                       auto-pause; host-proportional limits apply (75% runner RAM, 5x baseline time)
@@ -1222,41 +943,29 @@ export function CampaignsView({
               {!rawYamlMode && draft.mode === "research" && (
                 <M.Fold title="Advanced defaults">
                   <div className="flex flex-col gap-4">
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <div className="flex flex-col gap-1.5">
-                        <label
-                          htmlFor={`${id}-editable`}
-                          className="text-xs font-semibold text-foreground"
-                        >
-                          Editable paths (optional)
-                        </label>
-                        <M.TextInput
-                          id={`${id}-editable`}
-                          placeholder="Leave blank (**) or e.g. src/**, zig/**"
-                          value={draft.editablePaths}
-                          onChange={(e) => patchDraft({ editablePaths: e.target.value })}
-                          className="max-w-none font-mono text-xs"
-                        />
-                        <p className="text-[11.5px] text-quiet">
-                          Leave blank to allow <span className="font-mono">**</span>, or enter
-                          comma-separated globs to restrict edits.
-                        </p>
-                      </div>
-                      <div className="flex flex-col gap-1.5">
-                        <label
-                          htmlFor={`${id}-branch`}
-                          className="text-xs font-semibold text-foreground"
-                        >
-                          Git branch
-                        </label>
-                        <M.TextInput
-                          id={`${id}-branch`}
-                          placeholder="thermite/champion"
-                          value={draft.gitBranch}
-                          onChange={(e) => patchDraft({ gitBranch: e.target.value })}
-                          className="max-w-none font-mono text-xs"
-                        />
-                      </div>
+                    <EditablePathsField
+                      id={`${id}-editable`}
+                      label="Editable paths (optional)"
+                      value={draft.editablePaths}
+                      onChange={(editablePaths) => patchDraft({ editablePaths })}
+                      disabled={busy !== null}
+                      placeholder="Leave blank (**) or e.g. src/**, zig/**"
+                      hint="Leave blank to allow **, or enter comma-separated globs to restrict edits."
+                    />
+                    <div className="flex flex-col gap-1.5">
+                      <label
+                        htmlFor={`${id}-branch`}
+                        className="text-xs font-semibold text-foreground"
+                      >
+                        Git branch
+                      </label>
+                      <M.TextInput
+                        id={`${id}-branch`}
+                        placeholder="thermite/champion"
+                        value={draft.gitBranch}
+                        onChange={(e) => patchDraft({ gitBranch: e.target.value })}
+                        className="max-w-none font-mono text-xs"
+                      />
                     </div>
                     <p className="text-xs text-quiet">
                       Safety circuit breakers active: 3 infra crashes or 5 identical build errors

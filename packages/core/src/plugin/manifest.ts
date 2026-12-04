@@ -4,6 +4,7 @@ import { ThermiteError } from "../errors.ts";
 const S1 = ["nav.item", "shell.corner", "run.header.action"] as const;
 const S2 = [
   "run.inspector.tab",
+  "run.summary.main",
   "knowledge.toolbar",
   "setup.section",
   "compute.add_machine",
@@ -11,6 +12,7 @@ const S2 = [
 export const PLUGIN_UI_SLOTS = [...S1, ...S2] as const;
 export type PluginUiSlot = (typeof PLUGIN_UI_SLOTS)[number];
 export const PLUGIN_NAME_RE = /^[a-z][a-z0-9-]*$/;
+export const CAMPAIGN_MODE_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 export const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 

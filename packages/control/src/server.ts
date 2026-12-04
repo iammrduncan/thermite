@@ -19,6 +19,7 @@ import {
   type OnPluginSetEnabled,
   type OnPluginUninstall,
   type OnReverifyMachine,
+  type OnRunCampaignUpdated,
   type OnTerminalInput,
   type ResolveProviderHost,
   type TestProviderInput,
@@ -54,6 +55,7 @@ type O5 = {
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
   onRunConfigUpdated?: (runId: S, applyMode?: ModelApplyMode) => void;
+  onRunCampaignUpdated?: OnRunCampaignUpdated;
   kb?: KnowledgeStore;
   pluginsDir?: S | null;
   onPluginInstall?: OnPluginInstall;
@@ -270,6 +272,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     providerModelCache,
     resolveProviderHost: opts.resolveProviderHost,
     onRunConfigUpdated: opts.onRunConfigUpdated,
+    onRunCampaignUpdated: opts.onRunCampaignUpdated,
     pluginsDir: opts.pluginsDir,
     onPluginInstall: opts.onPluginInstall,
     onPluginUninstall: opts.onPluginUninstall,

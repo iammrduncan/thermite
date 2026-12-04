@@ -154,8 +154,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 26 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 26);
+test("all 28 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 28);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 8);
 
@@ -216,6 +216,35 @@ test("all 26 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         runId: "r-priv",
         patch: { advisorCooldownMs: 1000 },
         actor: OWNER,
+      },
+    },
+    {
+      now: 1012,
+      event: {
+        type: "run.campaign_updated",
+        runId: "r-priv",
+        yaml: 'name: c1\nmode: hill_climb\nrun: ./bench\neditable_paths: ["src/**"]\n',
+        yamlSha256: "sha256:camp1",
+        revision: 2,
+        tier: "scope",
+        changedFields: ["editable_paths"],
+        judgeEpoch: 1,
+        epochBumped: false,
+        judgeContractDigest: "sha256:judge1",
+        actor: OWNER,
+      },
+    },
+    {
+      now: 1014,
+      event: {
+        type: "run.epoch_baseline_recorded",
+        runId: "r-priv",
+        judgeEpoch: 1,
+        campaignRevision: 2,
+        baseCommitRef: "HEAD",
+        status: "measured",
+        primary: 1.25,
+        judgeDigest: "sha256:snap1",
       },
     },
     {

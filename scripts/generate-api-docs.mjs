@@ -101,6 +101,14 @@ const ERGONOMIC_CLI_COMMANDS = [
       "Validate, dry-run, or create and start a campaign run from `thermite.yaml` (with optional per-run provider, model, and effort overrides).",
   },
   {
+    command: "edit",
+    usage:
+      "thermite edit <runId> [--yaml <file|->] [--editable-paths <glob,...>] [--apply-mode next_attempt|apply_now] [--confirm-comparability-break] [--calibrate-aa] [--resume] [--resolve-blocking-needs] [--dry-run] [--reason <text>] [--json]",
+    layer: "CLI (`packages/cli`)",
+    summary:
+      "Inspect and edit a run's per-run campaign manifest in place (interactive `$VISUAL`/`$EDITOR` with `--dry-run` diff preview, or non-interactive flags/stdin with `expectedRevision` CAS and paused-run recovery).",
+  },
+  {
     command: "status",
     usage: "thermite status [--json] [--url <url>] [--token <tok>]",
     layer: "CLI / Host",

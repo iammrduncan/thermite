@@ -4,6 +4,7 @@ import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
 import React, { type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import ReactDOM from "react-dom";
+import type * as Api from "./api.ts";
 
 export type PluginTabContext = { client: ThermiteClient; pluginId: string };
 export type PluginTabSpec = {
@@ -13,12 +14,64 @@ export type PluginTabSpec = {
   icon?: ComponentType<{ className?: string }>;
   render: (ctx: PluginTabContext) => ReactNode;
 };
-export type PluginSlotName = "setup.section" | "compute.add_machine";
-type SlotCbs = { navigate?: (hash: string) => void; onClose?: () => void; onRefresh?: () => void };
+export type PluginSlotName = "setup.section" | "compute.add_machine" | "run.summary.main";
+export type PluginRunSlotContext = Readonly<{
+  run: Api.RunDetail;
+  attempts: readonly Api.AttemptSummary[];
+  openNeeds: readonly Api.NeedSummary[];
+  selectedAttemptId?: string;
+  onSelectAttempt: (attemptId: string) => void;
+  onRefresh: () => void;
+}>;
+type SlotCbs = {
+  navigate?: (hash: string) => void;
+  onClose?: () => void;
+  onRefresh?: () => void;
+  runContext?: PluginRunSlotContext;
+};
 export type PluginSlotContext = PluginTabContext & SlotCbs;
-type SlotMeta = { slot: PluginSlotName; label?: string; order?: number };
+type SlotMeta = { slot: PluginSlotName; label?: string; order?: number; campaignMode?: string };
 export type PluginSlotSpec = Omit<PluginTabSpec, "label" | "render"> &
   SlotMeta & { render: (ctx: PluginSlotContext) => ReactNode };
+
+const ActEl = parts.Act as ComponentType<{
+  onClick?: () => void;
+  className?: string;
+  children?: ReactNode;
+}>;
+
+export class PluginErrorBoundary extends React.Component<
+  { pluginName: string; fallback?: ReactNode; children: ReactNode },
+  { error: string }
+> {
+  override state = { error: "" };
+  static getDerivedStateFromError(error: unknown) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  override render() {
+    if (!this.state.error) return this.props.children;
+    const { fallback, pluginName } = this.props;
+    const said = fallback
+      ? `Plugin "${pluginName}" crashed (${this.state.error}) — showing fallback view.`
+      : `Plugin "${pluginName}" crashed: ${this.state.error}`;
+    const btn = React.createElement(
+      ActEl,
+      {
+        onClick: () => this.setState({ error: "" }),
+        className: fallback ? "h-7 px-2.5 text-xs" : undefined,
+      },
+      "Retry plugin",
+    );
+    const banner = React.createElement(parts.Wrong, { said }, btn);
+    if (!fallback) return banner;
+    return React.createElement(
+      "div",
+      { className: "flex flex-col gap-3", "data-testid": "plugin-error-fallback" },
+      banner,
+      fallback,
+    );
+  }
+}
 export interface ThermitePluginRuntime {
   readonly version: string;
   readonly React: typeof React;
@@ -59,7 +112,7 @@ const emit = () => {
     [...slotMap.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
   );
   slotSnaps = { "": all };
-  for (const k of ["setup.section", "compute.add_machine"] as const)
+  for (const k of ["setup.section", "compute.add_machine", "run.summary.main"] as const)
     slotSnaps[k] = Object.freeze(all.filter((s) => s.slot === k));
   for (const fn of listeners) fn();
 };

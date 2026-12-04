@@ -43,7 +43,7 @@
 
 ### UX & IA check (Gate 4 — delete subsection only if non-visual)
 
-- **Nav / plugin slot:** one of the 5 core nav slots (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or one of the 6 named plugin slots (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `knowledge.toolbar`, `setup.section`).
+- **Nav / plugin slot:** one of the 5 core nav slots (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or one of the 8 named plugin slots (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`).
 - **Clutter & subtraction:** what this adds to existing screens, and what gets removed, merged, or collapsed.
 - **One home, one word:** single primary home for new facts/actions; terminology matches [`design-plan.md`](../design-plan.md).
 - **Mockup verification:** light & dark (`@iammrduncan/magnesium` `thermite.css`) at `1440px` and `390px`, covering empty, dense, and error states.

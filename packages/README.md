@@ -6,11 +6,11 @@ Thermite is organized as an npm workspaces monorepo (`Node.js >= 22.19`, ESM Typ
 
 | Directory | Package | Role |
 | --- | --- | --- |
-| [`core`](./core/README.md) | `@thermite/core` | Sans-I/O state machine and reliability breakers, NATS JetStream subject/NKey contract, `55`-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure KB helpers, Git remote parser, and `PluginHost`. |
+| [`core`](./core/README.md) | `@thermite/core` | Sans-I/O state machine and reliability breakers, NATS JetStream subject/NKey contract, `57`-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure campaign YAML/diff/patch helpers, pure KB helpers, Git remote parser, and `PluginHost`. |
 | [`control`](./control/README.md) | `@thermite/control` | Central `thermite-control` service: Door (REST `/v1/*`, MCP `/mcp`, SSE, static UI/portal), Record (single-writer PostgreSQL 18 + NATS), WSS `/nats` proxy, read-only Git Smart HTTP mirror, sealed secrets, control walls, campaign modes and statistical judge, PG 18 FTS KB, and bundled `git-sync`. |
 | [`runner`](./runner/README.md) | `@thermite/runner` | Hardware-only `thermite-runner` daemon: machine enrollment (`joinMachine`), Ed25519 NKey auth, device probes (`cpu`, `cuda`, `metal`), container/host execution walls with fail-closed `selfTest()`, `-pgid` process-group timeouts, and `systemd` / `launchd` units. |
 | [`harness-libfx`](./harness-libfx/README.md) | `@thermite/harness-libfx` | Built-in agent execution loop wrapping `libfx` behind the `HarnessPlugin` boundary: fenced PostgreSQL checkpoints, LAN loopback routing, Anthropic Messages caching shim, SSE usage telemetry, stall/budget guards, and 60 KiB UTF-8 tool output caps. |
-| [`cli`](./cli/README.md) | `@thermite/cli` | Unified `thermite` CLI auto-generated from `CORE_ACTIONS` plus dynamic plugin action dispatch (`thermite plugin`) and `18` ergonomic campaign, runner join/pair, and Compose lifecycle commands (`--json` everywhere). |
+| [`cli`](./cli/README.md) | `@thermite/cli` | Unified `thermite` CLI auto-generated from `CORE_ACTIONS` plus dynamic plugin action dispatch (`thermite plugin`) and `19` ergonomic campaign, run edit, runner join/pair, and Compose lifecycle commands (`--json` everywhere). |
 | [`ui`](./ui/README.md) | `@thermite/ui` | Thin React 19 / Vite 8 / Tailwind 4 web UI (`/`) and interactive API & MCP Portal (`/docs`) on `@iammrduncan/magnesium`, plus the frozen `window.__THERMITE_PLUGIN_RUNTIME__` plugin UI bridge. |
 | [`design-system`](./design-system/README.md) | `@iammrduncan/magnesium` | Shared design system with semantic CSS tokens, `thermite.css` and `fxbot.css` brand presets, `radix-nova` primitives, composed UI parts, provider catalog/logos, and optional chat and editor entries. |
 
@@ -37,7 +37,7 @@ Thermite is organized as an npm workspaces monorepo (`Node.js >= 22.19`, ESM Typ
 | `thermite-control` | `@thermite/control` | `packages/control/src/bin.ts` |
 | `thermite-runner` | `@thermite/runner` | `packages/runner/src/bin.ts` |
 | `thermite` | `@thermite/cli` | `packages/cli/src/bin.ts` |
-| `@thermite/core/{api,bus,client,errors,git,kb,machine,plugin,policy}` | `@thermite/core` | `packages/core/src/*` |
+| `@thermite/core/{api,bus,campaign,client,errors,git,kb,machine,plugin,policy}` | `@thermite/core` | `packages/core/src/*` |
 | `@iammrduncan/magnesium/{primitives,parts,providers,provider-logos,chat,editor,theme/*}` | `@iammrduncan/magnesium` | `packages/design-system/src/*` |
 
 ## Workspace commands

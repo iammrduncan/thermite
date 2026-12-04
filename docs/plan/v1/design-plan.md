@@ -96,7 +96,7 @@ Honoring the owner's standing layout order—static operational views at top, ev
 
 ### Bounded Plugin UI Slot Contract
 
-Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into six explicit slots so extensions never shove clutter into arbitrary screens:
+Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into eight explicit slots so extensions never shove clutter into arbitrary screens:
 
 | Slot ID | Location | Cap / Layout Rule | Reference Plugins |
 | --- | --- | --- | --- |
@@ -104,8 +104,10 @@ Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client b
 | `shell.corner` | Bottom-right floating launcher | Single compact button opening contextual popover | `thermy` (copilot over current page) |
 | `run.header.action` | Run header right cluster (left of primary CTA) | Compact switch or single plain action button | `live-publish` (`Live` toggle), `distill-jsonl` (`Export JSONL`) |
 | `run.inspector.tab` | Run `BesidePanel` tab bar | One tab inside existing inspector; never adds a second side panel | `sql-explorer` (scoped SQL), `distill-jsonl` (trajectory preview) |
+| `run.summary.main` | Run Workspace › `Summary` main area | 1-of-1 exclusive per `campaignMode`, replacing `<M.StepChart>` inside shared `PluginErrorBoundary`; never stacks or adds a second side panel | Built-in `hill_climb` / `goal` / `research` (`order: 1000`), external `CampaignPlugin` overrides (`order: 100`) |
 | `knowledge.toolbar` | Knowledge search bar trailing edge | Compact toggle or filter chip | `knowledge-semantic` (`Semantic HNSW` toggle), `knowledge-ingest-pdf` |
-| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl` |
+| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl` |
+| `compute.add_machine` | `Compute › Add machine` dialog | Enrollment transport option inside existing dialog; never adds a separate machine screen | `p2p-webrtc`, `net-wireguard` |
 
 ### Seven-Screen Interaction Grammar (`mockups/index.html`)
 

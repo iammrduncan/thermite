@@ -102,7 +102,8 @@ export function createDoorExecutor(opts: DoorExecutorOptions): DoorExecutor {
     };
     const pOut = def.output.safeParse(await handler(pIn.data, ctx));
     if (!pOut.success) fail("INTERNAL", `Invalid output: "${name}".`, pOut.error.issues);
-    await opts.onAudit?.({ ...dec.audit, action: name, at: auth.nowMs });
+    const auditScope = Object.keys(scope).length ? { scope } : {};
+    await opts.onAudit?.({ ...dec.audit, action: name, at: auth.nowMs, ...auditScope });
     return pOut.data;
   }
   return {

@@ -486,11 +486,16 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
       if (!run) throw nfE(`Run "${input.runId}" not found`);
       const bareRepoPath = bareOf(run);
       const refName = runBranch(run);
-      const champ = run.championAttemptId
-        ? deps.getAttempt?.(run.championAttemptId)?.commitRef
-        : undefined;
+      const champId = run.championAttemptId ?? run.epochBaseAttemptId;
+      const champ = champId ? deps.getAttempt?.(champId)?.commitRef : undefined;
+      const fallbackEpochRef =
+        run.epochBaseCommitRef && run.epochBaseCommitRef !== "HEAD"
+          ? run.epochBaseCommitRef
+          : undefined;
       const targetCommit =
-        champ ?? (await P.revCommit(bareRepoPath, `refs/heads/${refName}`).catch(() => "HEAD"));
+        champ ??
+        fallbackEpochRef ??
+        (await P.revCommit(bareRepoPath, `refs/heads/${refName}`).catch(() => "HEAD"));
       const { sinceCommit } = input;
       return P.createIncrementalBundle({
         bareRepoPath,

@@ -1,7 +1,10 @@
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import type * as Api from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
 import * as Err from "@thermite/core/errors";
 import type { ReasoningEffort } from "@thermite/core/machine";
@@ -225,7 +228,7 @@ const statusCmd: Fn = async (_v, _p, ctx) => {
     rows.length ? [`\n${t}:\n${formatTable(rows, cols.split(" "))}`] : [];
   const h1 = { control: ctx.baseUrl, healthy: health.ok, version: health.version };
   const h2 = { runs: runs.length, openNeeds: openNeeds.length, machines: machines.length };
-  const r = sec("Runs", runs, "runId campaignId mode status live");
+  const r = sec("Runs", runs, "runId campaignId mode status progressSummary live");
   const n = sec("Open Needs", openNeeds, "needId runId kind summary");
   const m = sec("Machines", machines, "machineId name status wallPlugin wallPassed");
   const top = formatKeyValue(Object.entries({ ...h1, ...h2 }));
@@ -534,6 +537,133 @@ const detectDevicesCmd: Fn = async (_v, _p, ctx) => {
 };
 const M_HDR = "machine token|--label <l>|Mint runner join token.";
 const R_FLG = "configDir workDir wall:container|host heartbeatMs:i";
+const EDIT_FLG =
+  "yaml editablePaths:a applyMode:next_attempt|apply_now confirmComparabilityBreak:b calibrateAA:b resume:b resolveBlockingNeeds:b dryRun:b reason";
+type EditIn = Api.InputOf<"runs.update_campaign">;
+type EditOut = Api.OutputOf<"runs.update_campaign">;
+async function launchEditor(raw: S, filePath: S, ctx: CliContext): Promise<void> {
+  const s = raw.trim();
+  const toks = s.match(/"[^"]*"|'[^']*'|\S+/g)?.map((t) => t.replace(/^(['"])(.*)\1$/, "$2"));
+  const [file = "vi", ...args] = !s ? ["vi"] : existsSync(s) ? [s] : (toks ?? ["vi"]);
+  const stdio = process.stdin.isTTY && process.stdout.isTTY ? "inherit" : "pipe";
+  const env = { ...process.env, ...ctx.io.env };
+  await new Promise<void>((res, rej) => {
+    const ch = spawn(file, [...args, filePath], { cwd: ctx.io.cwd, env, stdio });
+    let err = "";
+    ch.stderr?.on("data", (d) => (err += String(d)));
+    ch.on("error", rej).on("close", (c) => {
+      if (c === 0) res();
+      else rej(new Error(`Editor "${file}" exited ${c ?? 1}: ${err.trim() || "failed"}.`));
+    });
+  });
+}
+function formatEditResult(r: EditOut): S {
+  if (!r.changed && !r.resumed && !r.resolvedNeedIds.length)
+    return r.dryRun ? "No changes (dry run).\n" : "No changes.\n";
+  const rev =
+    r.revision === r.previousRevision ? r.revision : `${r.previousRevision}->${r.revision}`;
+  const ep = r.epochBumped ? `${r.previousJudgeEpoch}->${r.judgeEpoch} (new epoch)` : r.judgeEpoch;
+  const rs = r.resolvedNeedIds.length ? `, resolved: ${r.resolvedNeedIds.join(", ")}` : "";
+  const head = formatKeyValue([
+    ["runId", r.runId],
+    ["revision", `${rev} (${r.dryRun ? "dry-run" : "applied"}, tier: ${r.appliedTier})`],
+    ["judgeEpoch", `${ep}${r.requiresRebaseline ? " (re-baseline required)" : ""}`],
+    ["status", `${r.status}${r.resumed ? " (resumed)" : ""}${rs}`],
+    ["changedFields", r.changedFields.join(", ") || "(none)"],
+    ["warnings", r.warnings.join("; ") || undefined],
+  ]);
+  return `${head}${r.unifiedDiff.trimEnd() ? `\n\n${r.unifiedDiff.trimEnd()}` : ""}\n`;
+}
+async function submitEdit(c: ReturnType<typeof clientFor>, inp: EditIn): Promise<EditOut> {
+  try {
+    return await c.call("runs.update_campaign", inp);
+  } catch (err) {
+    if (!Err.isThermiteError(err)) throw err;
+    const m = err.message;
+    const h =
+      !inp.confirmComparabilityBreak && /comparability/i.test(m) && !m.includes("--confirm")
+        ? " Re-run with --confirm-comparability-break."
+        : err.code === "CONFLICT" && /revision/i.test(m) && !/reload/i.test(m)
+          ? ` Re-run \`thermite edit ${inp.runId}\` to reload.`
+          : "";
+    throw h ? new Err.ThermiteError(err.code, `${m}${h}`, err.details) : err;
+  }
+}
+const editCmd: Fn = async (v, pos, ctx) => {
+  const runId = pos[0]?.trim() || usageErr("Missing required <runId>.");
+  const [hasYaml, hasPaths] = [v.yaml !== undefined, v.editablePaths !== undefined];
+  if (hasYaml && hasPaths) usageErr('Specify either "--yaml" or "--editable-paths", not both.');
+  const rawYaml = hasYaml ? String(v.yaml).trim() : "";
+  const paths = hasPaths ? (v.editablePaths as S[]).map((x) => x.trim()).filter(Boolean) : [];
+  if ((hasYaml && !rawYaml) || (hasPaths && !paths.length))
+    usageErr(`Flag "--${hasYaml ? "yaml" : "editable-paths"}" must not be empty.`);
+  const tty = ctx.io.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (!hasYaml && !hasPaths && !tty)
+    usageErr('Interactive mode requires a TTY; pass "--yaml <file|->" or "--editable-paths".');
+  const c = clientFor(ctx);
+  const cur = await c.call("runs.get_campaign", { runId, includeHistory: false });
+  const opts: V = { expectedRevision: cur.revision };
+  for (const k of "applyMode confirmComparabilityBreak calibrateAA resume resolveBlockingNeeds".split(
+    " ",
+  ))
+    if (v[k] !== undefined) opts[k] = v[k];
+  if (typeof v.reason === "string" && v.reason.trim()) opts.reason = v.reason.trim();
+  if (hasYaml || hasPaths) {
+    let yaml = "";
+    if (hasYaml) {
+      if (rawYaml !== "-") yaml = await readFile(resolve(ctx.io.cwd, rawYaml), "utf8");
+      else if (ctx.io.readStdin) yaml = await ctx.io.readStdin();
+      else for await (const ch of process.stdin) yaml += Buffer.from(ch as Buffer).toString("utf8");
+      if (!yaml.trim()) usageErr("Campaign YAML must not be empty.");
+    }
+    const src = hasYaml ? { yaml } : { patch: { editable_paths: paths } };
+    const dry = opt("dryRun", v.dryRun === true ? true : undefined);
+    const res = await submitEdit(c, { runId, ...src, ...opts, ...dry } as EditIn);
+    return { data: res, text: formatEditResult(res) };
+  }
+  const blk = cur.mutability.blockedReason || `Run "${runId}" cannot be edited (${cur.status}).`;
+  if (!cur.mutability.canEdit) throw new Err.ThermiteError("CONFLICT", blk);
+  const tmpDir = await mkdtemp(join(tmpdir(), "thermite-edit-"));
+  const tmpFile = join(tmpDir, `${runId.replace(/[^a-zA-Z0-9._-]/g, "_") || "run"}.yaml`);
+  try {
+    await writeFile(tmpFile, cur.yaml, "utf8");
+    const ed = ctx.io.env.VISUAL?.trim() || ctx.io.env.EDITOR?.trim() || "vi";
+    await launchEditor(ed, tmpFile, ctx);
+    const edited = await readFile(tmpFile, "utf8");
+    if (edited === cur.yaml)
+      return { data: { runId, changed: false, revision: cur.revision }, text: "No changes.\n" };
+    const prev = await submitEdit(c, { runId, yaml: edited, ...opts, dryRun: true } as EditIn);
+    if (!prev.changed && v.resume !== true && v.resolveBlockingNeeds !== true)
+      return { data: prev, text: "No changes.\n" };
+    if (v.dryRun === true) return { data: prev, text: formatEditResult(prev) };
+    (ctx.json ? ctx.io.stderr : ctx.io.stdout)(formatEditResult(prev));
+    const t3 =
+      prev.appliedTier === "judge" &&
+      (prev.epochBumped || cur.mutability.requiresJudgeConfirmation);
+    const q = t3
+      ? `Tier 3 edit starts Epoch ${prev.judgeEpoch} and re-baselines. Confirm break? [y/N] `
+      : `Apply ${prev.appliedTier} changes to ${runId}? [y/N] `;
+    let ans = "";
+    if (ctx.io.prompt) ans = await ctx.io.prompt(q);
+    else {
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      try {
+        ans = await rl.question(q);
+      } finally {
+        rl.close();
+      }
+    }
+    if (!/^(y|yes)$/i.test(ans.trim())) {
+      const data = { runId, cancelled: true, changed: false, revision: cur.revision };
+      return { data, text: "Cancelled.\n" };
+    }
+    const brk = t3 ? { confirmComparabilityBreak: true } : {};
+    const done = await submitEdit(c, { runId, yaml: edited, ...opts, ...brk } as EditIn);
+    return { data: done, text: formatEditResult(done) };
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+};
 const joinCmdSpec = (isPair: boolean): ErgonomicCommand => ({
   path: [isPair ? "pair" : "join"],
   usage: isPair
@@ -551,6 +681,7 @@ const ROWS: readonly DefRow[] = [
     1,
     runCmd,
   ],
+  ["edit|<runId>|Edit a run's campaign manifest in place.", EDIT_FLG, 1, editCmd],
   ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
   ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
   [M_HDR, "label ttl:i ttlSeconds:i", 1, mtokCmd, ["label"]],

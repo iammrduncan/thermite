@@ -352,6 +352,7 @@ async function locateMirrorForCommit(
   reposDir: S,
   campaignId: S | undefined,
   commitRef: S,
+  pinnedRepoId?: S,
 ): Promise<S | null> {
   const root = resolve(reposDir);
   const candidates: S[] = [];
@@ -365,6 +366,10 @@ async function locateMirrorForCommit(
     candidates.push(full);
   };
 
+  if (pinnedRepoId) {
+    const pinnedSlug = sanitizeRepoSlug(pinnedRepoId);
+    if (pinnedSlug) addName(`${pinnedSlug}.git`);
+  }
   if (campaignId) {
     const [row] = await sql<{ name: S; yaml: S }>`
       SELECT name, yaml FROM thermite_campaigns WHERE campaign_id = ${campaignId}
@@ -426,6 +431,7 @@ export async function getAttemptDiff(opts: {
     opts.reposDir,
     run?.campaignId,
     att.commitRef,
+    run?.repoId,
   );
   if (!mirror) return empty;
 

@@ -8,21 +8,23 @@ import {
   LoaderCircleIcon,
   PencilIcon,
   PlayIcon,
-  PlusIcon,
   RefreshCwIcon,
   SparklesIcon,
-  XIcon,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
 import {
   applyProposalEditsToYaml,
-  type BootstrapGoalDraft as GoalDraft,
-  type BootstrapMetricDraft as MetricDraft,
-  nextBootstrapRowKey,
   type ProposalEditDraft,
   proposalToDraft,
 } from "./bootstrap-helpers.ts";
+import {
+  CommandsAndScoreFields,
+  EditablePathsField,
+  GoalListEditor,
+  GuardMetricListEditor,
+  MetricSpecListEditor,
+} from "./CampaignFields.tsx";
 import {
   isAllEditablePaths,
   parseEditablePathsFromYaml,
@@ -30,8 +32,6 @@ import {
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
 import { formatUsageCompact, formatUsageTooltip, notifyRunsChanged } from "./ui.tsx";
-
-const GUARD_OPS: readonly Api.GuardOp[] = ["<", "<=", ">", ">=", "=="];
 
 const DEFAULT_STAGES = [
   { id: "mirroring", label: "Mirroring repo" },
@@ -467,7 +467,7 @@ export function BootstrapView({
     }
     const spec = run.models
       ? Api.resolveTeacherModelSpecs({
-          mode: run.mode,
+          mode: run.mode === "goal" || run.mode === "research" ? run.mode : "hill_climb",
           live: run.live,
           gitPolicy: { onChampion: "none" },
           models: run.models,
@@ -675,54 +675,6 @@ export function BootstrapView({
   }
 
   // Screen 3: Confirmation screen (run.status === "awaiting_confirmation")
-  const updateMetricList = (
-    key: "secondaryMetrics" | "tertiaryMetrics",
-    idx: number,
-    patch: Partial<MetricDraft>,
-  ) =>
-    setEdits((prev) => ({
-      ...prev,
-      [key]: prev[key].map((item, i) => (i === idx ? { ...item, ...patch } : item)),
-    }));
-
-  const removeMetricRow = (key: "secondaryMetrics" | "tertiaryMetrics", idx: number) =>
-    setEdits((prev) => ({ ...prev, [key]: prev[key].filter((_, i) => i !== idx) }));
-
-  const addMetricRow = (key: "secondaryMetrics" | "tertiaryMetrics") =>
-    setEdits((prev) => ({
-      ...prev,
-      [key]: [
-        ...prev[key],
-        { key: nextBootstrapRowKey(key), metric: "", direction: "min", unit: "", label: "" },
-      ],
-    }));
-
-  const updateGoalRow = (idx: number, patch: Partial<GoalDraft>) =>
-    setEdits((prev) => ({
-      ...prev,
-      goals: prev.goals.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
-    }));
-
-  const removeGoalRow = (idx: number) =>
-    setEdits((prev) => ({ ...prev, goals: prev.goals.filter((_, i) => i !== idx) }));
-
-  const addGoalRow = () =>
-    setEdits((prev) => ({
-      ...prev,
-      goals: [
-        ...prev.goals,
-        {
-          key: nextBootstrapRowKey("goal"),
-          id: `goal-${prev.goals.length + 1}`,
-          run: "",
-          metric: "",
-          op: "",
-          value: "",
-          review: false,
-        },
-      ],
-    }));
-
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex max-w-[1160px] flex-col gap-5 px-5 py-6">
@@ -844,449 +796,61 @@ export function BootstrapView({
             ) : (
               <>
                 {isGoalMode && (
-                  <div className="flex flex-col gap-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <span className="text-xs font-semibold text-foreground">Goals</span>
-                        <span className="ml-2 text-[11px] text-quiet">
-                          Verifiable target criteria checked on each attempt
-                        </span>
-                      </div>
-                      <P.Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={Boolean(submitting)}
-                        onClick={addGoalRow}
-                        className="h-6 gap-1 px-2 text-xs text-brand-accent"
-                      >
-                        <PlusIcon className="size-3" aria-hidden="true" />
-                        Add goal
-                      </P.Button>
-                    </div>
-                    {edits.goals.length === 0 ? (
-                      <p className="rounded-md border border-dashed bg-background px-3 py-2 text-xs text-quiet">
-                        No goals defined — add at least one goal with an ID and run command.
-                      </p>
-                    ) : (
-                      <div className="flex flex-col gap-2">
-                        {edits.goals.map((g, idx) => (
-                          <div
-                            key={g.key}
-                            className="flex flex-col gap-2 rounded-md border bg-background p-2.5"
-                          >
-                            <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_minmax(0,1fr)_28px]">
-                              <M.TextInput
-                                aria-label={`Goal id ${idx + 1}`}
-                                placeholder="goal-id"
-                                value={g.id}
-                                disabled={Boolean(submitting)}
-                                onChange={(e) => updateGoalRow(idx, { id: e.target.value })}
-                                className="h-7.5 max-w-none font-mono text-xs"
-                              />
-                              <M.TextInput
-                                aria-label={`Goal run command ${idx + 1}`}
-                                placeholder="npm test"
-                                value={g.run}
-                                disabled={Boolean(submitting)}
-                                onChange={(e) => updateGoalRow(idx, { run: e.target.value })}
-                                className="h-7.5 max-w-none font-mono text-xs"
-                              />
-                              <button
-                                type="button"
-                                disabled={Boolean(submitting)}
-                                onClick={() => removeGoalRow(idx)}
-                                aria-label={`Remove goal ${idx + 1}`}
-                                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong"
-                              >
-                                <XIcon className="size-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
-                            <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_96px_100px_auto]">
-                              <M.TextInput
-                                aria-label={`Goal metric ${idx + 1}`}
-                                placeholder="metric (optional)"
-                                value={g.metric}
-                                disabled={Boolean(submitting)}
-                                onChange={(e) => updateGoalRow(idx, { metric: e.target.value })}
-                                className="h-7.5 max-w-none font-mono text-xs"
-                              />
-                              <M.Select
-                                aria-label={`Goal op ${idx + 1}`}
-                                value={g.op}
-                                disabled={Boolean(submitting)}
-                                onChange={(e) =>
-                                  updateGoalRow(idx, { op: e.target.value as "" | Api.GuardOp })
-                                }
-                                className="max-w-none [&_select]:h-7.5 [&_select]:font-mono [&_select]:text-xs"
-                              >
-                                <P.NativeSelectOption value="">exit 0</P.NativeSelectOption>
-                                {GUARD_OPS.map((op) => (
-                                  <P.NativeSelectOption key={op} value={op}>
-                                    {op}
-                                  </P.NativeSelectOption>
-                                ))}
-                              </M.Select>
-                              <M.TextInput
-                                aria-label={`Goal value ${idx + 1}`}
-                                inputMode="decimal"
-                                placeholder="target"
-                                value={g.value}
-                                disabled={Boolean(submitting)}
-                                onChange={(e) => updateGoalRow(idx, { value: e.target.value })}
-                                className="h-7.5 max-w-none font-mono text-xs"
-                              />
-                              <div className="inline-flex items-center gap-1.5 px-1 text-xs text-soft">
-                                <P.Checkbox
-                                  id={`${id}-goal-review-${idx}`}
-                                  checked={g.review}
-                                  disabled={Boolean(submitting)}
-                                  onCheckedChange={(v) =>
-                                    updateGoalRow(idx, { review: v === true })
-                                  }
-                                />
-                                <label
-                                  htmlFor={`${id}-goal-review-${idx}`}
-                                  className="cursor-pointer select-none"
-                                >
-                                  Review
-                                </label>
-                              </div>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                  <GoalListEditor
+                    idPrefix={id}
+                    items={edits.goals}
+                    disabled={Boolean(submitting)}
+                    onChange={(goals) => setEdits((p) => ({ ...p, goals }))}
+                  />
                 )}
 
-                <div className="flex flex-col gap-1.5">
-                  <label
-                    htmlFor={`${id}-b-build`}
-                    className="text-xs font-semibold text-foreground"
-                  >
-                    Build command (optional)
-                  </label>
-                  <M.TextInput
-                    id={`${id}-b-build`}
-                    value={edits.build}
+                <CommandsAndScoreFields
+                  idPrefix={`${id}-b`}
+                  mode={run.mode}
+                  build={edits.build}
+                  run={edits.run}
+                  check={edits.check}
+                  metric={edits.metric}
+                  direction={edits.direction}
+                  showRun={!isGoalMode || edits.run.trim().length > 0}
+                  showMetric={!isGoalMode || edits.metric.trim().length > 0}
+                  disabled={Boolean(submitting)}
+                  onChange={(patch) => setEdits((p) => ({ ...p, ...patch }))}
+                />
+
+                <div className="border-t pt-3">
+                  <MetricSpecListEditor
+                    title="Secondary metrics"
+                    items={edits.secondaryMetrics}
                     disabled={Boolean(submitting)}
-                    placeholder="npm run build"
-                    onChange={(e) => setEdits((p) => ({ ...p, build: e.target.value }))}
-                    className="max-w-none font-mono text-xs"
+                    addLabel="Add secondary"
+                    onChange={(secondaryMetrics) => setEdits((p) => ({ ...p, secondaryMetrics }))}
                   />
                 </div>
-
-                {(!isGoalMode || edits.run.trim().length > 0) && (
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor={`${id}-b-run`}
-                      className="text-xs font-semibold text-foreground"
-                    >
-                      Measure / run command
-                    </label>
-                    <M.TextInput
-                      id={`${id}-b-run`}
-                      value={edits.run}
-                      disabled={Boolean(submitting)}
-                      placeholder="node bench.mjs"
-                      onChange={(e) => setEdits((p) => ({ ...p, run: e.target.value }))}
-                      className="max-w-none font-mono text-xs"
-                    />
-                  </div>
-                )}
-
-                <div className="flex flex-col gap-1.5">
-                  <label
-                    htmlFor={`${id}-b-check`}
-                    className="text-xs font-semibold text-foreground"
-                  >
-                    Check / verifier script
-                  </label>
-                  <M.TextInput
-                    id={`${id}-b-check`}
-                    value={edits.check}
+                <div className="border-t pt-3">
+                  <MetricSpecListEditor
+                    title="Tertiary metrics"
+                    items={edits.tertiaryMetrics}
                     disabled={Boolean(submitting)}
-                    placeholder="npm test"
-                    onChange={(e) => setEdits((p) => ({ ...p, check: e.target.value }))}
-                    className="max-w-none font-mono text-xs"
+                    addLabel="Add tertiary"
+                    onChange={(tertiaryMetrics) => setEdits((p) => ({ ...p, tertiaryMetrics }))}
                   />
                 </div>
-
-                {(!isGoalMode || edits.metric.trim().length > 0) && (
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div className="flex flex-col gap-1.5">
-                      <label
-                        htmlFor={`${id}-b-metric`}
-                        className="text-xs font-semibold text-foreground"
-                      >
-                        Primary metric
-                      </label>
-                      <M.TextInput
-                        id={`${id}-b-metric`}
-                        value={edits.metric}
-                        disabled={Boolean(submitting)}
-                        onChange={(e) => setEdits((p) => ({ ...p, metric: e.target.value }))}
-                        className="max-w-none font-mono text-xs"
-                      />
-                    </div>
-                    <div className="flex flex-col gap-1.5">
-                      <label
-                        htmlFor={`${id}-b-dir`}
-                        className="text-xs font-semibold text-foreground"
-                      >
-                        Direction
-                      </label>
-                      <M.Select
-                        id={`${id}-b-dir`}
-                        value={edits.direction}
-                        disabled={Boolean(submitting)}
-                        onChange={(e) =>
-                          setEdits((p) => ({
-                            ...p,
-                            direction: e.target.value as Api.MetricDirection,
-                          }))
-                        }
-                        className="max-w-none"
-                      >
-                        <P.NativeSelectOption value="min">
-                          Minimize (lower is better)
-                        </P.NativeSelectOption>
-                        <P.NativeSelectOption value="max">
-                          Maximize (higher is better)
-                        </P.NativeSelectOption>
-                      </M.Select>
-                    </div>
-                  </div>
-                )}
-
-                {(
-                  [
-                    ["secondaryMetrics", "Secondary metrics", "Add secondary"],
-                    ["tertiaryMetrics", "Tertiary metrics", "Add tertiary"],
-                  ] as const
-                ).map(([listKey, title, addLabel]) => (
-                  <div key={listKey} className="flex flex-col gap-2 border-t pt-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-foreground">{title}</span>
-                      <P.Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={Boolean(submitting)}
-                        onClick={() => addMetricRow(listKey)}
-                        className="h-6 gap-1 px-2 text-xs text-brand-accent"
-                      >
-                        <PlusIcon className="size-3" aria-hidden="true" />
-                        {addLabel}
-                      </P.Button>
-                    </div>
-                    {edits[listKey].map((item, idx) => (
-                      <div
-                        key={item.key}
-                        className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1.2fr)_110px_80px_minmax(0,1fr)_28px]"
-                      >
-                        <M.TextInput
-                          aria-label={`${title} key ${idx + 1}`}
-                          placeholder="metric_key"
-                          value={item.metric}
-                          disabled={Boolean(submitting)}
-                          onChange={(e) =>
-                            updateMetricList(listKey, idx, { metric: e.target.value })
-                          }
-                          className="h-7.5 max-w-none font-mono text-xs"
-                        />
-                        <M.Select
-                          aria-label={`${title} direction ${idx + 1}`}
-                          value={item.direction}
-                          disabled={Boolean(submitting)}
-                          onChange={(e) =>
-                            updateMetricList(listKey, idx, {
-                              direction: e.target.value as Api.MetricDirection,
-                            })
-                          }
-                          className="max-w-none [&_select]:h-7.5 [&_select]:text-xs"
-                        >
-                          <P.NativeSelectOption value="min">Minimize</P.NativeSelectOption>
-                          <P.NativeSelectOption value="max">Maximize</P.NativeSelectOption>
-                        </M.Select>
-                        <M.TextInput
-                          aria-label={`${title} unit ${idx + 1}`}
-                          placeholder="unit"
-                          value={item.unit}
-                          disabled={Boolean(submitting)}
-                          onChange={(e) => updateMetricList(listKey, idx, { unit: e.target.value })}
-                          className="h-7.5 max-w-none font-mono text-xs"
-                        />
-                        <M.TextInput
-                          aria-label={`${title} label ${idx + 1}`}
-                          placeholder="Label"
-                          value={item.label}
-                          disabled={Boolean(submitting)}
-                          onChange={(e) =>
-                            updateMetricList(listKey, idx, { label: e.target.value })
-                          }
-                          className="h-7.5 max-w-none text-xs"
-                        />
-                        <button
-                          type="button"
-                          disabled={Boolean(submitting)}
-                          onClick={() => removeMetricRow(listKey, idx)}
-                          aria-label={`Remove ${title} ${idx + 1}`}
-                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong"
-                        >
-                          <XIcon className="size-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ))}
-
-                <div className="flex flex-col gap-2 border-t pt-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">Guard metrics</span>
-                    <P.Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      disabled={Boolean(submitting)}
-                      onClick={() =>
-                        setEdits((p) => ({
-                          ...p,
-                          guards: [
-                            ...p.guards,
-                            {
-                              key: nextBootstrapRowKey("grd"),
-                              metric: "",
-                              op: "<=",
-                              value: "",
-                              label: "",
-                            },
-                          ],
-                        }))
-                      }
-                      className="h-6 gap-1 px-2 text-xs text-brand-accent"
-                    >
-                      <PlusIcon className="size-3" aria-hidden="true" />
-                      Add guard
-                    </P.Button>
-                  </div>
-                  {edits.guards.map((g, idx) => (
-                    <div
-                      key={g.key}
-                      className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1.2fr)_72px_96px_minmax(0,1fr)_28px]"
-                    >
-                      <M.TextInput
-                        aria-label={`Guard metric ${idx + 1}`}
-                        placeholder="metric"
-                        value={g.metric}
-                        disabled={Boolean(submitting)}
-                        onChange={(e) =>
-                          setEdits((p) => ({
-                            ...p,
-                            guards: p.guards.map((item, i) =>
-                              i === idx ? { ...item, metric: e.target.value } : item,
-                            ),
-                          }))
-                        }
-                        className="h-7.5 max-w-none font-mono text-xs"
-                      />
-                      <M.Select
-                        aria-label={`Guard op ${idx + 1}`}
-                        value={g.op}
-                        disabled={Boolean(submitting)}
-                        onChange={(e) =>
-                          setEdits((p) => ({
-                            ...p,
-                            guards: p.guards.map((item, i) =>
-                              i === idx ? { ...item, op: e.target.value as Api.GuardOp } : item,
-                            ),
-                          }))
-                        }
-                        className="max-w-none [&_select]:h-7.5 [&_select]:font-mono [&_select]:text-xs"
-                      >
-                        {GUARD_OPS.map((op) => (
-                          <P.NativeSelectOption key={op} value={op}>
-                            {op}
-                          </P.NativeSelectOption>
-                        ))}
-                      </M.Select>
-                      <M.TextInput
-                        aria-label={`Guard value ${idx + 1}`}
-                        inputMode="decimal"
-                        placeholder="0"
-                        value={g.value}
-                        disabled={Boolean(submitting)}
-                        onChange={(e) =>
-                          setEdits((p) => ({
-                            ...p,
-                            guards: p.guards.map((item, i) =>
-                              i === idx ? { ...item, value: e.target.value } : item,
-                            ),
-                          }))
-                        }
-                        className="h-7.5 max-w-none font-mono text-xs"
-                      />
-                      <M.TextInput
-                        aria-label={`Guard label ${idx + 1}`}
-                        placeholder="Label"
-                        value={g.label}
-                        disabled={Boolean(submitting)}
-                        onChange={(e) =>
-                          setEdits((p) => ({
-                            ...p,
-                            guards: p.guards.map((item, i) =>
-                              i === idx ? { ...item, label: e.target.value } : item,
-                            ),
-                          }))
-                        }
-                        className="h-7.5 max-w-none text-xs"
-                      />
-                      <button
-                        type="button"
-                        disabled={Boolean(submitting)}
-                        onClick={() =>
-                          setEdits((p) => ({
-                            ...p,
-                            guards: p.guards.filter((_, i) => i !== idx),
-                          }))
-                        }
-                        aria-label={`Remove guard ${idx + 1}`}
-                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong"
-                      >
-                        <XIcon className="size-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
+                <div className="border-t pt-3">
+                  <GuardMetricListEditor
+                    items={edits.guards}
+                    disabled={Boolean(submitting)}
+                    onChange={(guards) => setEdits((p) => ({ ...p, guards }))}
+                  />
                 </div>
-
-                <div className="flex flex-col gap-1.5 border-t pt-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor={`${id}-b-paths`}
-                      className="text-xs font-semibold text-foreground"
-                    >
-                      Editable paths (comma-separated)
-                    </label>
-                    <span className="font-mono text-[11px] text-quiet">
-                      {editableAllFiles
-                        ? "All files (**)"
-                        : `${activeEditablePaths.length} ${activeEditablePaths.length === 1 ? "pattern" : "patterns"}`}
-                    </span>
-                  </div>
-                  <M.TextInput
+                <div className="border-t pt-3">
+                  <EditablePathsField
                     id={`${id}-b-paths`}
                     value={edits.editablePaths}
                     disabled={Boolean(submitting)}
-                    placeholder="Leave blank for all files (**), or e.g. src/**, zig/**"
-                    onChange={(e) => setEdits((p) => ({ ...p, editablePaths: e.target.value }))}
-                    className="max-w-none font-mono text-xs"
+                    onChange={(editablePaths) => setEdits((p) => ({ ...p, editablePaths }))}
+                    hint="Workers may only modify files matching these patterns; edits outside this list are rejected. Leave blank (or **) to allow edits anywhere in the repository."
                   />
-                  <p className="text-[11.5px] text-quiet">
-                    Workers may only modify files matching these patterns; edits outside this list
-                    are rejected. Leave blank (or <span className="font-mono">**</span>) to allow
-                    edits anywhere in the repository.
-                  </p>
                 </div>
               </>
             )}

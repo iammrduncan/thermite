@@ -6,7 +6,12 @@ import { type Capability, CORE_CAPABILITIES, type PolicyGrant } from "../policy/
 import { compareSemver, DEFAULT_PLUGIN_BREAKS, type PluginBreakRule, unfit } from "./fit.ts";
 import type { HarnessPlugin } from "./harness.ts";
 import type * as K from "./kb.ts";
-import { type PluginManifest, parsePluginManifest, SEMVER_RE } from "./manifest.ts";
+import {
+  CAMPAIGN_MODE_RE,
+  type PluginManifest,
+  parsePluginManifest,
+  SEMVER_RE,
+} from "./manifest.ts";
 import type * as T from "./types.ts";
 import type * as W from "./wall.ts";
 
@@ -140,6 +145,7 @@ export function createPluginHost(opts: PluginHostOptions) {
     computes: new Map<string, T.ComputePlugin>(),
     walls: new Map<string, Proof<W.WallPlugin, W.WallSelfTestReport>>(),
     judges: new Map<string, Proof<T.JudgePlugin, T.JudgeCalibrationReport>>(),
+    campaigns: new Map<string, T.CampaignPlugin>(),
   };
   const drop = (name: string, undo: (() => void)[]) => {
     for (const fn of undo.reverse()) fn();
@@ -237,6 +243,11 @@ export function createPluginHost(opts: PluginHostOptions) {
         put(reg.walls, w.id, { value: w, verified: false, report: null }, "Wall"),
       registerJudge: (j) =>
         put(reg.judges, j.id, { value: j, verified: false, report: null }, "Judge"),
+      registerCampaign: (c) => {
+        if (!CAMPAIGN_MODE_RE.test(c.mode))
+          throw err("VALIDATION_ERROR", `Invalid campaign mode "${c.mode}"`);
+        put(reg.campaigns, c.mode, c, "Campaign");
+      },
     };
 
     loaded.set(name, rec);
@@ -278,5 +289,6 @@ export function createPluginHost(opts: PluginHostOptions) {
     verifyJudge: (id: string) => prove(reg.judges, id, "Judge", (j) => j.calibrateAA()),
     getVerifiedJudge: (id: string) => okOf(reg.judges, id),
     ...reg,
+    campaigns: reg.campaigns as ReadonlyMap<string, T.CampaignPlugin>,
   };
 }

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ThemeMeta, ThemeMetaSchema } from "../plugin/manifest.ts";
+import { CAMPAIGN_MODE_RE, type ThemeMeta, ThemeMetaSchema } from "../plugin/manifest.ts";
 import type { CoreCapability } from "../policy/index.ts";
 import { type ActionDef, type ActionScope, defineAction, type HttpMethod } from "./types.ts";
 
@@ -214,11 +214,92 @@ const RunBootstrapStateS = o({
   feedback: opt,
   model: AttemptModelProvenanceSchema.optional(),
 });
+const fin = z.number().finite().optional();
+const RunModeOut = s.regex(CAMPAIGN_MODE_RE);
+const capRec = <V extends z.ZodType>(val: V, max: number, label: string) =>
+  z.record(s, val).refine((m) => Object.keys(m).length <= max, `At most ${max} ${label}`);
+const gShared = {
+  command: s,
+  metric: opt,
+  op: GuardOpS.optional(),
+  target: fin,
+  actual: fin,
+  detail: opt,
+};
+export const GoalSummarySchema = o({
+  met: nnInt,
+  total: nnInt,
+  failing: nnInt,
+  measuring: nnInt,
+  reviewPending: ob,
+});
+export const GoalProgressStatusSchema = e([
+  "met",
+  "failing",
+  "measuring",
+  "pending_validation",
+  "unmeasured",
+]);
+const gRev = {
+  reviewRequired: ob,
+  reviewStatus: e(["passed", "failed", "pending"]).optional(),
+  lastAttemptId: opt,
+};
+export const GoalProgressSchema = o({
+  id: s,
+  status: GoalProgressStatusSchema,
+  ...gShared,
+  ...gRev,
+});
+export const GoalCheckSummarySchema = o({ goalId: s, passed: b, ...gShared });
+const rh1 = { hypothesisId: s, status: e(["active", "stalled", "settled"]), roundsCount: nnInt };
+const rh2 = { latestDecision: opt, latestCertainty: opt, latestSummary: opt, oscillating: ob };
+const ResEvS = o({
+  sourcesArchived: nnInt,
+  seedsBlocked: nnInt,
+  verifiedQuotes: nnInt,
+  rejectedQuotes: nnInt,
+  reportItemId: uInt,
+});
+const rs1 = {
+  sourceId: s,
+  title: s,
+  url: s,
+  status: e(["archived", "blocked", "queued"]),
+  verifiedQuotes: nnInt,
+};
+const ResSrcS = o({ ...rs1, sha256Short: opt, reason: opt, kbItemId: uInt });
+export const ResearchProgressSchema = o({
+  topic: s,
+  questions: arr(s).max(30),
+  hypotheses: arr(o({ ...rh1, ...rh2 })).max(50),
+  evidence: ResEvS,
+  sources: arr(ResSrcS).max(40).optional(),
+  quotes: arr(o({ sourceId: s, title: s, url: s, quote: s, claim: opt }))
+    .max(20)
+    .optional(),
+});
+const cp1 = { id: s, label: s, state: e(["met", "failing", "running", "pending", "info"]) };
+const CampProgItemS = o({ ...cp1, value: opt, target: opt, detail: opt, attemptId: opt });
+export const CampaignProgressOutSchema = o({
+  pluginId: s,
+  pluginVersion: s,
+  modeLabel: s,
+  summary: s.max(160),
+  metrics: capRec(z.union([z.number().finite(), s, b]), 24, "campaign progress metrics").optional(),
+  items: arr(CampProgItemS).max(50).optional(),
+});
+export type GoalSummary = z.output<typeof GoalSummarySchema>;
+export type GoalProgressStatus = z.output<typeof GoalProgressStatusSchema>;
+export type GoalProgress = z.output<typeof GoalProgressSchema>;
+export type GoalCheckSummary = z.output<typeof GoalCheckSummarySchema>;
+export type ResearchProgress = z.output<typeof ResearchProgressSchema>;
+export type CampaignProgressOut = z.output<typeof CampaignProgressOutSchema>;
 const Run = o({
   runId: s,
   campaignId: s,
   campaignName: opt,
-  mode: Mode,
+  mode: RunModeOut,
   status: RunSt,
   live: b,
   createdAt: s,
@@ -242,6 +323,12 @@ const Run = o({
   activeModel: AttemptModelProvenanceSchema.optional(),
   usage: UsageTotalsSchema.optional(),
   bootstrap: RunBootstrapStateS.optional(),
+  campaignRevision: uInt,
+  judgeEpoch: pInt,
+  judgeContractDigest: opt,
+  progressSummary: s.max(160).optional(),
+  hasRepository: ob,
+  goalSummary: GoalSummarySchema.optional(),
 });
 const RunLane = o({
   laneId: s,
@@ -275,6 +362,11 @@ const Att = o({
   createdAt: opt,
   model: AttemptModelProvenanceSchema.optional(),
   usage: UsageTotalsSchema.optional(),
+  campaignRevision: uInt,
+  judgeEpoch: pInt,
+  judgeDigest: opt,
+  extraMetrics: capRec(z.number().finite(), 32, "extra metrics").optional(),
+  goalChecks: arr(GoalCheckSummarySchema).max(50).optional(),
 });
 const Need = o({ needId: s, runId: s, kind: s, summary: s, status: NeedSt });
 const Dev = o({
@@ -411,6 +503,13 @@ const rO = Run.extend({
     error: opt,
     syncedAt: uInt,
   }).optional(),
+  objective: opt,
+  scoreMinEffect: z.number().finite().optional(),
+  guards: arr(GuardMetricS).max(20).optional(),
+  secondaryMetrics: arr(MetricSpecS).max(20).optional(),
+  goals: arr(GoalProgressSchema).max(50).optional(),
+  research: ResearchProgressSchema.optional(),
+  campaignProgress: CampaignProgressOutSchema.optional(),
 });
 const stI = o({
   campaignId: id,
@@ -445,6 +544,169 @@ const cfI = o({
   applyMode: ModelApplyModeSchema.optional(),
 });
 const cfO = o({ runId: s, config: rec });
+export const CampaignEditTierSchema = e(["none", "runtime", "scope", "judge", "immutable"]);
+export const CampaignRevisionSummarySchema = o({
+  revision: nnInt,
+  judgeEpoch: z.number().int().positive(),
+  tier: e(["initial", "bootstrap", "runtime", "scope", "judge"]),
+  changedFields: ss,
+  reason: opt,
+  actor: o({ principalId: s, principalKind: s, grantId: opt }),
+  at: s,
+  yamlSha256: s,
+});
+export const EpochBaselineSummarySchema = o({
+  judgeEpoch: z.number().int().positive(),
+  campaignRevision: nnInt,
+  baseCommitRef: s,
+  status: e(["pending", "measured", "failed"]),
+  primary: z.number().optional(),
+  noiseFloor: z.number().optional(),
+  falsePositiveRate: z.number().optional(),
+  judgeDigest: opt,
+  metrics: rec.optional(),
+  detail: opt,
+  measuredAt: opt,
+});
+export const CampaignMutabilityInfoSchema = o({
+  canEdit: b,
+  canEditScope: b,
+  canEditJudge: b,
+  blockedReason: opt,
+  hasCurrentEpochAttempts: b,
+  requiresJudgeConfirmation: b,
+  runtimeFields: ss,
+  scopeFields: ss,
+  judgeFields: ss,
+  immutableFields: ss,
+});
+export const CampaignManifestPatchSchema = o({
+  name: s.trim().min(1).max(200).optional(),
+  device: s.trim().min(1).max(64).optional(),
+  objective: s.max(16_000).nullable().optional(),
+  editable_paths: arr(id).max(200).nullable().optional(),
+  build: s.max(8_000).nullable().optional(),
+  run: s.max(8_000).nullable().optional(),
+  check: s.max(8_000).nullable().optional(),
+  score: o({
+    metric: s.trim().min(1).max(128).optional(),
+    direction: MetricDir.optional(),
+    minEffect: z.number().nonnegative().optional(),
+    equivalenceBand: z.number().nonnegative().nullable().optional(),
+  })
+    .strict()
+    .optional(),
+  goals: arr(BootstrapGoalSpecS).max(64).nullable().optional(),
+  reviewPanel: b.nullable().optional(),
+  guards: arr(GuardMetricS).max(64).nullable().optional(),
+  secondaryMetrics: arr(MetricSpecS).max(64).nullable().optional(),
+  tertiaryMetrics: arr(MetricSpecS).max(64).nullable().optional(),
+  cases: z
+    .record(id, z.looseObject({ hidden: ob }))
+    .nullable()
+    .optional(),
+  topic: s.max(2_000).nullable().optional(),
+  questions: arr(id).max(64).nullable().optional(),
+  seeds: arr(id).max(64).nullable().optional(),
+  maxRounds: z.number().int().positive().nullable().optional(),
+  limits: o({
+    memoryMb: z.number().positive().nullable().optional(),
+    timeoutMs: z.number().positive().nullable().optional(),
+    maxTurns: z.number().int().positive().nullable().optional(),
+    maxAttempts: z.number().int().positive().nullable().optional(),
+    maxDurationMs: z.number().positive().nullable().optional(),
+    maxSpendUsd: z.number().positive().nullable().optional(),
+  })
+    .strict()
+    .nullable()
+    .optional(),
+  git: o({
+    onChampion: e(["push", "pr", "tag", "none"]).optional(),
+    branch: s.trim().min(1).max(256).nullable().optional(),
+    base: s.trim().min(1).max(256).nullable().optional(),
+  })
+    .strict()
+    .optional(),
+  live: ob,
+  resources: ResAlloc.nullable().optional(),
+  models: RunModelConfigPatchSchema.nullable().optional(),
+  knowledge: o({
+    readableCollections: arr(id).max(64).nullable().optional(),
+    ownRunOnly: ob,
+    briefingItemIds: arr(z.number().int().positive()).max(50).optional(),
+    briefingText: s.max(16_000).nullable().optional(),
+  })
+    .strict()
+    .optional(),
+}).strict();
+export type CampaignManifestPatch = z.output<typeof CampaignManifestPatchSchema>;
+export const FieldDiffSchema = o({
+  field: s,
+  tier: e(["runtime", "scope", "judge", "immutable"]),
+  reason: s,
+});
+const rgcI = o({ runId: id, includeHistory: ob });
+const rgcO = o({
+  runId: s,
+  campaignId: s,
+  campaignName: s,
+  mode: Mode,
+  status: RunSt,
+  repoUrl: s.nullable(),
+  revision: nnInt,
+  judgeEpoch: z.number().int().positive(),
+  judgeContractDigest: s,
+  source: e(["run_snapshot", "campaign_template"]),
+  yaml: s,
+  yamlSha256: s,
+  manifest: rec,
+  mutability: CampaignMutabilityInfoSchema,
+  epochBaseline: EpochBaselineSummarySchema.optional(),
+  revisions: arr(CampaignRevisionSummarySchema).optional(),
+});
+const rucI = o({
+  runId: id,
+  yaml: s.min(1).max(65_536).optional(),
+  patch: CampaignManifestPatchSchema.optional(),
+  expectedRevision: uInt,
+  applyMode: ModelApplyModeSchema.optional(),
+  confirmComparabilityBreak: ob,
+  calibrateAA: ob,
+  resume: ob,
+  resolveBlockingNeeds: ob,
+  reason: s.trim().max(500).optional(),
+  dryRun: ob,
+}).superRefine((v, ctx) => {
+  if ((v.yaml !== undefined) === (v.patch !== undefined)) {
+    ctx.addIssue({
+      code: "custom",
+      path: [v.yaml !== undefined ? "patch" : "yaml"],
+      message: 'Provide exactly one of "yaml" or "patch".',
+    });
+  }
+});
+const rucO = o({
+  runId: s,
+  dryRun: b,
+  changed: b,
+  revision: nnInt,
+  previousRevision: nnInt,
+  judgeEpoch: z.number().int().positive(),
+  previousJudgeEpoch: z.number().int().positive(),
+  epochBumped: b,
+  requiresRebaseline: b,
+  appliedTier: CampaignEditTierSchema,
+  changedFields: ss,
+  diff: arr(FieldDiffSchema),
+  unifiedDiff: s,
+  yaml: s,
+  yamlSha256: s,
+  judgeContractDigest: s,
+  status: RunSt,
+  resumed: b,
+  resolvedNeedIds: ss,
+  warnings: ss,
+});
 const alI = o({ runId: id, limit: lim });
 const alO = o({ attempts: arr(Att) });
 const aW = o({ runId: id, attemptId: id, reason: id });
@@ -752,6 +1014,18 @@ export const CORE_ACTIONS = [
   idem("runs.resume", "POST /runs/:runId/resume|runs:write|Resume a paused run.", rWhy, rSt),
   ds("runs.close", "POST /runs/:runId/close|runs:close|Permanently close a run.", rWhy, rCl),
   idem("runs.update_config", "PATCH /runs/:runId/config|runs:write|Patch run config.", cfI, cfO),
+  roNoStore(
+    "runs.get_campaign",
+    "GET /runs/:runId/campaign|runs:read|Inspect run campaign manifest, mutability, and history.",
+    rgcI,
+    rgcO,
+  ),
+  idem(
+    "runs.update_campaign",
+    "PATCH /runs/:runId/campaign|runs:write|Edit a run campaign manifest in place with tiered mutability.",
+    rucI,
+    rucO,
+  ),
   act(
     "runs.directives_mutate",
     "POST /runs/:runId/directives|runs:write|Add or dismiss scoped steering directives on a run.",

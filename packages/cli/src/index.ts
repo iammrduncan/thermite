@@ -51,6 +51,9 @@ const resolveIo = (io?: F.CliIo): F.ResolvedCliIo => ({
   bootRunnerDaemon: io?.bootRunnerDaemon ?? bootRunnerDaemon,
   detectHostHardware: io?.detectHostHardware ?? detectHostHardware,
   ...(io?.signal ? { signal: io.signal } : {}),
+  ...(io?.isTty !== undefined ? { isTty: io.isTty } : {}),
+  ...(io?.readStdin ? { readStdin: io.readStdin } : {}),
+  ...(io?.prompt ? { prompt: io.prompt } : {}),
 });
 function extractGlobals(argv: readonly string[]) {
   let url: string | undefined;

@@ -134,6 +134,55 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     "runs.resume": (i) => ({ runId: i.runId, status: "running" }),
     "runs.close": (i) => ({ runId: i.runId, status: "closed" }),
     "runs.update_config": (i) => ({ runId: i.runId, config: i.patch }),
+    "runs.get_campaign": (i) => ({
+      runId: i.runId,
+      campaignId: "camp-1",
+      campaignName: "matmul",
+      mode: "hill_climb",
+      status: "running",
+      repoUrl: null,
+      revision: 0,
+      judgeEpoch: 1,
+      judgeContractDigest: "sha256:judge0",
+      source: "run_snapshot",
+      yaml: "name: matmul\nmode: hill_climb\nrun: ./bench\n",
+      yamlSha256: "sha256:yaml0",
+      manifest: { name: "matmul", mode: "hill_climb", run: "./bench" },
+      mutability: {
+        canEdit: true,
+        canEditScope: true,
+        canEditJudge: true,
+        hasCurrentEpochAttempts: false,
+        requiresJudgeConfirmation: false,
+        runtimeFields: ["live"],
+        scopeFields: ["editable_paths"],
+        judgeFields: ["run"],
+        immutableFields: ["mode"],
+      },
+      revisions: [],
+    }),
+    "runs.update_campaign": (i) => ({
+      runId: i.runId,
+      dryRun: Boolean(i.dryRun),
+      changed: true,
+      revision: 1,
+      previousRevision: 0,
+      judgeEpoch: 1,
+      previousJudgeEpoch: 1,
+      epochBumped: false,
+      requiresRebaseline: false,
+      appliedTier: "scope",
+      changedFields: ["editable_paths"],
+      diff: [{ field: "editable_paths", tier: "scope", reason: "Updated editable paths." }],
+      unifiedDiff: "--- a/campaign.yaml\n+++ b/campaign.yaml\n",
+      yaml: i.yaml ?? 'name: matmul\nmode: hill_climb\neditable_paths: ["src/**"]\n',
+      yamlSha256: "sha256:yaml1",
+      judgeContractDigest: "sha256:judge0",
+      status: "running",
+      resumed: false,
+      resolvedNeedIds: [],
+      warnings: [],
+    }),
     "runs.confirm_bootstrap": (i) => ({
       runId: i.runId,
       status: "running",
@@ -389,6 +438,8 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "runs.resume": { runId: "run-1" },
   "runs.close": { runId: "run-1", reason: "target reached" },
   "runs.update_config": { runId: "run-1", patch: { live: true } },
+  "runs.get_campaign": { runId: "run-1", includeHistory: true },
+  "runs.update_campaign": { runId: "run-1", patch: { editable_paths: ["src/**"] } },
   "runs.directives_mutate": {
     runId: "run-1",
     action: "add",
@@ -457,7 +508,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 55);
+    assert.equal(CORE_ACTIONS.length, 57);
 
     const names = new Set<string>();
     const routes = new Set<string>();

@@ -11,7 +11,7 @@ This workflow pairs `fxbot`'s lightweight, single-file phase discipline with The
 
 | What broke in v0.x (never repeat) | What v1 adopts (from `fxbot` + cleanroom design) |
 | --- | --- |
-| **UI piled onto UI without IA review:** 9 nav items + hidden Settings + 2 orphan routes, ~45 page kinds, 9–11 run tabs, 11 places signalling one decision, 24 terms with multiple names, 45-control forms, prose walls on 10 pages ([UI refresh guide](../ui-refresh-guide.md)). | **5-slot core nav** (**Home, Compute, Knowledge, Campaigns, Setup**) + 6 bounded plugin slots; mandatory Gate 4 IA subtraction check + interactive HTML mockup (`1440px` & `390px`, light/dark) before code. |
+| **UI piled onto UI without IA review:** 9 nav items + hidden Settings + 2 orphan routes, ~45 page kinds, 9–11 run tabs, 11 places signalling one decision, 24 terms with multiple names, 45-control forms, prose walls on 10 pages ([UI refresh guide](../ui-refresh-guide.md)). | **5-slot core nav** (**Home, Compute, Knowledge, Campaigns, Setup**) + 8 bounded plugin slots; mandatory Gate 4 IA subtraction check + interactive HTML mockup (`1440px` & `390px`, light/dark) before code. |
 | **Surface splits:** 42 of 90 dashboard form routes had no REST route; 124 store reads vs. 48 in REST/MCP; "Needs you" existed only as HTML. | **Single `core/api` `ActionDef` registry** (and `PluginApi.registerActions`): REST, policy-filtered MCP, typed client, CLI, and reference docs derive from one declaration. |
 | **Serial ceremony & goal sprawl:** 270+ `.goal` files, a 35-step serial run sheet with 13 ground steps before the first run screen, and a lockstep meta-test (`run-sheet.test.ts`). | **Four proportional tracks** + single-file phase docs under `docs/plan/v1/phases/` tied to GitHub issues and `REQ-NNN` entries in [`requirements.md`](requirements.md). |
 | **Check ratchets & CSS-ban churn:** `--lower` traps (`size-baseline.json`, `import-exceptions.json`, `loose-ends.json`), 700/800-line forced splits, regex `className=` bans, and 5+ min local suites. | **`< 2 min` pre-commit checks** (`typecheck`, Biome `lint`, `check:public`, Sans-I/O & contract tests, conditional `build:ui`), workspace `package.json` `exports`, and one ~25-LOC design-system boundary/token check. |
@@ -81,16 +81,16 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 
 **Core 5-Slot Navigation & Bounded Plugin UI Slots ([`design-plan.md`](design-plan.md) §3):**
 
-| Core Nav Slot | Owns | Plugin Attachment Rule (6 Named Slots Only) |
+| Core Nav Slot | Owns | Plugin Attachment Rule (8 Named Slots Only) |
 | --- | --- | --- |
 | **Home** | Readiness strip (auto-clears), active runs overview, non-blocking `Needs you` queue. | Plugins surface actionable items as standard `need`s; never add custom widgets above active runs. (`shell.corner`: `thermy` floating launcher.) |
-| **Compute** | `machine › device` pool, active wall proof badges, copyable `thermite join` flow. | `device-*` and `compute-*` plugins populate device rows and enrollment flows; zero `rig` screens or terms. |
+| **Compute** | `machine › device` pool, active wall proof badges, copyable `thermite join` flow. | `device-*` and `compute-*` plugins populate device rows and enrollment flows; `compute.add_machine` (`p2p-webrtc`, `net-wireguard`) adds transport options inside the existing `Add machine` dialog; zero `rig` screens or terms. |
 | **Knowledge** | Scoped PG 18 FTS + `pg_trgm` collections (`campaign` & `shared`), items, and search. | `knowledge.toolbar`: compact toggle/chip (`knowledge-semantic`, `knowledge-ingest-pdf`) without new top-level tabs. |
-| **Campaigns** | Flat campaign list (`+` 1-page creator) and Run Workspace (progress, champions, live trace, attempts, steer). | `run.header.action` (`live-publish`, `distill-jsonl`) and `run.inspector.tab` (`sql-explorer`, `distill-jsonl`); never adds a second side panel. |
-| **Setup** | Providers (catalogue + LAN HTTP), Git credentials, `PolicyGrant` tokens, Plugins, System Update. | `setup.section`: one tab + pane (`web-pairing`, `live-publish`, `distill-jsonl`). Installed full-screen plugins (`thermy`, `sql-explorer`) may add at most 1 `nav.item` above Campaigns. |
+| **Campaigns** | Flat campaign list (`+` 1-page creator) and Run Workspace (progress, champions, live trace, attempts, steer). | `run.header.action` (`live-publish`, `distill-jsonl`), `run.inspector.tab` (`sql-explorer`, `distill-jsonl`), and mode-scoped 1-of-1 `run.summary.main` (built-ins at `order: 1000`, external `CampaignPlugin` overrides at `order: 100` inside `PluginErrorBoundary`); never stacks or adds a second side panel. |
+| **Setup** | Providers (catalogue + LAN HTTP), Git credentials, `PolicyGrant` tokens, Plugins, System Update. | `setup.section`: one tab + pane (`p2p-webrtc`, `net-wireguard`, `web-pairing`, `live-publish`, `distill-jsonl`). Installed full-screen plugins (`thermy`, `sql-explorer`) may add at most 1 `nav.item` above Campaigns. |
 
 **Four mandatory IA questions (answered in the phase doc):**
-1. **Placement:** Which single core slot (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or which of the 6 named plugin slots (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `knowledge.toolbar`, `setup.section`) owns this? Core nav never adds a 6th core slot.
+1. **Placement:** Which single core slot (`Home`, `Compute`, `Knowledge`, `Campaigns`, `Setup`) or which of the 8 named plugin slots (`nav.item`, `shell.corner`, `run.header.action`, `run.inspector.tab`, `run.summary.main`, `knowledge.toolbar`, `setup.section`, `compute.add_machine`) owns this? Core nav never adds a 6th core slot.
 2. **Clutter & subtraction:** What controls, rows, badges, or tabs does this add — and what gets **removed, merged, or collapsed** so the screen stays calm? Keep one primary action per screen, no nested cards, and no prose paragraphs above data.
 3. **One home, one word:** Confirm each fact has one primary home (other screens link to it in one line) and follows [`design-plan.md`](design-plan.md)'s single vocabulary (`machine › device`, `Needs you`, `Attempt`, `Verdict`).
 4. **Empty, dense, and error states:** Define what a first-time user sees, what hides when empty, and the exact actionable error sentence when a check fails.
@@ -140,7 +140,7 @@ Every completed goal on branch `v1` (Goals 3–14) closes out with four standing
 Any proposal, phase doc, or PR hitting even one red line is rejected immediately — fix the change, never weaken the check:
 
 **UX & Information Architecture**
-1. **6th core top-level nav item or rogue plugin chrome:** Adding a 6th core nav slot, mounting plugin UI outside the 6 named plugin slots (`design-plan.md` §3), or rendering chrome for an uninstalled plugin.
+1. **6th core top-level nav item or rogue plugin chrome:** Adding a 6th core nav slot, mounting plugin UI outside the 8 named plugin slots (`design-plan.md` §3), or rendering chrome for an uninstalled plugin.
 2. **UI shoved into UI:** Adding tabs, cards, banners, or multi-sentence "How it works" prose walls to an existing screen without Gate 4 subtraction and interactive mockup sign-off.
 3. **Unbacked settings or knobs:** Adding a setting, env var, or mode without a linked `REQ-NNN` and real user story.
 4. **Surface-parity split:** Shipping a UI form/action without a `core/api` `ActionDef`, or an API/MCP/CLI action that bypasses the shared door and `PolicyGrant` evaluator.

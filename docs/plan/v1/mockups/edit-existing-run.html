@@ -643,7 +643,62 @@ a { color: inherit; text-decoration: none; }
   flex-shrink: 0;
 }
 
-/* KPI Strip (Exact Magnesium KpiStrip columns={5}) */
+/* KPI Strip (Exact Magnesium KpiStrip columns={5} + Collapsible Summary Bar) */
+.kpi-wrap {
+  flex: 0 0 auto;
+  background: var(--background);
+}
+.kpi-compact-bar {
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+  font-size: 12px;
+}
+.kpi-compact-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--soft);
+}
+.kpi-compact-summary strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+.kpi-sep { color: var(--border); flex-shrink: 0; }
+.kpi-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--quiet);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.kpi-toggle-btn:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.kpi-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
 .kpi-strip {
   flex: 0 0 auto;
   display: grid;
@@ -734,7 +789,12 @@ a { color: inherit; text-decoration: none; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
 .btn-sm { height: 28px; padding: 0 9px; font-size: 12px; }
 .btn-xs { height: 24px; padding: 0 7px; font-size: 11.5px; border-radius: var(--r-sm); box-shadow: none; }
-.btn-icon { width: 28px; height: 28px; padding: 0; }
+.btn-icon { width: 28px; height: 28px; padding: 0; position: relative; }
+.more-pending-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+}
 .btn-ghost { border-color: transparent; background: transparent; color: var(--soft); box-shadow: none; }
 .btn-ghost:hover:not(:disabled) { background: var(--muted); color: var(--foreground); }
 .btn-main {
@@ -2119,12 +2179,6 @@ a { color: inherit; text-decoration: none; }
           <span class="truncate">claude-sonnet-4</span>
         </button>
 
-        <button type="button" class="btn btn-sm" id="btnOpenConfig" data-testid="btn-config">
-          <svg class="icon icon-xs" viewBox="0 0 24 24"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
-          <span>Config</span>
-          <span class="dot dot-working" id="configPendingDot" hidden></span>
-        </button>
-
         <button type="button" class="btn btn-sm desktop-only" id="btnGitSync" aria-expanded="false">
           <span class="dot dot-good"></span>
           <span id="gitSyncBtnLabel">git-sync: push</span>
@@ -2149,10 +2203,16 @@ a { color: inherit; text-decoration: none; }
 
         <button type="button" class="btn btn-sm btn-icon" id="btnMoreMenu" data-testid="btn-more-menu" aria-label="More run actions" aria-haspopup="menu" aria-expanded="false">
           <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+          <span class="dot dot-working more-pending-dot" id="morePendingDot" hidden></span>
         </button>
 
         <!-- M.Menu Overflow Popover (⋯) -->
         <div class="popover-menu" id="moreMenu" role="menu" aria-label="Run actions">
+          <button type="button" role="menuitem" id="menuOpenConfig" data-testid="menu-config">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
+            <span>Config</span>
+            <span class="dot dot-working" id="configPendingDot" style="margin-left:auto;" hidden></span>
+          </button>
           <button type="button" role="menuitem" id="menuRevisionHistory">
             <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
             <span>Revision history</span>
@@ -2221,43 +2281,69 @@ a { color: inherit; text-decoration: none; }
       </div>
     </div>
 
-    <!-- 5-Column Flat Hairline KPI Strip -->
-    <section class="kpi-strip" aria-label="Run summary metrics">
-      <div class="kpi-cell">
-        <span class="kpi-label">Champion</span>
-        <div class="kpi-row">
-          <span class="kpi-val" id="kpiChampVal">1.42 ms</span>
-          <span class="kpi-delta tone-good" id="kpiChampDelta">-24.5%</span>
+    <!-- 5-Column Flat Hairline KPI Strip (Collapsible; collapsed by default < 768px) -->
+    <section class="kpi-wrap" id="kpiWrap" aria-label="Run summary metrics">
+      <div class="kpi-compact-bar" id="kpiCompactBar" hidden>
+        <div class="kpi-compact-summary">
+          <span>Champion</span>
+          <strong class="tabular" id="kpiCompactChamp">1.42 ms</strong>
+          <span class="kpi-delta tone-good" id="kpiCompactDelta">-24.5%</span>
+          <span class="kpi-sep">·</span>
+          <span class="tabular truncate" id="kpiCompactVerdicts">3 promoted</span>
+          <span class="kpi-sep">·</span>
+          <span class="tone-wrong" id="kpiCompactBreaker" style="font-weight:600;">Tripped</span>
+          <span class="kpi-sep desktop-only">·</span>
+          <span class="tabular desktop-only" id="kpiCompactCost">$1.84</span>
         </div>
-        <span class="kpi-sub" id="kpiChampSub">#6 · 6 attempts</span>
+        <button type="button" class="kpi-toggle-btn" id="btnKpiExpand" data-testid="btn-kpi-expand" aria-expanded="false" aria-controls="kpiStripGrid">
+          <span>Metrics</span>
+          <svg class="icon icon-xs" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
       </div>
-      <div class="kpi-cell">
-        <span class="kpi-label">Verdicts</span>
-        <div class="kpi-row">
-          <span class="kpi-val" id="kpiVerdictVal">3 promoted · 2 held</span>
+
+      <div class="kpi-strip" id="kpiStripGrid">
+        <div class="kpi-cell">
+          <span class="kpi-label">Champion</span>
+          <div class="kpi-row">
+            <span class="kpi-val" id="kpiChampVal">1.42 ms</span>
+            <span class="kpi-delta tone-good" id="kpiChampDelta">-24.5%</span>
+          </div>
+          <span class="kpi-sub" id="kpiChampSub">#6 · 6 attempts</span>
         </div>
-        <span class="kpi-sub" id="kpiVerdictSub">6 total · 1 invalid</span>
-      </div>
-      <div class="kpi-cell">
-        <span class="kpi-label">Active Lanes</span>
-        <div class="kpi-row">
-          <span class="kpi-val" id="kpiLaneVal">0 / 1 paused</span>
+        <div class="kpi-cell">
+          <span class="kpi-label">Verdicts</span>
+          <div class="kpi-row">
+            <span class="kpi-val" id="kpiVerdictVal">3 promoted · 2 held</span>
+          </div>
+          <span class="kpi-sub" id="kpiVerdictSub">6 total · 1 invalid</span>
         </div>
-        <span class="kpi-sub">gpu-node-01 › cuda:0</span>
-      </div>
-      <div class="kpi-cell">
-        <span class="kpi-label">Noise &amp; Breakers</span>
-        <div class="kpi-row">
-          <span class="kpi-val tone-wrong" id="kpiBreakerVal">Tripped</span>
+        <div class="kpi-cell">
+          <span class="kpi-label">Active Lanes</span>
+          <div class="kpi-row">
+            <span class="kpi-val" id="kpiLaneVal">0 / 1 paused</span>
+          </div>
+          <span class="kpi-sub">gpu-node-01 › cuda:0</span>
         </div>
-        <span class="kpi-sub" id="kpiBreakerSub">trial errors (3/3)</span>
-      </div>
-      <div class="kpi-cell">
-        <span class="kpi-label">Usage &amp; Cost</span>
-        <div class="kpi-row">
-          <span class="kpi-val">$1.84</span>
+        <div class="kpi-cell">
+          <span class="kpi-label">Noise &amp; Breakers</span>
+          <div class="kpi-row">
+            <span class="kpi-val tone-wrong" id="kpiBreakerVal">Tripped</span>
+          </div>
+          <span class="kpi-sub" id="kpiBreakerSub">trial errors (3/3)</span>
         </div>
-        <span class="kpi-sub">612k tok · 78% cached</span>
+        <div class="kpi-cell">
+          <div class="kpi-cell-head">
+            <span class="kpi-label">Usage &amp; Cost</span>
+            <button type="button" class="kpi-toggle-btn" id="btnKpiCollapse" data-testid="btn-kpi-collapse" aria-expanded="true" aria-controls="kpiStripGrid" title="Collapse metrics bar">
+              <span>Hide</span>
+              <svg class="icon icon-xs" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
+            </button>
+          </div>
+          <div class="kpi-row">
+            <span class="kpi-val">$1.84</span>
+          </div>
+          <span class="kpi-sub">612k tok · 78% cached</span>
+        </div>
       </div>
     </section>
 
@@ -3010,6 +3096,7 @@ a { color: inherit; text-decoration: none; }
     epoch2Active: false,
     epoch2DividerRev: null,
     pendingRevision: null, // { rev, summary, applyMode, prevCfg }
+    kpiCollapsed: null,    // null = auto (<768px collapsed, >=768px expanded)
     conflict409: false,
     readonlyMode: null, // null | "closed" | "viewer"
 
@@ -3394,6 +3481,7 @@ a { color: inherit; text-decoration: none; }
 
     // Header actions
     $("configPendingDot").hidden = !state.pendingRevision;
+    $("morePendingDot").hidden = !state.pendingRevision;
     $("gitSyncBtnLabel").textContent = `git-sync: ${state.activeCfg.gitMode}`;
     $("gitPopMode").textContent = state.activeCfg.gitMode;
     $("gitPopBranch").textContent = state.activeCfg.gitBranch;
@@ -3428,17 +3516,29 @@ a { color: inherit; text-decoration: none; }
     $("attemptsHeadMeta").textContent = `${state.attempts.length} attempts · Epoch ${state.judgeEpoch}`;
     $("fullAttemptsMeta").textContent = `${state.attempts.length} attempts · Epoch ${state.judgeEpoch}`;
 
-    // KPI Strip
+    // KPI Strip & Compact Summary Bar
+    const isKpiCollapsed = state.kpiCollapsed !== null
+      ? state.kpiCollapsed
+      : (window.innerWidth < 768 || $("stageWrap").classList.contains("sim-mobile"));
+    $("kpiCompactBar").hidden = !isKpiCollapsed;
+    $("kpiStripGrid").hidden = isKpiCollapsed;
+    $("btnKpiExpand").setAttribute("aria-expanded", String(!isKpiCollapsed));
+    $("btnKpiCollapse").setAttribute("aria-expanded", String(!isKpiCollapsed));
+
     const activeEpochAtts = state.attempts.filter((a) => a.epoch === state.judgeEpoch);
     const activeBest = activeEpochAtts.filter((a) => a.verdict === "promoted").pop();
     if (state.epoch2Active && activeBest) {
       $("kpiChampVal").textContent = `${activeBest.value.toFixed(2)} ms`;
       $("kpiChampDelta").textContent = activeBest.delta;
       $("kpiChampSub").textContent = `#${activeBest.seq} · Epoch 2 · ${activeEpochAtts.length} attempt`;
+      $("kpiCompactChamp").textContent = `${activeBest.value.toFixed(2)} ms`;
+      $("kpiCompactDelta").textContent = activeBest.delta;
     } else {
       $("kpiChampVal").textContent = "1.42 ms";
       $("kpiChampDelta").textContent = "-24.5%";
       $("kpiChampSub").textContent = `#6 · ${state.attempts.length} attempts`;
+      $("kpiCompactChamp").textContent = "1.42 ms";
+      $("kpiCompactDelta").textContent = "-24.5%";
     }
 
     const promoCount = state.attempts.filter((a) => a.verdict === "promoted").length;
@@ -3446,6 +3546,7 @@ a { color: inherit; text-decoration: none; }
     const invCount = state.attempts.filter((a) => a.verdict === "invalid").length;
     $("kpiVerdictVal").textContent = `${promoCount} promoted · ${heldCount} held`;
     $("kpiVerdictSub").textContent = `${state.attempts.length} total · ${invCount} invalid`;
+    $("kpiCompactVerdicts").textContent = `${promoCount} promoted`;
 
     if (state.runStatus === "running") $("kpiLaneVal").textContent = "1 / 1 running";
     else if (state.runStatus === "paused") $("kpiLaneVal").textContent = "0 / 1 paused";
@@ -3455,14 +3556,20 @@ a { color: inherit; text-decoration: none; }
       $("kpiBreakerVal").textContent = "Tripped";
       $("kpiBreakerVal").className = "kpi-val tone-wrong";
       $("kpiBreakerSub").textContent = "trial errors (3/3)";
+      $("kpiCompactBreaker").textContent = "Tripped";
+      $("kpiCompactBreaker").className = "tone-wrong";
     } else if (state.epoch2Active) {
       $("kpiBreakerVal").textContent = "Calibrated";
       $("kpiBreakerVal").className = "kpi-val tone-good";
       $("kpiBreakerSub").textContent = state.calibrateAA ? "Epoch 2 · 3-block A/A CV 0.6%" : "Epoch 2 · re-baselined";
+      $("kpiCompactBreaker").textContent = "Calibrated";
+      $("kpiCompactBreaker").className = "tone-good";
     } else {
       $("kpiBreakerVal").textContent = "Healthy";
       $("kpiBreakerVal").className = "kpi-val tone-good";
       $("kpiBreakerSub").textContent = "CV 0.8% · 0 trips";
+      $("kpiCompactBreaker").textContent = "Healthy";
+      $("kpiCompactBreaker").className = "tone-good";
     }
 
     // Error banner
@@ -4183,7 +4290,9 @@ a { color: inherit; text-decoration: none; }
   });
 
   // RunView header & tabs
-  $("btnOpenConfig").addEventListener("click", () => openSheet(state.readonlyMode ? "overview" : "structured"));
+  $("btnKpiExpand").addEventListener("click", () => { state.kpiCollapsed = false; renderWorkbench(); });
+  $("btnKpiCollapse").addEventListener("click", () => { state.kpiCollapsed = true; renderWorkbench(); });
+  window.addEventListener("resize", () => { if (state.kpiCollapsed === null) renderWorkbench(); });
   $("btnResultsInspectConfig").addEventListener("click", () => openSheet(state.readonlyMode ? "overview" : "structured"));
   $("btnFixEditablePaths").addEventListener("click", () => openSheet("structured", "secPaths"));
   $("btnResumeAnyway").addEventListener("click", () => {
@@ -4247,6 +4356,7 @@ a { color: inherit; text-decoration: none; }
     }
   });
 
+  $("menuOpenConfig").addEventListener("click", () => { closePopovers(); openSheet(state.readonlyMode ? "overview" : "structured"); });
   $("menuRevisionHistory").addEventListener("click", () => { closePopovers(); openSheet("history"); });
   $("menuCloneRun").addEventListener("click", () => { closePopovers(); openCloneModal(); });
   $("menuMobileGitSync").addEventListener("click", () => {

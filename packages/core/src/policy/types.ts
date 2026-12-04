@@ -1,6 +1,7 @@
 export const CORE_CAPABILITIES = [
   "runs:read",
   "runs:write",
+  "runs:edit_judge",
   "runs:close",
   "attempts:rejudge",
   "attempts:invalidate",

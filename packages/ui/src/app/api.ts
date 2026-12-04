@@ -14,6 +14,7 @@ import type {
   ValidateGitRemoteResult,
 } from "@thermite/core/git";
 import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
+import type { PolicyGrant as CorePolicyGrant } from "@thermite/core/policy";
 
 export {
   hostsMatchWithAliases,
@@ -86,6 +87,14 @@ export type AttemptSummary = OutputOf<"attempts.list">["attempts"][number];
 export type AttemptRow = AttemptSummary;
 export type StartRunInput = InputOf<"runs.start">;
 export type UpdateRunConfigInput = InputOf<"runs.update_config">;
+export type RunCampaignInfo = OutputOf<"runs.get_campaign">;
+export type UpdateRunCampaignInput = InputOf<"runs.update_campaign">;
+export type UpdateRunCampaignResult = OutputOf<"runs.update_campaign">;
+export type CampaignRevisionSummary = NonNullable<RunCampaignInfo["revisions"]>[number];
+export type EpochBaselineSummary = NonNullable<RunCampaignInfo["epochBaseline"]>;
+export type CampaignMutabilityInfo = RunCampaignInfo["mutability"];
+export type AuthMe = Readonly<{ principalId: S; grant: CorePolicyGrant }>;
+export type { CorePolicyGrant };
 export type ConfirmBootstrapInput = InputOf<"runs.confirm_bootstrap">;
 export type ConfirmBootstrapResult = OutputOf<"runs.confirm_bootstrap">;
 export type RetryBootstrapInput = InputOf<"runs.retry_bootstrap">;
@@ -329,6 +338,7 @@ const post = <T>(path: S, body?: unknown) =>
 
 export const getHealth = () => reqJson<HealthInfo>("/v1/health");
 export const getAuthStatus = () => reqJson<AuthStatus>("/v1/auth/status");
+export const getAuthMe = () => reqJson<AuthMe>("/v1/auth/me");
 export const bootstrapOwner = (username: S, password: S) =>
   post<{ ownerId: S; username: S }>("/v1/auth/bootstrap", { username, password });
 export const loginOwner = (username: S, password: S) =>
@@ -445,6 +455,14 @@ export const listEvents = (params?: {
   });
 export const getAttemptDiff = (runId: S, attemptId: S): Promise<AttemptDiffResult> =>
   createAppClient().call("attempts.diff", { runId, attemptId });
+export const getRunCampaign = (runId: S, includeHistory?: B): Promise<RunCampaignInfo> =>
+  createAppClient().call("runs.get_campaign", {
+    runId,
+    ...(includeHistory !== undefined ? { includeHistory } : {}),
+  });
+export const updateRunCampaign = (
+  input: UpdateRunCampaignInput,
+): Promise<UpdateRunCampaignResult> => createAppClient().call("runs.update_campaign", input);
 export const addRunDirective = (runId: S, body: AddDirectiveInput) =>
   createAppClient().call("runs.directives_mutate", { runId, action: "add", ...body });
 export const removeRunDirective = (runId: S, directiveId: S) =>

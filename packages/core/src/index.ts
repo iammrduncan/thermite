@@ -7,6 +7,7 @@ export const PACKAGE = {
 
 export * from "./api/index.ts";
 export * from "./bus/index.ts";
+export * from "./campaign/index.ts";
 export * from "./client.ts";
 export * from "./errors.ts";
 export * from "./git/index.ts";

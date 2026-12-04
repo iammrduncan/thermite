@@ -1174,7 +1174,7 @@ a { color: inherit; text-decoration: none; }
   font-size: 11.5px;
 }
 
-/* Fact Grid (Declarative Tier 1 Block & Results) */
+/* Fact Grid (Generic Fallback & Results) */
 .fact-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
@@ -1761,7 +1761,7 @@ a { color: inherit; text-decoration: none; }
     sidebarOpen: false,
     goalFilter: "all", // "all" | "remaining" | "met"
     journalFilter: "all",
-    customTier: "tier2", // "tier2" | "tier1" | "error_fallback" | "core_fallback"
+    customTier: "custom_ui", // "custom_ui" | "generic_fallback" | "error_fallback"
     selectedKey: "",
     expandedTraces: { "tr-1": true },
     directives: {
@@ -2237,7 +2237,7 @@ a { color: inherit; text-decoration: none; }
         name: st === "dense" ? "simd-accelerated-wasm-json-streaming-parser-v2" : "wasm-json-parser",
         runId: "run_01j8goal92",
         modeLabel: "Goal",
-        pluginAttr: "thermite-goal v1.0 · goal_progress",
+        pluginAttr: "",
         hasRepo: true,
         status: rStatus,
         machine: st === "dense" ? "linux-gpu-01, mac-m4 +1" : "linux-cpu-01 > 16-core EPYC",
@@ -2272,7 +2272,7 @@ a { color: inherit; text-decoration: none; }
         name: st === "dense" ? "nvme-lsm-tiered-compaction-write-amplification-survey-2026" : "kv-compaction-research",
         runId: "run_01j8res41",
         modeLabel: "Deep Research",
-        pluginAttr: "thermite-research v1.0 · research_progress",
+        pluginAttr: "",
         hasRepo: false,
         status: rStatus,
         machine: "Control-hosted",
@@ -2289,7 +2289,6 @@ a { color: inherit; text-decoration: none; }
           { label: "Questions", value: `${supported} / ${hyps.length}`, delta: st === "completed" ? `${refuted} refuted · ready` : st === "active" || st === "dense" ? "1 stalled" : undefined, deltaTone: st === "completed" ? "good" : "needs", sub: st === "completed" ? `${supported} supported · ${refuted} refuted` : `${hyps.length} hypotheses tracked` },
           { label: "Verified Quotes", value: `${verifiedQ} quotes`, delta: rejectedQ ? `${rejectedQ} rejected` : `${archivedS} sources`, deltaTone: rejectedQ ? "wrong" : emptyOrPaused ? "idle" : "good", sub: emptyOrPaused ? `${sources.length} seed URLs queued` : `${archivedS} archived · ${blockedS} blocked` },
         ],
-        sourcesCount: sources.length,
       };
     }
 
@@ -2299,7 +2298,7 @@ a { color: inherit; text-decoration: none; }
         name: st === "dense" ? "postgresql-18-adaptive-vectorized-hash-join-query-planner" : "pg-query-planner",
         runId: "run_01j8hc77",
         modeLabel: "Hill Climb",
-        pluginAttr: "thermite-hill-climb v1.0 · metric_series",
+        pluginAttr: "",
         hasRepo: true,
         status: rStatus,
         machine: "linux-gpu-01 > 32-core EPYC",
@@ -2326,7 +2325,7 @@ a { color: inherit; text-decoration: none; }
       name: st === "dense" ? "tiny-vision-edge-quantization-pareto-accuracy-latency-sweep" : "tiny-vision-pareto",
       runId: "run_01j8par19",
       modeLabel: "Pareto · plugin",
-      pluginAttr: state.customTier === "tier2" ? "pareto-frontier v0.4 · run.summary.main" : state.customTier === "tier1" ? "pareto-frontier v0.4 · progress_list + fact_grid" : state.customTier === "error_fallback" ? "ErrorBoundary → Tier 1 fallback" : "Core mode-neutral fallback",
+      pluginAttr: state.customTier === "custom_ui" ? "pareto-frontier v0.4 · run.summary.main" : state.customTier === "error_fallback" ? "ErrorBoundary → Generic Fallback" : "pareto-frontier v0.4 · Generic Fallback (0 JS)",
       hasRepo: true,
       status: rStatus,
       machine: "mac-studio > Apple M4 Max",
@@ -2504,7 +2503,7 @@ a { color: inherit; text-decoration: none; }
       <section class="panel" aria-label="Goal progress and acceptance criteria">
         <div class="panel-head-hero">
           <div style="min-width:0;flex:1 1 240px;">
-            <div class="panel-kicker">Goals progress · <span class="mono">goal_progress</span></div>
+            <div class="panel-kicker">Goals progress</div>
             <div class="hero-headline-row">
               <span class="hero-headline tabular">${met} / ${total} goals met</span>
               ${statusPhrase}
@@ -2618,7 +2617,7 @@ a { color: inherit; text-decoration: none; }
       <section class="panel" aria-label="Research synthesis and question coverage">
         <div class="panel-head-hero">
           <div style="min-width:0;flex:1 1 280px;">
-            <div class="panel-kicker">Research topic · <span class="mono">research_progress</span></div>
+            <div class="panel-kicker">Research topic</div>
             <div class="hero-headline-row">
               <span class="hero-headline">${supported} / ${hyps.length} questions supported</span>
               ${refuted ? `<span class="hero-delta tabular text-wrong">· ${refuted} refuted</span>` : ""}
@@ -2707,7 +2706,7 @@ a { color: inherit; text-decoration: none; }
       <section class="panel" aria-label="Hill climb metric trajectory">
         <div class="panel-head-hero">
           <div style="min-width:0;">
-            <div class="panel-kicker">query_exec_ms (lower is better) · <span class="mono">metric_series</span></div>
+            <div class="panel-kicker">query_exec_ms (lower is better)</div>
             <div class="hero-headline-row">
               <span class="hero-headline tabular">${hasPts ? "18.4 ms" : "—"}</span>
               ${hasPts ? `<span class="hero-delta tabular text-good">-28.1% vs baseline (25.6 ms)</span>` : `<span class="hero-delta text-quiet">No baseline measured yet</span>`}
@@ -2769,19 +2768,18 @@ a { color: inherit; text-decoration: none; }
   function renderCustomPluginMainArea() {
     const hasPts = state.runState !== "empty" && state.runState !== "paused_error";
     const tierBar = `
-      <div class="plugin-tier-bar" aria-label="Mockup plugin fallback tier preview">
-        <span style="color:var(--soft);"><strong>Third-party campaign plugin</strong> · test extension &amp; fallback tiers:</span>
-        <div class="seg-light" role="group" aria-label="Plugin rendering tier">
-          <button type="button" data-custom-tier="tier2" aria-pressed="${state.customTier === "tier2"}">Tier 2: Custom UI (run.summary.main)</button>
-          <button type="button" data-custom-tier="tier1" aria-pressed="${state.customTier === "tier1"}">Tier 1: Declarative (0 JS)</button>
-          <button type="button" data-custom-tier="error_fallback" aria-pressed="${state.customTier === "error_fallback"}">ErrorBoundary → Tier 1</button>
-          <button type="button" data-custom-tier="core_fallback" aria-pressed="${state.customTier === "core_fallback"}">Core Fallback</button>
+      <div class="plugin-tier-bar" aria-label="Mockup plugin fallback preview">
+        <span style="color:var(--soft);"><strong>Third-party campaign plugin</strong> · test <span class="mono">run.summary.main</span> &amp; fallback:</span>
+        <div class="seg-light" role="group" aria-label="Plugin rendering mode">
+          <button type="button" data-custom-tier="custom_ui" aria-pressed="${state.customTier === "custom_ui"}">Custom UI (run.summary.main)</button>
+          <button type="button" data-custom-tier="generic_fallback" aria-pressed="${state.customTier === "generic_fallback"}">Generic Fallback (0 JS)</button>
+          <button type="button" data-custom-tier="error_fallback" aria-pressed="${state.customTier === "error_fallback"}">ErrorBoundary → Fallback</button>
         </div>
       </div>`;
 
     let primaryPanel = "";
 
-    if (state.customTier === "tier2") {
+    if (state.customTier === "custom_ui") {
       primaryPanel = `
         <section class="panel" aria-label="Custom plugin Pareto frontier">
           <div class="panel-head-hero">
@@ -2800,24 +2798,25 @@ a { color: inherit; text-decoration: none; }
             <span class="mono text-quiet" style="font-size:11px;">0 KB when plugin disabled</span>
           </div>
         </section>`;
-    } else if (state.customTier === "tier1" || state.customTier === "error_fallback") {
+    } else {
       const crashNotice = state.customTier === "error_fallback"
         ? `
           <div class="alert-needs" role="status">
-            <span><strong>Plugin view "pareto-frontier" threw an error</strong> (<span class="mono">TypeError: Cannot read properties of undefined</span>) — degraded cleanly to Tier 1 declarative summary.</span>
-            <button type="button" class="btn btn-xs" data-custom-tier="tier2">${ICONS.refresh}<span>Retry plugin view</span></button>
+            <span><strong>Plugin view "pareto-frontier" threw an error</strong> (<span class="mono">TypeError: Cannot read properties of undefined</span>) — degraded cleanly to Generic Fallback.</span>
+            <button type="button" class="btn btn-xs" data-custom-tier="custom_ui">${ICONS.refresh}<span>Retry plugin view</span></button>
           </div>`
         : "";
       primaryPanel = `
         ${crashNotice}
-        <section class="panel" aria-label="Declarative campaign overview">
+        <section class="panel" aria-label="Generic campaign fallback summary">
           <div class="panel-head-hero">
             <div style="min-width:0;">
-              <div class="panel-kicker">Declarative Tier 1 blocks (0 plugin JS) · <span class="mono">fact_grid + progress_list</span></div>
+              <div class="panel-kicker">Generic Fallback (0 plugin JS) · <span class="mono">campaignProgress</span></div>
               <div class="hero-headline-row">
                 <span class="hero-headline tabular">${hasPts ? "5 Pareto-optimal candidates" : "Awaiting evaluations"}</span>
-                ${hasPts ? `<span class="hero-delta tabular text-good">HV 0.842</span>` : ""}
+                ${hasPts ? `<span class="hero-delta tabular text-good">HV 0.842</span>` : `<span class="hero-delta text-quiet">Waiting for runner</span>`}
               </div>
+              <div class="hero-sub">Optimize mobile vision quantization along the latency vs. accuracy Pareto frontier without exceeding 15 ms or dropping below 92% accuracy.</div>
             </div>
             <span class="mono text-quiet" style="font-size:11.5px;">100% REST · MCP · CLI parity</span>
           </div>
@@ -2846,24 +2845,9 @@ a { color: inherit; text-decoration: none; }
                 <span class="mob-span-2">${utilBarHtml(row.pct, row.tone, row.tag)}</span>
               </button>`).join("")}
           </div>
-        </section>`;
-    } else {
-      // Core Mode-Neutral Fallback (no plugin installed / no custom overview)
-      primaryPanel = `
-        <section class="panel" aria-label="Generic campaign fallback overview">
-          <div class="panel-head-hero">
-            <div style="min-width:0;">
-              <div class="panel-kicker">Mode-neutral Core fallback · <span class="mono">pareto</span> (no overview plugin active)</div>
-              <div class="hero-headline-row">
-                <span class="hero-headline tabular">${hasPts ? "8 attempts recorded" : "No attempts recorded yet"}</span>
-                <span class="hero-delta text-quiet">${hasPts ? "6 accepted · 2 declined" : "Waiting for runner"}</span>
-              </div>
-              <div class="hero-sub">Optimize mobile vision quantization along the latency vs. accuracy Pareto frontier without exceeding 15 ms or dropping below 92% accuracy.</div>
-            </div>
-          </div>
-          <div style="padding:14px 16px;display:flex;flex-direction:column;gap:8px;">
+          <div style="padding:12px 16px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px;">
             <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--soft);">
-              <span>Verdict distribution</span>
+              <span>Verdict distribution (M.ShareBar)</span>
               <span class="mono tabular text-quiet">${hasPts ? "6 passed · 2 neutral · 0 invalid" : "0 verdicts"}</span>
             </div>
             <div class="sharebar" role="img" aria-label="Verdict distribution">
@@ -2873,7 +2857,7 @@ a { color: inherit; text-decoration: none; }
             </div>
           </div>
           <div class="panel-foot">
-            <span>No bogus <span class="mono">time_s (lower is better)</span> fallback chart — clean mode-neutral summary when no campaign plugin is enabled.</span>
+            <span>Single <span class="mono">GenericRunSummaryFallback</span> renders flat <span class="mono">campaignProgress</span> + <span class="mono">M.ShareBar</span> — never a bogus <span class="mono">time_s</span> chart.</span>
           </div>
         </section>`;
     }
@@ -2914,7 +2898,7 @@ a { color: inherit; text-decoration: none; }
   }
 
   // =========================================================================
-  // Other Run Tabs (Live trace · Attempts/Sources · Results · Journal — 0 dead tabs)
+  // Other Run Tabs (Live trace · Attempts · Results · Journal — 0 dead tabs)
   // =========================================================================
   function renderSecondaryTab() {
     const meta = getRunMeta();
@@ -2925,9 +2909,6 @@ a { color: inherit; text-decoration: none; }
       if (state.mode === "goal") return renderGoalMainArea();
       if (state.mode === "hill_climb") return renderHillClimbMainArea();
       return renderCustomPluginMainArea();
-    }
-    if (state.tab === "sources") {
-      return renderResearchMainArea();
     }
     if (state.tab === "results") {
       if (state.mode === "research") {
@@ -2979,7 +2960,7 @@ a { color: inherit; text-decoration: none; }
           </div>
           <div class="fact-grid">
             <div class="fact-cell"><span class="fact-lbl">Mode</span><span class="fact-val mono">${esc(meta.modeLabel)}</span></div>
-            <div class="fact-cell"><span class="fact-lbl">Plugin</span><span class="fact-val mono">${esc(meta.pluginAttr)}</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Summary slot</span><span class="fact-val mono">${esc(meta.pluginAttr || "Built-in (run.summary.main)")}</span></div>
             <div class="fact-cell"><span class="fact-lbl">Compute</span><span class="fact-val mono">${esc(meta.machine)}</span></div>
             <div class="fact-cell"><span class="fact-lbl">Usage</span><span class="fact-val mono tabular">${meta.usageVal} ${meta.usageCost || ""}</span></div>
           </div>
@@ -3045,7 +3026,7 @@ a { color: inherit; text-decoration: none; }
     if (state.runState === "empty") {
       rows = [
         { id: "tr-1", who: "control", tone: "working", title: `Run initialized (${state.mode}) — awaiting first worker turn`, meta: "15s ago", body: `mode: ${state.mode}\nstatus: running\nattempts: 0` },
-        { id: "tr-2", who: "control", tone: "idle", title: "Campaign manifest validated and RunOverview projection ready", meta: "18s ago", body: `mode: ${state.mode}\npolicy: runs:read\nfallback: declarative` },
+        { id: "tr-2", who: "control", tone: "idle", title: "Campaign manifest validated and domain progress ready", meta: "18s ago", body: `mode: ${state.mode}\npolicy: runs:read\nslot: run.summary.main` },
       ];
     } else if (state.mode === "research") {
       rows = state.runState === "paused_error"
@@ -3067,7 +3048,7 @@ a { color: inherit; text-decoration: none; }
         : [
             { id: "tr-1", who: "lane-1", tone: state.runState === "completed" ? "good" : "working", title: state.runState === "completed" ? "All configured goals verified and reviewer audit passed" : "Running goal_check: wasm-bundle-size (scripts/check-size.sh)", meta: "12s ago", body: state.runState === "completed" ? "attempt: #11\nverdict: passed\nreview: clean" : "jobId: job_goal_wasm_size_9\ngoalId: wasm-bundle-size\ncommand: scripts/check-size.sh dist/parser.wasm" },
             { id: "tr-2", who: "judge", tone: "good", title: "Evaluated Attempt #8: 2/5 goals met (unit-tests, parse-throughput)", meta: "3m ago", body: "judgePlugin: thermite-stat-judge@1.0.0\nverifiersPassed: 0\nthresholdsPassed: 0\ngoalChecks: 5 recorded in Verdict.details" },
-            { id: "tr-3", who: "control", tone: "idle", title: "Persisted RunOverview projection (0 SQL migrations)", meta: "3m ago", body: "mode: " + state.mode + "\nblocks: 1 primary + activity\npolicy: runs:read" },
+            { id: "tr-3", who: "control", tone: "idle", title: "Persisted domain progress in JSONB events (0 SQL migrations)", meta: "3m ago", body: "mode: " + state.mode + "\nslot: run.summary.main\npolicy: runs:read" },
           ];
     }
 
@@ -3353,24 +3334,18 @@ a { color: inherit; text-decoration: none; }
   function renderWorkbench() {
     const meta = getRunMeta();
     const dirs = state.directives[state.mode] || [];
-    const tabs = state.mode === "research"
-      ? [
-          { id: "summary", label: "Summary" },
-          { id: "live", label: "Live trace" },
-          { id: "sources", label: "Sources", count: meta.sourcesCount },
-          { id: "results", label: "Results" },
-          { id: "journal", label: "Journal" },
-        ]
-      : [
-          { id: "summary", label: "Summary" },
-          { id: "live", label: "Live trace" },
-          { id: "attempts", label: "Attempts", count: meta.attemptsCount || undefined },
-          { id: "results", label: "Results" },
-          { id: "journal", label: "Journal" },
-        ];
+    const tabs = [
+      { id: "summary", label: "Summary" },
+      { id: "live", label: "Live trace" },
+      ...(meta.hasRepo ? [{ id: "attempts", label: "Attempts", count: meta.attemptsCount || undefined }] : []),
+      { id: "results", label: "Results" },
+      { id: "journal", label: "Journal" },
+    ];
     if (!tabs.some((t) => t.id === state.tab)) state.tab = "summary";
 
-    const telemetryHtml = state.dir === "A"
+    const telemetryHtml = state.tab === "live"
+      ? ""
+      : state.dir === "A"
       ? `
         <section class="kpi-strip" aria-label="Run summary metrics (Direction A)">
           ${meta.kpis.map((k) => `
@@ -3406,7 +3381,7 @@ a { color: inherit; text-decoration: none; }
           <span class="ops-item">${statusHtml(meta.breakerTone, `${meta.breakerLabel}: ${meta.breakerVal}`)} <span class="mono text-quiet hide-mobile">(${esc(meta.breakerSub)})</span></span>
           <span class="ops-sep" aria-hidden="true"></span>
           <span class="ops-item mono tabular">${esc(meta.usageVal)}${meta.usageCost ? ` · ${esc(meta.usageCost)}` : ""}</span>
-          <span class="ops-plugin hide-mobile">${esc(meta.pluginAttr)}</span>
+          ${meta.pluginAttr ? `<span class="ops-plugin hide-mobile">${esc(meta.pluginAttr)}</span>` : ""}
         </section>`;
 
     const errorBanner = state.runState === "paused_error"

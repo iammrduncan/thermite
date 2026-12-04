@@ -81,8 +81,9 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
     minFxbot: "0.12.0",
     server: "./fxbot/server.ts",
   });
-  assert.equal(PLUGIN_UI_SLOTS.length, 7);
+  assert.equal(PLUGIN_UI_SLOTS.length, 8);
   assert.equal(PLUGIN_UI_SLOTS.includes("compute.add_machine"), true);
+  assert.equal(PLUGIN_UI_SLOTS.includes("run.summary.main"), true);
   assert.equal(pluginSchemaName("web-pairing"), "plugin_web_pairing");
   assert.equal(pluginSchemaName("knowledge-semantic"), "plugin_knowledge_semantic");
 
@@ -98,7 +99,7 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
     );
   }
 
-  // Reject disallowed UI slots outside the 7 bounded slots
+  // Reject disallowed UI slots outside the 8 bounded slots
   assert.throws(
     () =>
       parsePluginManifest(

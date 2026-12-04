@@ -5,6 +5,8 @@ export const DOMAIN_EVENT_TYPES = [
   "run.created",
   "run.status_changed",
   "run.config_updated",
+  "run.campaign_updated",
+  "run.epoch_baseline_recorded",
   "run.bootstrap_proposed",
   "run.bootstrap_failed",
   "run.bootstrap_confirmed",
@@ -48,6 +50,8 @@ type Plan = { epoch: number; valid: boolean; assignments?: readonly T.LaneTask[]
 type AttSub = { laneId: string; parentId?: string; commitRef: string; summary: string } & {
   model?: T.AttemptModelProvenance;
   usage?: T.UsageTotals;
+  campaignRevision?: number;
+  judgeEpoch?: number;
 };
 type UsageRec = {
   attemptId?: string;
@@ -69,6 +73,11 @@ export type DomainEvent =
         config: T.RunConfig;
         initialStatus?: "running" | "bootstrapping";
         bootstrap?: T.RunBootstrapState;
+        campaignYaml?: string;
+        yamlSha256?: string;
+        judgeContractDigest?: string;
+        repoId?: string;
+        actor?: ActorRef;
       }
     >
   | REv<"run.status_changed", { status: T.RunStatus; reason: string; actor: ActorRef }>
@@ -77,11 +86,53 @@ export type DomainEvent =
       { patch: T.RunConfigPatch; applyMode?: T.ModelApplyMode; actor: ActorRef }
     >
   | REv<
+      "run.campaign_updated",
+      {
+        yaml: string;
+        yamlSha256: string;
+        revision?: number;
+        tier: Exclude<T.CampaignRevisionTier, "initial" | "bootstrap">;
+        changedFields: readonly string[];
+        judgeEpoch?: number;
+        epochBumped?: boolean;
+        judgeContractDigest: string;
+        requiresRebaseline?: boolean;
+        configPatch?: T.RunConfigPatch;
+        applyMode?: T.ModelApplyMode;
+        reason?: string;
+        actor: ActorRef;
+      }
+    >
+  | REv<
+      "run.epoch_baseline_recorded",
+      {
+        judgeEpoch: number;
+        campaignRevision: number;
+        baseCommitRef: string;
+        status: T.EpochBaselineStatus;
+        primary?: number;
+        noiseFloor?: number;
+        falsePositiveRate?: number;
+        judgeDigest?: string;
+        metrics?: Readonly<Record<string, unknown>>;
+        detail?: string;
+      }
+    >
+  | REv<
       "run.bootstrap_proposed",
       { proposal: T.BootstrapProposal; model?: T.AttemptModelProvenance }
     >
   | REv<"run.bootstrap_failed", { error: string; model?: T.AttemptModelProvenance }>
-  | REv<"run.bootstrap_confirmed", { yaml: string; config?: T.RunConfigPatch; actor: ActorRef }>
+  | REv<
+      "run.bootstrap_confirmed",
+      {
+        yaml: string;
+        config?: T.RunConfigPatch;
+        actor: ActorRef;
+        yamlSha256?: string;
+        judgeContractDigest?: string;
+      }
+    >
   | REv<"run.bootstrap_retry", { feedback?: string; actor: ActorRef }>
   | MEv<"machine.enrolled", { devices: Devs; wallPlugin: string; wallVersion: string }>
   | MEv<"machine.heartbeat", { devices: Tels; activeJobs: readonly string[] }>

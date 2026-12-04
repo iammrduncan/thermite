@@ -25,7 +25,11 @@ export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = 
   readonly output: O;
   extractScope?(input: z.output<I>): ActionScope;
 };
-export type DoorAuditEntry = P.PolicyAudit & { readonly action: string; readonly at: number };
+export type DoorAuditEntry = P.PolicyAudit & {
+  readonly action: string;
+  readonly at: number;
+  readonly scope?: ActionScope;
+};
 export type DoorContext = {
   readonly action: string;
   readonly actor: P.ActorRef;

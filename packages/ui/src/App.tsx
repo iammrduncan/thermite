@@ -13,15 +13,7 @@ import {
   SettingsIcon,
   SunIcon,
 } from "lucide-react";
-import {
-  Component,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Api from "./app/api.ts";
 import { CampaignsView } from "./app/CampaignsView.tsx";
 import { ComputeView } from "./app/ComputeView.tsx";
@@ -33,6 +25,7 @@ import { ProfileView } from "./app/ProfileView.tsx";
 import {
   installPluginRuntimeBridge,
   loadModule,
+  PluginErrorBoundary,
   type PluginTabSpec,
   unregisterPlugin,
   usePluginTabs,
@@ -119,10 +112,11 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
 }
 
 type Route =
-  | { kind: "onboarding" | "home" | "compute" | "knowledge" | "campaigns" | "profile" }
+  | { kind: "onboarding" | "home" | "compute" | "knowledge" | "profile" }
+  | { kind: "campaigns"; isNew?: boolean }
   | { kind: "explorer"; runId?: string }
   | { kind: "setup"; section?: string }
-  | { kind: "run"; runId: string }
+  | { kind: "run"; runId: string; configSection?: string }
   | { kind: "plugin"; pluginId: string };
 
 function safeDecode(raw: string): string {
@@ -145,7 +139,7 @@ function parseHash(raw: string): Route {
     return run ? { kind: "explorer", runId: run } : { kind: "explorer" };
   }
   if (path === "campaigns/new") {
-    return { kind: "campaigns" };
+    return { kind: "campaigns", isNew: true };
   }
   if (SIMPLE.has(path)) {
     return {
@@ -157,7 +151,12 @@ function parseHash(raw: string): Route {
     return seg ? { kind: "setup", section: safeDecode(seg) } : { kind: "setup" };
   }
   if (path.startsWith("runs/") && path.length > 5) {
-    return { kind: "run", runId: safeDecode(path.slice(5)) };
+    const configSection = new URLSearchParams(query).get("config")?.trim() || undefined;
+    return {
+      kind: "run",
+      runId: safeDecode(path.slice(5)),
+      ...(configSection ? { configSection } : {}),
+    };
   }
   if (path.startsWith("plugins/") && path.length > 8) {
     return { kind: "plugin", pluginId: safeDecode(path.slice(8)) };
@@ -186,24 +185,6 @@ function readTheme(): { mode: ColorMode; isDark: boolean } {
   if (saved === "light") return { mode: "light", isDark: false };
   if (saved === "dark") return { mode: "dark", isDark: true };
   return { mode: "system", isDark: prefersDark };
-}
-
-class PluginErrorBoundary extends Component<
-  { pluginName: string; children: ReactNode },
-  { error: string }
-> {
-  override state = { error: "" };
-  static getDerivedStateFromError(error: unknown) {
-    return { error: Api.errMsg(error) };
-  }
-  override render() {
-    if (!this.state.error) return this.props.children;
-    return (
-      <M.Wrong said={`Plugin "${this.props.pluginName}" crashed: ${this.state.error}`}>
-        <M.Act onClick={() => this.setState({ error: "" })}>Retry plugin</M.Act>
-      </M.Wrong>
-    );
-  }
 }
 
 function PluginBody({ tab, client }: { tab: PluginTabSpec; client: ThermiteClient }) {
@@ -246,6 +227,7 @@ export function App() {
   const [theme, setTheme] = useState(readTheme);
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [auth, setAuth] = useState<Api.AuthStatus | null>(null);
+  const [authMe, setAuthMe] = useState<Api.AuthMe | null>(null);
   const [onboarding, setOnboarding] = useState<Api.OnboardingState>({});
   const [bootErr, setBootErr] = useState("");
   const [openNeeds, setOpenNeeds] = useState(0);
@@ -555,10 +537,12 @@ export function App() {
         const status = await Api.getAuthStatus();
         setAuth(status);
         if (!status.authenticated) {
+          setAuthMe(null);
           setOnboarding({});
           return;
         }
-        const [setRes, needsRes, runsRes, machinesRes] = await Promise.all([
+        const [meRes, setRes, needsRes, runsRes, machinesRes] = await Promise.all([
+          Api.getAuthMe().catch(() => null),
           client
             .call("settings.get", { section: "onboarding" })
             .catch(() => ({ settings: {} as Record<string, unknown> })),
@@ -566,6 +550,7 @@ export function App() {
           client.call("runs.list", {}).catch(() => ({ runs: [] })),
           client.call("machines.list", {}).catch(() => ({ machines: [] })),
         ]);
+        setAuthMe(meRes);
         const ob = (setRes.settings.onboarding ?? {}) as Api.OnboardingState;
         setOnboarding(ob);
         setOpenNeeds(needsRes.needs.length);
@@ -764,9 +749,18 @@ export function App() {
       {route.kind === "explorer" && (
         <ExplorerView client={client} initialRunId={route.runId} onNavigate={navigate} />
       )}
-      {route.kind === "campaigns" && <CampaignsView client={client} onNavigate={navigate} />}
+      {route.kind === "campaigns" && (
+        <CampaignsView client={client} onNavigate={navigate} isNew={route.isNew} />
+      )}
       {route.kind === "run" && (
-        <RunView runId={route.runId} client={client} onRunsChanged={syncSidebar} />
+        <RunView
+          runId={route.runId}
+          client={client}
+          grant={authMe?.grant ?? null}
+          initialConfigSection={route.configSection}
+          onNavigate={navigate}
+          onRunsChanged={syncSidebar}
+        />
       )}
       {route.kind === "profile" && (
         <ProfileView

@@ -974,6 +974,7 @@ test("CLI real-server E2E workflow: init -> run -> status -> pause/resume -> tok
     const stText = await invokeCli(["status"], baseIo);
     assert.equal(stText.code, 0);
     assert.ok(stText.stdout.includes(runId));
+    assert.ok(stText.stdout.includes("PROGRESSSUMMARY"));
     assert.equal(ANSI_RE.test(stText.stdout), false);
     assert.equal(stText.stdout.includes(ownerTok.token), false);
 
@@ -1617,6 +1618,439 @@ test("CLI dynamic plugin action discovery, direct & `plugin` dispatch, ERGONOMIC
   } finally {
     await server.close();
     await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI edit command & generated runs get-campaign / update-campaign: flags, dry-run, Tier 3, errors, and interactive $EDITOR", async () => {
+  // 1. ERGONOMIC_CLI_COMMANDS includes `edit` (18 CLI entries; 19th total with host `apply`)
+  //    and generated commands include `runs get-campaign` / `runs update-campaign`.
+  const ergNames = new Set(ERGONOMIC_CLI_COMMANDS.map((c) => c.command));
+  assert.equal(ergNames.has("edit"), true, "ERGONOMIC_CLI_COMMANDS must include edit");
+  assert.equal(ERGONOMIC_CLI_COMMANDS.length, 18);
+
+  const generated = buildGeneratedCommands();
+  const genPaths = new Set(generated.map((c) => c.canonicalPath.join(" ")));
+  assert.equal(genPaths.has("runs get-campaign"), true);
+  assert.equal(genPaths.has("runs update-campaign"), true);
+
+  const editHelp = await invokeCli(["edit", "--help"]);
+  assert.equal(editHelp.code, 0, editHelp.stderr);
+  assert.equal(ANSI_RE.test(editHelp.stdout), false);
+  for (const flag of [
+    "--yaml",
+    "--editable-paths",
+    "--apply-mode",
+    "--confirm-comparability-break",
+    "--calibrate-aa",
+    "--resume",
+    "--resolve-blocking-needs",
+    "--dry-run",
+    "--reason",
+  ]) {
+    assert.ok(editHelp.stdout.includes(flag), `edit --help missing ${flag}`);
+  }
+
+  const rootHelp = await invokeCli(["--help"]);
+  assert.equal(rootHelp.code, 0, rootHelp.stderr);
+  assert.ok(rootHelp.stdout.includes("edit"));
+
+  // 2. Usage / validation errors exit 2.
+  assert.equal((await invokeCli(["edit"])).code, 2);
+  assert.equal(
+    (await invokeCli(["edit", "run_1", "--yaml", "a.yaml", "--editable-paths", "src/**"])).code,
+    2,
+  );
+  assert.equal((await invokeCli(["edit", "run_1", "--yaml", "   "])).code, 2);
+  assert.equal((await invokeCli(["edit", "run_1", "--editable-paths", ","])).code, 2);
+  assert.equal(
+    (await invokeCli(["edit", "run_1", "--editable-paths", "src/**", "--apply-mode", "bogus"]))
+      .code,
+    2,
+  );
+  assert.equal((await invokeCli(["edit", "run_1"], { isTty: false })).code, 2);
+
+  // 3. Mock Control server enforcing exact runs.get_campaign & runs.update_campaign wire contracts.
+  const baseYaml = [
+    "name: zig-kernel",
+    "mode: hill_climb",
+    "repo: .",
+    "device: cpu",
+    "editable_paths: [src/**]",
+    "run: ./bench --out {out}/result.json",
+    "score: { metric: time_ms, direction: min }",
+    "",
+  ].join("\n");
+  const tier3Yaml = baseYaml.replace("./bench --out", "./bench-v2 --out");
+
+  type ReqLog = { method: string; url: string; body?: Record<string, unknown> };
+  const requests: ReqLog[] = [];
+  let serverRevision = 2;
+  let serverStatus: "running" | "paused" | "closed" = "paused";
+  const requiresJudgeConfirmation = true;
+  let forceConflictMode: "none" | "stale_revision" | "tier3_unconfirmed" = "none";
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body =
+      typeof init?.body === "string"
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : undefined;
+    requests.push({ method, url, ...(body ? { body } : {}) });
+
+    if (method === "GET" && url.includes("/v1/runs/run_edit/campaign")) {
+      const canEdit = serverStatus !== "closed";
+      return new Response(
+        JSON.stringify({
+          runId: "run_edit",
+          campaignId: "cmp_1",
+          campaignName: "zig-kernel",
+          mode: "hill_climb",
+          status: serverStatus,
+          repoUrl: ".",
+          revision: serverRevision,
+          judgeEpoch: 1,
+          judgeContractDigest: "sha256:abc123",
+          source: "run_snapshot",
+          yaml: baseYaml,
+          yamlSha256: "sha256:yaml0",
+          manifest: { name: "zig-kernel", mode: "hill_climb", editable_paths: ["src/**"] },
+          mutability: {
+            canEdit,
+            canEditScope: canEdit,
+            canEditJudge: canEdit,
+            ...(canEdit ? {} : { blockedReason: "Closed runs are immutable; clone as a new run." }),
+            hasCurrentEpochAttempts: requiresJudgeConfirmation,
+            requiresJudgeConfirmation,
+            runtimeFields: ["models", "limits"],
+            scopeFields: ["editable_paths"],
+            judgeFields: ["run", "build", "check", "score.metric", "score.direction"],
+            immutableFields: ["mode", "repo"],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    if (method === "PATCH" && url.includes("/v1/runs/run_edit/campaign")) {
+      if (forceConflictMode === "stale_revision") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "CONFLICT",
+              message: "Campaign revision mismatch: expected 2, current is 3.",
+            },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      const isDry = body?.dryRun === true;
+      const isTier3 = typeof body?.yaml === "string" && body.yaml.includes("bench-v2");
+      if (
+        (forceConflictMode === "tier3_unconfirmed" ||
+          (isTier3 && !isDry && requiresJudgeConfirmation)) &&
+        body?.confirmComparabilityBreak !== true
+      ) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "CONFLICT",
+              message: "Tier 3 judge edit breaks comparability and requires confirmation.",
+            },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      const prevRev = serverRevision;
+      const nextRev = isDry ? prevRev + 1 : ++serverRevision;
+      const nextStatus = !isDry && body?.resume === true ? "running" : serverStatus;
+      if (!isDry && body?.resume === true) serverStatus = "running";
+      const resolvedNeedIds =
+        !isDry && body?.resolveBlockingNeeds === true ? ["need_trial_err_1"] : [];
+      const appliedTier = isTier3 ? "judge" : "scope";
+      const changedFields = isTier3 ? ["run"] : ["editable_paths"];
+      const unifiedDiff = isTier3
+        ? "--- a/campaign.yaml\n+++ b/campaign.yaml\n@@ -6,1 +6,1 @@\n-run: ./bench --out {out}/result.json\n+run: ./bench-v2 --out {out}/result.json"
+        : "--- a/campaign.yaml\n+++ b/campaign.yaml\n@@ -5,1 +5,1 @@\n-editable_paths: [src/**]\n+editable_paths: [zig/**, build.zig]";
+      return new Response(
+        JSON.stringify({
+          runId: "run_edit",
+          dryRun: isDry,
+          changed: true,
+          revision: nextRev,
+          previousRevision: prevRev,
+          judgeEpoch: isTier3 ? 2 : 1,
+          previousJudgeEpoch: 1,
+          epochBumped: isTier3,
+          requiresRebaseline: isTier3,
+          appliedTier,
+          changedFields,
+          diff: [
+            {
+              field: changedFields[0],
+              tier: appliedTier,
+              reason: isTier3 ? "Judge command changed" : "Worker editable scope changed",
+            },
+          ],
+          unifiedDiff,
+          yaml: typeof body?.yaml === "string" ? body.yaml : baseYaml,
+          yamlSha256: "sha256:yaml1",
+          judgeContractDigest: isTier3 ? "sha256:def456" : "sha256:abc123",
+          status: nextStatus,
+          resumed: !isDry && body?.resume === true,
+          resolvedNeedIds,
+          warnings: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    return new Response(JSON.stringify({ error: { code: "NOT_FOUND", message: "not found" } }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-edit-"));
+  const baseIo: CliIo = {
+    cwd: dir,
+    env: { THERMITE_URL: "http://127.0.0.1:8800", THERMITE_TOKEN: "thm_tok_edit_test" },
+    fetch: mockFetch,
+  };
+
+  try {
+    // 3a. Generated commands: runs get-campaign and runs update-campaign
+    const genGet = await invokeCli(["runs", "get-campaign", "run_edit", "--json"], baseIo);
+    assert.equal(genGet.code, 0, genGet.stderr);
+    assert.equal((genGet.json as { revision: number }).revision, 2);
+
+    const genUpd = await invokeCli(
+      [
+        "runs",
+        "update-campaign",
+        "run_edit",
+        "--patch",
+        '{"editable_paths":["**"]}',
+        "--dry-run",
+        "--json",
+      ],
+      baseIo,
+    );
+    assert.equal(genUpd.code, 0, genUpd.stderr);
+    assert.equal((genUpd.json as { dryRun: boolean }).dryRun, true);
+    assert.deepEqual(requests.at(-1)?.body, { patch: { editable_paths: ["**"] }, dryRun: true });
+
+    // 3b. thermite edit <runId> --editable-paths "zig/**,build.zig" --resume --resolve-blocking-needs --json
+    requests.length = 0;
+    const epRes = await invokeCli(
+      [
+        "edit",
+        "run_edit",
+        "--editable-paths",
+        "zig/**,build.zig",
+        "--apply-mode",
+        "apply_now",
+        "--resume",
+        "--resolve-blocking-needs",
+        "--reason",
+        "Unblock Zig build file",
+        "--json",
+      ],
+      baseIo,
+    );
+    assert.equal(epRes.code, 0, epRes.stderr);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0]?.method, "GET");
+    assert.equal(requests[1]?.method, "PATCH");
+    assert.deepEqual(requests[1]?.body, {
+      patch: { editable_paths: ["zig/**", "build.zig"] },
+      expectedRevision: 2,
+      applyMode: "apply_now",
+      resume: true,
+      resolveBlockingNeeds: true,
+      reason: "Unblock Zig build file",
+    });
+    const epJson = epRes.json as {
+      revision: number;
+      resumed: boolean;
+      resolvedNeedIds: string[];
+    };
+    assert.equal(epJson.revision, 3);
+    assert.equal(epJson.resumed, true);
+    assert.deepEqual(epJson.resolvedNeedIds, ["need_trial_err_1"]);
+
+    // 3c. thermite edit <runId> --yaml <file> --dry-run (human output includes unifiedDiff & tier)
+    const yamlFile = join(dir, "edited.yaml");
+    await writeFile(yamlFile, baseYaml.replace("src/**", "zig/**"), "utf8");
+    const dryRes = await invokeCli(["edit", "run_edit", "--yaml", yamlFile, "--dry-run"], baseIo);
+    assert.equal(dryRes.code, 0, dryRes.stderr);
+    assert.equal(ANSI_RE.test(dryRes.stdout), false);
+    assert.ok(dryRes.stdout.includes("dry-run"));
+    assert.ok(dryRes.stdout.includes("tier: scope"));
+    assert.ok(dryRes.stdout.includes("--- a/campaign.yaml"));
+    assert.equal(requests.at(-1)?.body?.dryRun, true);
+    assert.equal(requests.at(-1)?.body?.expectedRevision, 3);
+
+    // 3d. thermite edit <runId> --yaml - (stdin) + empty stdin error
+    const stdinRes = await invokeCli(["edit", "run_edit", "--yaml", "-", "--dry-run", "--json"], {
+      ...baseIo,
+      readStdin: async () => baseYaml.replace("src/**", "lib/**"),
+    });
+    assert.equal(stdinRes.code, 0, stdinRes.stderr);
+    assert.equal(
+      String(requests.at(-1)?.body?.yaml).includes("lib/**"),
+      true,
+      "stdin YAML should be forwarded",
+    );
+
+    const emptyStdin = await invokeCli(["edit", "run_edit", "--yaml", "-"], {
+      ...baseIo,
+      readStdin: async () => "   \n",
+    });
+    assert.equal(emptyStdin.code, 2);
+
+    // 3e. thermite edit <runId> --yaml <file> --confirm-comparability-break --calibrate-aa (Tier 3)
+    const tier3File = join(dir, "tier3.yaml");
+    await writeFile(tier3File, tier3Yaml, "utf8");
+    const t3Res = await invokeCli(
+      [
+        "edit",
+        "run_edit",
+        "--yaml",
+        tier3File,
+        "--confirm-comparability-break",
+        "--calibrate-aa",
+        "--json",
+      ],
+      baseIo,
+    );
+    assert.equal(t3Res.code, 0, t3Res.stderr);
+    assert.equal(requests.at(-1)?.body?.confirmComparabilityBreak, true);
+    assert.equal(requests.at(-1)?.body?.calibrateAA, true);
+    const t3Json = t3Res.json as { epochBumped: boolean; judgeEpoch: number; appliedTier: string };
+    assert.equal(t3Json.epochBumped, true);
+    assert.equal(t3Json.judgeEpoch, 2);
+    assert.equal(t3Json.appliedTier, "judge");
+
+    // 3f. Clear error hints for Tier 3 missing --confirm-comparability-break and 409 stale revision
+    const t3Fail = await invokeCli(["edit", "run_edit", "--yaml", tier3File], baseIo);
+    assert.equal(t3Fail.code, 1);
+    assert.match(t3Fail.stderr, /--confirm-comparability-break/);
+
+    forceConflictMode = "stale_revision";
+    const staleFail = await invokeCli(["edit", "run_edit", "--editable-paths", "**"], baseIo);
+    assert.equal(staleFail.code, 1);
+    assert.match(staleFail.stderr, /revision mismatch/i);
+    assert.match(staleFail.stderr, /thermite edit run_edit/);
+    forceConflictMode = "none";
+
+    // 4. Interactive $EDITOR flow using deterministic Node editor scripts (zero TTY hang in CI).
+    const noopEditor = join(dir, "ed-noop.mjs");
+    const scopeEditor = join(dir, "ed-scope.mjs");
+    const tier3Editor = join(dir, "ed-tier3.mjs");
+    const failEditor = join(dir, "ed-fail.mjs");
+    const editedFileRecord = join(dir, "last-tmp-path.txt");
+
+    await writeFile(
+      noopEditor,
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(editedFileRecord)}, process.argv[2]);\n`,
+      "utf8",
+    );
+    await writeFile(
+      scopeEditor,
+      `import { readFileSync, writeFileSync } from "node:fs";
+const p = process.argv[2];
+writeFileSync(${JSON.stringify(editedFileRecord)}, p);
+writeFileSync(p, readFileSync(p, "utf8").replace("src/**", "zig/**"));\n`,
+      "utf8",
+    );
+    await writeFile(
+      tier3Editor,
+      `import { readFileSync, writeFileSync } from "node:fs";
+const p = process.argv[2];
+writeFileSync(${JSON.stringify(editedFileRecord)}, p);
+writeFileSync(p, readFileSync(p, "utf8").replace("./bench --out", "./bench-v2 --out"));\n`,
+      "utf8",
+    );
+    await writeFile(
+      failEditor,
+      `process.stderr.write("editor boom\\n"); process.exit(3);\n`,
+      "utf8",
+    );
+
+    // 4a. Unchanged YAML exits cleanly ("No changes."), zero PATCH, temp file removed.
+    requests.length = 0;
+    const noopRes = await invokeCli(["edit", "run_edit"], {
+      ...baseIo,
+      isTty: true,
+      env: { ...baseIo.env, EDITOR: `"${process.execPath}" "${noopEditor}"` },
+    });
+    assert.equal(noopRes.code, 0, noopRes.stderr);
+    assert.equal(noopRes.stdout.trim(), "No changes.");
+    assert.equal(requests.length, 1); // GET only
+    assert.equal(existsSync((await readFile(editedFileRecord, "utf8")).trim()), false);
+
+    // 4b. Scope edit declined at prompt -> "Cancelled.", dry-run PATCH only, no commit.
+    requests.length = 0;
+    const seenPrompts: string[] = [];
+    const cancelRes = await invokeCli(["edit", "run_edit"], {
+      ...baseIo,
+      isTty: true,
+      env: { ...baseIo.env, EDITOR: `"${process.execPath}" "${scopeEditor}"` },
+      prompt: async (q) => {
+        seenPrompts.push(q);
+        return "n";
+      },
+    });
+    assert.equal(cancelRes.code, 0, cancelRes.stderr);
+    assert.ok(cancelRes.stdout.includes("--- a/campaign.yaml"));
+    assert.ok(cancelRes.stdout.includes("Cancelled."));
+    assert.equal(requests.length, 2); // GET + dryRun PATCH
+    assert.equal(requests.at(1)?.body?.dryRun, true);
+    assert.match(seenPrompts[0] ?? "", /Apply scope changes/);
+
+    // 4c. Tier 3 edit confirmed at prompt -> explicit comparability break prompt + commit with confirmComparabilityBreak: true.
+    requests.length = 0;
+    seenPrompts.length = 0;
+    const confirmT3 = await invokeCli(["edit", "run_edit"], {
+      ...baseIo,
+      isTty: true,
+      env: { ...baseIo.env, VISUAL: `"${process.execPath}" "${tier3Editor}"` },
+      prompt: async (q) => {
+        seenPrompts.push(q);
+        return "yes";
+      },
+    });
+    assert.equal(confirmT3.code, 0, confirmT3.stderr);
+    assert.equal(ANSI_RE.test(confirmT3.stdout), false);
+    assert.equal(requests.length, 3); // GET + dryRun PATCH + commit PATCH
+    assert.equal(requests.at(1)?.body?.dryRun, true);
+    assert.equal(requests.at(2)?.body?.dryRun, undefined);
+    assert.equal(requests.at(2)?.body?.confirmComparabilityBreak, true);
+    assert.match(seenPrompts[0] ?? "", /Tier 3 edit starts Epoch 2/i);
+    assert.ok(confirmT3.stdout.includes("1->2 (new epoch)"));
+    assert.equal(existsSync((await readFile(editedFileRecord, "utf8")).trim()), false);
+
+    // 4d. Non-zero editor exit fails cleanly and still removes temp file.
+    const edFail = await invokeCli(["edit", "run_edit"], {
+      ...baseIo,
+      isTty: true,
+      env: { ...baseIo.env, EDITOR: `"${process.execPath}" "${failEditor}"` },
+    });
+    assert.equal(edFail.code, 1);
+    assert.match(edFail.stderr, /exited 3.*editor boom/);
+
+    // 4e. Closed run fails immediately before launching $EDITOR.
+    serverStatus = "closed";
+    const closedRes = await invokeCli(["edit", "run_edit"], {
+      ...baseIo,
+      isTty: true,
+      env: { ...baseIo.env, EDITOR: `"${process.execPath}" "${failEditor}"` },
+    });
+    assert.equal(closedRes.code, 1);
+    assert.match(closedRes.stderr, /immutable|clone/i);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

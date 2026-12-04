@@ -3,7 +3,10 @@ import { buildEventPublishEffect, type Effect, liveEffect, type ReduceResult } f
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
-import { DEFAULT_HEARTBEAT_TIMEOUT_MS } from "./types.ts";
+import { DEFAULT_HEARTBEAT_TIMEOUT_MS, MAX_CAMPAIGN_REVISIONS } from "./types.ts";
+
+const BUILD_EVAL_FIELDS = new Set(["build", "run", "check", "goals"]);
+const SYSTEM_ACTOR = { principalId: "system", principalKind: "system" as const };
 
 export type ReplayEntry = Readonly<{ event: DomainEvent; now: number }>;
 const noop = (state: S.ControlState): ReduceResult => ({ state, effects: [] });
@@ -121,7 +124,7 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
     ...(kb && { kb }),
     ...(models && { models }),
   };
-  const config: T.RunConfig = { ...base, ...rest };
+  const config: T.RunConfig = { ...base, ...rest, mode: run.mode };
   const mp = patch.models;
   const updP =
     patch.plannerModel !== undefined ||
@@ -133,7 +136,7 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
   const planner = updP
     ? { ...run.planner, activeModel, usedFallback: false, invalidEpochStreak: 0 }
     : run.planner;
-  return { ...run, mode: config.mode, config, planner };
+  return { ...run, mode: run.mode, config, planner };
 }
 
 type FO1 = { p?: S.StatePatch; draft?: S.ControlState; rid?: string };
@@ -188,12 +191,34 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const a = { runId, campaignId, mode, status };
       const b = { config: { ...e.config, mode }, infraCrashStreak: 0, advisorsPaused: false };
       const c = { advisorLastAt: {}, activeDirectives: [], pendingAudits: {} };
+      const initRevs =
+        e.campaignYaml !== undefined && e.yamlSha256 !== undefined
+          ? [
+              {
+                revision: 0,
+                judgeEpoch: 1,
+                tier: "initial" as const,
+                changedFields: [],
+                actor: e.actor ?? SYSTEM_ACTOR,
+                at: now,
+                yamlSha256: e.yamlSha256,
+              },
+            ]
+          : undefined;
       const d = {
         pendingRejudges: [],
         planner,
         lanes: {},
         hypotheses: {},
         ...(bootstrap ? { bootstrap } : {}),
+        ...(e.campaignYaml !== undefined
+          ? { campaignYaml: e.campaignYaml, campaignRevision: 0, judgeEpoch: 1 }
+          : {}),
+        ...(e.judgeContractDigest !== undefined
+          ? { judgeContractDigest: e.judgeContractDigest }
+          : {}),
+        ...(e.repoId !== undefined ? { repoId: e.repoId } : {}),
+        ...(initRevs ? { campaignRevisions: initRevs } : {}),
       };
       return fin("status", { p: { r: { ...a, ...b, ...c, ...d } } });
     }
@@ -215,6 +240,128 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     case "run.config_updated": {
       if (!run) return noop(s);
       return fin("config", { p: { r: applyRunConfigPatch(run, e.patch) } });
+    }
+    case "run.campaign_updated": {
+      if (
+        !run ||
+        run.status === "closed" ||
+        run.status === "completed" ||
+        run.status === "bootstrapping" ||
+        run.status === "awaiting_confirmation"
+      ) {
+        return noop(s);
+      }
+      const patched = e.configPatch ? applyRunConfigPatch(run, e.configPatch) : run;
+      const prevRev = patched.campaignRevision ?? 0;
+      const nextRev = e.revision ?? prevRev + 1;
+      const prevEpoch = patched.judgeEpoch ?? 1;
+      const hasCurrentEpochAttempts = Object.values(s.attempts).some(
+        (a) =>
+          a.runId === patched.runId &&
+          ((a.judgeEpoch ?? 1) === prevEpoch || a.verdicts.at(-1)?.judgeEpoch === prevEpoch),
+      );
+      const canBumpEpoch = hasCurrentEpochAttempts || patched.championAttemptId !== undefined;
+      const epochBumped = Boolean((e.epochBumped ?? e.tier === "judge") && canBumpEpoch);
+      const nextEpoch = epochBumped ? prevEpoch + 1 : prevEpoch;
+      const champCommit = patched.championAttemptId
+        ? s.attempts[patched.championAttemptId]?.commitRef
+        : undefined;
+      const baseCommitRef = epochBumped
+        ? (champCommit ?? patched.epochBaseCommitRef ?? "HEAD")
+        : (patched.epochBaseCommitRef ?? champCommit ?? "HEAD");
+      const epochChampions =
+        epochBumped && patched.championAttemptId !== undefined
+          ? { ...(patched.epochChampions ?? {}), [String(prevEpoch)]: patched.championAttemptId }
+          : patched.epochChampions;
+      const epochBaseAttemptId = epochBumped
+        ? (patched.championAttemptId ?? patched.epochBaseAttemptId)
+        : patched.epochBaseAttemptId;
+      const epochBaseCommitRef = epochBumped ? baseCommitRef : patched.epochBaseCommitRef;
+      const needsBaseline =
+        epochBumped ||
+        e.requiresRebaseline === true ||
+        (e.tier === "judge" && e.judgeContractDigest !== patched.judgeContractDigest);
+      const epochBaseline: T.EpochBaselineState | undefined = needsBaseline
+        ? { judgeEpoch: nextEpoch, campaignRevision: nextRev, baseCommitRef, status: "pending" }
+        : patched.epochBaseline;
+      const resetBuildStreaks = e.changedFields.some(
+        (f) => BUILD_EVAL_FIELDS.has(f) || f.startsWith("goals.") || f.startsWith("goals["),
+      );
+      let lanes = patched.lanes;
+      if (resetBuildStreaks) {
+        const updLanes: Record<string, S.LaneState> = {};
+        let anyChanged = false;
+        for (const [lid, lane] of Object.entries(patched.lanes)) {
+          const buildPaused = lane.pauseReason === "build_loop";
+          if (
+            lane.identicalInvalidStreak > 0 ||
+            lane.lastInvalidHash !== undefined ||
+            buildPaused
+          ) {
+            anyChanged = true;
+            const { lastInvalidHash: _lh, pauseReason: _pr, ...lRest } = lane;
+            updLanes[lid] = {
+              ...lRest,
+              identicalInvalidStreak: 0,
+              ...(buildPaused
+                ? { status: "active" as const }
+                : lane.pauseReason
+                  ? { pauseReason: lane.pauseReason }
+                  : {}),
+            };
+          } else {
+            updLanes[lid] = lane;
+          }
+        }
+        if (anyChanged) lanes = updLanes;
+      }
+      const revEntry: T.CampaignRevisionEntry = {
+        revision: nextRev,
+        judgeEpoch: nextEpoch,
+        tier: e.tier,
+        changedFields: [...e.changedFields],
+        ...(e.reason !== undefined ? { reason: e.reason } : {}),
+        actor: e.actor,
+        at: now,
+        yamlSha256: e.yamlSha256,
+      };
+      const campaignRevisions = [...(patched.campaignRevisions ?? []), revEntry].slice(
+        -MAX_CAMPAIGN_REVISIONS,
+      );
+      const { championAttemptId: _oldChamp, ...withoutChamp } = patched;
+      const baseRun: S.RunState = epochBumped ? withoutChamp : patched;
+      const nextRun: S.RunState = {
+        ...baseRun,
+        mode: run.mode,
+        lanes,
+        campaignYaml: e.yaml,
+        campaignRevision: nextRev,
+        judgeEpoch: nextEpoch,
+        judgeContractDigest: e.judgeContractDigest,
+        campaignRevisions,
+        ...(epochChampions ? { epochChampions } : {}),
+        ...(epochBaseAttemptId !== undefined ? { epochBaseAttemptId } : {}),
+        ...(epochBaseCommitRef !== undefined ? { epochBaseCommitRef } : {}),
+        ...(epochBaseline ? { epochBaseline } : {}),
+      };
+      return fin("campaign", { p: { r: nextRun } });
+    }
+    case "run.epoch_baseline_recorded": {
+      if (!run || e.judgeEpoch < (run.judgeEpoch ?? 1)) return noop(s);
+      const epochBaseline: T.EpochBaselineState = {
+        judgeEpoch: e.judgeEpoch,
+        campaignRevision: e.campaignRevision,
+        baseCommitRef: e.baseCommitRef,
+        status: e.status,
+        ...(e.primary !== undefined ? { primary: e.primary } : {}),
+        ...(e.noiseFloor !== undefined ? { noiseFloor: e.noiseFloor } : {}),
+        ...(e.falsePositiveRate !== undefined ? { falsePositiveRate: e.falsePositiveRate } : {}),
+        ...(e.judgeDigest !== undefined ? { judgeDigest: e.judgeDigest } : {}),
+        ...(e.metrics !== undefined ? { metrics: e.metrics } : {}),
+        ...(e.detail !== undefined ? { detail: e.detail } : {}),
+        ...(e.status !== "pending" ? { measuredAt: now } : {}),
+      };
+      return fin("campaign", { p: { r: { ...run, epochBaseline } } });
     }
     case "run.bootstrap_proposed": {
       if (!run || (run.status !== "bootstrapping" && run.status !== "awaiting_confirmation"))
@@ -275,6 +422,23 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
         updatedAt: now,
         ...(proposal ? { proposal } : {}),
       };
+      const nextRev = (patched.campaignRevision ?? 0) + 1;
+      const nextEpoch = patched.judgeEpoch ?? 1;
+      const campaignRevisions =
+        e.yamlSha256 !== undefined
+          ? [
+              ...(patched.campaignRevisions ?? []),
+              {
+                revision: nextRev,
+                judgeEpoch: nextEpoch,
+                tier: "bootstrap" as const,
+                changedFields: [],
+                actor: e.actor,
+                at: now,
+                yamlSha256: e.yamlSha256,
+              },
+            ].slice(-MAX_CAMPAIGN_REVISIONS)
+          : patched.campaignRevisions;
       return fin("status", {
         p: {
           r: {
@@ -283,6 +447,13 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
             advisorsPaused: false,
             infraCrashStreak: 0,
             bootstrap,
+            campaignYaml: e.yaml,
+            campaignRevision: nextRev,
+            judgeEpoch: nextEpoch,
+            ...(e.judgeContractDigest !== undefined
+              ? { judgeContractDigest: e.judgeContractDigest }
+              : {}),
+            ...(campaignRevisions ? { campaignRevisions } : {}),
           },
         },
       });
@@ -333,9 +504,10 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const m = s.machines[e.machineId];
       if (!run || !S.isMachineEligible(m) || s.jobs[e.jobId]) return noop(s);
       const a = e.attemptId ? s.attempts[e.attemptId] : undefined;
-      const { jobId, runId, attemptId, machineId, deviceIds, kind, deadlineAt, rejudgeOf } = e;
+      const { jobId, runId, attemptId, machineId, deviceIds, kind, deadlineAt, goalId, rejudgeOf } =
+        e;
       const s1 = { jobId, runId, attemptId, laneId: e.laneId ?? a?.laneId, deviceIds, kind };
-      const spec = { ...s1, deadlineAt, rejudgeOf };
+      const spec = { ...s1, deadlineAt, ...(goalId ? { goalId } : {}), rejudgeOf };
       const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
       const p = { m: { ...m, activeJobs }, j: { ...spec, machineId, status: "running" as const } };
       const extra: Effect[] = [
@@ -364,10 +536,14 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const mOpt = model ? { model } : {};
       const aUsage = e.usage ? S.addUsage(undefined, e.usage) : undefined;
       const uOpt = aUsage ? { usage: aUsage } : {};
+      const campaignRevision = e.campaignRevision ?? run.campaignRevision;
+      const judgeEpoch = e.judgeEpoch ?? run.judgeEpoch;
       const a: S.AttemptState = {
         ...base,
         ...mOpt,
         ...uOpt,
+        ...(campaignRevision !== undefined ? { campaignRevision } : {}),
+        ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
         status: "submitted",
         verdicts: [],
         rejudges: [],
@@ -386,8 +562,22 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const tid = e.rejudgeOf && s.attempts[e.rejudgeOf] ? e.rejudgeOf : e.attemptId;
       const target = s.attempts[tid];
       if (!target || target.runId !== e.runId) return noop(s);
-      const { verdict, judgePlugin, judgeVersion, rejudgeOf } = e;
-      const rec = { verdict, judgePlugin, judgeVersion, judgedAt: now, rejudgeOf };
+      const { verdict, judgePlugin, judgeVersion, rejudgeOf, judgeDigest } = e;
+      const campaignRevision =
+        e.campaignRevision ?? target.campaignRevision ?? run.campaignRevision;
+      const judgeEpoch =
+        e.judgeEpoch ??
+        (rejudgeOf !== undefined ? run.judgeEpoch : (target.judgeEpoch ?? run.judgeEpoch));
+      const rec: T.JudgedVerdictRecord = {
+        verdict,
+        judgePlugin,
+        judgeVersion,
+        judgedAt: now,
+        rejudgeOf,
+        ...(campaignRevision !== undefined ? { campaignRevision } : {}),
+        ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
+        ...(judgeDigest !== undefined ? { judgeDigest } : {}),
+      };
       const a = B.applyJudgedVerdict(target, rec, rejudgeOf !== undefined);
       let r: S.RunState = { ...run, pendingRejudges: run.pendingRejudges.filter((x) => x !== tid) };
       const o = verdict.outcome;
@@ -409,6 +599,8 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const a = s.attempts[e.attemptId];
       const bad = !a || a.runId !== e.runId || a.status === "held" || a.pendingNeedId !== undefined;
       if (!run || bad || a.status === "invalidated" || a.status === "declined") return noop(s);
+      const effectiveEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+      if (effectiveEpoch !== (run.judgeEpoch ?? 1)) return noop(s);
       const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
       const { runId, attemptId, commitRef, metricDelta } = e;
       let r: S.RunState = { ...run, championAttemptId: attemptId, pendingAudits };

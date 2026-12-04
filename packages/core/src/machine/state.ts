@@ -40,6 +40,16 @@ export type RunState = R<
       lastGitSync?: T.GitSyncStatus;
       usage?: T.UsageTotals;
       bootstrap?: T.RunBootstrapState;
+      campaignYaml?: string;
+      campaignRevision?: number;
+      judgeEpoch?: number;
+      judgeContractDigest?: string;
+      repoId?: string;
+      epochBaseCommitRef?: string;
+      epochBaseAttemptId?: string;
+      epochChampions?: MapOf<string>;
+      epochBaseline?: T.EpochBaselineState;
+      campaignRevisions?: readonly T.CampaignRevisionEntry[];
     }
 >;
 type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };
@@ -59,7 +69,15 @@ type A2 = { commitRef: string; summary: string; status: AttemptStatus; verdict?:
 type A3 = { judgePlugin?: string; judgeVersion?: string; verdicts: JRecs; rejudges: JRecs };
 type A4 = { pendingNeedId?: string; metricDelta?: number; gitSync?: T.GitSyncStatus };
 export type AttemptState = R<
-  A1 & A2 & A3 & A4 & { model?: T.AttemptModelProvenance; usage?: T.UsageTotals }
+  A1 &
+    A2 &
+    A3 &
+    A4 & {
+      model?: T.AttemptModelProvenance;
+      usage?: T.UsageTotals;
+      campaignRevision?: number;
+      judgeEpoch?: number;
+    }
 >;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type N2 = { status: NeedStatus; openedAt: number; deadlineAt?: number; resolvedAt?: number };

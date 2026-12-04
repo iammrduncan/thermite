@@ -1340,6 +1340,25 @@
           </div>
         </div>
 
+        <!-- Built: Edit Existing Run: In-Place Campaign Editing, Judge Epochs & Paused-Run Recovery (Post-MVP Core) -->
+        <div id="edit-existing-run-package" class="honest-box" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Built Package for Edit Existing Run In-Place Campaign Editing Judge Epochs and Paused-Run Recovery">
+          <div style="flex:1 1 260px;min-width:0;max-width:100%;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">
+              <strong style="color:var(--ink);font-size:14px;">Edit Existing Run: In-Place Campaign Editing, Judge Epochs &amp; Paused-Run Recovery (Post-MVP Core)</strong>
+              <span class="chip chip-good">Built · Gate 6 M1/M2 Verified (2026-12-04 — pending owner checks)</span>
+            </div>
+            <p style="font-size:13px;margin:0;">
+              <code>REQ-058</code>–<code>REQ-061</code> (<code>Accepted</code>): Per-run event-sourced campaign snapshots in <code>RunState</code> / <code>thermite_events</code> (<strong><code>0</code> new SQL migrations</strong>, <strong><code>0</code> new runtime deps</strong>, <strong><code>0</code> DS LOC</strong>; <code>thermite_campaigns.yaml</code> untouched, lazy legacy fallback <code>revision: 0</code>), pure <code>zod</code>-only <code>@thermite/core/campaign</code> 4-tier classifier &amp; surgical YAML patcher, <code>CORE_ACTIONS</code> <code>55 → 57</code> (<code>runs.get_campaign</code>, <code>runs.update_campaign</code> w/ <code>expectedRevision</code> CAS <code>409</code>, <code>dryRun</code>, <code>runs:edit_judge</code>, <code>thermite_audit.scope</code> + judge audit row) &amp; 19th ergonomic CLI <code>thermite edit &lt;runId&gt;</code>, Tier 3 <code>judgeEpoch</code> boundaries + ref-counted read-only <code>createJudgeSnapshot</code> + Judge-only Epoch Baseline (1-block default / opt-in 3-block <code>runAACalibration</code>), 5 latent core bug fixes, and Magnesium <code>RunConfigSheet</code> (<code>⋯ → Config</code>, red <code>Close run</code> last, collapsible mobile <code>KpiStrip</code>, 2-click <code>Disallowed editable path(s)</code> <code>Save &amp; resume</code>, Tier 3 <code>Review &amp; confirm</code> + Epoch 2 divider/chart, <code>viewer</code>/closed read-only <code>Overview | YAML | History</code> + <code>Clone as new run</code>). Actual LOC: <strong><code>+5,923</code> net prod</strong> (<code>core</code> <code>+1,953</code> incl. <code>725</code>-LOC 1:1 move of <code>yaml.ts</code> from <code>control</code>, <code>control</code> <code>+689</code>, <code>cli</code> <code>+135</code>, <code>design-system</code> <code>0</code>, <code>ui</code> <code>+3,146</code> incl. shared <code>CampaignFields.tsx</code>) + <strong><code>+4,476</code> net test/check</strong> (incl. real Chromium Playwright <code>scripts/checks/edit-existing-run.playwright.mjs</code> at <code>1440×900</code> &amp; <code>390×844</code> Light/Dark: <code>0</code> console/page/HTTP errors, <code>0px</code> overflow); awaiting 2 owner human checks.
+            </p>
+          </div>
+          <div class="quick-launch-links" style="max-width:100%;">
+            <a class="btn btn-primary btn-sm" href="../phases/edit-existing-run.md">Phase Plan &amp; Scorecard</a>
+            <a class="btn btn-sm" href="../../../reference/api-mcp-cli.md">API / MCP / CLI Ref</a>
+            <a class="btn btn-sm" href="../mockups/edit-existing-run.html">Edit Run Mockup</a>
+            <a class="btn btn-sm" href="../../../v1-quickstart.md">Quickstart Guide</a>
+          </div>
+        </div>
+
         <!-- Completed: Live Trace: Agent Thread View & Viewport-Locked Steering Composer (Post-MVP Core) -->
         <div id="agent-thread-package" class="honest-box" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;" aria-label="Completed Package for Live Trace Agent Thread View and Viewport-Locked Steering Composer">
           <div style="flex:1 1 260px;min-width:0;max-width:100%;">

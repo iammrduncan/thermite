@@ -121,8 +121,16 @@ export function deltaTone(delta: number | undefined): M.Tone {
 }
 
 export function formatRunSidebarWord(r: Api.RunSummary): string {
+  if (r.openNeedsCount && r.status === "paused") return "blocked";
   if (r.championDeltaPct !== undefined && Number.isFinite(r.championDeltaPct)) {
     return formatDeltaPct(r.championDeltaPct);
+  }
+  if (r.goalSummary && r.goalSummary.total > 0) {
+    return `${r.goalSummary.met}/${r.goalSummary.total}`;
+  }
+  if (r.progressSummary && r.mode !== "hill_climb") {
+    const lead = r.progressSummary.split("·")[0]?.trim() || r.progressSummary;
+    return lead.length > 16 ? `${lead.slice(0, 15)}…` : lead;
   }
   if ((r.attemptsCount ?? 0) > 0) {
     return `${r.promotedCount ?? 0}/${r.attemptsCount}`;
@@ -568,7 +576,7 @@ export function RunList({
           r.runId,
           formatRunMode(r.mode),
           machineText,
-          ...(r.gitOnChampion && r.gitOnChampion !== "none"
+          ...(r.hasRepository !== false && r.gitOnChampion && r.gitOnChampion !== "none"
             ? [`git-sync: ${r.gitOnChampion}`]
             : []),
           ...(alloc ? [alloc] : []),
@@ -628,7 +636,15 @@ export function RunList({
                   />
                 ) : (
                   <div className="text-left font-mono text-xs text-quiet tabular-nums sm:text-right">
-                    {attempts > 0 ? `${promoted}/${attempts} prom` : r.live ? "live" : "awaiting"}
+                    {r.goalSummary && r.goalSummary.total > 0
+                      ? `${r.goalSummary.met}/${r.goalSummary.total} goals`
+                      : r.progressSummary && r.mode !== "hill_climb"
+                        ? formatRunMode(r.mode)
+                        : attempts > 0
+                          ? `${promoted}/${attempts} prom`
+                          : r.live
+                            ? "live"
+                            : "awaiting"}
                   </div>
                 )}
               </div>
@@ -652,6 +668,18 @@ export function RunList({
                     </div>
                     <div className="font-mono text-xs text-quiet tabular-nums">
                       {promoted}/{attempts} promoted
+                    </div>
+                  </>
+                ) : r.progressSummary ? (
+                  <>
+                    <div
+                      className="max-w-[200px] truncate text-xs font-semibold text-foreground tabular-nums"
+                      title={r.progressSummary}
+                    >
+                      {r.progressSummary}
+                    </div>
+                    <div className="font-mono text-xs text-quiet tabular-nums">
+                      {r.openNeedsCount ? `${r.openNeedsCount} waiting` : formatRunMode(r.mode)}
                     </div>
                   </>
                 ) : (

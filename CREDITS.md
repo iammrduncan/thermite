@@ -58,6 +58,30 @@ The Run Workspace `Live trace` `Agent | Events` view, single-lane CLI agent stre
 
 Existing credited works above and below also informed Live Trace (no code copied beyond `libfx`, `@iammrduncan/magnesium`, `Streamdown`, and `@shadcn/react` listed above): **`fxbot` / `@iammrduncan/magnesium`** (chat trace primitives, `TraceSteps`, `Markdown`, and hairline operator grammar), **`fx.sh` (`libfx`)** (live `HarnessSession.steer()` semantics and streaming turn events), and **`Claude Code`**, **`OpenCode`**, & **`Pi`** (left-aligned single-rail CLI streams, compact 1-line tool rows with duration, folded reasoning blocks, and bottom-docked multiline steering composers).
 
+### Thermite v1 In-Place Run Editing (Prior Art Studied)
+
+Per-run event-sourced campaign editing, 4-tier mutability classification, comparability-preserving `judgeEpoch` boundaries, and paused-run recovery in `packages/{core,control,cli,ui}` drew on the following public systems (studied for API/CLI semantics and safety boundaries; no code copied):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [`Modal`](https://github.com/modal-labs/modal-client) ([deployments](https://modal.com/docs/guide/managing-deployments)) | Modal Labs | Apache-2.0 (SDK; platform proprietary) | Studied for validate-before-cutover safety (rejected edits cause zero disruption) and `rolling` vs. `recreate` cutover semantics mapped to `next_attempt` vs. `apply_now` (worker-turn abort only; never interrupting active Judge runs; no code copied). |
+| [`Quadrillion Qualia`](https://quadrillion.ai) ([docs](https://quadrillion.ai/docs), [changelog](https://quadrillion.ai/changelog)) | Quadrillion Labs | Proprietary (public docs studied only; no code copied) | Studied for explicit blast-radius review gates when executable evaluation commands change and staleness/epoch markers that keep prior runtime evidence intact (no code copied). |
+| [`Argo Workflows`](https://github.com/argoproj/argo-workflows) ([retry](https://argo-workflows.readthedocs.io/en/latest/cli/argo_retry/), [resubmit](https://argo-workflows.readthedocs.io/en/latest/cli/argo_resubmit/)) | Argo Project (CNCF) | Apache-2.0 | Studied for cleanly separating in-place recovery (`retry` → `Save & resume` / `runs.update_campaign`), lifecycle pause (`suspend`), and separate audit-object cloning (`resubmit` → `Clone as new run`; no code copied). |
+| [`HashiCorp Nomad`](https://github.com/hashicorp/nomad) ([job plan](https://developer.hashicorp.com/nomad/docs/commands/job/plan), [job revert](https://developer.hashicorp.com/nomad/docs/commands/job/revert)) | HashiCorp / IBM | BSL-1.1 (public docs studied only; no code copied) | Studied for classified dry-run planning (`no-op` / `in-place` / comparability-breaking), CAS optimistic concurrency (`-check-index` → `expectedRevision` `409 CONFLICT`), monotonic revision numbers, and forward-only revert (no code copied). |
+
+Existing credited works below also informed In-Place Run Editing (no code copied): **Weights & Biases** (explicit comparability-break opt-in `confirmComparabilityBreak` and non-destructive `Clone as new run`), **MLflow** (hard structural split between mutable operational metadata and scientific evaluation contracts with versioned per-attempt provenance), **Optuna** (dynamic search-space expansion like `editable_paths` with zero comparability break vs. direction/objective epoch boundaries), **Ray Tune** (separating operational error recovery and error-streak reset from config definitions), **Temporal** (synchronous validation before event-log append and deterministic per-attempt pinned snapshots + epoch markers), **Kubernetes** (separating live operational knobs from template revisions, immutable identity, unified diff, and forward-only revert), **Buildkite** (shaping future unstarted steps while keeping completed attempt records immutable), and **GitHub Actions** (per-run immutable YAML snapshotting isolated from template mutations).
+
+### Thermite v1 Campaign-Customizable Run Home & `CampaignPlugin` (Prior Art Studied)
+
+Mode-native Run Home progress projection (`hill_climb`, `goal`, `research`), `PluginApi.registerCampaign`, and the mode-scoped 1-of-1 `run.summary.main` UI slot with `PluginErrorBoundary` fallback in `packages/{core,control,cli,ui}` drew on the following public documentation (studied from public docs only; zero code copied):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [Backstage New Frontend System — Extension Overrides](https://backstage.io/docs/frontend-system/architecture/extension-overrides) ([`backstage/backstage`](https://github.com/backstage/backstage)) | Backstage authors (CNCF) | Apache-2.0 | Mode-scoped entity overview override & fallback pattern (`campaignMode`-scoped `run.summary.main` slot with deterministic priority override; studied from public docs only; zero code copied). |
+| [VS Code Extension API — Custom Views & Fallbacks](https://code.visualstudio.com/api/extension-guides/tree-view) ([`microsoft/vscode`](https://github.com/microsoft/vscode)) | Microsoft | MIT | Separating host-rendered fallback views (`<GenericRunSummaryFallback>` and built-in views) from optional custom plugin views so extensions fail safely without breaking host chrome (studied from public docs only; zero code copied). |
+
+Existing credited works above and below also informed Campaign-Customizable Run Home (zero code copied beyond `@iammrduncan/magnesium` and `Streamdown` already credited above): **`fxbot` & `@iammrduncan/magnesium`** (plugin manifest, `PluginApi`, `plugin-breaks.json`, and shared UI runtime bridge), **`Streamdown`** (`@iammrduncan/magnesium/chat` `<Markdown>` rendering of Research reports), **`MLflow` / `Optuna` / `Ax` / `Weights & Biases`** (structured trial and objective data models), and **`STORM` / `GRADE`** (evidence-grounded outlines and 4-step certainty ratings).
+
 ## Research behind the design
 
 ### Papers Thermite adopts from
@@ -294,7 +318,7 @@ Thermite grew out of long hill-climbing campaigns on inference kernels. They tun
 | [libfx](https://github.com/vercel-labs/fx) (`libfx` 0.0.18) | Vercel Labs | Apache-2.0 | Core agent loop engine (`createFxEngine`) driving worker and advisor runs behind Thermite v1's `packages/harness-libfx` harness adapter (with PostgreSQL journal/checkpoint fencing, Anthropic Messages translation, SSE usage scanning, and fetch/stall guards) |
 | [get-east-asian-width](https://github.com/sindresorhus/get-east-asian-width) 1.6.0, through pi-tui | Sindre Sorhus | MIT | pi-tui's measure of how many columns a character takes in a terminal |
 
-Every core package Thermite runs, with those packages' own dependencies, is under a permissive licence: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD or the Unlicense (optional native `node-datachannel` / `libdatachannel` for `plugins/p2p-webrtc` is file-level MPL-2.0, credited under [Thermite v1 P2P Runners & Overlay Transports](#thermite-v1-p2p-runners--overlay-transports-optional-plugins--signaling-relay) above). `package-lock.json` lists each one, with its version.
+Every core package Thermite runs, with those packages' own dependencies, is under a permissive licence: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD or the Unlicense (optional native `node-datachannel` / `libdatachannel` for `plugins/p2p-webrtc` is file-level MPL-2.0, credited under [Thermite v1 P2P Runners & Overlay Transports](#thermite-v1-p2p-runners--overlay-transports-optional-plugins--signal-server) above). `package-lock.json` lists each one, with its version.
 
 ### What the dashboard's app is built from
 

@@ -1,5 +1,13 @@
 import type { CoreActionName, InputOf, OutputOf, PluginActionBinding } from "../api/index.ts";
-import type { DeviceInfo, DomainEvent, RunMode, Verdict } from "../machine/index.ts";
+import type {
+  AttemptState,
+  DeviceInfo,
+  DomainEvent,
+  JobState,
+  RunMode,
+  RunState,
+  Verdict,
+} from "../machine/index.ts";
 import type { Capability, PolicyGrant } from "../policy/index.ts";
 import type { HarnessPlugin } from "./harness.ts";
 import type { KbPluginHooks } from "./kb.ts";
@@ -53,6 +61,18 @@ export type JudgeEvalContext = Ev1 & Ev2;
 type JudgeOut = { verdict: Verdict; judgePlugin: string; judgeVersion: string };
 type J1 = { calibrateAA(): P<JudgeCalibrationReport> };
 export type JudgePlugin = IdVer & J1 & { evaluate(ctx: JudgeEvalContext): P<JudgeOut> };
+export type CampaignProgressState = "met" | "failing" | "running" | "pending" | "info";
+type CItem1 = { id: string; label: string; state: CampaignProgressState; value?: string };
+export type CampaignProgressItem = R<
+  CItem1 & { target?: string; detail?: string; attemptId?: string }
+>;
+type CProg = { summary: string; metrics?: R<Record<string, number | string | boolean>> };
+export type CampaignProgress = R<CProg & { items?: readonly CampaignProgressItem[] }>;
+type CSum = { run: RunState; attempts: readonly AttemptState[]; activeJobs: readonly JobState[] };
+export type CampaignSummaryContext = R<CSum & { manifest?: R<Row> }>;
+type Camp1 = { mode: string; label: string; hasRepository?: boolean };
+export type CampaignPlugin = IdVer &
+  R<Camp1 & { summarizeRun(ctx: CampaignSummaryContext): CampaignProgress | P<CampaignProgress> }>;
 export type PluginEndpointAuth =
   | "public"
   | "authenticated"
@@ -76,6 +96,10 @@ type A8 = {
   registerJudge(j: JudgePlugin): void;
 };
 type A9 = { registerHarness(h: HarnessPlugin): void; registerDevice(d: DevicePlugin): void };
-type A10 = { registerCompute(c: ComputePlugin): void; registerWall(w: WallPlugin): void };
+type A10 = {
+  registerCompute(c: ComputePlugin): void;
+  registerWall(w: WallPlugin): void;
+  registerCampaign(c: CampaignPlugin): void;
+};
 type ApiCore = A1 & A2 & A3 & A4 & A5;
 export type PluginApi = ApiCore & A6 & A7 & A8 & A9 & A10;
