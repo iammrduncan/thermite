@@ -1,6 +1,9 @@
 import { z } from "zod";
+import { type ThemeMeta, ThemeMetaSchema } from "../plugin/manifest.ts";
 import type { CoreCapability } from "../policy/index.ts";
 import { type ActionDef, type ActionScope, defineAction, type HttpMethod } from "./types.ts";
+
+export type { ThemeMeta };
 
 const s = z.string();
 const id = s.min(1);
@@ -346,6 +349,8 @@ const Plug = o({
   description: s,
   enabled: b,
   uiEntry: opt,
+  cssEntry: opt,
+  theme: ThemeMetaSchema.optional(),
   seededByDefault: ob,
 });
 const PluginCatalogItem = o({
@@ -353,6 +358,8 @@ const PluginCatalogItem = o({
   version: s,
   description: s,
   source: s,
+  cssEntry: opt,
+  theme: ThemeMetaSchema.optional(),
   installed: ob,
   seededByDefault: ob,
 });

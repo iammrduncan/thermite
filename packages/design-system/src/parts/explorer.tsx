@@ -97,7 +97,7 @@ export function Fields({
   );
   return (
     <div className="flex flex-col rounded-xl border bg-card p-2">
-      <span className="mb-2 flex h-8 items-center gap-2 rounded-md bg-sidebar px-2 text-xs text-quiet">
+      <span className="mb-2 flex h-8 items-center gap-2 rounded-md bg-surface-header px-2 text-xs text-quiet">
         <SearchIcon className="size-3.5" /> Find a field
       </span>
       {group("Shown as columns", shown, true)}

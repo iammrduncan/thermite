@@ -1,6 +1,6 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
-import type { InputOf, OutputOf } from "@thermite/core/api";
+import type { InputOf, OutputOf, ThemeMeta } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
 import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
 
@@ -44,7 +44,7 @@ export {
   resolveTeacherModelSpecs,
   validateComputePoolMatch,
 } from "@thermite/core/machine";
-export type { DeviceInfo, ResourceAllocation };
+export type { DeviceInfo, ResourceAllocation, ThemeMeta };
 
 type S = string;
 type B = boolean;

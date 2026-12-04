@@ -142,7 +142,7 @@ export function DiffView({
     >
       <div className={cn("overflow-auto", maxHeightClass)} style={maxHeightStyle}>
         {showHeader && (
-          <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b bg-sidebar px-3 py-1.5 text-[11.5px] text-quiet">
+          <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-[11.5px] text-quiet">
             <span className="min-w-0 truncate text-foreground">{headerTitle ?? "patch"}</span>
             <div className="flex flex-none items-center gap-2.5">
               {stats ? (

@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { PLUGIN_SLUG_RE } from "../api/index.ts";
 import { ThermiteError } from "../errors.ts";
 
 const S1 = ["nav.item", "shell.corner", "run.header.action"] as const;
@@ -11,9 +10,33 @@ const S2 = [
 ] as const;
 export const PLUGIN_UI_SLOTS = [...S1, ...S2] as const;
 export type PluginUiSlot = (typeof PLUGIN_UI_SLOTS)[number];
-export const PLUGIN_NAME_RE = PLUGIN_SLUG_RE;
+export const PLUGIN_NAME_RE = /^[a-z][a-z0-9-]*$/;
 export const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const hexColor = z.string().regex(HEX_COLOR_RE, "Expected #hex color");
+const themeMode = z.enum(["light", "dark"]);
+
+export const ThemeMetaSchema = z.object({
+  label: z.string().trim().min(1).max(64),
+  modes: z
+    .array(themeMode)
+    .min(1)
+    .max(2)
+    .refine((ms) => new Set(ms).size === ms.length, "Duplicate theme mode")
+    .optional(),
+  swatches: z
+    .object({
+      bg: hexColor,
+      fg: hexColor,
+      accent: hexColor,
+      card: hexColor.optional(),
+    })
+    .optional(),
+  author: z.string().trim().min(1).max(80).optional(),
+});
+export type ThemeMeta = z.infer<typeof ThemeMetaSchema>;
 
 const s = z.string().min(1);
 const optS = z.string().optional();
@@ -29,13 +52,18 @@ const uiEntry = s
 const setting = z.object({ name: s, description: s, default: optS, secret: optB });
 const need = z.union([s, z.object({ optional: optB, range: s.optional() })]);
 const paths = { control: rel, runner: rel, page: rel, css: rel, migrations: rel, uiEntry };
-const thermiteExt = z.object({
-  minThermite: ver,
-  ...paths,
-  settings: z.array(setting).optional(),
-  needs: z.record(slug, need).optional(),
-  uiSlots: z.array(z.enum(PLUGIN_UI_SLOTS)).optional(),
-});
+const thermiteExt = z
+  .object({
+    minThermite: ver,
+    ...paths,
+    theme: ThemeMetaSchema.optional(),
+    settings: z.array(setting).optional(),
+    needs: z.record(slug, need).optional(),
+    uiSlots: z.array(z.enum(PLUGIN_UI_SLOTS)).optional(),
+  })
+  .refine((e) => e.theme === undefined || e.css !== undefined, {
+    message: "theme metadata requires a css entry",
+  });
 const base = { name: slug, version: ver, description: s, license: s.optional() };
 const ext = z.object({ "com.usethermite": thermiteExt }).passthrough();
 export const PluginManifestSchema = z.object({ ...base, extensions: ext }).refine(

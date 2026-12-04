@@ -14,7 +14,7 @@ import { Button } from "../primitives/button.tsx";
  * With `href` the button renders as an anchor with identical styling.
  */
 const LOOK = {
-  main: "bg-primary px-4 text-primary-foreground shadow-button hover:bg-primary/90 hover:text-primary-foreground",
+  main: "bg-primary px-4 text-primary-foreground shadow-button hover:bg-[color-mix(in_oklch,var(--primary),black_10%)] dark:hover:bg-[color-mix(in_oklch,var(--primary),white_10%)] hover:text-primary-foreground",
   plain: "border-edge bg-background px-4 text-foreground hover:bg-chosen",
   red: "border-wrong-edge bg-background px-4 text-wrong hover:bg-wrong-tint hover:text-wrong",
   text: "px-0 text-brand-accent hover:bg-transparent hover:text-brand-accent hover:underline hover:underline-offset-4",

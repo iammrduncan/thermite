@@ -1,9 +1,9 @@
 /*
  * Manual light/dark theme toggle support layered strictly onto Magnesium's Thermite preset tokens,
- * locking refined 4px / 6px / 8px corner radii across system/light/dark modes, plus clean
- * structural helpers for sticky chrome synchronization and single-row Magnesium Tabs.
+ * wrapped in :where(...) (specificity 0,0,0) so plugin theme stylesheets loaded after main CSS
+ * always override tokens cleanly without !important.
  */
-:root {
+:where(:root) {
   --radius: 0.375rem;
   --r-sm: 4px;
   --r-md: 6px;
@@ -14,11 +14,17 @@
   --r-4xl: 4px;
 }
 
-:root.light {
+:where(:root.light) {
   color-scheme: light;
   --splash-bg: #ffffff;
   --splash-fg: #0a0a0a;
-  --splash-muted: #737373;
+  --splash-muted: #636363;
+  --mono-font: "Geist Mono Variable", ui-monospace, monospace;
+  --weight-medium: 600;
+  --font-weight-medium: 600;
+  --body-size: 0.875rem;
+  --control-h: 2.25rem;
+  --icon-stroke: 1.75;
   --radius: 0.375rem;
   --r-sm: 4px;
   --r-md: 6px;
@@ -33,49 +39,50 @@
   --card-foreground: oklch(0.145 0 0);
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.145 0 0);
-  --primary: #c2410c;
+  --primary: #b83c0a;
   --primary-foreground: #ffffff;
-  --secondary: oklch(0.97 0 0);
+  --secondary: oklch(0.948 0 0);
   --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
+  --muted: oklch(0.948 0 0);
+  --muted-foreground: oklch(0.5 0 0);
+  --accent: oklch(0.948 0 0);
   --accent-foreground: oklch(0.205 0 0);
   --destructive: #b91c1c;
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: #c2410c;
-  --sidebar: oklch(0.985 0 0);
+  --border: oklch(0.885 0 0);
+  --input: oklch(0.835 0 0);
+  --ring: #b83c0a;
+  --sidebar: oklch(0.972 0 0);
+  --surface-header: oklch(0.96 0 0);
   --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: #c2410c;
+  --sidebar-primary: #b83c0a;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent: oklch(0.948 0 0);
   --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: #c2410c;
-  --soft: oklch(0.371 0 0);
-  --brand-accent: #c2410c;
-  --brand-accent-tint: #fff7ed;
+  --sidebar-border: oklch(0.885 0 0);
+  --sidebar-ring: #b83c0a;
+  --soft: oklch(0.36 0 0);
+  --brand-accent: #b83c0a;
+  --brand-accent-tint: #fff1e2;
   --brand-mark: #f0712a;
-  --good: #15803d;
-  --good-tint: #eefaf2;
+  --good: #147538;
+  --good-tint: #e8f7ee;
   --working: #1d4ed8;
   --working-tint: #e8effe;
-  --needs: #b45309;
-  --needs-tint: #fdf3e2;
-  --needs-card: #fffaf0;
-  --needs-edge: #f1dcae;
+  --needs: #a64b08;
+  --needs-tint: #fdf1dc;
+  --needs-card: #fff8eb;
+  --needs-edge: #e5c37e;
   --wrong: #b91c1c;
   --wrong-tint: #fdecec;
-  --wrong-edge: #f3caca;
+  --wrong-edge: #ebb2b2;
   --idle: #525252;
   --idle-tint: #f5f5f5;
   --idle-dot: #525252;
-  --idle-mark: #a3a3a3;
-  --idle-bar: #d4d4d4;
-  --grid: #f0f0f0;
-  --diff-add-bg: #eefaf2;
-  --diff-add-ink: #15803d;
+  --idle-mark: #737373;
+  --idle-bar: #a3a3a3;
+  --grid: #e5e5e5;
+  --diff-add-bg: #e8f7ee;
+  --diff-add-ink: #147538;
   --diff-del-bg: #fdecec;
   --diff-del-ink: #b91c1c;
   --toast: oklch(0.145 0 0);
@@ -87,11 +94,17 @@
   --elev-page: 0 16px 48px rgb(0 0 0 / 0.06);
 }
 
-:root.dark {
+:where(:root.dark) {
   color-scheme: dark;
   --splash-bg: #0a0a0a;
   --splash-fg: #fafafa;
-  --splash-muted: #a3a3a3;
+  --splash-muted: #a8a8a8;
+  --mono-font: "Geist Mono Variable", ui-monospace, monospace;
+  --weight-medium: 600;
+  --font-weight-medium: 600;
+  --body-size: 0.875rem;
+  --control-h: 2.25rem;
+  --icon-stroke: 1.75;
   --radius: 0.375rem;
   --r-sm: 4px;
   --r-md: 6px;
@@ -106,50 +119,51 @@
   --card-foreground: oklch(0.985 0 0);
   --popover: oklch(0.205 0 0);
   --popover-foreground: oklch(0.985 0 0);
-  --primary: #c2410c;
-  --primary-foreground: #ffffff;
-  --secondary: oklch(0.269 0 0);
+  --primary: #f0712a;
+  --primary-foreground: #0a0a0a;
+  --secondary: oklch(0.28 0 0);
   --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
+  --muted: oklch(0.28 0 0);
+  --muted-foreground: oklch(0.73 0 0);
+  --accent: oklch(0.28 0 0);
   --accent-foreground: oklch(0.985 0 0);
   --destructive: #f87171;
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
+  --border: oklch(1 0 0 / 14%);
+  --input: oklch(1 0 0 / 20%);
   --ring: #fb923c;
-  --sidebar: oklch(0.205 0 0);
+  --sidebar: oklch(0.175 0 0);
+  --surface-header: oklch(0.245 0 0);
   --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: #c2410c;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: oklch(0.269 0 0);
+  --sidebar-primary: #f0712a;
+  --sidebar-primary-foreground: #0a0a0a;
+  --sidebar-accent: oklch(0.28 0 0);
   --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-border: oklch(1 0 0 / 14%);
   --sidebar-ring: #fb923c;
-  --soft: oklch(0.82 0 0);
+  --soft: oklch(0.83 0 0);
   --brand-accent: #fb923c;
-  --brand-accent-tint: #2a180d;
+  --brand-accent-tint: #351d0e;
   --brand-mark: #f0712a;
   --good: #4ade80;
-  --good-tint: #12281a;
+  --good-tint: #132e1d;
   --working: #60a5fa;
-  --working-tint: #16223b;
+  --working-tint: #172744;
   --needs: #fbbf24;
-  --needs-tint: #2e2110;
-  --needs-card: #2a1f0e;
-  --needs-edge: #4d3c18;
+  --needs-tint: #332410;
+  --needs-card: #2c200e;
+  --needs-edge: #6b5220;
   --wrong: #f87171;
-  --wrong-tint: #2f1717;
-  --wrong-edge: #4d2424;
+  --wrong-tint: #381919;
+  --wrong-edge: #6e2d2d;
   --idle: #a3a3a3;
   --idle-tint: #262626;
   --idle-dot: #a3a3a3;
   --idle-mark: #737373;
-  --idle-bar: #525252;
-  --grid: #262626;
-  --diff-add-bg: #112819;
+  --idle-bar: #6e6e6e;
+  --grid: #2e2e2e;
+  --diff-add-bg: #132e1d;
   --diff-add-ink: #4ade80;
-  --diff-del-bg: #2e1515;
+  --diff-del-bg: #381919;
   --diff-del-ink: #f87171;
   --toast: oklch(0.985 0 0);
   --toast-foreground: oklch(0.145 0 0);

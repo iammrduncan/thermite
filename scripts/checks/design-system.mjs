@@ -4,6 +4,8 @@
 // 1. packages/design-system/src/ imports nothing from other Thermite packages or outside itself.
 // 2. Every var(--*) mapped in base.css @theme inline has both light and dark definitions in
 //    base.css, and each preset defines matching light + dark pairs for its overridden custom vars.
+// 3. Every light/dark token in thermite.css exists with the same value in
+//    :where(:root.light) and :where(:root.dark) of packages/ui/src/portal/theme.css.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
@@ -47,6 +49,24 @@ function customProps(block) {
   return new Set([...block.matchAll(/(?:^|[;{\s])(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1] ?? ""));
 }
 
+/**
+ * Extracts `--token: value` declarations from one or more CSS block bodies.
+ * @param {string[]} blocks
+ * @returns {Map<string, string>}
+ */
+function customPropValues(blocks) {
+  /** @type {Map<string, string>} */
+  const map = new Map();
+  for (const block of blocks) {
+    for (const match of block.matchAll(/(?:^|[;{\s])(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+      const name = match[1];
+      const value = match[2]?.trim().replace(/\s+/g, " ");
+      if (name && value !== undefined) map.set(name, value);
+    }
+  }
+  return map;
+}
+
 /** @param {string} css */
 function splitLightDarkRoots(css) {
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -60,7 +80,12 @@ function splitLightDarkRoots(css) {
   const darkRoots = darkBlocks.flatMap((block) => extractBlocks(block, /:root\s*\{/g));
   const light = new Set(lightRoots.flatMap((b) => [...customProps(b)]));
   const dark = new Set(darkRoots.flatMap((b) => [...customProps(b)]));
-  return { light, dark };
+  return {
+    light,
+    dark,
+    lightValues: customPropValues(lightRoots),
+    darkValues: customPropValues(darkRoots),
+  };
 }
 
 // 1. Boundary check: packages/design-system/src/ imports nothing outside packages/design-system.
@@ -130,8 +155,55 @@ for (const preset of ["thermite.css", "fxbot.css"]) {
   }
 }
 
+// 4. Portal theme parity: every token in thermite.css (light & dark) exists with matching value
+//    in :where(:root.light) and :where(:root.dark) of packages/ui/src/portal/theme.css.
+const thermitePath = join(DS_SRC, "theme/presets/thermite.css");
+const portalThemePath = resolve("packages/ui/src/portal/theme.css");
+if (existsSync(thermitePath)) {
+  if (!existsSync(portalThemePath)) {
+    errors.push("packages/ui/src/portal/theme.css is missing");
+  } else {
+    const thermite = splitLightDarkRoots(readFileSync(thermitePath, "utf8"));
+    const portalCss = readFileSync(portalThemePath, "utf8");
+    const portalLightBlocks = extractBlocks(portalCss, /:where\(\s*:root\.light\s*\)\s*\{/g);
+    const portalDarkBlocks = extractBlocks(portalCss, /:where\(\s*:root\.dark\s*\)\s*\{/g);
+    if (portalLightBlocks.length === 0) {
+      errors.push("packages/ui/src/portal/theme.css: missing :where(:root.light) block");
+    }
+    if (portalDarkBlocks.length === 0) {
+      errors.push("packages/ui/src/portal/theme.css: missing :where(:root.dark) block");
+    }
+    const portalLight = customPropValues(portalLightBlocks);
+    const portalDark = customPropValues(portalDarkBlocks);
+    for (const [token, expected] of [...thermite.lightValues.entries()].sort()) {
+      const actual = portalLight.get(token);
+      if (actual === undefined) {
+        errors.push(
+          `packages/ui/src/portal/theme.css: ${token} from thermite.css (light) is missing in :where(:root.light)`,
+        );
+      } else if (actual !== expected) {
+        errors.push(
+          `packages/ui/src/portal/theme.css: ${token} (light) drifted ("${actual}" !== "${expected}")`,
+        );
+      }
+    }
+    for (const [token, expected] of [...thermite.darkValues.entries()].sort()) {
+      const actual = portalDark.get(token);
+      if (actual === undefined) {
+        errors.push(
+          `packages/ui/src/portal/theme.css: ${token} from thermite.css (dark) is missing in :where(:root.dark)`,
+        );
+      } else if (actual !== expected) {
+        errors.push(
+          `packages/ui/src/portal/theme.css: ${token} (dark) drifted ("${actual}" !== "${expected}")`,
+        );
+      }
+    }
+  }
+}
+
 if (errors.length > 0) {
   for (const err of errors) console.error(`check-design: ${err}`);
   process.exit(1);
 }
-console.log("check-design: ok (boundaries + light/dark token parity)");
+console.log("check-design: ok (boundaries + light/dark token parity + portal theme sync)");
