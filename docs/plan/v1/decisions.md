@@ -126,7 +126,7 @@ All 27 open questions across the 6 spikes were deduplicated into **16 decisions*
 
 ## 4. Post-Goal-0 Owner Decisions: P2P Runners (2026-12-01)
 
-Owner Gate 5 `/grill-me` sign-off on `2026-12-01` locked all 8 architectural, UX, and sequencing calls for **P2P Runners** under Goal 11 (`REQ-047`–`REQ-050`, captured in [`goal-0/p2p-runners-research.md`](goal-0/p2p-runners-research.md), [`phases/p2p-runners.md`](phases/p2p-runners.md), and [`mockups/p2p-runners.html`](mockups/p2p-runners.html)):
+Owner Gate 5 `/grill-me` sign-off on `2026-12-01` locked all 8 architectural, UX, and sequencing calls for **P2P Runners** under Goal 11 (`REQ-047`–`REQ-050`, captured in [`goal-0/p2p-runners-research.md`](goal-0/p2p-runners-research.md), [`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md), and [`mockups/p2p-runners.html`](mockups/p2p-runners.html)):
 
 - **Zero user data through Thermite's servers (hard boundary):** The signaling relay exchanges only ephemeral `<= 4 KiB` ICE/SDP handshake offers (`60s` in-memory TTL, zero disk persistence) and drops out of the path as soon as direct P2P ICE connects. **Zero TURN or media/data relay** is ever hosted on Thermite infrastructure. On strict symmetric NATs where direct UDP hole-punching fails, runners fail loudly and fall back strictly to user-controlled paths (Direct Network / WSS, Tailscale / WireGuard, or an optional user-owned `TURN_URL`).
 - **Two distinct transport orderings (never conflated):**
@@ -135,26 +135,26 @@ Owner Gate 5 `/grill-me` sign-off on `2026-12-01` locked all 8 architectural, UX
 
 ### Gate 5 Owner Calls — All 8 Locked (2026-12-01)
 
-1. **`[Decided]` Two separate plugins sharing only the external stateless signaling protocol** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §0 & §5)
+1. **`[Decided]` Two separate plugins sharing only the external stateless signaling protocol** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §0 & §5)
    - *Decision:* **`plugins/p2p-webrtc` (`plugin_p2p_webrtc`) is runner-only** (zero browser passkeys, `VitePWA`, or browser HTTP proxy inside it), and **`plugins/web-pairing` (`plugin_web_pairing`) stays a separate plugin** for Goal 11 browser remote access (`web.usethermite.com`) + `VitePWA` (`REQ-041`). Both share **only** the external stateless signaling protocol. Keep the tiny additive `viaWebPairing?: boolean` Door seam (`DoorAuth` / `DoorContext` on REST + `POST /mcp`) so when `plugins/web-pairing` is installed, remote paired browsers receive `403 FORBIDDEN` on `p2p.*` admin actions (`p2p.create_pair_token`, `p2p.revoke_peer`, `p2p.configure_network`).
 
-2. **`[Decided]` Default-on hosted stateless signaling on the `fxbot` free Cloudflare Worker relay pattern** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §5)
+2. **`[Decided]` Default-on hosted stateless signaling on the `fxbot` free Cloudflare Worker relay pattern** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §5)
    - *Decision:* **Default `wss://signal.usethermite.com` enabled out of the box**, implemented on the **same free Cloudflare Worker / Durable Object stateless web signal relay pattern used in `fxbot`** (`<= 4 KiB` max frame cap, `60s` RAM TTL, zero disk persistence, zero TURN, zero user data relayed), paired with a 1-click self-hosted signaling URL override in **Setup › P2P Runners** (`p2p.configure_network`) and an open-source self-hostable reference relay.
 
-3. **`[Decided]` Node 22 WebRTC library — 1-day pre-build benchmark gate first** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §1 & §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §3)
+3. **`[Decided]` Node 22 WebRTC library — 1-day pre-build benchmark gate first** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §1 & §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §3)
    - *Decision:* **Run the 1-day pre-build benchmark gate first; default to pure-TS MIT `werift`** if it clears `>= 10 MiB/s` LAN Git fetch, `< 100 ms` heartbeat jitter, and `< 64 MiB` RSS/peer; otherwise **swap cleanly to `node-datachannel` (MPL-2.0)** behind `PeerConnectionAdapter`.
 
-4. **`[Decided]` Git fetch over WebRTC — local `127.0.0.1` loopback HTTP bridge** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §1 & §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §2.3)
+4. **`[Decided]` Git fetch over WebRTC — local `127.0.0.1` loopback HTTP bridge** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §1 & §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §2.3)
    - *Decision:* **Local `127.0.0.1` loopback HTTP bridge on the runner over a `git-http` DataChannel** — reuses 100% of Control's `packages/control/src/git-http.ts`, `thm_git_*` job tokens, and `packages/runner/src/git-fetch.ts` with a `~5 LOC` `forceControlGitProxy` override in `packages/runner/src/worker.ts`.
 
-5. **`[Decided]` Symmetric-NAT fallback policy — fail loudly + optional user-owned `TURN_URL`** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §5.2)
+5. **`[Decided]` Symmetric-NAT fallback policy — fail loudly + optional user-owned `TURN_URL`** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §5.2)
    - *Decision:* **Fail loudly by default** with a plain-English zero-data-relay diagnostic + copyable private fallback commands (`--via tailscale`, `--via wireguard`, Direct WSS) **AND** support an optional, strictly **user-owned** `TURN_URL` configured in **Setup › P2P Runners** (disabled by default; **never** Thermite-hosted TURN).
 
-6. **`[Decided]` Phase B WireGuard non-root behavior — print scoped `/32` config & fail cleanly** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §6.2)
+6. **`[Decided]` Phase B WireGuard non-root behavior — print scoped `/32` config & fail cleanly** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §5, [`p2p-runners-research.md`](goal-0/p2p-runners-research.md) §6.2)
    - *Decision:* **Write the `0600` scoped `/32` peer config, print exact `sudo wg-quick up thermite0` steps, and fail cleanly on non-root hosts** (recommending Tailscale userspace mode or Phase A WebRTC P2P instead — zero bundled native VPN binaries).
 
-7. **`[Decided]` `Add machine` UX — Setup hostnames + `Fresh machine (curl | bash)` default / `CLI installed` toggle** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §3 & §5)
+7. **`[Decided]` `Add machine` UX — Setup hostnames + `Fresh machine (curl | bash)` default / `CLI installed` toggle** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §3 & §5)
    - *Decision:* **Setup-configured Control hostnames** (`LAN IP`, `Public / Reverse Proxy`, `Tailscale / WireGuard`, `Localhost` + auto-detect via `p2p.status` / `p2p.configure_network`) live in **Setup › P2P Runners**. **Compute › Add machine (Easy default)** auto-fills those configured addresses into `thm_pair_v1_...` and presents a compact 2-way toggle: **`Fresh machine (curl | bash)` [default]** (`curl -fsSL https://usethermite.com/join.sh | bash -s -- --pair thm_pair_v1_...`, backed by `join.sh` `--pair <tok>` / `THERMITE_PAIR_TOKEN`, `~15 LOC`) vs. **`CLI installed`** (`thermite join --pair thm_pair_v1_...`), plus a read-only summary of auto-filled Setup endpoints (`Edit hostnames →` link) and one quiet live status line (`Waiting for machine to connect…`) — zero in-modal simulator.
 
-8. **`[Decided]` Build sequencing & Gate 5 sign-off (`2026-12-01`)** ([`phases/p2p-runners.md`](phases/p2p-runners.md) §5)
+8. **`[Decided]` Build sequencing & Gate 5 sign-off (`2026-12-01`)** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §5)
    - *Decision:* **Gate 5 Approved (`2026-12-01`) for Phase A + Phase B** — build and verify **Phase A** (`plugins/p2p-webrtc` + Cloudflare Worker stateless signal relay + `join.sh --pair`) first, then **Phase B** (`plugins/net-wireguard`) back-to-back.

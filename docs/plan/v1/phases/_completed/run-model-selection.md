@@ -2,8 +2,8 @@
 
 **Track:** `Feature / Plugin`  
 **Status:** `Built (2026-12-02 — M1/M2 verified; awaiting owner human checks)`  
-**Intake (Gate 1):** Owner ask (`2026-12-02`), Gate 5 sign-off (`2026-12-02`) · Requirements `REQ-051`–`REQ-054` ([`requirements.md`](../requirements.md)) · Wave / Goal `v1.0 / Post-MVP Core`  
-**UX Mockup (Gate 4):** [`mockups/model-selection.html`](../mockups/model-selection.html) · **LOC bound:** `<= 1,350` prod LOC (`~1,050–1,350` target: `core <= 220`, `harness-libfx <= 40`, `control <= 600`, `cli <= 60`, `design-system <= 50`, `ui <= 450`) + `<= 700` test LOC
+**Intake (Gate 1):** Owner ask (`2026-12-02`), Gate 5 sign-off (`2026-12-02`) · Requirements `REQ-051`–`REQ-054` ([`requirements.md`](../../requirements.md)) · Wave / Goal `v1.0 / Post-MVP Core`  
+**UX Mockup (Gate 4):** [`mockups/model-selection.html`](../../mockups/model-selection.html) · **LOC bound:** `<= 1,350` prod LOC (`~1,050–1,350` target: `core <= 220`, `harness-libfx <= 40`, `control <= 600`, `cli <= 60`, `design-system <= 50`, `ui <= 450`) + `<= 700` test LOC
 
 - **Per-run model selection at launch & live mid-run switching:** Pick any connected provider, live-discovered or custom model ID, reasoning effort (`Auto | Low | Medium | High | XHigh`), and optional per-role/per-lane overrides when starting a run or live mid-run via the Run Workspace topbar, CLI, REST, or MCP — applying cleanly on the next attempt by default (or cancelling only the in-flight worker turn via opt-in `apply_now`) without restarting the run or interrupting the Judge.
 - **Immutable provenance & actionable error recovery:** Every `attempt.submitted` event and `ModelCallTelemetry` record stamps `{ providerId, providerKind, providerName, modelId, effort, harness }` durably in JSONB for Attempts, Attempt Diff, Results, and Explorer; model rejections (`model_not_found`, 400/404) pause safely with a 1-click **Change model → Save & resume** recovery path instead of burning retries, while internal `run_worker` / `run_advisor` agents stay structurally walled from Door and Judge.
@@ -16,7 +16,7 @@
 
 ## 0. Core or plugin (Gate 3)
 
-**Placement:** `Core` — satisfies [`README.md`](../README.md) §1 and [`decisions.md`](../decisions.md) §1 Rules 1 and 2:
+**Placement:** `Core` — satisfies [`README.md`](../../README.md) §1 and [`decisions.md`](../../decisions.md) §1 Rules 1 and 2:
 1. **Every run needs it:** every Thermite campaign run requires resolved `{ provider, model, effort }` selection on launch, clean per-attempt dynamic switching and error recovery mid-run, and immutable model provenance in `EVENTS`.
 2. **Plugins plug into it:** every `HarnessPlugin` (`harness-libfx` in Core plus post-MVP `harness-claude`, `harness-agy`, `harness-codex`, `harness-pi`) consumes `HarnessSessionSpec.{provider, model}`, and downstream plugins (`distill-jsonl`, `sql-explorer`, `live-publish`) read `AttemptModelProvenance` on `attempt.submitted` and `ModelCallTelemetry`.
 
@@ -27,7 +27,7 @@
 
 ## 1. Research & prior art (Gate 2)
 
-Companion deep-dive research directive: [`goal-0/run-model-selection-research.md`](../goal-0/run-model-selection-research.md).
+Companion deep-dive research directive: [`goal-0/run-model-selection-research.md`](../../goal-0/run-model-selection-research.md).
 
 - **Thermite today (verified `v1` code seams):**
   - **Static startup freeze (`packages/control/src/runtime.ts:1101-1150,1405-1557`):** Picks the first enabled provider once (`listProviders().find((p) => p.enabled)` ordered by `created_at ASC` at `providers/store.ts:80`), ignoring workspace defaults and per-run `providerId`. Resolves `modelId` once from `initialRun.config.plannerModel || provider.config.defaultModel || provider.config.model || probedModel || catModel || "gpt-4o-mini"` (a hardcoded OpenAI fallback that breaks on Anthropic/Ollama/Codex/Grok), ignores `effort`, `thermite.yaml`, `modelIds`, and `contextWindow`, and freezes `modelConfig` statically. The trial `while` loop re-reads `curRun.config.resources` (`:1432,1447`) every iteration, never model config.
@@ -151,7 +151,7 @@ Promotes `providers.list` and adds `providers.models` + `providers.update` to `C
 | Queued mid-run change | **`Next attempt`** | Run Workspace topbar & strip | Staged model, Pending restart |
 | Per-role split | **`Role override`** (`Worker`, `Planner`, `Advisor`) + **`Fallback model`** | Collapsed fold in New Campaign & Run Model popover | Agent routing, Persona map |
 
-4. **Mockup verification & empty / loading / dense / offline / error states ([`mockups/model-selection.html`](../mockups/model-selection.html), Light & Dark at `1440px`, `820px`, `390px`):**
+4. **Mockup verification & empty / loading / dense / offline / error states ([`mockups/model-selection.html`](../../mockups/model-selection.html), Light & Dark at `1440px`, `820px`, `390px`):**
    - **No provider connected:** New Campaign shows flat inline notice `"No model provider connected. Runs need a provider to propose edits."` + `Connect a provider →` (`#/setup`, form draft preserved); Run Workspace shows `[Dot tone="wrong"] No provider` + `"No enabled provider in Setup. Connect one to resume agent turns."` + `Open Setup › Providers →`.
    - **Loading live models:** Static `defaultModels` render immediately so selection is never blocked, with one non-blocking `"Refreshing models from <Provider>…"` row; keyless local servers with no static defaults show `"Loading models…"` while keeping typed custom ID usable immediately.
    - **Dense catalog (100–300+ models, e.g., OpenRouter):** Autofocused search (`"Search 248 models, or type a model id"`), grouped **`Default & recent`** (Setup default + catalog defaults + up to 3 `localStorage` recents) above **`All models (N)`** capped at 60 initial rows (`"Showing 60 of 248 — type to filter"`), single `aboutModel(m)` capability subtitle, and `"Use \"<typed>\""` custom-ID option at bottom.
@@ -199,7 +199,7 @@ Promotes `providers.list` and adds `providers.models` + `providers.update` to `C
 - [x] Integration tests prove launch-time `models` snapshotting, live `next_attempt` switch (in-flight attempt finishes and stamps old provenance; next attempt runs and stamps new provenance), opt-in `apply_now` switch (cancels only in-flight worker turn without incrementing `errStreak` or disrupting an active judge measurement), and `model_not_found` pause → `runs.update_config` + `runs.resume` recovery.
 - [x] Real browser check (Playwright) at `1440px` & `390px` in Light and Dark mode across Run Workspace (single-line topbar at `1440px`, Model popover / mobile sheet, Pending Switch strip + Undo, Attempts switch divider, Diff provenance, Model Error → `Save & resume`), New Campaign (Model section + live YAML + Dry Run + No Provider notice), Setup › Providers (`Default model` + `Refresh` + `Set default`), and Explorer (`Model` facet): `0` console errors, `0` failed requests, `0px` horizontal overflow.
 - [x] `< 2 min` checks pass: `npm run typecheck`, `npm run lint`, `npm test` (`305/305`), `npm run design:build`, `npm run build:ui`, `npm run check:design`, `node scripts/checks/public.mjs --untracked` (`0` hits across all phase files).
-- [x] Docs & attribution updated in the same commit: regenerate REST/MCP/CLI reference (`npm run docs:generate` / `--check`), verify live `/docs` / `/v1/openapi.json` / `/v1/catalog.json` (`portal.test.ts`), update affected v1 user docs (`docs/v1-quickstart.md`, `README.md`; `docs/_site/` stays legacy v0.x until cutover), add `Aider` (Apache-2.0) to `CREDITS.md`, update `docs/plan/v1/site/handoffs.html`, and move `REQ-051`–`REQ-054` to `Accepted` in [`requirements.md`](../requirements.md) *(flips to `Verified` after owner human checks pass)*.
+- [x] Docs & attribution updated in the same commit: regenerate REST/MCP/CLI reference (`npm run docs:generate` / `--check`), verify live `/docs` / `/v1/openapi.json` / `/v1/catalog.json` (`portal.test.ts`), update affected v1 user docs (`docs/v1-quickstart.md`, `README.md`; `docs/_site/` stays legacy v0.x until cutover), add `Aider` (Apache-2.0) to `CREDITS.md`, update `docs/plan/v1/site/handoffs.html`, and move `REQ-051`–`REQ-054` to `Accepted` in [`requirements.md`](../../requirements.md) *(flips to `Verified` after owner human checks pass)*.
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Connect multiple real providers (e.g., ChatGPT Plan OAuth, Anthropic API key, OpenRouter 100+ model catalog, and local/LAN Ollama), test live `/models` refresh, dense search, typed custom model ID, workspace `Set default`, and graceful offline fallback when Ollama is stopped.
@@ -264,4 +264,4 @@ Promotes `providers.list` and adds `providers.models` + `providers.update` to `C
 ### Not tested / follow-ups
 
 - **Owner live-provider & device Human checks (4 items above):** Multi-provider live `/models` & offline fallback (ChatGPT Plan OAuth, Anthropic, OpenRouter 100+ catalog, stopped local/LAN Ollama), live mid-run `next_attempt` & `apply_now` switching with provenance audit, intentional `model_not_found` → **Change model → Save & resume** recovery, and real `390px` mobile Light/Dark sheet ergonomics.
-- Moving this file to `docs/plan/v1/phases/_completed/run-model-selection.md` and flipping `REQ-051`–`REQ-054` in [`requirements.md`](../requirements.md) from `Accepted` to `Verified` wait on the 4 owner human checks above.
+- Moving this file to `docs/plan/v1/phases/_completed/run-model-selection.md` and flipping `REQ-051`–`REQ-054` in [`requirements.md`](../../requirements.md) from `Accepted` to `Verified` wait on the 4 owner human checks above.

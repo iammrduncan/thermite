@@ -1,7 +1,7 @@
 # Thermite v1 — Gate 2 Research Directive: Run Model Selection & Live Mid-Run Model Switching
 
 **Status:** Gate 2 research deliverable (`2026-12-02`) on branch `v1` (`HEAD 492dbc54`, Node `v22.23.4`, `libfx@0.0.18`) — awaiting **Gate 5 owner sign-off** (`Zero production code changes`).  
-**Companion docs:** [Decisions](../decisions.md) · [Process](../process.md) · [Requirements (`REQ-051`–`REQ-054`)](../requirements.md) · [Sans-I/O & API Contract](./sansio-nats-contract.md) · [`libfx` Audit](./libfx-audit.md) · [Phase Doc (`run-model-selection.md`)](../phases/run-model-selection.md) · [Interactive Mockup](../mockups/model-selection.html)
+**Companion docs:** [Decisions](../decisions.md) · [Process](../process.md) · [Requirements (`REQ-051`–`REQ-054`)](../requirements.md) · [Sans-I/O & API Contract](./sansio-nats-contract.md) · [`libfx` Audit](./libfx-audit.md) · [Phase Doc (`run-model-selection.md`)](../phases/_completed/run-model-selection.md) · [Interactive Mockup](../mockups/model-selection.html)
 
 ---
 
@@ -256,7 +256,7 @@ sequenceDiagram
 
 Estimated bound from codebase audit: **~1,050–1,350 production LOC** (`packages/core` ~160–220, `packages/harness-libfx` ~25–40, `packages/control` ~450–600, `packages/cli` ~40–60, `packages/design-system` ~45, `packages/ui` ~350–450) + **~500–700 test LOC**, with **0 new SQL migrations** and **0 new npm dependencies**.
 
-If scope must tighten, cut strictly bottom-up (detailed checklist in [`phases/run-model-selection.md`](../phases/run-model-selection.md)):
+If scope must tighten, cut strictly bottom-up (detailed checklist in [`phases/_completed/run-model-selection.md`](../phases/_completed/run-model-selection.md)):
 1. **Cut-1 (~50 LOC):** Portable `model:`/`models:` stanza in `thermite.yaml` + `campaigns.dry_run` model warnings.
 2. **Cut-2 (~70 LOC):** Progressive-disclosure `roles` & `lanes` UI controls (keep schema fields in `RunModelConfig` from step 1).
 3. **Cut-3 (~80 LOC):** `applyMode: "apply_now"` worker-turn cancellation (keep `next_attempt` default).
@@ -337,7 +337,7 @@ To separate verified evidence from unverified assumptions (`process.md` §3 Gate
 
 ### 6.2 Gate 5 Open Questions (Hard Stop — Zero Production Code Before Owner Sign-Off)
 
-The phase doc ([`phases/run-model-selection.md`](../phases/run-model-selection.md)) carries these open calls into Gate 5 review alongside the interactive mockup ([`mockups/model-selection.html`](../mockups/model-selection.html)):
+The phase doc ([`phases/_completed/run-model-selection.md`](../phases/_completed/run-model-selection.md)) carries these open calls into Gate 5 review alongside the interactive mockup ([`mockups/model-selection.html`](../mockups/model-selection.html)):
 
 | # | Open Question | Recommended Default | Rationale |
 | --- | --- | --- | --- |
