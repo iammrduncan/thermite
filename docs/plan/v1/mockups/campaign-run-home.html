@@ -1,0 +1,3791 @@
+<!doctype html>
+<html lang="en" data-theme="light" class="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z' fill='%23f0712a' stroke='%23111315' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z' fill='%23ffcf94'/%3E%3Cpath d='M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z' fill='%23fff6da'/%3E%3Cellipse cx='20.4' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='43.6' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='25' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='23.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cellipse cx='39' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='37.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cpath d='M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z' fill='%23642d24' stroke='%23111315' stroke-width='1.4' stroke-linejoin='round'/%3E%3Cpath d='M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z' fill='%23df482e'/%3E%3C/svg%3E" />
+<title>Thermite v1 — Campaign-Customizable Run Home (Gate 4 Interactive Mockup)</title>
+<style>
+/* ==========================================================================
+   @iammrduncan/magnesium — Thermite Preset Tokens (thermite.css) + Dracula Plugin Check
+   100% offline self-contained · Zero CDNs · Tight 4px / 6px / 8px geometry · Flat 1px hairlines
+   ========================================================================== */
+:root {
+  --sans-font: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --mono-font: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-xl: 8px;
+
+  /* Review chrome backdrop (outside simulated app frame) */
+  --stage-bg: oklch(0.935 0 0);
+  --chrome-bg: oklch(0.145 0 0);
+  --chrome-surface: oklch(0.205 0 0);
+  --chrome-border: oklch(1 0 0 / 14%);
+  --chrome-text: oklch(0.985 0 0);
+  --chrome-quiet: oklch(0.73 0 0);
+  --chrome-flame: #fb923c;
+
+  /* Magnesium Light (packages/design-system/src/theme/presets/thermite.css) */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --popover: oklch(1 0 0);
+  --sidebar: oklch(0.972 0 0);
+  --surface-header: oklch(0.96 0 0);
+  --muted: oklch(0.948 0 0);
+  --soft: oklch(0.36 0 0);
+  --quiet: oklch(0.5 0 0);
+  --border: oklch(0.885 0 0);
+  --input: oklch(0.835 0 0);
+  --ring: #b83c0a;
+
+  --primary: #b83c0a;
+  --primary-hover: #9f3207;
+  --primary-foreground: #ffffff;
+  --brand-accent: #b83c0a;
+  --brand-accent-tint: #fff1e2;
+  --brand-mark: #f0712a;
+
+  --good: #147538;
+  --good-tint: #e8f7ee;
+  --working: #1d4ed8;
+  --working-tint: #e8effe;
+  --needs: #a64b08;
+  --needs-tint: #fdf1dc;
+  --needs-card: #fff8eb;
+  --needs-edge: #e5c37e;
+  --wrong: #b91c1c;
+  --wrong-tint: #fdecec;
+  --wrong-edge: #ebb2b2;
+  --idle: #525252;
+  --idle-tint: #f5f5f5;
+  --idle-dot: #525252;
+  --idle-mark: #737373;
+  --idle-bar: #a3a3a3;
+  --grid: #e5e5e5;
+
+  --diff-add-bg: #e8f7ee;
+  --diff-add-ink: #147538;
+  --diff-del-bg: #fdecec;
+  --diff-del-ink: #b91c1c;
+
+  --toast: oklch(0.145 0 0);
+  --toast-foreground: oklch(0.985 0 0);
+  --scrim: rgb(0 0 0 / 0.36);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.08);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.14);
+}
+
+html[data-theme="dark"] {
+  --stage-bg: oklch(0.09 0 0);
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --popover: oklch(0.205 0 0);
+  --sidebar: oklch(0.175 0 0);
+  --surface-header: oklch(0.245 0 0);
+  --muted: oklch(0.28 0 0);
+  --soft: oklch(0.83 0 0);
+  --quiet: oklch(0.73 0 0);
+  --border: oklch(1 0 0 / 14%);
+  --input: oklch(1 0 0 / 20%);
+  --ring: #fb923c;
+
+  --primary: #f0712a;
+  --primary-hover: #ff823d;
+  --primary-foreground: #0a0a0a;
+  --brand-accent: #fb923c;
+  --brand-accent-tint: #351d0e;
+  --brand-mark: #f0712a;
+
+  --good: #4ade80;
+  --good-tint: #132e1d;
+  --working: #60a5fa;
+  --working-tint: #172744;
+  --needs: #fbbf24;
+  --needs-tint: #332410;
+  --needs-card: #2c200e;
+  --needs-edge: #6b5220;
+  --wrong: #f87171;
+  --wrong-tint: #381919;
+  --wrong-edge: #6e2d2d;
+  --idle: #a3a3a3;
+  --idle-tint: #262626;
+  --idle-dot: #a3a3a3;
+  --idle-mark: #737373;
+  --idle-bar: #6e6e6e;
+  --grid: #2e2e2e;
+
+  --diff-add-bg: #132e1d;
+  --diff-add-ink: #4ade80;
+  --diff-del-bg: #381919;
+  --diff-del-ink: #f87171;
+
+  --toast: oklch(0.985 0 0);
+  --toast-foreground: oklch(0.145 0 0);
+  --scrim: rgb(0 0 0 / 0.56);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.32);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.44);
+}
+
+/* Dracula Theme Plugin Token Parity Check (plugins/theme-dracula/theme.css) */
+html[data-theme="dracula"] {
+  --stage-bg: #191a21;
+  --background: #282a36;
+  --foreground: #f8f8f2;
+  --card: #2f3241;
+  --popover: #2f3241;
+  --sidebar: #21222c;
+  --surface-header: #373a4c;
+  --muted: #44475a;
+  --soft: #d6d8e8;
+  --quiet: #9aa7d8;
+  --border: #44475a;
+  --input: #52566e;
+  --ring: #bd93f9;
+
+  --primary: #bd93f9;
+  --primary-hover: #caa8fb;
+  --primary-foreground: #282a36;
+  --brand-accent: #ff79c6;
+  --brand-accent-tint: #3d243b;
+  --brand-mark: #bd93f9;
+
+  --good: #50fa7b;
+  --good-tint: #1e3a2b;
+  --working: #8be9fd;
+  --working-tint: #1d3544;
+  --needs: #ffb86c;
+  --needs-tint: #3d3022;
+  --needs-card: #362a1f;
+  --needs-edge: #7c5c33;
+  --wrong: #ff5555;
+  --wrong-tint: #402229;
+  --wrong-edge: #7d3842;
+  --idle: #9aa7d8;
+  --idle-tint: #343746;
+  --idle-dot: #9aa7d8;
+  --idle-mark: #7d88b8;
+  --idle-bar: #6272a4;
+  --grid: #3c3f52;
+
+  --diff-add-bg: #1e3a2b;
+  --diff-add-ink: #50fa7b;
+  --diff-del-bg: #402229;
+  --diff-del-ink: #ff5555;
+
+  --toast: #f8f8f2;
+  --toast-foreground: #282a36;
+  --scrim: rgb(0 0 0 / 0.56);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.36);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.48);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html[data-theme-switching],
+html[data-theme-switching] * {
+  transition: none !important;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--sans-font);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--foreground);
+  background: var(--stage-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: inherit; text-decoration: none; }
+.mono { font-family: var(--mono-font); }
+.tabular { font-variant-numeric: tabular-nums; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+
+.text-good { color: var(--good); }
+.text-working { color: var(--working); }
+.text-needs { color: var(--needs); }
+.text-wrong { color: var(--wrong); }
+.text-idle { color: var(--idle); }
+.text-quiet { color: var(--quiet); }
+.text-soft { color: var(--soft); }
+.text-accent { color: var(--brand-accent); }
+
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+
+.icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.icon-sm { width: 13.5px; height: 13.5px; }
+.icon-xs { width: 12px; height: 12px; }
+
+/* ==========================================================================
+   Review Chrome Bar (40px sticky top controls — outside simulated app frame)
+   ========================================================================== */
+.review-bar {
+  flex: 0 0 auto;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--chrome-border);
+  color: var(--chrome-text);
+  overflow-x: auto;
+  scrollbar-width: none;
+  z-index: 90;
+}
+.review-bar::-webkit-scrollbar { display: none; }
+.review-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: -0.01em;
+}
+.review-brand .tag {
+  font-family: var(--mono-font);
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--chrome-quiet);
+}
+.review-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--chrome-border);
+  flex-shrink: 0;
+}
+.review-group {
+  display: inline-flex;
+  align-items: center;
+  background: var(--chrome-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: var(--r-sm);
+  padding: 2px;
+  gap: 1px;
+  flex-shrink: 0;
+}
+.review-group button {
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--chrome-quiet);
+  font-size: 11px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 100ms, color 100ms;
+}
+.review-group button:hover { color: var(--chrome-text); }
+.review-group button[aria-pressed="true"] {
+  background: oklch(0.32 0 0);
+  color: var(--chrome-text);
+  font-weight: 600;
+}
+.review-group.modes button[aria-pressed="true"] {
+  box-shadow: inset 0 -2px 0 var(--chrome-flame);
+}
+.review-spacer { flex: 1 1 auto; min-width: 4px; }
+
+/* ==========================================================================
+   Stage & Device Frame (1440px Desktop full-bleed · 390px Mobile centered frame)
+   ========================================================================== */
+.stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  overflow: hidden;
+  padding: 0;
+  background: var(--stage-bg);
+}
+.stage.is-mobile-frame {
+  padding: 14px 12px;
+  align-items: center;
+}
+.device-frame {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  position: relative;
+  background: var(--background);
+}
+.stage.is-mobile-frame .device-frame {
+  width: 390px;
+  max-width: 100%;
+  height: min(844px, 100%);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  box-shadow: var(--elev-dialog);
+}
+
+/* ==========================================================================
+   Magnesium Sidebar (228px desktop · slide-over drawer in mobile frame)
+   ========================================================================== */
+.app-sidebar {
+  width: 228px;
+  flex: 0 0 228px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  z-index: 40;
+}
+.sidebar-head {
+  height: 52px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14.5px;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-foot {
+  flex: 0 0 auto;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-line:hover { background: var(--muted); color: var(--foreground); }
+.nav-line.active { background: var(--muted); color: var(--foreground); font-weight: 600; }
+.nav-line.active .icon { color: var(--brand-accent); }
+.nav-line .icon { color: var(--quiet); }
+.nav-count {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--quiet);
+}
+.nav-count.needs { color: var(--needs); }
+.nav-sep { height: 1px; background: var(--border); margin: 6px 4px; }
+.nav-list {
+  list-style: none;
+  margin: 2px 0 6px 12px;
+  padding: 0 0 0 8px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 29px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-item:hover { background: var(--muted); color: var(--foreground); }
+.nav-item.active {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--brand-accent);
+}
+.nav-word {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+.nav-account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  font-size: 12.5px;
+  color: var(--soft);
+}
+.avatar-sq {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-sm);
+  background: var(--foreground);
+  color: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.sidebar-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 35;
+}
+
+/* ==========================================================================
+   Workbench Shell (WorkbenchBar + WorkbenchSubbar + Telemetry + BesideHost)
+   ========================================================================== */
+.workbench {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  background: var(--background);
+}
+
+.wb-bar {
+  flex: 0 0 auto;
+  min-height: 52px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.wb-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+  overflow: hidden;
+}
+.wb-crumb {
+  font-size: 13px;
+  color: var(--quiet);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+  min-width: 0;
+}
+.wb-mode-tag {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--sidebar);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* Shared Magnesium Buttons & Controls (6px radius, flat 1px hairline) */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 100ms, border-color 100ms, color 100ms;
+}
+.btn:hover:not(:disabled) { background: var(--muted); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-main {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+}
+.btn-main:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.btn-red {
+  border-color: var(--wrong-edge);
+  color: var(--wrong);
+  background: var(--background);
+}
+.btn-red:hover:not(:disabled) { background: var(--wrong-tint); }
+.btn-xs { height: 26px; padding: 0 8px; font-size: 11.5px; }
+.btn-icon { width: 28px; height: 28px; padding: 0; }
+.btn-ghost { border-color: transparent; background: transparent; color: var(--quiet); }
+.btn-ghost:hover:not(:disabled) { background: var(--muted); color: var(--foreground); }
+.btn-active { background: var(--muted); border-color: var(--border); color: var(--foreground); }
+
+/* Status readout (Magnesium M.Status: 6px circular dot + semantic text, transparent bg) */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.dot-good { background: var(--good); }
+.dot-working { background: var(--working); }
+.dot-needs { background: var(--needs); }
+.dot-wrong { background: var(--wrong); }
+.dot-idle { background: var(--idle-dot); }
+.status-good { color: var(--good); }
+.status-working { color: var(--working); }
+.status-needs { color: var(--needs); }
+.status-wrong { color: var(--wrong); }
+.status-idle { color: var(--idle); }
+
+/* Live Switch */
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--input);
+  border-radius: var(--r-md);
+  background: var(--background);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.switch-track {
+  width: 26px;
+  height: 15px;
+  border-radius: 999px;
+  background: var(--input);
+  position: relative;
+  transition: background-color 120ms;
+}
+.switch-track.on { background: var(--primary); }
+.switch-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--background);
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  transition: transform 120ms;
+}
+.switch-track.on .switch-thumb { transform: translateX(11px); }
+
+/* WorkbenchSubbar (42px flush underline tabs) */
+.wb-subbar {
+  flex: 0 0 auto;
+  min-height: 42px;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.tab-list {
+  display: flex;
+  align-items: stretch;
+  gap: 18px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tab-list::-webkit-scrollbar { display: none; }
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 41px;
+  margin-bottom: -1px;
+  padding: 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tab-btn:hover { color: var(--foreground); }
+.tab-btn[aria-selected="true"] {
+  border-bottom-color: var(--brand-accent);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.tab-count {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+  font-weight: 400;
+}
+.wb-subbar-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   Direction A: 4-Cell Mode-Adapted KpiStrip (Flat 0px hairline grid)
+   ========================================================================== */
+.kpi-strip {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 18px;
+}
+.kpi-cell + .kpi-cell { border-left: 1px solid var(--border); }
+.kpi-lbl {
+  font-size: 11.5px;
+  color: var(--quiet);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.kpi-lbl .owner-dot {
+  font-family: var(--mono-font);
+  font-size: 10px;
+  color: var(--quiet);
+  opacity: 0.78;
+}
+.kpi-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.kpi-val {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.kpi-delta {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.kpi-sub {
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+
+/* ==========================================================================
+   Direction B: Slim 36px Core Operational Rail (Zero duplicated stat tiles)
+   ========================================================================== */
+.ops-rail {
+  flex: 0 0 auto;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 6px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 12px;
+  color: var(--soft);
+}
+.ops-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.ops-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+.ops-plugin {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   BesideHost Split Workspace (Scrollable Main Canvas + Resizable BesidePanel)
+   ========================================================================== */
+.beside-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+.canvas-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px 20px;
+}
+.canvas-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 1120px;
+}
+
+/* Alert Banner (M.Wrong — INSIDE scrollable canvas, NEVER clipped above Inspector) */
+.alert-wrong {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 11px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--wrong-edge);
+  border-left: 3px solid var(--wrong);
+  background: var(--wrong-tint);
+  color: var(--wrong);
+}
+.alert-wrong-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 260px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.alert-wrong-msg .icon { margin-top: 2px; }
+.alert-wrong-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.alert-needs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--needs-edge);
+  border-left: 3px solid var(--needs);
+  background: var(--needs-card);
+  color: var(--foreground);
+  font-size: 12.5px;
+}
+
+/* ==========================================================================
+   Flat Hairline Panels (Single outer rounded-md border bg-card; zero nested cards)
+   ========================================================================== */
+.panel {
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--card);
+  overflow: hidden;
+}
+.panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+}
+.panel-head-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+.panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.panel-kicker {
+  font-size: 12px;
+  color: var(--quiet);
+  font-weight: 400;
+}
+.hero-headline-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 10px;
+  margin-top: 2px;
+}
+.hero-headline {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--foreground);
+  line-height: 1.25;
+}
+.hero-delta {
+  font-size: 13px;
+  font-weight: 600;
+}
+.hero-sub {
+  margin-top: 3px;
+  font-size: 12.5px;
+  color: var(--soft);
+  max-width: 72ch;
+}
+.hero-aside {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.panel-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 12px;
+  color: var(--soft);
+}
+.panel-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.filter-tabs {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.filter-tab {
+  height: 32px;
+  margin-bottom: -1px;
+  padding: 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.filter-tab:hover { color: var(--foreground); }
+.filter-tab[aria-pressed="true"] {
+  border-bottom-color: var(--brand-accent);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+/* Segmented Goal Progress Bar & Continuous UtilBar */
+.seg-progress {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 4px;
+}
+.seg-piece {
+  width: 22px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--idle-bar);
+}
+.seg-piece.good { background: var(--good); }
+.seg-piece.working { background: var(--working); }
+.seg-piece.needs { background: var(--needs); }
+.seg-piece.wrong { background: var(--wrong); }
+.seg-piece.idle { background: var(--idle-bar); opacity: 0.45; }
+
+.util-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.util-track {
+  display: block;
+  width: 64px;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--muted);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.util-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--working);
+}
+.util-fill.good { background: var(--good); }
+.util-fill.working { background: var(--working); }
+.util-fill.needs { background: var(--needs); }
+.util-fill.wrong { background: var(--wrong); }
+.util-fill.idle { background: var(--idle-bar); }
+
+/* 4-Segment Discrete Certainty Meter (CERTAINTY_RANK: low/medium/high/verified) */
+.cert-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.cert-bars {
+  display: inline-flex;
+  gap: 2px;
+}
+.cert-seg {
+  width: 7px;
+  height: 7px;
+  border-radius: 1.5px;
+  background: var(--muted);
+}
+.cert-seg.on-good { background: var(--good); }
+.cert-seg.on-working { background: var(--working); }
+.cert-seg.on-needs { background: var(--needs); }
+.cert-seg.on-wrong { background: var(--wrong); }
+
+/* ==========================================================================
+   Structured Hairline Data Rows (Goals · Research · Attempts · Sources)
+   ========================================================================== */
+.grid-head {
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--quiet);
+}
+.grid-row {
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 14px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: var(--background);
+  text-align: left;
+  cursor: pointer;
+}
+.grid-row:first-child { border-top: 0; }
+.grid-row:hover { background: color-mix(in oklch, var(--muted) 60%, transparent); }
+.grid-row.selected {
+  background: color-mix(in oklch, var(--muted) 68%, transparent);
+  box-shadow: inset 2px 0 0 var(--brand-accent);
+}
+.grid-row > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.align-r { text-align: right; justify-self: end; }
+
+/* Mode-specific column templates */
+.cols-goals { grid-template-columns: 96px minmax(0, 1.3fr) 166px 156px 38px; }
+.cols-hyp { grid-template-columns: 104px minmax(0, 1.45fr) 114px 128px; }
+.cols-sources { grid-template-columns: minmax(0, 1.55fr) 98px 92px 112px; }
+.cols-attempts { grid-template-columns: 40px minmax(0, 1fr) 96px 94px 66px; }
+.cols-candidates { grid-template-columns: 40px minmax(0, 1fr) 96px 120px 66px; }
+.cols-proglist { grid-template-columns: 98px minmax(0, 1.2fr) 86px 176px; }
+
+.cell-main { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.cell-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.cell-sub {
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+.cell-val {
+  font-family: var(--mono-font);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.cell-val .target { font-weight: 400; color: var(--quiet); }
+.cell-val-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  font-family: var(--mono-font);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--foreground);
+  min-width: 0;
+}
+.cell-val-stack .target {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+.attempt-chip {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--brand-accent);
+  font-weight: 600;
+}
+
+/* Guards & Secondary Metrics Inline Strip (Hill Climb) */
+.guards-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 12px;
+}
+.guard-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+}
+
+/* Fact Grid (Declarative Tier 1 Block & Results) */
+.fact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  background: var(--background);
+}
+.fact-cell {
+  padding: 10px 16px;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.fact-lbl { font-size: 11.5px; color: var(--quiet); }
+.fact-val { font-size: 14px; font-weight: 600; color: var(--foreground); }
+
+/* ShareBar (Core Fallback Verdict Distribution) */
+.sharebar {
+  display: flex;
+  height: 8px;
+  width: 100%;
+  gap: 2px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--muted);
+}
+.sharebar-seg { height: 100%; border-radius: 1.5px; }
+
+/* Custom Plugin Tier Preview Switcher (clearly marked as mockup control) */
+.plugin-tier-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px dashed var(--input);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.seg-light {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--background);
+}
+.seg-light button {
+  min-height: 24px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--quiet);
+  font-size: 11.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.seg-light button:hover { color: var(--foreground); }
+.seg-light button[aria-pressed="true"] {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+/* SVG Chart Container */
+.chart-body { padding: 12px 16px 14px; background: var(--card); }
+.chart-empty {
+  margin: 12px 16px 14px;
+  height: 116px;
+  border: 1px dashed var(--input);
+  border-radius: var(--r-sm);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  text-align: center;
+  padding: 12px;
+  font-size: 12.5px;
+  color: var(--quiet);
+}
+
+/* Footer Steer Strip */
+.steer-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  color: var(--soft);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 100ms;
+}
+.steer-strip:hover { background: var(--muted); }
+
+/* ==========================================================================
+   Right BesidePanel Inspector (384px Desktop · Draggable Gutter · Mobile Sheet)
+   ========================================================================== */
+.inspector {
+  width: 384px;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+  background: var(--background);
+  position: relative;
+  z-index: 25;
+}
+.inspector.closed { display: none; }
+.gutter {
+  position: absolute;
+  inset-block: 0;
+  left: -4px;
+  width: 9px;
+  cursor: col-resize;
+  z-index: 30;
+  outline: none;
+}
+.gutter::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 3px;
+  width: 3px;
+  background: transparent;
+  transition: background-color 140ms;
+}
+.gutter:hover::after,
+.gutter.dragging::after,
+.gutter:focus-visible::after { background: var(--ring); }
+
+.insp-head {
+  flex: 0 0 auto;
+  min-height: 42px;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.insp-head .tab-list { gap: 14px; }
+.insp-head .tab-btn { font-size: 12px; }
+.insp-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+.inspector-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 45;
+}
+
+/* Diff & Code & Verbatim Quote Views inside Inspector */
+.code-box {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: var(--sidebar);
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+}
+.code-pre {
+  margin: 0;
+  padding: 9px 10px;
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+  color: var(--foreground);
+}
+.diff-add { display: block; background: var(--diff-add-bg); color: var(--diff-add-ink); margin: 0 -10px; padding: 0 10px; }
+.diff-del { display: block; background: var(--diff-del-bg); color: var(--diff-del-ink); margin: 0 -10px; padding: 0 10px; }
+.diff-hunk { display: block; color: var(--working); }
+
+.quote-card {
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--good);
+  border-radius: var(--r-md);
+  padding: 9px 11px;
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.quote-card.rejected { border-left-color: var(--wrong); background: var(--wrong-tint); }
+.quote-text {
+  font-size: 12.5px;
+  color: var(--foreground);
+  line-height: 1.45;
+  margin: 0;
+}
+.quote-meta {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+}
+
+.md-report {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--soft);
+  line-height: 1.55;
+}
+.md-report h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.md-report h3 {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.md-report p, .md-report ul { margin: 0; }
+.md-report ul { padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.md-report blockquote {
+  margin: 0;
+  padding: 7px 11px;
+  border-left: 2px solid var(--good);
+  background: var(--sidebar);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  font-size: 12.5px;
+  color: var(--foreground);
+}
+.md-report code {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  background: var(--muted);
+  padding: 1px 4px;
+  border-radius: 3px;
+  color: var(--foreground);
+}
+
+/* Trace items */
+.trace-list {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: var(--background);
+}
+.trace-row {
+  border-top: 1px solid var(--border);
+}
+.trace-row:first-child { border-top: 0; }
+.trace-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+.trace-btn:hover { background: color-mix(in oklch, var(--muted) 55%, transparent); }
+.trace-body {
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--soft);
+}
+
+/* Steer form controls */
+.input, .select, .textarea {
+  width: 100%;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12.5px;
+  padding: 6px 9px;
+}
+.input, .select { height: 32px; }
+.textarea { min-height: 70px; resize: vertical; line-height: 1.45; }
+
+/* Toast */
+.toast {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  z-index: 120;
+  padding: 9px 13px;
+  border-radius: var(--r-md);
+  background: var(--toast);
+  color: var(--toast-foreground);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: var(--elev-md);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(6px);
+  transition: opacity 150ms, transform 150ms;
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+
+/* Mobile-only helper */
+.mobile-only { display: none; }
+
+/* ==========================================================================
+   390px Mobile Layout (works via BOTH simulated .is-mobile-frame AND @media)
+   ========================================================================== */
+.stage.is-mobile-frame .mobile-only { display: inline-flex; }
+.stage.is-mobile-frame .hide-mobile { display: none !important; }
+.stage.is-mobile-frame .app-sidebar {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 268px;
+  transform: translateX(-105%);
+  transition: transform 180ms ease;
+  box-shadow: var(--elev-dialog);
+}
+.stage.is-mobile-frame .app-sidebar.open { transform: translateX(0); }
+.stage.is-mobile-frame .sidebar-scrim.open { display: block; }
+.stage.is-mobile-frame .wb-bar { padding: 8px 12px; min-height: 48px; }
+.stage.is-mobile-frame .wb-subbar { padding: 0 12px; }
+.stage.is-mobile-frame .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.stage.is-mobile-frame .kpi-cell { padding: 9px 12px; }
+.stage.is-mobile-frame .kpi-cell:nth-child(odd) { border-left: 0; }
+.stage.is-mobile-frame .kpi-cell:nth-child(n+3) { border-top: 1px solid var(--border); }
+.stage.is-mobile-frame .ops-rail { padding: 7px 12px; gap: 4px 12px; font-size: 11.5px; }
+.stage.is-mobile-frame .ops-sep { display: none; }
+.stage.is-mobile-frame .ops-plugin { margin-left: 0; }
+.stage.is-mobile-frame .hero-aside { align-items: flex-start; }
+.stage.is-mobile-frame .seg-light { width: 100%; }
+.stage.is-mobile-frame .seg-light button { white-space: normal; text-align: left; }
+.stage.is-mobile-frame .cell-val-stack { flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; }
+.stage.is-mobile-frame .canvas-scroll { padding: 12px; }
+.stage.is-mobile-frame .panel-head,
+.stage.is-mobile-frame .panel-head-hero,
+.stage.is-mobile-frame .panel-foot,
+.stage.is-mobile-frame .guards-strip { padding-left: 12px; padding-right: 12px; }
+.stage.is-mobile-frame .grid-head { display: none; }
+.stage.is-mobile-frame .grid-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 10px;
+  padding: 10px 12px;
+}
+.stage.is-mobile-frame .grid-row > .cell-main {
+  order: -1;
+  flex: 1 0 100%;
+}
+.stage.is-mobile-frame .grid-row > .align-r {
+  justify-self: auto;
+  text-align: left;
+}
+.stage.is-mobile-frame .beside-host { position: static; }
+.stage.is-mobile-frame .inspector {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  border-left: 0;
+  z-index: 50;
+}
+.stage.is-mobile-frame .gutter { display: none; }
+.stage.is-mobile-frame .input,
+.stage.is-mobile-frame .select,
+.stage.is-mobile-frame .textarea { font-size: 16px; }
+
+@media (max-width: 767px) {
+  .mobile-only { display: inline-flex; }
+  .hide-mobile { display: none !important; }
+  .app-sidebar {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 268px;
+    transform: translateX(-105%);
+    transition: transform 180ms ease;
+    box-shadow: var(--elev-dialog);
+  }
+  .app-sidebar.open { transform: translateX(0); }
+  .sidebar-scrim.open { display: block; }
+  .wb-bar { padding: 8px 12px; min-height: 48px; }
+  .wb-subbar { padding: 0 12px; }
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-cell { padding: 9px 12px; }
+  .kpi-cell:nth-child(odd) { border-left: 0; }
+  .kpi-cell:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .ops-rail { padding: 7px 12px; gap: 4px 12px; font-size: 11.5px; }
+  .ops-sep { display: none; }
+  .ops-plugin { margin-left: 0; }
+  .hero-aside { align-items: flex-start; }
+  .seg-light { width: 100%; }
+  .seg-light button { white-space: normal; text-align: left; }
+  .cell-val-stack { flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; }
+  .canvas-scroll { padding: 12px; }
+  .grid-head { display: none; }
+  .grid-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 5px 10px;
+    padding: 10px 12px;
+  }
+  .grid-row > .cell-main {
+    order: -1;
+    flex: 1 0 100%;
+  }
+  .grid-row > .align-r {
+    justify-self: auto;
+    text-align: left;
+  }
+  .beside-host { position: static; }
+  .inspector {
+    position: absolute;
+    inset: 0;
+    width: 100% !important;
+    border-left: 0;
+    z-index: 50;
+  }
+  .gutter { display: none; }
+  .input, .select, .textarea { font-size: 16px; }
+}
+</style>
+</head>
+<body>
+  <!-- Gate 4 Interactive Review Bar -->
+  <header class="review-bar" aria-label="Mockup review controls">
+    <span class="review-brand">
+      <svg width="16" height="16" viewBox="0 0 64 64" aria-hidden="true"><path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a"/></svg>
+      <span>Campaign Run Home</span>
+      <span class="tag">Gate 4</span>
+    </span>
+    <span class="review-sep" aria-hidden="true"></span>
+
+    <div class="review-group modes" role="group" aria-label="Campaign mode">
+      <button type="button" data-mode="goal" aria-pressed="true">1. Goal</button>
+      <button type="button" data-mode="research" aria-pressed="false">2. Research</button>
+      <button type="button" data-mode="hill_climb" aria-pressed="false">3. Hill Climb</button>
+      <button type="button" data-mode="custom" aria-pressed="false">4. Custom Plugin</button>
+    </div>
+
+    <div class="review-group" role="group" aria-label="Layout direction">
+      <button type="button" data-dir="A" aria-pressed="false">Dir A · KPI Strip</button>
+      <button type="button" data-dir="B" aria-pressed="true">Dir B · Slim Rail (Rec)</button>
+    </div>
+
+    <div class="review-group" role="group" aria-label="Run state">
+      <button type="button" data-state="active" aria-pressed="true">Active</button>
+      <button type="button" data-state="paused_error" aria-pressed="false">Paused / Error</button>
+      <button type="button" data-state="empty" aria-pressed="false">Empty</button>
+      <button type="button" data-state="dense" aria-pressed="false">Dense</button>
+      <button type="button" data-state="completed" aria-pressed="false">Completed</button>
+    </div>
+
+    <span class="review-spacer"></span>
+
+    <div class="review-group" role="group" aria-label="Viewport size">
+      <button type="button" data-vp="desktop" aria-pressed="true">1440px</button>
+      <button type="button" data-vp="mobile" aria-pressed="false">390px</button>
+    </div>
+
+    <div class="review-group" role="group" aria-label="Color theme">
+      <button type="button" data-theme-pick="light" aria-pressed="true">Light</button>
+      <button type="button" data-theme-pick="dark" aria-pressed="false">Dark</button>
+      <button type="button" data-theme-pick="dracula" aria-pressed="false">Dracula</button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <div class="device-frame" id="deviceFrame">
+      <div class="sidebar-scrim" id="sidebarScrim"></div>
+
+      <!-- Persistent Magnesium Left Sidebar (5 Core Nav Slots) -->
+      <aside class="app-sidebar" id="appSidebar" aria-label="Primary navigation">
+        <div class="sidebar-head">
+          <span class="sidebar-brand">
+            <svg width="18" height="18" viewBox="0 0 64 64" aria-hidden="true"><path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="var(--brand-mark)"/></svg>
+            <span>Thermite</span>
+          </span>
+          <button type="button" class="btn btn-ghost btn-icon mobile-only" id="btnCloseSidebar" aria-label="Close navigation">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <nav class="sidebar-nav" id="sidebarNav"></nav>
+
+        <div class="sidebar-foot">
+          <button type="button" class="nav-line" data-toast="Setup opens Providers, Git, PolicyGrant, Plugins">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>Setup</span>
+          </button>
+          <div class="nav-account">
+            <span class="avatar-sq">OW</span>
+            <span class="truncate" style="font-weight:600;color:var(--foreground);">owner</span>
+            <span class="mono" style="margin-left:auto;font-size:11px;color:var(--quiet);">v1.0</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Run Workspace -->
+      <section class="workbench" id="workbench" aria-label="Run workspace"></section>
+    </div>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const ICONS = {
+    menu: '<svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
+    home: '<svg class="icon" viewBox="0 0 24 24"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>',
+    cpu: '<svg class="icon" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>',
+    book: '<svg class="icon" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>',
+    activity: '<svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+    flask: '<svg class="icon" viewBox="0 0 24 24"><path d="M10 2v7.31M14 9.3V2M8.5 2h7M14 9.3a6.5 6.5 0 1 1-4 0"/></svg>',
+    git: '<svg class="icon icon-sm" viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
+    pause: '<svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>',
+    play: '<svg class="icon icon-sm" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    panel: '<svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>',
+    alert: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+    x: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+    refresh: '<svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>',
+    send: '<svg class="icon icon-xs" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+    file: '<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>',
+  };
+
+  const state = {
+    mode: "goal",
+    dir: "B",
+    runState: "active",
+    viewport: "desktop",
+    theme: "light",
+    tab: "summary",
+    inspectorOpen: typeof window === "undefined" || window.innerWidth >= 768,
+    inspectorTab: "detail", // "trace" | "detail" | "steer"
+    inspectorWidth: 384,
+    live: true,
+    sidebarOpen: false,
+    goalFilter: "all", // "all" | "remaining" | "met"
+    journalFilter: "all",
+    customTier: "tier2", // "tier2" | "tier1" | "error_fallback" | "core_fallback"
+    selectedKey: "",
+    expandedTraces: { "tr-1": true },
+    directives: {
+      goal: [{ id: "dir-1", kind: "focus", lane: "lane-1", text: "Prioritize UTF-8 surrogate handling in scanner.rs before tuning WASM strip flags." }],
+      research: [{ id: "dir-2", kind: "constraint", lane: "All", text: "Prefer peer-reviewed systems papers and primary benchmarks over vendor blog posts." }],
+      hill_climb: [{ id: "dir-3", kind: "avoid", lane: "All", text: "Do not disable hash-join bloom filtering; keep memory below 512 MiB." }],
+      custom: [],
+    },
+    steerKind: "focus",
+    steerLane: "",
+    steerDraft: "",
+  };
+
+  // =========================================================================
+  // Realistic Open-Source Public-Safe Sample Datasets (All 4 Modes × 5 States)
+  // =========================================================================
+
+  const GOAL_BASE_GOALS = [
+    {
+      id: "unit-tests",
+      label: "Core parser test suite",
+      command: "cargo test --workspace --no-fail-fast",
+      kind: "verifier",
+      targetLabel: "exit 0",
+      active: { status: "met", actual: "exit 0 (142/142)", dist: "Passed", pct: 100, attempt: "#8", log: "test result: ok. 142 passed; 0 failed; 0 ignored; finished in 1.18s" },
+      completed: { status: "met", actual: "exit 0 (142/142)", dist: "Passed", pct: 100, attempt: "#11", log: "test result: ok. 142 passed; 0 failed; 0 ignored; finished in 1.12s" },
+    },
+    {
+      id: "parse-throughput",
+      label: "Streaming parse throughput",
+      command: "bench/parse.sh --fixture twitter.json",
+      kind: "metric",
+      metric: "parse_mb_s",
+      op: ">=",
+      target: 400,
+      unit: "MB/s",
+      targetLabel: ">= 400 MB/s",
+      active: { status: "met", actual: "442 MB/s", dist: "+42 MB/s", pct: 100, attempt: "#8", log: "fixture=twitter.json blocks=6 median=442.1 MB/s (baseline 268.0 MB/s)" },
+      completed: { status: "met", actual: "458 MB/s", dist: "+58 MB/s", pct: 100, attempt: "#11", log: "fixture=twitter.json blocks=6 median=458.4 MB/s (target >= 400 MB/s)" },
+    },
+    {
+      id: "wasm-bundle-size",
+      label: "Gzipped WASM binary ceiling",
+      command: "scripts/check-size.sh dist/parser.wasm",
+      kind: "metric",
+      metric: "wasm_kib",
+      op: "<=",
+      target: 128,
+      unit: "KiB",
+      targetLabel: "<= 128 KiB",
+      active: { status: "running", actual: "148 KiB", dist: "+20 KiB over", pct: 86, attempt: "#9", log: "measuring attempt #9 (lane-1): wasm-opt -Oz running on dist/parser.wasm..." },
+      completed: { status: "met", actual: "119 KiB", dist: "-9 KiB under", pct: 100, attempt: "#11", log: "dist/parser.wasm raw=294 KiB gzip=119.2 KiB (target <= 128 KiB) OK" },
+    },
+    {
+      id: "utf8-fuzz-corpus",
+      label: "Malformed UTF-8 fuzz regressions",
+      command: "cargo test --test fuzz_utf8_corpus",
+      kind: "verifier",
+      targetLabel: "exit 0",
+      active: { status: "failing", actual: "exit 1 (3 cases)", dist: "3 failing", pct: 40, attempt: "#8", log: "FAILED: overlong_4byte_seq, unpaired_high_surrogate, truncated_tail_chunk\n3 of 5 corpus groups failed (line 214 scanner.rs)" },
+      completed: { status: "met", actual: "exit 0 (all 5 groups)", dist: "Passed", pct: 100, attempt: "#11", log: "test result: ok. 5 corpus groups (48,200 inputs) passed in 3.41s" },
+    },
+    {
+      id: "unsafe-review",
+      label: "Reviewer audit (zero unsound unsafe)",
+      command: "reviewer: verify unsafe SIMD bounds",
+      kind: "review",
+      reviewRequired: true,
+      targetLabel: "Review clean",
+      active: { status: "pending_validation", actual: "Awaiting", dist: "Waits for #3, #4", pct: 0, attempt: "—", log: "Review panel runs automatically once all automated verifiers and metric thresholds pass." },
+      completed: { status: "met", actual: "Clean", dist: "Approved", pct: 100, attempt: "#11", log: "reviewer (clean): SIMD slice reads verify remaining >= 16 bytes before v128_load; no UB paths found." },
+    },
+  ];
+
+  const GOAL_DENSE_EXTRA = [
+    { id: "rfc8259-compliance-suite", label: "RFC 8259 strict test vectors (318 fixtures)", command: "scripts/run-rfc8259-compliance-vectors.sh --strict", kind: "verifier", targetLabel: "exit 0", active: { status: "met", actual: "exit 0 (318/318)", dist: "Passed", pct: 100, attempt: "#14", log: "318/318 strict RFC 8259 vectors passed." } },
+    { id: "peak-heap-budget-256mb-stream", label: "Peak RSS on 256 MiB NDJSON stream", command: "bench/stream-rss.sh --input fixtures/events-256mb.ndjson", kind: "metric", targetLabel: "<= 32 MiB", active: { status: "met", actual: "24.6 MiB", dist: "-7.4 MiB under", pct: 100, attempt: "#14", log: "peak RSS 24.6 MiB <= 32 MiB" } },
+    { id: "deep-nesting-guard-1024", label: "Stack safety at depth 1024 arrays/objects", command: "cargo test --test stack_depth_1024", kind: "verifier", targetLabel: "exit 0", active: { status: "met", actual: "exit 0", dist: "Passed", pct: 100, attempt: "#14", log: "Depth 1024 cleanly rejects at configured limit without stack overflow." } },
+    { id: "float64-roundtrip-eisel-lemire", label: "Exact IEEE-754 float64 parsing parity", command: "cargo test --test float_roundtrip", kind: "verifier", targetLabel: "exit 0", active: { status: "met", actual: "exit 0 (100k)", dist: "Passed", pct: 100, attempt: "#13", log: "100,000 subnormal/edge floats exact match." } },
+    { id: "escape-heavy-throughput", label: "String-escape heavy payload speed", command: "bench/parse.sh --fixture escaped-strings.json", kind: "metric", targetLabel: ">= 280 MB/s", active: { status: "failing", actual: "241 MB/s", dist: "-39 MB/s short", pct: 86, attempt: "#14", log: "median=241.3 MB/s (target >= 280 MB/s)" } },
+    { id: "zero-copy-slice-allocs", label: "Heap allocations per document", command: "bench/alloc-count.sh --fixture catalog.json", kind: "metric", targetLabel: "<= 4 allocs", active: { status: "met", actual: "2 allocs", dist: "-2 under", pct: 100, attempt: "#14", log: "2 arena allocations per document." } },
+    { id: "streaming-chunk-boundary-split", label: "Arbitrary 1-byte chunk split equivalence", command: "cargo test --test chunk_boundaries", kind: "verifier", targetLabel: "exit 0", active: { status: "failing", actual: "exit 1 (1 case)", dist: "1 failing", pct: 70, attempt: "#14", log: "FAILED: unicode_escape_split_across_uXXXX_boundary" } },
+    { id: "node-wasi-bindings-smoke", label: "Node 22 WASI host smoke test", command: "node tests/wasi-smoke.mjs", kind: "verifier", targetLabel: "exit 0", active: { status: "met", actual: "exit 0", dist: "Passed", pct: 100, attempt: "#14", log: "Node WASI smoke test passed in 140ms." } },
+    { id: "browser-esm-init-latency", label: "WebAssembly.instantiateStreaming cold init", command: "node bench/wasm-init.mjs", kind: "metric", targetLabel: "<= 8 ms", active: { status: "met", actual: "5.2 ms", dist: "-2.8 ms under", pct: 100, attempt: "#14", log: "instantiateStreaming p95 = 5.2 ms" } },
+  ];
+
+  const GOAL_ATTEMPTS = [
+    { seq: 9, id: "att-9", summary: "Enable wasm-opt -Oz and deduplicate UTF-8 lookup tables", status: "running", tone: "working", goalsLabel: "2 / 5 ...", lane: "lane-1", model: "claude-sonnet-4", tokens: "28.4k tok · $0.09", commit: "c41b9e2", diff: "@@ -198,9 +198,12 @@ fn scan_utf8_chunk(buf: &[u8]) -> Result<usize, ParseErr> {\n-    let lead = buf[i];\n-    if lead >= 0xF0 { return fast_4byte(buf, i); }\n+    let lead = buf[i];\n+    if lead >= 0xF0 {\n+        if i + 4 > buf.len() { return Err(ParseErr::TruncatedUtf8(i)); }\n+        return validate_4byte_strict(buf, i);\n+    }" },
+    { seq: 8, id: "att-8", summary: "Replace scalar whitespace skip with wasm32 v128 bitmask", status: "failing", tone: "wrong", goalsLabel: "2 / 5 met", lane: "lane-1", model: "claude-sonnet-4", tokens: "41.2k tok · $0.14", commit: "8a3f01c", diff: "@@ -82,6 +82,14 @@ pub fn skip_ws(buf: &[u8], mut pos: usize) -> usize {\n+    #[cfg(target_arch = \"wasm32\")]\n+    while pos + 16 <= buf.len() {\n+        let v = unsafe { v128_load(buf.as_ptr().add(pos) as *const v128) };\n+        let mask = ws_bitmask(v);\n+        if mask != 0xFFFF { return pos + (!mask).trailing_zeros() as usize; }\n+        pos += 16;\n+    }" },
+    { seq: 7, id: "att-7", summary: "Add arena string buffer for unescaped keys", status: "failing", tone: "wrong", goalsLabel: "1 / 5 met", lane: "lane-2", model: "claude-sonnet-4", tokens: "33.1k tok · $0.11", commit: "6d02a14", diff: "@@ -41,4 +41,7 @@ struct Arena {\n-    chunks: Vec<Vec<u8>>,\n+    chunks: Vec<Box<[u8]>>,\n+    cursor: usize,\n }" },
+  ];
+
+  const GOAL_ATTEMPTS_COMPLETED = [
+    { seq: 11, id: "att-11", summary: "Fix UTF-8 surrogate boundary & strip WASM debug symbols — all 5 goals verified", status: "passed", tone: "good", goalsLabel: "5 / 5 met", lane: "lane-1", model: "claude-sonnet-4", tokens: "29.1k tok · $0.09", commit: "f92e41a", diff: "@@ -201,7 +201,10 @@ fn validate_4byte_strict(buf: &[u8], i: usize) -> Result<usize, ParseErr> {\n-    if (buf[i + 1] & 0xC0) != 0x80 { return Err(ParseErr::InvalidUtf8(i)); }\n+    let cp = decode_utf8_4(buf, i)?;\n+    if cp < 0x10000 || cp > 0x10FFFF { return Err(ParseErr::OverlongUtf8(i)); }\n+    Ok(i + 4)\n }" },
+    { seq: 10, id: "att-10", summary: "Apply wasm-opt -Oz and remove unused formatting panics", status: "failing", tone: "wrong", goalsLabel: "4 / 5 met", lane: "lane-2", model: "claude-sonnet-4", tokens: "34.6k tok · $0.11", commit: "d81c02b", diff: "@@ -14,2 +14,3 @@ [profile.release]\n lto = true\n+opt-level = \"z\"\n+panic = \"abort\"" },
+    ...GOAL_ATTEMPTS.slice(1),
+  ];
+
+  const GOAL_ATTEMPTS_DENSE = [
+    { seq: 14, id: "att-14", summary: "Vectorize JSON string escape scan across 16-byte SIMD lanes", status: "running", tone: "working", goalsLabel: "9 / 14 ...", lane: "lane-1", model: "claude-sonnet-4", tokens: "44.8k tok · $0.15", commit: "e54b19d", diff: "@@ -138,5 +138,9 @@ fn scan_escaped_str(buf: &[u8], pos: usize) -> usize {\n+    let quotes = v128_eq(chunk, splat(b'\"'));\n+    let slashes = v128_eq(chunk, splat(b'\\\\'));\n+    let mask = bitmask(v128_or(quotes, slashes));\n }" },
+    { seq: 13, id: "att-13", summary: "Adopt Eisel-Lemire fast float64 parser for numeric tokens", status: "failing", tone: "wrong", goalsLabel: "9 / 14 met", lane: "lane-2", model: "claude-sonnet-4", tokens: "39.0k tok · $0.13", commit: "b31a72f", diff: "@@ -264,3 +264,5 @@ fn parse_f64(slice: &[u8]) -> Result<f64, ParseErr> {\n-    std::str::from_utf8(slice)?.parse::<f64>()\n+    eisel_lemire::parse_fast(slice).or_else(|| fallback_parse_f64(slice))\n }" },
+    ...GOAL_ATTEMPTS,
+  ];
+
+  const RESEARCH_HYPOTHESES = [
+    {
+      id: "hyp-1",
+      question: "Does Dostoevsky lazy leveling reduce write amplification >30% under mixed 50/50 read-write workloads?",
+      decision: "support",
+      statusLabel: "Supported",
+      tone: "good",
+      certainty: "verified",
+      certRank: 4,
+      rounds: 3,
+      quotesCount: 6,
+      sourcesCount: 2,
+      rejectedCount: 0,
+      summary: "Confirmed 34%–41% write-amp drop across RocksDB & Monkey benchmarks with <6% point-lookup cost.",
+      quotes: [
+        { sourceId: "src_a1b2c3", title: "Dayan & Idreos (SIGMOD 2018) — Dostoevsky", url: "https://example.org/papers/dostoevsky-2018", quote: "Lazy leveling removes the worst-case write amplification penalty of leveling across all but the largest run while preserving bounded read cost.", claim: "Lazy leveling cuts write amp across upper levels while keeping largest level leveled." },
+        { sourceId: "src_d4e5f6", title: "RocksDB Engineering — Compaction Trade-offs", url: "https://example.org/docs/rocksdb-compaction-bench", quote: "Across 100M mixed 50/50 operations on NVMe, hybrid tiered-to-leveled compaction reduced total bytes written by 36.4%.", claim: "Empirical NVMe benchmark shows 36.4% fewer bytes written." },
+      ],
+    },
+    {
+      id: "hyp-2",
+      question: "How does sub-compaction parallelism affect p99 read tail latency on Gen4 NVMe drives?",
+      decision: "support",
+      statusLabel: "Supported",
+      tone: "good",
+      certainty: "high",
+      certRank: 3,
+      rounds: 2,
+      quotesCount: 5,
+      sourcesCount: 1,
+      rejectedCount: 0,
+      summary: "4 sub-compaction threads cap compaction stalls by 2.4x; >8 threads saturate NVMe submission queues.",
+      quotes: [
+        { sourceId: "src_789abc", title: "NVMe Queue Contention in LSM Engines (FAST 2023)", url: "https://example.org/papers/nvme-lsm-fast23", quote: "Increasing sub-compaction threads from 1 to 4 lowered L0 stall duration by 58%, whereas 16 threads increased foreground p99 latency by 2.1x.", claim: "Sweet spot is 4 threads before queue contention spikes p99." },
+      ],
+    },
+    {
+      id: "hyp-3",
+      question: "Can ZNS (Zoned Namespaces) append-only zones eliminate FTL garbage-collection cliffs?",
+      decision: "continue",
+      statusLabel: "Investigating",
+      tone: "working",
+      certainty: "medium",
+      certRank: 2,
+      rounds: 2,
+      quotesCount: 3,
+      sourcesCount: 1,
+      rejectedCount: 0,
+      summary: "ZenFS results eliminate device-level GC cliffs; checking zone-reset overhead under small SSTable sizes.",
+      quotes: [
+        { sourceId: "src_f01234", title: "Bjørling et al. (ATC 2021) — ZNS & ZenFS", url: "https://example.org/papers/zns-atc21", quote: "Aligning SSTable lifetimes to ZNS zones removed device-internal garbage collection and improved p99.9 write latency by 2.8x.", claim: "Zone-aligned SSTables remove device GC tail spikes." },
+      ],
+    },
+    {
+      id: "hyp-4",
+      question: "Do learned bloom filters outperform Ribbon filters under skewed Zipfian key distributions?",
+      decision: "inconclusive",
+      statusLabel: "Stalled",
+      tone: "needs",
+      certainty: "low",
+      certRank: 1,
+      rounds: 3,
+      quotesCount: 0,
+      sourcesCount: 1,
+      rejectedCount: 1,
+      oscillating: true,
+      summary: "Oscillation breaker flagged after 3 rounds: synthetic wins do not hold under dynamic key-space drift.",
+      quotes: [
+        { sourceId: "src_9911aa", title: "Ribbon Filter Space Efficiency Note", url: "https://example.org/notes/ribbon-filters", quote: "Claimed 62% memory reduction over Ribbon filters on live updates.", claim: "Rejected during citation check — quote not found verbatim in archived source.", rejected: true },
+      ],
+    },
+  ];
+
+  const RESEARCH_DENSE_EXTRA = [
+    {
+      id: "hyp-5",
+      question: "Does key-value separation (WiscKey / BlobDB) lower compaction write amp for values >1 KiB?",
+      decision: "support",
+      statusLabel: "Supported",
+      tone: "good",
+      certainty: "verified",
+      certRank: 4,
+      rounds: 2,
+      quotesCount: 4,
+      sourcesCount: 1,
+      rejectedCount: 0,
+      summary: "Separating values >= 1 KiB into append-only vLogs reduces LSM compaction I/O by 4.2x on NVMe.",
+      quotes: [
+        { sourceId: "src_a1b2c3_2", title: "Dayan & Idreos (SIGMOD 2018) — Appendix 2", url: "https://example.org/papers/dostoevsky-2018", quote: "Separating large values from LSM sorting traffic prevents repeated copying of payload bytes across compaction levels.", claim: "Value separation avoids copying large values across levels." },
+      ],
+    },
+    {
+      id: "hyp-6",
+      question: "Do dynamic level byte targets prevent space amplification spikes during bulk deletes?",
+      decision: "support",
+      statusLabel: "Supported",
+      tone: "good",
+      certainty: "high",
+      certRank: 3,
+      rounds: 2,
+      quotesCount: 2,
+      sourcesCount: 1,
+      rejectedCount: 0,
+      summary: "Dynamic level sizing holds space amplification within 1.11x across 40% tombstone churn.",
+      quotes: [
+        { sourceId: "src_d4e5f6_3", title: "RocksDB Engineering — Appendix 3", url: "https://example.org/docs/rocksdb-compaction-bench", quote: "Dynamic level byte sizing automatically shrinks upper levels after delete storms, bounding worst-case space amplification to 1.11x.", claim: "Dynamic level sizing keeps space amp <= 1.11x after deletes." },
+      ],
+    },
+    {
+      id: "hyp-7",
+      question: "Does io_uring passthrough reduce foreground read tail latency during L0->L1 flushes?",
+      decision: "continue",
+      statusLabel: "Investigating",
+      tone: "working",
+      certainty: "medium",
+      certRank: 2,
+      rounds: 1,
+      quotesCount: 5,
+      sourcesCount: 1,
+      rejectedCount: 0,
+      summary: "IOPOLL + passthrough cuts kernel submit overhead by 22%; checking CPU burn under idle intervals.",
+      quotes: [
+        { sourceId: "src_789abc_4", title: "NVMe Queue Contention — Appendix 4", url: "https://example.org/papers/nvme-lsm-fast23", quote: "Async io_uring submission queues reduced foreground read jitter by 22% during concurrent L0 flushes.", claim: "io_uring reduces flush-induced read jitter by 22%." },
+      ],
+    },
+    {
+      id: "hyp-8",
+      question: "Does prefix bloom filtering sustain point-lookup gains for wide-column time-series scans?",
+      decision: "support",
+      statusLabel: "Supported",
+      tone: "good",
+      certainty: "verified",
+      certRank: 4,
+      rounds: 2,
+      quotesCount: 3,
+      sourcesCount: 1,
+      rejectedCount: 0,
+      summary: "Fixed-length tenant prefix blooms eliminate 88% of unnecessary SSTable seeks on recent partitions.",
+      quotes: [
+        { sourceId: "src_f01234_5", title: "Bjørling et al. — Appendix 5", url: "https://example.org/papers/zns-atc21", quote: "Tenant-scoped prefix filters skipped 88% of non-matching SSTable zone reads in multi-tenant scans.", claim: "Prefix filters skip 88% of irrelevant SSTables." },
+      ],
+    },
+  ];
+
+  const RESEARCH_SOURCES = [
+    { id: "src_a1b2c3", title: "Dayan & Idreos (SIGMOD 2018) — Dostoevsky: Better Space-Time Trade-Offs", url: "https://example.org/papers/dostoevsky-2018", status: "archived", tone: "good", quotes: 4, sha: "sha256:8f41c2", bytes: "84 KiB", excerpt: "...Lazy leveling removes the worst-case write amplification penalty of leveling across all but the largest run while preserving bounded read cost. In our evaluation against RocksDB leveling and tiering..." },
+    { id: "src_d4e5f6", title: "RocksDB Engineering — Compaction Trade-offs on NVMe", url: "https://example.org/docs/rocksdb-compaction-bench", status: "archived", tone: "good", quotes: 2, sha: "sha256:3d19b7", bytes: "52 KiB", excerpt: "...Across 100M mixed 50/50 operations on NVMe, hybrid tiered-to-leveled compaction reduced total bytes written by 36.4% while keeping p95 point-lookup latency within 4.8%..." },
+    { id: "src_789abc", title: "NVMe Queue Contention in LSM Engines (FAST 2023)", url: "https://example.org/papers/nvme-lsm-fast23", status: "archived", tone: "good", quotes: 5, sha: "sha256:e70219", bytes: "112 KiB", excerpt: "...Increasing sub-compaction threads from 1 to 4 lowered L0 stall duration by 58%, whereas 16 threads increased foreground p99 latency by 2.1x due to shared I/O submission queues..." },
+    { id: "src_f01234", title: "Bjørling et al. (ATC 2021) — ZNS & ZenFS Evaluation", url: "https://example.org/papers/zns-atc21", status: "archived", tone: "good", quotes: 3, sha: "sha256:5c882f", bytes: "96 KiB", excerpt: "...Aligning SSTable lifetimes to ZNS zones removed device-internal garbage collection and improved p99.9 write latency by 2.8x over conventional block SSDs..." },
+    { id: "src_blk01", title: "https://example.org/paywalled/zns-enterprise-benchmark.pdf", url: "https://example.org/paywalled/zns-enterprise-benchmark.pdf", status: "blocked", tone: "wrong", quotes: 0, sha: "HTTP 403", bytes: "0 B", reason: "Seed fetch blocked: HTTP 403 Forbidden (paywall)" },
+  ];
+
+  const RESEARCH_SOURCE_COMPLETED_EXTRA = {
+    id: "src_rib99",
+    title: "Dillinger & Walzer (SEA 2021) — Ribbon: Practically Space-Optimal Static Retrieval",
+    url: "https://example.org/papers/ribbon-filters-sea21",
+    status: "archived",
+    tone: "good",
+    quotes: 3,
+    sha: "sha256:9c41e8",
+    bytes: "76 KiB",
+    excerpt: "...Ribbon filters achieve within 1% of the information-theoretic space bound without retraining overhead, outperforming learned bloom filters whenever key distributions drift across compaction generations...",
+  };
+
+  const HILL_POINTS = [
+    { id: "hc-1", seq: 1, label: "#1", value: 25.1, status: "neutral", delta: "-2.0%", better: true, lane: "lane-1", summary: "Inline predicate pushdown constant folding", commit: "11ab390", pVal: "0.2140", n: 6, diff: "@@ -112,4 +112,6 @@ fn fold_pred(expr: &Expr) {\n+    if expr.is_const_bool() { return expr.eval_const(); }\n }" },
+    { id: "hc-2", seq: 2, label: "#2", value: 23.4, status: "promoted", delta: "-8.6%", better: true, lane: "lane-1", summary: "Pre-size hash-join probe buckets from planner row estimate", commit: "29cd401", pVal: "0.0018", n: 6, diff: "@@ -44,2 +44,4 @@ fn build_hash_table(est_rows: usize) {\n-    let mut map = HashMap::new();\n+    let cap = est_rows.clamp(64, 1 << 20);\n+    let mut map = HashMap::with_capacity(cap);\n }" },
+    { id: "hc-3", seq: 3, label: "#3", value: 26.2, status: "regressed", delta: "+2.3%", better: false, lane: "lane-2", summary: "Try radix sort partition on 2-way merge join", commit: "34ef822", pVal: "0.0041", n: 6, diff: "@@ -71,3 +71,5 @@ fn merge_join() {\n-    use_timsort(keys);\n+    use_radix_partition(keys, 8);\n }" },
+    { id: "hc-4", seq: 4, label: "#4", value: 20.9, status: "promoted", delta: "-18.4%", better: true, lane: "lane-1", summary: "Batch 64-tuple vectorized filter evaluation in SeqScan", commit: "51fa109", pVal: "0.0003", n: 6, diff: "@@ -203,6 +203,11 @@ fn eval_batch(tuples: &[Tuple]) {\n+    for chunk in tuples.chunks_exact(64) {\n+        eval_simd_mask(chunk, &mut out_mask);\n+    }\n }" },
+    { id: "hc-5", seq: 5, label: "#5", value: 21.8, status: "invalid", delta: "—", better: null, lane: "lane-2", summary: "Skip checksum verify on temp spill pages (guard violation)", commit: "62bc770", pVal: "—", n: 0, diff: "@@ -18,2 +18,2 @@ fn read_spill_page() {\n-    verify_crc32(page)?;\n+    // omitted crc32 check — REJECTED by correctness_diff guard\n }" },
+    { id: "hc-6", seq: 6, label: "#6", value: 18.4, status: "promoted", delta: "-28.1%", better: true, lane: "lane-1", summary: "Dictionary-encoded bloom probe before row materialization", commit: "7e90d11", pVal: "0.0001", n: 6, diff: "@@ -310,5 +310,9 @@ fn probe_join(batch: &DictBatch) {\n+    let bloom_hits = self.bloom.test_dict_codes(batch.codes());\n+    if bloom_hits.is_empty() { return; }\n+    materialize_selected(batch, bloom_hits);\n }" },
+    { id: "hc-7", seq: 7, label: "#7 hold", value: 17.6, status: "held", delta: "-31.3%", better: true, lane: "lane-2", summary: "Cache compiled JIT expression across subqueries (held-out variance)", commit: "93ef218", pVal: "0.0190", n: 6, diff: "@@ -88,3 +88,6 @@ fn compile_expr(ast: &Ast) {\n+    if let Some(hit) = self.jit_cache.get(&ast.hash) { return hit; }\n }" },
+  ];
+
+  const PARETO_POINTS = [
+    { id: "pr-1", seq: 1, lat: 14.8, acc: 92.4, frontier: false, label: "#1", summary: "Baseline MobileNet-V3 INT8 static PTQ (dominated)", commit: "a1001bc" },
+    { id: "pr-2", seq: 2, lat: 13.9, acc: 92.1, frontier: false, label: "#2", summary: "Uniform 6-bit weight clip (dominated)", commit: "a1002de" },
+    { id: "pr-3", seq: 3, lat: 12.1, acc: 93.2, frontier: true, label: "#3", summary: "Fuse depthwise conv + SiLU + per-channel scales", commit: "a1003ef" },
+    { id: "pr-4", seq: 4, lat: 10.6, acc: 92.8, frontier: true, label: "#4", summary: "Prune 20% low-salience heads in block 4", commit: "a100401" },
+    { id: "pr-5", seq: 5, lat: 13.4, acc: 94.1, frontier: true, label: "#5", summary: "Mixed FP16 first/last layers + INT8 middle blocks", commit: "a100512" },
+    { id: "pr-6", seq: 6, lat: 9.2, acc: 92.2, frontier: true, label: "#6", summary: "Channel-aligned 3x3 Winograd tile for NPU", commit: "a100634" },
+    { id: "pr-7", seq: 7, lat: 11.4, acc: 92.5, frontier: false, label: "#7", summary: "Depthwise stride-2 rewrite (dominated by #3/#4)", commit: "a100745" },
+    { id: "pr-8", seq: 8, lat: 14.2, acc: 94.6, frontier: true, label: "#8", summary: "Distilled classifier head + QAT 2 epochs", commit: "a100856" },
+  ];
+
+  // =========================================================================
+  // Helpers
+  // =========================================================================
+  const esc = (s) =>
+    String(s ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+
+  function statusHtml(tone, label) {
+    return `<span class="status status-${tone}"><span class="dot dot-${tone}" aria-hidden="true"></span>${esc(label)}</span>`;
+  }
+
+  function utilBarHtml(pct, tone, label) {
+    const clamped = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    return `<span class="util-wrap"><span class="util-track" role="img" aria-label="${esc(label)} (${clamped}%)"><span class="util-fill ${tone}" style="width:${clamped}%"></span></span><span class="mono tabular text-soft" style="font-size:11.5px;white-space:nowrap;">${esc(label)}</span></span>`;
+  }
+
+  function certHtml(rank, label, tone) {
+    const segs = [1, 2, 3, 4].map((i) => `<span class="cert-seg ${i <= rank ? `on-${tone}` : ""}"></span>`).join("");
+    return `<span class="cert-wrap" aria-label="Certainty ${esc(label)} (${rank} of 4)"><span class="cert-bars">${segs}</span><span class="mono" style="font-size:11.5px;color:var(--soft);">${esc(label)}</span></span>`;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  function getActiveGoals() {
+    const list = state.runState === "dense" ? [...GOAL_BASE_GOALS, ...GOAL_DENSE_EXTRA] : GOAL_BASE_GOALS;
+    return list.map((g) => {
+      if (state.runState === "empty" || state.runState === "paused_error") {
+        return {
+          ...g,
+          cur: { status: "unmeasured", actual: "Not run", dist: "—", pct: 0, attempt: "—", log: "Goal has not been evaluated yet." },
+        };
+      }
+      if (state.runState === "completed") {
+        return {
+          ...g,
+          cur: g.completed || { status: "met", actual: g.targetLabel, dist: "Passed", pct: 100, attempt: "#11", log: "Goal verified and passed." },
+        };
+      }
+      return { ...g, cur: g.active };
+    });
+  }
+
+  function getActiveGoalAttempts() {
+    if (state.runState === "empty" || state.runState === "paused_error") return [];
+    if (state.runState === "completed") return GOAL_ATTEMPTS_COMPLETED;
+    if (state.runState === "dense") return GOAL_ATTEMPTS_DENSE;
+    return GOAL_ATTEMPTS;
+  }
+
+  function getActiveResearchHypotheses() {
+    const emptyOrPaused = state.runState === "empty" || state.runState === "paused_error";
+    const completed = state.runState === "completed";
+    const base = state.runState === "dense" ? [...RESEARCH_HYPOTHESES, ...RESEARCH_DENSE_EXTRA] : RESEARCH_HYPOTHESES;
+    return base.map((h) => {
+      if (emptyOrPaused) {
+        return {
+          ...h,
+          decision: "open",
+          statusLabel: "Open",
+          tone: "idle",
+          certainty: "unmeasured",
+          certRank: 0,
+          quotesCount: 0,
+          sourcesCount: 0,
+          rejectedCount: 0,
+          summary: "Queued — awaiting seed fetch and primary-source indexing.",
+          quotes: [],
+        };
+      }
+      if (completed && h.id !== "hyp-4") {
+        const extraSummary = h.id === "hyp-3"
+          ? "Confirmed: ZenFS zone-aligned SSTables eliminate device-level GC cliffs; zone-reset overhead stays <2.1% for >=64 MiB SSTables."
+          : h.summary;
+        return {
+          ...h,
+          decision: "support",
+          statusLabel: "Supported",
+          tone: "good",
+          certainty: "verified",
+          certRank: 4,
+          quotesCount: h.quotesCount + 1,
+          rejectedCount: 0,
+          summary: extraSummary,
+        };
+      }
+      if (completed && h.id === "hyp-4") {
+        return {
+          ...h,
+          decision: "refute",
+          statusLabel: "Refuted",
+          tone: "wrong",
+          certainty: "high",
+          certRank: 3,
+          quotesCount: 3,
+          sourcesCount: 1,
+          rejectedCount: 0,
+          oscillating: false,
+          summary: "Refuted on dynamic workloads: Ribbon filters beat learned bloom filters once key distribution shifts.",
+          quotes: [
+            {
+              sourceId: "src_rib99",
+              title: "Dillinger & Walzer (SEA 2021) — Ribbon Filters",
+              url: "https://example.org/papers/ribbon-filters-sea21",
+              quote: "Ribbon filters achieve within 1% of the information-theoretic space bound without retraining overhead, outperforming learned bloom filters whenever key distributions drift across compaction generations.",
+              claim: "Ribbon filters beat learned bloom filters under dynamic key-space drift.",
+            },
+          ],
+        };
+      }
+      return h;
+    });
+  }
+
+  function getActiveResearchSources() {
+    const emptyOrPaused = state.runState === "empty" || state.runState === "paused_error";
+    if (emptyOrPaused) {
+      return RESEARCH_SOURCES.map((s) => ({
+        ...s,
+        status: "queued",
+        tone: "idle",
+        quotes: 0,
+        sha: "pending",
+        bytes: "0 B",
+        excerpt: undefined,
+        reason: "Seed URL queued — awaiting fetch before archiving and quote verification.",
+      }));
+    }
+    if (state.runState === "completed") {
+      const bumped = RESEARCH_SOURCES.map((s) => {
+        if (s.id === "src_a1b2c3") return { ...s, quotes: 5 };
+        if (s.id === "src_789abc") return { ...s, quotes: 6 };
+        if (s.id === "src_f01234") return { ...s, quotes: 4 };
+        return s;
+      });
+      return [...bumped.slice(0, 4), RESEARCH_SOURCE_COMPLETED_EXTRA, bumped[4]];
+    }
+    if (state.runState === "dense") {
+      return [
+        ...RESEARCH_SOURCES,
+        ...RESEARCH_SOURCES.slice(0, 4).map((s, i) => ({
+          ...s,
+          id: `${s.id}_${i + 2}`,
+          title: `${s.title} (Appendix ${i + 2})`,
+        })),
+      ];
+    }
+    return RESEARCH_SOURCES;
+  }
+
+  function goalStatusMeta(st) {
+    if (st === "met") return { tone: "good", label: "Met" };
+    if (st === "running") return { tone: "working", label: "Measuring" };
+    if (st === "failing") return { tone: "wrong", label: "Failing" };
+    if (st === "pending_validation") return { tone: "needs", label: "Review" };
+    return { tone: "idle", label: "Pending" };
+  }
+
+  function getRunMeta() {
+    const st = state.runState;
+    const statusMap = {
+      active: { tone: "working", label: "Running" },
+      paused_error: { tone: "needs", label: "Blocked" },
+      empty: { tone: "working", label: "Running" },
+      dense: { tone: "working", label: "Running" },
+      completed: { tone: "good", label: "Completed" },
+    };
+    const rStatus = statusMap[st];
+
+    if (state.mode === "goal") {
+      const goals = getActiveGoals();
+      const met = goals.filter((g) => g.cur.status === "met").length;
+      const total = goals.length;
+      return {
+        name: st === "dense" ? "simd-accelerated-wasm-json-streaming-parser-v2" : "wasm-json-parser",
+        runId: "run_01j8goal92",
+        modeLabel: "Goal",
+        pluginAttr: "thermite-goal v1.0 · goal_progress",
+        hasRepo: true,
+        status: rStatus,
+        machine: st === "dense" ? "linux-gpu-01, mac-m4 +1" : "linux-cpu-01 > 16-core EPYC",
+        lanesText: st === "paused_error" ? "Blocked · 2 lanes paused" : st === "completed" ? "Completed · 0 active" : st === "dense" ? "3 machines · 4 lanes" : "2 lanes · 4 CPU · 47 GiB RAM",
+        breakerLabel: "Breakers",
+        breakerTone: st === "paused_error" ? "wrong" : "good",
+        breakerVal: st === "paused_error" ? "Tripped" : "Healthy",
+        breakerDelta: st === "paused_error" ? "trial errors" : undefined,
+        breakerSub: st === "paused_error" ? "3 model errors · 0/3 infra" : "0/3 infra · 0/5 invalid",
+        usageVal: st === "empty" ? "—" : st === "paused_error" ? "14.2k tok" : st === "dense" ? "812k tok" : "184k tok",
+        usageCost: st === "empty" ? undefined : st === "paused_error" ? "$0.04" : st === "dense" ? "$2.18" : "$0.42",
+        usageSub: st === "empty" ? "No model calls yet" : st === "paused_error" ? "3 failed model calls" : "132k in (78k cached) · 52k out",
+        kpis: [
+          { label: "Goals Met", value: `${met} / ${total}`, delta: total ? `${Math.round((met / total) * 100)}%` : undefined, deltaTone: met === total ? "good" : st === "paused_error" ? "wrong" : "working", sub: met === total ? "All goals satisfied" : `${total - met} remaining · review req.` },
+          { label: "Validation", value: st === "completed" ? "All passed" : st === "empty" || st === "paused_error" ? "Not run" : "Partial", delta: st === "active" ? "1 measuring" : undefined, deltaTone: st === "completed" ? "good" : "working", sub: st === "empty" || st === "paused_error" ? "0 attempts evaluated" : `${met} met · ${goals.filter((g) => g.cur.status === "failing").length} failing` },
+        ],
+        attemptsCount: st === "empty" || st === "paused_error" ? 0 : st === "dense" ? 14 : st === "completed" ? 11 : 9,
+      };
+    }
+
+    if (state.mode === "research") {
+      const emptyOrPaused = st === "empty" || st === "paused_error";
+      const hyps = getActiveResearchHypotheses();
+      const sources = getActiveResearchSources();
+      const supported = hyps.filter((h) => h.decision === "support").length;
+      const refuted = hyps.filter((h) => h.decision === "refute").length;
+      const verifiedQ = hyps.reduce((s, h) => s + h.quotesCount, 0);
+      const rejectedQ = hyps.reduce((s, h) => s + h.rejectedCount, 0);
+      const archivedS = sources.filter((s) => s.status === "archived").length;
+      const blockedS = sources.filter((s) => s.status === "blocked").length;
+      return {
+        name: st === "dense" ? "nvme-lsm-tiered-compaction-write-amplification-survey-2026" : "kv-compaction-research",
+        runId: "run_01j8res41",
+        modeLabel: "Deep Research",
+        pluginAttr: "thermite-research v1.0 · research_progress",
+        hasRepo: false,
+        status: rStatus,
+        machine: "Control-hosted",
+        lanesText: st === "paused_error" ? "Paused · Control-hosted" : "Control-hosted · 0 runners",
+        breakerLabel: "Breakers",
+        breakerTone: st === "paused_error" ? "wrong" : st === "active" || st === "dense" ? "needs" : "good",
+        breakerVal: st === "paused_error" ? "Tripped" : st === "active" || st === "dense" ? "Oscillation" : "Healthy",
+        breakerDelta: st === "paused_error" ? "model errors" : st === "active" || st === "dense" ? "hyp-4" : undefined,
+        breakerSub: st === "paused_error" ? "3 stream errors · 0/3 infra" : st === "active" || st === "dense" ? "hyp-4 stalled (3 rounds)" : "0 stalled · 0 fabricated",
+        usageVal: st === "empty" ? "—" : st === "paused_error" ? "11.6k tok" : st === "dense" ? "492k tok" : "248k tok",
+        usageCost: st === "empty" ? undefined : st === "paused_error" ? "$0.03" : st === "dense" ? "$1.24" : "$0.61",
+        usageSub: st === "empty" ? "No model calls yet" : st === "paused_error" ? "3 failed model calls" : "196k in (124k cached) · 52k out",
+        kpis: [
+          { label: "Questions", value: `${supported} / ${hyps.length}`, delta: st === "completed" ? `${refuted} refuted · ready` : st === "active" || st === "dense" ? "1 stalled" : undefined, deltaTone: st === "completed" ? "good" : "needs", sub: st === "completed" ? `${supported} supported · ${refuted} refuted` : `${hyps.length} hypotheses tracked` },
+          { label: "Verified Quotes", value: `${verifiedQ} quotes`, delta: rejectedQ ? `${rejectedQ} rejected` : `${archivedS} sources`, deltaTone: rejectedQ ? "wrong" : emptyOrPaused ? "idle" : "good", sub: emptyOrPaused ? `${sources.length} seed URLs queued` : `${archivedS} archived · ${blockedS} blocked` },
+        ],
+        sourcesCount: sources.length,
+      };
+    }
+
+    if (state.mode === "hill_climb") {
+      const hasPts = st !== "empty" && st !== "paused_error";
+      return {
+        name: st === "dense" ? "postgresql-18-adaptive-vectorized-hash-join-query-planner" : "pg-query-planner",
+        runId: "run_01j8hc77",
+        modeLabel: "Hill Climb",
+        pluginAttr: "thermite-hill-climb v1.0 · metric_series",
+        hasRepo: true,
+        status: rStatus,
+        machine: "linux-gpu-01 > 32-core EPYC",
+        lanesText: st === "paused_error" ? "Blocked · 2 lanes paused" : "2 lanes · 16 CPU · 32 GiB RAM",
+        breakerLabel: "Noise & Breakers",
+        breakerTone: st === "paused_error" ? "wrong" : "good",
+        breakerVal: st === "paused_error" ? "Tripped" : hasPts ? "±0.6% A/A" : "Healthy",
+        breakerDelta: st === "paused_error" ? "trial errors" : undefined,
+        breakerSub: st === "paused_error" ? "3 model errors · 0/3 infra" : "0/3 infra · 1/5 invalid",
+        usageVal: st === "empty" ? "—" : st === "paused_error" ? "12.8k tok" : "312k tok",
+        usageCost: st === "empty" ? undefined : st === "paused_error" ? "$0.03" : "$0.79",
+        usageSub: st === "empty" ? "No model calls yet" : st === "paused_error" ? "3 failed model calls" : "244k in (151k cached) · 68k out",
+        kpis: [
+          { label: "Champion", value: hasPts ? "18.4 ms" : "—", delta: hasPts ? "-28.1%" : undefined, deltaTone: "good", sub: hasPts ? "Champion #6 · 7 attempts" : "Awaiting baseline · 0 attempts" },
+          { label: "Verdicts", value: hasPts ? "3 promoted" : "0 promoted", delta: hasPts && st !== "completed" ? "· 1 held" : undefined, deltaTone: "needs", sub: hasPts ? "7 total · 1 invalid" : "0 total · 0 invalid" },
+        ],
+        attemptsCount: hasPts ? 7 : 0,
+      };
+    }
+
+    // Custom third-party plugin (`pareto-frontier`)
+    const hasPts = st !== "empty" && st !== "paused_error";
+    return {
+      name: st === "dense" ? "tiny-vision-edge-quantization-pareto-accuracy-latency-sweep" : "tiny-vision-pareto",
+      runId: "run_01j8par19",
+      modeLabel: "Pareto · plugin",
+      pluginAttr: state.customTier === "tier2" ? "pareto-frontier v0.4 · run.summary.main" : state.customTier === "tier1" ? "pareto-frontier v0.4 · progress_list + fact_grid" : state.customTier === "error_fallback" ? "ErrorBoundary → Tier 1 fallback" : "Core mode-neutral fallback",
+      hasRepo: true,
+      status: rStatus,
+      machine: "mac-studio > Apple M4 Max",
+      lanesText: st === "paused_error" ? "Blocked · 1 lane paused" : "2 lanes · 1 GPU (32 GiB VRAM)",
+      breakerLabel: "Breakers",
+      breakerTone: st === "paused_error" ? "wrong" : "good",
+      breakerVal: st === "paused_error" ? "Tripped" : "Healthy",
+      breakerDelta: st === "paused_error" ? "trial errors" : undefined,
+      breakerSub: st === "paused_error" ? "3 model errors · 0/3 infra" : "0/3 infra · 0/5 invalid",
+      usageVal: st === "empty" ? "—" : st === "paused_error" ? "9.4k tok" : "198k tok",
+      usageCost: st === "empty" ? undefined : st === "paused_error" ? "$0.02" : "$0.51",
+      usageSub: st === "empty" ? "No model calls yet" : st === "paused_error" ? "3 failed model calls" : "148k in (82k cached) · 50k out",
+      kpis: [
+        { label: "Pareto Frontier", value: hasPts ? "5 optimal" : "0 optimal", delta: hasPts ? "HV 0.842" : undefined, deltaTone: "good", sub: hasPts ? "8 evaluated · 3 dominated" : "Awaiting first evaluation" },
+        { label: "Constraints", value: hasPts ? "All held" : "Pending", delta: undefined, deltaTone: "good", sub: "lat <= 15 ms · acc >= 92%" },
+      ],
+      attemptsCount: hasPts ? 8 : 0,
+    };
+  }
+
+  // =========================================================================
+  // SVG Charts (Hill Climb StepChart + Custom Plugin 2D Pareto Frontier)
+  // =========================================================================
+  function renderHillStepChart() {
+    if (state.runState === "empty" || state.runState === "paused_error") {
+      return `
+        <div class="chart-empty">
+          <strong style="color:var(--foreground);font-weight:600;">Awaiting A/A baseline and first measured attempt</strong>
+          <span>Configured primary metric: <span class="mono">query_exec_ms</span> (lower is better) · 2 hard guards active above.</span>
+        </div>`;
+    }
+    const W = 680, H = 186;
+    const pad = { l: 54, r: 22, t: 16, b: 26 };
+    const plotW = W - pad.l - pad.r;
+    const plotH = H - pad.t - pad.b;
+    const baseline = 25.6;
+    const minY = 16.0, maxY = 27.5;
+    const sx = (seq) => pad.l + (seq / 7.35) * plotW;
+    const sy = (v) => H - pad.b - ((v - minY) / (maxY - minY)) * plotH;
+
+    const promoted = HILL_POINTS.filter((p) => p.status === "promoted");
+    let stepD = `M${sx(0).toFixed(1)},${sy(baseline).toFixed(1)}`;
+    for (const p of promoted) {
+      stepD += ` H${sx(p.seq).toFixed(1)} V${sy(p.value).toFixed(1)}`;
+    }
+    stepD += ` H${sx(7).toFixed(1)}`;
+    const areaD = `${stepD} V${sy(baseline).toFixed(1)} H${sx(0).toFixed(1)} Z`;
+
+    const ticks = [17, 20, 23, 26];
+    const selId = state.selectedKey || "hc-6";
+
+    return `
+      <div class="chart-body">
+        <svg role="img" aria-label="query_exec_ms step chart: 7 measured attempts" viewBox="0 0 ${W} ${H}" style="width:100%;height:186px;display:block;overflow:visible;">
+          ${ticks.map((t) => {
+            const y = sy(t);
+            return `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y}" y2="${y}" stroke="var(--grid)" stroke-dasharray="3 3" stroke-width="1"/>
+              <text x="${pad.l - 8}" y="${y + 3.5}" text-anchor="end" fill="var(--quiet)" font-size="11" font-family="var(--mono-font)">${t.toFixed(0)}</text>`;
+          }).join("")}
+          <line x1="${pad.l}" x2="${W - pad.r}" y1="${sy(baseline)}" y2="${sy(baseline)}" stroke="var(--input)" stroke-dasharray="4 4" stroke-width="1"/>
+          <text x="${W - pad.r}" y="${sy(baseline) - 5}" text-anchor="end" fill="var(--quiet)" font-size="10.5" font-family="var(--mono-font)">baseline 25.6 ms</text>
+          <path d="${areaD}" fill="var(--good)" fill-opacity="0.09"/>
+          <path d="${stepD}" fill="none" stroke="var(--good)" stroke-width="2" stroke-linejoin="round"/>
+          ${HILL_POINTS.map((p) => {
+            const cx = sx(p.seq), cy = sy(p.value);
+            const isSel = p.id === selId;
+            const stroke = isSel ? "var(--brand-accent)" : p.status === "promoted" ? "var(--good)" : p.status === "held" ? "var(--needs)" : p.status === "invalid" ? "var(--wrong)" : "var(--idle-mark)";
+            const fill = p.status === "held" ? "var(--needs-tint)" : p.status === "neutral" || p.status === "regressed" ? "var(--idle-mark)" : "var(--background)";
+            return `
+              <g role="button" tabindex="0" data-select-item="${p.id}" aria-label="Attempt ${p.label}: ${p.value} ms (${p.status})" style="cursor:pointer;">
+                <title>${esc(p.label)}: ${p.value} ms · ${esc(p.summary)}</title>
+                ${isSel ? `<circle cx="${cx}" cy="${cy}" r="9" fill="none" stroke="var(--brand-accent)" stroke-opacity="0.35" stroke-width="1.5"/>` : ""}
+                <circle cx="${cx}" cy="${cy}" r="${isSel ? 5.5 : p.status === "promoted" || p.status === "held" ? 4.5 : 3.4}" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.5 : 2}"/>
+                <circle cx="${cx}" cy="${cy}" r="12" fill="transparent"/>
+              </g>`;
+          }).join("")}
+          ${(() => {
+            const sp = HILL_POINTS.find((p) => p.id === selId) || HILL_POINTS[5];
+            const px = sx(sp.seq), py = sy(sp.value);
+            const onLeft = sp.status === "promoted" || sp.seq >= 6;
+            const yOffset = sp.id === "hc-1" ? 16 : sp.id === "hc-5" ? -11 : 4;
+            const labelColor = sp.status === "promoted" ? "var(--good)" : sp.status === "held" ? "var(--needs)" : sp.status === "invalid" || sp.status === "regressed" ? "var(--wrong)" : "var(--foreground)";
+            return `<text x="${onLeft ? px - 10 : px + 10}" y="${py + yOffset}" text-anchor="${onLeft ? "end" : "start"}" fill="${labelColor}" stroke="var(--card)" stroke-width="3.5" paint-order="stroke" font-size="11" font-weight="600" font-family="var(--mono-font)">${esc(sp.label)} (${sp.value} ms)</text>`;
+          })()}
+          ${[0, 1, 2, 3, 4, 5, 6, 7].map((n) => `<text x="${sx(n)}" y="${H - 6}" text-anchor="middle" fill="var(--quiet)" font-size="11" font-family="var(--mono-font)">#${n}</text>`).join("")}
+        </svg>
+      </div>`;
+  }
+
+  function renderParetoChart() {
+    if (state.runState === "empty" || state.runState === "paused_error") {
+      return `
+        <div class="chart-empty">
+          <strong style="color:var(--foreground);font-weight:600;">No Pareto points evaluated yet</strong>
+          <span>Plugin <span class="mono">pareto-frontier</span> optimizes <span class="mono">latency_ms (min)</span> × <span class="mono">top1_acc_pct (max)</span> under constraints <span class="mono">lat &lt;= 15 ms, acc &gt;= 92%</span>.</span>
+        </div>`;
+    }
+    const W = 680, H = 200;
+    const pad = { l: 54, r: 24, t: 18, b: 30 };
+    const plotW = W - pad.l - pad.r;
+    const plotH = H - pad.t - pad.b;
+    const minX = 8.5, maxX = 15.5;
+    const minY = 91.5, maxY = 95.2;
+    const sx = (lat) => pad.l + ((lat - minX) / (maxX - minX)) * plotW;
+    const sy = (acc) => H - pad.b - ((acc - minY) / (maxY - minY)) * plotH;
+
+    const front = PARETO_POINTS.filter((p) => p.frontier).sort((a, b) => a.lat - b.lat);
+    const frontPath = front.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.lat).toFixed(1)},${sy(p.acc).toFixed(1)}`).join(" ");
+    const selId = state.selectedKey || "pr-5";
+
+    return `
+      <div class="chart-body">
+        <svg role="img" aria-label="2D Pareto frontier: Latency vs Top-1 Accuracy" viewBox="0 0 ${W} ${H}" style="width:100%;height:200px;display:block;overflow:visible;">
+          ${[92, 93, 94, 95].map((yVal) => {
+            const y = sy(yVal);
+            return `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y}" y2="${y}" stroke="var(--grid)" stroke-dasharray="3 3" stroke-width="1"/>
+              <text x="${pad.l - 8}" y="${y + 3.5}" text-anchor="end" fill="var(--quiet)" font-size="11" font-family="var(--mono-font)">${yVal}%</text>`;
+          }).join("")}
+          <!-- Constraint boundaries -->
+          <line x1="${pad.l}" x2="${W - pad.r}" y1="${sy(92.0)}" y2="${sy(92.0)}" stroke="var(--needs)" stroke-dasharray="4 3" stroke-width="1"/>
+          <text x="${pad.l + 4}" y="${sy(92.0) + 12}" text-anchor="start" fill="var(--needs)" stroke="var(--card)" stroke-width="3" paint-order="stroke" font-size="10.5" font-family="var(--mono-font)">min acc 92.0%</text>
+          <line x1="${sx(15.0)}" x2="${sx(15.0)}" y1="${pad.t}" y2="${H - pad.b}" stroke="var(--needs)" stroke-dasharray="4 3" stroke-width="1"/>
+          <text x="${sx(15.0) - 6}" y="${pad.t + 8}" text-anchor="end" fill="var(--needs)" stroke="var(--card)" stroke-width="3" paint-order="stroke" font-size="10.5" font-family="var(--mono-font)">max 15 ms</text>
+          <!-- Pareto curve -->
+          <path d="${frontPath}" fill="none" stroke="var(--good)" stroke-width="2"/>
+          ${PARETO_POINTS.map((p) => {
+            const cx = sx(p.lat), cy = sy(p.acc);
+            const isSel = p.id === selId;
+            return `
+              <g role="button" tabindex="0" data-select-item="${p.id}" aria-label="Attempt ${p.label}: ${p.lat} ms, ${p.acc}% (${p.frontier ? "Pareto optimal" : "dominated"})" style="cursor:pointer;">
+                <title>${esc(p.label)}: ${p.lat} ms · ${p.acc}% — ${esc(p.summary)}</title>
+                ${isSel ? `<circle cx="${cx}" cy="${cy}" r="9.5" fill="none" stroke="var(--brand-accent)" stroke-opacity="0.4" stroke-width="1.5"/>` : ""}
+                <circle cx="${cx}" cy="${cy}" r="${isSel ? 5.5 : p.frontier ? 4.5 : 3.5}" fill="${p.frontier ? "var(--background)" : "var(--idle-mark)"}" stroke="${isSel ? "var(--brand-accent)" : p.frontier ? "var(--good)" : "none"}" stroke-width="${isSel ? 2.5 : 2}"/>
+                <circle cx="${cx}" cy="${cy}" r="12" fill="transparent"/>
+              </g>`;
+          }).join("")}
+          ${(() => {
+            const sp = PARETO_POINTS.find((p) => p.id === selId) || PARETO_POINTS[4];
+            const px = sx(sp.lat), py = sy(sp.acc);
+            const onLeft = sp.lat > 12.8;
+            return `<text x="${onLeft ? px - 10 : px + 10}" y="${py - 6}" text-anchor="${onLeft ? "end" : "start"}" fill="${sp.frontier ? "var(--good)" : "var(--quiet)"}" stroke="var(--card)" stroke-width="3.5" paint-order="stroke" font-size="11" font-weight="600" font-family="var(--mono-font)">${sp.label} (${sp.lat}ms · ${sp.acc}%)</text>`;
+          })()}
+          ${[9, 11, 13, 15].map((xVal) => `<text x="${sx(xVal)}" y="${H - 7}" text-anchor="middle" fill="var(--quiet)" font-size="11" font-family="var(--mono-font)">${xVal} ms</text>`).join("")}
+        </svg>
+      </div>`;
+  }
+
+  // =========================================================================
+  // Campaign Main Area Renderers (Summary Tab)
+  // =========================================================================
+  function renderGoalMainArea() {
+    const goals = getActiveGoals();
+    const met = goals.filter((g) => g.cur.status === "met").length;
+    const total = goals.length;
+    const isDense = total > 6;
+    const filtered = goals.filter((g) => {
+      if (!isDense || state.goalFilter === "all") return true;
+      return state.goalFilter === "met" ? g.cur.status === "met" : g.cur.status !== "met";
+    });
+    const selId = state.selectedKey || goals[0]?.id;
+
+    const progressViz = total <= 12
+      ? `<div class="seg-progress" role="img" aria-label="${met} of ${total} goals met">${goals.map((g) => `<span class="seg-piece ${goalStatusMeta(g.cur.status).tone}" title="${esc(g.id)}: ${goalStatusMeta(g.cur.status).label}"></span>`).join("")}</div>`
+      : utilBarHtml(Math.round((met / total) * 100), met === total ? "good" : "working", `${Math.round((met / total) * 100)}%`);
+
+    const statusPhrase = state.runState === "completed"
+      ? `<span class="hero-delta text-good">All goals met · review clean</span>`
+      : state.runState === "empty"
+        ? `<span class="hero-delta text-quiet">Waiting for first attempt</span>`
+        : state.runState === "paused_error"
+          ? `<span class="hero-delta text-wrong">Paused before evaluation</span>`
+          : `<span class="hero-delta text-working">${total - met} remaining</span>`;
+
+    const primaryPanel = `
+      <section class="panel" aria-label="Goal progress and acceptance criteria">
+        <div class="panel-head-hero">
+          <div style="min-width:0;flex:1 1 240px;">
+            <div class="panel-kicker">Goals progress · <span class="mono">goal_progress</span></div>
+            <div class="hero-headline-row">
+              <span class="hero-headline tabular">${met} / ${total} goals met</span>
+              ${statusPhrase}
+            </div>
+            <div class="hero-sub">Add streaming SIMD UTF-8 validation and shrink WASM output below 128 KiB while keeping all tests and reviewer checks clean.</div>
+          </div>
+          <div class="hero-aside">
+            ${progressViz}
+            <span class="text-quiet" style="font-size:11.5px;">Select a goal to inspect verifier log &amp; diff</span>
+          </div>
+        </div>
+
+        ${isDense ? `
+          <div class="panel-filter-bar">
+            <div class="filter-tabs" role="group" aria-label="Filter goals">
+              <button type="button" class="filter-tab" data-goal-filter="all" aria-pressed="${state.goalFilter === "all"}">All (${total})</button>
+              <button type="button" class="filter-tab" data-goal-filter="remaining" aria-pressed="${state.goalFilter === "remaining"}">Remaining (${total - met})</button>
+              <button type="button" class="filter-tab" data-goal-filter="met" aria-pressed="${state.goalFilter === "met"}">Met (${met})</button>
+            </div>
+            <span class="mono text-quiet hide-mobile" style="font-size:11px;">${filtered.length} shown</span>
+          </div>` : ""}
+
+        <div class="grid-head cols-goals">
+          <span>Status</span>
+          <span>Goal &amp; verifier command</span>
+          <span class="align-r">Current / Target</span>
+          <span>Distance</span>
+          <span class="align-r">Try</span>
+        </div>
+
+        <div>
+          ${filtered.map((g) => {
+            const sm = goalStatusMeta(g.cur.status);
+            const selected = selId === `goal:${g.id}` || (!state.selectedKey && g.id === goals[2]?.id);
+            const distCell = g.kind === "metric" && g.cur.status !== "unmeasured"
+              ? utilBarHtml(g.cur.pct, sm.tone, g.cur.dist)
+              : `<span class="mono tabular ${g.cur.status === "failing" ? "text-wrong" : g.cur.status === "met" ? "text-good" : "text-quiet"}" style="font-size:11.5px;">${esc(g.cur.dist)}</span>`;
+            return `
+              <button type="button" class="grid-row cols-goals ${selected ? "selected" : ""}" data-select-item="goal:${esc(g.id)}" aria-pressed="${selected}">
+                <span>${statusHtml(sm.tone, sm.label)}</span>
+                <span class="cell-main">
+                  <span class="cell-title truncate" title="${esc(g.id)} — ${esc(g.label)}"><span class="mono">${esc(g.id)}</span> · ${esc(g.label)}</span>
+                  <span class="cell-sub mono truncate" title="${esc(g.command)}">${esc(g.command)}</span>
+                </span>
+                <span class="cell-val-stack align-r tabular" title="${esc(g.cur.actual)} / ${esc(g.targetLabel)}">
+                  <span class="${g.cur.status === "failing" ? "text-wrong" : g.cur.status === "met" ? "text-good" : ""}">${esc(g.cur.actual)}</span>
+                  <span class="target">target ${esc(g.targetLabel)}</span>
+                </span>
+                <span class="mob-span-2">${distCell}</span>
+                <span class="attempt-chip align-r tabular hide-mobile">${esc(g.cur.attempt)}</span>
+              </button>`;
+          }).join("")}
+        </div>
+
+        <div class="panel-foot">
+          <span>${state.runState === "completed" ? statusHtml("good", "Review panel: Clean") : state.runState === "paused_error" ? "Run paused before first evaluation — resolve the alert above to resume." : state.runState === "empty" ? "Manifest goals loaded — workers start verifying on Attempt #1." : statusHtml("needs", "Review panel pending: runs automatically after all automated goals pass")}</span>
+          <span class="mono text-quiet" style="font-size:11px;">REQ-013 · pending validation distinguished from met</span>
+        </div>
+      </section>`;
+
+    const attempts = getActiveGoalAttempts();
+    const activityPanel = `
+      <section class="panel" aria-label="Recent attempts and goal checks">
+        <div class="panel-head">
+          <strong class="panel-title">Recent attempts &amp; goal checks</strong>
+          <span class="text-quiet" style="font-size:12px;">Select row to inspect diff &amp; goal checks</span>
+        </div>
+        ${!attempts.length
+          ? `<div style="padding:20px;text-align:center;font-size:12.5px;color:var(--quiet);">No attempts evaluated yet.</div>`
+          : `
+            <div class="grid-head cols-attempts">
+              <span>#</span>
+              <span>Change summary</span>
+              <span>Status</span>
+              <span class="align-r">Goals met</span>
+              <span class="align-r">Lane</span>
+            </div>
+            <div>
+              ${attempts.map((a) => {
+                const isSel = state.selectedKey === a.id;
+                return `
+                  <button type="button" class="grid-row cols-attempts ${isSel ? "selected" : ""}" data-select-item="${a.id}" aria-pressed="${isSel}">
+                    <span class="mono tabular text-quiet" style="font-size:12px;">#${a.seq}</span>
+                    <span class="cell-main">
+                      <span class="cell-title truncate" title="${esc(a.summary)}">${esc(a.summary)}</span>
+                      <span class="cell-sub mono tabular truncate">${esc(a.model)} · ${esc(a.tokens)}</span>
+                    </span>
+                    <span>${statusHtml(a.tone, a.status === "running" ? "Measuring" : a.status === "failing" ? "Failed" : "Passed")}</span>
+                    <span class="mono tabular align-r" style="font-size:12px;font-weight:600;color:var(--${a.tone === "wrong" ? "soft" : a.tone});">${esc(a.goalsLabel)}</span>
+                    <span class="mono text-quiet align-r hide-mobile" style="font-size:11.5px;">${esc(a.lane)}</span>
+                  </button>`;
+              }).join("")}
+            </div>`}
+      </section>`;
+
+    return primaryPanel + activityPanel;
+  }
+
+  function renderResearchMainArea() {
+    const emptyOrPaused = state.runState === "empty" || state.runState === "paused_error";
+    const completed = state.runState === "completed";
+    const hyps = getActiveResearchHypotheses();
+    const sources = getActiveResearchSources();
+    const supported = hyps.filter((h) => h.decision === "support").length;
+    const refuted = hyps.filter((h) => h.decision === "refute").length;
+    const totalQuotes = hyps.reduce((s, h) => s + h.quotesCount, 0);
+    const rejected = hyps.reduce((s, h) => s + h.rejectedCount, 0);
+    const hasReport = !emptyOrPaused;
+
+    const primaryPanel = `
+      <section class="panel" aria-label="Research synthesis and question coverage">
+        <div class="panel-head-hero">
+          <div style="min-width:0;flex:1 1 280px;">
+            <div class="panel-kicker">Research topic · <span class="mono">research_progress</span></div>
+            <div class="hero-headline-row">
+              <span class="hero-headline">${supported} / ${hyps.length} questions supported</span>
+              ${refuted ? `<span class="hero-delta tabular text-wrong">· ${refuted} refuted</span>` : ""}
+              <span class="hero-delta tabular ${totalQuotes ? "text-good" : "text-quiet"}">${totalQuotes} verified quotes</span>
+              ${rejected ? `<span class="hero-delta tabular text-wrong">· ${rejected} rejected</span>` : ""}
+            </div>
+            <div class="hero-sub">Tiered LSM compaction write-amplification trade-offs for Gen4 NVMe and ZNS SSDs.</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn ${completed ? "btn-main" : ""}" data-select-item="research:report" ${hasReport ? "" : "disabled"}>
+              ${ICONS.file}
+              <span>${completed ? "Read final report" : "Read draft report"}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="grid-head cols-hyp">
+          <span>Decision</span>
+          <span>Question &amp; hypothesis finding</span>
+          <span>Certainty</span>
+          <span class="align-r">Verified evidence</span>
+        </div>
+
+        <div>
+          ${hyps.map((h) => {
+            const isSel = state.selectedKey === `hyp:${h.id}` || (!state.selectedKey && h.id === "hyp-1");
+            return `
+              <button type="button" class="grid-row cols-hyp ${isSel ? "selected" : ""}" data-select-item="hyp:${h.id}" aria-pressed="${isSel}">
+                <span>${statusHtml(h.tone, h.statusLabel)}</span>
+                <span class="cell-main">
+                  <span class="cell-title truncate" title="${esc(h.question)}"><span class="mono text-quiet" style="font-weight:400;">${h.id}</span> · ${esc(h.question)}</span>
+                  <span class="cell-sub truncate" title="${esc(h.summary)}">${esc(h.summary)}</span>
+                </span>
+                <span>${certHtml(h.certRank, h.certainty, h.tone === "idle" ? "working" : h.tone)}</span>
+                <span class="mono tabular align-r mob-span-2" style="font-size:11.5px;">
+                  <span class="${h.quotesCount ? "text-foreground" : "text-quiet"}">${h.quotesCount} quotes · ${h.sourcesCount} src</span>
+                  ${h.rejectedCount ? `<span class="text-wrong"> · ${h.rejectedCount} rej</span>` : ""}
+                </span>
+              </button>`;
+          }).join("")}
+        </div>
+
+        <div class="panel-foot">
+          <span>${emptyOrPaused ? `${sources.length} seed URLs configured · verbatim citation verification runs against archived source SHA-256 digests.` : "Anti-fabrication gate: every quote verified verbatim against archived source text."}</span>
+          <span class="mono text-quiet" style="font-size:11px;">0 attempts table · Evidence-first layout</span>
+        </div>
+      </section>`;
+
+    const sourcesPanel = `
+      <section class="panel" aria-label="Archived sources and citations">
+        <div class="panel-head">
+          <strong class="panel-title">Archived sources &amp; citations</strong>
+          <span class="mono tabular text-quiet" style="font-size:11.5px;">${emptyOrPaused ? `${sources.length} seeds queued` : `${sources.filter((s) => s.status === "archived").length} archived · ${sources.filter((s) => s.status === "blocked").length} blocked · 0 fabricated`}</span>
+        </div>
+        <div class="grid-head cols-sources">
+          <span>Source title &amp; URL</span>
+          <span>Status</span>
+          <span class="align-r">Quotes</span>
+          <span class="align-r">Digest</span>
+        </div>
+        <div>
+          ${sources.map((s) => {
+            const stTone = s.tone;
+            const stLabel = s.status === "queued" ? "Queued" : s.status === "archived" ? "Archived" : "Blocked";
+            const isSel = state.selectedKey === `src:${s.id}`;
+            return `
+              <button type="button" class="grid-row cols-sources ${isSel ? "selected" : ""}" data-select-item="src:${esc(s.id)}" aria-pressed="${isSel}">
+                <span class="cell-main">
+                  <span class="cell-title truncate" title="${esc(s.title)}">${esc(s.title)}</span>
+                  <span class="cell-sub mono truncate" title="${esc(s.url)}">${esc(s.url)}</span>
+                </span>
+                <span>${statusHtml(stTone, stLabel)}</span>
+                <span class="mono tabular align-r" style="font-size:12px;color:var(--${s.quotes ? "foreground" : "quiet"});">${s.status === "queued" ? "—" : s.status === "blocked" ? "0" : `${s.quotes} verified`}</span>
+                <span class="mono text-quiet align-r hide-mobile" style="font-size:11px;">${esc(s.sha)}</span>
+              </button>`;
+          }).join("")}
+        </div>
+      </section>`;
+
+    return primaryPanel + sourcesPanel;
+  }
+
+  function renderHillClimbMainArea() {
+    const hasPts = state.runState !== "empty" && state.runState !== "paused_error";
+    const primaryPanel = `
+      <section class="panel" aria-label="Hill climb metric trajectory">
+        <div class="panel-head-hero">
+          <div style="min-width:0;">
+            <div class="panel-kicker">query_exec_ms (lower is better) · <span class="mono">metric_series</span></div>
+            <div class="hero-headline-row">
+              <span class="hero-headline tabular">${hasPts ? "18.4 ms" : "—"}</span>
+              ${hasPts ? `<span class="hero-delta tabular text-good">-28.1% vs baseline (25.6 ms)</span>` : `<span class="hero-delta text-quiet">No baseline measured yet</span>`}
+            </div>
+          </div>
+          <span class="text-quiet" style="font-size:12px;">Click a point to load diff</span>
+        </div>
+
+        <div class="guards-strip" aria-label="Guard and secondary metrics">
+          <span style="font-weight:600;color:var(--foreground);font-size:11.5px;">Guards</span>
+          <span class="guard-item">${statusHtml(hasPts ? "good" : "idle", hasPts ? "peak_mem_mb 312 <= 512" : "peak_mem_mb <= 512")}</span>
+          <span class="guard-item">${statusHtml(hasPts ? "good" : "idle", hasPts ? "correctness_diff 0 == 0" : "correctness_diff == 0")}</span>
+          <span class="mono text-quiet" style="font-size:11.5px;margin-left:auto;">Secondary: plan_ms ${hasPts ? "1.4 ms" : "—"} · cache_hit ${hasPts ? "94.2%" : "—"}</span>
+        </div>
+
+        ${renderHillStepChart()}
+      </section>`;
+
+    const rows = hasPts ? [...HILL_POINTS].reverse() : [];
+    const lineagePanel = `
+      <section class="panel" aria-label="Champion lineage and recent attempts">
+        <div class="panel-head">
+          <strong class="panel-title">Champion lineage &amp; recent attempts</strong>
+          <span class="text-quiet" style="font-size:12px;">Select row to inspect diff &amp; verdict</span>
+        </div>
+        ${!rows.length
+          ? `<div style="padding:20px;text-align:center;font-size:12.5px;color:var(--quiet);">No attempts recorded for this run yet.</div>`
+          : `
+            <div class="grid-head cols-attempts">
+              <span>#</span>
+              <span>Change summary</span>
+              <span>Status</span>
+              <span class="align-r">Delta</span>
+              <span class="align-r">Lane</span>
+            </div>
+            <div>
+              ${rows.map((p) => {
+                const isSel = (state.selectedKey || "hc-6") === p.id;
+                const tone = p.status === "promoted" ? "good" : p.status === "held" ? "needs" : p.status === "invalid" || p.status === "regressed" ? "wrong" : "idle";
+                const lbl = p.id === "hc-6" ? "Champion" : p.status === "promoted" ? "Promoted" : p.status === "held" ? "Held" : p.status === "invalid" ? "Invalid" : p.status === "regressed" ? "Regressed" : "Neutral";
+                return `
+                  <button type="button" class="grid-row cols-attempts ${isSel ? "selected" : ""}" data-select-item="${p.id}" aria-pressed="${isSel}">
+                    <span class="mono tabular text-quiet" style="font-size:12px;">#${p.seq}</span>
+                    <span class="cell-main">
+                      <span class="cell-title truncate" title="${esc(p.summary)}">${esc(p.summary)}</span>
+                      <span class="cell-sub mono tabular">p=${p.pVal} · n=${p.n} · ${p.value} ms</span>
+                    </span>
+                    <span>${statusHtml(tone, lbl)}</span>
+                    <span class="mono tabular align-r" style="font-size:12px;font-weight:600;color:var(--${p.better === true ? "good" : p.better === false ? "wrong" : "quiet"});">${esc(p.delta)}</span>
+                    <span class="mono text-quiet align-r hide-mobile" style="font-size:11.5px;">${esc(p.lane)}</span>
+                  </button>`;
+              }).join("")}
+            </div>`}
+      </section>`;
+
+    return primaryPanel + lineagePanel;
+  }
+
+  function renderCustomPluginMainArea() {
+    const hasPts = state.runState !== "empty" && state.runState !== "paused_error";
+    const tierBar = `
+      <div class="plugin-tier-bar" aria-label="Mockup plugin fallback tier preview">
+        <span style="color:var(--soft);"><strong>Third-party campaign plugin</strong> · test extension &amp; fallback tiers:</span>
+        <div class="seg-light" role="group" aria-label="Plugin rendering tier">
+          <button type="button" data-custom-tier="tier2" aria-pressed="${state.customTier === "tier2"}">Tier 2: Custom UI (run.summary.main)</button>
+          <button type="button" data-custom-tier="tier1" aria-pressed="${state.customTier === "tier1"}">Tier 1: Declarative (0 JS)</button>
+          <button type="button" data-custom-tier="error_fallback" aria-pressed="${state.customTier === "error_fallback"}">ErrorBoundary → Tier 1</button>
+          <button type="button" data-custom-tier="core_fallback" aria-pressed="${state.customTier === "core_fallback"}">Core Fallback</button>
+        </div>
+      </div>`;
+
+    let primaryPanel = "";
+
+    if (state.customTier === "tier2") {
+      primaryPanel = `
+        <section class="panel" aria-label="Custom plugin Pareto frontier">
+          <div class="panel-head-hero">
+            <div style="min-width:0;">
+              <div class="panel-kicker">Pareto frontier: latency_ms (min) × top1_acc_pct (max) · <span class="mono">slot: run.summary.main</span></div>
+              <div class="hero-headline-row">
+                <span class="hero-headline tabular">${hasPts ? "5 Pareto-optimal candidates" : "0 candidates"}</span>
+                ${hasPts ? `<span class="hero-delta tabular text-good">Hypervolume 0.842 (+11.4%)</span>` : `<span class="hero-delta text-quiet">Waiting for first sweep</span>`}
+              </div>
+            </div>
+            <span class="text-quiet" style="font-size:12px;">Click a point to inspect trade-off &amp; diff</span>
+          </div>
+          ${renderParetoChart()}
+          <div class="panel-foot">
+            <span>Rendered by plugin <span class="mono">pareto-frontier@0.4.0</span> via Magnesium runtime bridge (wrapped in <span class="mono">PluginErrorBoundary</span>).</span>
+            <span class="mono text-quiet" style="font-size:11px;">0 KB when plugin disabled</span>
+          </div>
+        </section>`;
+    } else if (state.customTier === "tier1" || state.customTier === "error_fallback") {
+      const crashNotice = state.customTier === "error_fallback"
+        ? `
+          <div class="alert-needs" role="status">
+            <span><strong>Plugin view "pareto-frontier" threw an error</strong> (<span class="mono">TypeError: Cannot read properties of undefined</span>) — degraded cleanly to Tier 1 declarative summary.</span>
+            <button type="button" class="btn btn-xs" data-custom-tier="tier2">${ICONS.refresh}<span>Retry plugin view</span></button>
+          </div>`
+        : "";
+      primaryPanel = `
+        ${crashNotice}
+        <section class="panel" aria-label="Declarative campaign overview">
+          <div class="panel-head-hero">
+            <div style="min-width:0;">
+              <div class="panel-kicker">Declarative Tier 1 blocks (0 plugin JS) · <span class="mono">fact_grid + progress_list</span></div>
+              <div class="hero-headline-row">
+                <span class="hero-headline tabular">${hasPts ? "5 Pareto-optimal candidates" : "Awaiting evaluations"}</span>
+                ${hasPts ? `<span class="hero-delta tabular text-good">HV 0.842</span>` : ""}
+              </div>
+            </div>
+            <span class="mono text-quiet" style="font-size:11.5px;">100% REST · MCP · CLI parity</span>
+          </div>
+          <div class="fact-grid">
+            <div class="fact-cell"><span class="fact-lbl">Hypervolume</span><span class="fact-val mono tabular text-good">${hasPts ? "0.842" : "—"}</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Best accuracy</span><span class="fact-val mono tabular">${hasPts ? "94.6% (#8)" : "—"}</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Fastest latency</span><span class="fact-val mono tabular">${hasPts ? "9.2 ms (#6)" : "—"}</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Constraints held</span><span class="fact-val mono tabular">${hasPts ? "8 / 8 (100%)" : "—"}</span></div>
+          </div>
+          <div class="grid-head cols-proglist">
+            <span>Status</span>
+            <span>Objective axis / constraint</span>
+            <span class="align-r">Best reading</span>
+            <span>Target coverage</span>
+          </div>
+          <div>
+            ${[
+              { id: "pr-8", tone: hasPts ? "good" : "idle", st: hasPts ? "Target met" : "Pending", lbl: "Top-1 Accuracy (ImageNet-mini)", sub: "maximize top1_acc_pct · constraint >= 92.0%", val: hasPts ? "94.6%" : "—", pct: hasPts ? 100 : 0, tag: hasPts ? "+2.6% over floor" : "—" },
+              { id: "pr-6", tone: hasPts ? "good" : "idle", st: hasPts ? "Target met" : "Pending", lbl: "NPU Inference Latency (p50)", sub: "minimize latency_ms · constraint <= 15.0 ms", val: hasPts ? "9.2 ms" : "—", pct: hasPts ? 100 : 0, tag: hasPts ? "-5.8 ms headroom" : "—" },
+              { id: "pr-5", tone: hasPts ? "working" : "idle", st: hasPts ? "Exploring" : "Pending", lbl: "Model Weight Size (INT8)", sub: "minimize size_mb · target <= 6.0 MB", val: hasPts ? "6.4 MB" : "—", pct: hasPts ? 88 : 0, tag: hasPts ? "+0.4 MB over" : "—" },
+            ].map((row) => `
+              <button type="button" class="grid-row cols-proglist" data-select-item="${row.id}">
+                <span>${statusHtml(row.tone, row.st)}</span>
+                <span class="cell-main"><span class="cell-title truncate">${esc(row.lbl)}</span><span class="cell-sub mono truncate">${esc(row.sub)}</span></span>
+                <span class="cell-val align-r tabular">${esc(row.val)}</span>
+                <span class="mob-span-2">${utilBarHtml(row.pct, row.tone, row.tag)}</span>
+              </button>`).join("")}
+          </div>
+        </section>`;
+    } else {
+      // Core Mode-Neutral Fallback (no plugin installed / no custom overview)
+      primaryPanel = `
+        <section class="panel" aria-label="Generic campaign fallback overview">
+          <div class="panel-head-hero">
+            <div style="min-width:0;">
+              <div class="panel-kicker">Mode-neutral Core fallback · <span class="mono">pareto</span> (no overview plugin active)</div>
+              <div class="hero-headline-row">
+                <span class="hero-headline tabular">${hasPts ? "8 attempts recorded" : "No attempts recorded yet"}</span>
+                <span class="hero-delta text-quiet">${hasPts ? "6 accepted · 2 declined" : "Waiting for runner"}</span>
+              </div>
+              <div class="hero-sub">Optimize mobile vision quantization along the latency vs. accuracy Pareto frontier without exceeding 15 ms or dropping below 92% accuracy.</div>
+            </div>
+          </div>
+          <div style="padding:14px 16px;display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--soft);">
+              <span>Verdict distribution</span>
+              <span class="mono tabular text-quiet">${hasPts ? "6 passed · 2 neutral · 0 invalid" : "0 verdicts"}</span>
+            </div>
+            <div class="sharebar" role="img" aria-label="Verdict distribution">
+              ${hasPts
+                ? `<span class="sharebar-seg" style="flex:6;background:var(--good);"></span><span class="sharebar-seg" style="flex:2;background:var(--idle-bar);"></span>`
+                : `<span class="sharebar-seg" style="flex:1;background:var(--muted);"></span>`}
+            </div>
+          </div>
+          <div class="panel-foot">
+            <span>No bogus <span class="mono">time_s (lower is better)</span> fallback chart — clean mode-neutral summary when no campaign plugin is enabled.</span>
+          </div>
+        </section>`;
+    }
+
+    const attempts = hasPts ? [...PARETO_POINTS].reverse().slice(0, 5) : [];
+    const activityPanel = `
+      <section class="panel" aria-label="Evaluated candidates">
+        <div class="panel-head">
+          <strong class="panel-title">Recent candidates</strong>
+          <span class="text-quiet" style="font-size:12px;">Select row to inspect coordinates &amp; diff</span>
+        </div>
+        ${!attempts.length
+          ? `<div style="padding:20px;text-align:center;font-size:12.5px;color:var(--quiet);">No candidates evaluated yet.</div>`
+          : `
+            <div class="grid-head cols-candidates">
+              <span>#</span>
+              <span>Candidate change</span>
+              <span>Status</span>
+              <span class="align-r">Coordinates</span>
+              <span class="align-r">Commit</span>
+            </div>
+            <div>
+              ${attempts.map((p) => {
+                const isSel = (state.selectedKey || "pr-5") === p.id;
+                return `
+                  <button type="button" class="grid-row cols-candidates ${isSel ? "selected" : ""}" data-select-item="${p.id}" aria-pressed="${isSel}">
+                    <span class="mono tabular text-quiet" style="font-size:12px;">#${p.seq}</span>
+                    <span class="cell-main"><span class="cell-title truncate">${esc(p.summary)}</span></span>
+                    <span>${statusHtml(p.frontier ? "good" : "idle", p.frontier ? "Frontier" : "Dominated")}</span>
+                    <span class="mono tabular align-r" style="font-size:11.5px;font-weight:600;white-space:nowrap;color:var(--${p.frontier ? "good" : "quiet"});">${p.lat}ms · ${p.acc}%</span>
+                    <span class="mono text-quiet align-r hide-mobile" style="font-size:11px;">${p.commit}</span>
+                  </button>`;
+              }).join("")}
+            </div>`}
+      </section>`;
+
+    return tierBar + primaryPanel + activityPanel;
+  }
+
+  // =========================================================================
+  // Other Run Tabs (Live trace · Attempts/Sources · Results · Journal — 0 dead tabs)
+  // =========================================================================
+  function renderSecondaryTab() {
+    const meta = getRunMeta();
+    if (state.tab === "live") {
+      return renderTraceContent(true);
+    }
+    if (state.tab === "attempts") {
+      if (state.mode === "goal") return renderGoalMainArea();
+      if (state.mode === "hill_climb") return renderHillClimbMainArea();
+      return renderCustomPluginMainArea();
+    }
+    if (state.tab === "sources") {
+      return renderResearchMainArea();
+    }
+    if (state.tab === "results") {
+      if (state.mode === "research") {
+        const emptyOrPaused = state.runState === "empty" || state.runState === "paused_error";
+        const archivedCount = getActiveResearchSources().filter((s) => s.status === "archived").length;
+        return `
+          <section class="panel">
+            <div class="panel-head">
+              <strong class="panel-title">Synthesized Research Report (Markdown)</strong>
+              <span class="mono text-quiet" style="font-size:11.5px;">${emptyOrPaused ? "kb:doc · awaiting primary sources" : `kb:doc · verified against ${archivedCount} archived sources`}</span>
+            </div>
+            <div style="padding:16px;" class="md-report">
+              ${emptyOrPaused
+                ? `<p class="text-quiet">No synthesized report yet. Once seed URLs are archived and verbatim quotes pass SHA-256 verification, the Markdown synthesis renders here.</p>`
+                : renderMarkdownReportHtml()}
+            </div>
+          </section>`;
+      }
+      if (state.mode === "goal") {
+        const gStatus = state.runState === "completed"
+          ? { tone: "good", label: "All goals verified" }
+          : state.runState === "paused_error"
+            ? { tone: "needs", label: "Blocked" }
+            : state.runState === "empty"
+              ? { tone: "idle", label: "Pending" }
+              : { tone: "working", label: "In progress" };
+        return `
+          <section class="panel">
+            <div class="panel-head">
+              <strong class="panel-title">Goal Verification Matrix</strong>
+              ${statusHtml(gStatus.tone, gStatus.label)}
+            </div>
+            <div style="padding:14px 16px;font-size:12.5px;color:var(--soft);">
+              Results replaces the old hill-climb <span class="mono">StepChart</span> with the mode's verification summary and run provenance facts.
+            </div>
+            <div class="fact-grid">
+              <div class="fact-cell"><span class="fact-lbl">Run ID</span><span class="fact-val mono">${meta.runId}</span></div>
+              <div class="fact-cell"><span class="fact-lbl">Campaign mode</span><span class="fact-val mono">goal</span></div>
+              <div class="fact-cell"><span class="fact-lbl">Compute</span><span class="fact-val mono">${esc(meta.machine)}</span></div>
+              <div class="fact-cell"><span class="fact-lbl">Model usage</span><span class="fact-val mono tabular">${meta.usageVal} ${meta.usageCost || ""}</span></div>
+            </div>
+          </section>`;
+      }
+      return `
+        <section class="panel">
+          <div class="panel-head">
+            <strong class="panel-title">Verification Summary &amp; Run Details</strong>
+            <span class="mono text-quiet" style="font-size:11.5px;">${meta.runId}</span>
+          </div>
+          <div class="fact-grid">
+            <div class="fact-cell"><span class="fact-lbl">Mode</span><span class="fact-val mono">${esc(meta.modeLabel)}</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Plugin</span><span class="fact-val mono">${esc(meta.pluginAttr)}</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Compute</span><span class="fact-val mono">${esc(meta.machine)}</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Usage</span><span class="fact-val mono tabular">${meta.usageVal} ${meta.usageCost || ""}</span></div>
+          </div>
+        </section>`;
+    }
+    // Journal tab (demonstrating added "Research" writer bucket + Markdown preview)
+    const buckets = ["all", "records", "workers", "planner", "advisors", "research"];
+    const entries = [
+      { id: "j1", bucket: "records", kind: "verdict", title: "Goal check verdict · Attempt #8 (2/5 goals met)", meta: "records · 4m ago", body: "unit-tests: pass (exit 0)\nparse-throughput: pass (442 >= 400 MB/s)\nwasm-bundle-size: fail (148 > 128 KiB)\nutf8-fuzz-corpus: fail (3 corpus failures)" },
+      { id: "j2", bucket: "research", kind: "doc", title: "Research synthesis draft — NVMe LSM compaction", meta: "research · 11m ago", body: "# Research Report\nVerified 14 quotes across 4 archived sources (0 fabricated)." },
+      { id: "j3", bucket: "advisors", kind: "finding", title: "Reviewer note on SIMD load boundary", meta: "advisor:reviewer · 18m ago", body: "Require bounds check i + 16 <= buf.len() before v128_load." },
+    ].filter((e) => state.journalFilter === "all" || e.bucket === state.journalFilter);
+
+    return `
+      <section class="panel">
+        <div class="panel-head">
+          <strong class="panel-title">Run Journal (KB records)</strong>
+          <div class="seg-light" role="group" aria-label="Filter journal writer">
+            ${buckets.map((b) => `<button type="button" data-journal-filter="${b}" aria-pressed="${state.journalFilter === b}">${b[0].toUpperCase() + b.slice(1)}</button>`).join("")}
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;">
+          ${entries.map((e) => `
+            <div style="padding:12px 16px;border-top:1px solid var(--border);">
+              <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+                <strong style="font-size:13px;">${esc(e.title)}</strong>
+                <span class="mono text-quiet" style="font-size:11px;">${esc(e.meta)}</span>
+              </div>
+              <pre class="code-pre" style="padding:8px 10px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--sidebar);white-space:pre-wrap;">${esc(e.body)}</pre>
+            </div>`).join("")}
+        </div>
+      </section>`;
+  }
+
+  function renderMarkdownReportHtml() {
+    const hyps = getActiveResearchHypotheses();
+    const sources = getActiveResearchSources();
+    const archivedCount = sources.filter((s) => s.status === "archived").length;
+    const blockedCount = sources.filter((s) => s.status === "blocked").length;
+    const totalQuotes = hyps.reduce((s, h) => s + h.quotesCount, 0);
+    const completed = state.runState === "completed";
+    return `
+      <h2>Tiered LSM Compaction Trade-offs on NVMe &amp; ZNS</h2>
+      <p>Synthesized from <strong>${archivedCount} archived primary sources</strong> with <strong>${totalQuotes} verified verbatim quotes</strong> (0 fabricated citations; ${blockedCount} blocked seed URL excluded).</p>
+      <h3>Key Findings</h3>
+      <ul>
+        <li><strong>Lazy leveling (Dostoevsky)</strong> reduces write amplification by <code>34%–41%</code> under balanced 50/50 read-write mixes with <code>&lt;6%</code> point-lookup overhead.</li>
+        <li><strong>Sub-compaction concurrency</strong> peaks around <code>4 threads</code> on Gen4 NVMe before foreground p99 latency degrades <code>2.1x</code> under queue contention.</li>
+        <li><strong>ZNS zone-aligned SSTables (ZenFS)</strong> remove device FTL GC cliffs, improving p99.9 write latency by <code>2.8x</code>.</li>
+      </ul>
+      <blockquote>"Lazy leveling removes the worst-case write amplification penalty of leveling across all but the largest run while preserving bounded read cost." — <span class="mono">src_a1b2c3</span></blockquote>
+      <h3>${completed ? "Refuted Hypothesis" : "Open Uncertainty"}</h3>
+      <p>${completed
+        ? `<code>hyp-4</code> (learned bloom filters vs. Ribbon filters) was <strong>refuted</strong> against <code>src_rib99</code>: Ribbon filters maintain near-optimal space without retraining as key distributions shift.`
+        : `<code>hyp-4</code> (learned bloom filters vs. Ribbon filters) was flagged by the oscillation breaker after 3 rounds because synthetic space savings did not survive key-distribution drift.`}</p>`;
+  }
+
+  // =========================================================================
+  // Right BesidePanel Inspector Content (Live Trace · Context Detail · Steer)
+  // =========================================================================
+  function renderTraceContent(asCard) {
+    let rows;
+    if (state.runState === "empty") {
+      rows = [
+        { id: "tr-1", who: "control", tone: "working", title: `Run initialized (${state.mode}) — awaiting first worker turn`, meta: "15s ago", body: `mode: ${state.mode}\nstatus: running\nattempts: 0` },
+        { id: "tr-2", who: "control", tone: "idle", title: "Campaign manifest validated and RunOverview projection ready", meta: "18s ago", body: `mode: ${state.mode}\npolicy: runs:read\nfallback: declarative` },
+      ];
+    } else if (state.mode === "research") {
+      rows = state.runState === "paused_error"
+        ? [
+            { id: "tr-1", who: "research", tone: "wrong", title: "Model turn failed: HostStreamFailed (3/3 errors — run paused)", meta: "12s ago", body: "reason: trial_err\nstreak: 3/3\nerror: Model turn failed: HostStreamFailed\naction: paused run before seed fetch" },
+            { id: "tr-2", who: "control", tone: "idle", title: "Queued 5 seed URLs awaiting model recovery", meta: "2m ago", body: "seeds: 5\narchived: 0\nblocked: 0" },
+          ]
+        : [
+            { id: "tr-1", who: "research", tone: "good", title: "Verified 4 verbatim quotes against src_a1b2c3 (SHA-256 matched)", meta: "2m ago", body: "sourceId: src_a1b2c3\nurl: https://example.org/papers/dostoevsky-2018\nsha256: 8f41c2a9e013\nverified: 4, rejected: 0" },
+            { id: "tr-2", who: "control", tone: state.runState === "completed" ? "good" : "needs", title: state.runState === "completed" ? "Resolved hyp-4 (Refuted) with 3 verified quotes from src_rib99" : "Oscillation breaker paused hyp-4 after 3 inconclusive rounds", meta: "4m ago", body: state.runState === "completed" ? "hypothesisId: hyp-4\ndecision: refute\nsourceId: src_rib99\nverified: 3" : "hypothesisId: hyp-4\nrounds: [inconclusive, pivot, inconclusive]\naction: flagged stalled" },
+            { id: "tr-3", who: "control", tone: "wrong", title: "Seed fetch blocked: HTTP 403 on paywalled PDF", meta: "8m ago", body: "url: https://example.org/paywalled/zns-enterprise-benchmark.pdf\nstatus: 403 Forbidden" },
+          ];
+    } else {
+      rows = state.runState === "paused_error"
+        ? [
+            { id: "tr-1", who: "lane-1", tone: "wrong", title: "Model turn failed: HostStreamFailed (3/3 errors — trial loop paused)", meta: "12s ago", body: "reason: trial_err\nstreak: 3/3\nerror: Model turn failed: HostStreamFailed\naction: paused run & opened recoverable alert" },
+            { id: "tr-2", who: "control", tone: "idle", title: "Zero attempts evaluated before pause", meta: "2m ago", body: `mode: ${state.mode}\nattempts: 0\nrecoverable: true` },
+          ]
+        : [
+            { id: "tr-1", who: "lane-1", tone: state.runState === "completed" ? "good" : "working", title: state.runState === "completed" ? "All configured goals verified and reviewer audit passed" : "Running goal_check: wasm-bundle-size (scripts/check-size.sh)", meta: "12s ago", body: state.runState === "completed" ? "attempt: #11\nverdict: passed\nreview: clean" : "jobId: job_goal_wasm_size_9\ngoalId: wasm-bundle-size\ncommand: scripts/check-size.sh dist/parser.wasm" },
+            { id: "tr-2", who: "judge", tone: "good", title: "Evaluated Attempt #8: 2/5 goals met (unit-tests, parse-throughput)", meta: "3m ago", body: "judgePlugin: thermite-stat-judge@1.0.0\nverifiersPassed: 0\nthresholdsPassed: 0\ngoalChecks: 5 recorded in Verdict.details" },
+            { id: "tr-3", who: "control", tone: "idle", title: "Persisted RunOverview projection (0 SQL migrations)", meta: "3m ago", body: "mode: " + state.mode + "\nblocks: 1 primary + activity\npolicy: runs:read" },
+          ];
+    }
+
+    const listHtml = `
+      <div class="trace-list">
+        ${rows.map((r) => {
+          const open = !!state.expandedTraces[r.id];
+          return `
+            <div class="trace-row">
+              <button type="button" class="trace-btn" data-toggle-trace="${r.id}" aria-expanded="${open}">
+                <span class="dot dot-${r.tone}" aria-hidden="true"></span>
+                <span class="mono text-quiet" style="font-size:11px;flex-shrink:0;">${esc(r.who)}</span>
+                <span class="truncate" style="flex:1;font-weight:600;color:var(--foreground);">${esc(r.title)}</span>
+                <span class="mono text-quiet" style="font-size:11px;flex-shrink:0;">${esc(r.meta)}</span>
+              </button>
+              ${open ? `<div class="trace-body">${esc(r.body)}</div>` : ""}
+            </div>`;
+        }).join("")}
+      </div>`;
+
+    return asCard
+      ? `<section class="panel"><div class="panel-head"><strong class="panel-title">Live trace</strong>${statusHtml("good", "NATS LIVE")}</div><div style="padding:12px;">${listHtml}</div></section>`
+      : listHtml;
+  }
+
+  function renderInspectorDetail() {
+    const emptyOrPaused = state.runState === "empty" || state.runState === "paused_error";
+
+    // Mode 1: Goal
+    if (state.mode === "goal") {
+      const attempts = getActiveGoalAttempts();
+      if (state.selectedKey.startsWith("att-") && attempts.length) {
+        const a = attempts.find((x) => x.id === state.selectedKey) || attempts[0];
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="mono" style="font-weight:600;font-size:14px;">Attempt #${a.seq}</span>
+            ${statusHtml(a.tone, a.goalsLabel)}
+          </div>
+          <div style="font-size:13px;font-weight:600;">${esc(a.summary)}</div>
+          <div class="mono text-quiet" style="font-size:11.5px;">${esc(a.lane)} · ${esc(a.commit)} · ${esc(a.model)}</div>
+          ${renderDiffBox("src/scanner.rs", a.diff)}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs" data-toast="Rejudge queued for Attempt #${a.seq}">${ICONS.refresh}<span>Rejudge</span></button>
+            <button type="button" class="btn btn-red btn-xs" data-toast="Marked Attempt #${a.seq} invalid">Invalidate</button>
+          </div>`;
+      }
+      const goals = getActiveGoals();
+      const gid = state.selectedKey.startsWith("goal:") ? state.selectedKey.slice(5) : goals[2]?.id || goals[0]?.id;
+      const g = goals.find((x) => x.id === gid) || goals[0];
+      const sm = goalStatusMeta(g.cur.status);
+      const linkedAtt = attempts.find((a) => `#${a.seq}` === g.cur.attempt);
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="mono" style="font-weight:600;font-size:13.5px;">${esc(g.id)}</span>
+          ${statusHtml(sm.tone, sm.label)}
+        </div>
+        <div style="font-size:13px;font-weight:600;color:var(--foreground);">${esc(g.label)}</div>
+        <div class="code-box">
+          <div class="code-head"><span>Verifier command</span><span>Target: ${esc(g.targetLabel)}</span></div>
+          <pre class="code-pre">${esc(g.command)}</pre>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--sidebar);font-size:12px;">
+          <span class="text-quiet">Latest reading</span>
+          <span class="mono tabular" style="font-weight:600;">${esc(g.cur.actual)} <span class="text-quiet">(${esc(g.cur.dist)})</span></span>
+        </div>
+        <div class="code-box">
+          <div class="code-head"><span>Goal check output</span><span>${esc(g.cur.attempt)}</span></div>
+          <pre class="code-pre" style="white-space:pre-wrap;">${esc(g.cur.log)}</pre>
+        </div>
+        ${linkedAtt ? renderDiffBox(`Attempt ${g.cur.attempt} · src/scanner.rs`, linkedAtt.diff) : ""}`;
+    }
+
+    // Mode 2: Research
+    if (state.mode === "research") {
+      const hyps = getActiveResearchHypotheses();
+      const sources = getActiveResearchSources();
+      if (state.selectedKey === "research:report") {
+        if (emptyOrPaused) {
+          return `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong style="font-size:13.5px;">Synthesized Report</strong>
+              ${statusHtml("idle", "Pending")}
+            </div>
+            <div style="font-size:12.5px;color:var(--soft);">No draft report yet — synthesis starts after primary sources are archived and verbatim quotes pass SHA-256 verification.</div>`;
+        }
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong style="font-size:13.5px;">${state.runState === "completed" ? "Final Synthesized Report" : "Draft Synthesized Report"}</strong>
+            ${statusHtml("good", "Verified")}
+          </div>
+          <div class="md-report">${renderMarkdownReportHtml()}</div>`;
+      }
+      if (state.selectedKey.startsWith("src:")) {
+        const sid = state.selectedKey.slice(4);
+        const s = sources.find((x) => x.id === sid) || sources[0];
+        const stLabel = s.status === "queued" ? "Queued" : s.status === "archived" ? "Archived" : "Blocked";
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="mono" style="font-weight:600;">${esc(s.id)}</span>
+            ${statusHtml(s.tone, stLabel)}
+          </div>
+          <div style="font-size:13px;font-weight:600;">${esc(s.title)}</div>
+          <div class="mono text-quiet" style="font-size:11.5px;word-break:break-all;">${esc(s.url)}</div>
+          <div class="code-box">
+            <div class="code-head"><span>${s.status === "archived" ? "Archived excerpt" : s.status === "queued" ? "Fetch status" : "Fetch error"}</span><span>${esc(s.sha)} · ${esc(s.bytes)}</span></div>
+            <pre class="code-pre" style="white-space:pre-wrap;">${esc(s.excerpt || s.reason)}</pre>
+          </div>`;
+      }
+      const hid = state.selectedKey.startsWith("hyp:") ? state.selectedKey.slice(4) : "hyp-1";
+      const h = hyps.find((x) => x.id === hid) || hyps[0];
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="mono" style="font-weight:600;">${esc(h.id)}</span>
+          ${statusHtml(h.tone, h.statusLabel)}
+        </div>
+        <div style="font-size:13px;font-weight:600;">${esc(h.question)}</div>
+        <div style="font-size:12.5px;color:var(--soft);">${esc(h.summary)}</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;">
+          <span class="text-quiet">Certainty</span>
+          ${certHtml(h.certRank, h.certainty, h.tone === "idle" ? "working" : h.tone)}
+        </div>
+        <div style="font-size:12px;font-weight:600;color:var(--foreground);margin-top:2px;">Verbatim citations (${h.quotes.length})</div>
+        ${!h.quotes.length
+          ? `<div style="padding:10px 12px;border:1px dashed var(--input);border-radius:var(--r-md);font-size:12px;color:var(--quiet);">No verbatim quotes verified yet.</div>`
+          : h.quotes.map((q) => `
+            <div class="quote-card ${q.rejected ? "rejected" : ""}">
+              <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+                <span class="mono" style="font-size:11px;font-weight:600;color:var(--${q.rejected ? "wrong" : "good"});">${q.rejected ? "Rejected (not verbatim)" : "Verified verbatim"}</span>
+                <span class="quote-meta">${esc(q.sourceId)}</span>
+              </div>
+              <p class="quote-text">"${esc(q.quote)}"</p>
+              <div class="quote-meta">${esc(q.title)}</div>
+            </div>`).join("")}`;
+    }
+
+    // Mode 3: Hill Climb
+    if (state.mode === "hill_climb") {
+      if (emptyOrPaused) {
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="mono" style="font-weight:600;font-size:13.5px;">query_exec_ms</span>
+            ${statusHtml(state.runState === "paused_error" ? "needs" : "idle", state.runState === "paused_error" ? "Paused" : "Awaiting baseline")}
+          </div>
+          <div style="font-size:12.5px;color:var(--soft);">${state.runState === "paused_error"
+            ? "Run paused after 3 model stream errors before the A/A baseline and Attempt #1 completed."
+            : "Awaiting A/A noise baseline and Attempt #1. Select a chart point or attempt once evaluations start."}</div>
+          <div class="fact-grid" style="border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;">
+            <div class="fact-cell"><span class="fact-lbl">Direction</span><span class="fact-val mono">lower is better</span></div>
+            <div class="fact-cell"><span class="fact-lbl">Attempts</span><span class="fact-val mono tabular">0 recorded</span></div>
+          </div>`;
+      }
+      const p = HILL_POINTS.find((x) => x.id === state.selectedKey) || HILL_POINTS[5];
+      const tone = p.status === "promoted" ? "good" : p.status === "held" ? "needs" : p.status === "invalid" || p.status === "regressed" ? "wrong" : "idle";
+      const lbl = p.id === "hc-6" ? "Champion" : p.status === "promoted" ? "Promoted" : p.status === "held" ? "Held" : p.status === "invalid" ? "Invalid" : p.status === "regressed" ? "Regressed" : "Neutral";
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="mono" style="font-weight:600;font-size:14px;">Attempt #${p.seq}</span>
+          ${statusHtml(tone, lbl)}
+        </div>
+        <div style="font-size:13px;font-weight:600;">${esc(p.summary)}</div>
+        <div class="mono text-quiet tabular" style="font-size:11.5px;">${p.value} ms (${p.delta}) · p=${p.pVal} · n=${p.n} blocks · ${p.commit}</div>
+        ${renderDiffBox("executor/hash_join.rs", p.diff)}
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-xs" data-toast="Rejudge requested for #${p.seq}">${ICONS.refresh}<span>Rejudge</span></button>
+          <button type="button" class="btn btn-red btn-xs" data-toast="Invalidated #${p.seq}">Invalidate</button>
+          ${p.id !== "hc-6" ? `<button type="button" class="btn btn-main btn-xs" data-toast="Promoted #${p.seq} as champion">Promote</button>` : ""}
+        </div>`;
+    }
+
+    // Mode 4: Custom Plugin (Pareto)
+    if (emptyOrPaused) {
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="mono" style="font-weight:600;font-size:13.5px;">pareto-frontier</span>
+          ${statusHtml(state.runState === "paused_error" ? "needs" : "idle", state.runState === "paused_error" ? "Paused" : "Pending")}
+        </div>
+        <div style="font-size:12.5px;color:var(--soft);">${state.runState === "paused_error"
+          ? "Run paused after 3 model stream errors before any Pareto candidate was evaluated."
+          : "No Pareto candidates evaluated yet. Select a point once the plugin sweep produces candidates."}</div>
+        <div class="fact-grid" style="border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;">
+          <div class="fact-cell"><span class="fact-lbl">Constraints</span><span class="fact-val mono">lat &lt;= 15 ms</span></div>
+          <div class="fact-cell"><span class="fact-lbl">Accuracy floor</span><span class="fact-val mono">acc &gt;= 92.0%</span></div>
+        </div>`;
+    }
+    const p = PARETO_POINTS.find((x) => x.id === state.selectedKey) || PARETO_POINTS[4];
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span class="mono" style="font-weight:600;font-size:14px;">Candidate #${p.seq}</span>
+        ${statusHtml(p.frontier ? "good" : "idle", p.frontier ? "Pareto optimal" : "Dominated")}
+      </div>
+      <div style="font-size:13px;font-weight:600;">${esc(p.summary)}</div>
+      <div class="fact-grid" style="border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;">
+        <div class="fact-cell"><span class="fact-lbl">Latency (min)</span><span class="fact-val mono tabular">${p.lat} ms</span></div>
+        <div class="fact-cell"><span class="fact-lbl">Top-1 Acc (max)</span><span class="fact-val mono tabular">${p.acc}%</span></div>
+      </div>
+      ${renderDiffBox("quant/mixed_precision.py", "@@ -31,3 +31,6 @@ def quantize_plan(layer):\n-    return QuantSpec(bits=8, sym=True)\n+    if layer.is_boundary: return QuantSpec(dtype=\"fp16\")\n+    return QuantSpec(bits=8, per_channel=True)")}`;
+  }
+
+  function renderDiffBox(title, diffText) {
+    const lines = diffText.split("\n").map((ln) => {
+      if (ln.startsWith("+")) return `<span class="diff-add">${esc(ln)}</span>`;
+      if (ln.startsWith("-")) return `<span class="diff-del">${esc(ln)}</span>`;
+      if (ln.startsWith("@@")) return `<span class="diff-hunk">${esc(ln)}</span>`;
+      return esc(ln);
+    }).join("\n");
+    return `
+      <div class="code-box">
+        <div class="code-head"><span>${esc(title)}</span><span>unified diff</span></div>
+        <pre class="code-pre">${lines}</pre>
+      </div>`;
+  }
+
+  function renderSteerTab() {
+    const dirs = state.directives[state.mode] || [];
+    return `
+      <form id="steerForm" style="display:flex;flex-direction:column;gap:9px;">
+        <div style="font-size:12.5px;font-weight:600;">Send steering directive</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <select class="select" id="steerKind" aria-label="Directive kind">
+            <option value="focus" ${state.steerKind === "focus" ? "selected" : ""}>Focus</option>
+            <option value="avoid" ${state.steerKind === "avoid" ? "selected" : ""}>Avoid</option>
+            <option value="constraint" ${state.steerKind === "constraint" ? "selected" : ""}>Constraint</option>
+          </select>
+          <select class="select" id="steerLane" aria-label="Target lane">
+            <option value="">All lanes</option>
+            <option value="lane-1" ${state.steerLane === "lane-1" ? "selected" : ""}>lane-1</option>
+            <option value="lane-2" ${state.steerLane === "lane-2" ? "selected" : ""}>lane-2</option>
+          </select>
+        </div>
+        <textarea class="textarea" id="steerText" placeholder="Write a concise directive or AVOID carve-out...">${esc(state.steerDraft)}</textarea>
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="submit" class="btn btn-main btn-xs">${ICONS.send}<span>Save rule</span></button>
+        </div>
+      </form>
+      <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--border);padding-top:11px;">
+        <div style="font-size:12.5px;font-weight:600;">Active rules (${dirs.length})</div>
+        ${!dirs.length
+          ? `<div style="font-size:12px;color:var(--quiet);">No active steering directives for this run.</div>`
+          : dirs.map((d) => `
+            <div style="display:flex;align-items:flex-start;gap:8px;padding:7px 9px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--sidebar);font-size:12px;">
+              <div style="flex:1;min-width:0;">
+                <div class="mono" style="font-size:11px;color:var(--brand-accent);font-weight:600;">[${esc(d.kind)}] <span style="color:var(--quiet);font-weight:400;">${esc(d.lane || "All")}</span></div>
+                <div style="margin-top:2px;color:var(--foreground);">${esc(d.text)}</div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-icon" data-remove-dir="${esc(d.id)}" aria-label="Remove rule">${ICONS.x}</button>
+            </div>`).join("")}
+      </div>`;
+  }
+
+  // =========================================================================
+  // Master Render
+  // =========================================================================
+  function renderSidebar() {
+    const goalMet = getActiveGoals().filter((g) => g.cur.status === "met").length;
+    const goalTot = getActiveGoals().length;
+    const resQuotes = getActiveResearchHypotheses().reduce((s, h) => s + h.quotesCount, 0);
+    const emptyOrPaused = state.runState === "empty" || state.runState === "paused_error";
+    const runs = [
+      { mode: "goal", name: "wasm-json-parser", tone: state.mode === "goal" && state.runState === "paused_error" ? "needs" : state.mode === "goal" && state.runState === "completed" ? "good" : "working", word: state.mode === "goal" ? (state.runState === "paused_error" ? "blocked" : `${goalMet}/${goalTot}`) : "2/5" },
+      { mode: "research", name: "kv-compaction-research", tone: state.mode === "research" && state.runState === "paused_error" ? "needs" : state.mode === "research" && state.runState === "completed" ? "good" : "working", word: state.mode === "research" ? (state.runState === "paused_error" ? "blocked" : `${resQuotes} quotes`) : "14 quotes" },
+      { mode: "hill_climb", name: "pg-query-planner", tone: state.mode === "hill_climb" && state.runState === "paused_error" ? "needs" : "good", word: state.mode === "hill_climb" && emptyOrPaused ? (state.runState === "paused_error" ? "blocked" : "baseline") : "-28.1%" },
+      { mode: "custom", name: "tiny-vision-pareto", tone: state.mode === "custom" && state.runState === "paused_error" ? "needs" : "good", word: state.mode === "custom" && emptyOrPaused ? (state.runState === "paused_error" ? "blocked" : "0 front.") : "5 front." },
+    ];
+    document.getElementById("sidebarNav").innerHTML = `
+      <button type="button" class="nav-line" data-toast="Home shows Needs You queue & mode-aware RunList bars">${ICONS.home}<span>Home</span><span class="nav-count needs">1</span></button>
+      <button type="button" class="nav-line" data-toast="Compute shows machine > device pool">${ICONS.cpu}<span>Compute</span><span class="nav-count">3</span></button>
+      <button type="button" class="nav-line" data-toast="Knowledge shows scoped PG 18 FTS collections">${ICONS.book}<span>Knowledge</span></button>
+      <button type="button" class="nav-line" data-toast="Explorer shows NATS events & SQL workbench">${ICONS.activity}<span>Explorer</span></button>
+      <div class="nav-sep"></div>
+      <button type="button" class="nav-line active" data-toast="Campaigns & active runs">${ICONS.flask}<span>Campaigns</span></button>
+      <ul class="nav-list">
+        ${runs.map((r) => `
+          <li>
+            <button type="button" class="nav-item ${state.mode === r.mode ? "active" : ""}" data-mode="${r.mode}">
+              <span class="dot dot-${r.tone}" aria-hidden="true"></span>
+              <span class="truncate">${esc(r.name)}</span>
+              <span class="nav-word">${esc(r.word)}</span>
+            </button>
+          </li>`).join("")}
+      </ul>`;
+  }
+
+  function renderWorkbench() {
+    const meta = getRunMeta();
+    const dirs = state.directives[state.mode] || [];
+    const tabs = state.mode === "research"
+      ? [
+          { id: "summary", label: "Summary" },
+          { id: "live", label: "Live trace" },
+          { id: "sources", label: "Sources", count: meta.sourcesCount },
+          { id: "results", label: "Results" },
+          { id: "journal", label: "Journal" },
+        ]
+      : [
+          { id: "summary", label: "Summary" },
+          { id: "live", label: "Live trace" },
+          { id: "attempts", label: "Attempts", count: meta.attemptsCount || undefined },
+          { id: "results", label: "Results" },
+          { id: "journal", label: "Journal" },
+        ];
+    if (!tabs.some((t) => t.id === state.tab)) state.tab = "summary";
+
+    const telemetryHtml = state.dir === "A"
+      ? `
+        <section class="kpi-strip" aria-label="Run summary metrics (Direction A)">
+          ${meta.kpis.map((k) => `
+            <div class="kpi-cell">
+              <span class="kpi-lbl truncate">${esc(k.label)}</span>
+              <div class="kpi-val-row">
+                <span class="kpi-val tabular truncate">${esc(k.value)}</span>
+                ${k.delta ? `<span class="kpi-delta tabular text-${k.deltaTone || "quiet"}">${esc(k.delta)}</span>` : ""}
+              </div>
+              <span class="kpi-sub truncate">${esc(k.sub)}</span>
+            </div>`).join("")}
+          <div class="kpi-cell">
+            <span class="kpi-lbl truncate">${esc(meta.breakerLabel)} &amp; Lanes</span>
+            <div class="kpi-val-row">
+              <span class="kpi-val truncate">${esc(meta.breakerVal)}</span>
+              ${meta.breakerDelta ? `<span class="kpi-delta text-${meta.breakerTone}">${esc(meta.breakerDelta)}</span>` : ""}
+            </div>
+            <span class="kpi-sub truncate">${esc(meta.lanesText)}</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-lbl truncate">Usage &amp; Cost</span>
+            <div class="kpi-val-row">
+              <span class="kpi-val tabular truncate">${esc(meta.usageVal)}</span>
+              ${meta.usageCost ? `<span class="kpi-delta tabular text-quiet">${esc(meta.usageCost)}</span>` : ""}
+            </div>
+            <span class="kpi-sub truncate">${esc(meta.usageSub)}</span>
+          </div>
+        </section>`
+      : `
+        <section class="ops-rail" aria-label="Operational telemetry (Direction B)">
+          <span class="ops-item mono tabular truncate">${esc(meta.lanesText)}</span>
+          <span class="ops-sep" aria-hidden="true"></span>
+          <span class="ops-item">${statusHtml(meta.breakerTone, `${meta.breakerLabel}: ${meta.breakerVal}`)} <span class="mono text-quiet hide-mobile">(${esc(meta.breakerSub)})</span></span>
+          <span class="ops-sep" aria-hidden="true"></span>
+          <span class="ops-item mono tabular">${esc(meta.usageVal)}${meta.usageCost ? ` · ${esc(meta.usageCost)}` : ""}</span>
+          <span class="ops-plugin hide-mobile">${esc(meta.pluginAttr)}</span>
+        </section>`;
+
+    const errorBanner = state.runState === "paused_error"
+      ? `
+        <div class="alert-wrong" role="alert">
+          <div class="alert-wrong-msg">
+            ${ICONS.alert}
+            <span>Trial loop paused after 3 errors: Model turn failed: HostStreamFailed</span>
+          </div>
+          <div class="alert-wrong-actions">
+            <button type="button" class="btn btn-main btn-xs" id="btnFixModel">Change model</button>
+            <button type="button" class="btn btn-xs" id="btnResumeErr">${ICONS.play}<span>Resume</span></button>
+            <button type="button" class="btn btn-xs" id="btnInspectErr">Live trace</button>
+          </div>
+        </div>`
+      : "";
+
+    const mainBody = state.tab === "summary"
+      ? (state.mode === "goal"
+          ? renderGoalMainArea()
+          : state.mode === "research"
+            ? renderResearchMainArea()
+            : state.mode === "hill_climb"
+              ? renderHillClimbMainArea()
+              : renderCustomPluginMainArea())
+      : renderSecondaryTab();
+
+    const steerStrip = state.tab === "summary"
+      ? `
+        <button type="button" class="steer-strip" id="btnOpenSteerBar">
+          ${dirs.length
+            ? `<span class="truncate"><strong style="color:var(--foreground);">Active directive${dirs.length > 1 ? ` (${dirs.length})` : ""}:</strong> <span class="mono text-accent">[${esc(dirs[0].kind)}]</span> ${esc(dirs[0].text)}</span><span class="text-accent" style="font-weight:600;flex-shrink:0;">Edit rules →</span>`
+            : `<span class="truncate">No active steer directives — click Steer to guide the next step</span><span class="text-accent" style="font-weight:600;flex-shrink:0;">Steer →</span>`}
+        </button>`
+      : "";
+
+    const detailTabLabel = state.mode === "goal"
+      ? "Goal & diff"
+      : state.mode === "research"
+        ? "Evidence"
+        : state.mode === "hill_climb"
+          ? "Attempt diff"
+          : "Candidate";
+
+    const inspBody = state.inspectorTab === "trace"
+      ? renderTraceContent(false)
+      : state.inspectorTab === "steer"
+        ? renderSteerTab()
+        : renderInspectorDetail();
+
+    document.getElementById("workbench").innerHTML = `
+      <header class="wb-bar">
+        <div class="wb-id">
+          <button type="button" class="btn btn-ghost btn-icon mobile-only" id="btnOpenSidebar" aria-label="Open navigation">${ICONS.menu}</button>
+          <span class="wb-crumb hide-mobile">Campaigns /</span>
+          <h1 class="wb-title truncate" title="${esc(meta.name)} (${meta.runId})">${esc(meta.name)}</h1>
+          <span class="wb-mode-tag hide-mobile">${esc(meta.modeLabel)}</span>
+          ${statusHtml(meta.status.tone, meta.status.label)}
+        </div>
+        <div class="wb-actions">
+          ${meta.hasRepo ? `<button type="button" class="btn hide-mobile" data-toast="git-sync: push · branch thermite/champion">${ICONS.git}<span>git-sync: push</span></button>` : ""}
+          <button type="button" class="live-pill hide-mobile" id="btnToggleLive" aria-pressed="${state.live}">
+            <span class="switch-track ${state.live ? "on" : ""}"><span class="switch-thumb"></span></span>
+            <span>Live</span>
+          </button>
+          <button type="button" class="btn" id="btnPauseResume">
+            ${state.runState === "paused_error" ? ICONS.play : ICONS.pause}
+            <span>${state.runState === "paused_error" ? "Resume" : "Pause"}</span>
+          </button>
+          <button type="button" class="btn btn-main" id="btnHeaderSteer">Steer</button>
+        </div>
+      </header>
+
+      <div class="wb-subbar">
+        <div class="tab-list" role="tablist" aria-label="Run workspace views">
+          ${tabs.map((t) => `
+            <button type="button" class="tab-btn" role="tab" data-run-tab="${t.id}" aria-selected="${state.tab === t.id}">
+              <span>${esc(t.label)}</span>
+              ${t.count !== undefined ? `<span class="tab-count tabular">${t.count}</span>` : ""}
+            </button>`).join("")}
+        </div>
+        <div class="wb-subbar-end">
+          <button type="button" class="btn btn-xs ${state.inspectorOpen ? "btn-active" : ""}" id="btnToggleInspector" aria-pressed="${state.inspectorOpen}">
+            ${ICONS.panel}
+            <span>Inspector</span>
+          </button>
+        </div>
+      </div>
+
+      ${telemetryHtml}
+
+      <div class="beside-host">
+        <div class="canvas-scroll">
+          <div class="canvas-stack">
+            ${errorBanner}
+            ${mainBody}
+            ${steerStrip}
+          </div>
+        </div>
+
+        <aside class="inspector ${state.inspectorOpen ? "" : "closed"}" id="inspectorPane" style="width:${state.inspectorWidth}px;" aria-label="Run inspector">
+          <div class="gutter" id="resizeGutter" role="separator" aria-orientation="vertical" aria-label="Resize inspector" tabindex="0"></div>
+          <div class="insp-head">
+            <div class="tab-list" role="tablist" aria-label="Inspector views">
+              <button type="button" class="tab-btn" role="tab" data-insp-tab="trace" aria-selected="${state.inspectorTab === "trace"}">Live trace</button>
+              <button type="button" class="tab-btn" role="tab" data-insp-tab="detail" aria-selected="${state.inspectorTab === "detail"}">${esc(detailTabLabel)}</button>
+              <button type="button" class="tab-btn" role="tab" data-insp-tab="steer" aria-selected="${state.inspectorTab === "steer"}">Steer &amp; rules</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-icon" id="btnCloseInspector" aria-label="Close inspector" style="align-self:center;">${ICONS.x}</button>
+          </div>
+          <div class="insp-body">${inspBody}</div>
+        </aside>
+      </div>`;
+
+    bindWorkbenchEvents();
+  }
+
+  function syncReviewChrome() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    document.documentElement.className = state.theme === "light" ? "light" : "dark";
+    const stage = document.getElementById("stage");
+    stage.classList.toggle("is-mobile-frame", state.viewport === "mobile");
+
+    document.querySelectorAll("[data-mode]").forEach((b) => {
+      if (b.closest(".review-bar")) b.setAttribute("aria-pressed", String(b.dataset.mode === state.mode));
+    });
+    document.querySelectorAll("[data-dir]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.dir === state.dir)));
+    document.querySelectorAll("[data-state]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.state === state.runState)));
+    document.querySelectorAll("[data-vp]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.vp === state.viewport)));
+    document.querySelectorAll("[data-theme-pick]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themePick === state.theme)));
+
+    document.getElementById("appSidebar").classList.toggle("open", state.sidebarOpen);
+    document.getElementById("sidebarScrim").classList.toggle("open", state.sidebarOpen);
+  }
+
+  function renderAll() {
+    syncReviewChrome();
+    renderSidebar();
+    renderWorkbench();
+  }
+
+  function bindWorkbenchEvents() {
+    const wb = document.getElementById("workbench");
+    wb.querySelectorAll("[data-run-tab]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.tab = b.dataset.runTab;
+        renderAll();
+      });
+    });
+    wb.querySelectorAll("[data-insp-tab]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.inspectorTab = b.dataset.inspTab;
+        renderAll();
+      });
+    });
+    wb.querySelectorAll("[data-select-item]").forEach((el) => {
+      const openItem = () => {
+        state.selectedKey = el.dataset.selectItem;
+        state.inspectorTab = "detail";
+        state.inspectorOpen = true;
+        renderAll();
+      };
+      el.addEventListener("click", openItem);
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openItem();
+        }
+      });
+    });
+    wb.querySelectorAll("[data-goal-filter]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.goalFilter = b.dataset.goalFilter;
+        renderAll();
+      });
+    });
+    wb.querySelectorAll("[data-journal-filter]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.journalFilter = b.dataset.journalFilter;
+        renderAll();
+      });
+    });
+    wb.querySelectorAll("[data-custom-tier]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.customTier = b.dataset.customTier;
+        renderAll();
+      });
+    });
+    wb.querySelectorAll("[data-toggle-trace]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const id = b.dataset.toggleTrace;
+        state.expandedTraces[id] = !state.expandedTraces[id];
+        renderAll();
+      });
+    });
+    wb.querySelectorAll("[data-toast]").forEach((b) => {
+      b.addEventListener("click", () => showToast(b.dataset.toast));
+    });
+    wb.querySelectorAll("[data-remove-dir]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const id = b.dataset.removeDir;
+        state.directives[state.mode] = (state.directives[state.mode] || []).filter((d) => d.id !== id);
+        showToast("Removed steering directive");
+        renderAll();
+      });
+    });
+
+    const steerForm = wb.querySelector("#steerForm");
+    if (steerForm) {
+      steerForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const kind = wb.querySelector("#steerKind").value;
+        const lane = wb.querySelector("#steerLane").value;
+        const text = wb.querySelector("#steerText").value.trim();
+        if (!text) return;
+        state.directives[state.mode] = [
+          { id: `dir-${Date.now()}`, kind, lane: lane || "All", text },
+          ...(state.directives[state.mode] || []),
+        ];
+        state.steerDraft = "";
+        showToast(`Saved [${kind}] directive`);
+        renderAll();
+      });
+    }
+
+    const bindClick = (id, fn) => {
+      const el = wb.querySelector(`#${id}`);
+      if (el) el.addEventListener("click", fn);
+    };
+    bindClick("btnOpenSidebar", () => {
+      state.sidebarOpen = true;
+      syncReviewChrome();
+    });
+    bindClick("btnToggleInspector", () => {
+      state.inspectorOpen = !state.inspectorOpen;
+      renderAll();
+    });
+    bindClick("btnCloseInspector", () => {
+      state.inspectorOpen = false;
+      renderAll();
+    });
+    bindClick("btnToggleLive", () => {
+      state.live = !state.live;
+      showToast(state.live ? "Live broadcast enabled" : "Live broadcast paused");
+      renderAll();
+    });
+    bindClick("btnPauseResume", () => {
+      state.runState = state.runState === "paused_error" ? "active" : "paused_error";
+      showToast(state.runState === "paused_error" ? "Simulated paused-after-errors state" : "Run resumed");
+      renderAll();
+    });
+    bindClick("btnHeaderSteer", () => {
+      state.tab = "summary";
+      state.inspectorTab = "steer";
+      state.inspectorOpen = true;
+      renderAll();
+    });
+    bindClick("btnOpenSteerBar", () => {
+      state.inspectorTab = "steer";
+      state.inspectorOpen = true;
+      renderAll();
+    });
+    bindClick("btnFixModel", () => {
+      showToast("Model picker opened — switch provider & resume");
+    });
+    bindClick("btnResumeErr", () => {
+      state.runState = "active";
+      showToast("Run resumed — workers evaluating goals");
+      renderAll();
+    });
+    bindClick("btnInspectErr", () => {
+      state.inspectorTab = "trace";
+      state.inspectorOpen = true;
+      renderAll();
+    });
+
+    // Draggable ResizeGutter (pointer + keyboard arrows)
+    const gutter = wb.querySelector("#resizeGutter");
+    const pane = wb.querySelector("#inspectorPane");
+    if (gutter && pane) {
+      gutter.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        gutter.classList.add("dragging");
+        const startX = ev.clientX;
+        const startW = pane.getBoundingClientRect().width;
+        const onMove = (m) => {
+          const next = Math.max(300, Math.min(580, Math.round(startW - (m.clientX - startX))));
+          state.inspectorWidth = next;
+          pane.style.width = `${next}px`;
+        };
+        const onUp = () => {
+          gutter.classList.remove("dragging");
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+      gutter.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowLeft") {
+          state.inspectorWidth = Math.min(580, state.inspectorWidth + 24);
+          pane.style.width = `${state.inspectorWidth}px`;
+        } else if (e.key === "ArrowRight") {
+          state.inspectorWidth = Math.max(300, state.inspectorWidth - 24);
+          pane.style.width = `${state.inspectorWidth}px`;
+        }
+      });
+    }
+  }
+
+  // Global bindings for Review Bar & Sidebar
+  document.addEventListener("click", (e) => {
+    const modeBtn = e.target.closest("[data-mode]");
+    if (modeBtn) {
+      state.mode = modeBtn.dataset.mode;
+      state.selectedKey = "";
+      state.tab = "summary";
+      state.sidebarOpen = false;
+      renderAll();
+      return;
+    }
+    const dirBtn = e.target.closest("[data-dir]");
+    if (dirBtn) {
+      state.dir = dirBtn.dataset.dir;
+      renderAll();
+      return;
+    }
+    const stBtn = e.target.closest("[data-state]");
+    if (stBtn) {
+      state.runState = stBtn.dataset.state;
+      state.selectedKey = "";
+      renderAll();
+      return;
+    }
+    const vpBtn = e.target.closest("[data-vp]");
+    if (vpBtn) {
+      state.viewport = vpBtn.dataset.vp;
+      state.inspectorOpen = state.viewport === "desktop" && window.innerWidth >= 768;
+      state.sidebarOpen = false;
+      renderAll();
+      return;
+    }
+    const thBtn = e.target.closest("[data-theme-pick]");
+    if (thBtn) {
+      document.documentElement.setAttribute("data-theme-switching", "");
+      state.theme = thBtn.dataset.themePick;
+      syncReviewChrome();
+      void document.documentElement.offsetHeight;
+      document.documentElement.removeAttribute("data-theme-switching");
+      return;
+    }
+    const tBtn = e.target.closest(".app-sidebar [data-toast]");
+    if (tBtn) {
+      showToast(tBtn.dataset.toast);
+    }
+  });
+
+  document.getElementById("btnCloseSidebar").addEventListener("click", () => {
+    state.sidebarOpen = false;
+    syncReviewChrome();
+  });
+  document.getElementById("sidebarScrim").addEventListener("click", () => {
+    state.sidebarOpen = false;
+    syncReviewChrome();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.sidebarOpen) {
+        state.sidebarOpen = false;
+        syncReviewChrome();
+      } else if ((state.viewport === "mobile" || window.innerWidth < 768) && state.inspectorOpen) {
+        state.inspectorOpen = false;
+        renderAll();
+      }
+    }
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
