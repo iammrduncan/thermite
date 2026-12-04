@@ -167,6 +167,11 @@ export default function WorkbenchShowcase() {
                   title="Submitted patch widening shared memory stride"
                   tone="good"
                   meta="14:02:11"
+                  action={
+                    <Act className="h-6 px-2 text-xs" onClick={() => setSelectedPoint("a-43")}>
+                      Diff
+                    </Act>
+                  }
                   body="diff --git a/kernels/prefill.cu b/kernels/prefill.cu (+3 -2)"
                 />
                 <TraceItem

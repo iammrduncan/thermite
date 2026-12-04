@@ -266,83 +266,81 @@ export function HomeView({
                     Nothing waits for you. Active runs continue autonomously under circuit breakers.
                   </div>
                 ) : (
-                  <div className="divide-y overflow-hidden rounded-md border border-l-2 border-l-needs bg-background">
+                  <div className="flex flex-col gap-2.5">
                     {d.needs.map((need) => {
                       const busy = busyId === need.needId;
                       const campName = runNames.get(need.runId);
                       const showNote = Boolean(openNotes[need.needId]);
                       const hasNote = Boolean(notes[need.needId]?.trim());
                       return (
-                        <article key={need.needId} className="flex flex-col gap-2.5 px-4 py-3.5">
-                          <div className="flex flex-wrap items-start justify-between gap-3">
-                            <div className="flex min-w-0 flex-[1_1_300px] flex-col gap-1">
-                              <div className="font-mono text-xs text-quiet">
-                                <span className="font-semibold text-needs">{need.kind}</span>
+                        <M.NeedCard
+                          key={need.needId}
+                          who={
+                            <>
+                              <span className="font-semibold">{need.kind}</span>
+                              <span className="text-quiet">
                                 {" · "}
                                 {campName ? `${campName} / ${need.runId}` : need.runId}
-                              </div>
-                              <div className="text-sm font-semibold text-foreground">
-                                {need.summary}
-                              </div>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5 self-center">
-                              <button
-                                type="button"
-                                aria-expanded={showNote}
-                                aria-label={`Toggle note for ${need.needId}`}
-                                onClick={() =>
-                                  setOpenNotes((p) => ({ ...p, [need.needId]: !p[need.needId] }))
+                              </span>
+                            </>
+                          }
+                          question={need.summary}
+                          footer={
+                            showNote ? (
+                              <M.TextInput
+                                aria-label={`Optional note for ${need.needId}`}
+                                placeholder="Optional decision note..."
+                                value={notes[need.needId] ?? ""}
+                                onChange={(e) =>
+                                  setNotes((p) => ({ ...p, [need.needId]: e.target.value }))
                                 }
-                                className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-md border border-edge bg-background px-2 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                              >
-                                <MessageSquareIcon className="size-3.5" aria-hidden="true" />
-                                <span>{hasNote ? "Note*" : "Note"}</span>
-                              </button>
-                              <M.Act
-                                href={`#/runs/${encodeURIComponent(need.runId)}`}
-                                className="h-7.5 px-2.5 text-xs"
-                              >
-                                Inspect
-                              </M.Act>
-                              <M.Act
-                                disabled={busy}
-                                onClick={resolve(need, "dismiss")}
-                                className="h-7.5 px-2.5 text-xs"
-                              >
-                                Dismiss
-                              </M.Act>
-                              <M.Act
-                                look="red"
-                                disabled={busy}
-                                onClick={resolve(need, "decline")}
-                                className="h-7.5 px-2.5 text-xs"
-                              >
-                                Decline
-                              </M.Act>
-                              <M.Act
-                                look="main"
-                                disabled={busy}
-                                onClick={resolve(need, "approve")}
-                                className="h-7.5 px-2.5 text-xs"
-                              >
-                                Approve
-                              </M.Act>
-                            </div>
-                          </div>
-
-                          {showNote && (
-                            <M.TextInput
-                              aria-label={`Optional note for ${need.needId}`}
-                              placeholder="Optional decision note..."
-                              value={notes[need.needId] ?? ""}
-                              onChange={(e) =>
-                                setNotes((p) => ({ ...p, [need.needId]: e.target.value }))
-                              }
-                              className="h-8 max-w-none text-xs"
-                            />
-                          )}
-                        </article>
+                                className="h-8 max-w-none bg-background text-xs"
+                              />
+                            ) : undefined
+                          }
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={showNote}
+                            aria-label={`Toggle note for ${need.needId}`}
+                            onClick={() =>
+                              setOpenNotes((p) => ({ ...p, [need.needId]: !p[need.needId] }))
+                            }
+                            className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-md border border-edge bg-background px-2 text-xs font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            <MessageSquareIcon className="size-3.5" aria-hidden="true" />
+                            <span>{hasNote ? "Note*" : "Note"}</span>
+                          </button>
+                          <M.Act
+                            href={`#/runs/${encodeURIComponent(need.runId)}`}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            Inspect
+                          </M.Act>
+                          <M.Act
+                            disabled={busy}
+                            onClick={resolve(need, "dismiss")}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            Dismiss
+                          </M.Act>
+                          <M.Act
+                            look="red"
+                            disabled={busy}
+                            onClick={resolve(need, "decline")}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            Decline
+                          </M.Act>
+                          <M.Act
+                            look="main"
+                            disabled={busy}
+                            onClick={resolve(need, "approve")}
+                            className="h-7.5 px-2.5 text-xs"
+                          >
+                            Approve
+                          </M.Act>
+                        </M.NeedCard>
                       );
                     })}
                   </div>

@@ -679,11 +679,10 @@ export function BootstrapView({
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex max-w-[1160px] flex-col gap-5 px-5 py-6">
         {/* Proposal summary & rationale banner */}
-        <section className="flex flex-col gap-3 rounded-md border border-l-2 border-l-brand-accent bg-card p-5">
+        <section className="flex flex-col gap-3 rounded-md border bg-card p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex min-w-0 flex-col gap-1">
               <div className="flex flex-wrap items-center gap-2">
-                <SparklesIcon className="size-4 text-brand-accent" />
                 <h2 className="text-base font-semibold text-foreground">
                   Review Teacher&apos;s proposed setup
                 </h2>

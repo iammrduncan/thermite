@@ -9,14 +9,8 @@ import {
 } from "@iammrduncan/magnesium/chat";
 import * as M from "@iammrduncan/magnesium/parts";
 import { ArrowDownIcon, FileDiffIcon, LoaderCircleIcon } from "lucide-react";
-import { useCallback, useLayoutEffect, useRef } from "react";
-import type {
-  SseStatus,
-  ThreadNotice,
-  ThreadTone,
-  ThreadTurn,
-  TurnUsageTotals,
-} from "./agentThreadReducer.ts";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import type { SseStatus, ThreadNotice, ThreadTurn, TurnUsageTotals } from "./agentThreadReducer.ts";
 import type * as Api from "./api.ts";
 import { formatCostUsd, formatTokens } from "./ui.tsx";
 
@@ -63,14 +57,6 @@ function formatTurnUsage(usage: TurnUsageTotals): { label: string; tooltip: stri
   return { label, tooltip: tip };
 }
 
-function milestoneBorderClass(tone?: ThreadTone): string {
-  if (tone === "good") return "border-l-good";
-  if (tone === "wrong") return "border-l-wrong";
-  if (tone === "needs") return "border-l-needs";
-  if (tone === "working") return "border-l-working";
-  return "border-l-edge";
-}
-
 function deliveryVisual(delivery: ThreadTurn["delivery"]): {
   label: string;
   tone: M.Tone;
@@ -112,10 +98,11 @@ function NoticeRow({
   const isCompacted = notice.kind === "compacted";
   const untilLabel = notice.untilIso ? formatClock(Date.parse(notice.untilIso)) : "";
 
+  const dotTone: M.Tone | null = isWait ? "needs" : isError ? "wrong" : null;
   const cls = isWait
-    ? "border-needs-edge border-l-2 border-l-needs bg-needs-card text-needs"
+    ? "border-needs-edge bg-needs-card text-needs"
     : isError
-      ? "border-wrong-edge border-l-2 border-l-wrong bg-wrong-tint text-wrong"
+      ? "border-wrong-edge bg-wrong-tint text-wrong"
       : isCompacted
         ? "bg-sidebar text-quiet"
         : "bg-sidebar text-soft";
@@ -125,13 +112,16 @@ function NoticeRow({
       data-notice-kind={notice.kind}
       className={`flex flex-wrap items-center justify-between gap-2 rounded-sm border px-2.5 py-1.5 text-xs ${cls}`}
     >
-      <span className="min-w-0 flex-1 break-words">
-        {notice.text}
-        {isWait && untilLabel ? (
-          <span className="ml-1.5 font-mono text-[11px] tabular-nums opacity-85">
-            (until {untilLabel})
-          </span>
-        ) : null}
+      <span className="flex min-w-0 flex-1 items-center gap-2 break-words">
+        {dotTone && <M.Dot tone={dotTone} className="size-1.5 shrink-0" />}
+        <span className="min-w-0 flex-1 break-words">
+          {notice.text}
+          {isWait && untilLabel ? (
+            <span className="ml-1.5 font-mono text-[11px] tabular-nums opacity-85">
+              (until {untilLabel})
+            </span>
+          ) : null}
+        </span>
       </span>
       <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums opacity-80">
         {notice.attemptId && onOpenDiff && (
@@ -153,8 +143,9 @@ function OperatorSteerBlock({ turn }: { turn: ThreadTurn }) {
   const badge = deliveryVisual(turn.delivery);
   return (
     <article
+      data-message-id={turn.id}
       data-turn-kind="operator"
-      className="my-1 flex flex-col gap-1.5 rounded-md border border-l-2 border-l-brand-accent bg-sidebar px-3 py-2"
+      className="my-1.5 flex flex-col gap-1.5 rounded-md border bg-sidebar px-3 py-2"
     >
       <div className="flex items-start gap-2 text-[13.5px] leading-snug text-foreground">
         <span aria-hidden="true" className="select-none font-mono font-semibold text-brand-accent">
@@ -181,44 +172,38 @@ function OperatorSteerBlock({ turn }: { turn: ThreadTurn }) {
   );
 }
 
-function MilestoneBanner({
+function MilestoneRow({
   turn,
   onOpenDiff,
 }: {
   turn: ThreadTurn;
   onOpenDiff?: (attemptId: string) => void;
 }) {
-  const tone: M.Tone = turn.tone ?? "none";
+  const diffBtn =
+    turn.attemptId && onOpenDiff ? (
+      <button
+        type="button"
+        onClick={() => onOpenDiff(turn.attemptId as string)}
+        className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-sm border border-edge bg-background px-1.5 font-sans text-[11px] font-semibold text-brand-accent outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <FileDiffIcon className="size-3" aria-hidden="true" />
+        Diff
+      </button>
+    ) : undefined;
+
   return (
-    <article
-      data-turn-kind="milestone"
-      className={`my-1 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-l-2 bg-sidebar px-2.5 py-1.5 text-xs ${milestoneBorderClass(turn.tone)}`}
-    >
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-        <M.Dot tone={tone} className="size-1.5 shrink-0" />
-        {turn.badge && (
-          <span className="rounded-sm border bg-background px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-foreground">
-            {turn.badge}
-          </span>
-        )}
-        <span className="min-w-0 break-words text-foreground">{turn.text}</span>
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        {turn.attemptId && onOpenDiff && (
-          <button
-            type="button"
-            onClick={() => onOpenDiff(turn.attemptId as string)}
-            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm border border-edge bg-background px-2 text-[11.5px] font-semibold text-brand-accent outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <FileDiffIcon className="size-3" aria-hidden="true" />
-            Diff
-          </button>
-        )}
-        <span className="font-mono text-[11px] text-quiet tabular-nums">
-          {formatClock(turn.startedAtMs)}
-        </span>
-      </div>
-    </article>
+    <M.TraceItem
+      who={turn.actor}
+      title={turn.text}
+      tone={turn.tone ?? "none"}
+      badge={turn.badge}
+      meta={formatClock(turn.startedAtMs)}
+      body={turn.body}
+      action={diffBtn}
+      data-message-id={turn.id}
+      data-testid="milestone-row"
+      className="border-b last:border-b-0"
+    />
   );
 }
 
@@ -237,6 +222,7 @@ function AgentTurnBlock({
 
   return (
     <article
+      data-message-id={turn.id}
       data-turn-kind="agent"
       data-turn-status={turn.status}
       className="flex flex-col gap-2 border-b py-3 first:pt-1 last:border-b-0"
@@ -374,6 +360,9 @@ export function AgentThreadView({
 }: AgentThreadViewProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const restoredForRef = useRef<string>("");
+  const [initialScrollPos] = useState<"start" | "end">(() =>
+    savedScroll && !savedScroll.atBottom ? "start" : "end",
+  );
 
   useLayoutEffect(() => {
     const el = viewportRef.current;
@@ -417,7 +406,7 @@ export function AgentThreadView({
       <MessageScrollerProvider
         key={scrollKey}
         autoScroll={true}
-        defaultScrollPosition={savedScroll && !savedScroll.atBottom ? "start" : "end"}
+        defaultScrollPosition={initialScrollPos}
         scrollEdgeThreshold={32}
       >
         <MessageScroller className="min-h-0 flex-1">
@@ -426,29 +415,27 @@ export function AgentThreadView({
             aria-label={`${laneLabel} agent stream`}
             onScroll={handleScroll}
           >
-            <MessageScrollerContent className="gap-2 pb-10">
-              <div
-                className={`mx-auto flex w-full max-w-4xl flex-col ${
-                  compact ? "px-2.5 pt-2.5" : "px-3 pt-3.5 md:px-4"
-                }`}
-              >
-                {turns.length === 0 ? (
-                  <div className="my-6 rounded-md border bg-sidebar px-4 py-5 text-left">
-                    <div className="text-[13px] font-semibold text-foreground">{empty.title}</div>
-                    <p className="mt-1 text-xs leading-relaxed text-quiet">{empty.detail}</p>
-                  </div>
-                ) : (
-                  turns.map((turn) =>
-                    turn.kind === "operator" ? (
-                      <OperatorSteerBlock key={turn.id} turn={turn} />
-                    ) : turn.kind === "milestone" ? (
-                      <MilestoneBanner key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
-                    ) : (
-                      <AgentTurnBlock key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
-                    ),
-                  )
-                )}
-              </div>
+            <MessageScrollerContent
+              className={`mx-auto flex w-full max-w-4xl flex-col gap-0 pb-10 ${
+                compact ? "px-2.5 pt-2.5" : "px-3 pt-3.5 md:px-4"
+              }`}
+            >
+              {turns.length === 0 ? (
+                <div className="my-6 rounded-md border bg-sidebar px-4 py-5 text-left">
+                  <div className="text-[13px] font-semibold text-foreground">{empty.title}</div>
+                  <p className="mt-1 text-xs leading-relaxed text-quiet">{empty.detail}</p>
+                </div>
+              ) : (
+                turns.map((turn) =>
+                  turn.kind === "operator" ? (
+                    <OperatorSteerBlock key={turn.id} turn={turn} />
+                  ) : turn.kind === "milestone" ? (
+                    <MilestoneRow key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
+                  ) : (
+                    <AgentTurnBlock key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
+                  ),
+                )
+              )}
             </MessageScrollerContent>
           </MessageScrollerViewport>
 

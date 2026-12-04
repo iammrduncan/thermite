@@ -1,0 +1,3242 @@
+<!doctype html>
+<html lang="en" data-theme="light" class="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z' fill='%23f0712a' stroke='%23111315' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z' fill='%23ffcf94'/%3E%3Cpath d='M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z' fill='%23fff6da'/%3E%3C/svg%3E" />
+<title>Thermite v1 — Issue #123 UX &amp; Live Trace Feedback (Gate 4 Interactive Mockup)</title>
+<style>
+/* ==========================================================================
+   @iammrduncan/magnesium — Thermite Preset Tokens (thermite.css) + Dracula Plugin
+   100% offline self-contained · Zero CDNs · Tight 4px / 6px / 8px geometry · Flat 1px hairlines
+   ========================================================================== */
+:root {
+  --sans-font: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --mono-font: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-xl: 8px;
+
+  /* Review chrome backdrop (outside simulated app frame) */
+  --stage-bg: oklch(0.935 0 0);
+  --chrome-bg: oklch(0.145 0 0);
+  --chrome-surface: oklch(0.205 0 0);
+  --chrome-border: oklch(1 0 0 / 14%);
+  --chrome-text: oklch(0.985 0 0);
+  --chrome-quiet: oklch(0.73 0 0);
+  --chrome-flame: #fb923c;
+
+  /* Magnesium Light (packages/design-system/src/theme/presets/thermite.css) */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --popover: oklch(1 0 0);
+  --sidebar: oklch(0.972 0 0);
+  --surface-header: oklch(0.96 0 0);
+  --muted: oklch(0.948 0 0);
+  --soft: oklch(0.36 0 0);
+  --quiet: oklch(0.5 0 0);
+  --border: oklch(0.885 0 0);
+  --input: oklch(0.835 0 0);
+  --ring: #b83c0a;
+
+  --primary: #b83c0a;
+  --primary-hover: #9f3207;
+  --primary-foreground: #ffffff;
+  --brand-accent: #b83c0a;
+  --brand-accent-tint: #fff1e2;
+  --brand-mark: #f0712a;
+
+  --good: #147538;
+  --good-tint: #e8f7ee;
+  --working: #1d4ed8;
+  --working-tint: #e8effe;
+  --needs: #a64b08;
+  --needs-tint: #fdf1dc;
+  --needs-card: #fff8eb;
+  --needs-edge: #e5c37e;
+  --wrong: #b91c1c;
+  --wrong-tint: #fdecec;
+  --wrong-edge: #ebb2b2;
+  --idle: #525252;
+  --idle-tint: #f5f5f5;
+  --idle-dot: #525252;
+  --idle-mark: #737373;
+  --idle-bar: #a3a3a3;
+  --grid: #e5e5e5;
+
+  --toast: oklch(0.145 0 0);
+  --toast-foreground: oklch(0.985 0 0);
+  --scrim: rgb(0 0 0 / 0.36);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.08);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.14);
+}
+
+html[data-theme="dark"] {
+  --stage-bg: oklch(0.09 0 0);
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --popover: oklch(0.205 0 0);
+  --sidebar: oklch(0.175 0 0);
+  --surface-header: oklch(0.245 0 0);
+  --muted: oklch(0.28 0 0);
+  --soft: oklch(0.83 0 0);
+  --quiet: oklch(0.73 0 0);
+  --border: oklch(1 0 0 / 14%);
+  --input: oklch(1 0 0 / 20%);
+  --ring: #fb923c;
+
+  --primary: #f0712a;
+  --primary-hover: #ff823d;
+  --primary-foreground: #0a0a0a;
+  --brand-accent: #fb923c;
+  --brand-accent-tint: #351d0e;
+  --brand-mark: #f0712a;
+
+  --good: #4ade80;
+  --good-tint: #132e1d;
+  --working: #60a5fa;
+  --working-tint: #172744;
+  --needs: #fbbf24;
+  --needs-tint: #332410;
+  --needs-card: #2c200e;
+  --needs-edge: #6b5220;
+  --wrong: #f87171;
+  --wrong-tint: #381919;
+  --wrong-edge: #6e2d2d;
+  --idle: #a3a3a3;
+  --idle-tint: #262626;
+  --idle-dot: #a3a3a3;
+  --idle-mark: #737373;
+  --idle-bar: #6e6e6e;
+  --grid: #2e2e2e;
+
+  --toast: oklch(0.985 0 0);
+  --toast-foreground: oklch(0.145 0 0);
+  --scrim: rgb(0 0 0 / 0.56);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.32);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.44);
+}
+
+/* Dracula Theme Plugin Token Parity (plugins/theme-dracula/theme.css) */
+html[data-theme="dracula"] {
+  --stage-bg: #191a21;
+  --background: #282a36;
+  --foreground: #f8f8f2;
+  --card: #2f3241;
+  --popover: #2f3241;
+  --sidebar: #21222c;
+  --surface-header: #373a4c;
+  --muted: #44475a;
+  --soft: #d6d8e8;
+  --quiet: #9aa7d8;
+  --border: #44475a;
+  --input: #52566e;
+  --ring: #bd93f9;
+
+  --primary: #bd93f9;
+  --primary-hover: #caa8fb;
+  --primary-foreground: #282a36;
+  --brand-accent: #ff79c6;
+  --brand-accent-tint: #3d243b;
+  --brand-mark: #bd93f9;
+
+  --good: #50fa7b;
+  --good-tint: #1e3a2b;
+  --working: #8be9fd;
+  --working-tint: #1d3544;
+  --needs: #ffb86c;
+  --needs-tint: #3d3022;
+  --needs-card: #362a1f;
+  --needs-edge: #7c5c33;
+  --wrong: #ff5555;
+  --wrong-tint: #402229;
+  --wrong-edge: #7d3842;
+  --idle: #9aa7d8;
+  --idle-tint: #343746;
+  --idle-dot: #9aa7d8;
+  --idle-mark: #7d88b8;
+  --idle-bar: #6272a4;
+  --grid: #3c3f52;
+
+  --toast: #f8f8f2;
+  --toast-foreground: #282a36;
+  --scrim: rgb(0 0 0 / 0.56);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.36);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.48);
+}
+
+/* Optional Slate / High Contrast / Community Dark-Only theme plugin previews in View 3 */
+html[data-plugin-theme="theme-slate"][data-color-mode="dark"] {
+  --background: #0f172a;
+  --foreground: #f1f5f9;
+  --card: #162033;
+  --sidebar: #0b1220;
+  --surface-header: #1e293b;
+  --muted: #243247;
+  --soft: #cbd5e1;
+  --quiet: #94a3b8;
+  --border: #2c3b52;
+  --input: #3b4d69;
+  --primary: #818cf8;
+  --primary-hover: #a5b4fc;
+  --primary-foreground: #0f172a;
+  --brand-accent: #818cf8;
+  --brand-accent-tint: #1e2646;
+  --needs: #fbbf24;
+  --needs-card: #272213;
+  --needs-edge: #6e5420;
+}
+html[data-plugin-theme="theme-slate"][data-color-mode="light"] {
+  --background: #f8fafc;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --sidebar: #f1f5f9;
+  --surface-header: #e2e8f0;
+  --muted: #e2e8f0;
+  --soft: #334155;
+  --quiet: #475569;
+  --border: #cbd5e1;
+  --input: #94a3b8;
+  --primary: #4f46e5;
+  --primary-hover: #4338ca;
+  --primary-foreground: #ffffff;
+  --brand-accent: #4f46e5;
+  --brand-accent-tint: #eef2ff;
+}
+html[data-plugin-theme="theme-high-contrast"][data-color-mode="dark"] {
+  --background: #000000;
+  --foreground: #ffffff;
+  --card: #0f0f0f;
+  --sidebar: #080808;
+  --surface-header: #1c1c1c;
+  --muted: #262626;
+  --soft: #e5e5e5;
+  --quiet: #b8b8b8;
+  --border: #4a4a4a;
+  --input: #666666;
+  --primary: #ff9d2e;
+  --primary-hover: #ffb35c;
+  --primary-foreground: #000000;
+  --brand-accent: #ff9d2e;
+  --brand-accent-tint: #2e1b04;
+}
+html[data-plugin-theme="theme-high-contrast"][data-color-mode="light"] {
+  --background: #ffffff;
+  --foreground: #000000;
+  --card: #ffffff;
+  --sidebar: #f2f2f2;
+  --surface-header: #e5e5e5;
+  --muted: #e5e5e5;
+  --soft: #1a1a1a;
+  --quiet: #3d3d3d;
+  --border: #707070;
+  --input: #525252;
+  --primary: #9c2b00;
+  --primary-hover: #7a2200;
+  --primary-foreground: #ffffff;
+  --brand-accent: #9c2b00;
+  --brand-accent-tint: #ffece0;
+}
+html[data-plugin-theme="theme-midnight-carbon"] {
+  --stage-bg: #08090c;
+  --background: #0d1016;
+  --foreground: #eef2f6;
+  --card: #141923;
+  --popover: #141923;
+  --sidebar: #090c11;
+  --surface-header: #1c2331;
+  --muted: #242d3f;
+  --soft: #c7d1e0;
+  --quiet: #8d9bb2;
+  --border: #2a3447;
+  --input: #3b4760;
+  --primary: #38bdf8;
+  --primary-hover: #7dd3fc;
+  --primary-foreground: #081018;
+  --brand-accent: #38bdf8;
+  --brand-accent-tint: #102838;
+  --good: #4ade80;
+  --working: #60a5fa;
+  --needs: #fbbf24;
+  --needs-card: #292111;
+  --needs-edge: #6f5623;
+  --wrong: #f87171;
+  --wrong-tint: #391b1f;
+  --wrong-edge: #75343c;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html[data-theme-switching],
+html[data-theme-switching] * {
+  transition: none !important;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--sans-font);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--foreground);
+  background: var(--stage-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: inherit; text-decoration: none; }
+.mono { font-family: var(--mono-font); }
+.tabular { font-variant-numeric: tabular-nums; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+
+.text-good { color: var(--good); }
+.text-working { color: var(--working); }
+.text-needs { color: var(--needs); }
+.text-wrong { color: var(--wrong); }
+.text-idle { color: var(--idle); }
+.text-quiet { color: var(--quiet); }
+.text-soft { color: var(--soft); }
+.text-accent { color: var(--brand-accent); }
+
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+
+.icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.icon-sm { width: 13.5px; height: 13.5px; }
+.icon-xs { width: 12px; height: 12px; }
+
+/* ==========================================================================
+   Review Chrome Bar (38px sticky top controls — outside simulated app frame)
+   ========================================================================== */
+.review-bar {
+  flex: 0 0 auto;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--chrome-border);
+  color: var(--chrome-text);
+  overflow-x: auto;
+  scrollbar-width: none;
+  z-index: 90;
+}
+.review-bar::-webkit-scrollbar { display: none; }
+.review-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: -0.01em;
+}
+.review-brand .tag {
+  font-family: var(--mono-font);
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--chrome-quiet);
+}
+.review-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--chrome-border);
+  flex-shrink: 0;
+}
+.review-group {
+  display: inline-flex;
+  align-items: center;
+  background: var(--chrome-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: var(--r-sm);
+  padding: 2px;
+  gap: 1px;
+  flex-shrink: 0;
+}
+.review-group button {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--chrome-quiet);
+  font-size: 11px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 100ms, color 100ms;
+}
+.review-group button:hover { color: var(--chrome-text); }
+.review-group button[aria-pressed="true"] {
+  background: oklch(0.32 0 0);
+  color: var(--chrome-text);
+  font-weight: 600;
+}
+.review-group.modes button[aria-pressed="true"] {
+  box-shadow: inset 0 -2px 0 var(--chrome-flame);
+}
+.review-spacer { flex: 1 1 auto; min-width: 4px; }
+
+/* ==========================================================================
+   Stage & Device Frame (1440px full-bleed · 390px centered mobile frame)
+   ========================================================================== */
+.stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  overflow: hidden;
+  padding: 0;
+  background: var(--stage-bg);
+}
+.stage.is-mobile-frame {
+  padding: 12px;
+  align-items: center;
+}
+.device-frame {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  position: relative;
+  background: var(--background);
+}
+.stage.is-mobile-frame .device-frame {
+  width: 390px;
+  max-width: 100%;
+  height: min(844px, 100%);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  box-shadow: var(--elev-dialog);
+}
+
+/* ==========================================================================
+   Magnesium Sidebar (228px desktop · slide-over drawer in mobile frame)
+   ========================================================================== */
+.app-sidebar {
+  width: 228px;
+  flex: 0 0 228px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  z-index: 40;
+}
+.sidebar-head {
+  height: 52px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14.5px;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-foot {
+  flex: 0 0 auto;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 13.5px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-line:hover { background: var(--muted); color: var(--foreground); }
+.nav-line.active { background: var(--muted); color: var(--foreground); font-weight: 600; }
+.nav-line.active .icon { color: var(--brand-accent); }
+.nav-line .icon { color: var(--quiet); }
+.nav-line.legacy-removed {
+  border: 1px dashed var(--needs-edge);
+  background: var(--needs-card);
+  color: var(--foreground);
+}
+.nav-count {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--quiet);
+}
+.nav-count.needs { color: var(--needs); }
+.nav-sep { height: 1px; background: var(--border); margin: 6px 4px; }
+.nav-list {
+  list-style: none;
+  margin: 2px 0 6px 14px;
+  padding: 0 0 0 8px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-item:hover { background: var(--muted); color: var(--foreground); }
+.nav-item.active {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.nav-word {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+.nav-account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  font-size: 13px;
+  color: var(--soft);
+}
+.avatar-circle {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--foreground);
+  color: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.sidebar-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 35;
+}
+.mobile-only { display: none !important; }
+
+/* ==========================================================================
+   Workbench Shell & Shared Magnesium Primitives
+   ========================================================================== */
+.workbench {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  background: var(--background);
+}
+.wb-bar {
+  flex: 0 0 auto;
+  min-height: 52px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.wb-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.wb-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+  min-width: 0;
+}
+.wb-meta {
+  font-size: 12px;
+  color: var(--quiet);
+  min-width: 0;
+}
+.wb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 100ms, border-color 100ms, color 100ms;
+}
+.btn:hover:not(:disabled) { background: var(--muted); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-main {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+}
+.btn-main:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.btn-red {
+  border-color: var(--wrong-edge);
+  color: var(--wrong);
+  background: var(--background);
+}
+.btn-red:hover:not(:disabled) { background: var(--wrong-tint); }
+.btn-xs { height: 26px; padding: 0 8px; font-size: 11.5px; }
+.btn-icon { width: 30px; height: 30px; padding: 0; }
+.btn-ghost { border-color: transparent; background: transparent; color: var(--soft); }
+.btn-ghost:hover:not(:disabled) { background: var(--muted); color: var(--foreground); }
+.btn-text {
+  border: 0;
+  background: transparent;
+  padding: 0 4px;
+  height: auto;
+  color: var(--brand-accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-text:hover { text-decoration: underline; }
+
+.input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12.5px;
+  outline: none;
+}
+.input::placeholder { color: var(--quiet); }
+.input:focus { border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in oklab, var(--ring) 22%, transparent); }
+
+/* Status dot & readout (M.Status / M.Dot) */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.dot-good { background: var(--good); }
+.dot-working { background: var(--working); }
+.dot-needs { background: var(--needs); }
+.dot-wrong { background: var(--wrong); }
+.dot-idle { background: var(--idle-dot); }
+.status-good { color: var(--good); }
+.status-working { color: var(--working); }
+.status-needs { color: var(--needs); }
+.status-wrong { color: var(--wrong); }
+.status-idle { color: var(--idle); }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  color: var(--soft);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.badge-accent {
+  border-color: color-mix(in oklab, var(--brand-accent) 45%, transparent);
+  color: var(--brand-accent);
+  background: transparent;
+}
+.badge-needs {
+  border-color: var(--needs-edge);
+  color: var(--needs);
+  background: var(--needs-card);
+}
+
+/* M.Segmented */
+.segmented {
+  display: inline-flex;
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+}
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  background: transparent;
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.segmented.small button {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+.segmented button + button { border-left: 1px solid var(--input); }
+.segmented button:hover { background: var(--muted); color: var(--foreground); }
+.segmented button[aria-checked="true"] {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+/* Scrollable canvas for Views 1 and 3 */
+.canvas-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 22px 28px;
+}
+.canvas-inner {
+  max-width: 1040px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 10px;
+}
+.section-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.section-sub {
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+/* ==========================================================================
+   VIEW 1: NeedCard (Dir A, Dir B, Before) & Left-Border Audit
+   ========================================================================== */
+.need-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Direction A: Uniform 1px amber hairline + subtle semantic warm surface (zero left stripe) */
+.need-card-a {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--needs-edge);
+  background: var(--needs-card);
+}
+.need-card-a .need-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+.need-card-a .need-main {
+  min-width: 0;
+  flex: 1 1 280px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.need-who {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--quiet);
+}
+.need-kind {
+  font-weight: 600;
+  color: var(--needs);
+}
+.need-question {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--foreground);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.need-note {
+  font-size: 12px;
+  color: var(--soft);
+}
+.need-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.need-footer {
+  padding-top: 2px;
+}
+
+/* Direction B: Calm neutral card + compact bg-surface-header amber eyebrow strip (zero left stripe) */
+.need-card-b {
+  overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+.need-card-b .need-band {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+}
+.need-card-b .need-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+.need-card-b .need-body-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+/* Before (#123): Legacy border-l-2 border-l-needs container */
+.need-legacy-wrap {
+  overflow: hidden;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--needs);
+  background: var(--background);
+}
+.need-legacy-item {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+.need-legacy-item + .need-legacy-item {
+  border-top: 1px solid var(--border);
+}
+.need-legacy-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+/* Empty state */
+.empty-rule {
+  padding: 14px 10px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--soft);
+}
+
+/* Audit 2-column comparison */
+.audit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.panel {
+  overflow: hidden;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+.panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  font-size: 12px;
+}
+.panel-head strong {
+  font-size: 12.5px;
+  color: var(--foreground);
+}
+.panel-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.audit-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 8px 11px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 12px;
+  color: var(--soft);
+}
+.audit-notice.needs-tone {
+  border-color: var(--needs-edge);
+  background: var(--needs-card);
+  color: var(--foreground);
+}
+.audit-notice.before-working { border-left: 2px solid var(--working); }
+.audit-notice.before-input { border-left: 2px solid var(--input); }
+.audit-notice.before-needs { border-left: 2px solid var(--needs); background: var(--background); border-color: var(--border); border-left-color: var(--needs); }
+.audit-notice.before-accent { border-left: 2px solid var(--brand-accent); }
+
+.mini-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.mini-table th, .mini-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-top: 1px solid var(--border);
+}
+.mini-table thead th {
+  border-top: 0;
+  background: var(--surface-header);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--quiet);
+}
+.mini-table tr.delegate-row {
+  background: var(--surface-header);
+}
+.mini-table tr.delegate-row.before-inset {
+  box-shadow: inset 2px 0 0 var(--brand-accent);
+}
+
+/* Selectable rows (KEEP left border for selected state!) */
+.select-list {
+  display: flex;
+  flex-direction: column;
+}
+.select-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 86px 64px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: var(--background);
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 100ms;
+}
+.select-row:first-child { border-top: 0; }
+.select-row:hover { background: color-mix(in oklab, var(--muted) 60%, transparent); }
+.select-row[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--muted) 72%, transparent);
+  box-shadow: inset 2px 0 0 var(--brand-accent);
+}
+.select-foot {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+
+/* ==========================================================================
+   VIEW 2: Agent Stream (Viewport-Locked ThreadViewport + Flat M.TraceItem)
+   ========================================================================== */
+.thread-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--background);
+}
+.trace-bar {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  padding: 6px 16px;
+}
+.trace-bar-inner {
+  max-width: 900px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+}
+.lane-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+}
+.lane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.lane-tab:hover { background: var(--muted); color: var(--foreground); }
+.lane-tab[aria-selected="true"] {
+  border-color: var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.sim-bar {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  padding: 6px 16px;
+}
+.sim-bar-inner {
+  max-width: 900px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.sim-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.scroll-telemetry {
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--soft);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.scroll-telemetry.is-bug { color: var(--wrong); font-weight: 600; }
+
+.thread-viewport-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.thread-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  background: var(--background);
+}
+.thread-content {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 12px 16px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Flat hairline M.TraceItem row (Events & Fixed Agent Milestones) */
+.trace-row {
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.trace-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.trace-row-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.trace-row-head:hover { background: color-mix(in oklab, var(--muted) 55%, transparent); }
+.trace-row-actor {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+.trace-row-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.trace-row-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  color: var(--quiet);
+}
+.trace-row-time {
+  flex-shrink: 0;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+.trace-row-body {
+  padding: 8px 10px 10px 30px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in oklab, var(--sidebar) 55%, transparent);
+}
+.trace-row-body pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Agent turn block (CLI trace steps) */
+.agent-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.agent-turn-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+}
+.step-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--soft);
+  cursor: pointer;
+}
+.step-btn:hover { background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--foreground); }
+.step-detail {
+  margin: 2px 0 4px 10px;
+  padding: 6px 10px;
+  border-left: 1px solid var(--border);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.agent-prose {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  color: var(--foreground);
+}
+.agent-prose code {
+  padding: 1px 4px;
+  border-radius: var(--r-sm);
+  background: var(--muted);
+  font-family: var(--mono-font);
+  font-size: 12px;
+}
+
+/* Uniform 1px notice row (After) vs border-l-2 (Before) */
+.notice-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--needs-edge);
+  background: var(--needs-card);
+  color: var(--needs);
+  font-size: 12px;
+}
+.notice-row.before-stripe {
+  border-left: 2px solid var(--needs);
+}
+
+/* Operator steer block */
+.steer-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 13px;
+}
+.steer-block.before-stripe {
+  border-left: 2px solid var(--brand-accent);
+}
+
+/* Legacy boxed left-border milestone card (Before mode only) */
+.legacy-milestone {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 12px;
+}
+.legacy-milestone.tone-needs { border-left: 2px solid var(--needs); }
+.legacy-milestone.tone-good { border-left: 2px solid var(--good); }
+.legacy-milestone.tone-working { border-left: 2px solid var(--working); }
+.legacy-milestone.tone-idle { border-left: 2px solid var(--input); }
+
+.jump-latest {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--popover);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: var(--elev-md);
+  z-index: 15;
+}
+.jump-latest:hover { background: var(--muted); }
+
+/* Bottom-docked SteeringComposer */
+.composer {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  background: var(--background);
+  padding: 10px 16px max(10px, env(safe-area-inset-bottom));
+}
+.composer-inner {
+  max-width: 900px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.composer-box {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--card);
+}
+.composer-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: 13.5px;
+  color: var(--foreground);
+  padding: 3px 4px;
+}
+.composer-input::placeholder { color: var(--quiet); }
+.composer-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+
+/* ==========================================================================
+   VIEW 3: Setup › Appearance (SettingsShell)
+   ========================================================================== */
+.settings-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.settings-rail {
+  flex: 0 0 192px;
+  padding: 20px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-right: 1px solid var(--border);
+  background: var(--background);
+}
+.settings-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 0;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.settings-nav-btn:hover { background: var(--muted); color: var(--foreground); }
+.settings-nav-btn[aria-current="page"] {
+  background: var(--brand-accent-tint);
+  color: var(--brand-accent);
+  font-weight: 600;
+}
+.settings-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 20px 32px;
+}
+.settings-col {
+  max-width: 600px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.group-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 12px;
+}
+.group-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.group-head p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--soft);
+}
+.sep-line {
+  height: 1px;
+  background: var(--border);
+  border: 0;
+  margin: 0;
+}
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.theme-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--card);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 100ms, border-color 100ms;
+}
+.theme-card:hover { background: var(--surface-header); }
+.theme-card[aria-pressed="true"] {
+  border-color: var(--brand-accent);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--brand-accent) 40%, transparent);
+}
+.theme-card-static {
+  cursor: default;
+}
+.theme-card-static:hover { background: var(--card); }
+.theme-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.theme-card-id {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.theme-card-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.theme-card-slug {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+}
+.swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in oklab, var(--foreground) 18%, transparent);
+}
+.single-mode-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--needs-edge);
+  background: var(--needs-card);
+  font-size: 12px;
+  color: var(--foreground);
+}
+
+/* Undo toast */
+.toast {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  border-radius: var(--r-md);
+  background: var(--toast);
+  color: var(--toast-foreground);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: var(--elev-dialog);
+}
+.toast button {
+  border: 0;
+  background: transparent;
+  color: var(--brand-mark);
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+/* ==========================================================================
+   390px Mobile Layout (works via BOTH simulated .is-mobile-frame AND @media)
+   ========================================================================== */
+.stage.is-mobile-frame .mobile-only { display: inline-flex !important; }
+.stage.is-mobile-frame .hide-mobile { display: none !important; }
+.stage.is-mobile-frame .trace-bar-top { flex-wrap: wrap; }
+.stage.is-mobile-frame .lane-tabs { flex: 1 0 100%; order: 3; }
+.stage.is-mobile-frame .trace-row-badge { display: none; }
+.stage.is-mobile-frame .app-sidebar {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 268px;
+  transform: translateX(-105%);
+  transition: transform 180ms ease;
+  box-shadow: var(--elev-dialog);
+}
+.stage.is-mobile-frame .app-sidebar.open { transform: translateX(0); }
+.stage.is-mobile-frame .sidebar-scrim.open { display: block; }
+.stage.is-mobile-frame .wb-bar { padding: 8px 12px; min-height: 48px; }
+.stage.is-mobile-frame .canvas-scroll { padding: 12px 12px 24px; }
+.stage.is-mobile-frame .audit-grid { grid-template-columns: 1fr; }
+.stage.is-mobile-frame .theme-grid { grid-template-columns: 1fr; }
+.stage.is-mobile-frame .settings-shell { flex-direction: column; }
+.stage.is-mobile-frame .settings-rail {
+  flex: 0 0 auto;
+  flex-direction: row;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 8px 12px;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+}
+.stage.is-mobile-frame .settings-body { padding: 16px 12px 24px; }
+.stage.is-mobile-frame .trace-bar,
+.stage.is-mobile-frame .sim-bar { padding: 6px 12px; }
+.stage.is-mobile-frame .thread-content { padding: 10px 10px 36px; }
+.stage.is-mobile-frame .composer { padding: 8px 10px; }
+.stage.is-mobile-frame .input,
+.stage.is-mobile-frame .composer-input { font-size: 16px; }
+.stage.is-mobile-frame .select-row { grid-template-columns: 38px minmax(0, 1fr) 74px; }
+.stage.is-mobile-frame .select-row .col-lane { display: none; }
+
+@media (max-width: 767px) {
+  .stage.is-mobile-frame { padding: 0; align-items: stretch; }
+  .stage.is-mobile-frame .device-frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .mobile-only { display: inline-flex !important; }
+  .hide-mobile { display: none !important; }
+  .trace-bar-top { flex-wrap: wrap; }
+  .lane-tabs { flex: 1 0 100%; order: 3; }
+  .trace-row-badge { display: none; }
+  .app-sidebar {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 268px;
+    transform: translateX(-105%);
+    transition: transform 180ms ease;
+    box-shadow: var(--elev-dialog);
+  }
+  .app-sidebar.open { transform: translateX(0); }
+  .sidebar-scrim.open { display: block; }
+  .wb-bar { padding: 8px 12px; min-height: 48px; }
+  .canvas-scroll { padding: 12px 12px 24px; }
+  .audit-grid { grid-template-columns: 1fr; }
+  .theme-grid { grid-template-columns: 1fr; }
+  .settings-shell { flex-direction: column; }
+  .settings-rail {
+    flex: 0 0 auto;
+    flex-direction: row;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 8px 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-body { padding: 16px 12px 24px; }
+  .trace-bar, .sim-bar { padding: 6px 12px; }
+  .thread-content { padding: 10px 10px 36px; }
+  .composer { padding: 8px 10px; }
+  .input, .composer-input { font-size: 16px; }
+  .select-row { grid-template-columns: 38px minmax(0, 1fr) 74px; }
+  .select-row .col-lane { display: none; }
+}
+</style>
+</head>
+<body>
+<!-- Sticky Gate 4 Review Bar -->
+<header class="review-bar" aria-label="Gate 4 mockup controls">
+  <span class="review-brand">
+    <svg width="16" height="16" viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="#111315" stroke-width="3" stroke-linejoin="round"/>
+      <path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/>
+    </svg>
+    <span>Thermite v1</span>
+    <span class="tag">#123 · Gate 4</span>
+  </span>
+  <span class="review-sep" aria-hidden="true"></span>
+
+  <div class="review-group modes" role="group" aria-label="Mockup views">
+    <button type="button" data-view="needcard" aria-pressed="true">1. NeedCard &amp; Borders</button>
+    <button type="button" data-view="stream" aria-pressed="false">2. Agent Stream</button>
+    <button type="button" data-view="appearance" aria-pressed="false">3. Sidebar &amp; Appearance</button>
+  </div>
+
+  <span class="review-sep" aria-hidden="true"></span>
+
+  <!-- Contextual sub-mode controls -->
+  <div class="review-group" id="sub-needcard" role="group" aria-label="NeedCard direction">
+    <button type="button" data-need-mode="dirA" aria-pressed="true">Dir A · Amber (Rec)</button>
+    <button type="button" data-need-mode="dirB" aria-pressed="false">Dir B · Neutral</button>
+    <button type="button" data-need-mode="before" aria-pressed="false">Before (#123)</button>
+  </div>
+  <div class="review-group" id="sub-stream" role="group" aria-label="Agent stream state" hidden>
+    <button type="button" data-stream-mode="after" aria-pressed="true">After (Fixed)</button>
+    <button type="button" data-stream-mode="before" aria-pressed="false">Before (#123 Bugs)</button>
+  </div>
+  <div class="review-group" id="sub-appearance" role="group" aria-label="Sidebar toggle state" hidden>
+    <button type="button" data-sidebar-mode="after" aria-pressed="true">After (Cleaned)</button>
+    <button type="button" data-sidebar-mode="before" aria-pressed="false">Before (#123)</button>
+  </div>
+
+  <span class="review-spacer"></span>
+
+  <div class="review-group" role="group" aria-label="Viewport size">
+    <button type="button" data-viewport="desktop" aria-pressed="true">1440px</button>
+    <button type="button" data-viewport="mobile" aria-pressed="false">390px</button>
+  </div>
+  <div class="review-group" role="group" aria-label="Theme">
+    <button type="button" data-theme-btn="light" aria-pressed="true">Light</button>
+    <button type="button" data-theme-btn="dark" aria-pressed="false">Dark</button>
+    <button type="button" data-theme-btn="dracula" aria-pressed="false">Dracula</button>
+  </div>
+</header>
+
+<div class="stage" id="stage">
+  <div class="device-frame" id="device-frame">
+    <div class="sidebar-scrim" id="sidebar-scrim"></div>
+
+    <!-- Magnesium App Sidebar -->
+    <aside class="app-sidebar" id="app-sidebar" aria-label="Application navigation">
+      <div class="sidebar-head">
+        <span class="sidebar-brand">
+          <svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true">
+            <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="var(--brand-mark)" stroke="var(--foreground)" stroke-width="2.6" stroke-linejoin="round"/>
+            <path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/>
+          </svg>
+          <span>Thermite</span>
+        </span>
+        <button type="button" class="btn btn-ghost btn-icon mobile-only" id="btn-close-sidebar" aria-label="Close navigation">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Main">
+        <button type="button" class="nav-line" id="nav-home" data-nav-view="needcard">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
+          <span class="truncate">Home</span>
+          <span class="nav-count needs" id="sidebar-needs-count">2</span>
+        </button>
+        <button type="button" class="nav-line" data-nav-view="needcard">
+          <svg class="icon" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          <span class="truncate">Compute</span>
+          <span class="nav-count">2</span>
+        </button>
+        <button type="button" class="nav-line" data-nav-view="needcard">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+          <span class="truncate">Knowledge</span>
+        </button>
+        <button type="button" class="nav-line" data-nav-view="needcard">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span class="truncate">Explorer</span>
+        </button>
+        <div class="nav-sep"></div>
+        <button type="button" class="nav-line" id="nav-campaigns" data-nav-view="stream">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M10 2v7.31M14 9.3V1.99M8.5 2h7"/><path d="M14 9.3a6.5 6.5 0 1 1-4 0"/></svg>
+          <span class="truncate">Campaigns</span>
+        </button>
+        <ul class="nav-list">
+          <li>
+            <button type="button" class="nav-item" id="nav-run-1" data-nav-view="stream">
+              <span class="dot dot-working"></span>
+              <span class="truncate">wasm-json-parser</span>
+              <span class="nav-word text-good">+14.2%</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav-view="needcard">
+              <span class="dot dot-needs"></span>
+              <span class="truncate">pg-query-planner</span>
+              <span class="nav-word text-needs">3/4</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav-view="needcard">
+              <span class="dot dot-idle"></span>
+              <span class="truncate">matmul-cpu</span>
+              <span class="nav-word">paused</span>
+            </button>
+          </li>
+        </ul>
+      </nav>
+
+      <div class="sidebar-foot" id="sidebar-foot">
+        <button type="button" class="nav-line" id="nav-setup" data-nav-view="appearance">
+          <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          <span class="truncate">Setup</span>
+        </button>
+
+        <!-- Shown ONLY in View 3 "Before" mode to prove removal -->
+        <button type="button" class="nav-line legacy-removed" id="legacy-sidebar-theme-btn" hidden>
+          <svg class="icon" id="legacy-theme-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span class="truncate" id="legacy-theme-label">Dark theme</span>
+          <span class="badge badge-needs" style="font-size:10px;height:18px;padding:0 5px;">Removed</span>
+        </button>
+
+        <button type="button" class="nav-line" id="nav-docs">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M10 2v8l3-2 3 2V2"/></svg>
+          <span class="truncate">Docs &amp; API</span>
+          <svg class="icon icon-xs" style="margin-left:auto;color:var(--quiet)" viewBox="0 0 24 24"><path d="M7 17 17 7M7 7h10v10"/></svg>
+        </button>
+
+        <div class="nav-account">
+          <span class="avatar-circle" aria-hidden="true">O</span>
+          <span class="truncate" style="flex:1;color:var(--foreground);font-weight:500;">owner</span>
+          <span class="mono tabular text-quiet" style="font-size:11px;">v1.0</span>
+          <svg class="icon icon-sm text-quiet" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workbench Surface -->
+    <main class="workbench" id="workbench">
+      <!-- ================================================================
+           VIEW 1: NeedCard & Left-Border Audit
+           ================================================================ -->
+      <div id="view-needcard" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="wb-bar">
+          <div class="wb-id">
+            <button type="button" class="btn btn-ghost btn-icon mobile-only" data-open-sidebar aria-label="Open navigation">
+              <svg class="icon" viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+            </button>
+            <h1 class="wb-title truncate">NeedCard &amp; Left-Border Rule</h1>
+            <span class="wb-meta hide-mobile truncate">Left border = selected only · unified M.NeedCard across Home &amp; Run</span>
+          </div>
+          <div class="wb-actions">
+            <div class="segmented small" role="radiogroup" aria-label="Compare NeedCard directions">
+              <button type="button" role="radio" data-need-mode="dirA" aria-checked="true">Dir A (Rec)</button>
+              <button type="button" role="radio" data-need-mode="dirB" aria-checked="false">Dir B</button>
+              <button type="button" role="radio" data-need-mode="before" aria-checked="false">Before</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="canvas-scroll">
+          <div class="canvas-inner">
+            <!-- Section 1A: Home › Needs you -->
+            <section aria-label="Home Needs you">
+              <div class="section-head">
+                <h2>Home › Needs you (<span id="home-needs-count" class="tabular">2</span>)</h2>
+                <span class="section-sub">Non-blocking · other worker lanes keep running · consumes <code class="mono">M.NeedCard</code></span>
+              </div>
+              <div id="home-needs-host"></div>
+            </section>
+
+            <!-- Section 1B: Run Workspace › Needs you -->
+            <section aria-label="Run Workspace Needs you">
+              <div class="section-head">
+                <h2>Run Workspace › Needs you (<span class="mono">wasm-json-parser</span>)</h2>
+                <span class="section-sub">Same <code class="mono">M.NeedCard</code> with optional <code class="mono">footer</code> input slot — zero duplicated markup</span>
+              </div>
+              <div id="run-needs-host"></div>
+            </section>
+
+            <!-- Section 1C: App-wide Left-Border = Selected Only Audit -->
+            <section aria-label="App-wide Left-Border Audit">
+              <div class="section-head">
+                <h2>Left-Border = Selected Only — App-Wide Audit</h2>
+                <span class="section-sub">Non-selected chrome drops <code class="mono">border-l-2</code>; interactive selected rows keep <code class="mono">inset 2px --brand-accent</code></span>
+              </div>
+
+              <div class="audit-grid">
+                <!-- Left: Fixed Non-Selected Notices -->
+                <div class="panel">
+                  <div class="panel-head">
+                    <strong>Non-selected notices &amp; rows (0px left stripe)</strong>
+                    <span class="mono text-quiet" id="audit-nonselected-tag">After: Fixed</span>
+                  </div>
+                  <div class="panel-body" id="audit-nonselected-host"></div>
+                </div>
+
+                <!-- Right: Interactive Selected Rows -->
+                <div class="panel">
+                  <div class="panel-head">
+                    <strong>Interactive selected rows (keeps 2px left rule)</strong>
+                    <span class="mono text-quiet">Click any row</span>
+                  </div>
+                  <div class="select-list" id="selectable-attempts-host"></div>
+                  <div class="select-foot">
+                    Selected row carries <code class="mono">aria-pressed="true"</code> + <code class="mono">shadow-[inset_2px_0_0_var(--brand-accent)]</code>.
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================================================================
+           VIEW 2: Agent Stream (Flat Milestones + Strict Order + Rock-Solid Scroll)
+           ================================================================ -->
+      <div id="view-stream" hidden style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="wb-bar">
+          <div class="wb-id">
+            <button type="button" class="btn btn-ghost btn-icon mobile-only" data-open-sidebar aria-label="Open navigation">
+              <svg class="icon" viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+            </button>
+            <h1 class="wb-title truncate">wasm-json-parser · Live trace</h1>
+            <span class="status status-working hide-mobile"><span class="dot dot-working"></span>Running</span>
+          </div>
+          <div class="wb-actions">
+            <div class="segmented small" role="radiogroup" aria-label="Stream fix comparison">
+              <button type="button" role="radio" data-stream-mode="after" aria-checked="true">After (Fixed)</button>
+              <button type="button" role="radio" data-stream-mode="before" aria-checked="false">Before (#123)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="thread-shell">
+          <!-- LiveTracePanel Header -->
+          <div class="trace-bar">
+            <div class="trace-bar-inner trace-bar-top">
+              <div class="segmented small" role="radiogroup" aria-label="Live trace view mode">
+                <button type="button" role="radio" data-trace-tab="agent" aria-checked="true">Agent</button>
+                <button type="button" role="radio" data-trace-tab="events" aria-checked="false">Events</button>
+              </div>
+              <div class="lane-tabs" role="tablist" aria-label="Agent lanes" style="flex:1 1 auto;">
+                <button type="button" role="tab" class="lane-tab" data-lane-tab="planner" aria-selected="false"><span class="dot dot-idle"></span>planner</button>
+                <button type="button" role="tab" class="lane-tab" data-lane-tab="lane-1" aria-selected="true"><span class="dot dot-working"></span>lane-1</button>
+                <button type="button" role="tab" class="lane-tab" data-lane-tab="lane-2" aria-selected="false"><span class="dot dot-idle"></span>lane-2</button>
+                <button type="button" role="tab" class="lane-tab" data-lane-tab="advisor" aria-selected="false"><span class="dot dot-idle"></span>advisor</button>
+              </div>
+              <span class="status status-good mono" style="font-size:11px;margin-left:auto;">
+                <span class="dot dot-good"></span>NATS LIVE
+              </span>
+            </div>
+          </div>
+
+          <!-- Interactive Order & Scroll Test Harness Bar -->
+          <div class="sim-bar">
+            <div class="sim-bar-inner">
+              <div class="sim-controls">
+                <button type="button" class="btn btn-xs" id="btn-stream-burst">+ Stream burst (3 items)</button>
+                <button type="button" class="btn btn-xs" id="btn-sim-refresh">Simulate 15s sidebar refresh</button>
+                <button type="button" class="btn btn-xs btn-ghost" id="btn-scroll-up-test">Scroll up 160px</button>
+                <button type="button" class="btn btn-xs btn-ghost" id="btn-stream-reset">Reset</button>
+              </div>
+              <span class="scroll-telemetry" id="scroll-telemetry" data-testid="scroll-telemetry">
+                Pinned at bottom · scrollTop 0px
+              </span>
+            </div>
+          </div>
+
+          <!-- Scrollable Thread Viewport -->
+          <div class="thread-viewport-wrap">
+            <div class="thread-viewport" id="thread-viewport" aria-label="Agent live stream">
+              <div class="thread-content" id="thread-content"></div>
+            </div>
+            <button type="button" class="jump-latest" id="btn-jump-latest" hidden>
+              <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
+              <span>Jump to latest</span>
+            </button>
+          </div>
+
+          <!-- Bottom-docked SteeringComposer -->
+          <form class="composer" id="steer-form">
+            <div class="composer-inner">
+              <div class="composer-box">
+                <input type="text" class="composer-input" id="steer-input" placeholder="Steer lane-1 mid-turn..." aria-label="Steer lane-1" />
+                <button type="submit" class="btn btn-main btn-xs">Send</button>
+              </div>
+              <div class="composer-foot">
+                <span>Target: <strong class="mono" id="composer-target-label" style="color:var(--foreground);">lane-1</strong> · Enter to send</span>
+                <span id="steer-status" class="mono">Ready</span>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- ================================================================
+           VIEW 3: Sidebar Cleanup & Setup › Appearance
+           ================================================================ -->
+      <div id="view-appearance" hidden style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="wb-bar">
+          <div class="wb-id">
+            <button type="button" class="btn btn-ghost btn-icon mobile-only" data-open-sidebar aria-label="Open navigation">
+              <svg class="icon" viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+            </button>
+            <h1 class="wb-title truncate">Setup</h1>
+            <span class="wb-meta hide-mobile truncate">Providers, git sync, policy grants, plugins, appearance, and control health</span>
+          </div>
+          <div class="wb-actions">
+            <button type="button" class="btn btn-xs mobile-only" data-open-sidebar>Drawer</button>
+            <div class="segmented small" role="radiogroup" aria-label="Sidebar toggle before and after">
+              <button type="button" role="radio" data-sidebar-mode="after" aria-checked="true">After</button>
+              <button type="button" role="radio" data-sidebar-mode="before" aria-checked="false">Before (#123)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-shell">
+          <nav class="settings-rail" aria-label="Setup sections">
+            <button type="button" class="settings-nav-btn" data-setup-tab="Providers">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+              <span>Providers</span>
+            </button>
+            <button type="button" class="settings-nav-btn" data-setup-tab="Git & Sync">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9v2a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9M6 9v6"/></svg>
+              <span>Git &amp; Sync</span>
+            </button>
+            <button type="button" class="settings-nav-btn" data-setup-tab="Policy & Grants">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>Policy &amp; Grants</span>
+            </button>
+            <button type="button" class="settings-nav-btn" data-setup-tab="Plugins">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.5 2.5 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 2c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+              <span>Plugins</span>
+            </button>
+            <button type="button" class="settings-nav-btn" data-setup-tab="Appearance" aria-current="page">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+              <span>Appearance</span>
+            </button>
+            <button type="button" class="settings-nav-btn" data-setup-tab="System">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+              <span>System</span>
+            </button>
+          </nav>
+
+          <div class="settings-body">
+            <div class="settings-col">
+              <!-- Color mode group -->
+              <section aria-label="Color mode">
+                <div class="group-head">
+                  <h3>Color mode</h3>
+                  <p>Choose whether Thermite follows your system setting or stays in Light or Dark mode on this browser.</p>
+                </div>
+                <div class="segmented" id="appearance-color-mode" role="radiogroup" aria-label="Color mode">
+                  <button type="button" role="radio" data-color-opt="system" aria-checked="false">System</button>
+                  <button type="button" role="radio" data-color-opt="light" aria-checked="true">Light</button>
+                  <button type="button" role="radio" data-color-opt="dark" aria-checked="false">Dark</button>
+                </div>
+                <p class="text-quiet" style="margin:8px 0 0;font-size:12px;">
+                  Stored per browser and shared across the main app and Docs &amp; API. Sidebar theme toggle removed so color mode lives in one place.
+                </p>
+                <div class="single-mode-note" id="single-mode-note" hidden>
+                  <span class="dot dot-needs"></span>
+                  <span id="single-mode-note-text"></span>
+                </div>
+              </section>
+
+              <hr class="sep-line" />
+
+              <!-- Workspace theme group -->
+              <section aria-label="Theme">
+                <div class="group-head">
+                  <h3>Theme</h3>
+                  <p>Workspace theme applied across all browsers and Docs &amp; API. Theme plugins are pure CSS tokens with zero JavaScript.</p>
+                </div>
+                <div class="theme-grid" id="installed-themes-grid"></div>
+
+                <div style="margin-top:18px;">
+                  <div style="font-size:12px;font-weight:600;color:var(--soft);margin-bottom:10px;">
+                    Available bundled themes
+                  </div>
+                  <div class="theme-grid" id="bundled-themes-grid"></div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Undo Toast -->
+      <div class="toast" id="undo-toast" role="status" hidden>
+        <span id="undo-toast-msg"></span>
+        <button type="button" id="btn-undo-toast">Undo</button>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+(() => {
+  /* ------------------------------------------------------------------------
+     State & Open-Source Sample Data (strictly public-safe)
+     ------------------------------------------------------------------------ */
+  const INITIAL_HOME_NEEDS = [
+    {
+      id: "need_8f3a1c_audit_01",
+      kind: "audit_hold",
+      runLabel: "wasm-json-parser / run_8f3a1c",
+      question: "Allow candidate #14 to replace UTF-8 fallback loop with explicit SIMD lane mask?",
+      note: "Other worker lanes continue testing other ideas until you answer.",
+      openNote: false,
+      draft: "",
+    },
+    {
+      id: "need_2c91b0_scope_02",
+      kind: "custom",
+      runLabel: "pg-query-planner / run_2c91b0",
+      question: "Planner requests expanding editable_paths to include src/optimizer/cost_model/join_selectivity_estimator.c across long-running goal verification",
+      note: "Triggered after 2 blocked attempts touching read-only cost estimator helpers.",
+      openNote: false,
+      draft: "",
+    },
+  ];
+
+  const INITIAL_RUN_NEED = {
+    id: "need_run_8f3a1c_trial_err_402",
+    kind: "custom",
+    question: "Trial loop paused after 3 errors: Disallowed editable path(s): src/parser/simd_scanner.rs",
+    draft: "",
+    resolved: false,
+  };
+
+  const ATTEMPT_ROWS = [
+    { id: "att-14", seq: 14, summary: "Vectorize quote-mask scan with 32-byte SIMD stride", status: "Promoted", tone: "good", delta: "+14.2%", lane: "lane-1" },
+    { id: "att-13", seq: 13, summary: "Unroll escaped-string fast path in structural index", status: "Kept", tone: "good", delta: "+6.8%", lane: "lane-2" },
+    { id: "att-12", seq: 12, summary: "Reuse scratch buffer across batch parse invocations", status: "Needs hold", tone: "needs", delta: "+2.1%", lane: "lane-1" },
+    { id: "att-11", seq: 11, summary: "Replace branchless whitespace lookup table with bitset", status: "Regressed", tone: "wrong", delta: "-1.9%", lane: "lane-2" },
+  ];
+
+  const BASE_BURST_QUEUE = [
+    { kind: "milestone", actor: "judge", tone: "good", badge: "Promoted", title: "Attempt #15 promoted (+14.2% throughput, 3/3 A/B blocks)", time: "01:38:04", hasDiff: true, body: '{\n  "attemptId": "att_015",\n  "deltaPct": 14.2,\n  "pValue": 0.004,\n  "judgePlugin": "hill-climb-ab"\n}' },
+    { kind: "turn", actor: "worker:lane-1", time: "01:38:11", steps: [{ label: "Ran bash cargo bench --bench parse_bench 1.8s", detail: "Throughput: 2.14 GB/s (+14.2% vs baseline 1.87 GB/s)" }], prose: "Verified zero allocations in `simd_scanner.rs` across 50 MB corpus; queuing next vectorization candidate." },
+    { kind: "milestone", actor: "control", tone: "working", badge: "running", title: "Assigned next experiment on lane-1 (attempt #16)", time: "01:38:16", body: '{\n  "laneId": "lane-1",\n  "attemptSeq": 16,\n  "baseChampion": "att_015"\n}' },
+  ];
+
+  const state = {
+    view: "needcard",
+    needMode: "dirA",
+    streamMode: "after",
+    traceTab: "agent",
+    activeLane: "lane-1",
+    sidebarMode: "after",
+    viewport: "desktop",
+    theme: "light", // light | dark | dracula
+    colorMode: "light", // system | light | dark
+    activePluginTheme: null, // null | "theme-dracula" | "theme-midnight-carbon" | "theme-slate" | "theme-high-contrast"
+    homeNeeds: structuredClone(INITIAL_HOME_NEEDS),
+    runNeed: structuredClone(INITIAL_RUN_NEED),
+    selectedAttemptId: "att-14",
+    lastUndo: null,
+    streamBursts: [],
+    burstCounter: 0,
+    expandedIds: new Set(),
+    pinnedBottom: true,
+    savedScrollTop: 0,
+    bugSnapNote: "",
+    suppressScrollClear: false,
+    installedThemes: [
+      { id: "theme-dracula", label: "Dracula", modes: ["dark", "light"], swatches: ["#282a36", "#2f3241", "#f8f8f2", "#bd93f9"], colorA: "#bd93f9", colorB: "#ff79c6" },
+      { id: "theme-midnight-carbon", label: "Midnight Carbon", modes: ["dark"], swatches: ["#0d1016", "#141923", "#eef2f6", "#38bdf8"], colorA: "#38bdf8", colorB: "#818cf8" },
+    ],
+    bundledThemes: [
+      { id: "theme-slate", label: "Slate", modes: ["light", "dark"], desc: "Cool blue-slate surfaces with crisp indigo accents for Light and Dark modes.", swatches: ["#0f172a", "#162033", "#f1f5f9", "#6366f1"], colorA: "#6366f1", colorB: "#38bdf8" },
+      { id: "theme-high-contrast", label: "High Contrast", modes: ["light", "dark"], desc: "WCAG AAA high-contrast surfaces, crisp borders, and high-visibility semantic colors.", swatches: ["#000000", "#0f0f0f", "#ffffff", "#ff9d2e"], colorA: "#ff9d2e", colorB: "#ffffff" },
+    ],
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function esc(str) {
+    return String(str)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  function pluginIconSvg(a, b) {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true" style="flex-shrink:0;border-radius:4px;border:1px solid var(--border);background:var(--sidebar);">
+      <circle cx="10" cy="11" r="6" fill="${a}" opacity="0.88"/>
+      <circle cx="18" cy="16" r="6" fill="${b}" opacity="0.82"/>
+    </svg>`;
+  }
+
+  function formatProse(str) {
+    return esc(str).replace(/`([^`]+)`/g, "<code>$1</code>");
+  }
+
+  /* ------------------------------------------------------------------------
+     Theme & Viewport Sync
+     ------------------------------------------------------------------------ */
+  function applyTheme() {
+    const html = document.documentElement;
+    html.setAttribute("data-theme-switching", "");
+    html.setAttribute("data-theme", state.theme);
+    html.classList.toggle("dark", state.theme !== "light");
+    html.classList.toggle("light", state.theme === "light");
+    const effectiveMode = state.colorMode === "system"
+      ? (state.theme === "light" ? "light" : "dark")
+      : state.colorMode;
+    html.setAttribute("data-color-mode", effectiveMode);
+    if (state.activePluginTheme && state.activePluginTheme !== "theme-dracula") {
+      html.setAttribute("data-plugin-theme", state.activePluginTheme);
+    } else {
+      html.removeAttribute("data-plugin-theme");
+    }
+    void html.offsetHeight;
+    html.removeAttribute("data-theme-switching");
+
+    $$("[data-theme-btn]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.themeBtn === state.theme));
+    });
+    $$("[data-color-opt]").forEach((btn) => {
+      btn.setAttribute("aria-checked", String(btn.dataset.colorOpt === state.colorMode));
+    });
+
+    // Legacy sidebar button label in Before mode
+    const isDark = state.theme !== "light" || state.activePluginTheme === "theme-midnight-carbon";
+    $("#legacy-theme-label").textContent = isDark ? "Light theme" : "Dark theme";
+    renderAppearance();
+  }
+
+  function applyViewport() {
+    const stage = $("#stage");
+    stage.classList.toggle("is-mobile-frame", state.viewport === "mobile");
+    $$("[data-viewport]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.viewport === state.viewport));
+    });
+    closeMobileSidebar();
+  }
+
+  function openMobileSidebar() {
+    $("#app-sidebar").classList.add("open");
+    $("#sidebar-scrim").classList.add("open");
+  }
+  function closeMobileSidebar() {
+    $("#app-sidebar").classList.remove("open");
+    $("#sidebar-scrim").classList.remove("open");
+  }
+
+  function showToast(msg, undoFn, actionLabel = "Undo") {
+    state.lastUndo = undoFn;
+    $("#undo-toast-msg").textContent = msg;
+    $("#btn-undo-toast").textContent = actionLabel;
+    $("#undo-toast").hidden = false;
+  }
+  function hideToast() {
+    state.lastUndo = null;
+    $("#undo-toast").hidden = true;
+  }
+
+  /* ------------------------------------------------------------------------
+     Sidebar Rendering
+     ------------------------------------------------------------------------ */
+  function renderSidebar() {
+    $("#nav-home").classList.toggle("active", state.view === "needcard");
+    $("#nav-campaigns").classList.toggle("active", false);
+    $("#nav-run-1").classList.toggle("active", state.view === "stream");
+    $("#nav-setup").classList.toggle("active", state.view === "appearance");
+    const openCount = state.homeNeeds.length;
+    const badge = $("#sidebar-needs-count");
+    badge.textContent = String(openCount);
+    badge.hidden = openCount === 0;
+    $("#legacy-sidebar-theme-btn").hidden = !(state.view === "appearance" && state.sidebarMode === "before");
+  }
+
+  /* ------------------------------------------------------------------------
+     View 1: NeedCard & Left-Border Audit
+     ------------------------------------------------------------------------ */
+  function renderNeedCardHtml(item, opts) {
+    const mode = state.needMode;
+    const noteToggleBtn = opts.toggleNote
+      ? `<button type="button" class="btn btn-xs" data-toggle-note="${esc(item.id)}" aria-expanded="${item.openNote}">${item.draft.trim() ? "Note*" : "Note"}</button>`
+      : "";
+    const inspectBtn = opts.inspect
+      ? `<button type="button" class="btn btn-xs" data-inspect-need="${esc(item.id)}">Inspect</button>`
+      : "";
+    const actionsHtml = `
+      <div class="need-acts">
+        ${noteToggleBtn}
+        ${inspectBtn}
+        <button type="button" class="btn btn-xs" data-resolve-need="${esc(item.id)}" data-scope="${opts.scope}" data-action="dismiss">Dismiss</button>
+        <button type="button" class="btn btn-xs btn-red" data-resolve-need="${esc(item.id)}" data-scope="${opts.scope}" data-action="decline">Decline</button>
+        <button type="button" class="btn btn-xs btn-main" data-resolve-need="${esc(item.id)}" data-scope="${opts.scope}" data-action="approve">Approve</button>
+      </div>`;
+
+    const showInput = opts.alwaysInput || item.openNote;
+    const footerHtml = showInput
+      ? `<div class="need-footer"><input type="text" class="input" data-note-input="${esc(item.id)}" data-scope="${opts.scope}" placeholder="Optional decision note..." value="${esc(item.draft)}" aria-label="Optional decision note for ${esc(item.id)}" /></div>`
+      : "";
+
+    if (mode === "dirA") {
+      return `<article class="need-card-a" data-need-variant="dirA">
+        <div class="need-top">
+          <div class="need-main">
+            <div class="need-who">
+              <span class="dot dot-needs"></span>
+              <span class="need-kind mono">${esc(item.kind)}</span>
+              <span>·</span>
+              <span class="mono">${esc(item.runLabel || item.id)}</span>
+            </div>
+            <div class="need-question">${esc(item.question)}</div>
+            ${item.note ? `<div class="need-note">${esc(item.note)}</div>` : ""}
+          </div>
+          ${actionsHtml}
+        </div>
+        ${footerHtml}
+      </article>`;
+    }
+
+    if (mode === "dirB") {
+      return `<article class="need-card-b" data-need-variant="dirB">
+        <div class="need-band">
+          <div class="need-who">
+            <span class="status status-needs" style="font-size:12px;"><span class="dot dot-needs"></span><span class="mono">${esc(item.kind)}</span></span>
+            <span>·</span>
+            <span class="mono">${esc(item.runLabel || item.id)}</span>
+          </div>
+          <span class="mono text-quiet" style="font-size:11px;">Needs decision</span>
+        </div>
+        <div class="need-body">
+          <div class="need-body-row">
+            <div class="need-main" style="flex:1 1 260px;min-width:0;display:flex;flex-direction:column;gap:4px;">
+              <div class="need-question">${esc(item.question)}</div>
+              ${item.note ? `<div class="need-note">${esc(item.note)}</div>` : ""}
+            </div>
+            ${actionsHtml}
+          </div>
+          ${footerHtml}
+        </div>
+      </article>`;
+    }
+
+    // Before (#123 legacy border-l-2 border-l-needs)
+    return `<article class="need-legacy-item" data-need-variant="before">
+      <div class="need-legacy-top">
+        <div style="flex:1 1 260px;min-width:0;display:flex;flex-direction:column;gap:4px;">
+          <div class="need-who mono"><span class="need-kind">${esc(item.kind)}</span><span>·</span><span>${esc(item.runLabel || item.id)}</span></div>
+          <div class="need-question">${esc(item.question)}</div>
+          ${item.note ? `<div class="need-note">${esc(item.note)}</div>` : ""}
+        </div>
+        ${actionsHtml}
+      </div>
+      ${footerHtml}
+    </article>`;
+  }
+
+  function renderView1() {
+    $$("[data-need-mode]").forEach((btn) => {
+      const match = btn.dataset.needMode === state.needMode;
+      if (btn.hasAttribute("aria-pressed")) btn.setAttribute("aria-pressed", String(match));
+      if (btn.hasAttribute("aria-checked")) btn.setAttribute("aria-checked", String(match));
+    });
+
+    $("#home-needs-count").textContent = String(state.homeNeeds.length);
+    const homeHost = $("#home-needs-host");
+    if (state.homeNeeds.length === 0) {
+      homeHost.innerHTML = `<div class="empty-rule">
+        <span>Nothing waits for you. Active runs continue autonomously under circuit breakers.</span>
+        <button type="button" class="btn btn-xs" id="btn-reset-needs">Restore sample needs</button>
+      </div>`;
+    } else if (state.needMode === "before") {
+      homeHost.innerHTML = `<div class="need-legacy-wrap">${state.homeNeeds.map((n) => renderNeedCardHtml(n, { scope: "home", toggleNote: true, inspect: true, alwaysInput: false })).join("")}</div>`;
+    } else {
+      homeHost.innerHTML = `<div class="need-stack">${state.homeNeeds.map((n) => renderNeedCardHtml(n, { scope: "home", toggleNote: true, inspect: true, alwaysInput: false })).join("")}</div>`;
+    }
+
+    const runHost = $("#run-needs-host");
+    if (state.runNeed.resolved) {
+      runHost.innerHTML = `<div class="empty-rule">
+        <span>Run need resolved. Lanes resume cleanly without stale blockers.</span>
+        <button type="button" class="btn btn-xs" id="btn-reset-run-need">Restore run need</button>
+      </div>`;
+    } else if (state.needMode === "before") {
+      runHost.innerHTML = `<div class="need-legacy-wrap">${renderNeedCardHtml(state.runNeed, { scope: "run", toggleNote: false, inspect: false, alwaysInput: true })}</div>`;
+    } else {
+      runHost.innerHTML = renderNeedCardHtml(state.runNeed, { scope: "run", toggleNote: false, inspect: false, alwaysInput: true });
+    }
+
+    // App-wide audit preview
+    const isBefore = state.needMode === "before";
+    $("#audit-nonselected-tag").textContent = isBefore ? "Before (#123): 5 colored left stripes" : "After: 0 colored left stripes";
+    $("#audit-nonselected-host").innerHTML = `
+      <div class="audit-notice ${isBefore ? "before-working" : ""}">
+        <span style="display:inline-flex;align-items:center;gap:7px;color:var(--foreground);">
+          <span class="dot dot-working"></span>
+          <span>Next attempt → <strong class="mono">Config rev 4 · Epoch 2</strong> <span class="text-quiet">· finishing rev 3</span></span>
+        </span>
+        <span class="text-accent" style="font-weight:600;">View config</span>
+      </div>
+      <div class="audit-notice ${isBefore ? "before-input" : ""}">
+        <span><strong style="color:var(--foreground);">Judge verdict:</strong> Passed 3/3 paired A/B blocks (+14.2%) <span class="mono text-quiet">(hill-climb-ab)</span></span>
+      </div>
+      <div class="audit-notice ${isBefore ? "before-needs" : "needs-tone"}">
+        <span style="display:inline-flex;align-items:center;gap:7px;">
+          <span class="dot dot-needs"></span>
+          <span>No model provider connected. Runs need a provider to propose edits.</span>
+        </span>
+        <span class="text-accent" style="font-weight:600;">Connect provider</span>
+      </div>
+      <div class="audit-notice ${isBefore ? "before-accent" : ""}">
+        <span style="display:inline-flex;align-items:center;gap:7px;color:var(--foreground);">
+          <span class="mono text-accent" style="font-weight:600;">&gt;</span>
+          <span>Focus on SIMD UTF-8 boundary checks before loop unrolling</span>
+        </span>
+        <span class="mono text-quiet">lane-1</span>
+      </div>
+      <table class="mini-table" aria-label="Role capability matrix excerpt">
+        <thead>
+          <tr><th>Role / Profile</th><th>Campaigns</th><th>Judge Isolation</th></tr>
+        </thead>
+        <tbody>
+          <tr class="delegate-row ${isBefore ? "before-inset" : ""}">
+            <td class="mono text-accent" style="font-weight:600;">autonomous_delegate</td>
+            <td class="text-good">100% Full</td>
+            <td class="text-soft">External to worker</td>
+          </tr>
+        </tbody>
+      </table>
+    `;
+
+    // Interactive selected rows
+    $("#selectable-attempts-host").innerHTML = ATTEMPT_ROWS.map((r) => `
+      <button type="button" class="select-row" data-select-attempt="${r.id}" aria-pressed="${r.id === state.selectedAttemptId}">
+        <span class="mono tabular text-quiet">#${r.seq}</span>
+        <span class="truncate" style="font-weight:600;color:var(--foreground);">${esc(r.summary)}</span>
+        <span class="status status-${r.tone}" style="font-size:12px;"><span class="dot dot-${r.tone}"></span>${esc(r.status)}</span>
+        <span class="col-lane mono tabular text-quiet" style="text-align:right;font-size:11.5px;">${esc(r.delta)}</span>
+      </button>
+    `).join("");
+
+    renderSidebar();
+  }
+
+  /* ------------------------------------------------------------------------
+     View 2: Agent Stream (Flat Milestones + Strict Order + Scroll Pinning)
+     ------------------------------------------------------------------------ */
+  function renderTraceRow(row) {
+    const isOpen = state.expandedIds.has(row.id);
+    const chevron = row.body
+      ? (isOpen
+          ? `<svg class="icon icon-xs text-quiet" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>`
+          : `<svg class="icon icon-xs text-quiet" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>`)
+      : `<span style="display:inline-block;width:12px;flex-shrink:0;"></span>`;
+    const diffAction = row.hasDiff
+      ? `<button type="button" class="btn btn-xs" data-diff-toast="${esc(row.id)}" style="height:22px;padding:0 7px;font-size:11px;color:var(--brand-accent);">Diff</button>`
+      : "";
+    return `<div class="trace-row" data-message-id="${esc(row.id)}" data-row-kind="milestone">
+      <div class="trace-row-head">
+        <button type="button" class="trace-row-toggle" data-toggle-expand="${esc(row.id)}" aria-expanded="${isOpen}">
+          ${chevron}
+          <span class="dot dot-${row.tone}"></span>
+          <span class="trace-row-actor">${esc(row.actor)}</span>
+          <span class="trace-row-title" title="${esc(row.title)}">${esc(row.title)}</span>
+          ${row.badge ? `<span class="trace-row-badge">${esc(row.badge)}</span>` : ""}
+        </button>
+        ${diffAction}
+        <span class="trace-row-time">${esc(row.time)}</span>
+      </div>
+      ${row.body && isOpen ? `<div class="trace-row-body"><pre>${esc(row.body)}</pre></div>` : ""}
+    </div>`;
+  }
+
+  function renderStep(id, icon, label, detail) {
+    const isOpen = state.expandedIds.has(id);
+    const iconSvg = icon === "thought"
+      ? `<svg class="icon icon-xs text-quiet" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>`
+      : icon === "thinking"
+        ? `<svg class="icon icon-xs text-working" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`
+        : `<svg class="icon icon-xs text-quiet" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`;
+    return `<div>
+      <button type="button" class="step-btn" data-toggle-expand="${esc(id)}" aria-expanded="${isOpen}">
+        ${iconSvg}
+        <span class="truncate">${esc(label)}</span>
+      </button>
+      ${isOpen && detail ? `<div class="step-detail">${esc(detail)}</div>` : ""}
+    </div>`;
+  }
+
+  function renderView2(preserveScroll = false) {
+    $$("[data-stream-mode]").forEach((btn) => {
+      const match = btn.dataset.streamMode === state.streamMode;
+      if (btn.hasAttribute("aria-pressed")) btn.setAttribute("aria-pressed", String(match));
+      if (btn.hasAttribute("aria-checked")) btn.setAttribute("aria-checked", String(match));
+    });
+    $$("[data-trace-tab]").forEach((btn) => {
+      btn.setAttribute("aria-checked", String(btn.dataset.traceTab === state.traceTab));
+    });
+    $$("[data-lane-tab]").forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.laneTab === state.activeLane));
+    });
+    const steerInput = $("#steer-input");
+    if (steerInput) {
+      steerInput.placeholder = `Steer ${state.activeLane} mid-turn...`;
+      steerInput.setAttribute("aria-label", `Steer ${state.activeLane}`);
+    }
+    const targetLbl = $("#composer-target-label");
+    if (targetLbl) targetLbl.textContent = state.activeLane;
+
+    const vp = $("#thread-viewport");
+    const prevTop = vp.scrollTop;
+    const content = $("#thread-content");
+
+    if (state.traceTab === "agent" && state.activeLane !== "lane-1") {
+      const laneContent = {
+        planner: `
+          ${renderTraceRow({ id: "pl-m1", actor: "planner", tone: "working", badge: "Plan", title: "Queued 2 SIMD vectorization directions for lane-1 and lane-2", time: "01:35:08", body: '{\n  "epoch": 2,\n  "lanes": ["lane-1", "lane-2"],\n  "focus": "quote-mask SIMD stride"\n}' })}
+          <article class="agent-turn" data-message-id="pl-t1">
+            <div class="agent-turn-meta">
+              <span>planner · 01:35:10</span>
+              <span class="tabular">920 in · 140 out</span>
+            </div>
+            ${renderStep("pl-s1", "thought", "Thought", "Prioritizing 32-byte AVX2/NEON mask scan before scalar fallback cleanup.")}
+            <p class="agent-prose">Assigned attempt #14 to <code>lane-1</code> and UTF-8 boundary check to <code>lane-2</code>.</p>
+          </article>
+          ${renderTraceRow({ id: "pl-m2", actor: "need", tone: "good", badge: "Resolved", title: "Need resolved (dismiss)", time: "01:35:51", body: '{"needId":"need_run_8f3a1c_trial_err_402","resolution":"dismiss"}' })}
+        `,
+        "lane-2": `
+          ${renderTraceRow({ id: "l2-m1", actor: "control", tone: "working", badge: "running", title: "Assigned attempt #13 on lane-2 (escaped-string fast path)", time: "01:34:22", body: '{"laneId":"lane-2","attemptSeq":13}' })}
+          <article class="agent-turn" data-message-id="l2-t1">
+            <div class="agent-turn-meta">
+              <span>worker:lane-2 · 01:34:30</span>
+              <span class="tabular">1,180 in · 210 out</span>
+            </div>
+            ${renderStep("l2-s1", "tool", "Ran bash cargo test --test utf8_edge 0.9s", "test result: ok. 18 passed; 0 failed.")}
+            <p class="agent-prose">Unrolled escaped-string scan in <code>structural_index.rs</code>; submitted candidate #13 for judge evaluation.</p>
+          </article>
+          ${renderTraceRow({ id: "l2-m2", actor: "judge", tone: "good", badge: "Kept", title: "Attempt #13 kept (+6.8% throughput vs baseline)", time: "01:35:04", hasDiff: true, body: '{"attemptId":"att_013","deltaPct":6.8}' })}
+        `,
+        advisor: `
+          ${renderTraceRow({ id: "ad-m1", actor: "advisor", tone: "working", badge: "Directive", title: "Triggered on promotion #14 — emitted scoped AVOID directive", time: "01:38:02", body: '{\n  "kind": "avoid",\n  "scope": "src/parser/simd_scanner.rs",\n  "rule": "Avoid unaligned scalar fallback inside inner 32-byte quote loop"\n}' })}
+          <article class="agent-turn" data-message-id="ad-t1">
+            <div class="agent-turn-meta">
+              <span>advisor · 01:38:03</span>
+              <span class="tabular">2,040 in · 160 out</span>
+            </div>
+            ${renderStep("ad-s1", "thought", "Thought", "Comparing attempts #11–#14 shows unaligned scalar loops consistently regress by 1.5–2%.")}
+            <p class="agent-prose">Saved active directive for <code>src/parser/simd_scanner.rs</code>; injected into upcoming lane prompts.</p>
+          </article>
+        `,
+      };
+      content.innerHTML = laneContent[state.activeLane] || "";
+      if (preserveScroll) vp.scrollTop = state.pinnedBottom ? vp.scrollHeight : prevTop;
+      else vp.scrollTop = vp.scrollHeight;
+      updateScrollTelemetry();
+      renderSidebar();
+      return;
+    }
+
+    if (state.traceTab === "events") {
+      const eventRows = [
+        { id: "ev-1", actor: "control", tone: "needs", badge: "need.opened", title: "Trial loop paused after 3 errors: HostStreamFailed", time: "01:35:12", body: '{\n  "type": "need.opened",\n  "needId": "need_run_8f3a1c_trial_err_402",\n  "reason": "HostStreamFailed"\n}' },
+        { id: "ev-2", actor: "control", tone: "working", badge: "run.status", title: "Run running: operator resumed", time: "01:35:40", body: '{\n  "type": "run.status_changed",\n  "status": "running",\n  "reason": "running"\n}' },
+        { id: "ev-3", actor: "lane-1", tone: "working", badge: "tool_start", title: 'kb_search {"query":"simd_scanner"}', time: "01:35:46", body: '{"tool":"kb_search","args":{"query":"simd_scanner"}}' },
+        { id: "ev-4", actor: "lane-1", tone: "good", badge: "tool_end", title: "kb_search done (2ms): 3 matches", time: "01:35:46", body: '{"durationMs":2,"hits":3}' },
+        { id: "ev-5", actor: "need", tone: "good", badge: "need.resolved", title: "Need resolved (dismiss)", time: "01:35:51", body: '{"needId":"need_run_8f3a1c_trial_err_402","resolution":"dismiss"}' },
+        { id: "ev-6", actor: "lane-1", tone: "needs", badge: "stream_retry", title: "Waiting on provider (HostStreamFailed; attempt 1/3)", time: "01:37:52", body: '{"attempt":1,"maxAttempts":3,"until":"01:37:54"}' },
+        ...state.streamBursts.map((b, i) => ({
+          id: `ev-burst-${i}`,
+          actor: b.actor,
+          tone: b.tone || "working",
+          badge: b.badge || "turn",
+          title: b.title || b.prose || "Stream update",
+          time: b.time,
+          body: b.body || '{"source":"live_burst"}',
+        })),
+      ];
+      content.innerHTML = eventRows.map(renderTraceRow).join("");
+    } else if (state.streamMode === "before") {
+      // Faithfully illustrates Issue #123 img2 + img4: boxed left-bordered cards + 01:37:52 above 01:35:51 + duplicate gray need.resolved (need)
+      content.innerHTML = `
+        <div class="legacy-milestone tone-needs" data-message-id="old-m1">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+            <span class="dot dot-needs"></span>
+            <span class="badge mono" style="background:var(--background);color:var(--foreground);">Needs input</span>
+            <span style="color:var(--foreground);">Need opened (custom): Trial loop paused after 3 errors: HostStreamFailed</span>
+          </div>
+          <span class="mono tabular text-quiet">01:35:12</span>
+        </div>
+        <div class="legacy-milestone tone-working" data-message-id="old-m2">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="dot dot-working"></span>
+            <span class="badge mono" style="background:var(--background);color:var(--foreground);">running</span>
+            <span style="color:var(--foreground);">Run running: running</span>
+          </div>
+          <span class="mono tabular text-quiet">01:35:40</span>
+        </div>
+        <article class="agent-turn" data-message-id="old-turn-inverted">
+          <div class="agent-turn-meta">
+            <span>worker:lane-1 · started 01:35:45 (mutated in-place above 01:35:51!)</span>
+            <span class="text-wrong" style="font-weight:600;">ORDER BUG: 01:37:52 above 01:35:51</span>
+          </div>
+          ${renderStep("old-s1", "thought", "Thought", "Scanning simd_scanner.rs for alignment guards.")}
+          ${renderStep("old-s2", "tool", "Ran kb_search simd_scanner  2ms", "3 matching chunks from campaign KB.")}
+          ${renderStep("old-s3", "tool", "Ran bash cargo test --lib  1.4s", "42 passed, 0 failed.")}
+          ${renderStep("old-s4", "thinking", "Thinking", "Retrying upstream model stream after transient socket close...")}
+          <div class="notice-row before-stripe">
+            <span>Waiting on provider (stream_retry: HostStreamFailed; attempt 1/3) (until 01:37:54)</span>
+            <span class="mono tabular">01:37:52</span>
+          </div>
+        </article>
+        <div class="legacy-milestone tone-good" data-message-id="old-m3">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="dot dot-good"></span>
+            <span class="badge mono" style="background:var(--background);color:var(--foreground);">Resolved</span>
+            <span style="color:var(--foreground);">Need resolved (dismiss)</span>
+          </div>
+          <span class="mono tabular text-quiet">01:35:51</span>
+        </div>
+        <div class="legacy-milestone tone-idle" data-message-id="old-m4-dup">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="dot dot-idle"></span>
+            <span style="color:var(--foreground);">need.resolved (need) <span class="text-wrong mono" style="font-size:11px;">[DUPLICATE FALLBACK]</span></span>
+          </div>
+          <span class="mono tabular text-quiet">01:35:51</span>
+        </div>
+        ${state.streamBursts.map((b, i) => `
+          <div class="legacy-milestone tone-${b.tone || "working"}" data-message-id="old-burst-${i}">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="dot dot-${b.tone || "working"}"></span>
+              <span style="color:var(--foreground);">${esc(b.title || b.prose)}</span>
+            </div>
+            <span class="mono tabular text-quiet">${esc(b.time)}</span>
+          </div>`).join("")}
+      `;
+    } else {
+      // AFTER (FIXED): Flat M.TraceItem hairline rows, strict chronological segmentation (01:35:12 -> 01:35:40 -> 01:35:45 -> 01:35:51 single deduped -> 01:37:52 continuation)
+      const burstsHtml = state.streamBursts.map((b, i) => {
+        if (b.kind === "milestone") {
+          return renderTraceRow({ id: `burst-m-${i}`, actor: b.actor, tone: b.tone, badge: b.badge, title: b.title, time: b.time, hasDiff: b.hasDiff, body: b.body });
+        }
+        if (b.kind === "steer") {
+          return `<div class="steer-block" data-message-id="burst-steer-${i}">
+            <div style="display:flex;align-items:flex-start;gap:8px;">
+              <span class="mono text-accent" style="font-weight:600;">&gt;</span>
+              <span style="flex:1;color:var(--foreground);">${esc(b.text)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;padding-left:16px;font-family:var(--mono-font);font-size:11px;color:var(--quiet);">
+              <span>lane-1</span>
+              <span class="status status-good" style="font-size:11px;"><span class="dot dot-good"></span>Live</span>
+              <span style="margin-left:auto;" class="tabular">${esc(b.time)}</span>
+            </div>
+          </div>`;
+        }
+        return `<article class="agent-turn" data-message-id="burst-t-${i}">
+          <div class="agent-turn-meta">
+            <span>${esc(b.actor)} · ${esc(b.time)}</span>
+            <span class="tabular">1,420 in · 184 out</span>
+          </div>
+          ${(b.steps || []).map((s, si) => renderStep(`bt-${i}-${si}`, "tool", s.label, s.detail)).join("")}
+          <p class="agent-prose">${formatProse(b.prose)}</p>
+        </article>`;
+      }).join("");
+
+      content.innerHTML = `
+        ${renderTraceRow({
+          id: "m-opened",
+          actor: "control",
+          tone: "needs",
+          badge: "Needs input",
+          title: "Need opened (custom): Trial loop paused after 3 errors: HostStreamFailed",
+          time: "01:35:12",
+          body: '{\n  "needId": "need_run_8f3a1c_trial_err_402",\n  "kind": "custom",\n  "reason": "Model turn failed: HostStreamFailed"\n}',
+        })}
+        ${renderTraceRow({
+          id: "m-running",
+          actor: "control",
+          tone: "working",
+          badge: "running",
+          title: "Run running: operator resumed",
+          time: "01:35:40",
+          body: '{\n  "status": "running",\n  "actor": "owner"\n}',
+        })}
+        <article class="agent-turn" data-message-id="turn-seg-1">
+          <div class="agent-turn-meta">
+            <span>worker:lane-1 · segment 1 · 01:35:45</span>
+            <span class="tabular">sealed before interleaved milestone</span>
+          </div>
+          ${renderStep("fix-s1", "thought", "Thought", "Checking UTF-8 quote scanning alignment in src/parser/simd_scanner.rs before editing.")}
+          ${renderStep("fix-s2", "tool", "Ran kb_search simd_scanner  2ms", "Found 3 relevant notes from prior attempts (#11–#13).")}
+          ${renderStep("fix-s3", "tool", "Ran bash cargo test --lib  1.4s", "test result: ok. 42 passed; 0 failed.")}
+        </article>
+        ${renderTraceRow({
+          id: "m-resolved",
+          actor: "need",
+          tone: "good",
+          badge: "Resolved",
+          title: "Need resolved (dismiss)",
+          time: "01:35:51",
+          body: '{\n  "needId": "need_run_8f3a1c_trial_err_402",\n  "resolution": "dismiss",\n  "dedupKey": "sem:need.resolved:need_run_8f3a1c_trial_err_402"\n}',
+        })}
+        <article class="agent-turn" data-message-id="turn-seg-2">
+          <div class="agent-turn-meta">
+            <span>worker:lane-1 · segment 2 (continuation) · 01:37:52</span>
+            <span class="tabular text-good">monotonic order preserved</span>
+          </div>
+          ${renderStep("fix-s4", "thinking", "Thinking", "Retrying provider stream on same session after transient disconnect; pre-split open tool calls resolve cleanly.")}
+          <div class="notice-row">
+            <span style="display:inline-flex;align-items:center;gap:7px;">
+              <span class="dot dot-needs"></span>
+              <span>Waiting on provider (stream_retry: HostStreamFailed; attempt 1/3) <span class="mono tabular">(until 01:37:54)</span></span>
+            </span>
+            <span class="mono tabular">01:37:52</span>
+          </div>
+        </article>
+        ${renderTraceRow({
+          id: "m-judged",
+          actor: "judge",
+          tone: "good",
+          badge: "Kept",
+          title: "Attempt #14 kept (+14.2% throughput vs baseline)",
+          time: "01:37:58",
+          hasDiff: true,
+          body: '{\n  "attemptId": "att_014",\n  "outcome": "promoted",\n  "deltaPct": 14.2\n}',
+        })}
+        ${burstsHtml}
+      `;
+    }
+
+    if (preserveScroll) {
+      if (state.pinnedBottom) {
+        vp.scrollTop = vp.scrollHeight;
+      } else {
+        vp.scrollTop = prevTop;
+      }
+    } else if (state.pinnedBottom) {
+      vp.scrollTop = vp.scrollHeight;
+    }
+    updateScrollTelemetry();
+    renderSidebar();
+  }
+
+  function updateScrollTelemetry() {
+    const vp = $("#thread-viewport");
+    if (!vp) return;
+    const dist = Math.max(0, Math.round(vp.scrollHeight - vp.scrollTop - vp.clientHeight));
+    const atBottom = dist <= 32;
+    state.pinnedBottom = atBottom;
+    state.savedScrollTop = Math.round(vp.scrollTop);
+    $("#btn-jump-latest").hidden = atBottom;
+
+    const el = $("#scroll-telemetry");
+    if (state.bugSnapNote) {
+      el.textContent = state.bugSnapNote;
+      el.classList.add("is-bug");
+      return;
+    }
+    el.classList.remove("is-bug");
+    el.textContent = atBottom
+      ? `Pinned at bottom · scrollTop ${state.savedScrollTop}px`
+      : `Reading history (${dist}px up) · scrollTop ${state.savedScrollTop}px`;
+  }
+
+  /* ------------------------------------------------------------------------
+     View 3: Setup › Appearance
+     ------------------------------------------------------------------------ */
+  function formatModes(modes) {
+    if (!modes || modes.length === 2) return "Light & Dark";
+    return modes[0] === "dark" ? "Dark only" : "Light only";
+  }
+
+  function renderAppearance() {
+    $$("[data-sidebar-mode]").forEach((btn) => {
+      const match = btn.dataset.sidebarMode === state.sidebarMode;
+      if (btn.hasAttribute("aria-pressed")) btn.setAttribute("aria-pressed", String(match));
+      if (btn.hasAttribute("aria-checked")) btn.setAttribute("aria-checked", String(match));
+    });
+
+    const isDarkSwatches = state.theme !== "light";
+    const defaultSwatches = isDarkSwatches
+      ? ["#0a0a0a", "#171717", "#202020", "#f0712a"]
+      : ["#ffffff", "#f6f6f6", "#f2f2f2", "#b83c0a"];
+
+    const activePluginObj = state.installedThemes.find((t) => t.id === state.activePluginTheme) || null;
+    const singleNote = $("#single-mode-note");
+    if (activePluginObj && activePluginObj.modes.length === 1) {
+      const m = activePluginObj.modes[0];
+      $("#single-mode-note-text").textContent =
+        `${activePluginObj.label} defines a ${m} palette only; Light and System modes apply when using a dual-mode theme.`;
+      singleNote.hidden = false;
+    } else {
+      singleNote.hidden = true;
+    }
+
+    const defaultCard = `<button type="button" class="theme-card" data-apply-theme="__default__" aria-pressed="${state.activePluginTheme === null}">
+      <div class="theme-card-top">
+        <div class="theme-card-id">
+          <svg width="26" height="26" viewBox="0 0 64 64" aria-hidden="true" style="flex-shrink:0;">
+            <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="var(--foreground)" stroke-width="2.6" stroke-linejoin="round"/>
+          </svg>
+          <div style="min-width:0;">
+            <div class="theme-card-name truncate">Thermite (Default)</div>
+            <div class="theme-card-slug">Built-in</div>
+          </div>
+        </div>
+        ${state.activePluginTheme === null ? `<span class="badge badge-accent">Active</span>` : ""}
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <div class="swatches">${defaultSwatches.map((hex) => `<span class="swatch" style="background:${hex};"></span>`).join("")}</div>
+        <span class="text-quiet" style="font-size:11px;">Light &amp; Dark</span>
+      </div>
+    </button>`;
+
+    const installedHtml = state.installedThemes.map((t) => {
+      const active = state.activePluginTheme === t.id;
+      return `<button type="button" class="theme-card" data-apply-theme="${esc(t.id)}" aria-pressed="${active}">
+        <div class="theme-card-top">
+          <div class="theme-card-id">
+            ${pluginIconSvg(t.colorA, t.colorB)}
+            <div style="min-width:0;">
+              <div class="theme-card-name truncate">${esc(t.label)}</div>
+              <div class="theme-card-slug truncate">${esc(t.id)}</div>
+            </div>
+          </div>
+          ${active ? `<span class="badge badge-accent">Active</span>` : ""}
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div class="swatches">${t.swatches.map((hex) => `<span class="swatch" style="background:${hex};"></span>`).join("")}</div>
+          <span class="text-quiet" style="font-size:11px;">${formatModes(t.modes)}</span>
+        </div>
+      </button>`;
+    }).join("");
+
+    $("#installed-themes-grid").innerHTML = defaultCard + installedHtml;
+
+    $("#bundled-themes-grid").innerHTML = state.bundledThemes.length === 0
+      ? `<p class="text-quiet" style="font-size:12.5px;margin:0;">All bundled themes are installed.</p>`
+      : state.bundledThemes.map((b) => `
+          <div class="theme-card theme-card-static">
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div class="theme-card-id">
+                ${pluginIconSvg(b.colorA, b.colorB)}
+                <div style="min-width:0;">
+                  <div class="theme-card-name truncate">${esc(b.label)}</div>
+                  <div class="theme-card-slug truncate">${esc(b.id)}</div>
+                </div>
+              </div>
+              <p style="margin:0;font-size:12px;color:var(--soft);line-height:1.45;">${esc(b.desc)}</p>
+            </div>
+            <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;">
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <div class="swatches">${b.swatches.map((hex) => `<span class="swatch" style="background:${hex};"></span>`).join("")}</div>
+                <span class="text-quiet" style="font-size:11px;">${formatModes(b.modes)}</span>
+              </div>
+              <button type="button" class="btn btn-xs" data-install-theme="${esc(b.id)}">Install &amp; apply</button>
+            </div>
+          </div>
+        `).join("");
+
+    renderSidebar();
+  }
+
+  /* ------------------------------------------------------------------------
+     View Switching
+     ------------------------------------------------------------------------ */
+  function setView(next) {
+    state.view = next;
+    hideToast();
+    $$("[data-view]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.view === next));
+    });
+    $("#view-needcard").hidden = next !== "needcard";
+    $("#view-stream").hidden = next !== "stream";
+    $("#view-appearance").hidden = next !== "appearance";
+    $("#sub-needcard").hidden = next !== "needcard";
+    $("#sub-stream").hidden = next !== "stream";
+    $("#sub-appearance").hidden = next !== "appearance";
+
+    if (next === "needcard") renderView1();
+    if (next === "stream") {
+      state.bugSnapNote = "";
+      renderView2(false);
+    }
+    if (next === "appearance") renderAppearance();
+    renderSidebar();
+    closeMobileSidebar();
+  }
+
+  /* ------------------------------------------------------------------------
+     Global Event Wiring
+     ------------------------------------------------------------------------ */
+  document.addEventListener("click", (e) => {
+    const target = e.target.closest("button");
+    if (!target) return;
+
+    if (target.dataset.view) {
+      setView(target.dataset.view);
+      return;
+    }
+    if (target.dataset.navView) {
+      setView(target.dataset.navView);
+      return;
+    }
+    if (target.dataset.needMode) {
+      state.needMode = target.dataset.needMode;
+      renderView1();
+      return;
+    }
+    if (target.dataset.streamMode) {
+      state.streamMode = target.dataset.streamMode;
+      state.bugSnapNote = "";
+      state.pinnedBottom = true;
+      renderView2(false);
+      return;
+    }
+    if (target.dataset.traceTab) {
+      state.traceTab = target.dataset.traceTab;
+      state.bugSnapNote = "";
+      state.pinnedBottom = true;
+      renderView2(false);
+      return;
+    }
+    if (target.dataset.laneTab) {
+      state.activeLane = target.dataset.laneTab;
+      state.traceTab = "agent";
+      state.bugSnapNote = "";
+      state.pinnedBottom = true;
+      renderView2(false);
+      return;
+    }
+    if (target.dataset.setupTab) {
+      if (target.dataset.setupTab !== "Appearance") {
+        showToast(`Previewing Setup › Appearance in this Gate 4 mockup (${target.dataset.setupTab} is unchanged).`, () => hideToast(), "Close");
+      }
+      return;
+    }
+    if (target.id === "nav-docs") {
+      closeMobileSidebar();
+      showToast("Docs & API (/docs) keeps its standalone header Light/Dark toggle for unauthenticated readers.", () => hideToast(), "Close");
+      return;
+    }
+    if (target.dataset.sidebarMode) {
+      state.sidebarMode = target.dataset.sidebarMode;
+      renderAppearance();
+      return;
+    }
+    if (target.dataset.viewport) {
+      state.viewport = target.dataset.viewport;
+      applyViewport();
+      return;
+    }
+    if (target.dataset.themeBtn) {
+      const next = target.dataset.themeBtn;
+      state.theme = next;
+      if (next === "dracula") {
+        state.activePluginTheme = "theme-dracula";
+        state.colorMode = "dark";
+      } else {
+        state.activePluginTheme = null;
+        state.colorMode = next;
+      }
+      applyTheme();
+      return;
+    }
+    if (target.dataset.colorOpt) {
+      const mode = target.dataset.colorOpt;
+      state.colorMode = mode;
+      const isDark = mode === "dark";
+      if (state.activePluginTheme === "theme-dracula") {
+        state.theme = isDark ? "dracula" : "light";
+      } else if (state.activePluginTheme === "theme-midnight-carbon") {
+        state.theme = "dark";
+      } else {
+        state.theme = isDark ? "dark" : "light";
+      }
+      applyTheme();
+      return;
+    }
+    if (target.dataset.applyTheme) {
+      const slug = target.dataset.applyTheme;
+      if (slug === "__default__") {
+        state.activePluginTheme = null;
+        state.theme = state.colorMode === "dark" ? "dark" : "light";
+      } else if (slug === "theme-dracula") {
+        state.activePluginTheme = "theme-dracula";
+        state.theme = "dracula";
+        state.colorMode = "dark";
+      } else if (slug === "theme-midnight-carbon") {
+        state.activePluginTheme = "theme-midnight-carbon";
+        state.theme = "dark";
+      } else {
+        state.activePluginTheme = slug;
+        state.theme = state.colorMode === "dark" ? "dark" : "light";
+      }
+      applyTheme();
+      return;
+    }
+    if (target.dataset.installTheme) {
+      const id = target.dataset.installTheme;
+      const idx = state.bundledThemes.findIndex((b) => b.id === id);
+      if (idx >= 0) {
+        const [item] = state.bundledThemes.splice(idx, 1);
+        state.installedThemes.push(item);
+        state.activePluginTheme = item.id;
+        state.theme = state.colorMode === "dark" ? "dark" : "light";
+        applyTheme();
+      }
+      return;
+    }
+    if (target.hasAttribute("data-open-sidebar")) {
+      openMobileSidebar();
+      return;
+    }
+    if (target.id === "btn-close-sidebar") {
+      closeMobileSidebar();
+      return;
+    }
+    if (target.id === "legacy-sidebar-theme-btn") {
+      state.theme = state.theme === "light" ? "dark" : "light";
+      state.colorMode = state.theme;
+      state.activePluginTheme = null;
+      applyTheme();
+      return;
+    }
+    if (target.dataset.toggleNote) {
+      const need = state.homeNeeds.find((n) => n.id === target.dataset.toggleNote);
+      if (need) {
+        need.openNote = !need.openNote;
+        renderView1();
+      }
+      return;
+    }
+    if (target.dataset.inspectNeed) {
+      const id = target.dataset.inspectNeed;
+      setView("stream");
+      showToast(`Inspecting live trace for ${id}.`, () => hideToast(), "Close");
+      return;
+    }
+    if (target.dataset.resolveNeed) {
+      const id = target.dataset.resolveNeed;
+      const scope = target.dataset.scope;
+      const act = target.dataset.action;
+      const pastTense = { dismiss: "dismissed", decline: "declined", approve: "approved" }[act] || `${act}d`;
+      if (scope === "home") {
+        const snap = structuredClone(state.homeNeeds);
+        state.homeNeeds = state.homeNeeds.filter((n) => n.id !== id);
+        renderView1();
+        showToast(`Need ${pastTense}.`, () => {
+          state.homeNeeds = snap;
+          hideToast();
+          renderView1();
+        }, "Undo");
+      } else {
+        state.runNeed.resolved = true;
+        renderView1();
+        showToast(`Run need ${pastTense}.`, () => {
+          state.runNeed.resolved = false;
+          hideToast();
+          renderView1();
+        }, "Undo");
+      }
+      return;
+    }
+    if (target.id === "btn-reset-needs") {
+      state.homeNeeds = structuredClone(INITIAL_HOME_NEEDS);
+      hideToast();
+      renderView1();
+      return;
+    }
+    if (target.id === "btn-reset-run-need") {
+      state.runNeed = structuredClone(INITIAL_RUN_NEED);
+      hideToast();
+      renderView1();
+      return;
+    }
+    if (target.id === "btn-undo-toast") {
+      if (state.lastUndo) state.lastUndo();
+      return;
+    }
+    if (target.dataset.selectAttempt) {
+      state.selectedAttemptId = target.dataset.selectAttempt;
+      renderView1();
+      return;
+    }
+    if (target.dataset.toggleExpand) {
+      const id = target.dataset.toggleExpand;
+      if (state.expandedIds.has(id)) state.expandedIds.delete(id);
+      else state.expandedIds.add(id);
+      renderView2(true);
+      return;
+    }
+    if (target.dataset.diffToast) {
+      showToast("Opened Attempt #14 unified diff in BesidePanel inspector.", () => hideToast(), "Close");
+      return;
+    }
+    if (target.id === "btn-stream-burst") {
+      state.bugSnapNote = "";
+      const offset = state.burstCounter * 3;
+      const attemptNum = 15 + state.burstCounter;
+      state.burstCounter += 1;
+      for (let i = 0; i < 3; i += 1) {
+        const tmpl = BASE_BURST_QUEUE[i];
+        const sec = 4 + (offset + i) * 7;
+        const mm = 38 + Math.floor(sec / 60);
+        const ss = String(sec % 60).padStart(2, "0");
+        const title = tmpl.title
+          ? tmpl.title.replace(/#1([56])/g, (_, d) => `#${d === "5" ? attemptNum : attemptNum + 1}`)
+          : undefined;
+        state.streamBursts.push({ ...tmpl, ...(title ? { title } : {}), time: `01:${String(mm).padStart(2, "0")}:${ss}` });
+      }
+      renderView2(true);
+      if (state.streamMode === "before" && !state.pinnedBottom) {
+        const vp = $("#thread-viewport");
+        const prev = Math.round(vp.scrollTop);
+        state.suppressScrollClear = true;
+        vp.scrollTop = 0;
+        state.bugSnapNote = `BUG: scrollTop snapped ${prev}px -> 0px on burst re-render`;
+        updateScrollTelemetry();
+        setTimeout(() => { state.suppressScrollClear = false; }, 60);
+      }
+      return;
+    }
+    if (target.id === "btn-sim-refresh") {
+      const vp = $("#thread-viewport");
+      const prev = Math.round(vp.scrollTop);
+      if (state.streamMode === "before") {
+        // Demonstrates Killer #1: defaultScrollPosition flips "end" -> "start" -> scrollTop = 0
+        state.suppressScrollClear = true;
+        vp.scrollTop = 0;
+        state.bugSnapNote = `BUG: 15s syncSidebar() snapped scrollTop ${prev}px -> 0px`;
+        updateScrollTelemetry();
+        setTimeout(() => { state.suppressScrollClear = false; }, 60);
+      } else {
+        // Fixed: frozen initialScrollPos keeps scrollTop identical
+        renderView2(true);
+        const after = Math.round(vp.scrollTop);
+        const delta = Math.abs(after - prev);
+        $("#scroll-telemetry").textContent = state.pinnedBottom
+          ? `Pinned at bottom · 15s refresh 0px jump (scrollTop ${after}px)`
+          : `Reading history · 15s refresh ${delta}px jump (scrollTop ${after}px)`;
+      }
+      return;
+    }
+    if (target.id === "btn-scroll-up-test") {
+      state.bugSnapNote = "";
+      const vp = $("#thread-viewport");
+      vp.scrollTop = Math.max(0, vp.scrollTop - 160);
+      updateScrollTelemetry();
+      return;
+    }
+    if (target.id === "btn-stream-reset") {
+      state.streamBursts = [];
+      state.burstCounter = 0;
+      state.bugSnapNote = "";
+      state.pinnedBottom = true;
+      renderView2(false);
+      return;
+    }
+    if (target.id === "btn-jump-latest") {
+      state.bugSnapNote = "";
+      const vp = $("#thread-viewport");
+      vp.scrollTop = vp.scrollHeight;
+      updateScrollTelemetry();
+      return;
+    }
+  });
+
+  document.addEventListener("input", (e) => {
+    const inp = e.target;
+    if (!(inp instanceof HTMLInputElement) || !inp.dataset.noteInput) return;
+    if (inp.dataset.scope === "home") {
+      const need = state.homeNeeds.find((n) => n.id === inp.dataset.noteInput);
+      if (need) need.draft = inp.value;
+    } else {
+      state.runNeed.draft = inp.value;
+    }
+  });
+
+  $("#sidebar-scrim").addEventListener("click", closeMobileSidebar);
+  $("#thread-viewport").addEventListener("scroll", () => {
+    if (!state.suppressScrollClear) state.bugSnapNote = "";
+    updateScrollTelemetry();
+  });
+
+  $("#steer-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = $("#steer-input");
+    const text = input.value.trim();
+    if (!text) return;
+    state.bugSnapNote = "";
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    state.streamBursts.push({ kind: "steer", actor: "owner", text, time: `${hh}:${mm}:${ss}` });
+    input.value = "";
+    $("#steer-status").textContent = `Delivered live -> ${state.activeLane}`;
+    state.activeLane = "lane-1";
+    state.pinnedBottom = true;
+    renderView2(true);
+  });
+
+  // Boot
+  applyTheme();
+  applyViewport();
+  setView("needcard");
+})();
+</script>
+</body>
+</html>

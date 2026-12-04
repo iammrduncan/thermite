@@ -634,7 +634,7 @@ function AttemptDiffPanel({
       </div>
 
       {(attempt.verdictSummary || attempt.verdictOutcome || attempt.judgePlugin) && (
-        <div className="rounded-md border border-l-2 border-l-input bg-sidebar px-3 py-2 text-xs text-soft">
+        <div className="rounded-md border bg-sidebar px-3 py-2 text-xs text-soft">
           <strong className="text-foreground">Judge verdict:</strong>{" "}
           {attempt.verdictSummary || capitalizeStatus(attempt.verdictOutcome ?? "")}
           {attempt.judgePlugin ? (
@@ -2710,7 +2710,7 @@ export function RunView({
         {pendingConfigRev && (
           <div
             data-testid="pending-config-banner"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-working bg-sidebar px-3 py-1.5 text-xs"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-1.5 text-xs"
           >
             <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-foreground">
               <M.Dot tone="working" className="size-1.5 shrink-0" />
@@ -2745,7 +2745,7 @@ export function RunView({
           </div>
         )}
         {pendingSwitch && workerTarget?.modelId && activeMod?.modelId && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-working bg-sidebar px-3 py-1.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-1.5 text-xs">
             <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-foreground">
               <M.Dot tone="working" className="size-1.5 shrink-0" />
               <span>
@@ -2935,58 +2935,53 @@ export function RunView({
               <div className="flex flex-col gap-4">
                 {alertBanners}
                 {visibleNeeds.length > 0 && (
-                  <section
-                    aria-label="Needs you"
-                    className="divide-y overflow-hidden rounded-md border border-l-2 border-l-needs bg-background"
-                  >
+                  <section aria-label="Needs you" className="flex flex-col gap-2.5">
                     {visibleNeeds.map((need) => (
-                      <article key={need.needId} className="flex flex-col gap-2 px-3.5 py-3">
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="font-mono text-xs text-quiet">
-                              <span className="font-semibold text-needs">{need.kind}</span> ·{" "}
-                              {need.needId}
-                            </div>
-                            <div className="mt-0.5 text-sm font-semibold text-foreground">
-                              {need.summary}
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <M.Act
-                              disabled={Boolean(busy)}
-                              onClick={resolveNeed(need, "dismiss")}
-                              className="h-7.5 px-2.5 text-xs"
-                            >
-                              Dismiss
-                            </M.Act>
-                            <M.Act
-                              look="red"
-                              disabled={Boolean(busy)}
-                              onClick={resolveNeed(need, "decline")}
-                              className="h-7.5 px-2.5 text-xs"
-                            >
-                              Decline
-                            </M.Act>
-                            <M.Act
-                              look="main"
-                              disabled={Boolean(busy)}
-                              onClick={resolveNeed(need, "approve")}
-                              className="h-7.5 px-2.5 text-xs"
-                            >
-                              Approve
-                            </M.Act>
-                          </div>
-                        </div>
-                        <M.TextInput
-                          aria-label={`Optional note for ${need.needId}`}
-                          placeholder="Optional decision note..."
-                          value={needNotes[need.needId] ?? ""}
-                          onChange={(e) =>
-                            setNeedNotes((p) => ({ ...p, [need.needId]: e.target.value }))
-                          }
-                          className="h-8 max-w-none text-xs"
-                        />
-                      </article>
+                      <M.NeedCard
+                        key={need.needId}
+                        who={
+                          <>
+                            <span className="font-semibold">{need.kind}</span>
+                            <span className="text-quiet"> · {need.needId}</span>
+                          </>
+                        }
+                        question={need.summary}
+                        footer={
+                          <M.TextInput
+                            aria-label={`Optional note for ${need.needId}`}
+                            placeholder="Optional decision note..."
+                            value={needNotes[need.needId] ?? ""}
+                            onChange={(e) =>
+                              setNeedNotes((p) => ({ ...p, [need.needId]: e.target.value }))
+                            }
+                            className="h-8 max-w-none bg-background text-xs"
+                          />
+                        }
+                      >
+                        <M.Act
+                          disabled={Boolean(busy)}
+                          onClick={resolveNeed(need, "dismiss")}
+                          className="h-7.5 px-2.5 text-xs"
+                        >
+                          Dismiss
+                        </M.Act>
+                        <M.Act
+                          look="red"
+                          disabled={Boolean(busy)}
+                          onClick={resolveNeed(need, "decline")}
+                          className="h-7.5 px-2.5 text-xs"
+                        >
+                          Decline
+                        </M.Act>
+                        <M.Act
+                          look="main"
+                          disabled={Boolean(busy)}
+                          onClick={resolveNeed(need, "approve")}
+                          className="h-7.5 px-2.5 text-xs"
+                        >
+                          Approve
+                        </M.Act>
+                      </M.NeedCard>
                     ))}
                   </section>
                 )}

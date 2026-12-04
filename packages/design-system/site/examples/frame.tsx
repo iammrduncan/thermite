@@ -6,14 +6,7 @@ import {
   NavLine,
   NavList,
 } from "@iammrduncan/magnesium/parts";
-import {
-  CpuIcon,
-  FlaskConicalIcon,
-  HouseIcon,
-  MoonIcon,
-  PlusIcon,
-  SettingsIcon,
-} from "lucide-react";
+import { CpuIcon, FlaskConicalIcon, HouseIcon, PlusIcon, SettingsIcon } from "lucide-react";
 
 export default function SidebarLines() {
   return (
@@ -34,7 +27,6 @@ export default function SidebarLines() {
       </NavList>
       <NavDivider />
       <NavLine href="#" icon={SettingsIcon} label="Setup" />
-      <NavLine icon={MoonIcon} label="Dark theme" onClick={() => {}} />
       <NavAccount name="owner" version="v1.0" onSignOut={() => {}} />
     </div>
   );

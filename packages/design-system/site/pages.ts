@@ -91,7 +91,7 @@ export const PAGES: Page[] = [
       {
         file: "anti-slop",
         title: "Avoid (AI slop) vs. Use (Magnesium)",
-        rule: "Every anti-pattern stays isolated inside its Avoid box: rounded bubble cards and pastel pill soup, gradient-square icon logos, decorative eyebrows, plaintext tokens, invented KPI deltas, and muddy warm-paper/brown tints.",
+        rule: "Every anti-pattern stays isolated inside its Avoid box: rounded bubble cards and pastel pill soup, gradient-square icon logos, decorative eyebrows, plaintext tokens, invented KPI deltas, muddy warm-paper tints, and colored left stripes on non-selected cards or milestones.",
       },
     ],
   },
@@ -226,12 +226,12 @@ export const PAGES: Page[] = [
     icon: BellIcon,
     title: "What asks, and what is empty",
     sentence:
-      "Owner decisions surface in a crisp flat hairline panel with an amber state edge so the eye finds them first.",
+      "Owner decisions surface in a uniform 1 px amber hairline panel with a circular status dot so the eye finds them first.",
     examples: [
       {
         file: "need-card",
         title: "NeedCard",
-        rule: "Crisp 6 px hairline panel with a 2 px amber state edge (no amber bubble wash): who is asking, the question, one concise note, and the available actions with the primary choice last.",
+        rule: "Uniform 1 px amber hairline panel (border-needs-edge bg-needs-card, zero left stripe) with a circular 6 px status dot, who is asking, the question, optional note and footer slot, and actions with the primary choice last.",
       },
       {
         file: "empty",

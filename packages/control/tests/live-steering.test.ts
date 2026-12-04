@@ -1027,3 +1027,48 @@ test("RunLiveBuffer: per-session delta coalescing, turn/byte bounds, clear/LRU e
     await sql.end();
   }
 });
+
+test("RunLiveBuffer: does not coalesce deltas across sessionId: null milestones and keeps snapshot timestamps monotonic", () => {
+  const buf = new RunLiveBuffer();
+  const hSubj = runLiveSubject("run_mono", "harness");
+  const delta = (sessionId: string, laneId: string, text: string, at: number) =>
+    buf.append("run_mono", {
+      subject: hSubj,
+      data: { type: "text_delta", delta: text, sessionId, role: "worker", laneId },
+      at,
+    });
+
+  delta("s1", "lane-1", "Before ", 1000);
+  delta("s2", "lane-2", "Peer A ", 1001);
+  delta("s1", "lane-1", "need.", 1002);
+  delta("s2", "lane-2", "Peer B", 1003);
+  buf.append("run_mono", {
+    subject: runLiveSubject("run_mono", "need"),
+    data: { type: "need.resolved", runId: "run_mono", needId: "n1", resolution: "dismiss" },
+    at: 1005,
+  });
+  delta("s1", "lane-1", "After ", 1010);
+  delta("s1", "lane-1", "need!", 1012);
+
+  const snap = buf.getSnapshot("run_mono");
+  assert.equal(
+    snap.entries.length,
+    4,
+    "Post-milestone deltas must not coalesce across null barrier",
+  );
+  assert.deepEqual(
+    snap.entries.map((e) => [
+      e.at,
+      (e.data as { delta?: string; type?: string }).delta ?? (e.data as { type?: string }).type,
+    ]),
+    [
+      [1000, "Before need."],
+      [1001, "Peer A Peer B"],
+      [1005, "need.resolved"],
+      [1010, "After need!"],
+    ],
+  );
+  for (let i = 1; i < snap.entries.length; i += 1) {
+    assert.ok((snap.entries[i - 1]?.at ?? 0) <= (snap.entries[i]?.at ?? 0));
+  }
+});

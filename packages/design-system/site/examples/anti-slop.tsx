@@ -2,16 +2,21 @@ import {
   Act,
   Change,
   Chip,
+  Dot,
   Empty,
+  HairlineList,
+  HairlineRow,
   NeedCard,
   SecretValue,
   Stat,
   TextLink,
   Thing,
   Things,
+  TraceItem,
+  TraceList,
 } from "@iammrduncan/magnesium/parts";
 import { BellIcon, CheckIcon, PlayIcon, SparklesIcon, XIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { GalleryArt, GalleryMark } from "../demo-brand.tsx";
 import { follow, to } from "../nav.ts";
 
@@ -66,6 +71,9 @@ function Comparison({
 }
 
 export default function AntiSlopComparisons() {
+  const [selectedLane, setSelectedLane] = useState<"lane-1" | "lane-2">("lane-1");
+  const [diffOpen, setDiffOpen] = useState(false);
+
   return (
     <div className="flex flex-col gap-8">
       <Comparison
@@ -314,6 +322,91 @@ export default function AntiSlopComparisons() {
                 Start run
               </Act>
             </div>
+          </div>
+        }
+      />
+
+      <Comparison
+        number="06"
+        title="Left-edge status stripes + boxed milestone cards → Left-border = selected only + flat TraceItem rows & uniform NeedCard"
+        why="Colored left borders on static cards and boxed milestones collide with interactive selection and double up beside status dots. Reserve left accent bars strictly for selected items (HairlineRow), use a uniform 1 px amber hairline on NeedCard, and render milestones as flat TraceItem rows."
+        avoid={
+          <div className="flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-needs bg-background p-3">
+              <div className="min-w-0 flex-1">
+                <div className="font-mono text-xs font-semibold text-needs">approval · run-402</div>
+                <div className="text-sm font-semibold text-foreground">
+                  Approve attempt #15 (+14.2%)?
+                </div>
+              </div>
+              <span className="rounded-md border px-2 py-1 text-xs text-soft">Dismiss</span>
+            </div>
+            {(
+              [
+                ["good", "border-l-good", "Attempt #15 promoted (+14.2%)", "01:38:04"],
+                ["needs", "border-l-needs", "Held attempt #14 for review", "01:35:51"],
+              ] as const
+            ).map(([tone, edge, text, at]) => (
+              <div
+                key={text}
+                className={`flex items-center gap-2 rounded-sm border border-l-2 ${edge} bg-sidebar px-3 py-2 text-xs`}
+              >
+                <Dot tone={tone} className="size-1.5" />
+                <span className="min-w-0 flex-1 truncate font-medium text-foreground">{text}</span>
+                <span className="font-mono text-[11px] text-quiet tabular-nums">{at}</span>
+              </div>
+            ))}
+          </div>
+        }
+        use={
+          <div className="flex flex-col gap-3">
+            <NeedCard who="approval · run-402" question="Approve attempt #15 (+14.2%)?">
+              <Act className="h-7 px-2.5 text-xs">Dismiss</Act>
+              <Act look="main" className="h-7 px-2.5 text-xs">
+                Approve
+              </Act>
+            </NeedCard>
+            <TraceList>
+              <TraceItem
+                who="judge"
+                title="Attempt #15 promoted (+14.2%)"
+                tone="good"
+                badge="Promoted"
+                meta="01:38:04"
+                open={diffOpen}
+                onOpenChange={setDiffOpen}
+                action={
+                  <Act className="h-6 px-2 text-xs" onClick={() => setDiffOpen((v) => !v)}>
+                    {diffOpen ? "Hide" : "Diff"}
+                  </Act>
+                }
+                body={'{\n  "attemptId": "att_015",\n  "deltaPct": 14.2\n}'}
+              />
+              <TraceItem
+                who="control"
+                title="Need resolved (dismiss)"
+                tone="good"
+                badge="Resolved"
+                meta="01:35:51"
+              />
+            </TraceList>
+            <HairlineList label="Interactive lane selection (left-border = selected only)">
+              {(["lane-1", "lane-2"] as const).map((lane) => (
+                <HairlineRow
+                  key={lane}
+                  selected={selectedLane === lane}
+                  onClick={() => setSelectedLane(lane)}
+                >
+                  <Dot tone={lane === "lane-1" ? "working" : "none"} className="size-1.5" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+                    {lane}
+                  </span>
+                  <span className="font-mono text-[11px] text-quiet">
+                    {selectedLane === lane ? "selected" : "click to select"}
+                  </span>
+                </HairlineRow>
+              ))}
+            </HairlineList>
           </div>
         }
       />

@@ -33,9 +33,9 @@ const CRAFT_RULES = [
   },
   {
     number: "04",
-    title: "Concrete icons, flat elevation & strict motion caps",
+    title: "Concrete icons, left-border = selected only & strict motion caps",
     summary:
-      "Use relevant Lucide icons only — zero generic AI sparkles, orbs, or robots, zero decorative emoji, zero decorative arrows on buttons, zero coloured left stripes, and zero endless pulse or bounce loops. Shadows belong only on lifted overlays.",
+      "Use relevant Lucide icons only — zero generic AI sparkles, orbs, or robots, zero decorative emoji, zero decorative arrows on buttons, and zero endless pulse or bounce loops. Left-border = selected only: reserve colored or thick left borders strictly for interactive selected or active items, never on static cards, banners, callouts, NeedCard, or milestone rows. Shadows belong only on lifted overlays.",
   },
   {
     number: "05",
@@ -67,6 +67,11 @@ const DOSE_CAPS = [
     "Real mutable runtime or review state (circular dot + 4 px hairline, no fill)",
     "0 beside static headings",
   ],
+  [
+    "Left accent bar / border",
+    "Interactive selected row, active nav, or active TOC link only",
+    "0 on static cards, banners, or milestones",
+  ],
   ["Animation", "In-flight Loading spinner or active fetch Skeleton", "0 endless idle loops"],
 ] as const;
 
@@ -87,7 +92,12 @@ const COMPONENT_GUIDE = [
   [
     "Owner decision",
     "NeedCard",
-    "Crisp 6 px hairline panel with 2 px amber state edge (no amber bubble wash)",
+    "Uniform 1 px amber hairline panel (border-needs-edge bg-needs-card, 0 left stripe) with 6 px dot, primary action last, and optional footer slot",
+  ],
+  [
+    "Live trace & milestones",
+    "TraceList, TraceItem",
+    "Flat 1 px hairline rows with 6 px dot, expandable monospace body, optional action beside meta, and data-message-id support",
   ],
   [
     "Secrets & tokens",

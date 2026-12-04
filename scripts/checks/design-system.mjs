@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // @ts-check
-// Verifies design-system package boundaries and light/dark CSS token parity:
-// 1. packages/design-system/src/ imports nothing from other Thermite packages or outside itself.
+// Verifies design-system package boundaries, left-border rule, and light/dark CSS token parity:
+// 1. packages/design-system/src/ imports nothing from other Thermite packages or outside itself,
+//    and uses zero colored left-border classes (left borders are reserved for selected items).
 // 2. Every var(--*) mapped in base.css @theme inline has both light and dark definitions in
 //    base.css, and each preset defines matching light + dark pairs for its overridden custom vars.
 // 3. Every light/dark token in thermite.css exists with the same value in
@@ -16,6 +17,8 @@ const FORBIDDEN_SPEC =
 const SOURCE_EXT = /\.(?:[cm]?[jt]sx?|css)$/;
 const IMPORT_RE =
   /(?:(?:import|export)\s+(?:[^"'()]*?\s+from\s+)?|import\s*\(\s*|@import\s+(?:url\(\s*)?)["']([^"']+)["']/g;
+const COLORED_LEFT_BORDER_RE =
+  /\bborder-[ls]-(?:needs|wrong|good|working|destructive|primary|brand-accent|idle|input|edge)(?:-[a-z]+)?(?:\/\d+)?\b/g;
 
 /** @type {string[]} */
 const errors = [];
@@ -96,7 +99,10 @@ if (!existsSync(DS_SRC)) {
     const rel = String(entry).split("\\").join("/");
     if (!SOURCE_EXT.test(rel)) continue;
     const file = join(DS_SRC, rel);
-    const text = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const raw = readFileSync(file, "utf8");
+    const text = raw
+      .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
+      .replace(/^[ \t]*\/\/[^\n]*/gm, (m) => " ".repeat(m.length));
     for (const match of text.matchAll(IMPORT_RE)) {
       const spec = match[1] ?? "";
       if (FORBIDDEN_SPEC.test(spec)) {
@@ -107,6 +113,12 @@ if (!existsSync(DS_SRC)) {
           errors.push(`${relative(process.cwd(), file)}: import escapes design-system "${spec}"`);
         }
       }
+    }
+    for (const match of text.matchAll(COLORED_LEFT_BORDER_RE)) {
+      const line = raw.slice(0, match.index ?? 0).split("\n").length;
+      errors.push(
+        `${relative(process.cwd(), file)}:${line}: colored left-border class "${match[0]}" is forbidden (left borders are reserved for selected items)`,
+      );
     }
   }
 }

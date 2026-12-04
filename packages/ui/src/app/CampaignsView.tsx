@@ -418,7 +418,7 @@ export function CampaignsView({
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-[1160px] flex-col gap-7 px-5 py-6">
           {clonedFromRunId && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-brand-accent bg-sidebar px-3.5 py-2 text-xs text-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3.5 py-2 text-xs text-foreground">
               <span>
                 Cloned configuration from run{" "}
                 <strong className="font-mono">{clonedFromRunId}</strong>. Review fields and launch

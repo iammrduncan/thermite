@@ -15,6 +15,7 @@
 //    - Zero direct `radix-ui` / `@radix-ui/*` / `class-variance-authority` imports.
 //    - Zero raw Tailwind palette colors (`bg-red-500`, etc.) or arbitrary color brackets (`bg-[#...]`).
 //    - Zero raw `<input type="checkbox">` or `<select>` controls (use `@iammrduncan/magnesium`).
+//    - Zero colored left-border classes (`border-l-*` / `border-s-*` semantic tones; left borders are reserved for selected items).
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
@@ -721,6 +722,8 @@ function checkUiDesignSystemGuardrails() {
     /\b(?:bg|text|border|ring|fill|stroke|from|via|to|outline|decoration|accent|caret|divide|shadow)-\[(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla|oklch|oklab)\([^\]]+\))\]/gi;
   const rawCheckboxRe = /<input\b[^>]*\btype\s*=\s*["']checkbox["']/g;
   const rawSelectRe = /<select\b/g;
+  const coloredLeftBorderRe =
+    /\bborder-[ls]-(?:needs|wrong|good|working|destructive|primary|brand-accent|idle|input|edge)(?:-[a-z]+)?(?:\/\d+)?\b/g;
 
   for (const file of walkCode(uiSrc)) {
     const rel = relative(REPO_ROOT, file).split("\\").join("/");
@@ -755,6 +758,11 @@ function checkUiDesignSystemGuardrails() {
     for (const m of noComments.matchAll(rawSelectRe)) {
       errors.push(
         `ui-magnesium: ${rel}:${lineOf(src, m.index ?? 0)}: raw <select> is forbidden (use Magnesium Select primitive)`,
+      );
+    }
+    for (const m of noComments.matchAll(coloredLeftBorderRe)) {
+      errors.push(
+        `ui-magnesium: ${rel}:${lineOf(src, m.index ?? 0)}: colored left-border class "${m[0]}" is forbidden (left borders are reserved for selected items)`,
       );
     }
   }

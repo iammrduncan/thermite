@@ -157,6 +157,9 @@ function EventsStreamView({
 }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const restoredForRef = useRef<string>("");
+  const [initialScrollPos] = useState<"start" | "end">(() =>
+    savedScroll && !savedScroll.atBottom ? "start" : "end",
+  );
 
   useLayoutEffect(() => {
     const el = viewportRef.current;
@@ -182,7 +185,7 @@ function EventsStreamView({
       <MessageScrollerProvider
         key={scrollKey}
         autoScroll={true}
-        defaultScrollPosition={savedScroll && !savedScroll.atBottom ? "start" : "end"}
+        defaultScrollPosition={initialScrollPos}
         scrollEdgeThreshold={32}
       >
         <MessageScroller className="min-h-0 flex-1">
@@ -192,50 +195,55 @@ function EventsStreamView({
             aria-label="Chronological events stream"
             onScroll={handleScroll}
           >
-            <MessageScrollerContent className="gap-0 pb-10">
+            {hiddenCount > 0 && (
               <div
-                className={`mx-auto flex w-full max-w-4xl flex-col ${
+                className={`mx-auto flex w-full max-w-4xl items-center justify-center border-b py-2 ${
                   compact ? "px-2" : "px-3 md:px-4"
                 }`}
               >
-                {hiddenCount > 0 && (
-                  <div className="flex items-center justify-center border-b py-2">
-                    <button
-                      type="button"
-                      data-testid="show-earlier-events"
-                      onClick={onShowEarlier}
-                      className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm border border-edge bg-sidebar px-2.5 font-mono text-[11.5px] font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      Show earlier ({hiddenCount} more of {totalCount})
-                    </button>
-                  </div>
-                )}
-
-                <M.TraceList
-                  className="rounded-none border-0"
-                  emptyText="No trace events match this filter yet."
+                <button
+                  type="button"
+                  data-testid="show-earlier-events"
+                  onClick={onShowEarlier}
+                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-sm border border-edge bg-sidebar px-2.5 font-mono text-[11.5px] font-medium text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {rows.map((row) => (
-                    <M.TraceItem
-                      key={row.id}
-                      who={row.actor}
-                      title={row.summary}
-                      tone={row.tone}
-                      badge={
-                        row.coalescedCount && row.coalescedCount > 1
-                          ? compact
-                            ? `×${row.coalescedCount}`
-                            : `${row.kind} ×${row.coalescedCount}`
-                          : compact
-                            ? undefined
-                            : row.kind
-                      }
-                      meta={formatEventTime(row.atMs)}
-                      body={row.body}
-                    />
-                  ))}
-                </M.TraceList>
+                  Show earlier ({hiddenCount} more of {totalCount})
+                </button>
               </div>
+            )}
+
+            <MessageScrollerContent
+              className={`mx-auto flex w-full max-w-4xl flex-col gap-0 pb-10 ${
+                compact ? "px-2" : "px-3 md:px-4"
+              }`}
+            >
+              {rows.length === 0 ? (
+                <div className="px-3 py-4 text-center text-xs text-quiet">
+                  No trace events match this filter yet.
+                </div>
+              ) : (
+                rows.map((row) => (
+                  <M.TraceItem
+                    key={row.id}
+                    data-message-id={row.id}
+                    who={row.actor}
+                    title={row.summary}
+                    tone={row.tone}
+                    badge={
+                      row.coalescedCount && row.coalescedCount > 1
+                        ? compact
+                          ? `×${row.coalescedCount}`
+                          : `${row.kind} ×${row.coalescedCount}`
+                        : compact
+                          ? undefined
+                          : row.kind
+                    }
+                    meta={formatEventTime(row.atMs)}
+                    body={row.body}
+                    className="border-b last:border-b-0"
+                  />
+                ))
+              )}
             </MessageScrollerContent>
           </MessageScrollerViewport>
 
@@ -298,11 +306,20 @@ export function LiveTracePanel({
     scrollMemoryRef.current[key] = pos;
   }, []);
 
+  const isTerminal = runStatus === "completed" || runStatus === "closed";
+
   // Merge reducer-derived active lanes with configured/known lanes for single-lane Agent view.
   const agentLanes = useMemo<readonly LaneDescriptor[]>(() => {
     const derived = selectLanes(threadState);
     const byId = new Map<string, LaneDescriptor>();
-    for (const lane of derived) byId.set(lane.id, lane);
+    const isSyntheticControl =
+      derived.length === 1 &&
+      derived[0]?.id === "control" &&
+      !threadState.turns.some((t) => t.laneKey === "control");
+    for (const lane of derived) {
+      if (isSyntheticControl) continue;
+      byId.set(lane.id, lane);
+    }
     for (const raw of knownLanes) {
       const id = raw.trim();
       if (!id || id === "all" || id === "*" || byId.has(id)) continue;
@@ -317,22 +334,26 @@ export function LiveTracePanel({
       });
     }
     if (byId.size === 0) {
-      byId.set("lane-1", {
-        id: "lane-1",
-        label: "lane-1",
-        role: "worker",
-        streaming: false,
-        status: "idle",
-        lastActivityMs: 0,
-        turnCount: 0,
-      });
+      if (isSyntheticControl && isTerminal && derived[0]) {
+        byId.set("control", derived[0]);
+      } else {
+        byId.set("lane-1", {
+          id: "lane-1",
+          label: "lane-1",
+          role: "worker",
+          streaming: false,
+          status: "idle",
+          lastActivityMs: 0,
+          turnCount: 0,
+        });
+      }
     }
     return [...byId.values()].sort((a, b) => {
       const [ap, an, as] = laneOrderTuple(a.id);
       const [bp, bn, bs] = laneOrderTuple(b.id);
       return ap - bp || an - bn || as.localeCompare(bs);
     });
-  }, [threadState, knownLanes]);
+  }, [threadState, knownLanes, isTerminal]);
 
   const activeAgentLane = useMemo<LaneDescriptor>(() => {
     const found = agentLanes.find((l) => l.id === selectedAgentLane);
@@ -427,7 +448,6 @@ export function LiveTracePanel({
   );
 
   const statusInfo = streamStatusIndicator(threadState.sseStatus, runStatus);
-  const isTerminal = runStatus === "completed" || runStatus === "closed";
   const disabledReason =
     runStatus === "completed"
       ? "Run is completed — steering is unavailable."
@@ -615,6 +635,7 @@ export function LiveTracePanel({
     >
       {viewMode === "agent" ? (
         <AgentThreadView
+          key={agentScrollKey}
           turns={agentTurns}
           laneLabel={activeAgentLane.label}
           runStatus={runStatus}
@@ -627,6 +648,7 @@ export function LiveTracePanel({
         />
       ) : (
         <EventsStreamView
+          key={eventsScrollKey}
           rows={eventsWindow.rows}
           hiddenCount={eventsWindow.hiddenCount}
           totalCount={eventsWindow.totalCount}

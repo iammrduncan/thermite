@@ -8,10 +8,8 @@ import {
   FlaskConicalIcon,
   HomeIcon,
   type LucideIcon,
-  MoonIcon,
   PlusIcon,
   SettingsIcon,
-  SunIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Api from "./app/api.ts";
@@ -586,9 +584,6 @@ export function App() {
     setTheme({ mode: nextMode, isDark: nextDark });
   }, []);
 
-  const toggleTheme = () => {
-    setColorMode(theme.isDark ? "light" : "dark");
-  };
   const signOut = () =>
     void Api.logoutOwner()
       .catch(() => {})
@@ -720,11 +715,6 @@ export function App() {
             label="Setup"
             chosen={route.kind === "setup"}
           />
-          <M.NavLine
-            icon={theme.isDark ? SunIcon : MoonIcon}
-            label={theme.isDark ? "Light theme" : "Dark theme"}
-            onClick={toggleTheme}
-          />
           <M.NavLine out icon={BookMarkedIcon} label="Docs & API" href="/docs" />
           <M.NavAccount
             name={auth.displayName || auth.username || auth.principalId || "Owner"}
@@ -763,13 +753,7 @@ export function App() {
         />
       )}
       {route.kind === "profile" && (
-        <ProfileView
-          auth={auth}
-          colorMode={theme.mode}
-          onColorModeChange={setColorMode}
-          onProfileUpdated={handleProfileUpdated}
-          onSignOut={signOut}
-        />
+        <ProfileView auth={auth} onProfileUpdated={handleProfileUpdated} onSignOut={signOut} />
       )}
       {route.kind === "setup" && (
         <SetupView

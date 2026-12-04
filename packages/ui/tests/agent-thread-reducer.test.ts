@@ -981,4 +981,316 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.equal(seq.turns[0]?.text.length, 4000);
     assert.equal(seq.events[0]?.coalescedCount, 1000);
   });
+
+  it("segments active turns chronologically across mid-turn milestones/steers and resolves pre-split tools in place", () => {
+    const w = (data: Record<string, unknown>, at: number, sid = "s1") =>
+      msg({ sessionId: sid, role: "worker", laneId: "lane-1", ...data }, at);
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        w({ type: "text_delta", delta: "Checking kernel ", attemptId: "a1" }, 1000),
+        w({ type: "tool_start", callId: "c-pre", name: "read_file", attemptId: "a1" }, 1010),
+        w({ type: "tool_start", callId: "c-hanging", name: "bench", attemptId: "a1" }, 1015),
+        msg(
+          { type: "need.resolved", runId: "run_1", needId: "n-mid", resolution: "dismiss" },
+          1020,
+          "need",
+        ),
+        msg(
+          { type: "run.status_changed", runId: "run_1", status: "running", reason: "resume" },
+          1025,
+          "status",
+        ),
+        msg(
+          { laneId: "lane-1", data: "Try tiling", actor: "owner", delivery: "live" },
+          1030,
+          "terminal",
+        ),
+        w(
+          {
+            type: "tool_end",
+            callId: "c-pre",
+            name: "read_file",
+            isError: false,
+            outputPreview: "ok",
+          },
+          1040,
+        ),
+        w({ type: "tool_start", callId: "c-post", name: "edit_file" }, 1050),
+        w({ type: "reasoning_delta", delta: "Applying tile 16" }, 1060),
+        w(
+          { type: "provider_wait", reason: "stream_retry", untilIso: "2026-12-04T01:38:00Z" },
+          1070,
+        ),
+        w({ type: "turn_end", stopReason: "end_turn" }, 1080),
+      ],
+      1000,
+    );
+
+    const l1 = selectTurnsForLane(s, "lane-1");
+    assert.deepEqual(
+      l1.map((t) => t.kind),
+      ["agent", "milestone", "milestone", "operator", "agent"],
+    );
+    for (let i = 1; i < l1.length; i += 1) {
+      assert.ok((l1[i - 1]?.startedAtMs ?? 0) <= (l1[i]?.startedAtMs ?? 0));
+    }
+    const [seg1, resolved, , , seg2] = l1;
+    assert.ok(seg1 && resolved?.badge === "Resolved" && seg2);
+    assert.equal(seg1.status, "done");
+    const preTools = seg1.steps.filter((st): st is ThreadToolCall => st.type === "tool");
+    assert.deepEqual(
+      preTools.map((t) => [t.id, t.done, t.output, t.durationMs, t.interrupted]),
+      [
+        ["c-pre", true, "ok", 30, undefined],
+        ["c-hanging", true, undefined, 65, true],
+      ],
+    );
+    assert.deepEqual(
+      [seg2.startedAtMs, seg2.attemptId, seg2.status, seg2.stopReason],
+      [1050, "a1", "done", "end_turn"],
+    );
+    assert.equal(
+      seg2.steps.some((st) => st.type === "tool" && st.id === "c-pre"),
+      false,
+    );
+    assert.ok(seg2.steps.some((st) => st.type === "tool" && st.id === "c-post" && st.interrupted));
+    assert.ok(seg2.steps.some((st) => st.type === "reasoning" && st.text === "Applying tile 16"));
+    assert.ok(seg2.notices.some((n) => n.kind === "provider_wait" && n.atMs === 1070));
+    assert.ok(l1.indexOf(seg2) > l1.indexOf(resolved));
+
+    // Late tool_end after continuation already opened resolves in place without re-streaming seg1
+    const sLate = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        w({ type: "tool_start", callId: "c-late", name: "grep" }, 2000, "s2"),
+        msg(
+          { type: "need.resolved", runId: "run_1", needId: "n-late", resolution: "approve" },
+          2010,
+          "need",
+        ),
+        w({ type: "reasoning_delta", delta: "Still thinking" }, 2020, "s2"),
+        w(
+          {
+            type: "tool_end",
+            callId: "c-late",
+            name: "grep",
+            isError: false,
+            outputPreview: "3 hits",
+          },
+          2030,
+          "s2",
+        ),
+      ],
+      2000,
+    );
+    const l1Late = selectTurnsForLane(sLate, "lane-1");
+    const lateTool = l1Late[0]?.steps[0] as ThreadToolCall | undefined;
+    assert.equal(l1Late[0]?.status, "done");
+    assert.deepEqual(
+      [lateTool?.id, lateTool?.done, lateTool?.output, lateTool?.durationMs],
+      ["c-late", true, "3 hits", 30],
+    );
+    assert.equal(l1Late[2]?.status, "streaming");
+    assert.equal(
+      l1Late[2]?.steps.some((st) => st.type === "tool"),
+      false,
+    );
+  });
+
+  it("deduplicates live and persisted DomainEvents via canonical sem:* keys in both arrival orders and suppresses usage/job turn leakage", () => {
+    const usage = { calls: 1, tokensIn: 500, tokensOut: 120, costUsd: 0.01 };
+    const ev = (
+      seq: number,
+      at: number,
+      type: string,
+      payload: Record<string, unknown>,
+    ): PersistedEventListItem => ({
+      seq,
+      at,
+      type,
+      runId: "r1",
+      payload,
+    });
+    const liveMsgs: LiveMessage[] = [
+      msg(
+        {
+          type: "need.resolved",
+          runId: "r1",
+          needId: "n42",
+          resolution: "dismiss",
+          note: "Handled",
+        },
+        5005,
+        "need",
+      ),
+      msg(
+        {
+          type: "usage.recorded",
+          runId: "r1",
+          attemptId: "a1",
+          laneId: "lane-1",
+          role: "worker",
+          usage,
+        },
+        5015,
+        "usage",
+      ),
+      msg(
+        { type: "job.dispatched", runId: "r1", jobId: "j99", machineId: "m1", attemptId: "a1" },
+        5025,
+        "job",
+      ),
+      msg(
+        { type: "job.finished", runId: "r1", jobId: "j99", machineId: "m1", outcome: "ok" },
+        5035,
+        "job",
+      ),
+      msg(
+        { type: "run.status_changed", runId: "r1", status: "running", reason: "resume" },
+        2003,
+        "status",
+      ),
+    ];
+    const persisted = [
+      ev(10, 5000, "need.resolved", { needId: "n42", resolution: "dismiss", note: "Handled" }),
+      ev(11, 5010, "usage.recorded", { attemptId: "a1", laneId: "lane-1", role: "worker", usage }),
+      ev(12, 5020, "job.dispatched", { jobId: "j99", machineId: "m1", attemptId: "a1" }),
+      ev(13, 5030, "job.finished", { jobId: "j99", machineId: "m1", outcome: "ok" }),
+      ev(14, 1998, "run.status_changed", { status: "running", reason: "resume" }),
+    ];
+
+    for (const [label, state] of [
+      [
+        "live->persisted",
+        seedPersistedEvents(
+          reduceLiveBatch(createInitialThreadState(), liveMsgs, 5000),
+          persisted,
+          5000,
+        ),
+      ],
+      [
+        "persisted->live",
+        reduceLiveBatch(
+          seedPersistedEvents(createInitialThreadState(), persisted, 5000),
+          liveMsgs,
+          5000,
+        ),
+      ],
+    ] as const) {
+      assert.equal(
+        state.turns.length,
+        2,
+        `${label}: expected only need.resolved + run.status_changed turns`,
+      );
+      const resolved = state.turns.filter((t) => t.kind === "milestone" && t.badge === "Resolved");
+      assert.equal(resolved.length, 1, `${label}: expected 1 Resolved milestone`);
+      assert.equal(resolved[0]?.tone, "good");
+      assert.match(resolved[0]?.text ?? "", /Need resolved \(dismiss\): Handled/);
+      assert.ok(resolved[0]?.body?.includes("n42"), `${label}: milestone must keep body`);
+      assert.equal(
+        state.turns.some((t) => /need\.resolved \(need\)|usage\.recorded|job\./.test(t.text)),
+        false,
+      );
+      assert.equal(state.events.length, 5, `${label}: expected 5 deduplicated event rows`);
+    }
+  });
+
+  it("maintains strict chronological order across applySnapshot and seedPersistedEvents in both orders", () => {
+    const ev = (
+      seq: number,
+      at: number,
+      type: string,
+      payload: Record<string, unknown>,
+    ): PersistedEventListItem => ({
+      seq,
+      at,
+      type,
+      runId: "r1",
+      payload,
+    });
+    const persisted = [
+      ev(1, 920, "run.status_changed", { status: "running", reason: "start" }),
+      ev(2, 1000, "attempt.submitted", {
+        attemptId: "a1",
+        laneId: "lane-1",
+        commitRef: "abc123",
+        summary: "Terse a1",
+      }),
+      ev(3, 1500, "need.opened", { needId: "n1", kind: "approval", summary: "Approve?" }),
+      ev(4, 2500, "attempt.promoted", { attemptId: "a1", commitRef: "abc123", metricDelta: 0.12 }),
+      ev(5, 3500, "need.resolved", { needId: "n1", resolution: "approve" }),
+    ];
+    const snap = (seq: number, at: number, data: Record<string, unknown>): LiveMessage => ({
+      seq,
+      subject: subj("harness"),
+      at,
+      data: { role: "worker", laneId: "lane-1", ...data },
+    });
+    const snapshot = [
+      snap(101, 900, { type: "text_delta", delta: "First ", sessionId: "sa1", attemptId: "a1" }),
+      snap(102, 950, { type: "text_delta", delta: "part", sessionId: "sa1", attemptId: "a1" }),
+      snap(103, 980, {
+        type: "turn_end",
+        stopReason: "end_turn",
+        sessionId: "sa1",
+        attemptId: "a1",
+      }),
+      snap(104, 3000, {
+        type: "text_delta",
+        delta: "Before need ",
+        sessionId: "sa2",
+        attemptId: "a2",
+      }),
+      snap(105, 4000, {
+        type: "text_delta",
+        delta: "After need",
+        sessionId: "sa2",
+        attemptId: "a2",
+      }),
+    ];
+
+    const snapFirst = seedPersistedEvents(
+      applySnapshot(createInitialThreadState(), { entries: snapshot }, 4000),
+      persisted,
+      4000,
+    );
+    const persistedFirst = applySnapshot(
+      seedPersistedEvents(createInitialThreadState(), persisted, 4000),
+      { entries: snapshot },
+      4000,
+    );
+    for (const [label, state] of [
+      ["snapshot->persisted", snapFirst],
+      ["persisted->snapshot", persistedFirst],
+    ] as const) {
+      for (let i = 1; i < state.turns.length; i += 1) {
+        assert.ok(
+          (state.turns[i - 1]?.startedAtMs ?? 0) <= (state.turns[i]?.startedAtMs ?? 0),
+          `${label}: turns[${i}]`,
+        );
+      }
+      for (let i = 1; i < state.events.length; i += 1) {
+        assert.ok(
+          (state.events[i - 1]?.atMs ?? 0) <= (state.events[i]?.atMs ?? 0),
+          `${label}: events[${i}]`,
+        );
+      }
+      assert.ok(
+        selectTurnsForLane(state, "lane-1").some(
+          (t) => t.kind === "agent" && t.attemptId === "a1" && t.source === "live",
+        ),
+      );
+    }
+    const a2Segs = selectTurnsForLane(persistedFirst, "lane-1").filter(
+      (t) => t.kind === "agent" && t.attemptId === "a2",
+    );
+    assert.deepEqual(
+      a2Segs.map((t) => [t.startedAtMs, t.text]),
+      [
+        [3000, "Before need "],
+        [4000, "After need"],
+      ],
+    );
+  });
 });

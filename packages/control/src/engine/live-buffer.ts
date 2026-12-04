@@ -162,7 +162,9 @@ export class RunLiveBuffer {
     }
     for (let i = bucket.items.length - 1; i >= 0; i -= 1) {
       const item = bucket.items[i];
-      if (!item || item.sessionId !== sessionId) continue;
+      if (!item) continue;
+      if (item.sessionId === null) return null;
+      if (item.sessionId !== sessionId) continue;
       if (
         item.entry.subject === subject &&
         isDeltaObj(item.entry.data) &&
@@ -249,7 +251,7 @@ export class RunLiveBuffer {
           ...data,
           delta: `${target.entry.data.delta}${data.delta}`,
         };
-        let nextEntry: RunLiveEntry = { seq, subject, data: mergedData, at };
+        let nextEntry: RunLiveEntry = { seq, subject, data: mergedData, at: target.entry.at };
         let nextBytes = entryByteSize(nextEntry);
         if (nextBytes > this.#maxBytesPerRun) {
           bucket.truncated = true;

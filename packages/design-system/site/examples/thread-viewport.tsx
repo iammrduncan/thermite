@@ -137,7 +137,7 @@ export default function ThreadViewportAndSteeringShowcase() {
               {steers.map((entry) => (
                 <div
                   key={entry.id}
-                  className="flex flex-col gap-1 rounded-md border border-l-2 border-l-brand-accent bg-sidebar px-3 py-2 text-sm"
+                  className="flex flex-col gap-1 rounded-md border bg-sidebar px-3 py-2 text-sm"
                 >
                   <div className="flex items-start gap-2">
                     <span className="font-mono font-semibold text-brand-accent">&gt;</span>

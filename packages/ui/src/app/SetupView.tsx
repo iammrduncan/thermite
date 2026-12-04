@@ -106,6 +106,7 @@ const GIT_OPTS = [
 function normalizeTabId(raw: string | null): string {
   if (!raw) return "providers";
   if (raw === "policy") return "tokens";
+  if (raw === "theme") return "appearance";
   return raw;
 }
 
@@ -519,7 +520,7 @@ function TokensTab({ client, setErr }: { client: ThermiteClient } & Feedback) {
                 <td className="px-3 py-2 text-good">Full</td>
                 <td className="px-3 py-2 text-soft">External to worker</td>
               </tr>
-              <tr className="bg-surface-header shadow-[inset_2px_0_0_var(--brand-accent)]">
+              <tr className="bg-surface-header">
                 <td className="px-3 py-2 font-mono font-semibold text-brand-accent">
                   autonomous_delegate
                 </td>
@@ -1089,7 +1090,10 @@ function AppearanceTab({
     (a) => !a.installed && !installedNames.has(a.name) && Boolean(a.theme),
   );
   const rawActive = view.data?.activePlugin ?? null;
-  const activePlugin = enabledThemePlugins.some((p) => p.name === rawActive) ? rawActive : null;
+  const activeThemePlugin = enabledThemePlugins.find((p) => p.name === rawActive) ?? null;
+  const activePlugin = activeThemePlugin?.name ?? null;
+  const singleThemeMode =
+    activeThemePlugin?.theme?.modes?.length === 1 ? activeThemePlugin.theme.modes[0] : null;
 
   const prefersDark =
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -1164,6 +1168,12 @@ function AppearanceTab({
           <p className="text-xs text-quiet">
             Stored per browser and shared across the main app and Docs &amp; API.
           </p>
+          {singleThemeMode && activeThemePlugin && (
+            <p className="text-xs text-quiet">
+              {activeThemePlugin.theme?.label ?? activeThemePlugin.name} defines a {singleThemeMode}{" "}
+              palette only; Color mode applies to dual-mode themes.
+            </p>
+          )}
         </div>
       </M.Group>
       <P.Separator />

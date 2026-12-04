@@ -61,7 +61,7 @@ const LBL = "text-xs font-semibold text-foreground";
 const SUB_LBL = "text-[11px] font-semibold uppercase tracking-wider text-quiet";
 const LINK = "shrink-0 font-semibold text-brand-accent hover:underline";
 const EMPTY =
-  "flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-needs bg-background px-3 py-2.5 text-xs";
+  "flex flex-wrap items-center justify-between gap-2 rounded-md border border-needs-edge bg-needs-card px-3 py-2.5 text-xs";
 const TRIG =
   "flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/50";
 const CARD = "flex max-w-[720px] flex-col gap-4 rounded-md border bg-sidebar p-4 text-sm";

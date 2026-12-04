@@ -28,7 +28,26 @@ export function TraceList({
   );
 }
 
-/** One collapsible live trace row with chevron, status dot, actor, summary, meta, and monospace body. */
+export interface TraceItemProps {
+  who: string;
+  title: string;
+  meta?: string;
+  tone?: Tone;
+  body?: string;
+  defaultOpen?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  badge?: string;
+  /** Optional interactive action (e.g. Diff) rendered beside `meta`, outside the expand button. */
+  action?: ReactNode;
+  /** Stable ID emitted as `data-message-id` on the root element for MessageScroller pinning. */
+  messageId?: string;
+  "data-message-id"?: string;
+  "data-testid"?: string;
+  className?: string;
+}
+
+/** One collapsible live trace row with chevron, status dot, actor, summary, optional action, meta, and monospace body. */
 export function TraceItem({
   who,
   title,
@@ -39,19 +58,12 @@ export function TraceItem({
   open: controlledOpen,
   onOpenChange,
   badge,
+  action,
+  messageId,
+  "data-message-id": dataMessageId,
+  "data-testid": dataTestId,
   className,
-}: {
-  who: string;
-  title: string;
-  meta?: string;
-  tone?: Tone;
-  body?: string;
-  defaultOpen?: boolean;
-  open?: boolean;
-  onOpenChange?: (open: boolean) => void;
-  badge?: string;
-  className?: string;
-}) {
+}: TraceItemProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
   const isOpen = controlledOpen ?? uncontrolledOpen;
   const hasBody = body !== undefined && body.length > 0;
@@ -61,6 +73,10 @@ export function TraceItem({
     if (controlledOpen === undefined) setUncontrolledOpen(next);
     onOpenChange?.(next);
   };
+
+  const metaNode = meta ? (
+    <span className="flex-none font-mono text-[11.5px] text-quiet tabular-nums">{meta}</span>
+  ) : null;
 
   const rowContent = (
     <>
@@ -75,34 +91,58 @@ export function TraceItem({
       )}
       <Dot tone={tone} className="size-1.5" />
       <span className="flex-none font-mono text-[11.5px] text-quiet">{who}</span>
-      <span className="min-w-0 flex-1 truncate font-medium text-foreground">{title}</span>
+      <span title={title} className="min-w-0 flex-1 truncate font-medium text-foreground">
+        {title}
+      </span>
       {badge && (
         <span className="flex-none rounded-sm border bg-sidebar px-1.5 py-0.5 font-mono text-[10.5px] text-quiet">
           {badge}
         </span>
       )}
-      {meta && (
-        <span className="flex-none font-mono text-[11.5px] text-quiet tabular-nums">{meta}</span>
-      )}
+      {!action && metaNode}
     </>
   );
 
+  const rowClass = cn(
+    "flex min-w-0 flex-1 items-center gap-2 py-2 pl-2.5 text-left",
+    action ? "pr-1.5" : "pr-2.5",
+  );
+
   return (
-    <div className={cn("bg-background", className)}>
-      {hasBody ? (
-        <button
-          type="button"
-          aria-expanded={isOpen}
-          onClick={toggle}
-          className="flex w-full cursor-pointer items-center gap-2 px-2.5 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          {rowContent}
-        </button>
-      ) : (
-        <div className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-[13px]">
-          {rowContent}
-        </div>
-      )}
+    <div
+      data-slot="trace-item"
+      data-message-id={dataMessageId ?? messageId}
+      data-testid={dataTestId}
+      className={cn("bg-background", className)}
+    >
+      <div
+        className={cn(
+          "flex w-full items-center text-[13px]",
+          hasBody && "transition-colors hover:bg-muted/60",
+        )}
+      >
+        {hasBody ? (
+          <button
+            type="button"
+            aria-expanded={isOpen}
+            onClick={toggle}
+            className={cn(
+              rowClass,
+              "cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            )}
+          >
+            {rowContent}
+          </button>
+        ) : (
+          <div className={rowClass}>{rowContent}</div>
+        )}
+        {action && (
+          <div className="flex flex-none items-center gap-2 py-1 pr-2.5 pl-0.5">
+            {action}
+            {metaNode}
+          </div>
+        )}
+      </div>
       {hasBody && isOpen && (
         <div className="border-t bg-sidebar/40 p-2">
           <pre className="rounded-sm border bg-sidebar p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-soft">

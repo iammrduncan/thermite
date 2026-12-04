@@ -1049,7 +1049,7 @@ function renderBlocks(
         rendered.push(
           <blockquote
             key={key}
-            className="my-4 rounded-r-md border-l-2 border-brand-accent/60 bg-sidebar/60 px-4 py-2.5 text-sm text-soft [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
+            className="my-4 rounded-r-md border-l-2 border-edge bg-sidebar/60 px-4 py-2.5 text-sm text-soft [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
           >
             {renderBlocks(block.blocks, ctx, `${key}:bq`)}
           </blockquote>,
