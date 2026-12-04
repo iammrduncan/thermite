@@ -371,6 +371,59 @@ In the Web UI, pick models across **any connected provider** in **Campaigns › 
 
 **Setup › Plugins** separates **Installed plugins** (with Enable/Disable toggles via `plugins.set_enabled`, Uninstall, and a `Default` badge for plugins seeded via `THERMITE_ENABLE_PLUGINS`) from **Available bundled plugins** discovered from `plugins/` (with 1-click Install). Unknown plugin sources are rejected by `plugins.install` instead of inserting placeholder rows. Every plugin row, Setup plugin tab, and sidebar plugin tab renders a deterministic `<PluginIcon>` bloom fingerprint that adapts automatically to both Light and Dark themes.
 
+### Custom & Pluggable Themes (`Setup › Appearance`)
+
+Open **Setup › Appearance** (or follow **Manage themes** from your profile menu) to switch color mode (`System | Light | Dark`, persisted per browser in `localStorage["thermite-theme"]` across both `/` and `/docs`) and choose the workspace theme:
+
+- **Thermite (Default):** Always available with WCAG AA Light and Dark surface, header (`--surface-header`), and interactive contrast tokens.
+- **Bundled starter themes (optional, off by default):** `plugins/theme-dracula` (official Dracula Dark & Alucard Light), `plugins/theme-slate` (cool blue-slate Light & Dark), and `plugins/theme-high-contrast` (WCAG AAA Light & Dark). Click **Install & apply** on any bundled theme in **Setup › Appearance** — Control injects `<link id="thermite-theme-css">` server-side on `/` and `/docs` for zero-FOUC cold loads, and automatically resets `thermite_settings["theme"].plugin` to `null` if the active theme plugin is disabled or uninstalled.
+- **2-file theme plugin contract (`plugin.json` + `theme.css`):** Theme plugins require zero JavaScript, zero PostgreSQL schemas, and cost zero runtime resources when disabled. Place a folder with `plugin.json` and `theme.css` under `plugins/` (or install from a local path via **Setup › Plugins** or `thermite plugins install`):
+
+```json
+{
+  "name": "theme-my-palette",
+  "version": "1.0.0",
+  "description": "Custom token palette for Light and Dark modes.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "css": "./theme.css",
+      "theme": {
+        "label": "My Palette",
+        "modes": ["light", "dark"],
+        "swatches": { "bg": "#0f172a", "card": "#162033", "fg": "#f1f5f9", "accent": "#6366f1" }
+      }
+    }
+  }
+}
+```
+
+```css
+/* theme.css — token-only overrides (no !important needed) */
+:root,
+:root.light {
+  color-scheme: light;
+  --background: #f8fafc;
+  --card: #ffffff;
+  --surface-header: #eef2f6;
+  --primary: #4338ca;
+  --primary-foreground: #ffffff;
+}
+:root.dark {
+  color-scheme: dark;
+  --background: #0f172a;
+  --card: #162033;
+  --surface-header: #1e293b;
+  --primary: #818cf8;
+  --primary-foreground: #090d16;
+}
+```
+
+- **Token-only CSS safety rules:** Before mounting `GET /v1/plugins/<name>/theme.css?v=<hash>` (`text/css; charset=utf-8`, `X-Content-Type-Options: nosniff`, immutable cache), Control validates and sanitizes the stylesheet (`<= 64 KiB` UTF-8, comments stripped, backslash escapes rejected/decoded):
+  - **Allowed:** `:root`, `html`, `:root.light`, `:root.dark`, `html.light`, `html.dark`, `:root[data-theme="<name>"]` (with `.light`/`.dark`), `@media (prefers-color-scheme: light|dark)`, CSS custom properties (`--*`), `color-scheme`, and `.lucide { stroke-width }`.
+  - **Blocked:** `url(`, `image-set(`, `src(`, `cross-fade(`, `element(`, `expression(`, `@import`, `data:`, `http://`, `https://`, `//`, `javascript:`, `</style`, arbitrary element/class/attribute selectors, and UI redressing rules. Any unsafe stylesheet is rejected on install/load with `VALIDATION_ERROR`.
+
 ---
 
 ## 4. Day-2 Operations
