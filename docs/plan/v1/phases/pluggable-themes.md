@@ -1,7 +1,7 @@
 # Default Theme Contrast Pass & Pluggable CSS Themes
 
 **Track:** `Phase / Architecture`  
-**Status:** `Approved` *(Locked 2026-12-04 — Ready to Build)*  
+**Status:** `Built (2026-12-04)` *(Pending owner human checks before moving to `phases/_completed/`)*  
 **Intake (Gate 1):** Owner review of Light/Dark table & card header contrast + request for installable/creatable theme plugins · Wave / Goal `v1.0`  
 **UX Mockup (Gate 4):** Verify directly in real browser (`1440px` & `390px`, Light & Dark across default + bundled theme plugins) · **LOC bound:** `<= 1,600`
 
@@ -208,15 +208,15 @@ Also:
 ## 5. Checklist (Gate 6)
 
 **M1. Core logic & token checks**
-- [ ] `theme-css.test.ts` passes in `< 1s` (proving token-only allowlist + escape/comment/URL/redressing rejections).
-- [ ] `npm run check:design` passes including `thermite.css` ↔ `portal/theme.css` parity.
-- [ ] `npm run docs:generate -- --check` clean.
+- [x] `theme-css.test.ts` passes in `< 1s` (proving token-only allowlist + escape/comment/URL/redressing rejections).
+- [x] `npm run check:design` passes including `thermite.css` ↔ `portal/theme.css` parity.
+- [x] `npm run docs:generate -- --check` clean.
 
 **M2. Integration, UI & docs**
-- [ ] `theme-plugins.test.ts` passes (CSS-only install/enable/disable/uninstall, unsafe CSS refusal, auto-reset on disable/uninstall, server-injected `<link>`).
-- [ ] Real browser check at `1440px` & `390px` in Light & Dark: Compute machine card headers, Setup/Explorer/Run table headers, Appearance switcher, live theme swap, reload zero-FOUC, and disable fallback — zero console errors, zero overflow.
-- [ ] `npm run check -- --all` passes (`typecheck`, `lint`, `check:public`, `check:design`, `test`, `build:ui`).
-- [ ] Docs updated in the same commit.
+- [x] `theme-plugins.test.ts` passes (CSS-only install/enable/disable/uninstall, unsafe CSS refusal, auto-reset on disable/uninstall, server-injected `<link>`).
+- [x] Real browser check at `1440px` & `390px` in Light & Dark: Compute machine card headers, Setup/Explorer/Run table headers, Appearance switcher, live theme swap, reload zero-FOUC, and disable fallback — zero console errors, zero overflow.
+- [x] `npm run check -- --all` passes (`typecheck`, `lint`, `check:public`, `check:design`, `test`, `build:ui`).
+- [x] Docs updated in the same commit.
 
 **Human checks (owner runs before moving to `phases/_completed/`)**
 - [ ] Inspect Compute machine cards and tables in both Light and Dark modes to confirm header separation and readability feel crisp.
@@ -232,3 +232,20 @@ Also:
 4. **Theme persistence scope:** **Locked:** Workspace `thermite_settings` for active theme plugin (shared across browsers/tabs & `/docs`, auto-resets if disabled/uninstalled) + per-browser `localStorage` for `System / Light / Dark`.
 
 - **Owner Sign-Off:** `[x] Approved to build` — Owner · Date: `2026-12-04` · Decisions locked above.
+
+---
+
+## 7. What the build changed
+
+**Commits on `v1` (`51c11e01..c94fc6ab` — `46 files changed, 3868 insertions(+), 293 deletions(-)` across core, control, design-system, UI, 3 bundled theme plugins, tests, and docs):**
+- `51c11e01` (Wave 0): Added `ThemeMetaSchema` (`manifest.ts`), pure zero-I/O `validateAndSanitizeThemeCss` (`theme-css.ts` + `theme-css.test.ts`), `cssEntry` / `theme` on `plugins.list` contracts (`actions.ts`), `--surface-header` & WCAG AA Light/Dark token overhaul across `base.css`, `thermite.css`, `fxbot.css`, and `portal/theme.css`, `@custom-variant dark` fix for manual `.dark` / `:not(.light)` toggles, primary hover contrast fixes (`act.tsx`, `button.tsx`), and `scripts/checks/design-system.mjs` portal theme sync parity.
+- `fa81135a` (Wave 1A): Added CSS-only theme plugin loader fast path skipping `createPluginSql` (0 PG schemas) and serving `GET /v1/plugins/:name/theme.css` (`nosniff`, ETag, `304`, immutable cache on `?v=<hash>`), `plugins.list` metadata & `settings.update` validation + auto-reset on disable/uninstall, server-side zero-FOUC `<link id="thermite-theme-css">` injection in `/` & `/docs`, 3 optional bundled themes (`plugins/theme-dracula` with MIT credit in `CREDITS.md`, `plugins/theme-slate`, `plugins/theme-high-contrast`), and `packages/control/tests/theme-plugins.test.ts`.
+- `9f329ea7` (Wave 1B): Upgraded card/table headers across App & Portal views (`ComputeView`, `RunView`, `CampaignsView`, `BootstrapView`, `ExplorerView`, `McpMatrix`, `ApiReference`, `MarkdownDoc`, `TryItPanel`, `DocsView` hover) to `bg-surface-header` and fixed `ExplorerView` checked facet checkbox contrast (`border-primary bg-primary`).
+- `4bcf052b` (Wave 1C): Added synchronous `<head>` color-mode boot (`index.html`, `docs.html`), unified `localStorage["thermite-theme"]` and zero-flicker `#thermite-theme-css` hot-swap (`App.tsx`, `PortalApp.tsx`), **Setup › Appearance** tab (`System | Light | Dark`, Thermite Default + installed & bundled theme cards with 1-click **Install & apply**) + `TokensTab` header contrast + `PluginsTab` Theme badge/Apply (`SetupView.tsx`), and `ProfileView` Appearance shortcut.
+- `36e2e0b6` (Wave 2 docs): Documented **Setup › Appearance**, bundled starter themes, 2-file `plugin.json` + `theme.css` contract, and token-only CSS safety rules in `docs/v1-quickstart.md`; verified `docs/reference/api-mcp-cli.md` via `generate-api-docs.mjs --check`.
+- `4ef7ab31` & `c94fc6ab` (Verification fixes): Caught during Playwright Chromium audit — moved `import "./index.css"` above `import { App }` in `packages/ui/src/main.tsx` and changed `:where(:root.light)`/`:where(:root.dark)` (`(0,0,0)`) to `:root:where(.light)`/`:root:where(.dark)` (`(0,1,0)`) in `packages/ui/src/portal/theme.css` (+ `scripts/checks/design-system.mjs`) so manual Light↔Dark toggles reliably beat `base.css`/`thermite.css` `:root` rules by source order while plugin stylesheets appended after main CSS still override without `!important`; polished **Setup › Appearance** card layout so titles, slugs, and `Light & Dark` labels never truncate or wrap awkwardly.
+
+**Verification (`c94fc6ab`):**
+- `node --experimental-strip-types scripts/generate-api-docs.mjs --check`: ok (`docs/reference/api-mcp-cli.md` up to date).
+- `npm run check -- --all`: ok in 45.42s (`typecheck` 17 configs, `lint` 407 files / 0 errors, `check:public` 1030 files, `check:design` boundaries + token parity + portal sync, `test` 340/340 pass across 28 suites, `build:ui` ok).
+- Live Playwright Chromium (`1440×900` & `390×844`, Light & Dark): verified manual Dark-on-Light-OS & Light-on-Dark-OS header separation (`--surface-header` vs `--card`) on Compute, Setup › Tokens, and Run › Attempts; 1-click **Install & apply** for Dracula (`#282a36` bg, `#bd93f9` primary, `#373a4c` surface-header), Slate, and High Contrast; raw HTML SSR `<link id="thermite-theme-css">` before `</head>` on `/` & `/docs` with zero-FOUC reload; automatic fallback to Thermite default with 0 theme/app 404s or console errors on `/` upon disabling the active theme plugin; `ProfileView` Appearance link; and `0px` horizontal overflow at both viewports.
