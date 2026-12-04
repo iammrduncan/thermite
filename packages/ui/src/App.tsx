@@ -457,7 +457,6 @@ export function App() {
             icon={ActivityIcon}
             label="Explorer"
             chosen={route.kind === "explorer"}
-            end={<span className="text-[11px] text-quiet">core</span>}
           />
           <M.NavDivider />
           <M.NavLine
