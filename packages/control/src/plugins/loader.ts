@@ -4,11 +4,16 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ThermiteError } from "@thermite/core/errors";
 import {
+  type PluginApi,
   type PluginHost,
   type PluginManifest,
+  type PluginRoute,
   type PluginSetup,
   type PluginSql,
   parsePluginManifest,
+  type SanitizedThemeCss,
+  type ThemeMeta,
+  validateAndSanitizeThemeCss,
 } from "@thermite/core/plugin";
 import { createPluginSql } from "../record/index.ts";
 import type { SecretsStore } from "../secrets.ts";
@@ -27,11 +32,46 @@ export type LoadPluginFromDiskOptions = Readonly<{
   onLog?: (msg: string) => void;
 }>;
 
+export type LoadedThemeMeta = Readonly<{
+  cssEntry: string;
+  hash: string;
+  theme?: ThemeMeta;
+}>;
+
 export type LoadedPluginSummary = Readonly<{
   name: string;
   version: string;
   description: string;
+  cssEntry?: string;
+  theme?: ThemeMeta;
 }>;
+
+const themeRouteMeta = new WeakMap<PluginRoute, LoadedThemeMeta>();
+
+export function getLoadedPluginThemeMeta(
+  pluginHost: PluginHost | undefined,
+  pluginName: string,
+): LoadedThemeMeta | null {
+  if (!pluginHost) return null;
+  const ep = pluginHost.routes.get(`GET /v1/plugins/${pluginName}/theme.css`);
+  if (!ep) return null;
+  const stored = themeRouteMeta.get(ep.handler);
+  if (stored) return stored;
+  const manifest = pluginHost.getPlugin(pluginName);
+  const theme = manifest?.extensions["com.usethermite"].theme;
+  return {
+    cssEntry: `/v1/plugins/${pluginName}/theme.css`,
+    hash: "",
+    ...(theme ? { theme } : {}),
+  };
+}
+
+export function getLoadedPluginCssEntry(
+  pluginHost: PluginHost | undefined,
+  pluginName: string,
+): string | undefined {
+  return getLoadedPluginThemeMeta(pluginHost, pluginName)?.cssEntry;
+}
 
 type PluginDefCandidate = {
   manifest?: unknown;
@@ -150,7 +190,7 @@ export async function readLocalPluginManifest(
   return parsed;
 }
 
-function resolveEntryPath(pluginDir: string, manifest: PluginManifest): string {
+function resolveOptionalEntryPath(pluginDir: string, manifest: PluginManifest): string | null {
   const ext = manifest.extensions["com.usethermite"];
   const candidates: string[] = [];
   if (ext.control) {
@@ -160,10 +200,68 @@ function resolveEntryPath(pluginDir: string, manifest: PluginManifest): string {
   for (const cand of candidates) {
     if (isFileSync(cand)) return cand;
   }
-  throw new ThermiteError(
-    "NOT_FOUND",
-    `Plugin "${manifest.name}" has no readable entry module (src/index.ts or dist/index.js).`,
-  );
+  if (ext.control || !ext.css) {
+    throw new ThermiteError(
+      "NOT_FOUND",
+      `Plugin "${manifest.name}" has no readable entry module (src/index.ts or dist/index.js).`,
+    );
+  }
+  return null;
+}
+
+async function readAndSanitizePluginCss(
+  pluginDir: string,
+  cssRel: string,
+  pluginName: string,
+): Promise<Readonly<{ sanitized: SanitizedThemeCss; cssEntry: string }>> {
+  const cssPath = resolveInside(pluginDir, cssRel, "Plugin CSS file");
+  if (!isFileSync(cssPath)) {
+    throw new ThermiteError(
+      "NOT_FOUND",
+      `Plugin "${pluginName}" CSS file "${cssRel}" was not found.`,
+    );
+  }
+  const rawCss = await readFile(cssPath, "utf8");
+  const sanitized = validateAndSanitizeThemeCss(rawCss, pluginName);
+  return {
+    sanitized,
+    cssEntry: `/v1/plugins/${pluginName}/theme.css?v=${sanitized.hash}`,
+  };
+}
+
+function mountThemeCssRoute(
+  api: PluginApi,
+  sanitized: SanitizedThemeCss,
+  cssEntry: string,
+  theme?: ThemeMeta,
+): void {
+  const etag = `"${sanitized.hash}"`;
+  const handler: PluginRoute = (req) => {
+    const versioned = req.query.v === sanitized.hash;
+    const cacheControl = versioned ? "public, max-age=31536000, immutable" : "no-cache";
+    const inm = req.headers["if-none-match"]?.trim();
+    if (inm === etag || inm === `W/${etag}`) {
+      const headers: Record<string, string> = {
+        etag,
+        "cache-control": cacheControl,
+        "x-content-type-options": "nosniff",
+      };
+      return { status: 304, headers, body: "" };
+    }
+    const headers: Record<string, string> = {
+      "content-type": "text/css; charset=utf-8",
+      "x-content-type-options": "nosniff",
+      etag,
+      "cache-control": cacheControl,
+    };
+    return { status: 200, headers, body: sanitized.css };
+  };
+  themeRouteMeta.set(handler, {
+    cssEntry,
+    hash: sanitized.hash,
+    ...(theme ? { theme } : {}),
+  });
+  api.route("GET", "/theme.css", handler);
 }
 
 function resolvePluginDefinition(
@@ -228,9 +326,52 @@ export async function loadPluginFromDisk(
     throw new ThermiteError("NOT_FOUND", `Plugin manifest not found for "${slug}".`);
   }
 
-  const entryPath = resolveEntryPath(pluginDir, diskManifest);
-  const mod = (await import(pathToFileURL(entryPath).href)) as Record<string, unknown>;
-  const { manifest, setup } = resolvePluginDefinition(mod, slug, diskManifest);
+  const diskExt = diskManifest.extensions["com.usethermite"];
+  const entryPath = resolveOptionalEntryPath(pluginDir, diskManifest);
+
+  // CSS-only plugin fast path: validate/sanitize CSS, skip JS import & createPluginSql (0 DB schemas).
+  if (!entryPath && diskExt.css) {
+    const { sanitized, cssEntry } = await readAndSanitizePluginCss(
+      pluginDir,
+      diskExt.css,
+      diskManifest.name,
+    );
+    const theme = diskExt.theme;
+    const log = onLog
+      ? (...parts: unknown[]) =>
+          onLog(`[plugin:${diskManifest.name}] ${parts.map(String).join(" ")}`)
+      : undefined;
+    await pluginHost.load({
+      manifest: diskManifest,
+      setup: (t) => {
+        mountThemeCssRoute(t, sanitized, cssEntry, theme);
+      },
+      ...(log ? { log } : {}),
+    });
+    return {
+      name: diskManifest.name,
+      version: diskManifest.version,
+      description: diskManifest.description,
+      cssEntry,
+      ...(theme ? { theme } : {}),
+    };
+  }
+
+  const mod = (await import(pathToFileURL(entryPath as string).href)) as Record<string, unknown>;
+  const { manifest, setup: baseSetup } = resolvePluginDefinition(mod, slug, diskManifest);
+  const manifestExt = manifest.extensions["com.usethermite"];
+  const cssRel = manifestExt.css ?? diskExt.css;
+  const theme = manifestExt.theme ?? diskExt.theme;
+  const themeAsset = cssRel
+    ? await readAndSanitizePluginCss(pluginDir, cssRel, manifest.name)
+    : null;
+
+  const setup: PluginSetup = themeAsset
+    ? (t) => {
+        mountThemeCssRoute(t, themeAsset.sanitized, themeAsset.cssEntry, theme);
+        return baseSetup(t);
+      }
+    : baseSetup;
 
   const pluginSql = sql.begin && sql.unsafe ? await createPluginSql(sql, manifest.name) : sql;
   const pluginSecrets = secrets.forPlugin(manifest.name);
@@ -252,5 +393,7 @@ export async function loadPluginFromDisk(
     name: manifest.name,
     version: manifest.version,
     description: manifest.description,
+    ...(themeAsset ? { cssEntry: themeAsset.cssEntry } : {}),
+    ...(theme ? { theme } : {}),
   };
 }

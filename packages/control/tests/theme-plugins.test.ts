@@ -1,0 +1,442 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import { isThermiteError } from "@thermite/core/errors";
+import { validateAndSanitizeThemeCss } from "@thermite/core/plugin";
+import { createGrantFromProfile } from "@thermite/core/policy";
+import { bootControlRuntime, resolveActiveTheme } from "../src/index.ts";
+import { readLocalPluginManifest, resolvePluginsDir } from "../src/plugins/loader.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
+import { createTestPgSql } from "./helpers/pg-test.ts";
+
+function ownerAuth() {
+  return {
+    principalId: "owner:theme-test",
+    grant: createGrantFromProfile({
+      id: "grant-owner-theme",
+      label: "theme-plugins-test-owner",
+      profile: "owner",
+      grantedBy: "test",
+    }),
+    nowMs: Date.now(),
+  };
+}
+
+async function createMinimalPortalDist(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    join(dir, "index.html"),
+    '<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Thermite</title></head><body><div id="root">app</div></body></html>',
+    "utf8",
+  );
+  await writeFile(
+    join(dir, "docs.html"),
+    '<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Thermite Docs</title></head><body><div id="root">docs</div></body></html>',
+    "utf8",
+  );
+}
+
+describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings validation & zero-FOUC HTML)", () => {
+  test("all 3 bundled theme plugins parse cleanly and pass validateAndSanitizeThemeCss", async () => {
+    const pluginsDir = resolvePluginsDir(undefined, {});
+    assert.ok(pluginsDir, "repo plugins directory must resolve");
+
+    const expected = [
+      { slug: "theme-dracula", label: "Dracula", tokenSnippet: "#282a36" },
+      { slug: "theme-slate", label: "Slate", tokenSnippet: "#4338ca" },
+      { slug: "theme-high-contrast", label: "High Contrast", tokenSnippet: "#ff9d2e" },
+    ] as const;
+
+    for (const item of expected) {
+      const manifest = await readLocalPluginManifest(pluginsDir, item.slug);
+      assert.ok(manifest, `manifest must exist for ${item.slug}`);
+      const ext = manifest.extensions["com.usethermite"];
+      assert.equal(ext.control, undefined, `${item.slug} must be CSS-only (no control entry)`);
+      assert.equal(ext.css, "./theme.css");
+      assert.equal(ext.theme?.label, item.label);
+      assert.ok(ext.theme?.swatches?.bg && ext.theme?.swatches?.accent);
+      assert.ok(ext.theme?.modes?.includes("light") && ext.theme?.modes?.includes("dark"));
+
+      const rawCss = await readFile(join(pluginsDir, item.slug, "theme.css"), "utf8");
+      const sanitized = validateAndSanitizeThemeCss(rawCss, item.slug);
+      assert.match(sanitized.hash, /^[0-9a-f]{12}$/);
+      assert.ok(sanitized.css.includes(":root.light"), `${item.slug} must style :root.light`);
+      assert.ok(sanitized.css.includes(":root.dark"), `${item.slug} must style :root.dark`);
+      assert.ok(
+        sanitized.css.includes("--surface-header:"),
+        `${item.slug} must define --surface-header`,
+      );
+      assert.ok(
+        sanitized.css.includes(item.tokenSnippet),
+        `${item.slug} must preserve expected palette token ${item.tokenSnippet}`,
+      );
+    }
+  });
+
+  test("CSS-only lifecycle: install, headers/etag/immutable, 0 PG schemas, settings validation, zero-FOUC injection, auto-reset on disable/uninstall, and reboot persistence", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "thermite-theme-ctrl-"));
+    const dataDir = join(tmpRoot, "data");
+    const portalDistDir = join(tmpRoot, "portal-dist");
+    await createMinimalPortalDist(portalDistDir);
+
+    const sql = await createTestPgSql();
+    const bus1 = createTestBus();
+    const auth = ownerAuth();
+
+    try {
+      const rt1 = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus: bus1,
+        port: 0,
+        noAuthLoopback: true,
+        portalDistDir,
+        connectRetries: 1,
+        retryDelayMs: 10,
+        enablePlugins: [],
+      });
+
+      try {
+        // 1. All 3 bundled themes appear in `available` with theme metadata and are OFF by default
+        const listed0 = await rt1.server.door.execute("plugins.list", {}, auth);
+        assert.deepEqual(listed0.plugins, []);
+        const availByName = new Map((listed0.available ?? []).map((p) => [p.name, p]));
+        assert.equal(availByName.get("theme-dracula")?.theme?.label, "Dracula");
+        assert.equal(availByName.get("theme-slate")?.theme?.label, "Slate");
+        assert.equal(availByName.get("theme-high-contrast")?.theme?.label, "High Contrast");
+
+        // No theme link injected before activation
+        const homeBefore = await (await fetch(`${rt1.url}/`)).text();
+        const docsBefore = await (await fetch(`${rt1.url}/docs`)).text();
+        assert.equal(homeBefore.includes("thermite-theme-css"), false);
+        assert.equal(docsBefore.includes("thermite-theme-css"), false);
+
+        // 2. Install theme-dracula live -> zero PG schema, route served with strict headers
+        const inst = await rt1.server.door.execute(
+          "plugins.install",
+          { source: "theme-dracula" },
+          auth,
+        );
+        assert.deepEqual(inst, { name: "theme-dracula", version: "1.0.0", installed: true });
+
+        const schemas = await sql<{ nspname: string }>`
+          SELECT nspname FROM pg_namespace WHERE nspname = 'plugin_theme_dracula'
+        `;
+        assert.equal(schemas.length, 0, "CSS-only plugin must not create a Postgres schema");
+
+        const listed1 = await rt1.server.door.execute("plugins.list", {}, auth);
+        const drac = listed1.plugins.find((p) => p.name === "theme-dracula");
+        assert.ok(drac);
+        assert.equal(drac.enabled, true);
+        assert.equal(drac.theme?.label, "Dracula");
+        assert.match(
+          drac.cssEntry ?? "",
+          /^\/v1\/plugins\/theme-dracula\/theme\.css\?v=[0-9a-f]{12}$/,
+        );
+        const cssEntry = drac.cssEntry as string;
+        const hash = cssEntry.split("?v=")[1] as string;
+
+        // Unversioned GET -> text/css, nosniff, etag, no-cache
+        const cssNoVer = await fetch(`${rt1.url}/v1/plugins/theme-dracula/theme.css`);
+        assert.equal(cssNoVer.status, 200);
+        assert.equal(cssNoVer.headers.get("content-type"), "text/css; charset=utf-8");
+        assert.equal(cssNoVer.headers.get("x-content-type-options"), "nosniff");
+        assert.equal(cssNoVer.headers.get("etag"), `"${hash}"`);
+        assert.equal(cssNoVer.headers.get("cache-control"), "no-cache");
+        const cssBody = await cssNoVer.text();
+        assert.ok(cssBody.includes("#282a36") && cssBody.includes("#bd93f9"));
+
+        // Versioned GET (?v=<hash>) -> immutable cache-control, 304 on matching If-None-Match
+        const cssVer = await fetch(`${rt1.url}${cssEntry}`);
+        assert.equal(cssVer.status, 200);
+        assert.equal(cssVer.headers.get("cache-control"), "public, max-age=31536000, immutable");
+        const css304 = await fetch(`${rt1.url}${cssEntry}`, {
+          headers: { "if-none-match": `"${hash}"` },
+        });
+        assert.equal(css304.status, 304);
+
+        // Internal agent callers stay blocked on plugin CSS route
+        const internalRes = await fetch(`${rt1.url}${cssEntry}`, {
+          headers: { "x-thermite-internal-role": "run_worker" },
+        });
+        assert.equal(internalRes.status, 403);
+
+        // 3. settings.update validation rejects invalid/missing/non-theme plugins
+        for (const badTheme of [
+          "theme-dracula",
+          null,
+          { plugin: "does-not-exist" },
+          { plugin: "../escape" },
+          { plugin: 42 },
+          { plugin: "git-sync" },
+        ]) {
+          await assert.rejects(
+            () => rt1.server.door.execute("settings.update", { patch: { theme: badTheme } }, auth),
+            (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+            `Expected VALIDATION_ERROR for theme=${JSON.stringify(badTheme)}`,
+          );
+        }
+
+        // Valid activation succeeds
+        const setOk = await rt1.server.door.execute(
+          "settings.update",
+          { patch: { theme: { plugin: "theme-dracula" } } },
+          auth,
+        );
+        assert.deepEqual(setOk.settings.theme, { plugin: "theme-dracula" });
+
+        // resolveActiveTheme helper returns active link
+        const active = await resolveActiveTheme(sql, rt1.pluginHost);
+        assert.deepEqual(active, { name: "theme-dracula", cssEntry });
+
+        // 4. Zero-FOUC <link id="thermite-theme-css"> injected in BOTH GET / and GET /docs before </head>
+        const expectedLink = `<link id="thermite-theme-css" rel="stylesheet" href="${cssEntry}" data-theme-plugin="theme-dracula" />`;
+        for (const path of ["/", "/index.html", "/docs", "/docs/"]) {
+          const html = await (await fetch(`${rt1.url}${path}`)).text();
+          const linkIdx = html.indexOf(expectedLink);
+          const headEndIdx = html.indexOf("</head>");
+          assert.ok(linkIdx >= 0, `Expected theme link in ${path}`);
+          assert.ok(linkIdx < headEndIdx, `Theme link must appear before </head> in ${path}`);
+        }
+
+        // 5. Disable active theme -> 404 on /theme.css, auto-reset theme setting to { plugin: null }, link gone
+        await rt1.server.door.execute(
+          "plugins.set_enabled",
+          { name: "theme-dracula", enabled: false },
+          auth,
+        );
+        assert.equal((await fetch(`${rt1.url}/v1/plugins/theme-dracula/theme.css`)).status, 404);
+        const afterDisableSettings = await rt1.server.door.execute(
+          "settings.get",
+          { section: "theme" },
+          auth,
+        );
+        assert.deepEqual(afterDisableSettings.settings.theme, { plugin: null });
+        assert.equal(
+          (await (await fetch(`${rt1.url}/`)).text()).includes("thermite-theme-css"),
+          false,
+        );
+        assert.equal(
+          (await (await fetch(`${rt1.url}/docs`)).text()).includes("thermite-theme-css"),
+          false,
+        );
+
+        // Disabled theme plugin still carries theme metadata in plugins.list, but no cssEntry, and cannot be selected
+        const listedDisabled = await rt1.server.door.execute("plugins.list", {}, auth);
+        const dracDisabled = listedDisabled.plugins.find((p) => p.name === "theme-dracula");
+        assert.equal(dracDisabled?.enabled, false);
+        assert.equal(dracDisabled?.cssEntry, undefined);
+        assert.equal(dracDisabled?.theme?.label, "Dracula");
+        await assert.rejects(
+          () =>
+            rt1.server.door.execute(
+              "settings.update",
+              { patch: { theme: { plugin: "theme-dracula" } } },
+              auth,
+            ),
+          (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+        );
+
+        // 6. Re-enable -> select again -> uninstall -> 404 + auto-reset to { plugin: null }
+        await rt1.server.door.execute(
+          "plugins.set_enabled",
+          { name: "theme-dracula", enabled: true },
+          auth,
+        );
+        assert.equal((await fetch(`${rt1.url}/v1/plugins/theme-dracula/theme.css`)).status, 200);
+        await rt1.server.door.execute(
+          "settings.update",
+          { patch: { theme: { plugin: "theme-dracula" } } },
+          auth,
+        );
+        await rt1.server.door.execute("plugins.uninstall", { pluginName: "theme-dracula" }, auth);
+        assert.equal((await fetch(`${rt1.url}/v1/plugins/theme-dracula/theme.css`)).status, 404);
+        const afterUninstallSettings = await rt1.server.door.execute(
+          "settings.get",
+          { section: "theme" },
+          auth,
+        );
+        assert.deepEqual(afterUninstallSettings.settings.theme, { plugin: null });
+        assert.equal(
+          (await (await fetch(`${rt1.url}/`)).text()).includes("thermite-theme-css"),
+          false,
+        );
+
+        // 7. Install & activate theme-slate, then reboot to verify startup boot loop loads CSS-only themes
+        await rt1.server.door.execute("plugins.install", { source: "theme-slate" }, auth);
+        await rt1.server.door.execute(
+          "settings.update",
+          { patch: { theme: { plugin: "theme-slate" } } },
+          auth,
+        );
+      } finally {
+        await rt1.close();
+      }
+
+      const bus2 = createTestBus();
+      const rt2 = await bootControlRuntime({
+        dataDir,
+        sql,
+        bus: bus2,
+        port: 0,
+        noAuthLoopback: true,
+        portalDistDir,
+        connectRetries: 1,
+        retryDelayMs: 10,
+        enablePlugins: [],
+      });
+      try {
+        assert.ok(rt2.pluginHost.getPlugin("theme-slate"), "CSS-only theme must auto-load on boot");
+        const slateRes = await fetch(`${rt2.url}/v1/plugins/theme-slate/theme.css`);
+        assert.equal(slateRes.status, 200);
+        const homeHtml = await (await fetch(`${rt2.url}/`)).text();
+        assert.ok(homeHtml.includes('id="thermite-theme-css"'));
+        assert.ok(homeHtml.includes('data-theme-plugin="theme-slate"'));
+      } finally {
+        await rt2.close();
+        await bus2.close();
+      }
+    } finally {
+      await bus1.close();
+      await sql.end();
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects unsafe CSS on install and auto-mounts /theme.css for hybrid (control + css) plugins", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "thermite-theme-custom-"));
+    const customPluginsDir = join(tmpRoot, "plugins");
+    const dataDir = join(tmpRoot, "data");
+    const portalDistDir = join(tmpRoot, "portal-dist");
+    await createMinimalPortalDist(portalDistDir);
+
+    // Unsafe CSS-only plugin
+    const evilDir = join(customPluginsDir, "theme-evil");
+    await mkdir(evilDir, { recursive: true });
+    await writeFile(
+      join(evilDir, "plugin.json"),
+      JSON.stringify({
+        name: "theme-evil",
+        version: "1.0.0",
+        description: "Malicious CSS exfiltration test plugin.",
+        license: "Apache-2.0",
+        extensions: {
+          "com.usethermite": {
+            minThermite: "1.0.0",
+            css: "./theme.css",
+            theme: { label: "Evil" },
+          },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(evilDir, "theme.css"),
+      ':root { --background: url("https://evil.example/leak"); }\n',
+      "utf8",
+    );
+
+    // Hybrid plugin with both control entry and ext.css
+    const hybridDir = join(customPluginsDir, "hybrid-theme");
+    await mkdir(join(hybridDir, "src"), { recursive: true });
+    await writeFile(
+      join(hybridDir, "plugin.json"),
+      JSON.stringify({
+        name: "hybrid-theme",
+        version: "1.0.0",
+        description: "Hybrid plugin exposing both a custom route and theme.css.",
+        license: "Apache-2.0",
+        extensions: {
+          "com.usethermite": {
+            minThermite: "1.0.0",
+            control: "./src/index.ts",
+            css: "./theme.css",
+            theme: {
+              label: "Hybrid",
+              modes: ["dark"],
+              swatches: { bg: "#101820", fg: "#f5f5f5", accent: "#00c896" },
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(hybridDir, "theme.css"),
+      ":root.dark { --background: #101820; --primary: #00c896; }\n",
+      "utf8",
+    );
+    await writeFile(
+      join(hybridDir, "src", "index.ts"),
+      `export default function createHybrid() {
+  return {
+    setup(t) {
+      t.route("GET", "/ping", () => ({ status: 200, body: { pong: true } }));
+    },
+  };
+}
+`,
+      "utf8",
+    );
+
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const auth = ownerAuth();
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      portalDistDir,
+      pluginsDir: customPluginsDir,
+      connectRetries: 1,
+      retryDelayMs: 10,
+      enablePlugins: [],
+    });
+
+    try {
+      // Unsafe CSS MUST fail install with VALIDATION_ERROR and leave no DB row or route
+      await assert.rejects(
+        () => rt.server.door.execute("plugins.install", { source: "theme-evil" }, auth),
+        (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+      );
+      const rows = await sql`SELECT name FROM thermite_plugins WHERE name = 'theme-evil'`;
+      assert.equal(rows.length, 0);
+      assert.equal((await fetch(`${rt.url}/v1/plugins/theme-evil/theme.css`)).status, 404);
+
+      // Hybrid plugin mounts BOTH its own /ping route AND auto-mounted /theme.css
+      const inst = await rt.server.door.execute(
+        "plugins.install",
+        { source: "hybrid-theme" },
+        auth,
+      );
+      assert.deepEqual(inst, { name: "hybrid-theme", version: "1.0.0", installed: true });
+
+      const pingRes = await fetch(`${rt.url}/v1/plugins/hybrid-theme/ping`);
+      assert.equal(pingRes.status, 200);
+      assert.deepEqual(await pingRes.json(), { pong: true });
+
+      const cssRes = await fetch(`${rt.url}/v1/plugins/hybrid-theme/theme.css`);
+      assert.equal(cssRes.status, 200);
+      assert.equal(cssRes.headers.get("content-type"), "text/css; charset=utf-8");
+      assert.ok((await cssRes.text()).includes("#00c896"));
+
+      await rt.server.door.execute(
+        "settings.update",
+        { patch: { theme: { plugin: "hybrid-theme" } } },
+        auth,
+      );
+      const html = await (await fetch(`${rt.url}/`)).text();
+      assert.ok(html.includes('data-theme-plugin="hybrid-theme"'));
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

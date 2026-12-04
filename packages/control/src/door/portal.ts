@@ -3,8 +3,10 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
+import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import * as P from "@thermite/core/policy";
 import { z } from "zod";
+import { getLoadedPluginCssEntry, PLUGIN_SLUG_STRICT_RE } from "../plugins/loader.ts";
 
 type S = string;
 type Obj = Record<S, unknown>;
@@ -855,7 +857,68 @@ const MISSING_APP_HTML = missingHtml(
   "packages/ui/dist/index.html",
 );
 
-function renderDistHtml(distDir: S, filename: S, fallback: S): PortalResponse {
+export type ActiveThemeLink = Readonly<{
+  name: S;
+  cssEntry: S;
+}>;
+
+export async function resolveActiveTheme(
+  sql: PluginSql,
+  pluginHost?: PluginHost,
+): Promise<ActiveThemeLink | null> {
+  if (!pluginHost) return null;
+  let rows: readonly { value: unknown }[];
+  try {
+    rows = await sql<{ value: unknown }>`
+      SELECT value FROM thermite_settings WHERE section = 'theme'
+    `;
+  } catch {
+    return null;
+  }
+  const row = rows[0];
+  if (!row) return null;
+  let parsed: unknown = row.value;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rawPlugin = (parsed as Record<S, unknown>).plugin;
+  if (typeof rawPlugin !== "string" || !PLUGIN_SLUG_STRICT_RE.test(rawPlugin)) return null;
+  let cssEntry: S | undefined;
+  try {
+    cssEntry = getLoadedPluginCssEntry(pluginHost, rawPlugin);
+  } catch {
+    return null;
+  }
+  if (!cssEntry) return null;
+  return { name: rawPlugin, cssEntry };
+}
+
+const escAttr = (v: S): S =>
+  v
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+
+function injectThemeLink(html: S, activeTheme?: ActiveThemeLink | null): S {
+  if (!activeTheme) return html;
+  const headCloseIdx = html.search(/<\/head>/i);
+  if (headCloseIdx === -1) return html;
+  const tag = `<link id="thermite-theme-css" rel="stylesheet" href="${escAttr(activeTheme.cssEntry)}" data-theme-plugin="${escAttr(activeTheme.name)}" />`;
+  return `${html.slice(0, headCloseIdx)}${tag}\n${html.slice(headCloseIdx)}`;
+}
+
+function renderDistHtml(
+  distDir: S,
+  filename: S,
+  fallback: S,
+  activeTheme?: ActiveThemeLink | null,
+): PortalResponse {
   const target = join(distDir, filename);
   if (!existsSync(target)) {
     return {
@@ -865,20 +928,27 @@ function renderDistHtml(distDir: S, filename: S, fallback: S): PortalResponse {
       body: fallback,
     };
   }
+  const raw = readFileSync(target, "utf8");
   return {
     status: 200,
     contentType: "text/html; charset=utf-8",
     cacheControl: "no-cache",
-    body: readFileSync(target, "utf8"),
+    body: injectThemeLink(raw, activeTheme),
   };
 }
 
-export function renderAppPage(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse {
-  return renderDistHtml(distDir, "index.html", MISSING_APP_HTML);
+export function renderAppPage(
+  distDir: S = DEFAULT_PORTAL_DIST_DIR,
+  activeTheme?: ActiveThemeLink | null,
+): PortalResponse {
+  return renderDistHtml(distDir, "index.html", MISSING_APP_HTML, activeTheme);
 }
 
-export function renderApiPortalPage(distDir: S = DEFAULT_PORTAL_DIST_DIR): PortalResponse {
-  return renderDistHtml(distDir, "docs.html", MISSING_PORTAL_HTML);
+export function renderApiPortalPage(
+  distDir: S = DEFAULT_PORTAL_DIST_DIR,
+  activeTheme?: ActiveThemeLink | null,
+): PortalResponse {
+  return renderDistHtml(distDir, "docs.html", MISSING_PORTAL_HTML, activeTheme);
 }
 
 export function renderApiPortalHtml(distDir: S = DEFAULT_PORTAL_DIST_DIR): S {

@@ -1,0 +1,23 @@
+{
+  "name": "theme-high-contrast",
+  "version": "1.0.0",
+  "description": "WCAG AAA high-contrast surfaces, crisp borders, and high-visibility semantic colors for Light and Dark modes.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "css": "./theme.css",
+      "theme": {
+        "label": "High Contrast",
+        "modes": ["light", "dark"],
+        "swatches": {
+          "bg": "#000000",
+          "card": "#0f0f0f",
+          "fg": "#ffffff",
+          "accent": "#ff9d2e"
+        },
+        "author": "Thermite"
+      }
+    }
+  }
+}

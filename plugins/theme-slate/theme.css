@@ -1,0 +1,197 @@
+/*
+ * Slate Theme for Thermite: cool blue-slate surfaces with crisp indigo accents.
+ */
+:root,
+:root.light {
+  color-scheme: light;
+  --splash-bg: #f8fafc;
+  --splash-fg: #0f172a;
+  --splash-muted: #475569;
+
+  --background: #f8fafc;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --card-foreground: #0f172a;
+  --popover: #ffffff;
+  --popover-foreground: #0f172a;
+  --primary: #4338ca;
+  --primary-foreground: #ffffff;
+  --secondary: #e2e8f0;
+  --secondary-foreground: #0f172a;
+  --muted: #e2e8f0;
+  --muted-foreground: #475569;
+  --accent: #e2e8f0;
+  --accent-foreground: #0f172a;
+  --destructive: #be123c;
+  --border: #cbd5e1;
+  --input: #94a3b8;
+  --ring: #4338ca;
+  --sidebar: #f1f5f9;
+  --surface-header: #e8eff7;
+  --sidebar-foreground: #0f172a;
+  --sidebar-primary: #4338ca;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e2e8f0;
+  --sidebar-accent-foreground: #0f172a;
+  --sidebar-border: #cbd5e1;
+  --sidebar-ring: #4338ca;
+
+  --soft: #334155;
+  --brand-accent: #4338ca;
+  --brand-accent-tint: #eef2ff;
+  --brand-mark: #4f46e5;
+
+  --good: #047857;
+  --good-tint: #e6f7f0;
+  --working: #1d4ed8;
+  --working-tint: #e8f0fe;
+  --needs: #b45309;
+  --needs-tint: #fef3c7;
+  --needs-card: #fffbeb;
+  --needs-edge: #e5bd67;
+  --wrong: #be123c;
+  --wrong-tint: #ffe4e6;
+  --wrong-edge: #f0a3af;
+  --idle: #475569;
+  --idle-tint: #f1f5f9;
+  --idle-dot: #475569;
+  --idle-mark: #64748b;
+  --idle-bar: #94a3b8;
+  --grid: #dce4ee;
+  --diff-add-bg: #e6f7f0;
+  --diff-add-ink: #047857;
+  --diff-del-bg: #ffe4e6;
+  --diff-del-ink: #be123c;
+  --toast: #0f172a;
+  --toast-foreground: #f8fafc;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --splash-bg: #0b1120;
+    --splash-fg: #f1f5f9;
+    --splash-muted: #94a3b8;
+
+    --background: #0b1120;
+    --foreground: #f1f5f9;
+    --card: #162033;
+    --card-foreground: #f1f5f9;
+    --popover: #162033;
+    --popover-foreground: #f1f5f9;
+    --primary: #818cf8;
+    --primary-foreground: #0b1120;
+    --secondary: #25334d;
+    --secondary-foreground: #f1f5f9;
+    --muted: #25334d;
+    --muted-foreground: #94a3b8;
+    --accent: #25334d;
+    --accent-foreground: #f1f5f9;
+    --destructive: #fb7185;
+    --border: #2c3c57;
+    --input: #3b4f70;
+    --ring: #818cf8;
+    --sidebar: #0f172a;
+    --surface-header: #1e2b42;
+    --sidebar-foreground: #f1f5f9;
+    --sidebar-primary: #818cf8;
+    --sidebar-primary-foreground: #0b1120;
+    --sidebar-accent: #25334d;
+    --sidebar-accent-foreground: #f1f5f9;
+    --sidebar-border: #2c3c57;
+    --sidebar-ring: #818cf8;
+
+    --soft: #cbd5e1;
+    --brand-accent: #818cf8;
+    --brand-accent-tint: #212554;
+    --brand-mark: #6366f1;
+
+    --good: #34d399;
+    --good-tint: #10332b;
+    --working: #60a5fa;
+    --working-tint: #162b4d;
+    --needs: #fbbf24;
+    --needs-tint: #362712;
+    --needs-card: #2e2210;
+    --needs-edge: #715522;
+    --wrong: #fb7185;
+    --wrong-tint: #3d1a26;
+    --wrong-edge: #7c2d42;
+    --idle: #94a3b8;
+    --idle-tint: #1c283d;
+    --idle-dot: #94a3b8;
+    --idle-mark: #64748b;
+    --idle-bar: #475569;
+    --grid: #24324a;
+    --diff-add-bg: #10332b;
+    --diff-add-ink: #34d399;
+    --diff-del-bg: #3d1a26;
+    --diff-del-ink: #fb7185;
+    --toast: #f1f5f9;
+    --toast-foreground: #0b1120;
+  }
+}
+
+:root.dark {
+  color-scheme: dark;
+  --splash-bg: #0b1120;
+  --splash-fg: #f1f5f9;
+  --splash-muted: #94a3b8;
+
+  --background: #0b1120;
+  --foreground: #f1f5f9;
+  --card: #162033;
+  --card-foreground: #f1f5f9;
+  --popover: #162033;
+  --popover-foreground: #f1f5f9;
+  --primary: #818cf8;
+  --primary-foreground: #0b1120;
+  --secondary: #25334d;
+  --secondary-foreground: #f1f5f9;
+  --muted: #25334d;
+  --muted-foreground: #94a3b8;
+  --accent: #25334d;
+  --accent-foreground: #f1f5f9;
+  --destructive: #fb7185;
+  --border: #2c3c57;
+  --input: #3b4f70;
+  --ring: #818cf8;
+  --sidebar: #0f172a;
+  --surface-header: #1e2b42;
+  --sidebar-foreground: #f1f5f9;
+  --sidebar-primary: #818cf8;
+  --sidebar-primary-foreground: #0b1120;
+  --sidebar-accent: #25334d;
+  --sidebar-accent-foreground: #f1f5f9;
+  --sidebar-border: #2c3c57;
+  --sidebar-ring: #818cf8;
+
+  --soft: #cbd5e1;
+  --brand-accent: #818cf8;
+  --brand-accent-tint: #212554;
+  --brand-mark: #6366f1;
+
+  --good: #34d399;
+  --good-tint: #10332b;
+  --working: #60a5fa;
+  --working-tint: #162b4d;
+  --needs: #fbbf24;
+  --needs-tint: #362712;
+  --needs-card: #2e2210;
+  --needs-edge: #715522;
+  --wrong: #fb7185;
+  --wrong-tint: #3d1a26;
+  --wrong-edge: #7c2d42;
+  --idle: #94a3b8;
+  --idle-tint: #1c283d;
+  --idle-dot: #94a3b8;
+  --idle-mark: #64748b;
+  --idle-bar: #475569;
+  --grid: #24324a;
+  --diff-add-bg: #10332b;
+  --diff-add-ink: #34d399;
+  --diff-del-bg: #3d1a26;
+  --diff-del-ink: #fb7185;
+  --toast: #f1f5f9;
+  --toast-foreground: #0b1120;
+}

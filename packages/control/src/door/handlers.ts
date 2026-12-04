@@ -10,7 +10,7 @@ import {
 import { runLiveSubject } from "@thermite/core/bus";
 import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
-import type { PluginHost, PluginSql } from "@thermite/core/plugin";
+import type { PluginHost, PluginSql, ThemeMeta } from "@thermite/core/plugin";
 import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
 import * as A from "../auth/index.ts";
 import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
@@ -24,6 +24,7 @@ import {
 import { createKnowledgeStore, type KbCollection, type KnowledgeStore } from "../kb/index.ts";
 import {
   derivePluginSlugFromSource,
+  getLoadedPluginCssEntry,
   PLUGIN_SLUG_STRICT_RE,
   readLocalPluginManifest,
   resolvePluginsDir,
@@ -82,6 +83,8 @@ type PR = {
   description: S;
   enabled: boolean;
   uiEntry?: S;
+  cssEntry?: S;
+  theme?: ThemeMeta;
   seededByDefault?: boolean;
 };
 const toKbCol = ({
@@ -946,6 +949,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ? val.slugs.filter((x): x is S => typeof x === "string")
       : [];
     return new Set(slugs);
+  };
+  const resetActiveThemeIfMatches = async (pluginName: S): Promise<void> => {
+    const [themeRow] = await q`SELECT value FROM thermite_settings WHERE section='theme'`;
+    if (!themeRow) return;
+    const val = jp<Record<S, unknown> | null>(themeRow.value);
+    if (val && typeof val === "object" && !Array.isArray(val) && val.plugin === pluginName) {
+      await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES ('theme',${JSON.stringify({ plugin: null })}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
+    }
   };
   const handlers: CoreActionHandlers = {
     "campaigns.validate": ({ yaml }) => {
@@ -1826,6 +1837,38 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     },
     "settings.get": (i) => getSet(i.section),
     "settings.update": async ({ patch }) => {
+      if (Object.hasOwn(patch, "theme")) {
+        const rawTheme = patch.theme;
+        check(
+          rawTheme !== null && typeof rawTheme === "object" && !Array.isArray(rawTheme),
+          "VALIDATION_ERROR",
+          'Setting "theme" must be an object.',
+        );
+        const themeObj = rawTheme as Record<S, unknown>;
+        if (Object.hasOwn(themeObj, "plugin") && themeObj.plugin !== undefined) {
+          const plug = themeObj.plugin;
+          if (plug !== null) {
+            check(
+              typeof plug === "string" && PLUGIN_SLUG_STRICT_RE.test(plug),
+              "VALIDATION_ERROR",
+              'Setting "theme.plugin" must be null or an enabled theme plugin slug.',
+            );
+            const slug = plug as S;
+            const cssEntry = getLoadedPluginCssEntry(pluginHost, slug);
+            check(
+              cssEntry,
+              "VALIDATION_ERROR",
+              `Theme plugin "${slug}" is not enabled or does not provide a theme stylesheet.`,
+            );
+            const [row] = await q<{ enabled: boolean }>`
+              SELECT enabled FROM thermite_plugins WHERE name = ${slug}
+            `;
+            if (row && !row.enabled) {
+              fail("VALIDATION_ERROR", `Theme plugin "${slug}" is disabled.`);
+            }
+          }
+        }
+      }
       for (const [k, v] of Object.entries(patch))
         await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES (${k},${JSON.stringify(v)}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
       return getSet();
@@ -1898,12 +1941,24 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const u = pluginHost?.getPlugin(name)?.extensions["com.usethermite"].uiEntry;
         return u?.startsWith(`/v1/plugins/${name}/`) ? u : undefined;
       };
+      const cssOf = (name: S): S | undefined => getLoadedPluginCssEntry(pluginHost, name);
+      const themeOf = async (name: S): Promise<ThemeMeta | undefined> => {
+        const live = pluginHost?.getPlugin(name)?.extensions["com.usethermite"].theme;
+        if (live) return live;
+        if (!resolvedPluginsDir) return undefined;
+        const disk = await readLocalPluginManifest(resolvedPluginsDir, name).catch(() => null);
+        return disk?.extensions["com.usethermite"].theme;
+      };
       const byName = new Map<S, PR>();
       for (const r of rows) {
         const uiEntry = r.enabled ? uiOf(r.name) : undefined;
+        const cssEntry = r.enabled ? cssOf(r.name) : undefined;
+        const theme = await themeOf(r.name);
         byName.set(r.name, {
           ...r,
           ...(uiEntry ? { uiEntry } : {}),
+          ...(cssEntry ? { cssEntry } : {}),
+          ...(theme ? { theme } : {}),
           ...(seeded.has(r.name) ? { seededByDefault: true } : {}),
         });
       }
@@ -1912,13 +1967,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           if (byName.has(ep.pluginName)) continue;
           const m = pluginHost.getPlugin(ep.pluginName);
           const uiEntry = m ? uiOf(m.name) : undefined;
-          if (!m || !uiEntry) continue;
+          const cssEntry = m ? cssOf(m.name) : undefined;
+          if (!m || (!uiEntry && !cssEntry)) continue;
+          const theme = m.extensions["com.usethermite"].theme;
           byName.set(m.name, {
             name: m.name,
             version: m.version,
             description: m.description,
             enabled: true,
-            uiEntry,
+            ...(uiEntry ? { uiEntry } : {}),
+            ...(cssEntry ? { cssEntry } : {}),
+            ...(theme ? { theme } : {}),
             ...(seeded.has(m.name) ? { seededByDefault: true } : {}),
           });
         }
@@ -1929,6 +1988,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         description: S;
         source: S;
         installed: boolean;
+        theme?: ThemeMeta;
         seededByDefault?: boolean;
       }> = [];
       if (resolvedPluginsDir) {
@@ -1940,12 +2000,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             () => null,
           );
           if (!manifest) continue;
+          const theme = manifest.extensions["com.usethermite"].theme;
           available.push({
             name: manifest.name,
             version: manifest.version,
             description: manifest.description,
             source: manifest.name,
             installed: false,
+            ...(theme ? { theme } : {}),
             ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
           });
         }
@@ -1990,13 +2052,21 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "plugins.set_enabled": async ({ name, enabled }) => {
       const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${name}`;
       check(row, "NOT_FOUND", `Plugin "${name}" not found.`);
-      await q`UPDATE thermite_plugins SET enabled=${enabled} WHERE name=${name}`;
+      if (enabled) {
+        if (deps.onPluginSetEnabled) {
+          await deps.onPluginSetEnabled(name, true);
+        }
+        await q`UPDATE thermite_plugins SET enabled=TRUE WHERE name=${name}`;
+        return { name, enabled: true };
+      }
+      await q`UPDATE thermite_plugins SET enabled=FALSE WHERE name=${name}`;
       if (deps.onPluginSetEnabled) {
-        await deps.onPluginSetEnabled(name, enabled);
-      } else if (!enabled && pluginHost?.getPlugin(name)) {
+        await deps.onPluginSetEnabled(name, false);
+      } else if (pluginHost?.getPlugin(name)) {
         await pluginHost.unload(name);
       }
-      return { name, enabled };
+      await resetActiveThemeIfMatches(name);
+      return { name, enabled: false };
     },
     "plugins.uninstall": async ({ pluginName }) => {
       const [row] = await q`SELECT name FROM thermite_plugins WHERE name=${pluginName}`;
@@ -2007,6 +2077,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         await pluginHost.unload(pluginName);
       }
       await q`DELETE FROM thermite_plugins WHERE name=${pluginName}`;
+      await resetActiveThemeIfMatches(pluginName);
       return { name: pluginName, uninstalled: true };
     },
     "terminal.input": async ({ runId, laneId, data }, { actor }) => {

@@ -1,0 +1,23 @@
+{
+  "name": "theme-dracula",
+  "version": "1.0.0",
+  "description": "Dracula dark and Alucard light theme built on the official Dracula color palette.",
+  "license": "MIT",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "css": "./theme.css",
+      "theme": {
+        "label": "Dracula",
+        "modes": ["dark", "light"],
+        "swatches": {
+          "bg": "#282a36",
+          "card": "#2f3241",
+          "fg": "#f8f8f2",
+          "accent": "#bd93f9"
+        },
+        "author": "Thermite (Dracula palette)"
+      }
+    }
+  }
+}

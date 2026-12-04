@@ -449,12 +449,16 @@ export function createRestHandler(opts: RestHandlerOptions) {
       return true;
     };
     try {
-      if (key === "GET /" || key === "GET /index.html")
-        return sendPortal(Ptl.renderAppPage(opts.portalDistDir));
+      if (key === "GET /" || key === "GET /index.html") {
+        const activeTheme = await Ptl.resolveActiveTheme(sql, pluginHost);
+        return sendPortal(Ptl.renderAppPage(opts.portalDistDir, activeTheme));
+      }
       if (method === "GET" && isSpaRoute(p))
         return send(302, null, { location: `/#${p}${url.search}` });
-      if (key === "GET /docs" || key === "GET /docs/")
-        return sendPortal(Ptl.renderApiPortalPage(opts.portalDistDir));
+      if (key === "GET /docs" || key === "GET /docs/") {
+        const activeTheme = await Ptl.resolveActiveTheme(sql, pluginHost);
+        return sendPortal(Ptl.renderApiPortalPage(opts.portalDistDir, activeTheme));
+      }
       if (key === "GET /docs/favicon.svg" || key === "GET /favicon.svg") {
         const fav = Ptl.readPortalFavicon(opts.portalDistDir);
         if (fav) return sendPortal(fav);

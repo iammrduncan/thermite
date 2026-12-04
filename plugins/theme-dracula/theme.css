@@ -1,0 +1,198 @@
+/*
+ * Dracula Theme for Thermite (MIT palette: https://draculatheme.com)
+ * Dark mode uses the official Dracula palette; Light mode uses Dracula Alucard.
+ */
+:root,
+:root.light {
+  color-scheme: light;
+  --splash-bg: #fffbeb;
+  --splash-fg: #1f1f1f;
+  --splash-muted: #595575;
+
+  --background: #fffbeb;
+  --foreground: #1f1f1f;
+  --card: #ffffff;
+  --card-foreground: #1f1f1f;
+  --popover: #ffffff;
+  --popover-foreground: #1f1f1f;
+  --primary: #644ac9;
+  --primary-foreground: #ffffff;
+  --secondary: #e6e1ce;
+  --secondary-foreground: #1f1f1f;
+  --muted: #e6e1ce;
+  --muted-foreground: #595575;
+  --accent: #e6e1ce;
+  --accent-foreground: #1f1f1f;
+  --destructive: #cb3a2a;
+  --border: #cfc9b4;
+  --input: #bab39c;
+  --ring: #644ac9;
+  --sidebar: #f4f1e3;
+  --surface-header: #ece8d7;
+  --sidebar-foreground: #1f1f1f;
+  --sidebar-primary: #644ac9;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e6e1ce;
+  --sidebar-accent-foreground: #1f1f1f;
+  --sidebar-border: #cfc9b4;
+  --sidebar-ring: #644ac9;
+
+  --soft: #3b3850;
+  --brand-accent: #a3144d;
+  --brand-accent-tint: #fce7f0;
+  --brand-mark: #644ac9;
+
+  --good: #14710a;
+  --good-tint: #e6f6e4;
+  --working: #036a96;
+  --working-tint: #e3f3fa;
+  --needs: #a34d14;
+  --needs-tint: #fceddc;
+  --needs-card: #fff6eb;
+  --needs-edge: #e2b684;
+  --wrong: #cb3a2a;
+  --wrong-tint: #fdeae8;
+  --wrong-edge: #e9a8a0;
+  --idle: #595575;
+  --idle-tint: #ede9da;
+  --idle-dot: #595575;
+  --idle-mark: #6e6a8a;
+  --idle-bar: #9a95b3;
+  --grid: #dcd7c4;
+  --diff-add-bg: #e6f6e4;
+  --diff-add-ink: #14710a;
+  --diff-del-bg: #fdeae8;
+  --diff-del-ink: #cb3a2a;
+  --toast: #1f1f1f;
+  --toast-foreground: #fffbeb;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --splash-bg: #282a36;
+    --splash-fg: #f8f8f2;
+    --splash-muted: #9aa7d8;
+
+    --background: #282a36;
+    --foreground: #f8f8f2;
+    --card: #2f3241;
+    --card-foreground: #f8f8f2;
+    --popover: #2f3241;
+    --popover-foreground: #f8f8f2;
+    --primary: #bd93f9;
+    --primary-foreground: #282a36;
+    --secondary: #44475a;
+    --secondary-foreground: #f8f8f2;
+    --muted: #44475a;
+    --muted-foreground: #9aa7d8;
+    --accent: #44475a;
+    --accent-foreground: #f8f8f2;
+    --destructive: #ff5555;
+    --border: #44475a;
+    --input: #52566e;
+    --ring: #bd93f9;
+    --sidebar: #21222c;
+    --surface-header: #373a4c;
+    --sidebar-foreground: #f8f8f2;
+    --sidebar-primary: #bd93f9;
+    --sidebar-primary-foreground: #282a36;
+    --sidebar-accent: #44475a;
+    --sidebar-accent-foreground: #f8f8f2;
+    --sidebar-border: #44475a;
+    --sidebar-ring: #bd93f9;
+
+    --soft: #d6d8e8;
+    --brand-accent: #ff79c6;
+    --brand-accent-tint: #3d243b;
+    --brand-mark: #bd93f9;
+
+    --good: #50fa7b;
+    --good-tint: #1e3a2b;
+    --working: #8be9fd;
+    --working-tint: #1d3544;
+    --needs: #ffb86c;
+    --needs-tint: #3d3022;
+    --needs-card: #362a1f;
+    --needs-edge: #7c5c33;
+    --wrong: #ff5555;
+    --wrong-tint: #402229;
+    --wrong-edge: #7d3842;
+    --idle: #9aa7d8;
+    --idle-tint: #343746;
+    --idle-dot: #9aa7d8;
+    --idle-mark: #7d88b8;
+    --idle-bar: #6272a4;
+    --grid: #3c3f52;
+    --diff-add-bg: #1e3a2b;
+    --diff-add-ink: #50fa7b;
+    --diff-del-bg: #402229;
+    --diff-del-ink: #ff5555;
+    --toast: #f8f8f2;
+    --toast-foreground: #282a36;
+  }
+}
+
+:root.dark {
+  color-scheme: dark;
+  --splash-bg: #282a36;
+  --splash-fg: #f8f8f2;
+  --splash-muted: #9aa7d8;
+
+  --background: #282a36;
+  --foreground: #f8f8f2;
+  --card: #2f3241;
+  --card-foreground: #f8f8f2;
+  --popover: #2f3241;
+  --popover-foreground: #f8f8f2;
+  --primary: #bd93f9;
+  --primary-foreground: #282a36;
+  --secondary: #44475a;
+  --secondary-foreground: #f8f8f2;
+  --muted: #44475a;
+  --muted-foreground: #9aa7d8;
+  --accent: #44475a;
+  --accent-foreground: #f8f8f2;
+  --destructive: #ff5555;
+  --border: #44475a;
+  --input: #52566e;
+  --ring: #bd93f9;
+  --sidebar: #21222c;
+  --surface-header: #373a4c;
+  --sidebar-foreground: #f8f8f2;
+  --sidebar-primary: #bd93f9;
+  --sidebar-primary-foreground: #282a36;
+  --sidebar-accent: #44475a;
+  --sidebar-accent-foreground: #f8f8f2;
+  --sidebar-border: #44475a;
+  --sidebar-ring: #bd93f9;
+
+  --soft: #d6d8e8;
+  --brand-accent: #ff79c6;
+  --brand-accent-tint: #3d243b;
+  --brand-mark: #bd93f9;
+
+  --good: #50fa7b;
+  --good-tint: #1e3a2b;
+  --working: #8be9fd;
+  --working-tint: #1d3544;
+  --needs: #ffb86c;
+  --needs-tint: #3d3022;
+  --needs-card: #362a1f;
+  --needs-edge: #7c5c33;
+  --wrong: #ff5555;
+  --wrong-tint: #402229;
+  --wrong-edge: #7d3842;
+  --idle: #9aa7d8;
+  --idle-tint: #343746;
+  --idle-dot: #9aa7d8;
+  --idle-mark: #7d88b8;
+  --idle-bar: #6272a4;
+  --grid: #3c3f52;
+  --diff-add-bg: #1e3a2b;
+  --diff-add-ink: #50fa7b;
+  --diff-del-bg: #402229;
+  --diff-del-ink: #ff5555;
+  --toast: #f8f8f2;
+  --toast-foreground: #282a36;
+}

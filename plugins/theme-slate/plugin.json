@@ -1,0 +1,23 @@
+{
+  "name": "theme-slate",
+  "version": "1.0.0",
+  "description": "Cool blue-slate surfaces with crisp indigo accents for Light and Dark modes.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "css": "./theme.css",
+      "theme": {
+        "label": "Slate",
+        "modes": ["light", "dark"],
+        "swatches": {
+          "bg": "#0f172a",
+          "card": "#162033",
+          "fg": "#f1f5f9",
+          "accent": "#6366f1"
+        },
+        "author": "Thermite"
+      }
+    }
+  }
+}
