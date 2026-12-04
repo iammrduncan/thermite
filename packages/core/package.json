@@ -17,7 +17,8 @@
     "./api": "./src/api/index.ts",
     "./client": "./src/client.ts",
     "./plugin": "./src/plugin/index.ts",
-    "./kb": "./src/kb/index.ts"
+    "./kb": "./src/kb/index.ts",
+    "./git": "./src/git/index.ts"
   },
   "dependencies": {
     "zod": "4.6.7"

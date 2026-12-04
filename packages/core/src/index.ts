@@ -9,6 +9,7 @@ export * from "./api/index.ts";
 export * from "./bus/index.ts";
 export * from "./client.ts";
 export * from "./errors.ts";
+export * from "./git/index.ts";
 export * from "./kb/index.ts";
 export * from "./machine/index.ts";
 export * from "./plugin/index.ts";

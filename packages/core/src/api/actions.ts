@@ -123,6 +123,21 @@ const pm2 = { supportsReasoning: ob, supportedEfforts: arr(ReasoningEffortSchema
 export const ProviderModelOptionSchema = o({ ...pm1, ...pm2 });
 const mc1 = { ok: b, source: e(["yaml", "workspace_default", "none"]), ...pvMeta };
 const ModelCheck = o({ ...mc1, modelId: opt, effort: efO, summary: s });
+export const GitCredentialKindSchema = e(["https_pat", "ssh_key"]);
+export const GitCheckSchema = o({
+  ok: b,
+  repoUrl: opt,
+  scheme: e(["https", "ssh", "local"]).optional(),
+  matchedCredential: o({
+    id: s,
+    name: s,
+    kind: GitCredentialKindSchema,
+    host: s,
+    pathPrefix: s.nullable().optional(),
+  }).optional(),
+  summary: s,
+  warnings: oss,
+});
 const MachineResAlloc = o({
   machineId: id,
   cpuCores: z.number().positive().max(1024).optional(),
@@ -365,10 +380,21 @@ const PluginCatalogItem = o({
 });
 const vI = o({ yaml: id, repoUrl: opt });
 const vO = o({ valid: b, errors: ss, warnings: ss });
-const dI = o({ yaml: id, machineIds: oss });
+const dI = o({ yaml: id, machineIds: oss, repoUrl: opt, gitCredentialId: opt });
 const d1 = { valid: b, mode: Mode, planSummary: s, matchedMachines: ss, warnings: ss };
-const dO = o({ ...d1, errors: oss, modelCheck: ModelCheck.optional() });
-const cI = o({ name: id, yaml: id, repoUrl: opt, readableCollectionIds: arr(id).optional() });
+const dO = o({
+  ...d1,
+  errors: oss,
+  modelCheck: ModelCheck.optional(),
+  gitCheck: GitCheckSchema.optional(),
+});
+const cI = o({
+  name: id,
+  yaml: id,
+  repoUrl: opt,
+  gitCredentialId: opt,
+  readableCollectionIds: arr(id).optional(),
+});
 const cO = o({ campaignId: s, name: s, mode: Mode, createdAt: s, collectionId: opt });
 const rlI = o({ campaignId: opt, status: RunSt.optional(), limit: lim });
 const rO = Run.extend({

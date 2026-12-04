@@ -2,8 +2,27 @@ import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
 import type { InputOf, OutputOf, ThemeMeta } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
+import type {
+  GitCheckMatchedCredential,
+  GitCheckResult,
+  GitCredentialKind,
+  GitCredentialSummary,
+  GitForge,
+  GitTransport,
+  MatchGitCredentialResult,
+  ParsedGitRemote,
+  ValidateGitRemoteResult,
+} from "@thermite/core/git";
 import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
 
+export {
+  hostsMatchWithAliases,
+  matchGitCredential,
+  normalizeGitHost,
+  normalizePathPrefix,
+  parseGitRemoteUrl,
+  validateSafeRepoUrl,
+} from "@thermite/core/git";
 export type {
   AdvisorModelsConfig,
   AdvisorModelsConfigPatch,
@@ -44,7 +63,20 @@ export {
   resolveTeacherModelSpecs,
   validateComputePoolMatch,
 } from "@thermite/core/machine";
-export type { DeviceInfo, ResourceAllocation, ThemeMeta };
+export type {
+  DeviceInfo,
+  GitCheckMatchedCredential,
+  GitCheckResult,
+  GitCredentialKind,
+  GitCredentialSummary,
+  GitForge,
+  GitTransport,
+  MatchGitCredentialResult,
+  ParsedGitRemote,
+  ResourceAllocation,
+  ThemeMeta,
+  ValidateGitRemoteResult,
+};
 
 type S = string;
 type B = boolean;
@@ -134,6 +166,53 @@ export type OnboardingState = {
   skippedCampaign?: B;
 };
 export type GitSettings = { mode?: "push" | "pr" | "tag" | "none"; remote?: S };
+export type CreateGitCredentialInput = Readonly<{
+  name: S;
+  kind: GitCredentialKind;
+  forge?: GitForge | null;
+  host: S;
+  pathPrefix?: S | null;
+  username?: S | null;
+  token?: S;
+  privateKey?: S;
+  passphrase?: S;
+  generateSshKey?: B;
+  knownHosts?: S | null;
+  apiBase?: S | null;
+  isDefault?: B;
+}>;
+export type UpdateGitCredentialInput = Readonly<{
+  name?: S;
+  forge?: GitForge | null;
+  host?: S;
+  pathPrefix?: S | null;
+  username?: S | null;
+  token?: S;
+  privateKey?: S;
+  passphrase?: S | null;
+  knownHosts?: S | null;
+  apiBase?: S | null;
+  isDefault?: B;
+}>;
+export type TestGitCredentialInput = Readonly<{
+  repoUrl: S;
+  credentialId?: S;
+  kind?: GitCredentialKind;
+  forge?: GitForge | null;
+  username?: S | null;
+  token?: S;
+  privateKey?: S;
+  passphrase?: S;
+  knownHosts?: S | null;
+}>;
+export type TestGitCredentialResult = Readonly<{
+  ok: B;
+  latencyMs: number;
+  defaultBranch?: S;
+  headCommit?: S;
+  refCount?: number;
+  error?: S;
+}>;
 export type LocalHostInfo = Readonly<{
   hostname: S;
   platform: S;
@@ -166,6 +245,7 @@ export type CampaignListItem = Readonly<{
   name: S;
   mode: S;
   repoUrl: S | null;
+  gitCredentialId?: S | null;
   yaml: S;
   createdAt: S;
 }>;
@@ -309,6 +389,21 @@ export const removeProvider = (id: S) =>
   reqJson<{ providerId: S; removed: true }>(`/v1/providers/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
+export const listGitCredentials = () =>
+  reqJson<{ credentials: GitCredentialSummary[] }>("/v1/git/credentials");
+export const createGitCredential = (input: CreateGitCredentialInput) =>
+  post<{ credential: GitCredentialSummary }>("/v1/git/credentials", input);
+export const updateGitCredential = (id: S, patch: UpdateGitCredentialInput) =>
+  reqJson<{ credential: GitCredentialSummary }>(`/v1/git/credentials/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+export const deleteGitCredential = (id: S) =>
+  reqJson<{ deleted: true; id: S }>(`/v1/git/credentials/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+export const testGitCredential = (input: TestGitCredentialInput) =>
+  post<TestGitCredentialResult>("/v1/git/credentials/test", input);
 export const getMatmulSample = () => reqJson<{ name: S; yaml: S }>("/v1/samples/matmul-cpu");
 export const getLocalHost = () => reqJson<LocalHostStatus>("/v1/machines/local-host");
 export const configureLocalHost = (body: ConfigureLocalHostBody = {}) =>
