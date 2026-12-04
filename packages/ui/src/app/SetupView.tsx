@@ -1292,10 +1292,10 @@ function AppearanceTab({
                             <p className="text-xs leading-relaxed text-soft">{a.description}</p>
                           )}
                         </div>
-                        <div className="flex items-center justify-between gap-2 pt-1">
-                          <div className="flex items-center gap-2">
+                        <div className="flex items-end justify-between gap-2 pt-1">
+                          <div className="flex flex-col gap-1">
                             <ThemeSwatches swatches={swatches} />
-                            <span className="text-[11px] text-quiet">
+                            <span className="whitespace-nowrap text-[11px] text-quiet">
                               {formatThemeModes(a.theme?.modes)}
                             </span>
                           </div>
@@ -1303,6 +1303,7 @@ function AppearanceTab({
                             type="button"
                             size="xs"
                             variant="outline"
+                            className="shrink-0"
                             disabled={busy}
                             onClick={() => installAndApplyTheme(a)}
                           >
