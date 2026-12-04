@@ -1,7 +1,8 @@
 /*
  * Manual light/dark theme toggle support layered strictly onto Magnesium's Thermite preset tokens,
- * wrapped in :where(...) (specificity 0,0,0) so plugin theme stylesheets loaded after main CSS
- * always override tokens cleanly without !important.
+ * using :root:where(.light) / :root:where(.dark) (specificity 0,1,0) so it overrides base/preset
+ * :root rules by source order while plugin theme stylesheets loaded after main CSS still override
+ * tokens cleanly with :root (0,1,0) or :root.light / :root.dark (0,2,0) without !important.
  */
 :where(:root) {
   --radius: 0.375rem;
@@ -14,7 +15,7 @@
   --r-4xl: 4px;
 }
 
-:where(:root.light) {
+:root:where(.light) {
   color-scheme: light;
   --splash-bg: #ffffff;
   --splash-fg: #0a0a0a;
@@ -94,7 +95,7 @@
   --elev-page: 0 16px 48px rgb(0 0 0 / 0.06);
 }
 
-:where(:root.dark) {
+:root:where(.dark) {
   color-scheme: dark;
   --splash-bg: #0a0a0a;
   --splash-fg: #fafafa;

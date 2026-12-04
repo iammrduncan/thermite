@@ -5,7 +5,7 @@
 // 2. Every var(--*) mapped in base.css @theme inline has both light and dark definitions in
 //    base.css, and each preset defines matching light + dark pairs for its overridden custom vars.
 // 3. Every light/dark token in thermite.css exists with the same value in
-//    :where(:root.light) and :where(:root.dark) of packages/ui/src/portal/theme.css.
+//    :root:where(.light) and :root:where(.dark) of packages/ui/src/portal/theme.css.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
@@ -156,7 +156,7 @@ for (const preset of ["thermite.css", "fxbot.css"]) {
 }
 
 // 4. Portal theme parity: every token in thermite.css (light & dark) exists with matching value
-//    in :where(:root.light) and :where(:root.dark) of packages/ui/src/portal/theme.css.
+//    in :root:where(.light) and :root:where(.dark) of packages/ui/src/portal/theme.css.
 const thermitePath = join(DS_SRC, "theme/presets/thermite.css");
 const portalThemePath = resolve("packages/ui/src/portal/theme.css");
 if (existsSync(thermitePath)) {
@@ -165,13 +165,13 @@ if (existsSync(thermitePath)) {
   } else {
     const thermite = splitLightDarkRoots(readFileSync(thermitePath, "utf8"));
     const portalCss = readFileSync(portalThemePath, "utf8");
-    const portalLightBlocks = extractBlocks(portalCss, /:where\(\s*:root\.light\s*\)\s*\{/g);
-    const portalDarkBlocks = extractBlocks(portalCss, /:where\(\s*:root\.dark\s*\)\s*\{/g);
+    const portalLightBlocks = extractBlocks(portalCss, /:root:where\(\s*\.light\s*\)\s*\{/g);
+    const portalDarkBlocks = extractBlocks(portalCss, /:root:where\(\s*\.dark\s*\)\s*\{/g);
     if (portalLightBlocks.length === 0) {
-      errors.push("packages/ui/src/portal/theme.css: missing :where(:root.light) block");
+      errors.push("packages/ui/src/portal/theme.css: missing :root:where(.light) block");
     }
     if (portalDarkBlocks.length === 0) {
-      errors.push("packages/ui/src/portal/theme.css: missing :where(:root.dark) block");
+      errors.push("packages/ui/src/portal/theme.css: missing :root:where(.dark) block");
     }
     const portalLight = customPropValues(portalLightBlocks);
     const portalDark = customPropValues(portalDarkBlocks);
@@ -179,7 +179,7 @@ if (existsSync(thermitePath)) {
       const actual = portalLight.get(token);
       if (actual === undefined) {
         errors.push(
-          `packages/ui/src/portal/theme.css: ${token} from thermite.css (light) is missing in :where(:root.light)`,
+          `packages/ui/src/portal/theme.css: ${token} from thermite.css (light) is missing in :root:where(.light)`,
         );
       } else if (actual !== expected) {
         errors.push(
@@ -191,7 +191,7 @@ if (existsSync(thermitePath)) {
       const actual = portalDark.get(token);
       if (actual === undefined) {
         errors.push(
-          `packages/ui/src/portal/theme.css: ${token} from thermite.css (dark) is missing in :where(:root.dark)`,
+          `packages/ui/src/portal/theme.css: ${token} from thermite.css (dark) is missing in :root:where(.dark)`,
         );
       } else if (actual !== expected) {
         errors.push(

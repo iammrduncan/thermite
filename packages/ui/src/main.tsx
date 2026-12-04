@@ -2,8 +2,8 @@ import { takePageNonce } from "@iammrduncan/magnesium/lib/nonce";
 import { Alone, Failure } from "@iammrduncan/magnesium/parts";
 import { Component, type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { App } from "./App.tsx";
 import "./index.css";
+import { App } from "./App.tsx";
 
 class Fault extends Component<{ children: ReactNode }, { fault: string }> {
   override state = { fault: "" };

@@ -1196,28 +1196,23 @@ function AppearanceTab({
                       <div className="truncate text-[13.5px] font-semibold text-foreground">
                         Thermite (Default)
                       </div>
-                      <div className="text-[11px] text-quiet">Light &amp; Dark</div>
+                      <div className="text-[11px] text-quiet">Built-in</div>
                     </div>
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1">
-                    <P.Badge variant="outline" className="text-[11px] text-quiet">
-                      Built-in
+                  {activePlugin === null && (
+                    <P.Badge
+                      variant="outline"
+                      className="shrink-0 border-brand-accent/40 text-[11px] text-brand-accent"
+                    >
+                      Active
                     </P.Badge>
-                    {activePlugin === null && (
-                      <P.Badge
-                        variant="outline"
-                        className="border-brand-accent/40 text-[11px] text-brand-accent"
-                      >
-                        Active
-                      </P.Badge>
-                    )}
-                  </div>
+                  )}
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <ThemeSwatches swatches={defaultSwatches} />
-                  {applyingSlug === "__default__" && (
-                    <span className="text-xs text-quiet">Applying...</span>
-                  )}
+                  <span className="text-[11px] text-quiet">
+                    {applyingSlug === "__default__" ? "Applying..." : "Light & Dark"}
+                  </span>
                 </div>
               </button>
 
@@ -1248,25 +1243,20 @@ function AppearanceTab({
                           <div className="truncate font-mono text-[11px] text-quiet">{p.name}</div>
                         </div>
                       </div>
-                      <div className="flex shrink-0 flex-wrap items-center gap-1">
-                        <P.Badge variant="outline" className="text-[11px] text-quiet">
-                          {formatThemeModes(p.theme?.modes)}
+                      {isActive && (
+                        <P.Badge
+                          variant="outline"
+                          className="shrink-0 border-brand-accent/40 text-[11px] text-brand-accent"
+                        >
+                          Active
                         </P.Badge>
-                        {isActive && (
-                          <P.Badge
-                            variant="outline"
-                            className="border-brand-accent/40 text-[11px] text-brand-accent"
-                          >
-                            Active
-                          </P.Badge>
-                        )}
-                      </div>
+                      )}
                     </div>
                     <div className="flex items-center justify-between gap-2">
                       <ThemeSwatches swatches={swatches} />
-                      {applyingSlug === p.name && (
-                        <span className="text-xs text-quiet">Applying...</span>
-                      )}
+                      <span className="text-[11px] text-quiet">
+                        {applyingSlug === p.name ? "Applying..." : formatThemeModes(p.theme?.modes)}
+                      </span>
                     </div>
                   </button>
                 );
@@ -1287,28 +1277,28 @@ function AppearanceTab({
                         className="flex flex-col justify-between gap-3 rounded-md border bg-card p-3.5"
                       >
                         <div className="flex flex-col gap-2">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <M.PluginIcon iconKey={`com.usethermite/${a.name}`} size={28} />
-                              <div className="min-w-0">
-                                <div className="truncate text-[13.5px] font-semibold text-foreground">
-                                  {label}
-                                </div>
-                                <div className="truncate font-mono text-[11px] text-quiet">
-                                  {a.name}
-                                </div>
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <M.PluginIcon iconKey={`com.usethermite/${a.name}`} size={28} />
+                            <div className="min-w-0">
+                              <div className="truncate text-[13.5px] font-semibold text-foreground">
+                                {label}
+                              </div>
+                              <div className="truncate font-mono text-[11px] text-quiet">
+                                {a.name}
                               </div>
                             </div>
-                            <P.Badge variant="outline" className="shrink-0 text-[11px] text-quiet">
-                              {formatThemeModes(a.theme?.modes)}
-                            </P.Badge>
                           </div>
                           {a.description && (
                             <p className="text-xs leading-relaxed text-soft">{a.description}</p>
                           )}
                         </div>
                         <div className="flex items-center justify-between gap-2 pt-1">
-                          <ThemeSwatches swatches={swatches} />
+                          <div className="flex items-center gap-2">
+                            <ThemeSwatches swatches={swatches} />
+                            <span className="text-[11px] text-quiet">
+                              {formatThemeModes(a.theme?.modes)}
+                            </span>
+                          </div>
                           <P.Button
                             type="button"
                             size="xs"
