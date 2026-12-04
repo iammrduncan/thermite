@@ -1,0 +1,984 @@
+import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
+import { describe, it } from "node:test";
+import type { DomainEvent, StoredEvent } from "@thermite/core/machine";
+import {
+  applySnapshot,
+  createInitialThreadState,
+  DEFAULT_MAX_EVENTS,
+  DEFAULT_MAX_REASONING_BYTES,
+  DEFAULT_MAX_TEXT_BYTES,
+  DEFAULT_MAX_TOOL_PREVIEW_BYTES,
+  DEFAULT_MAX_TURNS,
+  handleSseStatusChange,
+  type LiveMessage,
+  type PersistedEventListItem,
+  reduceLiveBatch,
+  reduceLiveMessage,
+  seedPersistedEvents,
+  selectEventRows,
+  selectLanes,
+  selectTurnsForLane,
+  type ThreadToolCall,
+} from "../src/app/agentThreadReducer.ts";
+
+const subj = (ch = "harness") => `t.run.run_1.live.${ch}`;
+const msg = (data: unknown, at = 1000, ch = "harness", id?: number): LiveMessage => ({
+  ...(id !== undefined ? { id } : {}),
+  subject: subj(ch),
+  at,
+  data,
+});
+
+describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
+  it("initializes bounded multi-session state cleanly", () => {
+    const s = createInitialThreadState();
+    assert.deepEqual(s.turns, []);
+    assert.deepEqual(s.activeTurnBySession, {});
+    assert.deepEqual(s.events, []);
+    assert.equal(s.maxTurns, DEFAULT_MAX_TURNS);
+    assert.equal(s.maxEvents, DEFAULT_MAX_EVENTS);
+    assert.equal(s.maxTextBytes, DEFAULT_MAX_TEXT_BYTES);
+    assert.equal(s.maxReasoningBytes, DEFAULT_MAX_REASONING_BYTES);
+    assert.equal(s.maxToolPreviewBytes, DEFAULT_MAX_TOOL_PREVIEW_BYTES);
+    assert.equal(s.connected, false);
+    assert.deepEqual(selectLanes(s), []);
+    assert.deepEqual(selectTurnsForLane(s, "lane-1"), []);
+  });
+
+  it("isolates concurrent sessions (lane-1, lane-2, lane-10, planner, advisor) with zero interleaving", () => {
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg({ type: "text_delta", delta: "Plan: ", sessionId: "sp", role: "planner" }, 1000),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Lane 1 ",
+            sessionId: "s1",
+            role: "worker",
+            laneId: "lane-1",
+            attemptId: "a1",
+          },
+          1010,
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Lane 2 ",
+            sessionId: "s2",
+            role: "worker",
+            laneId: "lane-2",
+            attemptId: "a2",
+          },
+          1020,
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Lane 10",
+            sessionId: "s10",
+            role: "worker",
+            laneId: "lane-10",
+            attemptId: "a10",
+          },
+          1025,
+        ),
+        msg(
+          { type: "reasoning_delta", delta: "Auditing diff...", sessionId: "sa", role: "advisor" },
+          1030,
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "step A",
+            sessionId: "s1",
+            role: "worker",
+            laneId: "lane-1",
+            attemptId: "a1",
+          },
+          1040,
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "step B",
+            sessionId: "s2",
+            role: "worker",
+            laneId: "lane-2",
+            attemptId: "a2",
+          },
+          1050,
+        ),
+        msg({ type: "text_delta", delta: "split work.", sessionId: "sp", role: "planner" }, 1060),
+        msg(
+          {
+            type: "turn_end",
+            stopReason: "end_turn",
+            sessionId: "s1",
+            role: "worker",
+            laneId: "lane-1",
+            attemptId: "a1",
+          },
+          1070,
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: " continues!",
+            sessionId: "s2",
+            role: "worker",
+            laneId: "lane-2",
+            attemptId: "a2",
+          },
+          1080,
+        ),
+      ],
+      1000,
+    );
+
+    assert.equal(s.activeTurnBySession.s1, undefined);
+    assert.ok(s.activeTurnBySession.s2 && s.activeTurnBySession.sp && s.activeTurnBySession.sa);
+    const lanes = selectLanes(s);
+    assert.deepEqual(
+      lanes.map((l) => l.id),
+      ["planner", "lane-1", "lane-2", "lane-10", "advisor"],
+    );
+    assert.equal(lanes.find((l) => l.id === "lane-1")?.streaming, false);
+    assert.equal(lanes.find((l) => l.id === "lane-2")?.streaming, true);
+    assert.equal(lanes.find((l) => l.id === "lane-2")?.lastActivityMs, 1080);
+
+    assert.equal(selectTurnsForLane(s, "lane-1")[0]?.text, "Lane 1 step A");
+    assert.equal(selectTurnsForLane(s, "lane-1")[0]?.status, "done");
+    assert.equal(selectTurnsForLane(s, "lane-2")[0]?.text, "Lane 2 step B continues!");
+    assert.equal(selectTurnsForLane(s, "lane-2")[0]?.status, "streaming");
+    assert.equal(selectTurnsForLane(s, "planner")[0]?.text, "Plan: split work.");
+    const advStep = selectTurnsForLane(s, "advisor")[0]?.steps[0];
+    assert.equal(advStep?.type === "reasoning" ? advStep.text : "", "Auditing diff...");
+    assert.deepEqual(selectTurnsForLane(s, "all"), []);
+    assert.deepEqual(selectTurnsForLane(s, "*"), []);
+  });
+
+  it("falls back gracefully to subject suffix or 'agent' when attribution is absent", () => {
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg({ type: "text_delta", delta: "hello" }, 100, "harness"),
+        msg({ type: "text_delta", delta: "world" }, 110, "custom-worker"),
+      ],
+      100,
+    );
+    assert.deepEqual(
+      selectLanes(s).map((l) => l.id),
+      ["agent", "custom-worker"],
+    );
+    assert.equal(selectTurnsForLane(s, "agent")[0]?.text, "hello");
+    assert.equal(selectTurnsForLane(s, "custom-worker")[0]?.text, "world");
+  });
+
+  it("enforces UTF-8 byte caps on text_delta, reasoning_delta, and tool previews without splitting surrogates", () => {
+    const rocket = "🚀".repeat(2048); // 8 KiB each
+    const big = "x".repeat(24 * 1024);
+    const msgs: LiveMessage[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      msgs.push(
+        msg({ type: "text_delta", delta: rocket, sessionId: "sc", laneId: "lane-1" }, 1000 + i),
+      );
+      msgs.push(
+        msg(
+          { type: "reasoning_delta", delta: rocket, sessionId: "sc", laneId: "lane-1" },
+          2000 + i,
+        ),
+      );
+    }
+    msgs.push(
+      msg(
+        {
+          type: "tool_start",
+          callId: "cb",
+          name: "read_file",
+          inputPreview: big,
+          sessionId: "sc",
+          laneId: "lane-1",
+        },
+        3000,
+      ),
+      msg(
+        {
+          type: "tool_end",
+          callId: "cb",
+          name: "read_file",
+          isError: false,
+          outputPreview: big,
+          sessionId: "sc",
+          laneId: "lane-1",
+        },
+        3050,
+      ),
+    );
+    const s = reduceLiveBatch(createInitialThreadState(), msgs, 1000);
+    const turn = selectTurnsForLane(s, "lane-1")[0];
+    assert.ok(turn);
+    assert.equal(turn.textTruncated, true);
+    assert.ok(Buffer.byteLength(turn.text, "utf8") <= 64 * 1024);
+    assert.equal(Buffer.from(turn.text, "utf8").toString("utf8"), turn.text);
+
+    const r = turn.steps[0];
+    assert.ok(r?.type === "reasoning" && r.truncated);
+    assert.ok(Buffer.byteLength(r.text, "utf8") <= 64 * 1024);
+    assert.equal(Buffer.from(r.text, "utf8").toString("utf8"), r.text);
+
+    const t = turn.steps[1];
+    assert.ok(t?.type === "tool" && t.inputPreview !== undefined && t.output !== undefined);
+    assert.ok(Buffer.byteLength(t.inputPreview, "utf8") <= 16 * 1024);
+    assert.ok(Buffer.byteLength(t.output, "utf8") <= 16 * 1024);
+  });
+
+  it("pairs tool_start/tool_end with durationMs, normalizes empty outputPreview to '', and handles orphan tool_end", () => {
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          {
+            type: "tool_start",
+            callId: "c-empty",
+            name: "mkdir",
+            inputPreview: '{"path":"tmp"}',
+            sessionId: "s1",
+            laneId: "lane-1",
+          },
+          5000,
+        ),
+        msg(
+          {
+            type: "tool_end",
+            callId: "c-empty",
+            name: "mkdir",
+            isError: false,
+            sessionId: "s1",
+            laneId: "lane-1",
+          },
+          5145,
+        ),
+        msg(
+          {
+            type: "tool_end",
+            callId: "c-orphan",
+            name: "run_cmd",
+            isError: false,
+            outputPreview: "ok 12 tests",
+            durationMs: 320,
+            sessionId: "s1",
+            laneId: "lane-1",
+          },
+          5200,
+        ),
+        msg(
+          {
+            type: "tool_start",
+            callId: "c-fail",
+            name: "edit_file",
+            sessionId: "s1",
+            laneId: "lane-1",
+          },
+          5300,
+        ),
+        msg(
+          {
+            type: "tool_end",
+            callId: "c-fail",
+            name: "edit_file",
+            isError: true,
+            outputPreview: "not found",
+            sessionId: "s1",
+            laneId: "lane-1",
+          },
+          5380,
+        ),
+        msg(
+          {
+            type: "tool_start",
+            callId: "c-open",
+            name: "slow_bench",
+            sessionId: "s1",
+            laneId: "lane-1",
+          },
+          5400,
+        ),
+        msg({ type: "turn_end", stopReason: "cancelled", sessionId: "s1", laneId: "lane-1" }, 5650),
+      ],
+      5000,
+    );
+    const turn = selectTurnsForLane(s, "lane-1")[0];
+    assert.equal(turn?.status, "cancelled");
+    const [tEmpty, tOrphan, tFail, tOpen] = (turn?.steps ?? []) as ThreadToolCall[];
+    assert.deepEqual(
+      [tEmpty?.done, tEmpty?.error, tEmpty?.output, tEmpty?.durationMs],
+      [true, false, "", 145],
+    );
+    assert.deepEqual(
+      [tOrphan?.id, tOrphan?.done, tOrphan?.output, tOrphan?.durationMs],
+      ["c-orphan", true, "ok 12 tests", 320],
+    );
+    assert.deepEqual(
+      [tFail?.done, tFail?.error, tFail?.output, tFail?.durationMs],
+      [true, true, "not found", 80],
+    );
+    assert.deepEqual(
+      [tOpen?.done, tOpen?.interrupted, tOpen?.output, tOpen?.durationMs],
+      [true, true, undefined, 250],
+    );
+  });
+
+  it("aggregates multiple model_usage calls into TurnUsageTotals", () => {
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg({ type: "text_delta", delta: "Working", sessionId: "su", laneId: "lane-1" }, 1000),
+        msg(
+          {
+            type: "model_usage",
+            sessionId: "su",
+            laneId: "lane-1",
+            usage: {
+              calls: 1,
+              tokensIn: 1200,
+              cachedIn: 800,
+              cacheWriteIn: 200,
+              tokensOut: 350,
+              modelId: "sonnet",
+              effort: "high",
+              costUsd: 0.012,
+            },
+          },
+          1100,
+        ),
+        msg(
+          {
+            type: "model_usage",
+            sessionId: "su",
+            laneId: "lane-1",
+            usage: {
+              calls: null,
+              tokensIn: 2400,
+              cachedIn: 1600,
+              cacheWriteIn: 0,
+              tokensOut: 500,
+              modelId: "sonnet",
+              costUsd: 0.023,
+            },
+          },
+          1200,
+        ),
+        msg({ type: "turn_end", stopReason: "end_turn", sessionId: "su", laneId: "lane-1" }, 1300),
+      ],
+      1000,
+    );
+    const u = selectTurnsForLane(s, "lane-1")[0]?.usage;
+    assert.ok(u);
+    assert.deepEqual(
+      [
+        u.calls,
+        u.inputTokens,
+        u.outputTokens,
+        u.cacheReadTokens,
+        u.cacheWriteTokens,
+        u.modelId,
+        u.effort,
+      ],
+      [2, 3600, 850, 2400, 200, "sonnet", "high"],
+    );
+    assert.ok(Math.abs(u.costUsd - 0.035) < 1e-9);
+  });
+
+  it("handles compacted, provider_wait transitions, and all turn_end stop reasons", () => {
+    let s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg({ type: "text_delta", delta: "Start", sessionId: "sw", laneId: "lane-1" }, 1000),
+        msg(
+          {
+            type: "compacted",
+            tokensBefore: 48000,
+            tokensAfter: 12000,
+            summary: "Trimmed",
+            sessionId: "sw",
+            laneId: "lane-1",
+          },
+          1050,
+        ),
+        msg(
+          {
+            type: "provider_wait",
+            untilIso: "2026-12-04T06:40:00Z",
+            reason: "429",
+            sessionId: "sw",
+            laneId: "lane-1",
+          },
+          1100,
+        ),
+      ],
+      1000,
+    );
+    assert.equal(selectTurnsForLane(s, "lane-1")[0]?.status, "waiting");
+    assert.equal(selectTurnsForLane(s, "lane-1")[0]?.notices[1]?.untilIso, "2026-12-04T06:40:00Z");
+    assert.equal(selectLanes(s)[0]?.status, "waiting");
+
+    s = reduceLiveMessage(
+      s,
+      msg({ type: "text_delta", delta: " resumed", sessionId: "sw", laneId: "lane-1" }, 1200),
+      1200,
+    );
+    assert.equal(selectTurnsForLane(s, "lane-1")[0]?.status, "streaming");
+
+    const stops: Array<[string, string, string?]> = [
+      ["end_turn", "done"],
+      ["turns_limit", "done"],
+      ["wall_limit", "done"],
+      ["token_limit", "done"],
+      ["context_full", "done"],
+      ["cancelled", "cancelled"],
+      ["error", "error", "Upstream 502"],
+    ];
+    for (let i = 0; i < stops.length; i += 1) {
+      const entry = stops[i];
+      if (!entry) continue;
+      const [stopReason, , err] = entry;
+      s = reduceLiveBatch(
+        s,
+        [
+          msg(
+            { type: "text_delta", delta: stopReason, sessionId: `st-${i}`, laneId: "lane-2" },
+            2000 + i * 10,
+          ),
+          msg(
+            {
+              type: "turn_end",
+              stopReason,
+              ...(err ? { error: err } : {}),
+              sessionId: `st-${i}`,
+              laneId: "lane-2",
+            },
+            2005 + i * 10,
+          ),
+        ],
+        2000,
+      );
+    }
+    const l2 = selectTurnsForLane(s, "lane-2");
+    assert.deepEqual(
+      l2.map((t) => [t.stopReason, t.status]),
+      stops.map(([r, st]) => [r, st]),
+    );
+    assert.equal(l2.at(-1)?.error, "Upstream 502");
+  });
+
+  it("handles operator steer turns (.live.terminal) with live/queued/rule delivery and lane scoping", () => {
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg({ type: "text_delta", delta: "L1", sessionId: "s1", laneId: "lane-1" }, 1000),
+        msg({ type: "text_delta", delta: "L2", sessionId: "s2", laneId: "lane-2" }, 1001),
+        msg(
+          { laneId: "lane-1", data: "Try AVX2", actor: "owner", delivery: "live" },
+          1010,
+          "terminal",
+        ),
+        msg(
+          { laneId: "lane-2", data: "Align cache", actor: "owner", delivery: "queued" },
+          1020,
+          "terminal",
+        ),
+        msg({ data: "Keep fixtures", actor: "owner", delivery: "rule" }, 1030, "terminal"),
+      ],
+      1000,
+    );
+    const l1Ops = selectTurnsForLane(s, "lane-1").filter((t) => t.kind === "operator");
+    const l2Ops = selectTurnsForLane(s, "lane-2").filter((t) => t.kind === "operator");
+    assert.deepEqual(
+      l1Ops.map((t) => [t.delivery, t.laneId, t.text]),
+      [
+        ["live", "lane-1", "Try AVX2"],
+        ["rule", undefined, "Keep fixtures"],
+      ],
+    );
+    assert.deepEqual(
+      l2Ops.map((t) => [t.delivery, t.laneId, t.text]),
+      [
+        ["queued", "lane-2", "Align cache"],
+        ["rule", undefined, "Keep fixtures"],
+      ],
+    );
+  });
+
+  it("handles the full non-harness live-event inventory cleanly", () => {
+    const inv: LiveMessage[] = [
+      msg({ type: "control.started", mode: "hill_climb" }, 100, "control"),
+      msg(
+        { type: "control.blocked", reason: "no_machine", summary: "Waiting for GPU" },
+        110,
+        "control",
+      ),
+      msg({ type: "control.attempt_switched", attemptId: "a1", laneId: "lane-1" }, 120, "control"),
+      msg(
+        { type: "control.attempt_done", attemptId: "a1", verdict: "pass", promoted: true },
+        130,
+        "control",
+      ),
+      msg(
+        {
+          type: "control.trial_error",
+          attemptId: "a2",
+          laneId: "lane-2",
+          message: "timeout",
+          transient: true,
+          retryInMs: 5000,
+        },
+        140,
+        "control",
+      ),
+      msg(
+        {
+          type: "control.model_fallback",
+          attemptId: "a2",
+          laneId: "lane-2",
+          fromModel: "m1",
+          fallbackModel: { providerId: "openai", modelId: "gpt-4.1" },
+          reason: "stream",
+        },
+        150,
+        "control",
+      ),
+      msg({ type: "control.completed", reason: "goal_achieved" }, 160, "control"),
+      msg({ type: "control.error", message: "coordinator panic" }, 170, "control"),
+      msg(
+        { type: "advisor.started", role: "teacher", targetId: "a1", teacherCount: 2 },
+        180,
+        "advisor",
+      ),
+      msg(
+        { type: "advisor.completed", role: "teacher", targetId: "a1", directiveCount: 3 },
+        190,
+        "advisor",
+      ),
+      msg(
+        { type: "bootstrap.stage", stage: "inspecting", message: "Inspecting repo" },
+        200,
+        "bootstrap",
+      ),
+      msg({ type: "bootstrap.error", error: "Clone failed" }, 210, "bootstrap"),
+      msg(
+        { type: "kb.index_requested", itemId: 42, collectionId: "papers", version: 1 },
+        220,
+        "kb",
+      ),
+      msg({ type: "notify_live", status: "paused", summary: "Run paused" }, 230, "run"),
+    ];
+    const s = reduceLiveBatch(createInitialThreadState(), inv, 100);
+    assert.equal(s.events.length, inv.length);
+    assert.ok(
+      selectTurnsForLane(s, "lane-1").some((t) => t.attemptId === "a1" && t.badge === "Promoted"),
+    );
+    assert.equal(
+      selectTurnsForLane(s, "lane-1").some((t) => t.attemptId === "a2"),
+      false,
+    );
+    assert.ok(
+      selectTurnsForLane(s, "lane-2").some((t) => t.attemptId === "a2" && t.badge === "Fallback"),
+    );
+    assert.ok(selectTurnsForLane(s, "advisor").some((t) => t.badge === "3 directives"));
+  });
+
+  it("hydrates completed/post-restart runs from persisted DomainEvents and deduplicates repeats", () => {
+    const owner = { principalId: "owner", principalKind: "owner_session" as const };
+    const domain: Array<DomainEvent & { seq: number; at: number }> = [
+      {
+        seq: 6,
+        at: 6000,
+        type: "run.status_changed",
+        runId: "r1",
+        status: "completed",
+        reason: "goal_achieved",
+        actor: owner,
+      },
+      {
+        seq: 5,
+        at: 5000,
+        type: "need.resolved",
+        runId: "r1",
+        needId: "n1",
+        resolution: "approve",
+        note: "OK",
+        actor: owner,
+      },
+      {
+        seq: 4,
+        at: 4000,
+        type: "need.opened",
+        runId: "r1",
+        needId: "n1",
+        kind: "approval",
+        scope: { laneId: "lane-1" },
+        summary: "Approve?",
+      },
+      {
+        seq: 3,
+        at: 3000,
+        type: "advisor.completed",
+        runId: "r1",
+        role: "teacher",
+        targetId: "a1",
+        finding: { kind: "note", summary: "Vectorized" },
+        directives: [
+          {
+            id: "d1",
+            kind: "focus",
+            instruction: "Unroll by 4",
+            createdAt: 3000,
+            sourceRole: "teacher",
+          },
+        ],
+      },
+      {
+        seq: 2,
+        at: 2000,
+        type: "attempt.promoted",
+        runId: "r1",
+        attemptId: "a1",
+        commitRef: "abc1234567890",
+        metricDelta: 0.15,
+        actor: { principalId: "judge", principalKind: "system" },
+      },
+      {
+        seq: 1,
+        at: 1000,
+        type: "attempt.submitted",
+        runId: "r1",
+        attemptId: "a1",
+        laneId: "lane-1",
+        commitRef: "abc1234567890",
+        summary: "SIMD matmul",
+      },
+    ];
+    const judgedItem: PersistedEventListItem = {
+      seq: 1.5,
+      at: 1500,
+      type: "attempt.judged",
+      runId: "r1",
+      machineId: null,
+      payload: {
+        attemptId: "a1",
+        verdict: { outcome: "improve", metricDelta: 0.15, summary: "+15%" },
+        judgePlugin: "default",
+        judgeVersion: "1",
+      },
+    };
+    const storedPlan: StoredEvent = {
+      seq: 0,
+      at: 500,
+      event: {
+        type: "planner.epoch_completed",
+        runId: "r1",
+        epoch: 1,
+        valid: true,
+        assignments: [{ laneId: "lane-1", goal: "Optimize matmul" }],
+      },
+    };
+
+    let s = seedPersistedEvents(createInitialThreadState(), [...domain, judgedItem, storedPlan], 0);
+    const [tCount, eCount] = [s.turns.length, s.events.length];
+    s = seedPersistedEvents(s, [...domain, judgedItem, storedPlan], 0);
+    assert.deepEqual([s.turns.length, s.events.length], [tCount, eCount]);
+    assert.deepEqual(
+      selectLanes(s).map((l) => l.id),
+      ["planner", "lane-1", "advisor"],
+    );
+    const l1 = selectTurnsForLane(s, "lane-1");
+    assert.ok(l1.some((t) => t.source === "domain" && t.text.includes("SIMD matmul")));
+    assert.ok(l1.some((t) => t.badge === "improve") && l1.some((t) => t.badge === "Promoted"));
+    assert.ok(
+      l1.some((t) => t.badge === "Needs input") &&
+        l1.some((t) => t.badge === "Resolved") &&
+        l1.some((t) => t.badge === "completed"),
+    );
+    assert.ok(selectTurnsForLane(s, "advisor").some((t) => t.text.includes("Unroll by 4")));
+  });
+
+  it("hydrates from inline SSE snapshot without duplicating persisted DomainEvents or overlapping live frames", () => {
+    let s = seedPersistedEvents(
+      createInitialThreadState(),
+      [
+        {
+          seq: 1,
+          at: 1000,
+          type: "attempt.submitted",
+          runId: "r1",
+          attemptId: "a1",
+          laneId: "lane-1",
+          commitRef: "aaa",
+          summary: "Terse summary",
+        },
+        {
+          seq: 2,
+          at: 2000,
+          type: "attempt.promoted",
+          runId: "r1",
+          attemptId: "a1",
+          commitRef: "aaa",
+          metricDelta: 0.2,
+          actor: { principalId: "judge", principalKind: "system" },
+        },
+      ],
+      1000,
+    );
+    const snap = [
+      msg(
+        {
+          type: "text_delta",
+          delta: "Rich markdown a1",
+          sessionId: "sa1",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a1",
+        },
+        900,
+        "harness",
+        101,
+      ),
+      msg(
+        {
+          type: "turn_end",
+          stopReason: "end_turn",
+          sessionId: "sa1",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a1",
+        },
+        950,
+        "harness",
+        102,
+      ),
+      msg(
+        {
+          type: "text_delta",
+          delta: "In-flight a2 ",
+          sessionId: "sa2",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a2",
+        },
+        3000,
+        "harness",
+        103,
+      ),
+    ];
+    s = applySnapshot(s, { entries: snap }, 3000);
+    s = applySnapshot(s, snap, 3000);
+    // Also verify RunLiveSnapshot `{ seq }` deduplicates against live `{ data.liveSeq }`
+    s = applySnapshot(
+      s,
+      {
+        entries: [
+          {
+            seq: 500,
+            subject: subj("harness"),
+            at: 3020,
+            data: {
+              type: "text_delta",
+              delta: "mid ",
+              sessionId: "sa2",
+              role: "worker",
+              laneId: "lane-1",
+              attemptId: "a2",
+            },
+          },
+        ],
+      },
+      3020,
+    );
+    s = reduceLiveMessage(
+      s,
+      msg(
+        {
+          type: "text_delta",
+          delta: "mid ",
+          liveSeq: 500,
+          sessionId: "sa2",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a2",
+        },
+        3021,
+        "harness",
+        999,
+      ),
+      3021,
+    );
+    const overlap = snap[2];
+    assert.ok(overlap);
+    s = reduceLiveMessage(s, overlap, 3001);
+    s = reduceLiveMessage(
+      s,
+      msg(
+        {
+          type: "text_delta",
+          delta: "continues.",
+          sessionId: "sa2",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a2",
+        },
+        3050,
+        "harness",
+        104,
+      ),
+      3050,
+    );
+
+    const l1 = selectTurnsForLane(s, "lane-1");
+    const a1Agents = l1.filter((t) => t.kind === "agent" && t.attemptId === "a1");
+    assert.equal(a1Agents.length, 1);
+    assert.equal(a1Agents[0]?.source, "live");
+    assert.equal(a1Agents[0]?.text, "Rich markdown a1");
+    assert.ok(l1.some((t) => t.kind === "milestone" && t.badge === "Promoted"));
+    assert.equal(l1.find((t) => t.attemptId === "a2")?.text, "In-flight a2 mid continues.");
+  });
+
+  it("recovers cleanly on SSE disconnect/reconnect without hanging streaming cursors", () => {
+    let s = handleSseStatusChange(
+      handleSseStatusChange(createInitialThreadState(), "connecting", 100),
+      "open",
+      200,
+    );
+    assert.equal(s.connected, true);
+    s = reduceLiveBatch(
+      s,
+      [
+        msg({ type: "text_delta", delta: "Partial", sessionId: "sd", laneId: "lane-1" }, 300),
+        msg(
+          { type: "tool_start", callId: "co", name: "bash", sessionId: "sd", laneId: "lane-1" },
+          310,
+        ),
+      ],
+      300,
+    );
+    assert.equal(selectLanes(s)[0]?.streaming, true);
+
+    s = handleSseStatusChange(s, "error", 500);
+    assert.equal(s.connected, false);
+    s = handleSseStatusChange(s, "open", 700);
+    assert.deepEqual(s.activeTurnBySession, {});
+    assert.equal(selectLanes(s)[0]?.streaming, false);
+    const prev = selectTurnsForLane(s, "lane-1")[0];
+    assert.equal(prev?.status, "interrupted");
+    assert.equal((prev?.steps[0] as ThreadToolCall | undefined)?.interrupted, true);
+
+    s = reduceLiveMessage(
+      s,
+      msg({ type: "text_delta", delta: "Fresh", sessionId: "sd", laneId: "lane-1" }, 800),
+      800,
+    );
+    assert.equal(selectTurnsForLane(s, "lane-1").length, 2);
+    assert.equal(selectTurnsForLane(s, "lane-1")[1]?.status, "streaming");
+  });
+
+  it("coalesces consecutive deltas chronologically and supports 300-row windowed tail + filtering", () => {
+    let s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg({ type: "text_delta", delta: "A", sessionId: "s1", laneId: "lane-1" }, 100),
+        msg({ type: "text_delta", delta: "B", sessionId: "s1", laneId: "lane-1" }, 110),
+        msg({ type: "text_delta", delta: "C", sessionId: "s1", laneId: "lane-1" }, 120),
+        msg({ type: "reasoning_delta", delta: "R1", sessionId: "s1", laneId: "lane-1" }, 130),
+        msg({ type: "reasoning_delta", delta: "R2", sessionId: "s1", laneId: "lane-1" }, 140),
+        msg({ type: "text_delta", delta: "X", sessionId: "s2", laneId: "lane-2" }, 150),
+      ],
+      100,
+    );
+    assert.equal(s.events.length, 3);
+    assert.deepEqual(
+      [s.events[0]?.coalescedCount, s.events[0]?.body, s.events[0]?.atMs],
+      [3, "ABC", 120],
+    );
+    assert.deepEqual([s.events[1]?.coalescedCount, s.events[1]?.body], [2, "R1R2"]);
+    assert.equal(s.events[2]?.laneKey, "lane-2");
+
+    const tools: LiveMessage[] = [];
+    for (let i = 0; i < 450; i += 1) {
+      tools.push(
+        msg(
+          {
+            type: "tool_start",
+            callId: `c-${i}`,
+            name: "read_file",
+            inputPreview: `file-${i}.ts`,
+            sessionId: i % 2 === 0 ? "s1" : "s2",
+            laneId: i % 2 === 0 ? "lane-1" : "lane-2",
+          },
+          1000 + i,
+        ),
+      );
+    }
+    s = reduceLiveBatch(s, tools, 1000);
+
+    const w300 = selectEventRows(s);
+    assert.deepEqual([w300.totalCount, w300.rows.length, w300.hiddenCount], [453, 300, 153]);
+    assert.ok(w300.rows.at(-1)?.summary.includes("file-449.ts"));
+    assert.ok((w300.rows[0]?.atMs ?? 0) < (w300.rows.at(-1)?.atMs ?? 0));
+    assert.equal(selectEventRows(s, { visibleLimit: 600 }).hiddenCount, 0);
+
+    const filt = selectEventRows(s, { laneFilter: "lane-2", search: "file-44", visibleLimit: 300 });
+    assert.ok(
+      filt.rows.length > 0 &&
+        filt.rows.every((r) => r.laneKey === "lane-2" && r.summary.includes("file-44")),
+    );
+  });
+
+  it("bounds maxTurns and maxEvents cleanly without leaking stale activeTurnBySession keys", () => {
+    const msgs = Array.from({ length: 12 }, (_, i) =>
+      msg(
+        { type: "text_delta", delta: `turn-${i}`, sessionId: `s-${i}`, laneId: "lane-1" },
+        100 + i,
+      ),
+    );
+    const s = reduceLiveBatch(createInitialThreadState({ maxTurns: 5, maxEvents: 10 }), msgs, 100);
+    assert.equal(s.turns.length, 5);
+    assert.equal(s.turns[0]?.text, "turn-7");
+    assert.equal(s.turns[4]?.text, "turn-11");
+    assert.equal(Object.keys(s.activeTurnBySession).length, 5);
+    assert.equal(s.activeTurnBySession["s-0"], undefined);
+    assert.equal(s.events.length, 10);
+  });
+
+  it("sustains 1,000-delta burst throughput under 50ms (batch and sequential)", () => {
+    const burst = Array.from({ length: 1000 }, (_, i) =>
+      msg(
+        {
+          type: "text_delta",
+          delta: "tok ",
+          sessionId: "sb",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "ab",
+        },
+        10_000 + i,
+      ),
+    );
+    reduceLiveBatch(createInitialThreadState(), burst.slice(0, 50), 10_000);
+
+    const t0 = performance.now();
+    const batch = reduceLiveBatch(createInitialThreadState(), burst, 10_000);
+    const batchMs = performance.now() - t0;
+    assert.ok(batchMs < 50, `reduceLiveBatch(1000) took ${batchMs.toFixed(2)}ms`);
+    assert.equal(batch.turns[0]?.text.length, 4000);
+    assert.equal(batch.events[0]?.coalescedCount, 1000);
+
+    const t1 = performance.now();
+    let seq = createInitialThreadState();
+    for (const m of burst) seq = reduceLiveMessage(seq, m, 10_000);
+    const seqMs = performance.now() - t1;
+    assert.ok(seqMs < 50, `1000 sequential reduceLiveMessage took ${seqMs.toFixed(2)}ms`);
+    assert.equal(seq.turns[0]?.text.length, 4000);
+    assert.equal(seq.events[0]?.coalescedCount, 1000);
+  });
+});

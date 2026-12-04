@@ -134,40 +134,74 @@ interface Leads {
   title?: string;
 }
 
+type NavLineTarget =
+  | Leads
+  | {
+      href?: undefined;
+      onClick: (event: MouseEvent<HTMLButtonElement>) => void;
+      title?: string;
+    };
+
+type NavLineIcon = { icon: LucideIcon; iconNode?: never } | { icon?: never; iconNode: ReactNode };
+
 /** A primary navigation item in the sidebar, with optional trailing badge or secondary icon link. */
 export function NavLine({
   icon: Icon,
+  iconNode,
   label,
   chosen = false,
   out = false,
   divider = false,
   end,
   beside,
-  ...leads
-}: Leads & {
-  icon: LucideIcon;
-  label: string;
-  chosen?: boolean;
-  out?: boolean;
-  /** Renders a hairline divider immediately above this item to start a new nav section. */
-  divider?: boolean;
-  end?: ReactNode;
-  beside?: Leads & { icon: LucideIcon; label: string };
-}) {
+  ...target
+}: NavLineTarget &
+  NavLineIcon & {
+    label: string;
+    chosen?: boolean;
+    out?: boolean;
+    /** Renders a hairline divider immediately above this item to start a new nav section. */
+    divider?: boolean;
+    end?: ReactNode;
+    beside?: Leads & { icon: LucideIcon; label: string };
+  }) {
+  const content = (
+    <>
+      <span className="inline-flex w-4 flex-none justify-center">
+        {Icon ? (
+          <Icon className={cn("size-4", chosen ? "text-brand-accent" : "text-quiet")} />
+        ) : (
+          iconNode
+        )}
+      </span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {end}
+      {out && <ArrowUpRightIcon className="size-3.5 flex-none text-quiet" />}
+    </>
+  );
   const line = (
     <Closing>
-      <a
-        {...leads}
-        aria-current={chosen ? "page" : undefined}
-        className={cn(LINE, chosen && CHOSEN)}
-      >
-        <span className="inline-flex w-4 flex-none justify-center">
-          <Icon className={cn("size-4", chosen ? "text-brand-accent" : "text-quiet")} />
-        </span>
-        <span className="min-w-0 flex-1 truncate">{label}</span>
-        {end}
-        {out && <ArrowUpRightIcon className="size-3.5 flex-none text-quiet" />}
-      </a>
+      {target.href !== undefined ? (
+        <a
+          href={target.href}
+          onClick={target.onClick}
+          title={target.title}
+          aria-current={chosen ? "page" : undefined}
+          className={cn(LINE, chosen && CHOSEN)}
+        >
+          {content}
+        </a>
+      ) : (
+        <button
+          type="button"
+          onClick={target.onClick}
+          title={target.title}
+          aria-current={chosen ? "page" : undefined}
+          className={cn(LINE, chosen && CHOSEN)}
+        >
+          {content}
+        </button>
+      )}
     </Closing>
   );
   const row = !beside ? (

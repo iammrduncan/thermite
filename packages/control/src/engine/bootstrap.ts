@@ -5,7 +5,7 @@ import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import { type CampaignManifest, parseCampaignYaml } from "../campaigns/yaml.ts";
 import type { ControlRecord } from "../record/index.ts";
-import type { WorktreeManager } from "../walls/index.ts";
+import { matchesEditablePaths, type WorktreeManager } from "../walls/index.ts";
 import {
   aggregateModelUsage,
   type EngineKbBriefFn,
@@ -201,6 +201,45 @@ function appendModelSpecBlock(lines: string[], indent: string, key: string, spec
   lines.push(`${indent}${key}: ${yamlFlowObj(spec)}`);
 }
 
+const BAD_EDITABLE_SEG = new Set(["", ".", "..", ".git", ".thermite"]);
+
+export function normalizeEditablePath(raw: string): string {
+  const trimmed = raw.trim().replaceAll("\\", "/");
+  if (!trimmed || trimmed.includes("\0")) return "";
+  const collapsed = trimmed.replace(/\/{2,}/g, "/");
+  if (collapsed === "." || /^(?:\.\/)+$/.test(collapsed)) return "**";
+  const strippedLeading = collapsed.replace(/^(?:\.\/)+/, "");
+  if (!strippedLeading || strippedLeading.startsWith("/")) return "";
+  const trailingSlash = strippedLeading.endsWith("/");
+  const withoutTrailing = strippedLeading.replace(/\/+$/, "");
+  if (!withoutTrailing) return "";
+  if (withoutTrailing === "**" || withoutTrailing === ".") return "**";
+  if (withoutTrailing.split("/").some((s) => BAD_EDITABLE_SEG.has(s.toLowerCase()))) {
+    return "";
+  }
+  if (trailingSlash && !withoutTrailing.endsWith("/**")) {
+    return `${withoutTrailing}/**`;
+  }
+  return withoutTrailing;
+}
+
+export function normalizeEditablePaths(paths: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const norm = normalizeEditablePath(raw);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+export function isDefaultEditablePaths(paths: readonly string[]): boolean {
+  if (paths.length === 0) return true;
+  return paths.every((p) => !p.trim() || normalizeEditablePath(p) === "**");
+}
+
 export function renderBootstrappedCampaignYaml(
   orig: CampaignManifest,
   proposed: ProposedRaw,
@@ -220,12 +259,12 @@ export function renderBootstrappedCampaignYaml(
   if (runCmd) lines.push(`run: ${yamlScalar(runCmd)}`);
   if (checkCmd) lines.push(`check: ${yamlScalar(checkCmd)}`);
 
-  const defaultEditable = orig.editable_paths.length === 1 && orig.editable_paths[0] === "**";
-  const editablePaths = !defaultEditable
+  const proposedEditable = normalizeEditablePaths(proposed.editablePaths ?? []);
+  const editablePaths = !isDefaultEditablePaths(orig.editable_paths)
     ? orig.editable_paths
-    : proposed.editablePaths?.length
-      ? proposed.editablePaths
-      : orig.editable_paths;
+    : proposedEditable.length
+      ? proposedEditable
+      : ["**"];
   if (editablePaths.length) {
     lines.push(`editable_paths: [${editablePaths.map(yamlScalar).join(", ")}]`);
   }
@@ -508,7 +547,7 @@ function validateProposalInput(raw: unknown, mode: M.RunMode = "hill_climb"): Pr
   const guards = parseGuardMetrics(raw.guards ?? raw.guard_metrics);
   const rawEditable = raw.editable_paths ?? raw.editablePaths;
   const editablePaths = Array.isArray(rawEditable)
-    ? rawEditable.map(str).filter(Boolean)
+    ? normalizeEditablePaths(rawEditable.map(str).filter(Boolean))
     : undefined;
   const defaultSummary =
     mode === "goal" && goals?.length
@@ -615,7 +654,12 @@ function buildProposeSchema(mode: M.RunMode): Obj {
           required: ["metric", "op", "value"],
         },
       },
-      editable_paths: { type: "array", items: { type: "string" } },
+      editable_paths: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          'Relative file paths or glob patterns workers may edit (e.g. "src/**", "build.zig", "zig/src/families/qwen4/**"). Trailing-slash directories are normalized to "<dir>/**".',
+      },
       summary: { type: "string" },
       rationale: { type: "string" },
     },
@@ -635,6 +679,9 @@ function buildBootstrapPrompt(manifest: CampaignManifest, run: M.RunState): stri
     lines.push(
       `User-supplied primary metric: ${manifest.score.metric} (${manifest.score.direction})`,
     );
+  }
+  if (!isDefaultEditablePaths(manifest.editable_paths)) {
+    lines.push(`User-supplied editable_paths: [${manifest.editable_paths.join(", ")}]`);
   }
   if (run.bootstrap?.feedback) {
     lines.push(
@@ -901,36 +948,54 @@ export async function runTeacherBootstrap(
         `Generated thermite.yaml failed validation: ${validated.errors.join("; ")}`,
       );
     }
-    if (validated.manifest.mode === "hill_climb" && !validated.manifest.run?.trim()) {
+    const validatedManifest = validated.manifest;
+    if (validatedManifest.mode === "hill_climb" && !validatedManifest.run?.trim()) {
       return await fail('Generated hill-climb thermite.yaml must define a non-empty "run".');
     }
-    if (validated.manifest.mode === "goal" && !validated.manifest.goals?.length) {
+    if (validatedManifest.mode === "goal" && !validatedManifest.goals?.length) {
       return await fail("Generated goal thermite.yaml must define at least one goal.");
     }
 
+    let summary = acceptedProposal.summary;
+    if (!isDefaultEditablePaths(manifest.editable_paths)) {
+      const repoFiles = await activeZone.listFiles(".").catch(() => [] as string[]);
+      if (
+        repoFiles.length > 0 &&
+        !repoFiles.some((f) => matchesEditablePaths(f, validatedManifest.editable_paths))
+      ) {
+        const suggested = normalizeEditablePaths(acceptedProposal.editablePaths ?? []);
+        const suggestionNote = suggested.length
+          ? ` (Teacher suggested [${suggested.join(", ")}])`
+          : "";
+        const warning = `Warning: explicit editable_paths [${validatedManifest.editable_paths.join(", ")}] matched 0 files in the repository${suggestionNote}.`;
+        emit({ type: "bootstrap.warning", warning });
+        summary = `${summary} — ${warning}`;
+      }
+    }
+
     const includeScore =
-      validated.manifest.mode !== "goal" ||
-      Boolean(validated.manifest.scoreExplicit || acceptedProposal.score);
+      validatedManifest.mode !== "goal" ||
+      Boolean(validatedManifest.scoreExplicit || acceptedProposal.score);
     const proposal: M.BootstrapProposal = {
       yaml,
-      summary: acceptedProposal.summary,
+      summary,
       rationale: acceptedProposal.rationale,
       inspectedFiles: [...inspectedFiles].sort(),
-      ...(validated.manifest.build ? { build: validated.manifest.build } : {}),
-      ...(validated.manifest.run ? { run: validated.manifest.run } : {}),
-      ...(validated.manifest.check ? { check: validated.manifest.check } : {}),
+      ...(validatedManifest.build ? { build: validatedManifest.build } : {}),
+      ...(validatedManifest.run ? { run: validatedManifest.run } : {}),
+      ...(validatedManifest.check ? { check: validatedManifest.check } : {}),
       ...(includeScore
-        ? { metric: validated.manifest.score.metric, direction: validated.manifest.score.direction }
+        ? { metric: validatedManifest.score.metric, direction: validatedManifest.score.direction }
         : {}),
-      ...(validated.manifest.goals?.length ? { goals: validated.manifest.goals } : {}),
-      ...(validated.manifest.secondaryMetrics?.length
-        ? { secondaryMetrics: validated.manifest.secondaryMetrics }
+      ...(validatedManifest.goals?.length ? { goals: validatedManifest.goals } : {}),
+      ...(validatedManifest.secondaryMetrics?.length
+        ? { secondaryMetrics: validatedManifest.secondaryMetrics }
         : {}),
-      ...(validated.manifest.tertiaryMetrics?.length
-        ? { tertiaryMetrics: validated.manifest.tertiaryMetrics }
+      ...(validatedManifest.tertiaryMetrics?.length
+        ? { tertiaryMetrics: validatedManifest.tertiaryMetrics }
         : {}),
-      ...(validated.manifest.guards?.length ? { guards: validated.manifest.guards } : {}),
-      editablePaths: validated.manifest.editable_paths,
+      ...(validatedManifest.guards?.length ? { guards: validatedManifest.guards } : {}),
+      editablePaths: validatedManifest.editable_paths,
     };
 
     await deps.record.dispatch({

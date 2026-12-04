@@ -115,16 +115,16 @@ export function WorkbenchSubbar({
   return (
     <div
       className={cn(
-        "flex min-h-[42px] flex-none flex-wrap items-center justify-between gap-3 border-b bg-background px-4 md:px-5",
+        "no-scrollbar flex h-[42px] min-h-[42px] flex-none flex-nowrap items-center justify-between gap-3 overflow-x-auto border-b bg-background px-4 md:px-5",
         className,
       )}
     >
-      <div className="flex min-w-0 items-stretch self-stretch [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tablist]]:border-b-0">
+      <div className="flex shrink-0 items-stretch self-stretch [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:shrink-0 [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:border-b-0">
         {tabs}
         {children}
       </div>
       {right !== undefined && right !== null && (
-        <div className="flex flex-wrap items-center gap-2 py-1.5">{right}</div>
+        <div className="flex shrink-0 flex-nowrap items-center gap-2 py-1.5">{right}</div>
       )}
     </div>
   );

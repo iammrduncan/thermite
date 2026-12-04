@@ -39,10 +39,22 @@ const execFileP = promisify(execFile);
 const ip4 = (...octets: number[]) => octets.join(".");
 const DOC_PUBLIC_IP = "203.0.113.10";
 
-const assertPidDeadEsrch = (pid: number) => {
-  assert.throws(
-    () => process.kill(pid, 0),
-    (err: unknown) => err instanceof Error && "code" in err && err.code === "ESRCH",
+const assertPidDeadEsrch = async (pid: number): Promise<void> => {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    assert.ok(err instanceof Error && "code" in err && err.code === "ESRCH", String(err));
+    return;
+  }
+  const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+  if (/\)\s+[ZX]\s/.test(stat)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Process exited between checks.
+  }
+  assert.fail(
+    `Expected grandchild PID ${pid} to be dead (ESRCH or Z/X), got stat="${stat.trim()}"`,
   );
 };
 
@@ -142,7 +154,7 @@ test("jailPath, createJailedFs, spawnWallProcessGroup, and runOrphanKillProbe en
     );
     assert.equal(cancelRes.cancelled, true);
     assert.equal(cancelRes.killedFor, "cancelled");
-    assertPidDeadEsrch(Number((await fs.readFile(pidFile, "utf8")).trim()));
+    await assertPidDeadEsrch(Number((await fs.readFile(pidFile, "utf8")).trim()));
 
     assert.equal(await runOrphanKillProbe(path.join(base, "orphan-scratch")), "killed");
   } finally {

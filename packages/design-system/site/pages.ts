@@ -139,12 +139,18 @@ export const PAGES: Page[] = [
     id: "chat-trace",
     icon: MessageSquareTextIcon,
     title: "Chat & Trace",
-    sentence: "Collapsible agent traces, streaming Markdown, and chat message primitives.",
+    sentence:
+      "Collapsible agent traces, streaming Markdown, viewport-locked threads, and steering.",
     examples: [
       {
         file: "chat-trace",
         title: "TraceSteps, Markdown, Message & Bubble",
         rule: "Isolated under `@iammrduncan/magnesium/chat` with optional peer dependencies so apps without chat or live transcripts pay zero bundle bytes.",
+      },
+      {
+        file: "thread-viewport",
+        title: "ThreadViewport & SteeringComposer",
+        rule: "Zero-peer layout shell and CLI-style bottom-docked steering composer on `@iammrduncan/magnesium/parts` with auto-grow, lane selector, opt-in rule toggle, and safe-area footer.",
       },
     ],
   },

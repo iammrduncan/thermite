@@ -79,7 +79,10 @@
   user-select: text;
 }
 img.ProseMirror-separator {
+  /* biome-ignore lint/complexity/noImportantStyles: ProseMirror separator must remain inline over Tailwind preflight */
   display: inline !important;
+  /* biome-ignore lint/complexity/noImportantStyles: ProseMirror separator must never show borders */
   border: none !important;
+  /* biome-ignore lint/complexity/noImportantStyles: ProseMirror separator must never add margins */
   margin: 0 !important;
 }

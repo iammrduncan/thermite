@@ -32,19 +32,26 @@ const git = async (args: readonly string[], cwd?: string, env?: R<Record<string,
   };
   return (await execFileP("git", [...GSAFE, ...args], o).catch(onE)).stdout;
 };
-const normP = (p: string) => p.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+const normP = (p: string) =>
+  p
+    .replaceAll("\\", "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/\/+$/, "");
 const BAD_SEG = new Set(["", ".", "..", ".git", ".thermite"]);
 export function matchesEditablePaths(relPath: string, editablePaths: readonly string[]): boolean {
   const n = relPath && !relPath.includes("\0") ? normP(relPath) : "";
   if (!n || n.startsWith("/") || n.split("/").some((s) => BAD_SEG.has(s.toLowerCase())))
     return false;
   return editablePaths.some((pat) => {
-    const p = normP(pat);
+    const trimmed = pat.trim();
+    const trailingSlash = /[\\/]+$/.test(trimmed);
+    const p = normP(trimmed);
     if (!p) return false;
-    const a = p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\//g, "\0D");
+    const eff = trailingSlash && !p.endsWith("/**") && p !== "**" ? `${p}/**` : p;
+    const a = eff.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\//g, "\0D");
     const b = a.replace(/\*\*/g, "\0A").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]");
     const rx = b.replaceAll("\0D", "(?:.*/)?").replaceAll("\0A", ".*");
-    return new RegExp(/[*?]/.test(p) ? `^${rx}$` : `^${rx}(?:/.*)?$`).test(n);
+    return new RegExp(/[*?]/.test(eff) ? `^${rx}$` : `^${rx}(?:/.*)?$`).test(n);
   });
 }
 export async function validateAndDiffWorktree(wtDir: string, editable: readonly string[]) {
@@ -81,7 +88,13 @@ export async function validateAndDiffWorktree(wtDir: string, editable: readonly 
         throw valE(`Symlink targets disallowed path: ${rel}`);
     }
   }
-  if (bad.length) throw valE(`Disallowed editable path(s): ${bad.join(", ")}`, { violations: bad });
+  if (bad.length) {
+    const allowedDesc = editable.length ? editable.join(", ") : "(none)";
+    throw valE(`Disallowed editable path(s): ${bad.join(", ")} (allowed: ${allowedDesc})`, {
+      violations: bad,
+      editablePaths: [...editable],
+    });
+  }
   if (!changedFiles.length) return { changedFiles: [], patch: "" };
   const idx = path.join(os.tmpdir(), `thermite-idx-${randomBytes(6).toString("hex")}`);
   try {

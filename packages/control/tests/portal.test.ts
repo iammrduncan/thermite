@@ -74,8 +74,9 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       if (def.http.method === "POST" || def.http.method === "PATCH") {
         assert.ok(op.requestBody, `Missing requestBody for ${def.name}`);
       }
-      const res200 = (op.responses as Record<string, unknown>)?.["200"];
-      assert.ok(res200, `Missing 200 response for ${def.name}`);
+      const expectedStatus = String(def.http.status ?? 200);
+      const resOk = (op.responses as Record<string, unknown>)?.[expectedStatus];
+      assert.ok(resOk, `Missing ${expectedStatus} response for ${def.name}`);
     }
     for (const [spPath, spMethod] of [
       ["/v1/health", "get"],
@@ -88,10 +89,6 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/auth/profile", "patch"],
       ["/v1/auth/password", "post"],
       ["/v1/machines/preflight", "post"],
-      ["/v1/machines/local-host", "get"],
-      ["/v1/machines/local-host/configure", "post"],
-      ["/v1/machines/{machineId}/reverify", "post"],
-      ["/v1/providers/catalog", "get"],
       ["/v1/providers", "post"],
       ["/v1/providers/test", "post"],
       ["/v1/providers/{providerId}", "delete"],
@@ -100,12 +97,6 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       ["/v1/providers/signin/{id}", "get"],
       ["/v1/providers/signin/{id}/finish", "post"],
       ["/v1/providers/signin/{id}", "delete"],
-      ["/v1/samples/matmul-cpu", "get"],
-      ["/v1/campaigns", "get"],
-      ["/v1/events", "get"],
-      ["/v1/runs/{runId}/bootstrap/log", "get"],
-      ["/v1/runs/{runId}/attempts/{attemptId}/diff", "get"],
-      ["/v1/runs/{runId}/directives", "post"],
       ["/mcp", "post"],
     ] as const) {
       assert.ok(oa.paths[spPath]?.[spMethod], `Missing special route ${spMethod} ${spPath}`);
@@ -115,11 +106,11 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
-    assert.equal(cat.actions.length, 45);
+    assert.equal(cat.actions.length, 55);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 33);
+    assert.equal(cat.summary.nonMcpEndpoints, 23);
     const actionRoutes = new Set(cat.actions.map((a) => `${a.http.method} ${a.http.path}`));
     for (const sp of cat.specialEndpoints) {
       assert.equal(
@@ -214,16 +205,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "PATCH /v1/auth/profile",
       "POST /v1/auth/password",
       "POST /v1/machines/preflight",
-      "GET /v1/machines/local-host",
-      "POST /v1/machines/local-host/configure",
-      "POST /v1/machines/:machineId/reverify",
       "GET /v1/runs/:runId/live",
-      "GET /v1/runs/:runId/bootstrap/log",
-      "GET /v1/campaigns",
-      "GET /v1/events",
-      "GET /v1/runs/:runId/attempts/:attemptId/diff",
-      "POST /v1/runs/:runId/directives",
-      "GET /v1/providers/catalog",
       "POST /v1/providers",
       "POST /v1/providers/test",
       "DELETE /v1/providers/:providerId",
@@ -233,7 +215,6 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/providers/signin/:id/finish",
       "DELETE /v1/providers/signin/:id",
       "GET /v1/providers/signin/callback",
-      "GET /v1/samples/matmul-cpu",
       "POST /mcp",
       "GET/POST /git/:repoId.git/*",
       "WS /nats",
@@ -244,6 +225,42 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       assert.equal(sp.mcpCovered, false);
       assert.ok(sp.reason.length > 10);
     }
+
+    const connectProv = cat.specialEndpoints.find((s) => s.id === "providers.connect");
+    assert.ok(connectProv?.inputSchema);
+    const connectProps = (connectProv.inputSchema.properties ?? {}) as Record<string, unknown>;
+    const expectedConnectFields = [
+      "id",
+      "kind",
+      "name",
+      "authKind",
+      "apiShape",
+      "baseUrl",
+      "headers",
+      "config",
+      "enabled",
+      "apiKey",
+      "accessToken",
+      "refreshToken",
+      "accountId",
+      "serviceAccount",
+      "expiresAt",
+      "fields",
+      "modelIds",
+      "contextWindow",
+    ] as const;
+    assert.deepEqual(Object.keys(connectProps).sort(), [...expectedConnectFields].sort());
+    assert.deepEqual(connectProv.inputSchema.required, ["kind"]);
+    const oaConnectBody = (
+      oa.paths["/v1/providers"]?.post?.requestBody as
+        | {
+            content?: {
+              "application/json"?: { schema?: { properties?: Record<string, unknown> } };
+            };
+          }
+        | undefined
+    )?.content?.["application/json"]?.schema?.properties;
+    assert.deepEqual(Object.keys(oaConnectBody ?? {}).sort(), [...expectedConnectFields].sort());
 
     // 4. Dynamically registered plugin action appears in BOTH /v1/openapi.json and /v1/catalog.json!
     await pluginHost.load({

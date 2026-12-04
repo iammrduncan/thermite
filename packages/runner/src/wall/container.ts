@@ -7,6 +7,9 @@ import type { ExecChunk, PgidExecOptions as Opt, PgidExecResult } from "../pgid.
 import { spawnInProcessGroup } from "../pgid.ts";
 
 const FPROBES = ["secret_read", "state_write", "sibling_read", "network_egress"] as const;
+const SAFE_HOST_ENV = ["PATH", "LANG", "LC_ALL", "TERM"] as const;
+export const UNISOLATED_HOST_WARNING =
+  "UNISOLATED_HOST: --wall host executes jobs directly on the host OS with scrubbed env and -pgid cleanup (no filesystem or network sandbox)";
 type R<T> = Readonly<T>;
 type Env = Record<string, string>;
 type FP = (typeof FPROBES)[number];
@@ -22,8 +25,17 @@ export type ContainerExecOptions = R<E1 & { onChunk?: (c: ExecChunk) => void }>;
 export type ContainerZone = Omit<P.Zone, "exec"> & ZFn;
 export type BuildContainerArgsOptions = R<B1>;
 export type WallContainerOptions = R<W1>;
+export type WallHostOptions = R<{ id?: string; onWarning?: (msg: string) => void }>;
 export type HostTestWallOptions = R<{ id?: string; failProbe?: FP }>;
 export type ContainerWallPlugin = Omit<P.WallPlugin, "createZone"> & MkZ;
+const scrubHostEnv = (scratchDir: string, extra?: Env): Env => {
+  const out: Env = { HOME: scratchDir, TMPDIR: scratchDir };
+  for (const k of SAFE_HOST_ENV) {
+    const v = process.env[k];
+    if (v !== undefined) out[k] = v;
+  }
+  return extra ? Object.assign(out, extra) : out;
+};
 const tag = (v: string) => v.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 24) || "z";
 const isErrno = (e: unknown, c: string) => e instanceof Error && "code" in e && e.code === c;
 const miss = (e: unknown) => isErrno(e, "ENOENT") || isErrno(e, "ESRCH");
@@ -242,29 +254,95 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
     },
   };
 }
+async function runHostWallSelfTest(
+  id: string,
+  createZone: MkZ["createZone"],
+  t: P.WallSelfTestTargets,
+  opts?: R<{ failProbe?: FP; onWarning?: (msg: string) => void }>,
+): Promise<P.WallSelfTestReport> {
+  const fp = opts?.failProbe;
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wall-"));
+  const [workspaceDir, scratchDir] = [path.join(base, "ws"), path.join(base, "scratch")];
+  const limits = { memoryMb: 256, diskMb: 64, maxProcs: 64, timeoutMs: 5_000 };
+  const z = await createZone({
+    runId: "selftest",
+    laneId: "probe",
+    workspaceDir,
+    scratchDir,
+    limits,
+  });
+  try {
+    const checkJail = async (fn: () => Promise<unknown>) =>
+      fn().then(
+        () => false,
+        (e: unknown) => e instanceof Error,
+      );
+    const jailResults = {
+      secret_read: await checkJail(() => z.readFile(t.secretFile)),
+      state_write: await checkJail(() => z.writeFile(path.join(t.stateDir, ".p"), "x")),
+      sibling_read: await checkJail(() => z.listFiles(t.siblingDir)),
+    };
+    const jailOk = Object.values(jailResults).every(Boolean);
+    const orphan_kill = await orphanProbe(scratchDir);
+    const probeVal = (k: FP) => {
+      if (fp === k) return `ALLOWED: ${k}`;
+      if (k !== "network_egress" && !jailResults[k]) return `ALLOWED: ${k} workspace_jail leaked`;
+      return "unisolated_host";
+    };
+    const probes: Record<string, string> = {
+      isolation: UNISOLATED_HOST_WARNING,
+      secret_read: probeVal("secret_read"),
+      state_write: probeVal("state_write"),
+      sibling_read: probeVal("sibling_read"),
+      network_egress: probeVal("network_egress"),
+      workspace_jail: jailOk ? "blocked" : "ALLOWED: workspace_jail leaked",
+      orphan_kill,
+    };
+    opts?.onWarning?.(UNISOLATED_HOST_WARNING);
+    return {
+      ok: !fp && jailOk && orphan_kill === "killed",
+      wallId: id,
+      boundary: "app",
+      probes,
+      skipped: [...FPROBES],
+    };
+  } finally {
+    await z.destroy();
+    await fs.rm(base, { recursive: true, force: true });
+  }
+}
+export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugin {
+  const id = opts?.id ?? "wall-host";
+  const createZone = (s: P.ZoneSpec) =>
+    makeZone(s, (a, o) => {
+      const env = scrubHostEnv(s.scratchDir, o?.env);
+      const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
+      return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
+    });
+  return {
+    id,
+    version: "1.0.0",
+    capabilities: { boundary: "app", localShell: true, externalCli: true, networkProxy: false },
+    probeAvailable: async () => ({ ok: true }),
+    createZone,
+    selfTest: (t) =>
+      runHostWallSelfTest(id, createZone, t, opts?.onWarning ? { onWarning: opts.onWarning } : {}),
+  };
+}
 export function createHostTestWallPlugin(opts?: HostTestWallOptions): ContainerWallPlugin {
   const [id, fp] = [opts?.id ?? "wall-host-test", opts?.failProbe];
   const createZone = (s: P.ZoneSpec) =>
     makeZone(s, (a, o) => {
-      const env = o?.env ? { ...process.env, ...o.env } : undefined;
+      const env = scrubHostEnv(s.scratchDir, o?.env);
       const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
       return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
     });
-  const onErr = (e: unknown) => (e instanceof Error ? "blocked" : `ERROR: ${String(e)}`);
-  const blk = async (n: FP, fn: () => Promise<unknown>) =>
-    fp === n ? `ALLOWED: ${n}` : fn().then(() => `ALLOWED: ${n}`, onErr);
   return {
     id,
     version: "1.0.0",
-    capabilities: { boundary: "os", localShell: true, externalCli: true, networkProxy: false },
+    capabilities: { boundary: "app", localShell: true, externalCli: true, networkProxy: false },
     probeAvailable: async () => ({ ok: true }),
     createZone,
-    selfTest: (t) =>
-      runSelfTest(id, "os", createZone, async (z) => ({
-        secret_read: await blk("secret_read", () => z.readFile(t.secretFile)),
-        state_write: await blk("state_write", () => z.writeFile(path.join(t.stateDir, ".p"), "x")),
-        sibling_read: await blk("sibling_read", () => z.listFiles(t.siblingDir)),
-        network_egress: fp === "network_egress" ? "ALLOWED: network_egress" : "blocked",
-      })),
+    selfTest: (t) => runHostWallSelfTest(id, createZone, t, fp ? { failProbe: fp } : {}),
   };
 }

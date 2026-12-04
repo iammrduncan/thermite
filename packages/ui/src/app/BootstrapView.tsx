@@ -6,6 +6,7 @@ import {
   CopyIcon,
   FileCode2Icon,
   LoaderCircleIcon,
+  PencilIcon,
   PlayIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -14,6 +15,19 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
+import {
+  applyProposalEditsToYaml,
+  type BootstrapGoalDraft as GoalDraft,
+  type BootstrapMetricDraft as MetricDraft,
+  nextBootstrapRowKey,
+  type ProposalEditDraft,
+  proposalToDraft,
+} from "./bootstrap-helpers.ts";
+import {
+  isAllEditablePaths,
+  parseEditablePathsFromYaml,
+  parseEditablePathsInput,
+} from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
 import { formatUsageCompact, formatUsageTooltip, notifyRunsChanged } from "./ui.tsx";
 
@@ -25,48 +39,6 @@ const DEFAULT_STAGES = [
   { id: "proposing", label: "Proposing config" },
   { id: "validating", label: "Validating YAML" },
 ] as const;
-
-type MetricDraft = {
-  key: string;
-  metric: string;
-  direction: Api.MetricDirection;
-  unit: string;
-  label: string;
-};
-
-type GuardDraft = {
-  key: string;
-  metric: string;
-  op: Api.GuardOp;
-  value: string;
-  label: string;
-};
-
-type GoalDraft = {
-  key: string;
-  id: string;
-  run: string;
-  metric: string;
-  op: "" | Api.GuardOp;
-  value: string;
-  review: boolean;
-};
-
-let bootstrapRowSeq = 0;
-const nextBootstrapRowKey = (prefix: string) => `${prefix}-${++bootstrapRowSeq}`;
-
-type ProposalEditDraft = {
-  build: string;
-  run: string;
-  check: string;
-  metric: string;
-  direction: Api.MetricDirection;
-  goals: GoalDraft[];
-  secondaryMetrics: MetricDraft[];
-  tertiaryMetrics: MetricDraft[];
-  guards: GuardDraft[];
-  editablePaths: string;
-};
 
 interface ToolCallRow {
   key: string;
@@ -86,25 +58,6 @@ interface ParsedBootstrapStream {
   tools: readonly ToolCallRow[];
   error: string;
   ready: boolean;
-}
-
-const YAML_NUM_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
-const YAML_LITS = new Set(["true", "false", "null", "~"]);
-
-function yamlScalar(value: string, inFlow = false): string {
-  if (!value) return '""';
-  const trimmed = value.trim();
-  const unsafeStart = /^[-?:,[\]{}#&*!|>'"%@`]/.test(value);
-  const unsafeBody =
-    value !== trimmed ||
-    /[\r\n\t"']/.test(value) ||
-    value.includes(": ") ||
-    value.endsWith(":") ||
-    value.includes(" #") ||
-    YAML_LITS.has(value) ||
-    YAML_NUM_RE.test(value) ||
-    (inFlow && /[,{}[\]]/.test(value));
-  return unsafeStart || unsafeBody ? JSON.stringify(value) : value;
 }
 
 function formatElapsed(startedAtMs: number, nowMs: number): string {
@@ -290,168 +243,6 @@ function reduceBootstrapStream(
   }
 
   return { thinking, output, stage, stageMessage, seenStages, tools, error, ready };
-}
-
-function proposalToDraft(
-  p?: Api.BootstrapProposal,
-  mode?: Api.RunDetail["mode"],
-): ProposalEditDraft {
-  return {
-    build: p?.build ?? "",
-    run: p?.run ?? "",
-    check: p?.check ?? "",
-    metric: p?.metric ?? (mode === "goal" ? "" : "time_ms"),
-    direction: p?.direction ?? "min",
-    goals: (p?.goals ?? []).map((g) => ({
-      key: nextBootstrapRowKey("goal"),
-      id: g.id,
-      run: g.run,
-      metric: g.metric ?? "",
-      op: g.op ?? "",
-      value: g.value !== undefined ? String(g.value) : "",
-      review: Boolean(g.review),
-    })),
-    secondaryMetrics: (p?.secondaryMetrics ?? []).map((m) => ({
-      key: nextBootstrapRowKey("sec"),
-      metric: m.metric,
-      direction: m.direction ?? "min",
-      unit: m.unit ?? "",
-      label: m.label ?? "",
-    })),
-    tertiaryMetrics: (p?.tertiaryMetrics ?? []).map((m) => ({
-      key: nextBootstrapRowKey("ter"),
-      metric: m.metric,
-      direction: m.direction ?? "min",
-      unit: m.unit ?? "",
-      label: m.label ?? "",
-    })),
-    guards: (p?.guards ?? []).map((g) => ({
-      key: nextBootstrapRowKey("grd"),
-      metric: g.metric,
-      op: g.op,
-      value: String(g.value),
-      label: g.label ?? "",
-    })),
-    editablePaths: (p?.editablePaths ?? []).join(", "),
-  };
-}
-
-const MANAGED_TOP_KEYS = new Set([
-  "build",
-  "run",
-  "check",
-  "score",
-  "goals",
-  "secondary_metrics",
-  "secondaryMetrics",
-  "tertiary_metrics",
-  "tertiaryMetrics",
-  "guards",
-  "editable_paths",
-]);
-
-function applyProposalEditsToYaml(
-  baseYaml: string,
-  edits: ProposalEditDraft,
-  mode: Api.RunDetail["mode"],
-): string {
-  const kept: string[] = [];
-  let liveLine = "";
-  let skippingBlock = false;
-
-  for (const rawLine of baseYaml.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    const indent = rawLine.length - rawLine.trimStart().length;
-    if (skippingBlock) {
-      if (!trimmed || indent > 0) continue;
-      skippingBlock = false;
-    }
-    if (indent === 0 && trimmed && !trimmed.startsWith("#")) {
-      const colon = trimmed.indexOf(":");
-      if (colon > 0) {
-        const key = trimmed.slice(0, colon).trim();
-        if (MANAGED_TOP_KEYS.has(key)) {
-          skippingBlock = true;
-          continue;
-        }
-        if (key === "live") {
-          liveLine = rawLine;
-          continue;
-        }
-      }
-    }
-    kept.push(rawLine);
-  }
-
-  while (kept.length > 0 && !kept[kept.length - 1]?.trim()) kept.pop();
-
-  const out = [...kept];
-  if (edits.build.trim()) out.push(`build: ${yamlScalar(edits.build.trim())}`);
-  if (edits.run.trim()) out.push(`run: ${yamlScalar(edits.run.trim())}`);
-  if (edits.check.trim()) out.push(`check: ${yamlScalar(edits.check.trim())}`);
-
-  if (mode !== "goal" || edits.metric.trim()) {
-    const metric = edits.metric.trim() || "time_ms";
-    out.push(`score: { metric: ${yamlScalar(metric, true)}, direction: ${edits.direction} }`);
-  }
-
-  const validGoals = edits.goals.filter((g) => g.id.trim() && g.run.trim());
-  if (validGoals.length > 0) {
-    out.push("goals:");
-    for (const g of validGoals) {
-      const parts = [
-        `id: ${yamlScalar(g.id.trim(), true)}`,
-        `run: ${yamlScalar(g.run.trim(), true)}`,
-      ];
-      if (g.metric.trim()) parts.push(`metric: ${yamlScalar(g.metric.trim(), true)}`);
-      if (g.op) parts.push(`op: ${JSON.stringify(g.op)}`);
-      const num = g.value.trim() !== "" ? Number(g.value.trim()) : Number.NaN;
-      if (Number.isFinite(num)) parts.push(`value: ${num}`);
-      if (g.review) parts.push("review: true");
-      out.push(`  - { ${parts.join(", ")} }`);
-    }
-  }
-
-  const emitMetricList = (key: string, items: readonly MetricDraft[]) => {
-    const valid = items.filter((m) => m.metric.trim());
-    if (!valid.length) return;
-    out.push(`${key}:`);
-    for (const m of valid) {
-      const parts = [`metric: ${yamlScalar(m.metric.trim(), true)}`, `direction: ${m.direction}`];
-      if (m.unit.trim()) parts.push(`unit: ${yamlScalar(m.unit.trim(), true)}`);
-      if (m.label.trim()) parts.push(`label: ${yamlScalar(m.label.trim(), true)}`);
-      out.push(`  - { ${parts.join(", ")} }`);
-    }
-  };
-  emitMetricList("secondary_metrics", edits.secondaryMetrics);
-  emitMetricList("tertiary_metrics", edits.tertiaryMetrics);
-
-  const validGuards = edits.guards
-    .map((g) => ({ ...g, num: g.value.trim() !== "" ? Number(g.value.trim()) : Number.NaN }))
-    .filter((g) => g.metric.trim() && Number.isFinite(g.num));
-  if (validGuards.length > 0) {
-    out.push("guards:");
-    for (const g of validGuards) {
-      const parts = [
-        `metric: ${yamlScalar(g.metric.trim(), true)}`,
-        `op: ${JSON.stringify(g.op)}`,
-        `value: ${g.num}`,
-      ];
-      if (g.label.trim()) parts.push(`label: ${yamlScalar(g.label.trim(), true)}`);
-      out.push(`  - { ${parts.join(", ")} }`);
-    }
-  }
-
-  const paths = edits.editablePaths
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (paths.length > 0) {
-    out.push(`editable_paths: [${paths.map((p) => yamlScalar(p, true)).join(", ")}]`);
-  }
-
-  if (liveLine) out.push(liveLine);
-  return out.join("\n");
 }
 
 function BootstrapThinkingLog({
@@ -695,6 +486,13 @@ export function BootstrapView({
     [proposal?.yaml, edits, run.mode],
   );
   const activeYaml = rawYamlMode ? rawYaml : generatedYaml;
+  const activeEditablePaths = useMemo(() => {
+    const raw = rawYamlMode
+      ? parseEditablePathsFromYaml(rawYaml)
+      : parseEditablePathsInput(edits.editablePaths);
+    return [...new Set(raw)];
+  }, [rawYamlMode, rawYaml, edits.editablePaths]);
+  const editableAllFiles = isAllEditablePaths(activeEditablePaths);
 
   const onCopyYaml = () => {
     void M.copyText(activeYaml).then((ok) => {
@@ -972,6 +770,29 @@ export function BootstrapView({
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-1.5 border-t pt-2.5">
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-quiet">
+              <PencilIcon className="size-3.5" aria-hidden="true" />
+              {editableAllFiles
+                ? "Editable paths (all):"
+                : `Editable paths (${activeEditablePaths.length}):`}
+            </span>
+            {editableAllFiles ? (
+              <code className="max-w-full break-all rounded-sm border border-border bg-sidebar px-1.5 py-0.5 font-mono text-[11px] text-soft">
+                ** (all repo files)
+              </code>
+            ) : (
+              activeEditablePaths.map((p) => (
+                <code
+                  key={p}
+                  className="max-w-full break-all rounded-sm border border-brand-accent/40 bg-sidebar px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                >
+                  {p}
+                </code>
+              ))
+            )}
+          </div>
+
           {proposal?.inspectedFiles && proposal.inspectedFiles.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 border-t pt-2.5">
               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-quiet">
@@ -1115,16 +936,22 @@ export function BootstrapView({
                                 onChange={(e) => updateGoalRow(idx, { value: e.target.value })}
                                 className="h-7.5 max-w-none font-mono text-xs"
                               />
-                              <label className="inline-flex cursor-pointer items-center gap-1.5 px-1 text-xs text-soft">
-                                <input
-                                  type="checkbox"
+                              <div className="inline-flex items-center gap-1.5 px-1 text-xs text-soft">
+                                <P.Checkbox
+                                  id={`${id}-goal-review-${idx}`}
                                   checked={g.review}
                                   disabled={Boolean(submitting)}
-                                  onChange={(e) => updateGoalRow(idx, { review: e.target.checked })}
-                                  className="size-3.5 accent-brand-accent"
+                                  onCheckedChange={(v) =>
+                                    updateGoalRow(idx, { review: v === true })
+                                  }
                                 />
-                                <span>Review</span>
-                              </label>
+                                <label
+                                  htmlFor={`${id}-goal-review-${idx}`}
+                                  className="cursor-pointer select-none"
+                                >
+                                  Review
+                                </label>
+                              </div>
                             </div>
                           </div>
                         ))}
@@ -1434,20 +1261,32 @@ export function BootstrapView({
                 </div>
 
                 <div className="flex flex-col gap-1.5 border-t pt-3">
-                  <label
-                    htmlFor={`${id}-b-paths`}
-                    className="text-xs font-semibold text-foreground"
-                  >
-                    Editable paths (comma-separated)
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor={`${id}-b-paths`}
+                      className="text-xs font-semibold text-foreground"
+                    >
+                      Editable paths (comma-separated)
+                    </label>
+                    <span className="font-mono text-[11px] text-quiet">
+                      {editableAllFiles
+                        ? "All files (**)"
+                        : `${activeEditablePaths.length} ${activeEditablePaths.length === 1 ? "pattern" : "patterns"}`}
+                    </span>
+                  </div>
                   <M.TextInput
                     id={`${id}-b-paths`}
                     value={edits.editablePaths}
                     disabled={Boolean(submitting)}
-                    placeholder="src/**, include/**"
+                    placeholder="Leave blank for all files (**), or e.g. src/**, zig/**"
                     onChange={(e) => setEdits((p) => ({ ...p, editablePaths: e.target.value }))}
                     className="max-w-none font-mono text-xs"
                   />
+                  <p className="text-[11.5px] text-quiet">
+                    Workers may only modify files matching these patterns; edits outside this list
+                    are rejected. Leave blank (or <span className="font-mono">**</span>) to allow
+                    edits anywhere in the repository.
+                  </p>
                 </div>
               </>
             )}

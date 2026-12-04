@@ -435,11 +435,16 @@ test("plugins.list surfaces optional uiEntry for enabled plugins and omits it wh
         },
       },
       setup(t) {
-        t.route("GET", "/ui.js", () => ({
-          status: 200,
-          headers: { "content-type": "text/javascript; charset=utf-8" },
-          body: "export const loaded = true;\n",
-        }));
+        t.route(
+          "GET",
+          "/ui.js",
+          () => ({
+            status: 200,
+            headers: { "content-type": "text/javascript; charset=utf-8" },
+            body: "export const loaded = true;\n",
+          }),
+          { auth: "public" },
+        );
       },
     });
     await pluginHost.load({
@@ -451,7 +456,7 @@ test("plugins.list surfaces optional uiEntry for enabled plugins and omits it wh
         extensions: { "com.usethermite": { minThermite: "1.0.0" } },
       },
       setup(t) {
-        t.route("GET", "/ping", () => ({ status: 200, body: { ok: true } }));
+        t.route("GET", "/ping", () => ({ status: 200, body: { ok: true } }), { auth: "public" });
       },
     });
 

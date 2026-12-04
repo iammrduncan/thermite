@@ -2,7 +2,7 @@ import type * as A from "../api/index.ts";
 import { assertPluginCapability } from "../api/index.ts";
 import { ThermiteError, type ThermiteErrorCode } from "../errors.ts";
 import type { DomainEvent } from "../machine/index.ts";
-import type { PolicyGrant } from "../policy/index.ts";
+import { type Capability, CORE_CAPABILITIES, type PolicyGrant } from "../policy/index.ts";
 import { compareSemver, DEFAULT_PLUGIN_BREAKS, type PluginBreakRule, unfit } from "./fit.ts";
 import type { HarnessPlugin } from "./harness.ts";
 import type * as K from "./kb.ts";
@@ -15,7 +15,14 @@ type WT = W.WallSelfTestTargets;
 type Ok = { ok: boolean };
 type Proof<V, R> = { value: V; verified: boolean; report: R | null };
 type PM<V, R> = Map<string, Proof<V, R>>;
-type Ep<H> = { pluginName: string; method?: string; path: string; fullPath: string; handler: H };
+type Ep<H> = {
+  pluginName: string;
+  method?: string;
+  path: string;
+  fullPath: string;
+  handler: H;
+  auth?: T.PluginEndpointAuth;
+};
 type EvFn = (ev: DomainEvent) => void | Promise<void>;
 type Cleanup = () => void | Promise<void>;
 type L1 = { manifest: PluginManifest; controller: AbortController };
@@ -39,12 +46,43 @@ const noSql: T.PluginSql = () => Promise.reject(err("INTERNAL", "No SQL configur
 const okOf = <V, R>(m: PM<V, R>, id: string) =>
   m.get(id)?.verified ? (m.get(id)?.value ?? null) : null;
 
-function mount<H>(plugin: string, raw: string, handler: H, method?: string) {
+const CORE_ENDPOINT_CAPS: ReadonlySet<string> = new Set(CORE_CAPABILITIES.filter((c) => c !== "*"));
+
+function normalizeEndpointAuth(
+  plugin: string,
+  auth: T.PluginEndpointAuth | undefined,
+): T.PluginEndpointAuth | undefined {
+  if (auth === undefined) return undefined;
+  if (auth === "public" || auth === "authenticated" || auth === "owner") return auth;
+  if (typeof auth === "object" && auth !== null && typeof auth.capability === "string") {
+    const cap = auth.capability.trim();
+    if (!cap || cap === "*") throw err("VALIDATION_ERROR", `Invalid route capability "${cap}".`);
+    if (!CORE_ENDPOINT_CAPS.has(cap)) assertPluginCapability(plugin, cap);
+    return { capability: cap as Capability };
+  }
+  throw err("VALIDATION_ERROR", "Invalid plugin endpoint auth option.");
+}
+
+function mount<H>(
+  plugin: string,
+  raw: string,
+  handler: H,
+  method?: string,
+  opts?: T.PluginEndpointOptions,
+) {
   const path = raw.trim().replace(/^\/?/, "/");
   if (/\0|(?:^|\/)\.\.(?:\/|$)/.test(path)) throw err("VALIDATION_ERROR", `Bad path "${raw}"`);
+  const auth = normalizeEndpointAuth(plugin, opts?.auth);
   const fullPath = `/v1/plugins/${plugin}${path === "/" ? "" : path}`;
   const m = method?.toUpperCase();
-  const entry: Ep<H> = { pluginName: plugin, ...(m ? { method: m } : {}), path, fullPath, handler };
+  const entry: Ep<H> = {
+    pluginName: plugin,
+    ...(m ? { method: m } : {}),
+    path,
+    fullPath,
+    handler,
+    ...(auth !== undefined ? { auth } : {}),
+  };
   return { key: m ? `${m} ${fullPath}` : fullPath, entry };
 }
 function satisfiesRange(ver: string, range: string): boolean {
@@ -181,8 +219,8 @@ export function createPluginHost(opts: PluginHostOptions) {
         rec.undo.push(() => opts.unregisterPluginActions?.(name));
         for (const b of bindings) put(reg.actions, b.def.name, b, "Action");
       },
-      route: (m, raw, h) => putEp(reg.routes, mount(name, raw, h, m), "Route"),
-      socket: (raw, h) => putEp(reg.sockets, mount(name, raw, h), "Socket"),
+      route: (m, raw, h, o) => putEp(reg.routes, mount(name, raw, h, m, o), "Route"),
+      socket: (raw, h, o) => putEp(reg.sockets, mount(name, raw, h, undefined, o), "Socket"),
       callAction: async (act, input, callerGrant) => {
         if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
         if (callerGrant !== undefined) {

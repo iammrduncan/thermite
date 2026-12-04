@@ -33,12 +33,21 @@ Optional plugins that extend Thermite Control and thin hardware runners without 
 | [`device-rocm`](./device-rocm/README.md) | Runner (`DevicePlugin`) | *(none)* | AMD ROCm GPU device discovery, allocation, drain checks, and `-pgid` measurement via `rocm-smi` and `/dev/kfd`. |
 | [`device-vulkan`](./device-vulkan/README.md) | Runner (`DevicePlugin`) | *(none)* | Vulkan GPU device discovery, allocation, and measurement supporting Linux DRM/Mesa and macOS MoltenVK. |
 
+### Themes (CSS-Only Packs)
+
+| Plugin | Surfaces | Postgres schema | Summary |
+| --- | --- | --- | --- |
+| [`theme-dracula`](./theme-dracula/plugin.json) | Control + UI (`theme.css`) | *(none)* | Dracula dark and Alucard light theme pack (`plugin.json` + `theme.css`). |
+| [`theme-high-contrast`](./theme-high-contrast/plugin.json) | Control + UI (`theme.css`) | *(none)* | WCAG AAA high-contrast surfaces, borders, and semantic colors for Light and Dark modes. |
+| [`theme-slate`](./theme-slate/plugin.json) | Control + UI (`theme.css`) | *(none)* | Cool blue-slate surfaces with crisp indigo accents for Light and Dark modes. |
+
 ## How plugins integrate with Core
 
 - **Manifest contract (`plugin.json`):** Every plugin declares `name`, `version`, `description`, `license`, and `extensions["com.usethermite"]` (`minThermite`, optional `control`, `runner`, `page`, `uiEntry`, `migrations`, `uiSlots`, `settings`, `needs`), validated by `PluginManifestSchema` in [`packages/core/src/plugin/manifest.ts`](../packages/core/src/plugin/manifest.ts).
 - **Zero idle cost when disabled:** Core boots and runs campaigns with zero plugin tables, background workers, or UI bundles loaded until a plugin is explicitly enabled.
 - **Database isolation:** Plugins that store state receive a scoped `PluginSql` from `createPluginSql(sql, name)` whose `search_path` is confined to `plugin_<name>` (hyphens replaced with underscores).
-- **Door & policy parity:** Plugin actions registered with `definePluginAction` are gated by `PolicyGrant` capabilities (`<plugin>:read`, `<plugin>:manage`, `<plugin>:pair`) and exposed over REST and MCP automatically.
+- **Door & policy parity:** Plugin actions registered with `definePluginAction` are gated by `PolicyGrant` capabilities (`<plugin>:read`, `<plugin>:manage`, `<plugin>:pair`) and exposed over REST, MCP, and dynamic CLI (`thermite plugin` / `/v1/catalog.json`) automatically.
+- **Explicit endpoint auth (default-deny):** Every raw HTTP route (`t.route(...)`) and WebSocket (`t.socket(...)`) must declare an explicit `auth` policy (`"public" | "authenticated" | "owner" | { capability }`). Unannotated registrations fail closed (`403`), non-public plugin WebSockets enforce same-origin `Origin` checks, and `npm run check:boundaries` verifies both endpoint `auth` declarations and `package.json` dependency hygiene.
 - **Bounded UI slots:** Plugins with `uiEntry` (`/v1/plugins/<name>/...`) serve browser ESM modules that mount into declared slots via `window.__THERMITE_PLUGIN_RUNTIME__`.
 - **Runner resolution:** `loadRunnerPluginModule(slug)` loads `./runner` adapters from `THERMITE_PLUGINS_DIR` when set, or falls back to the repository `plugins/<slug>/` directory and `@thermite/plugin-<slug>/runner`.
 
@@ -49,6 +58,7 @@ Run all plugin unit tests and typecheck every plugin `tsconfig.json` from the re
 ```sh
 node scripts/test.mjs 'plugins/*/tests/*.test.ts'
 npm run typecheck
+npm run check:boundaries
 ```
 
 To run an individual plugin's tests:

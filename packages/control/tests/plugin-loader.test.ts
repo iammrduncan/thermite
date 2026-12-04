@@ -98,7 +98,7 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
         const rows = await t.sql.unsafe("SELECT v FROM kv WHERE k = $1", ["hello"]);
         const sec = await t.secrets.get("tok");
         return { status: 200, body: { greeting: rows[0]?.v, secretOk: sec === "sealed-ok" } };
-      });
+      }, { auth: "public" });
     },
   };
 }

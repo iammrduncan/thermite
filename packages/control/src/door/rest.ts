@@ -3,12 +3,12 @@ import { THERMITE_VERSION } from "@thermite/core";
 import * as Api from "@thermite/core/api";
 import { assertSubjectToken } from "@thermite/core/bus";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
-import type { PluginHost, PluginSql } from "@thermite/core/plugin";
+import type { PluginEndpointAuth, PluginHost, PluginSql } from "@thermite/core/plugin";
 import { type Capability, evaluatePolicy } from "@thermite/core/policy";
 import { z } from "zod";
 import * as A from "../auth/index.ts";
-import type { ControlBus, SubscriptionHandle } from "../bus/index.ts";
-import { MATMUL_CPU_SAMPLE_YAML } from "../campaigns/index.ts";
+import type { ControlBus, LiveMessage, SubscriptionHandle } from "../bus/index.ts";
+import type { RunLiveBuffer } from "../engine/live-buffer.ts";
 import type { ProviderModelCache } from "../providers/cache.ts";
 import * as Prov from "../providers/index.ts";
 import {
@@ -17,11 +17,8 @@ import {
   type ResolveProviderHost,
   verifySafeProviderHost,
 } from "../providers/ssrf.ts";
-import type { ControlRecord } from "../record/index.ts";
-import * as LH from "./local-host.ts";
 import { handleMcpRpc, rpcError } from "./mcp.ts";
 import * as Ptl from "./portal.ts";
-import * as RD from "./run-data.ts";
 
 const MAX_BODY = 2 * 1024 * 1024;
 const MCP_ERR: Record<string, number> = {
@@ -32,26 +29,6 @@ const MCP_ERR: Record<string, number> = {
 const SPA_STATIC = new Set(
   "/onboarding /home /compute /knowledge /campaigns /explorer /setup /profile".split(" "),
 );
-const CONNECT_PROVIDER_SCHEMA = z.object({
-  id: z.string().optional(),
-  kind: z.string().trim().min(1),
-  name: z.string().optional(),
-  authKind: Prov.AuthKindSchema.optional(),
-  apiShape: Prov.ApiShapeSchema.optional(),
-  baseUrl: z.string().optional(),
-  headers: z.record(z.string(), z.string()).optional(),
-  config: z.record(z.string(), z.unknown()).optional(),
-  enabled: z.boolean().optional(),
-  apiKey: z.string().optional(),
-  accessToken: z.string().optional(),
-  refreshToken: z.string().optional(),
-  accountId: z.string().optional(),
-  serviceAccount: z.string().optional(),
-  expiresAt: z.number().finite().optional(),
-  fields: z.record(z.string(), z.string()).optional(),
-  modelIds: z.array(z.string()).optional(),
-  contextWindow: z.number().int().positive().nullable().optional(),
-});
 const START_SIGNIN_SCHEMA = z.object({
   kind: z.string().trim().min(1),
   way: z.enum(["device", "redirect", "paste"]).optional(),
@@ -129,12 +106,168 @@ export type TestProviderResult = Readonly<{
   error?: S;
 }>;
 export type { ResolveProviderHost };
-export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
-export type BootstrapLogResponse = Readonly<{ entries: readonly Obj[] }>;
-export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
+export type RestNonActionBucket =
+  | "owner_session_credential"
+  | "auth_session"
+  | "transport"
+  | "static_ui"
+  | "meta"
+  | "plugin_mount";
+export type RestNonActionEntry = Readonly<{
+  method: "GET" | "POST" | "PATCH" | "DELETE" | "*";
+  path: S;
+  bucket: RestNonActionBucket;
+  reason: S;
+}>;
+export const REST_NON_ACTION_ALLOWLIST: readonly RestNonActionEntry[] = [
+  { method: "GET", path: "/", bucket: "static_ui", reason: "Web app SPA HTML shell." },
+  { method: "GET", path: "/index.html", bucket: "static_ui", reason: "Web app SPA HTML shell." },
+  { method: "GET", path: "/:spaRoute", bucket: "static_ui", reason: "SPA deep-link redirect." },
+  { method: "GET", path: "/docs", bucket: "static_ui", reason: "API Portal HTML shell." },
+  { method: "GET", path: "/docs/", bucket: "static_ui", reason: "API Portal HTML shell." },
+  { method: "GET", path: "/docs/favicon.svg", bucket: "static_ui", reason: "API Portal favicon." },
+  { method: "GET", path: "/favicon.svg", bucket: "static_ui", reason: "Web app favicon." },
+  { method: "GET", path: "/docs/assets/*", bucket: "static_ui", reason: "Portal static assets." },
+  { method: "GET", path: "/assets/*", bucket: "static_ui", reason: "Web app static assets." },
+  { method: "GET", path: "/v1/openapi.json", bucket: "meta", reason: "Generated OpenAPI spec." },
+  { method: "GET", path: "/v1/catalog.json", bucket: "meta", reason: "Generated API catalog." },
+  {
+    method: "GET",
+    path: "/v1/dev/demo-tokens",
+    bucket: "meta",
+    reason: "Optional dev demo tokens.",
+  },
+  {
+    method: "GET",
+    path: "/v1/health",
+    bucket: "transport",
+    reason: "Unauthenticated liveness probe.",
+  },
+  {
+    method: "GET",
+    path: "/v1/auth/status",
+    bucket: "auth_session",
+    reason: "Session bootstrap probe.",
+  },
+  {
+    method: "POST",
+    path: "/v1/auth/bootstrap",
+    bucket: "auth_session",
+    reason: "One-time owner setup cookie.",
+  },
+  {
+    method: "POST",
+    path: "/v1/auth/login",
+    bucket: "auth_session",
+    reason: "Browser cookie login.",
+  },
+  {
+    method: "POST",
+    path: "/v1/auth/logout",
+    bucket: "auth_session",
+    reason: "Browser cookie logout.",
+  },
+  {
+    method: "GET",
+    path: "/v1/auth/me",
+    bucket: "auth_session",
+    reason: "Caller auth introspection.",
+  },
+  {
+    method: "GET",
+    path: "/v1/auth/profile",
+    bucket: "owner_session_credential",
+    reason: "Owner account profile read.",
+  },
+  {
+    method: "PATCH",
+    path: "/v1/auth/profile",
+    bucket: "owner_session_credential",
+    reason: "Owner account profile mutation.",
+  },
+  {
+    method: "POST",
+    path: "/v1/auth/password",
+    bucket: "owner_session_credential",
+    reason: "Owner password rotation.",
+  },
+  {
+    method: "POST",
+    path: "/v1/providers",
+    bucket: "owner_session_credential",
+    reason: "Seal provider credentials.",
+  },
+  {
+    method: "POST",
+    path: "/v1/providers/signin/start",
+    bucket: "owner_session_credential",
+    reason: "Start OAuth/device sign-in.",
+  },
+  {
+    method: "GET",
+    path: "/v1/providers/signin/callback",
+    bucket: "transport",
+    reason: "OAuth PKCE browser redirect callback.",
+  },
+  {
+    method: "GET",
+    path: "/v1/providers/signin/:id",
+    bucket: "owner_session_credential",
+    reason: "Poll OAuth/device sign-in.",
+  },
+  {
+    method: "POST",
+    path: "/v1/providers/signin/:id/finish",
+    bucket: "owner_session_credential",
+    reason: "Exchange pasted OAuth code.",
+  },
+  {
+    method: "DELETE",
+    path: "/v1/providers/signin/:id",
+    bucket: "owner_session_credential",
+    reason: "Cancel OAuth/device sign-in.",
+  },
+  {
+    method: "POST",
+    path: "/v1/providers/test",
+    bucket: "owner_session_credential",
+    reason: "Probe provider credentials.",
+  },
+  {
+    method: "PATCH",
+    path: "/v1/providers/:providerId/endpoint",
+    bucket: "owner_session_credential",
+    reason: "Update sealed provider base URL.",
+  },
+  {
+    method: "DELETE",
+    path: "/v1/providers/:providerId",
+    bucket: "owner_session_credential",
+    reason: "Delete provider and sealed secret.",
+  },
+  {
+    method: "GET",
+    path: "/v1/runs/:runId/live",
+    bucket: "transport",
+    reason: "Long-lived SSE stream.",
+  },
+  {
+    method: "POST",
+    path: "/v1/machines/preflight",
+    bucket: "transport",
+    reason: "Pre-enrollment join-token check.",
+  },
+  { method: "POST", path: "/mcp", bucket: "transport", reason: "JSON-RPC 2.0 MCP transport." },
+  {
+    method: "*",
+    path: "/v1/plugins/*",
+    bucket: "plugin_mount",
+    reason: "Auth-annotated plugin HTTP routes.",
+  },
+] as const;
+export const REST_AD_HOC_ALLOWLIST = REST_NON_ACTION_ALLOWLIST;
 type O1 = {
   door: Api.DoorExecutor;
-  record?: ControlRecord;
   sql: PluginSql;
   bus?: ControlBus;
   pluginHost?: PluginHost;
@@ -147,17 +280,12 @@ type O2 = {
   now?: () => number;
   devDemoTokens?: () => Obj;
   portalDistDir?: S;
-  dataDir?: S;
-  reposDir?: S;
-  controlRequestsDir?: S;
-  machineTransports?: ReadonlyMap<S, S>;
   providerStore?: Prov.ProviderStore;
   providerModelCache?: ProviderModelCache;
   oauthFetch?: typeof fetch;
   testProvider?: (input: TestProviderInput) => Promise<TestProviderResult>;
   resolveProviderHost?: ResolveProviderHost;
-  onReverifyMachine?: OnReverifyMachine;
-  getBootstrapLog?: GetBootstrapLog;
+  liveBuffer?: RunLiveBuffer;
 };
 export type RestHandlerOptions = Readonly<O1 & O2>;
 const str = String;
@@ -232,6 +360,7 @@ async function streamRunLive(
   res: ServerResponse,
   runId: S,
   bus?: ControlBus,
+  liveBuffer?: RunLiveBuffer,
 ): Promise<true> {
   let safeId: S;
   try {
@@ -241,15 +370,25 @@ async function streamRunLive(
   }
   let closed = false;
   let ready = false;
-  const pending: S[] = [];
+  let snapshotLastSeq = 0;
+  const pending: LiveMessage[] = [];
   let sub: SubscriptionHandle | null = null;
   const writeSse = (c: S) => {
     if (closed || res.writableEnded || res.destroyed) return;
-    if (!ready) {
-      if (pending.length < 256) pending.push(c);
-      return;
-    }
     res.write(c);
+  };
+  const shouldEmitLive = (m: LiveMessage): boolean => {
+    if (snapshotLastSeq > 0 && m.data && typeof m.data === "object" && !Array.isArray(m.data)) {
+      const rawSeq = (m.data as Record<string, unknown>).liveSeq;
+      if (typeof rawSeq === "number" && rawSeq <= snapshotLastSeq) return false;
+    }
+    return true;
+  };
+  const writeLive = (m: LiveMessage) => {
+    if (!shouldEmitLive(m)) return;
+    writeSse(
+      `event: live\ndata: ${JSON.stringify({ subject: m.subject, data: m.data, at: m.at })}\n\n`,
+    );
   };
   const ping = setInterval(() => {
     if (ready) writeSse(": ping\n\n");
@@ -269,9 +408,12 @@ async function streamRunLive(
   if (bus) {
     try {
       sub = await bus.subscribeLive(`t.run.${safeId}.live.*`, (m) => {
-        writeSse(
-          `event: live\ndata: ${JSON.stringify({ subject: m.subject, data: m.data, at: m.at })}\n\n`,
-        );
+        if (closed || res.writableEnded || res.destroyed) return;
+        if (!ready) {
+          if (pending.length < 512) pending.push(m);
+          return;
+        }
+        writeLive(m);
       });
     } catch (err) {
       cleanup();
@@ -283,6 +425,8 @@ async function streamRunLive(
       return true;
     }
   }
+  const snapshot = liveBuffer ? liveBuffer.getSnapshot(safeId) : null;
+  snapshotLastSeq = snapshot?.lastSeq ?? 0;
   res.writeHead(200, {
     "content-type": "text/event-stream; charset=utf-8",
     "cache-control": "no-cache",
@@ -292,7 +436,10 @@ async function streamRunLive(
   res.flushHeaders?.();
   ready = true;
   writeSse(`event: connected\ndata: ${JSON.stringify({ runId: safeId })}\n\n`);
-  for (const chunk of pending) writeSse(chunk);
+  if (snapshot) {
+    writeSse(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+  }
+  for (const m of pending) writeLive(m);
   pending.length = 0;
   return true;
 }
@@ -356,6 +503,44 @@ async function peekJoin(sql: PluginSql, b: Obj, nowMs: number) {
   const grant = { ...g1, ...g2, capabilities: ["compute:manage" as const] };
   return { t, auth: { principalId: g1.id, grant, nowMs } satisfies Api.DoorAuth };
 }
+export const isOwnerSessionAuth = (auth: Api.DoorAuth | null): boolean =>
+  Boolean(
+    auth?.grant &&
+      auth.grant.principalKind === "owner_session" &&
+      !auth.principalId.startsWith("token:") &&
+      (auth.grant.id.startsWith("session:") || auth.grant.id === "loopback-dev"),
+  );
+export async function authorizePluginEndpoint(
+  req: A.RequestLike,
+  sql: PluginSql,
+  authOpts: A.AuthenticateOptions,
+  endpointAuth: PluginEndpointAuth | undefined,
+  pluginName?: S,
+): Promise<Api.DoorAuth | null> {
+  A.assertNotInternalCaller(req);
+  if (!endpointAuth) {
+    throw new ThermiteError(
+      "FORBIDDEN",
+      "Plugin endpoint has no declared auth policy and is denied by default.",
+    );
+  }
+  if (endpointAuth === "public") return null;
+  const auth = await A.authenticateRequest(req, sql, authOpts);
+  if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Authentication required.");
+  if (endpointAuth === "authenticated") return auth;
+  if (endpointAuth === "owner") {
+    if (!isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", "Owner session required.");
+    return auth;
+  }
+  const dec = evaluatePolicy(
+    auth.grant,
+    { capability: endpointAuth.capability, principalId: auth.principalId },
+    auth.nowMs,
+    pluginName ? { installedPluginPrefixes: [pluginName] } : undefined,
+  );
+  if (!dec.ok) throw new ThermiteError(dec.code, dec.reason);
+  return auth;
+}
 export function createRestHandler(opts: RestHandlerOptions) {
   const { door, sql, pluginHost, natsUrl, wsFallbackUrl } = opts;
   const now = opts.now ?? Date.now;
@@ -397,23 +582,26 @@ export function createRestHandler(opts: RestHandlerOptions) {
     if (!dec.ok) throw new ThermiteError(dec.code, dec.reason);
     return auth;
   };
-  const isOwnerSessionAuth = (auth: Api.DoorAuth | null): boolean =>
-    Boolean(
-      auth?.grant &&
-        auth.grant.principalKind === "owner_session" &&
-        !auth.principalId.startsWith("token:") &&
-        (auth.grant.id.startsWith("session:") || auth.grant.id === "loopback-dev"),
-    );
-  const resolveOwnerProfile = async (req: IncomingMessage): Promise<A.OwnerProfile> => {
+  const requireOwnerSession = async (req: IncomingMessage, message: S): Promise<Api.DoorAuth> => {
     const auth = await A.authenticateRequest(req, sql, authOpts());
     if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
-    if (!isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", "Owner session required.");
+    if (!isOwnerSessionAuth(auth)) throw new ThermiteError("FORBIDDEN", message);
+    return auth;
+  };
+  const recordAudit = async (action: S, capability: Capability, auth: Api.DoorAuth) => {
+    if (!auth.grant) return;
+    await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok) VALUES (${new Date(auth.nowMs).toISOString()},${action},${capability},${auth.principalId},${auth.grant.principalKind},${auth.grant.id},TRUE)`;
+  };
+  const resolveOwnerProfile = async (
+    req: IncomingMessage,
+  ): Promise<{ auth: Api.DoorAuth; profile: A.OwnerProfile }> => {
+    const auth = await requireOwnerSession(req, "Owner session required.");
     const profile =
-      auth.grant.grantedBy !== "loopback"
+      auth.grant && auth.grant.grantedBy !== "loopback"
         ? await A.getOwnerProfile(sql, auth.grant.grantedBy)
         : await A.getFirstOwnerProfile(sql);
     if (!profile) throw new ThermiteError("NOT_FOUND", "No owner account configured.");
-    return profile;
+    return { auth, profile };
   };
 
   return async function handleRest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
@@ -449,6 +637,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
       return true;
     };
     try {
+      if (key !== "POST /mcp") A.assertNotInternalCaller(req);
       if (key === "GET /" || key === "GET /index.html") {
         const activeTheme = await Ptl.resolveActiveTheme(sql, pluginHost);
         return sendPortal(Ptl.renderAppPage(opts.portalDistDir, activeTheme));
@@ -523,21 +712,22 @@ export function createRestHandler(opts: RestHandlerOptions) {
         return send(200, { principalId: a.principalId, grant: a.grant });
       }
       if (key === "GET /v1/auth/profile") {
-        const profile = await resolveOwnerProfile(req);
+        const { profile } = await resolveOwnerProfile(req);
         return send(200, { profile }, { "cache-control": "no-store" });
       }
       if (key === "PATCH /v1/auth/profile") {
-        const current = await resolveOwnerProfile(req);
+        const { auth, profile: current } = await resolveOwnerProfile(req);
         const parsed = UPDATE_OWNER_PROFILE_SCHEMA.safeParse(await readJson(req));
         if (!parsed.success)
           throw new ThermiteError("VALIDATION_ERROR", "Invalid owner profile payload.", {
             issues: parsed.error.issues,
           });
         const profile = await A.updateOwnerProfile(sql, current.ownerId, parsed.data);
+        await recordAudit("auth.profile_update", "settings:write", auth);
         return send(200, { profile }, { "cache-control": "no-store" });
       }
       if (key === "POST /v1/auth/password") {
-        const current = await resolveOwnerProfile(req);
+        const { auth, profile: current } = await resolveOwnerProfile(req);
         const parsed = CHANGE_OWNER_PASSWORD_SCHEMA.safeParse(await readJson(req));
         if (!parsed.success)
           throw new ThermiteError("VALIDATION_ERROR", "Invalid password change payload.", {
@@ -551,23 +741,17 @@ export function createRestHandler(opts: RestHandlerOptions) {
           parsed.data.newPassword,
           sessionToken,
         );
+        await recordAudit("auth.password_change", "settings:write", auth);
         return send(200, out, { "cache-control": "no-store" });
       }
-      if (key === "GET /v1/providers/catalog") {
-        await requirePolicy(req, "settings:read");
-        const hfSignInReady = Boolean(process.env.THERMITE_HF_OAUTH_CLIENT_ID?.trim());
-        const providers = Prov.loadProviderCatalog().map((entry) => {
-          if (entry.id !== "huggingface" || hfSignInReady) return entry;
-          const { signIn: _omit, ...rest } = entry;
-          return rest;
-        });
-        return send(200, { providers });
-      }
       if (key === "POST /v1/providers") {
-        await requirePolicy(req, "settings:write");
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to connect a model provider.",
+        );
         if (!opts.providerStore)
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
-        const parsed = CONNECT_PROVIDER_SCHEMA.safeParse(await readJson(req));
+        const parsed = Ptl.CONNECT_PROVIDER_SCHEMA.safeParse(await readJson(req));
         if (!parsed.success)
           throw new ThermiteError("VALIDATION_ERROR", "Invalid provider payload.", {
             issues: parsed.error.issues,
@@ -595,10 +779,14 @@ export function createRestHandler(opts: RestHandlerOptions) {
           ...(mergedConfig ? { config: mergedConfig } : {}),
         });
         opts.providerModelCache?.invalidate(provider.id);
+        await recordAudit("providers.connect", "settings:write", auth);
         return send(200, { provider });
       }
       if (key === "POST /v1/providers/signin/start") {
-        await requirePolicy(req, "settings:write");
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to start provider sign-in.",
+        );
         if (!providerSignIn)
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
         const parsed = START_SIGNIN_SCHEMA.safeParse(await readJson(req));
@@ -607,10 +795,10 @@ export function createRestHandler(opts: RestHandlerOptions) {
             issues: parsed.error.issues,
           });
         const signIn = await providerSignIn.start(parsed.data);
+        await recordAudit("providers.signin_start", "settings:write", auth);
         return send(200, { signIn }, { "cache-control": "no-store" });
       }
       if (key === "GET /v1/providers/signin/callback") {
-        A.assertNotInternalCaller(req);
         if (!providerSignIn) return sendSignInHtml(503, SIGNIN_CALLBACK_ERR_HTML);
         const result = await providerSignIn.handleCallback(url.searchParams);
         return sendSignInHtml(
@@ -620,7 +808,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       const pollSignIn = method === "GET" ? matchPath("/v1/providers/signin/:id", p) : null;
       if (pollSignIn) {
-        await requirePolicy(req, "settings:write");
+        await requireOwnerSession(req, "Owner session required to poll provider sign-in.");
         if (!providerSignIn)
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
         const out = await providerSignIn.poll(pollSignIn.id ?? "");
@@ -629,7 +817,10 @@ export function createRestHandler(opts: RestHandlerOptions) {
       const finishSignIn =
         method === "POST" ? matchPath("/v1/providers/signin/:id/finish", p) : null;
       if (finishSignIn) {
-        await requirePolicy(req, "settings:write");
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to finish provider sign-in.",
+        );
         if (!providerSignIn)
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
         const parsed = FINISH_SIGNIN_SCHEMA.safeParse(await readJson(req));
@@ -638,18 +829,26 @@ export function createRestHandler(opts: RestHandlerOptions) {
             issues: parsed.error.issues,
           });
         const out = await providerSignIn.finish(finishSignIn.id ?? "", parsed.data.code);
+        await recordAudit("providers.signin_finish", "settings:write", auth);
         return send(200, out, { "cache-control": "no-store" });
       }
       const cancelSignIn = method === "DELETE" ? matchPath("/v1/providers/signin/:id", p) : null;
       if (cancelSignIn) {
-        await requirePolicy(req, "settings:write");
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to cancel provider sign-in.",
+        );
         if (!providerSignIn)
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
         providerSignIn.cancel(cancelSignIn.id ?? "");
+        await recordAudit("providers.signin_cancel", "settings:write", auth);
         return send(200, { cancelled: true }, { "cache-control": "no-store" });
       }
       if (key === "POST /v1/providers/test") {
-        await requirePolicy(req, "settings:write");
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to test provider credentials.",
+        );
         const parsed = TEST_PROVIDER_SCHEMA.safeParse(await readJson(req));
         if (!parsed.success)
           throw new ThermiteError("VALIDATION_ERROR", "Invalid provider test payload.", {
@@ -672,18 +871,16 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const out = opts.testProvider
           ? await opts.testProvider(inp)
           : await defaultTestProvider(inp, opts.providerStore, opts.resolveProviderHost);
+        await recordAudit("providers.test", "settings:write", auth);
         return send(200, out);
       }
       const updProvEp =
         method === "PATCH" ? matchPath("/v1/providers/:providerId/endpoint", p) : null;
       if (updProvEp) {
-        const auth = await A.authenticateRequest(req, sql, authOpts());
-        if (!auth.grant) throw new ThermiteError("UNAUTHORIZED", "Not authenticated.");
-        if (!isOwnerSessionAuth(auth))
-          throw new ThermiteError(
-            "FORBIDDEN",
-            "Owner session required to update a provider endpoint.",
-          );
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to update a provider endpoint.",
+        );
         if (!opts.providerStore)
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
         const parsed = UPDATE_PROVIDER_ENDPOINT_SCHEMA.safeParse(await readJson(req));
@@ -700,6 +897,7 @@ export function createRestHandler(opts: RestHandlerOptions) {
         const provider = await opts.providerStore.updateProviderBaseUrl(providerId, safeUrl);
         opts.providerModelCache?.invalidate(providerId);
         const defaultId = await opts.providerStore.getWorkspaceDefaultProviderId();
+        await recordAudit("providers.endpoint_update", "settings:write", auth);
         return send(
           200,
           {
@@ -713,147 +911,27 @@ export function createRestHandler(opts: RestHandlerOptions) {
       }
       const delProv = method === "DELETE" ? matchPath("/v1/providers/:providerId", p) : null;
       if (delProv) {
-        await requirePolicy(req, "settings:write");
+        const auth = await requireOwnerSession(
+          req,
+          "Owner session required to remove a model provider.",
+        );
         if (!opts.providerStore)
           throw new ThermiteError("INTERNAL", "Secrets store is not configured.");
         const providerId = delProv.providerId ?? "";
         await opts.providerStore.removeProvider(providerId);
         opts.providerModelCache?.invalidate(providerId);
+        await recordAudit("providers.remove", "settings:write", auth);
         return send(200, { providerId, removed: true });
-      }
-      if (key === "GET /v1/samples/matmul-cpu") {
-        await requirePolicy(req, "runs:read");
-        return send(200, { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML });
-      }
-      if (key === "GET /v1/campaigns") {
-        const auth = await requirePolicy(req, "runs:read");
-        const out = await RD.listCampaigns(sql, auth.grant?.scope?.campaignIds);
-        return send(200, out);
-      }
-      if (key === "GET /v1/events") {
-        const runId = url.searchParams.get("runId")?.trim() || undefined;
-        const auth = await requirePolicy(req, "runs:read", runId ? { runId } : undefined);
-        const out = await RD.listEvents(sql, {
-          runId,
-          type: url.searchParams.get("type") ?? undefined,
-          sinceSeq: url.searchParams.get("sinceSeq") ?? undefined,
-          limit: url.searchParams.get("limit") ?? undefined,
-          allowedRunIds: auth.grant?.scope?.runIds,
-          allowedCampaignIds: auth.grant?.scope?.campaignIds,
-          runsById: opts.record?.getState().runs,
-        });
-        return send(200, out);
-      }
-      const diffMatch =
-        method === "GET" ? matchPath("/v1/runs/:runId/attempts/:attemptId/diff", p) : null;
-      if (diffMatch) {
-        const runId = diffMatch.runId ?? "";
-        const attemptId = diffMatch.attemptId ?? "";
-        await requirePolicy(req, "runs:read", { runId });
-        const out = await RD.getAttemptDiff({
-          sql,
-          record: opts.record,
-          reposDir: opts.reposDir,
-          runId,
-          attemptId,
-        });
-        return send(200, out);
-      }
-      const dirMatch = method === "POST" ? matchPath("/v1/runs/:runId/directives", p) : null;
-      if (dirMatch) {
-        const runId = dirMatch.runId ?? "";
-        const auth = await requirePolicy(req, "runs:write", { runId });
-        const out = await RD.mutateRunDirectives({
-          record: opts.record,
-          door,
-          auth,
-          runId,
-          body: await readJson(req),
-          nowMs: now(),
-        });
-        return send(200, out);
       }
       const liveMatch = method === "GET" ? matchPath("/v1/runs/:runId/live", p) : null;
       if (liveMatch) {
         const runId = liveMatch.runId ?? "";
         await requirePolicy(req, "runs:read", { runId });
-        return await streamRunLive(req, res, runId, opts.bus);
-      }
-      const bootLogMatch = method === "GET" ? matchPath("/v1/runs/:runId/bootstrap/log", p) : null;
-      if (bootLogMatch) {
-        const runId = bootLogMatch.runId ?? "";
-        await requirePolicy(req, "runs:read", { runId });
-        const logRes = (await opts.getBootstrapLog?.(runId)) ?? { entries: [] };
-        return send(200, { runId, entries: logRes.entries }, { "cache-control": "no-store" });
-      }
-      if (key === "GET /v1/machines/local-host") {
-        const auth = await requirePolicy(req, "compute:read");
-        const canManage = evaluatePolicy(
-          auth.grant,
-          { capability: "compute:manage", principalId: auth.principalId },
-          auth.nowMs,
-        ).ok;
-        const status = await LH.getLocalHostStatus({
-          sql,
-          record: opts.record,
-          machineTransports: opts.machineTransports,
-          dataDir: opts.dataDir,
-          controlRequestsDir: opts.controlRequestsDir,
-          canManage,
-        });
-        return send(200, status, { "cache-control": "no-store" });
-      }
-      if (key === "POST /v1/machines/local-host/configure") {
-        const auth = await requirePolicy(req, "compute:manage");
-        const result = await LH.configureLocalHost({
-          body: await readJson(req),
-          auth,
-          door,
-          sql,
-          record: opts.record,
-          machineTransports: opts.machineTransports,
-          dataDir: opts.dataDir,
-          controlRequestsDir: opts.controlRequestsDir,
-          now,
-        });
-        return send(202, result, { "cache-control": "no-store" });
+        return await streamRunLive(req, res, runId, opts.bus, opts.liveBuffer);
       }
       if (key === "POST /v1/machines/preflight") {
         const { t } = await peekJoin(sql, await readObj(req), now());
         return send(200, { valid: true, label: t.label, expiresAt: t.expiresAt });
-      }
-      if (key === "POST /v1/machines/enroll") {
-        const [a, b] = [await A.authenticateRequest(req, sql, authOpts()), await readObj(req)];
-        const base = a.grant ? a : (await peekJoin(sql, b, a.nowMs)).auth;
-        const auth = a.viaWebPairing ? { ...base, viaWebPairing: true } : base;
-        const out = await door.execute("machines.enroll", b, auth);
-        return send(200, { ...out, wsFallbackUrl, ...ca });
-      }
-      const reverifyMatch =
-        method === "POST" ? matchPath("/v1/machines/:machineId/reverify", p) : null;
-      if (reverifyMatch) {
-        await requirePolicy(req, "compute:manage");
-        const machineId = reverifyMatch.machineId ?? "";
-        if (opts.onReverifyMachine) {
-          const out = await opts.onReverifyMachine(machineId);
-          return send(202, out, { "cache-control": "no-store" });
-        }
-        const live = opts.record?.getState().machines[machineId];
-        let status: string | undefined = live?.status;
-        if (!status) {
-          const [row] = await sql<{ status: string }>`
-            SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
-          `;
-          if (!row) throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
-          status = String(row.status);
-        }
-        if (status === "retired") {
-          throw new ThermiteError(
-            "CONFLICT",
-            `Machine "${machineId}" is retired and cannot be reverified.`,
-          );
-        }
-        return send(202, { queued: true, machineId }, { "cache-control": "no-store" });
       }
       if (key === "POST /mcp") {
         try {
@@ -876,15 +954,25 @@ export function createRestHandler(opts: RestHandlerOptions) {
         if (!best || n > best.n) best = { action, params, n };
       }
       if (best) {
-        const auth = await A.authenticateRequest(req, sql, authOpts());
+        const rawAuth = await A.authenticateRequest(req, sql, authOpts());
         const body = method === "GET" ? {} : await readObj(req);
+        let auth = rawAuth;
+        if (best.action.name === "machines.enroll" && !rawAuth.grant) {
+          const base = (await peekJoin(sql, body, rawAuth.nowMs)).auth;
+          auth = rawAuth.viaWebPairing ? { ...base, viaWebPairing: true } : base;
+        }
         const inp = { ...coerceQuery(best.action, url.searchParams), ...body, ...best.params };
-        return send(200, await door.execute(best.action.name, inp, auth));
+        const out = await door.execute(best.action.name, inp, auth);
+        const status = best.action.http.status ?? 200;
+        const headers = best.action.http.cacheControl
+          ? { "cache-control": best.action.http.cacheControl }
+          : undefined;
+        return send(status, out, headers);
       }
       if (pluginHost && p.startsWith("/v1/plugins/")) {
-        A.assertNotInternalCaller(req);
         for (const ep of pluginHost.routes.values()) {
           if (ep.method !== method || !matchPath(ep.fullPath, p)) continue;
+          await authorizePluginEndpoint(req, sql, authOpts(), ep.auth, ep.pluginName);
           const ac = new AbortController();
           res.on("close", () => ac.abort());
           const body = method === "GET" || method === "HEAD" ? undefined : await readJson(req);

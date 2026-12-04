@@ -10,6 +10,7 @@ import {
   ChevronDownIcon,
   CopyIcon,
   GitBranchIcon,
+  MoreHorizontalIcon,
   PanelRightIcon,
   PauseIcon,
   PlayIcon,
@@ -24,20 +25,21 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
 } from "react";
 import * as Api from "./api.ts";
 import { BootstrapView } from "./BootstrapView.tsx";
+import { LiveTracePanel, type SteeringDraftProps } from "./LiveTracePanel.tsx";
 import * as MP from "./ModelPicker.tsx";
+import { evaluateNoiseBreakers } from "./run-breakers.ts";
 import {
   capitalizeStatus,
   deltaTone,
-  eventTone,
   formatCostUsd,
   formatDeltaPct,
-  formatEventSummary,
   formatMetricValue,
   formatRunMode,
   formatTokens,
@@ -48,6 +50,7 @@ import {
   shortId,
   useAsync,
 } from "./ui.tsx";
+import { useRunLiveStore } from "./useRunLiveStream.ts";
 
 const RUN_TABS = [
   { id: "summary", label: "Summary" },
@@ -98,17 +101,6 @@ interface DiffCacheEntry {
   loading: boolean;
   data?: Api.AttemptDiffResult;
   error?: string;
-}
-
-interface TraceRow {
-  id: string;
-  who: string;
-  title: string;
-  tone: M.Tone;
-  meta: string;
-  badge?: string;
-  body?: string;
-  atMs: number;
 }
 
 interface SteerLogEntry {
@@ -330,89 +322,6 @@ function attemptVisual(
     tone: neg ? "wrong" : "none",
     label: capitalizeStatus(a.status),
     chartStatus: neg ? "regressed" : "neutral",
-  };
-}
-
-function eventActor(ev: Api.EventListItem): string {
-  const lane = typeof ev.payload.laneId === "string" ? ev.payload.laneId.trim() : "";
-  if (lane) return lane;
-  if (
-    ev.type === "attempt.judged" ||
-    ev.type === "attempt.rejudge_requested" ||
-    ev.type === "attempt.invalidated"
-  ) {
-    return "judge";
-  }
-  if (ev.type === "advisor.completed") {
-    const role = typeof ev.payload.role === "string" ? ev.payload.role.trim() : "";
-    return role || "advisor";
-  }
-  if (ev.type === "usage.recorded") {
-    const role = typeof ev.payload.role === "string" ? ev.payload.role.trim() : "";
-    return role || "model";
-  }
-  if (ev.type === "planner.epoch_completed") return "planner";
-  return "control";
-}
-
-function liveMessageToTrace(m: Api.LiveMessage): TraceRow {
-  const parts = m.subject.split(".");
-  const obj = m.data && typeof m.data === "object" ? (m.data as Record<string, unknown>) : null;
-  let who = "live";
-  if (obj && typeof obj.laneId === "string" && obj.laneId.trim()) {
-    who = obj.laneId.trim();
-  } else if (parts.includes("judge")) {
-    who = "judge";
-  } else {
-    const laneIdx = parts.indexOf("lane");
-    if (laneIdx >= 0 && parts[laneIdx + 1]) who = parts[laneIdx + 1] ?? "live";
-  }
-  const summaryStr =
-    obj && typeof obj.summary === "string"
-      ? obj.summary
-      : obj && typeof obj.message === "string"
-        ? obj.message
-        : obj && typeof obj.type === "string"
-          ? obj.type
-          : typeof m.data === "string"
-            ? m.data
-            : m.subject;
-  const body = typeof m.data === "string" ? m.data : JSON.stringify(m.data, null, 2);
-  const rawAt: unknown = m.at;
-  const parsedMs =
-    typeof rawAt === "number"
-      ? rawAt
-      : typeof rawAt === "string"
-        ? /^\d+$/.test(rawAt.trim())
-          ? Number(rawAt.trim())
-          : Date.parse(rawAt)
-        : Number.NaN;
-  const atMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
-  const isoAt = new Date(atMs).toISOString();
-  return {
-    id: `live-${m.id}`,
-    who,
-    title: summaryStr,
-    tone: "working",
-    meta: Api.formatRelativeAge(atMs) || isoAt.slice(11, 19),
-    badge: "live",
-    body,
-    atMs,
-  };
-}
-
-function persistedEventToTrace(ev: Api.EventListItem): TraceRow {
-  const iso = new Date(ev.at).toISOString();
-  const payloadKeys = Object.keys(ev.payload);
-  return {
-    id: `ev-${ev.seq}`,
-    who: eventActor(ev),
-    title: formatEventSummary({ ...ev, runId: null }),
-    tone: eventTone(ev),
-    meta: Api.formatRelativeAge(iso) || `#${ev.seq}`,
-    badge: ev.type,
-    body: payloadKeys.length > 0 ? JSON.stringify(ev.payload, null, 2) : undefined,
-    atMs: ev.at,
   };
 }
 
@@ -692,56 +601,6 @@ function AttemptDiffPanel({
   );
 }
 
-function TraceFilterBar({
-  filters,
-  activeFilter,
-  onFilter,
-  liveStatus,
-}: {
-  filters: readonly string[];
-  activeFilter: string;
-  onFilter: (f: string) => void;
-  liveStatus: Api.LiveStatus;
-}) {
-  const statusTone: M.Tone =
-    liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "needs";
-  const statusText =
-    liveStatus === "open" ? "NATS LIVE" : liveStatus === "error" ? "RECONNECTING" : "CONNECTING";
-  const statusColor =
-    liveStatus === "open" ? "text-good" : liveStatus === "error" ? "text-wrong" : "text-needs";
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-1.5">
-      <div className="flex flex-wrap items-center gap-3">
-        {filters.map((f) => {
-          const active = activeFilter === f;
-          return (
-            <button
-              key={f}
-              type="button"
-              aria-pressed={active}
-              onClick={() => onFilter(f)}
-              className={`-mb-[7px] cursor-pointer border-b-2 pb-1.5 text-xs outline-none transition-colors focus-visible:text-brand-accent ${
-                active
-                  ? "border-brand-accent font-semibold text-foreground"
-                  : "border-transparent font-medium text-quiet hover:text-foreground"
-              }`}
-            >
-              {f === "all" ? "All" : f}
-            </button>
-          );
-        })}
-      </div>
-      <span
-        className={`inline-flex items-center gap-1.5 font-mono text-[11px] font-medium ${statusColor}`}
-      >
-        <M.Dot tone={statusTone} className="size-1.5" />
-        {statusText}
-      </span>
-    </div>
-  );
-}
-
 function SteerPanel({
   run,
   lanes,
@@ -754,6 +613,8 @@ function SteerPanel({
   keepAsRule,
   setKeepAsRule,
   sending,
+  statusBadge,
+  error,
   onSubmit,
   onRemoveRule,
   removingId,
@@ -771,6 +632,8 @@ function SteerPanel({
   keepAsRule: boolean;
   setKeepAsRule: (v: boolean) => void;
   sending: boolean;
+  statusBadge?: M.SteeringStatusBadge | null;
+  error?: string | null;
   onSubmit: (e: FormEvent) => void;
   onRemoveRule: (directiveId: string) => void;
   removingId: string;
@@ -778,67 +641,92 @@ function SteerPanel({
   inputRef: RefObject<HTMLTextAreaElement | null>;
 }) {
   const directives = run.directives ?? [];
+  const steerId = useId();
+  const isTerminal = run.status === "completed" || run.status === "closed";
   return (
     <div className="flex flex-col gap-5">
-      <form onSubmit={onSubmit} className="flex flex-col gap-2.5">
-        <div className="text-[12.5px] font-semibold text-foreground">Send steering directive</div>
-        <div className="grid grid-cols-2 gap-2">
-          <M.Select
-            aria-label="Target lane"
-            value={steerLane}
-            onChange={(e) => setSteerLane(e.target.value)}
-            className="max-w-none [&_select]:h-8 [&_select]:text-xs"
-          >
-            <P.NativeSelectOption value="">All lanes</P.NativeSelectOption>
-            {lanes.map((lane) => (
-              <P.NativeSelectOption key={lane} value={lane}>
-                {lane}
-              </P.NativeSelectOption>
-            ))}
-          </M.Select>
-          <M.Select
-            aria-label="Directive kind"
-            value={steerKind}
-            onChange={(e) => setSteerKind(e.target.value as DirectiveKind)}
-            className="max-w-none [&_select]:h-8 [&_select]:text-xs"
-          >
-            <P.NativeSelectOption value="focus">Focus</P.NativeSelectOption>
-            <P.NativeSelectOption value="avoid">Avoid</P.NativeSelectOption>
-            <P.NativeSelectOption value="constraint">Constraint</P.NativeSelectOption>
-          </M.Select>
+      {isTerminal ? (
+        <div className="rounded-md border bg-sidebar px-3 py-2 text-xs text-quiet">
+          Run is {run.status} — steering is unavailable.
         </div>
+      ) : (
+        <form onSubmit={onSubmit} className="flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-semibold text-foreground">
+              Send steering directive
+            </span>
+            {statusBadge && (
+              <span className="inline-flex items-center gap-1 rounded-sm border bg-sidebar px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-foreground">
+                <M.Dot tone={statusBadge.tone} className="size-1.5" />
+                {statusBadge.label}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <M.Select
+              aria-label="Target lane"
+              value={steerLane}
+              onChange={(e) => setSteerLane(e.target.value)}
+              className="max-w-none [&_select]:h-8 [&_select]:text-xs"
+            >
+              <P.NativeSelectOption value="">All lanes</P.NativeSelectOption>
+              {lanes.map((lane) => (
+                <P.NativeSelectOption key={lane} value={lane}>
+                  {lane}
+                </P.NativeSelectOption>
+              ))}
+            </M.Select>
+            <M.Select
+              aria-label="Directive kind"
+              value={steerKind}
+              disabled={!keepAsRule}
+              onChange={(e) => setSteerKind(e.target.value as DirectiveKind)}
+              className="max-w-none [&_select]:h-8 [&_select]:text-xs"
+            >
+              <P.NativeSelectOption value="focus">Focus</P.NativeSelectOption>
+              <P.NativeSelectOption value="avoid">Avoid</P.NativeSelectOption>
+              <P.NativeSelectOption value="constraint">Constraint</P.NativeSelectOption>
+            </M.Select>
+          </div>
 
-        <M.TextArea
-          ref={inputRef}
-          aria-label="Steering directive"
-          rows={3}
-          placeholder="Write a concise directive or AVOID carve-out..."
-          value={steerText}
-          onChange={(e) => setSteerText(e.target.value)}
-          className="max-w-none text-xs"
-        />
+          <M.TextArea
+            ref={inputRef}
+            aria-label="Steering directive"
+            rows={3}
+            placeholder="Write a concise directive or AVOID carve-out..."
+            value={steerText}
+            onChange={(e) => setSteerText(e.target.value)}
+            className="max-w-none text-base md:text-sm"
+          />
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-soft">
-            <input
-              type="checkbox"
-              checked={keepAsRule}
-              onChange={(e) => setKeepAsRule(e.target.checked)}
-              className="size-3.5 accent-brand-accent"
-            />
-            <span>Keep as active rule</span>
-          </label>
-          <M.Act
-            look="main"
-            type="submit"
-            icon={SendIcon}
-            disabled={sending || !steerText.trim()}
-            className="h-7.5 px-3 text-xs"
-          >
-            {sending ? "Sending..." : "Send"}
-          </M.Act>
-        </div>
-      </form>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-2 text-xs text-soft">
+              <P.Checkbox
+                id={`${steerId}-keep-rule`}
+                checked={keepAsRule}
+                onCheckedChange={(v) => setKeepAsRule(v === true)}
+              />
+              <label htmlFor={`${steerId}-keep-rule`} className="cursor-pointer select-none">
+                Keep as active rule
+              </label>
+            </div>
+            <M.Act
+              look="main"
+              type="submit"
+              icon={SendIcon}
+              disabled={sending || !steerText.trim()}
+              className="h-7.5 px-3 text-xs"
+            >
+              {sending ? "Sending..." : "Send"}
+            </M.Act>
+          </div>
+          {error && (
+            <p role="alert" className="text-xs font-medium text-wrong">
+              {error}
+            </p>
+          )}
+        </form>
+      )}
 
       <div className="flex flex-col gap-1.5">
         <div className="text-[12.5px] font-semibold text-foreground tabular-nums">
@@ -1135,41 +1023,36 @@ export function RunView({
   const [inspectorOpen, setInspectorOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 768,
   );
-  const [attemptsDetailOpen, setAttemptsDetailOpen] = useState(
-    () => typeof window === "undefined" || window.innerWidth >= 768,
-  );
   useEffect(() => {
     if (isMobile) {
       setInspectorOpen(false);
-      setAttemptsDetailOpen(false);
     }
   }, [isMobile]);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("trace");
   const [selectedAttemptId, setSelectedAttemptId] = useState("");
-  const [traceFilter, setTraceFilter] = useState("all");
   const [diffs, setDiffs] = useState<Record<string, DiffCacheEntry>>({});
   const [actErr, setActErr] = useState("");
   const [busy, setBusy] = useState("");
   const [confirmClose, setConfirmClose] = useState(false);
   const [needNotes, setNeedNotes] = useState<Record<string, string>>({});
-  const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
-  const [messages, setMessages] = useState<Api.LiveMessage[]>([]);
+  const [blockedLiveMsgs, setBlockedLiveMsgs] = useState<Api.LiveMessage[]>([]);
   const [copiedKey, setCopiedKey] = useState("");
   const [attemptReason, setAttemptReason] = useState("");
+  const [rulesPopoverOpen, setRulesPopoverOpen] = useState(false);
 
-  // Steer state
+  // Unified run-scoped steering draft (survives Agent <-> Events and tab switches; resets on runId)
   const [steerLane, setSteerLane] = useState("");
   const [steerKind, setSteerKind] = useState<DirectiveKind>("focus");
   const [steerText, setSteerText] = useState("");
-  const [keepAsRule, setKeepAsRule] = useState(true);
+  const [keepAsRule, setKeepAsRule] = useState(false);
   const [steerSending, setSteerSending] = useState(false);
+  const [steerStatusBadge, setSteerStatusBadge] = useState<M.SteeringStatusBadge | null>(null);
+  const [steerError, setSteerError] = useState<string | null>(null);
   const [removingDirId, setRemovingDirId] = useState("");
   const [sessionSteers, setSessionSteers] = useState<SteerLogEntry[]>([]);
-  const [termLane, setTermLane] = useState("");
-  const [termInput, setTermInput] = useState("");
-  const [termSending, setTermSending] = useState(false);
 
   const steerInputRef = useRef<HTMLTextAreaElement>(null);
+  const steerBadgeTimerRef = useRef<number | null>(null);
   const diffRequestedRef = useRef(new Set<string>());
 
   const view = useAsync(async () => {
@@ -1195,33 +1078,63 @@ export function RunView({
   const isBootstrapMode =
     run?.status === "bootstrapping" || run?.status === "awaiting_confirmation";
 
+  const openNeeds = view.data?.openNeeds ?? [];
+  const persistedEvents = view.data?.events ?? [];
+  const providers = view.data?.providers ?? [];
+  const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
+  const catalog = view.data?.catalog;
+
+  const handleControlBlocked = useCallback((msg: Api.LiveMessage) => {
+    setBlockedLiveMsgs((prev) => [...prev.slice(-19), msg]);
+  }, []);
+
+  const handleLiveReconnect = useCallback(() => {
+    void view.refresh();
+  }, [view]);
+
+  const liveStore = useRunLiveStore({
+    runId,
+    enabled: !isBootstrapMode,
+    persistedEvents,
+    persistedRunId: view.data?.run.runId,
+    onControlBlocked: handleControlBlocked,
+    onReconnect: handleLiveReconnect,
+  });
+
   useEffect(() => {
     if (!runId) return;
-    setMessages([]);
+    setBlockedLiveMsgs([]);
     setNeedNotes({});
     setSelectedAttemptId("");
     setDiffs({});
     setSessionSteers([]);
-    setTraceFilter("all");
+    setSteerLane("");
+    setSteerKind("focus");
+    setSteerText("");
+    setKeepAsRule(false);
+    setSteerStatusBadge(null);
+    setSteerError(null);
+    setRulesPopoverOpen(false);
     setActErr("");
     setConfirmClose(false);
     diffRequestedRef.current.clear();
   }, [runId]);
 
   useEffect(() => {
-    if (isBootstrapMode) return;
-    return Api.subscribeRunLive(
-      runId,
-      (m) => setMessages((p) => [...p.slice(-199), m]),
-      setLiveStatus,
-    );
-  }, [runId, isBootstrapMode]);
+    if (tab === "live") {
+      setInspectorTab("diff");
+    } else {
+      setRulesPopoverOpen(false);
+    }
+  }, [tab]);
 
-  const openNeeds = view.data?.openNeeds ?? [];
-  const persistedEvents = view.data?.events ?? [];
-  const providers = view.data?.providers ?? [];
-  const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
-  const catalog = view.data?.catalog;
+  useEffect(() => {
+    return () => {
+      if (steerBadgeTimerRef.current !== null) {
+        window.clearTimeout(steerBadgeTimerRef.current);
+      }
+    };
+  }, []);
 
   const chronologicalAttempts = useMemo<IndexedAttempt[]>(() => {
     const raw = view.data?.attempts ?? [];
@@ -1280,13 +1193,10 @@ export function RunView({
 
   useEffect(() => {
     if (!selectedAttempt) return;
-    if (
-      (tab === "attempts" && attemptsDetailOpen) ||
-      (tab === "summary" && inspectorOpen && inspectorTab === "diff")
-    ) {
+    if (inspectorOpen && (tab === "live" || inspectorTab === "diff")) {
       loadDiff(selectedAttempt.attemptId);
     }
-  }, [selectedAttempt, tab, attemptsDetailOpen, inspectorOpen, inspectorTab, loadDiff]);
+  }, [selectedAttempt, tab, inspectorOpen, inspectorTab, loadDiff]);
 
   const copyWithFeedback = useCallback((key: string, text: string) => {
     void M.copyText(text).then((ok) => {
@@ -1382,7 +1292,10 @@ export function RunView({
   );
 
   const openSteerInspector = useCallback(() => {
-    if (tab !== "summary") setTab("summary");
+    if (tab === "live") {
+      setRulesPopoverOpen(true);
+      return;
+    }
     setInspectorTab("steer");
     setInspectorOpen(true);
     window.requestAnimationFrame(() => {
@@ -1390,74 +1303,100 @@ export function RunView({
     });
   }, [tab]);
 
-  const submitDirective = async (opts: {
-    text: string;
-    lane: string;
-    kind: DirectiveKind;
-    keep: boolean;
-    onDone: () => void;
-  }) => {
-    const clean = opts.text.trim();
-    if (!clean) return;
+  const flashSteerBadge = useCallback((badge: M.SteeringStatusBadge) => {
+    setSteerStatusBadge(badge);
+    if (steerBadgeTimerRef.current !== null) {
+      window.clearTimeout(steerBadgeTimerRef.current);
+    }
+    steerBadgeTimerRef.current = window.setTimeout(() => {
+      setSteerStatusBadge(null);
+      steerBadgeTimerRef.current = null;
+    }, 8000);
+  }, []);
+
+  const submitSteering = useCallback(async () => {
+    const clean = steerText.trim();
+    if (!clean || steerSending) return;
     setSteerSending(true);
+    setSteerError(null);
     setActErr("");
     try {
-      if (opts.keep) {
+      const targetLane = steerLane.trim();
+      if (keepAsRule) {
         await Api.addRunDirective(runId, {
-          kind: opts.kind,
+          kind: steerKind,
           instruction: clean,
-          ...(opts.lane ? { laneId: opts.lane } : {}),
+          ...(targetLane ? { laneId: targetLane } : {}),
         });
-        if (run?.status === "running") {
-          await client
-            .call("terminal.input", {
-              runId,
-              ...(opts.lane ? { laneId: opts.lane } : {}),
-              data: `[${opts.kind.toUpperCase()}] ${clean}`,
-            })
-            .catch(() => {
-              // Directive is already persisted above; live terminal echo is optional when no lane stream is open.
-              return undefined;
-            });
-        }
+        liveStore.appendLocal({
+          subject: `t.run.${runId}.live.terminal`,
+          data: {
+            ...(targetLane ? { laneId: targetLane } : {}),
+            data: `[${steerKind.toUpperCase()}] ${clean}`,
+            actor: "operator",
+            delivery: "rule",
+          },
+          at: Date.now(),
+        });
+        setSessionSteers((prev) => [
+          {
+            id: `steer-${Date.now()}`,
+            who: "owner",
+            target: targetLane || "All lanes",
+            kind: steerKind,
+            text: clean,
+            at: "just now",
+          },
+          ...prev.slice(0, 19),
+        ]);
+        setSteerText("");
+        setKeepAsRule(false);
+        flashSteerBadge({ tone: "working", label: "Saved rule" });
+        notifyRunsChanged();
+        onRunsChanged?.();
+        await view.refresh();
       } else {
-        await client.call("terminal.input", {
-          runId,
-          ...(opts.lane ? { laneId: opts.lane } : {}),
-          data: clean,
-        });
+        const res = await Api.sendTerminalInput(runId, clean, targetLane || undefined);
+        const delivery = res.delivery ?? "queued";
+        setSessionSteers((prev) => [
+          {
+            id: `steer-${Date.now()}`,
+            who: "owner",
+            target: targetLane || "All lanes",
+            kind: delivery,
+            text: clean,
+            at: "just now",
+          },
+          ...prev.slice(0, 19),
+        ]);
+        setSteerText("");
+        flashSteerBadge(
+          delivery === "live"
+            ? { tone: "good", label: "Live" }
+            : { tone: "needs", label: "Queued" },
+        );
       }
-      setSessionSteers((prev) => [
-        {
-          id: `steer-${Date.now()}`,
-          who: "owner",
-          target: opts.lane || "All lanes",
-          kind: opts.keep ? opts.kind : "message",
-          text: clean,
-          at: "just now",
-        },
-        ...prev.slice(0, 19),
-      ]);
-      opts.onDone();
-      notifyRunsChanged();
-      onRunsChanged?.();
-      await view.refresh();
     } catch (e) {
-      setActErr(Api.errMsg(e));
+      setSteerError(Api.errMsg(e));
     } finally {
       setSteerSending(false);
     }
-  };
+  }, [
+    flashSteerBadge,
+    keepAsRule,
+    liveStore,
+    onRunsChanged,
+    runId,
+    steerKind,
+    steerLane,
+    steerSending,
+    steerText,
+    view,
+  ]);
 
   const handleSteerForm = (e: FormEvent) => {
     e.preventDefault();
-    void submitDirective({
-      text: steerText,
-      lane: steerLane,
-      kind: steerKind,
-      keep: keepAsRule,
-      onDone: () => setSteerText(""),
-    });
+    void submitSteering();
   };
 
   const handleRemoveRule = (directiveId: string) => {
@@ -1473,22 +1412,6 @@ export function RunView({
         (e) => setActErr(Api.errMsg(e)),
       )
       .finally(() => setRemovingDirId(""));
-  };
-
-  const handleTerminalSend = (e: FormEvent) => {
-    e.preventDefault();
-    const clean = termInput.trim();
-    if (!clean) return;
-    setTermSending(true);
-    setActErr("");
-    const lane = termLane.trim();
-    void client
-      .call("terminal.input", { runId, ...(lane ? { laneId: lane } : {}), data: clean })
-      .then(
-        () => setTermInput(""),
-        (e) => setActErr(Api.errMsg(e)),
-      )
-      .finally(() => setTermSending(false));
   };
 
   const isBlocked = openNeeds.length > 0 && run?.status !== "closed" && run?.status !== "completed";
@@ -1533,12 +1456,6 @@ export function RunView({
     return out;
   }, [chronologicalAttempts, run?.championAttemptId]);
 
-  const traceRows = useMemo<TraceRow[]>(() => {
-    const live = [...messages].reverse().map(liveMessageToTrace);
-    const persisted = persistedEvents.map(persistedEventToTrace);
-    return [...live, ...persisted].sort((a, b) => b.atMs - a.atMs);
-  }, [messages, persistedEvents]);
-
   const knownLanes = useMemo(() => {
     const set = new Set<string>();
     for (const l of run?.lanes ?? []) set.add(l.laneId);
@@ -1547,28 +1464,6 @@ export function RunView({
     }
     return [...set];
   }, [run?.lanes, chronologicalAttempts]);
-
-  const traceFilters = useMemo(() => {
-    const ordered: string[] = ["all"];
-    const seen = new Set<string>(["all"]);
-    const add = (v: string) => {
-      if (v && !seen.has(v)) {
-        seen.add(v);
-        ordered.push(v);
-      }
-    };
-    for (const lane of knownLanes) add(lane);
-    if (!knownLanes.length) add("lane-1");
-    add("judge");
-    add("control");
-    for (const row of traceRows) add(row.who);
-    return ordered;
-  }, [knownLanes, traceRows]);
-
-  const filteredTrace = useMemo(
-    () => (traceFilter === "all" ? traceRows : traceRows.filter((row) => row.who === traceFilter)),
-    [traceRows, traceFilter],
-  );
 
   const steerLog = useMemo<SteerLogEntry[]>(() => {
     const fromEvents: SteerLogEntry[] = [];
@@ -1606,7 +1501,17 @@ export function RunView({
     : gitMode !== "none"
       ? "good"
       : "none";
-  const infraStreak = run?.infraCrashStreak ?? 0;
+  const breakerStatus = useMemo(
+    () =>
+      evaluateNoiseBreakers({
+        run,
+        openNeeds,
+        events: persistedEvents,
+        liveMessages: blockedLiveMsgs,
+        invalidCount,
+      }),
+    [run, openNeeds, persistedEvents, blockedLiveMsgs, invalidCount],
+  );
   const laneCount = Math.max(1, run?.lanes?.length ?? 1);
   const activeLaneJob = run?.lanes?.find((l) => l.activeJobId);
   const activeLanesVal = !run
@@ -1628,6 +1533,49 @@ export function RunView({
     ? diffs[`${runId}:${selectedAttempt.attemptId}`]
     : undefined;
 
+  const activeInspectorTab: InspectorTab = tab === "live" ? "diff" : inspectorTab;
+  const inspectorTabs = useMemo<readonly M.Tab[]>(() => {
+    const diffTab: M.Tab = {
+      id: "diff",
+      label: selectedAttempt ? `Attempt #${selectedAttempt.seq} diff` : "Attempt diff",
+    };
+    if (tab === "live") return [diffTab];
+    return [{ id: "trace", label: "Live trace" }, diffTab, { id: "steer", label: "Steer & rules" }];
+  }, [selectedAttempt, tab]);
+
+  const steeringDraft = useMemo<SteeringDraftProps>(
+    () => ({
+      text: steerText,
+      onTextChange: (next) => {
+        setSteerText(next);
+        if (steerError) setSteerError(null);
+      },
+      laneId: steerLane,
+      onLaneChange: setSteerLane,
+      keepAsRule,
+      onKeepAsRuleChange: setKeepAsRule,
+      ruleKind: steerKind,
+      onRuleKindChange: setSteerKind,
+      sending: steerSending,
+      statusBadge: steerStatusBadge,
+      error: steerError,
+      onSubmit: () => {
+        void submitSteering();
+      },
+      inputRef: steerInputRef,
+    }),
+    [
+      keepAsRule,
+      steerError,
+      steerKind,
+      steerLane,
+      steerSending,
+      steerStatusBadge,
+      steerText,
+      submitSteering,
+    ],
+  );
+
   const inspectorPanel = run ? (
     <M.BesidePanel
       open={inspectorOpen}
@@ -1644,15 +1592,8 @@ export function RunView({
           <M.Tabs
             bare
             label="Inspector views"
-            tabs={[
-              { id: "trace", label: "Live trace" },
-              {
-                id: "diff",
-                label: selectedAttempt ? `Attempt #${selectedAttempt.seq} diff` : "Attempt diff",
-              },
-              { id: "steer", label: "Steer & rules" },
-            ]}
-            chosen={inspectorTab}
+            tabs={inspectorTabs}
+            chosen={activeInspectorTab}
             onChoose={(id) => {
               const next = id as InspectorTab;
               setInspectorTab(next);
@@ -1671,115 +1612,79 @@ export function RunView({
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
-        <div className="flex min-w-0 flex-col gap-3.5">
-          {inspectorTab === "trace" && (
-            <>
-              <TraceFilterBar
-                filters={traceFilters}
-                activeFilter={traceFilter}
-                onFilter={setTraceFilter}
-                liveStatus={liveStatus}
-              />
-              <M.TraceList emptyText="No trace events for this filter yet.">
-                {filteredTrace.map((row) => (
-                  <M.TraceItem
-                    key={row.id}
-                    who={row.who}
-                    title={row.title}
-                    tone={row.tone}
-                    meta={row.meta}
-                    body={row.body}
+      {activeInspectorTab === "trace" ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <LiveTracePanel
+            runId={runId}
+            runStatus={run.status}
+            isBlocked={isBlocked}
+            knownLanes={knownLanes}
+            activeRulesCount={run.directives?.length ?? 0}
+            liveStore={liveStore}
+            readOnly
+            onOpenDiff={selectAttemptForDiff}
+          />
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+          <div className="flex min-w-0 flex-col gap-3.5">
+            {activeInspectorTab === "diff" && (
+              <>
+                {tab === "attempts" && (
+                  <M.TextInput
+                    aria-label="Action reason or note"
+                    placeholder="Optional reason or note for rejudge / invalidate / promote..."
+                    value={attemptReason}
+                    onChange={(e) => setAttemptReason(e.target.value)}
+                    className="h-8 max-w-none text-xs"
                   />
-                ))}
-              </M.TraceList>
-            </>
-          )}
+                )}
+                <AttemptDiffPanel
+                  attempt={selectedAttempt}
+                  run={run}
+                  diffEntry={selectedDiffEntry}
+                  busy={Boolean(busy)}
+                  onRejudge={(a) =>
+                    handleRejudge(a, tab === "attempts" ? attemptReason : undefined)
+                  }
+                  onInvalidate={(a) =>
+                    handleInvalidate(a, tab === "attempts" ? attemptReason : undefined)
+                  }
+                  onPromote={(a) =>
+                    handlePromote(a, tab === "attempts" ? attemptReason : undefined)
+                  }
+                />
+              </>
+            )}
 
-          {inspectorTab === "diff" && (
-            <AttemptDiffPanel
-              attempt={selectedAttempt}
-              run={run}
-              diffEntry={selectedDiffEntry}
-              busy={Boolean(busy)}
-              onRejudge={(a) => handleRejudge(a)}
-              onInvalidate={(a) => handleInvalidate(a)}
-              onPromote={(a) => handlePromote(a)}
-            />
-          )}
-
-          {inspectorTab === "steer" && (
-            <SteerPanel
-              run={run}
-              lanes={knownLanes}
-              steerLane={steerLane}
-              setSteerLane={setSteerLane}
-              steerKind={steerKind}
-              setSteerKind={setSteerKind}
-              steerText={steerText}
-              setSteerText={setSteerText}
-              keepAsRule={keepAsRule}
-              setKeepAsRule={setKeepAsRule}
-              sending={steerSending}
-              onSubmit={handleSteerForm}
-              onRemoveRule={handleRemoveRule}
-              removingId={removingDirId}
-              steerLog={steerLog}
-              inputRef={steerInputRef}
-            />
-          )}
+            {activeInspectorTab === "steer" && (
+              <SteerPanel
+                run={run}
+                lanes={knownLanes}
+                steerLane={steerLane}
+                setSteerLane={setSteerLane}
+                steerKind={steerKind}
+                setSteerKind={setSteerKind}
+                steerText={steerText}
+                setSteerText={(v) => {
+                  setSteerText(v);
+                  if (steerError) setSteerError(null);
+                }}
+                keepAsRule={keepAsRule}
+                setKeepAsRule={setKeepAsRule}
+                sending={steerSending}
+                statusBadge={steerStatusBadge}
+                error={steerError}
+                onSubmit={handleSteerForm}
+                onRemoveRule={handleRemoveRule}
+                removingId={removingDirId}
+                steerLog={steerLog}
+                inputRef={steerInputRef}
+              />
+            )}
+          </div>
         </div>
-      </div>
-    </M.BesidePanel>
-  ) : null;
-
-  const attemptsDetailPanel = run ? (
-    <M.BesidePanel
-      open={attemptsDetailOpen}
-      onClose={() => setAttemptsDetailOpen(false)}
-      label="Attempt detail"
-      description="Inspect selected attempt diff, verdict, token usage, and actions"
-      storageKey="run-attempts-detail"
-      defaultWidth="480px"
-      minWidth={340}
-      maxWidth={680}
-    >
-      <div className="flex min-h-[42px] flex-none items-center justify-between gap-2 border-b bg-background px-3.5">
-        <strong className="truncate text-[13px] font-semibold text-foreground tabular-nums">
-          {selectedAttempt ? `Attempt #${selectedAttempt.seq} detail` : "Attempt detail"}
-        </strong>
-        <button
-          type="button"
-          onClick={() => setAttemptsDetailOpen(false)}
-          aria-label="Close attempt detail"
-          title="Close attempt detail"
-          className="inline-flex size-7 flex-none cursor-pointer items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <XIcon className="size-4" aria-hidden="true" />
-        </button>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
-        <div className="flex min-w-0 flex-col gap-3.5">
-          <M.TextInput
-            aria-label="Action reason or note"
-            placeholder="Optional reason or note for rejudge / invalidate / promote..."
-            value={attemptReason}
-            onChange={(e) => setAttemptReason(e.target.value)}
-            className="h-8 max-w-none text-xs"
-          />
-          <AttemptDiffPanel
-            attempt={selectedAttempt}
-            run={run}
-            diffEntry={selectedDiffEntry}
-            busy={Boolean(busy)}
-            onRejudge={(a) => handleRejudge(a, attemptReason)}
-            onInvalidate={(a) => handleInvalidate(a, attemptReason)}
-            onPromote={(a) => handlePromote(a, attemptReason)}
-            maxHeight="max-h-[460px]"
-          />
-        </div>
-      </div>
+      )}
     </M.BesidePanel>
   ) : null;
 
@@ -1797,10 +1702,10 @@ export function RunView({
         run,
         openNeeds,
         persistedEvents,
-        messages,
+        blockedLiveMsgs,
         !view.data || enabledProviders.length > 0,
       ),
-    [run, openNeeds, persistedEvents, messages, view.data, enabledProviders.length],
+    [run, openNeeds, persistedEvents, blockedLiveMsgs, view.data, enabledProviders.length],
   );
   const visibleNeeds = useMemo(
     () =>
@@ -1979,6 +1884,151 @@ export function RunView({
     </div>
   );
 
+  const activeDirectives = run?.directives ?? [];
+  const rulesPopover = run ? (
+    <P.Popover open={rulesPopoverOpen} onOpenChange={setRulesPopoverOpen}>
+      <P.PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid="topbar-rules-btn"
+          aria-expanded={rulesPopoverOpen}
+          className={`inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+            rulesPopoverOpen
+              ? "border-border bg-muted text-foreground"
+              : "border-transparent bg-transparent text-soft hover:bg-chosen hover:text-foreground"
+          }`}
+        >
+          <span>Rules</span>
+          {activeDirectives.length > 0 && (
+            <span
+              data-testid="topbar-rules-count"
+              className="rounded-sm border bg-sidebar px-1 font-mono text-[10.5px] font-semibold text-foreground tabular-nums"
+            >
+              {activeDirectives.length}
+            </span>
+          )}
+        </button>
+      </P.PopoverTrigger>
+      <P.PopoverContent
+        align="end"
+        data-testid="rules-popover"
+        className="w-[340px] max-w-[calc(100vw-24px)] gap-0 overflow-hidden p-0 text-xs"
+      >
+        <div className="flex items-center justify-between gap-2 border-b bg-sidebar px-3 py-2">
+          <strong className="text-[12.5px] font-semibold text-foreground tabular-nums">
+            Active prompt rules ({activeDirectives.length})
+          </strong>
+          <button
+            type="button"
+            onClick={() => setRulesPopoverOpen(false)}
+            aria-label="Close active rules"
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <XIcon className="size-3.5" aria-hidden="true" />
+          </button>
+        </div>
+        <div className="max-h-[280px] overflow-y-auto p-2.5">
+          {activeDirectives.length === 0 ? (
+            <p className="py-2 text-xs text-quiet">
+              No active prompt rules for this run. Check &ldquo;Keep as active rule&rdquo; in the
+              composer below to pin one.
+            </p>
+          ) : (
+            <M.HairlineList>
+              {activeDirectives.map((d) => (
+                <div
+                  key={d.id}
+                  data-testid="rules-popover-item"
+                  className="flex items-start gap-2 px-2 py-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-quiet">
+                      <span className="font-semibold text-brand-accent">[{d.kind}]</span>
+                      {d.laneId && <span>{d.laneId}</span>}
+                      {d.pathPattern && <span>{d.pathPattern}</span>}
+                    </div>
+                    <div className="mt-0.5 break-words text-foreground">{d.instruction}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={removingDirId === d.id}
+                    onClick={() => handleRemoveRule(d.id)}
+                    aria-label={`Remove directive ${d.instruction}`}
+                    title="Remove rule"
+                    className="inline-flex size-6 flex-none cursor-pointer items-center justify-center rounded-sm text-quiet outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                  >
+                    <XIcon className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </M.HairlineList>
+          )}
+        </div>
+        <div className="border-t bg-sidebar px-3 py-1.5 text-[11px] text-quiet">
+          Injected into upcoming turn prompts until dismissed.
+        </div>
+      </P.PopoverContent>
+    </P.Popover>
+  ) : null;
+
+  const mobileLiveOverflowMenu = run ? (
+    <P.DropdownMenu>
+      <P.DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label="Run actions"
+          title="Run actions"
+          className="inline-flex size-7.5 cursor-pointer items-center justify-center rounded-md border border-edge bg-background text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <MoreHorizontalIcon className="size-4" aria-hidden="true" />
+        </button>
+      </P.DropdownMenuTrigger>
+      <P.DropdownMenuContent align="end" className="min-w-[180px]">
+        <P.DropdownMenuItem onSelect={() => openModelEditor(Boolean(modelError))}>
+          Model ({topModelId || "default"})
+        </P.DropdownMenuItem>
+        {run.status === "running" && (
+          <P.DropdownMenuItem disabled={Boolean(busy)} onSelect={life("runs.pause")}>
+            Pause run
+          </P.DropdownMenuItem>
+        )}
+        {run.status === "paused" && (
+          <P.DropdownMenuItem disabled={Boolean(busy)} onSelect={life("runs.resume")}>
+            Resume run
+          </P.DropdownMenuItem>
+        )}
+        <P.DropdownMenuItem disabled={Boolean(busy)} onSelect={() => toggleLive(!run.live)}>
+          {run.live ? "Stop live broadcast" : "Start live broadcast"}
+        </P.DropdownMenuItem>
+        <P.DropdownMenuItem
+          onSelect={() => {
+            setInspectorTab("diff");
+            setInspectorOpen(true);
+            if (selectedAttempt) loadDiff(selectedAttempt.attemptId);
+          }}
+        >
+          Inspect diff
+        </P.DropdownMenuItem>
+        <P.DropdownMenuItem
+          onSelect={() => {
+            window.location.hash = `#/explorer?run=${encodeURIComponent(runId)}`;
+          }}
+        >
+          Open in Explorer
+        </P.DropdownMenuItem>
+        {run.status !== "closed" && (
+          <P.DropdownMenuItem
+            disabled={Boolean(busy)}
+            onSelect={() => setConfirmClose(true)}
+            className="text-wrong focus:bg-wrong-tint focus:text-wrong"
+          >
+            Close run
+          </P.DropdownMenuItem>
+        )}
+      </P.DropdownMenuContent>
+    </P.DropdownMenu>
+  ) : null;
+
   const champLabel = championAttempt ? `#${championAttempt.seq}` : "none yet";
   const metricChartTitle = run?.metricName
     ? `${run.metricName} (${run.metricDirection === "min" ? "lower is better" : "higher is better"})`
@@ -2023,154 +2073,167 @@ export function RunView({
         }
         actions={
           run ? (
-            <>
-              {isMobile ? (
-                modelTriggerBtn
-              ) : (
-                <P.Popover
-                  open={modelOpen}
-                  onOpenChange={(open) =>
-                    open ? openModelEditor(Boolean(modelError)) : setModelOpen(false)
-                  }
-                >
-                  <P.PopoverTrigger asChild>{modelTriggerBtn}</P.PopoverTrigger>
-                  <P.PopoverContent
-                    align="end"
-                    className="max-h-[75vh] w-[380px] gap-3 overflow-y-auto p-3.5 text-xs sm:w-[400px]"
+            isMobile && tab === "live" ? (
+              <>
+                {rulesPopover}
+                {mobileLiveOverflowMenu}
+              </>
+            ) : (
+              <>
+                {isMobile ? (
+                  modelTriggerBtn
+                ) : (
+                  <P.Popover
+                    open={modelOpen}
+                    onOpenChange={(open) =>
+                      open ? openModelEditor(Boolean(modelError)) : setModelOpen(false)
+                    }
                   >
-                    <strong className="text-[13px] font-semibold text-foreground">Run model</strong>
-                    {modelEditorBody}
+                    <P.PopoverTrigger asChild>{modelTriggerBtn}</P.PopoverTrigger>
+                    <P.PopoverContent
+                      align="end"
+                      className="max-h-[75vh] w-[380px] gap-3 overflow-y-auto p-3.5 text-xs sm:w-[400px]"
+                    >
+                      <strong className="text-[13px] font-semibold text-foreground">
+                        Run model
+                      </strong>
+                      {modelEditorBody}
+                    </P.PopoverContent>
+                  </P.Popover>
+                )}
+
+                <P.Popover>
+                  <P.PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <GitBranchIcon className="size-3.5 text-quiet" aria-hidden="true" />
+                      <span>git-sync: {gitMode}</span>
+                      <M.Dot tone={gitTone} className="size-1.5" />
+                    </button>
+                  </P.PopoverTrigger>
+                  <P.PopoverContent align="end" className="w-80 gap-2.5 p-3.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="text-[13px] font-semibold text-foreground">
+                        Git auto-sync
+                      </strong>
+                      <M.Status tone={gitTone}>
+                        {run.gitSync
+                          ? run.gitSync.ok
+                            ? "Synced"
+                            : "Sync failed"
+                          : gitMode === "none"
+                            ? "Disabled"
+                            : "Configured"}
+                      </M.Status>
+                    </div>
+                    <div className="text-soft">
+                      Mode: <strong className="font-mono text-foreground">{gitMode}</strong>{" "}
+                      <span className="text-quiet">(push | pr | tag | none)</span>
+                    </div>
+                    <div className="flex flex-col gap-1 rounded-sm border bg-sidebar px-2.5 py-2 font-mono text-[11.5px] text-quiet">
+                      <div>Branch: {run.gitBranch ?? "—"}</div>
+                      {run.gitSync?.ref && <div>Ref: {run.gitSync.ref}</div>}
+                      {run.gitSync?.syncedAt && (
+                        <div>
+                          Last sync:{" "}
+                          {Api.formatRelativeAge(new Date(run.gitSync.syncedAt).toISOString())}
+                        </div>
+                      )}
+                      {run.gitSync?.prUrl && (
+                        <div className="truncate">
+                          PR:{" "}
+                          <a
+                            href={run.gitSync.prUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-brand-accent underline"
+                          >
+                            {run.gitSync.prUrl}
+                          </a>
+                        </div>
+                      )}
+                      {run.gitSync?.error && (
+                        <div className="text-wrong">Error: {run.gitSync.error}</div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <M.Act
+                        icon={copiedKey === "git-pull" ? CheckIcon : CopyIcon}
+                        onClick={() => copyWithFeedback("git-pull", `thermite pull ${runId}`)}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        {copiedKey === "git-pull" ? "Copied pull cmd" : "Copy pull cmd"}
+                      </M.Act>
+                      <M.Act href="#/setup/git" className="h-7 px-2.5 text-xs">
+                        Configure Git
+                      </M.Act>
+                    </div>
                   </P.PopoverContent>
                 </P.Popover>
-              )}
 
-              <P.Popover>
-                <P.PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
+                <div className="inline-flex h-7.5 items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground">
+                  <P.Switch
+                    size="sm"
+                    checked={run.live}
+                    disabled={Boolean(busy)}
+                    onCheckedChange={toggleLive}
+                    aria-label="Toggle live broadcast stream"
+                  />
+                  <span aria-hidden="true">Live</span>
+                </div>
+
+                {run.status === "running" && (
+                  <M.Act
+                    icon={PauseIcon}
+                    disabled={Boolean(busy)}
+                    onClick={life("runs.pause")}
+                    className="h-7.5 px-2 text-xs"
                   >
-                    <GitBranchIcon className="size-3.5 text-quiet" aria-hidden="true" />
-                    <span>git-sync: {gitMode}</span>
-                    <M.Dot tone={gitTone} className="size-1.5" />
-                  </button>
-                </P.PopoverTrigger>
-                <P.PopoverContent align="end" className="w-80 gap-2.5 p-3.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <strong className="text-[13px] font-semibold text-foreground">
-                      Git auto-sync
-                    </strong>
-                    <M.Status tone={gitTone}>
-                      {run.gitSync
-                        ? run.gitSync.ok
-                          ? "Synced"
-                          : "Sync failed"
-                        : gitMode === "none"
-                          ? "Disabled"
-                          : "Configured"}
-                    </M.Status>
-                  </div>
-                  <div className="text-soft">
-                    Mode: <strong className="font-mono text-foreground">{gitMode}</strong>{" "}
-                    <span className="text-quiet">(push | pr | tag | none)</span>
-                  </div>
-                  <div className="flex flex-col gap-1 rounded-sm border bg-sidebar px-2.5 py-2 font-mono text-[11.5px] text-quiet">
-                    <div>Branch: {run.gitBranch ?? "—"}</div>
-                    {run.gitSync?.ref && <div>Ref: {run.gitSync.ref}</div>}
-                    {run.gitSync?.syncedAt && (
-                      <div>
-                        Last sync:{" "}
-                        {Api.formatRelativeAge(new Date(run.gitSync.syncedAt).toISOString())}
-                      </div>
-                    )}
-                    {run.gitSync?.prUrl && (
-                      <div className="truncate">
-                        PR:{" "}
-                        <a
-                          href={run.gitSync.prUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-brand-accent underline"
-                        >
-                          {run.gitSync.prUrl}
-                        </a>
-                      </div>
-                    )}
-                    {run.gitSync?.error && (
-                      <div className="text-wrong">Error: {run.gitSync.error}</div>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <M.Act
-                      icon={copiedKey === "git-pull" ? CheckIcon : CopyIcon}
-                      onClick={() => copyWithFeedback("git-pull", `thermite pull ${runId}`)}
-                      className="h-7 px-2.5 text-xs"
-                    >
-                      {copiedKey === "git-pull" ? "Copied pull cmd" : "Copy pull cmd"}
-                    </M.Act>
-                    <M.Act href="#/setup/git" className="h-7 px-2.5 text-xs">
-                      Configure Git
-                    </M.Act>
-                  </div>
-                </P.PopoverContent>
-              </P.Popover>
+                    Pause
+                  </M.Act>
+                )}
+                {run.status === "paused" && (
+                  <M.Act
+                    icon={PlayIcon}
+                    disabled={Boolean(busy)}
+                    onClick={life("runs.resume")}
+                    className="h-7.5 px-2 text-xs"
+                  >
+                    Resume
+                  </M.Act>
+                )}
 
-              <div className="inline-flex h-7.5 items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground">
-                <P.Switch
-                  size="sm"
-                  checked={run.live}
-                  disabled={Boolean(busy)}
-                  onCheckedChange={toggleLive}
-                  aria-label="Toggle live broadcast stream"
-                />
-                <span aria-hidden="true">Live</span>
-              </div>
-
-              {run.status === "running" && (
                 <M.Act
-                  icon={PauseIcon}
-                  disabled={Boolean(busy)}
-                  onClick={life("runs.pause")}
+                  icon={ActivityIcon}
+                  href={`#/explorer?run=${encodeURIComponent(runId)}`}
+                  title="Open run in Explorer"
                   className="h-7.5 px-2 text-xs"
                 >
-                  Pause
+                  Explorer
                 </M.Act>
-              )}
-              {run.status === "paused" && (
-                <M.Act
-                  icon={PlayIcon}
-                  disabled={Boolean(busy)}
-                  onClick={life("runs.resume")}
-                  className="h-7.5 px-2 text-xs"
-                >
-                  Resume
-                </M.Act>
-              )}
 
-              <M.Act
-                icon={ActivityIcon}
-                href={`#/explorer?run=${encodeURIComponent(runId)}`}
-                title="Open run in Explorer"
-                className="h-7.5 px-2 text-xs"
-              >
-                Explorer
-              </M.Act>
+                {tab === "live" ? (
+                  rulesPopover
+                ) : (
+                  <M.Act look="main" onClick={openSteerInspector} className="h-7.5 px-2.5 text-xs">
+                    Steer
+                  </M.Act>
+                )}
 
-              <M.Act look="main" onClick={openSteerInspector} className="h-7.5 px-2.5 text-xs">
-                Steer
-              </M.Act>
-
-              {run.status !== "closed" && (
-                <M.Act
-                  look="red"
-                  disabled={Boolean(busy)}
-                  onClick={() => setConfirmClose(true)}
-                  className="h-7.5 px-2 text-xs"
-                >
-                  Close
-                </M.Act>
-              )}
-            </>
+                {run.status !== "closed" && (
+                  <M.Act
+                    look="red"
+                    disabled={Boolean(busy)}
+                    onClick={() => setConfirmClose(true)}
+                    className="h-7.5 px-2 text-xs"
+                  >
+                    Close
+                  </M.Act>
+                )}
+              </>
+            )
           ) : undefined
         }
       >
@@ -2204,7 +2267,9 @@ export function RunView({
           </div>
         )}
         {run?.live && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-l-2 border-l-good bg-sidebar px-3 py-1.5 text-xs">
+          <div
+            className={`${tab === "live" ? "hidden md:flex" : "flex"} flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-1.5 text-xs`}
+          >
             <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 font-semibold text-good">
               <RadioIcon className="size-3.5 flex-none" aria-hidden="true" />
               <span>
@@ -2244,34 +2309,34 @@ export function RunView({
             />
           }
           end={
-            tab === "summary" || tab === "attempts" ? (
-              <button
-                type="button"
-                aria-pressed={tab === "attempts" ? attemptsDetailOpen : inspectorOpen}
-                onClick={() =>
-                  tab === "attempts"
-                    ? setAttemptsDetailOpen((v) => !v)
-                    : setInspectorOpen((v) => !v)
-                }
-                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
-                  (tab === "attempts" ? attemptsDetailOpen : inspectorOpen)
-                    ? "border-border bg-muted text-foreground"
-                    : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
-                }`}
-              >
-                <PanelRightIcon className="size-3.5" aria-hidden="true" />
-                <span>Inspector</span>
-              </button>
-            ) : run ? (
-              <span className="font-mono text-xs text-quiet">
-                {run.gitBranch || formatRunMode(run.mode)}
-              </span>
+            run ? (
+              <div className="flex items-center gap-2">
+                {tab !== "summary" && tab !== "attempts" && (
+                  <span className="hidden font-mono text-xs text-quiet sm:inline">
+                    {run.gitBranch || formatRunMode(run.mode)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  aria-pressed={inspectorOpen}
+                  data-testid="inspector-toggle"
+                  onClick={() => setInspectorOpen((v) => !v)}
+                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+                    inspectorOpen
+                      ? "border-border bg-muted text-foreground"
+                      : "border-edge bg-background text-soft hover:bg-chosen hover:text-foreground"
+                  }`}
+                >
+                  <PanelRightIcon className="size-3.5" aria-hidden="true" />
+                  <span>Inspector</span>
+                </button>
+              </div>
             ) : undefined
           }
         />
       )}
 
-      {run && !isBootstrapMode && (
+      {run && !isBootstrapMode && tab !== "live" && (
         <M.KpiStrip columns={5} label="Run summary metrics">
           <M.KpiCell
             label="Champion"
@@ -2296,10 +2361,16 @@ export function RunView({
           <M.KpiCell label="Active Lanes" value={activeLanesVal} sub={activeLanesSub} />
           <M.KpiCell
             label="Noise & Breakers"
-            value={infraStreak > 0 ? `${infraStreak}/3 infra` : "Healthy"}
-            delta={infraStreak >= 2 ? "warning" : undefined}
-            deltaTone={infraStreak >= 2 ? "wrong" : "none"}
-            sub={`${infraStreak}/3 infra · ${invalidCount}/5 invalid`}
+            value={breakerStatus.value}
+            delta={breakerStatus.delta}
+            deltaTone={breakerStatus.deltaTone}
+            sub={
+              breakerStatus.detail ? (
+                <span title={breakerStatus.detail}>{breakerStatus.sub}</span>
+              ) : (
+                breakerStatus.sub
+              )
+            }
           />
           <M.KpiCell
             label="Usage & Cost"
@@ -2332,7 +2403,7 @@ export function RunView({
         </div>
       )}
       {modelError && (
-        <div className="px-5 pt-3">
+        <div className="shrink-0 px-5 pt-3">
           <M.Wrong said={modelError.summary}>
             {(modelError.isAuth || !enabledProviders.length) && (
               <M.Act look="main" href="#/setup" className={actSm}>
@@ -2352,7 +2423,7 @@ export function RunView({
         </div>
       )}
       {actErr && (
-        <div className="px-5 pt-3">
+        <div className="shrink-0 px-5 pt-3">
           <M.Wrong said={actErr} />
         </div>
       )}
@@ -2489,63 +2560,23 @@ export function RunView({
       )}
 
       {!view.loading && !view.error && run && !isBootstrapMode && tab === "live" && (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1040px] flex-col gap-4 px-5 py-5">
-            <TraceFilterBar
-              filters={traceFilters}
-              activeFilter={traceFilter}
-              onFilter={setTraceFilter}
-              liveStatus={liveStatus}
-            />
-
-            <M.TraceList emptyText="Waiting for trace events from Control...">
-              {filteredTrace.map((row) => (
-                <M.TraceItem
-                  key={row.id}
-                  who={row.who}
-                  title={row.title}
-                  tone={row.tone}
-                  meta={row.meta}
-                  badge={row.badge}
-                  body={row.body}
-                />
-              ))}
-            </M.TraceList>
-
-            <form
-              onSubmit={handleTerminalSend}
-              className="flex flex-wrap items-center gap-2 rounded-md border bg-sidebar p-3"
-            >
-              <M.TextInput
-                aria-label="Lane ID (optional)"
-                placeholder="Lane ID (optional)"
-                value={termLane}
-                onChange={(e) => setTermLane(e.target.value)}
-                className="h-8 w-40 text-xs"
-              />
-              <M.TextInput
-                aria-label="Terminal input"
-                placeholder="Send live terminal input to run..."
-                value={termInput}
-                onChange={(e) => setTermInput(e.target.value)}
-                className="h-8 min-w-0 max-w-none flex-1 text-xs"
-              />
-              <M.Act
-                look="main"
-                type="submit"
-                icon={SendIcon}
-                disabled={termSending || !termInput.trim()}
-                className="h-8 px-3 text-xs"
-              >
-                {termSending ? "Sending..." : "Send"}
-              </M.Act>
-            </form>
-          </div>
-        </div>
+        <M.BesideHost panel={inspectorPanel}>
+          <LiveTracePanel
+            runId={runId}
+            runStatus={run.status}
+            isBlocked={isBlocked}
+            knownLanes={knownLanes}
+            activeRulesCount={activeDirectives.length}
+            liveStore={liveStore}
+            steering={steeringDraft}
+            onOpenDiff={selectAttemptForDiff}
+            onOpenRules={() => setRulesPopoverOpen(true)}
+          />
+        </M.BesideHost>
       )}
 
       {!view.loading && !view.error && run && !isBootstrapMode && tab === "attempts" && (
-        <M.BesideHost panel={attemptsDetailPanel}>
+        <M.BesideHost panel={inspectorPanel}>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-4 md:overflow-hidden md:p-5">
             <AttemptsGridCard
               title={`All attempts (${chronologicalAttempts.length})`}
@@ -2553,190 +2584,192 @@ export function RunView({
               selectedAttemptId={selectedAttempt?.attemptId}
               championAttemptId={run.championAttemptId}
               scrollable
-              onSelect={(id) => {
-                setSelectedAttemptId(id);
-                setAttemptsDetailOpen(true);
-                loadDiff(id);
-              }}
+              onSelect={selectAttemptForDiff}
             />
           </div>
         </M.BesideHost>
       )}
 
       {!view.loading && !view.error && run && !isBootstrapMode && tab === "results" && (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1040px] flex-col gap-5 px-5 py-5">
-            <M.StepChart
-              title={metricChartTitle}
-              headline={chartHeadline}
-              delta={chartDelta}
-              deltaTone={deltaTone(run.championDeltaPct)}
-              baseline={run.baselineMetric}
-              unit={run.metricName}
-              direction={run.metricDirection ?? "max"}
-              points={chartPoints}
-              selectedId={selectedAttempt?.attemptId}
-              onSelect={(id) => {
-                setSelectedAttemptId(id);
-                setAttemptsDetailOpen(true);
-                setTab("attempts");
-                loadDiff(id);
-              }}
-              height={200}
-            />
+        <M.BesideHost panel={inspectorPanel}>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="mx-auto flex max-w-[1040px] flex-col gap-5 px-5 py-5">
+              <M.StepChart
+                title={metricChartTitle}
+                headline={chartHeadline}
+                delta={chartDelta}
+                deltaTone={deltaTone(run.championDeltaPct)}
+                baseline={run.baselineMetric}
+                unit={run.metricName}
+                direction={run.metricDirection ?? "max"}
+                points={chartPoints}
+                selectedId={selectedAttempt?.attemptId}
+                onSelect={(id) => {
+                  selectAttemptForDiff(id);
+                  setTab("attempts");
+                }}
+                height={200}
+              />
 
-            <section aria-label="Champion and run facts" className="rounded-md border bg-card p-4">
-              <h2 className="mb-3 text-sm font-semibold text-foreground">
-                Champion &amp; run details
-              </h2>
-              <M.Facts
-                facts={[
-                  { label: "Run ID", value: <M.CopyId id={run.runId} label="run ID" /> },
-                  {
-                    label: "Campaign ID",
-                    value: <M.CopyId id={run.campaignId} label="campaign ID" />,
-                  },
-                  {
-                    label: "Model",
-                    value: topModelId ? (
-                      <span className="inline-flex items-center gap-1.5 font-mono text-xs">
-                        {topProv && (
-                          <ProviderMark entry={MP.providerMarkEntry(topProv, catalog)} size={14} />
-                        )}
-                        {topProv ? `${topProv.name} / ` : ""}
-                        {MP.formatModelShort(topModelId, cfgDef?.effort ?? activeMod?.effort)}
-                        {topRolesN > 0 ? ` (+${topRolesN} roles)` : ""}
-                      </span>
-                    ) : (
-                      "Workspace default"
-                    ),
-                  },
-                  {
-                    label: "Allocated compute",
-                    value: allocated ? (
-                      <span className="font-mono text-xs tabular-nums">{allocated}</span>
-                    ) : (
-                      "Auto (host proportional)"
-                    ),
-                  },
-                  {
-                    label: "Input tokens",
-                    value:
-                      hasRunUsage && runUsage ? (
-                        <span className="font-mono text-xs tabular-nums">
-                          {runUsage.inputTokens.toLocaleString()}
+              <section
+                aria-label="Champion and run facts"
+                className="rounded-md border bg-card p-4"
+              >
+                <h2 className="mb-3 text-sm font-semibold text-foreground">
+                  Champion &amp; run details
+                </h2>
+                <M.Facts
+                  facts={[
+                    { label: "Run ID", value: <M.CopyId id={run.runId} label="run ID" /> },
+                    {
+                      label: "Campaign ID",
+                      value: <M.CopyId id={run.campaignId} label="campaign ID" />,
+                    },
+                    {
+                      label: "Model",
+                      value: topModelId ? (
+                        <span className="inline-flex items-center gap-1.5 font-mono text-xs">
+                          {topProv && (
+                            <ProviderMark
+                              entry={MP.providerMarkEntry(topProv, catalog)}
+                              size={14}
+                            />
+                          )}
+                          {topProv ? `${topProv.name} / ` : ""}
+                          {MP.formatModelShort(topModelId, cfgDef?.effort ?? activeMod?.effort)}
+                          {topRolesN > 0 ? ` (+${topRolesN} roles)` : ""}
                         </span>
                       ) : (
-                        "—"
+                        "Workspace default"
                       ),
-                  },
-                  {
-                    label: "Output tokens",
-                    value:
-                      hasRunUsage && runUsage ? (
-                        <span className="font-mono text-xs tabular-nums">
-                          {runUsage.outputTokens.toLocaleString()}
-                          {runUsage.reasoningTokens && runUsage.reasoningTokens > 0
-                            ? ` (${runUsage.reasoningTokens.toLocaleString()} reasoning)`
-                            : ""}
-                        </span>
+                    },
+                    {
+                      label: "Allocated compute",
+                      value: allocated ? (
+                        <span className="font-mono text-xs tabular-nums">{allocated}</span>
                       ) : (
-                        "—"
+                        "Auto (host proportional)"
                       ),
-                  },
-                  {
-                    label: "Cached tokens (read / write)",
-                    value:
-                      hasRunUsage && runUsage ? (
-                        <span className="font-mono text-xs tabular-nums">
-                          {runUsage.cacheReadTokens.toLocaleString()} read /{" "}
-                          {runUsage.cacheWriteTokens.toLocaleString()} write
-                        </span>
-                      ) : (
-                        "—"
-                      ),
-                  },
-                  {
-                    label: "Estimated / reported cost",
-                    value:
-                      hasRunUsage && runUsage ? (
-                        runUsage.costUsd !== null ? (
+                    },
+                    {
+                      label: "Input tokens",
+                      value:
+                        hasRunUsage && runUsage ? (
                           <span className="font-mono text-xs tabular-nums">
-                            {formatCostUsd(runUsage.costUsd)}
+                            {runUsage.inputTokens.toLocaleString()}
                           </span>
                         ) : (
-                          <span className="text-xs text-quiet">
-                            Not reported (subscription or unmetered provider)
+                          "—"
+                        ),
+                    },
+                    {
+                      label: "Output tokens",
+                      value:
+                        hasRunUsage && runUsage ? (
+                          <span className="font-mono text-xs tabular-nums">
+                            {runUsage.outputTokens.toLocaleString()}
+                            {runUsage.reasoningTokens && runUsage.reasoningTokens > 0
+                              ? ` (${runUsage.reasoningTokens.toLocaleString()} reasoning)`
+                              : ""}
                           </span>
-                        )
-                      ) : (
-                        "—"
-                      ),
-                  },
-                  {
-                    label: "Model calls",
-                    value:
-                      hasRunUsage && runUsage ? (
-                        <span className="font-mono text-xs tabular-nums">
-                          {runUsage.calls.toLocaleString()}
+                        ) : (
+                          "—"
+                        ),
+                    },
+                    {
+                      label: "Cached tokens (read / write)",
+                      value:
+                        hasRunUsage && runUsage ? (
+                          <span className="font-mono text-xs tabular-nums">
+                            {runUsage.cacheReadTokens.toLocaleString()} read /{" "}
+                            {runUsage.cacheWriteTokens.toLocaleString()} write
+                          </span>
+                        ) : (
+                          "—"
+                        ),
+                    },
+                    {
+                      label: "Estimated / reported cost",
+                      value:
+                        hasRunUsage && runUsage ? (
+                          runUsage.costUsd !== null ? (
+                            <span className="font-mono text-xs tabular-nums">
+                              {formatCostUsd(runUsage.costUsd)}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-quiet">
+                              Not reported (subscription or unmetered provider)
+                            </span>
+                          )
+                        ) : (
+                          "—"
+                        ),
+                    },
+                    {
+                      label: "Model calls",
+                      value:
+                        hasRunUsage && runUsage ? (
+                          <span className="font-mono text-xs tabular-nums">
+                            {runUsage.calls.toLocaleString()}
+                          </span>
+                        ) : (
+                          "—"
+                        ),
+                    },
+                    {
+                      label: "Git sync",
+                      value: (
+                        <span className="font-mono text-xs">
+                          {gitMode}
+                          {run.gitBranch ? ` · ${run.gitBranch}` : ""}
+                          {run.gitSync?.ref ? ` · ${run.gitSync.ref}` : ""}
                         </span>
-                      ) : (
-                        "—"
                       ),
-                  },
-                  {
-                    label: "Git sync",
-                    value: (
-                      <span className="font-mono text-xs">
-                        {gitMode}
-                        {run.gitBranch ? ` · ${run.gitBranch}` : ""}
-                        {run.gitSync?.ref ? ` · ${run.gitSync.ref}` : ""}
-                      </span>
-                    ),
-                  },
-                  {
-                    label: "Champion commit",
-                    value: championAttempt ? (
-                      <M.CopyId id={championAttempt.commitRef} label="champion commit ref" />
-                    ) : (
-                      "None yet"
-                    ),
-                  },
-                  {
-                    label: "Pull locally",
-                    value: <M.CopyId id={`thermite pull ${runId}`} label="pull command" />,
-                  },
-                ]}
-              />
-            </section>
+                    },
+                    {
+                      label: "Champion commit",
+                      value: championAttempt ? (
+                        <M.CopyId id={championAttempt.commitRef} label="champion commit ref" />
+                      ) : (
+                        "None yet"
+                      ),
+                    },
+                    {
+                      label: "Pull locally",
+                      value: <M.CopyId id={`thermite pull ${runId}`} label="pull command" />,
+                    },
+                  ]}
+                />
+              </section>
 
-            {promoted.length > 0 && (
-              <AttemptsGridCard
-                title={`Promoted lineage (${promoted.length})`}
-                hint="Select row to open diff in Attempts"
-                attempts={[...promoted].reverse()}
-                selectedAttemptId={selectedAttempt?.attemptId}
-                championAttemptId={run.championAttemptId}
-                onSelect={(id) => {
-                  setSelectedAttemptId(id);
-                  setAttemptsDetailOpen(true);
-                  setTab("attempts");
-                  loadDiff(id);
-                }}
-              />
-            )}
+              {promoted.length > 0 && (
+                <AttemptsGridCard
+                  title={`Promoted lineage (${promoted.length})`}
+                  hint="Select row to open diff in Attempts"
+                  attempts={[...promoted].reverse()}
+                  selectedAttemptId={selectedAttempt?.attemptId}
+                  championAttemptId={run.championAttemptId}
+                  onSelect={(id) => {
+                    selectAttemptForDiff(id);
+                    setTab("attempts");
+                  }}
+                />
+              )}
 
-            <M.Fold title="Run configuration">
-              <pre className="overflow-x-auto rounded-md border bg-sidebar p-3 font-mono text-xs text-foreground">
-                {JSON.stringify(run.config, null, 2)}
-              </pre>
-            </M.Fold>
+              <M.Fold title="Run configuration">
+                <pre className="overflow-x-auto rounded-md border bg-sidebar p-3 font-mono text-xs text-foreground">
+                  {JSON.stringify(run.config, null, 2)}
+                </pre>
+              </M.Fold>
+            </div>
           </div>
-        </div>
+        </M.BesideHost>
       )}
 
       {!view.loading && !view.error && run && !isBootstrapMode && tab === "journal" && (
-        <RunJournalTab runId={runId} client={client} />
+        <M.BesideHost panel={inspectorPanel}>
+          <RunJournalTab runId={runId} client={client} />
+        </M.BesideHost>
       )}
 
       {isMobile && (

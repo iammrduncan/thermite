@@ -9,7 +9,12 @@ export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = 
   readonly summary: string;
   readonly capability: P.Capability;
   readonly idempotent?: boolean;
-  readonly http: { readonly method: HttpMethod; readonly path: string };
+  readonly http: {
+    readonly method: HttpMethod;
+    readonly path: string;
+    readonly status?: number;
+    readonly cacheControl?: string;
+  };
   readonly mcp?: {
     readonly tool?: string;
     readonly readOnly?: boolean;

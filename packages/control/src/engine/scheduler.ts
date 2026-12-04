@@ -5,7 +5,12 @@ import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import type { ActorRef } from "@thermite/core/policy";
 import type { ControlRecord } from "../record/index.ts";
-import { commitTrialChanges, isInsideRoot, type WorktreeManager } from "../walls/index.ts";
+import {
+  commitTrialChanges,
+  isInsideRoot,
+  matchesEditablePaths,
+  type WorktreeManager,
+} from "../walls/index.ts";
 import { type JudgeEvalExtras, STATISTICAL_JUDGE_ID } from "./judge.ts";
 import * as Res from "./research.ts";
 import type { ScoreDirection } from "./stats.ts";
@@ -85,13 +90,264 @@ export type RecordResearchHookInput = R<{
   report: ReturnType<typeof Res.synthesizeResearchReport>;
   verdict: M.Verdict;
 }>;
+export type ActiveHarnessSessionEntry = R<{
+  runId: string;
+  sessionId: string;
+  laneId?: string;
+  role: P.HarnessSessionSpec["role"];
+  attemptId?: string;
+  session: P.HarnessSession;
+}>;
+export type PendingSteer = R<{
+  data: string;
+  actor: string;
+  atMs: number;
+  laneId?: string;
+}>;
+export type SteerDelivery = "live" | "queued";
+export type SteerRunInput = R<{
+  runId: string;
+  laneId?: string;
+  data: string;
+  actor: string;
+  runStatus: M.RunStatus;
+  knownLaneIds?: readonly string[];
+  nowMs?: number;
+}>;
+export type SteerRunResult = R<{
+  delivery: SteerDelivery;
+  liveCount: number;
+  queued: boolean;
+}>;
+type InternalPendingSteer = {
+  data: string;
+  actor: string;
+  atMs: number;
+  laneId?: string;
+  deliveredLaneIds: Set<string>;
+};
+const MAX_PENDING_STEERS_PER_RUN = 32;
+
+export class RunSteeringRegistry {
+  readonly #sessionsByRun = new Map<string, Map<string, ActiveHarnessSessionEntry>>();
+  readonly #pendingByRun = new Map<string, InternalPendingSteer[]>();
+  readonly #knownLanesByRun = new Map<string, Set<string>>();
+
+  #rememberLane(runId: string, laneId?: string): void {
+    const clean = laneId?.trim();
+    if (!clean) return;
+    let set = this.#knownLanesByRun.get(runId);
+    if (!set) {
+      set = new Set();
+      this.#knownLanesByRun.set(runId, set);
+    }
+    set.add(clean);
+  }
+
+  #enqueue(runId: string, item: InternalPendingSteer): void {
+    let list = this.#pendingByRun.get(runId);
+    if (!list) {
+      list = [];
+      this.#pendingByRun.set(runId, list);
+    }
+    list.push(item);
+    if (list.length > MAX_PENDING_STEERS_PER_RUN) {
+      list.splice(0, list.length - MAX_PENDING_STEERS_PER_RUN);
+    }
+  }
+
+  registerSession(entry: ActiveHarnessSessionEntry): void {
+    let map = this.#sessionsByRun.get(entry.runId);
+    if (!map) {
+      map = new Map();
+      this.#sessionsByRun.set(entry.runId, map);
+    }
+    map.set(entry.sessionId, entry);
+    if (entry.laneId && entry.role !== "advisor") {
+      this.#rememberLane(entry.runId, entry.laneId);
+    }
+  }
+
+  unregisterSession(runId: string, sessionId: string): void {
+    const map = this.#sessionsByRun.get(runId);
+    if (!map) return;
+    map.delete(sessionId);
+    if (map.size === 0) this.#sessionsByRun.delete(runId);
+  }
+
+  listActiveSessions(runId: string): readonly ActiveHarnessSessionEntry[] {
+    return [...(this.#sessionsByRun.get(runId)?.values() ?? [])];
+  }
+
+  peekPendingSteers(runId: string): readonly PendingSteer[] {
+    return (this.#pendingByRun.get(runId) ?? []).map((item) => ({
+      data: item.data,
+      actor: item.actor,
+      atMs: item.atMs,
+      ...(item.laneId !== undefined ? { laneId: item.laneId } : {}),
+    }));
+  }
+
+  async steer(input: SteerRunInput): Promise<SteerRunResult> {
+    if (input.runStatus === "completed" || input.runStatus === "closed") {
+      throw new ThermiteError(
+        "CONFLICT",
+        `Run "${input.runId}" is ${input.runStatus} and cannot receive steering input.`,
+      );
+    }
+    for (const lid of input.knownLaneIds ?? []) this.#rememberLane(input.runId, lid);
+    const targetLane = input.laneId?.trim() || undefined;
+    const atMs = input.nowMs ?? Date.now();
+
+    if (input.runStatus !== "running") {
+      this.#enqueue(input.runId, {
+        data: input.data,
+        actor: input.actor,
+        atMs,
+        ...(targetLane !== undefined ? { laneId: targetLane } : {}),
+        deliveredLaneIds: new Set(),
+      });
+      return { delivery: "queued", liveCount: 0, queued: true };
+    }
+
+    const activeAll = this.listActiveSessions(input.runId);
+    if (targetLane !== undefined) {
+      const targets = activeAll.filter((s) => s.laneId === targetLane);
+      let deliveredAny = false;
+      let liveCount = 0;
+      for (const entry of targets) {
+        try {
+          const res = await entry.session.steer(input.data);
+          deliveredAny = true;
+          if (res.mode === "live") liveCount += 1;
+        } catch {
+          // Session closed or failed mid-steer; fall back to queueing if no active target succeeded.
+        }
+      }
+      if (!deliveredAny) {
+        this.#enqueue(input.runId, {
+          data: input.data,
+          actor: input.actor,
+          atMs,
+          laneId: targetLane,
+          deliveredLaneIds: new Set(),
+        });
+        return { delivery: "queued", liveCount: 0, queued: true };
+      }
+      return { delivery: liveCount > 0 ? "live" : "queued", liveCount, queued: liveCount === 0 };
+    }
+
+    // "All lanes" broadcast: steer every active non-advisor lane live and queue 1 turn for idle lanes.
+    const activeLanes = activeAll.filter((s) => s.role !== "advisor");
+    const deliveredLanes = new Set<string>();
+    let liveCount = 0;
+    let deliveredAnyCount = 0;
+    const settled = await Promise.allSettled(
+      activeLanes.map(async (entry) => ({ entry, res: await entry.session.steer(input.data) })),
+    );
+    for (const r of settled) {
+      if (r.status !== "fulfilled") continue;
+      deliveredAnyCount += 1;
+      if (r.value.entry.laneId) deliveredLanes.add(r.value.entry.laneId);
+      if (r.value.res.mode === "live") liveCount += 1;
+    }
+
+    const known = new Set<string>(this.#knownLanesByRun.get(input.runId) ?? []);
+    for (const entry of activeLanes) {
+      if (entry.laneId) known.add(entry.laneId);
+    }
+    const idleLanes = [...known].filter((lid) => !deliveredLanes.has(lid));
+    let queued = false;
+    if (idleLanes.length > 0) {
+      for (const lid of idleLanes) {
+        this.#enqueue(input.runId, {
+          data: input.data,
+          actor: input.actor,
+          atMs,
+          laneId: lid,
+          deliveredLaneIds: new Set(),
+        });
+      }
+      queued = true;
+    } else if (deliveredAnyCount === 0) {
+      this.#enqueue(input.runId, {
+        data: input.data,
+        actor: input.actor,
+        atMs,
+        deliveredLaneIds: new Set(),
+      });
+      queued = true;
+    }
+    return { delivery: liveCount > 0 ? "live" : "queued", liveCount, queued };
+  }
+
+  consumePendingSteers(runId: string, laneId?: string): PendingSteer[] {
+    const queue = this.#pendingByRun.get(runId);
+    if (!queue?.length) return [];
+    const key = laneId?.trim() || "default";
+    const known = this.#knownLanesByRun.get(runId);
+    const consumed: PendingSteer[] = [];
+    const remaining: InternalPendingSteer[] = [];
+    for (const item of queue) {
+      if (item.laneId !== undefined) {
+        if (laneId !== undefined && item.laneId === laneId) {
+          consumed.push({
+            data: item.data,
+            actor: item.actor,
+            atMs: item.atMs,
+            laneId: item.laneId,
+          });
+        } else {
+          remaining.push(item);
+        }
+        continue;
+      }
+      if (!item.deliveredLaneIds.has(key)) {
+        consumed.push({ data: item.data, actor: item.actor, atMs: item.atMs });
+        item.deliveredLaneIds.add(key);
+      }
+      const hasUnreachedKnownLane =
+        known !== undefined &&
+        known.size > 0 &&
+        [...known].some((lid) => !item.deliveredLaneIds.has(lid));
+      if (hasUnreachedKnownLane) remaining.push(item);
+    }
+    if (remaining.length > 0) this.#pendingByRun.set(runId, remaining);
+    else this.#pendingByRun.delete(runId);
+    return consumed;
+  }
+
+  clearRun(runId: string): void {
+    this.#sessionsByRun.delete(runId);
+    this.#pendingByRun.delete(runId);
+    this.#knownLanesByRun.delete(runId);
+  }
+
+  clearAll(): void {
+    this.#sessionsByRun.clear();
+    this.#pendingByRun.clear();
+    this.#knownLanesByRun.clear();
+  }
+}
+
+function appendPendingSteers(baseInstr: string, steers: readonly PendingSteer[]): string {
+  if (!steers.length) return baseInstr;
+  const lines = steers.map((s) => `- ${s.data.trim()}`);
+  const block = `Operator Steering (for this turn only):\n${lines.join("\n")}`;
+  return baseInstr ? `${baseInstr.trimEnd()}\n\n${block}` : block;
+}
+
 type D1 = { record: ControlRecord; pluginHost: P.PluginHost; harness: P.HarnessPlugin };
 type D2 = { wall: P.WallPlugin; worktrees: WorktreeManager; runJob: JobRunner };
 type MCfg = HarnessModelConfig | ModelConfigResolver;
 type D3 = { modelConfig: MCfg; scratchRoot: string; onAdvisor?: AdvisorHandler };
 type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string; runSignal?: AbortSignal };
 type TurnSigFn = (runId: string) => AbortSignal | undefined;
-type D5 = { getTurnSignal?: TurnSigFn; onTurnDone?: (runId: string) => void };
+type D5 = {
+  getTurnSignal?: TurnSigFn;
+  onTurnDone?: (runId: string) => void;
+  steering?: RunSteeringRegistry;
+};
 type D6 = {
   kbToolsForRole?: EngineKbToolsFn;
   kbBriefForRole?: EngineKbBriefFn;
@@ -103,7 +359,9 @@ export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5 & D6>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
 type TB2 = { parentId?: string; machineId: string; deviceIds?: Strs; editablePaths?: Strs };
 type TB3 = { instructions: string; prompt: string; commitMessage?: string; judgeId?: string };
-type TrialBase = TB1 & TB2 & TB3 & { turnSignal?: AbortSignal; runSignal?: AbortSignal };
+type TrialBase = TB1 &
+  TB2 &
+  TB3 & { turnSignal?: AbortSignal; runSignal?: AbortSignal; specOverride?: M.ModelSpec };
 type MS1 = { snapshotDir: string; direction?: ScoreDirection; minEffect?: number };
 type MSpec = MS1 & {
   blocks?: number;
@@ -169,19 +427,33 @@ export function scheduleInterleavedBlocks(count: number): BlockOrder[] {
     throw new ThermiteError("VALIDATION_ERROR", `Block count must be positive: ${count}`);
   return Array.from({ length: count }, (_, i) => (i % 2 === 0 ? "AB" : "BA"));
 }
-export function buildTurnInstructions(base: string, run: M.RunState, laneId: string, now: number) {
+export function buildTurnInstructions(
+  base: string,
+  run: M.RunState,
+  laneId: string,
+  now: number,
+  editablePaths?: Strs,
+) {
+  let out = base.trimEnd();
+  if (editablePaths !== undefined) {
+    const allowedDesc = editablePaths.length ? editablePaths.join(", ") : "(none)";
+    const scopeNote = `Allowed editable_paths: ${allowedDesc}. You may inspect any workspace file with read_file/list_files, but write_file and edit_file are restricted to paths matching these patterns.`;
+    if (!out.includes(`Allowed editable_paths: ${allowedDesc}`)) {
+      out = out ? `${out}\n\n${scopeNote}` : scopeNote;
+    }
+  }
   const rawDismissed = (run.config as Record<string, unknown>).dismissedDirectiveIds;
   const dismissed = Array.isArray(rawDismissed)
     ? new Set(rawDismissed.filter((x): x is string => typeof x === "string"))
     : null;
   const dirs = M.selectActiveDirectives(run, laneId, now).filter((d) => !dismissed?.has(d.id));
-  if (!dirs.length) return base;
+  if (!dirs.length) return editablePaths === undefined ? base : out;
   const rows = dirs.map((d) => {
     const ps = [d.pathPattern && `path=${d.pathPattern}`, d.condition && `when=${d.condition}`];
     const sc = ps.filter(Boolean).join(", ");
     return `- [${d.kind.toUpperCase()}${sc ? ` (${sc})` : ""}] ${d.instruction}`;
   });
-  return `${base.trimEnd()}\n\nActive Directives:\n${rows.join("\n")}`;
+  return `${out}\n\nActive Directives:\n${rows.join("\n")}`;
 }
 export function evaluateThreshold(actual: number, op: ThresholdOp, expected: number): boolean {
   if (!Number.isFinite(actual) || !Number.isFinite(expected)) return false;
@@ -222,29 +494,91 @@ const mkTool = ([name, description, keys, req, writes, execute]: ToolDef): P.Har
   const inputSchema = { type: "object", properties, ...(req.length ? { required: [...req] } : {}) };
   return { name, description, inputSchema, idempotent: !writes, writes, execute };
 };
-function buildZoneTools(z: P.Zone): P.HarnessTool[] {
+async function assertEditableToolPath(
+  workspaceDir: string,
+  rawPath: string,
+  editablePaths: Strs,
+): Promise<void> {
+  const allowedDesc = editablePaths.length ? `[${editablePaths.join(", ")}]` : "[] (none)";
+  const deny = (label: string): never => {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Cannot modify "${label}": path is outside the campaign's allowed editable_paths ${allowedDesc}. Only files matching editable_paths may be written or edited.`,
+      { path: label, editablePaths: [...editablePaths] },
+    );
+  };
+  if (!rawPath || rawPath.includes("\0")) deny(rawPath);
+  let rel = rawPath;
+  const wsReal = workspaceDir ? await real(workspaceDir) : "";
+  if (wsReal && path.isAbsolute(rawPath)) {
+    const wsRaw = path.resolve(workspaceDir);
+    const abs = path.resolve(rawPath);
+    if (isInsideRoot(wsReal, abs)) {
+      rel = path.relative(wsReal, abs).replaceAll(path.sep, "/");
+    } else if (isInsideRoot(wsRaw, abs)) {
+      rel = path.relative(wsRaw, abs).replaceAll(path.sep, "/");
+    } else {
+      deny(rawPath);
+    }
+  }
+  if (!matchesEditablePaths(rel, editablePaths)) deny(rawPath);
+  if (wsReal) {
+    // Also verify the resolved target path (following existing symlinks) stays inside editablePaths.
+    const resolvedTarget = await real(path.resolve(wsReal, rel));
+    if (!isInsideRoot(wsReal, resolvedTarget)) deny(rawPath);
+    const targetRel = path.relative(wsReal, resolvedTarget).replaceAll(path.sep, "/");
+    if (!targetRel || !matchesEditablePaths(targetRel, editablePaths)) deny(rawPath);
+  }
+}
+
+export function buildZoneTools(z: P.Zone, editablePaths: Strs = ["**"]): P.HarnessTool[] {
   const [p, pc, ed] = [["path"], ["path", "content"], ["path", "old_text", "new_text"]];
+  const allowedDesc = editablePaths.length ? editablePaths.join(", ") : "(none)";
   const wr: P.HarnessTool["execute"] = async (i) => {
     const fp = str(of(i).path);
+    await assertEditableToolPath(z.workspaceDir, fp, editablePaths);
     await z.writeFile(fp, str(of(i).content));
     return `wrote ${fp}`;
   };
   const edFn: P.HarnessTool["execute"] = async (i) => {
     const o = of(i);
-    return { replacements: await z.editFile(str(o.path), str(o.old_text), str(o.new_text)) };
+    const fp = str(o.path);
+    await assertEditableToolPath(z.workspaceDir, fp, editablePaths);
+    return { replacements: await z.editFile(fp, str(o.old_text), str(o.new_text)) };
   };
   const ls: P.HarnessTool["execute"] = (i) => z.listFiles(str(of(i)?.path) || ".");
   const defs: ToolDef[] = [
     ["read_file", "Read worktree file.", p, p, false, (i) => z.readFile(str(of(i).path))],
-    ["write_file", "Write worktree file.", pc, pc, true, wr],
-    ["edit_file", "Edit worktree file.", ed, ed, true, edFn],
+    [
+      "write_file",
+      `Write worktree file (allowed editable_paths: ${allowedDesc}).`,
+      pc,
+      pc,
+      true,
+      wr,
+    ],
+    [
+      "edit_file",
+      `Edit worktree file (allowed editable_paths: ${allowedDesc}).`,
+      ed,
+      ed,
+      true,
+      edFn,
+    ],
     ["list_files", "List worktree files.", p, [], false, ls],
   ];
   if (z.exec) {
     const ex = z.exec;
     const sh: P.HarnessTool["execute"] = (i, c) =>
       ex(["sh", "-c", str(of(i).command)], { signal: c.signal });
-    defs.push(["bash", "Run jailed command.", ["command"], ["command"], true, sh]);
+    defs.push([
+      "bash",
+      `Run jailed command (only modify files matching editable_paths: ${allowedDesc}).`,
+      ["command"],
+      ["command"],
+      true,
+      sh,
+    ]);
   }
   return defs.map(mkTool);
 }
@@ -391,8 +725,16 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const sw = (e?: TurnEndEvent) =>
       Boolean(turnSig?.aborted && !outerSig?.aborted && e?.stopReason !== "end_turn");
     const oc = onCredentials ? { onCredentials } : {};
-    const s1 = { sessionId: t.sid, role: t.role, model, provider, credentials, ...oc };
-    const s2 = { instructions: t.instr, tools: t.tools, workspaceDir: t.ws };
+    const s1 = {
+      sessionId: t.sid,
+      role: t.role,
+      ...(t.laneId !== undefined ? { laneId: t.laneId } : {}),
+      ...(t.attemptId !== undefined ? { attemptId: t.attemptId } : {}),
+      model,
+      provider,
+      credentials,
+      ...oc,
+    };
     const events: P.HarnessEvent[] = [];
     let text = "";
     let turnEnd: TurnEndEvent | undefined;
@@ -408,7 +750,22 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     sig?.addEventListener("abort", onAbort, { once: true });
     try {
       if (!sw()) {
+        const queuedSteers = deps.steering?.consumePendingSteers(t.runId, t.laneId) ?? [];
+        const instr = appendPendingSteers(t.instr, queuedSteers);
+        const s2 = { instructions: instr, tools: t.tools, workspaceDir: t.ws };
         session = await deps.harness.openSession({ ...s1, ...s2 });
+        deps.steering?.registerSession({
+          runId: t.runId,
+          sessionId: session.sessionId,
+          ...(t.laneId !== undefined ? { laneId: t.laneId } : {}),
+          role: t.role,
+          ...(t.attemptId !== undefined ? { attemptId: t.attemptId } : {}),
+          session,
+        });
+        const racedSteers = deps.steering?.consumePendingSteers(t.runId, t.laneId) ?? [];
+        for (const rs of racedSteers) {
+          await session.steer(rs.data).catch(() => undefined);
+        }
         if (!sw()) {
           const to = sig ? { limits, signal: sig } : { limits };
           for await (const ev of session.runTurn(t.prompt, to)) {
@@ -425,7 +782,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       }
     } finally {
       sig?.removeEventListener("abort", onAbort);
-      if (session) await session.close();
+      if (session) {
+        deps.steering?.unregisterSession(t.runId, session.sessionId);
+        await session.close();
+      }
       deps.onTurnDone?.(t.runId);
     }
     const usage = aggregateModelUsage(events);
@@ -477,6 +837,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         if (isInsideRoot(wtR, snapR) || isInsideRoot(snapR, wtR))
           throw new ThermiteError("FORBIDDEN", "Judge snapshot overlaps worker worktree");
       }
+      const allowedPaths = editablePaths ?? ["**"];
       const scratchDir = path.join(deps.scratchRoot, `${runId}-${attemptId}`);
       const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
       const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
@@ -485,17 +846,21 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const kbCtx: EngineKbContext = { run, role: "worker", laneId, attemptId };
         const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
         const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
-        const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now());
+        const baseInstr = buildTurnInstructions(req.instructions, run, laneId, now(), allowedPaths);
         const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
         const t1 = { runId, attemptId, laneId, sid: safeSid(runId, attemptId) };
         const t2 = { role: "worker" as const, instr, prompt: req.prompt };
-        const t3 = { tools: [...buildZoneTools(zone), ...kbTools], ws: zone.workspaceDir };
+        const t3 = {
+          tools: [...buildZoneTools(zone, allowedPaths), ...kbTools],
+          ws: zone.workspaceDir,
+        };
         turn = await runTurn({
           ...t1,
           ...t2,
           ...t3,
           turnSignal: req.turnSignal,
           runSignal: req.runSignal,
+          ...(req.specOverride ? { specOverride: req.specOverride } : {}),
         });
       } finally {
         await zone.destroy();
@@ -532,7 +897,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         );
       }
       const msg = req.commitMessage ?? `Attempt ${attemptId}`;
-      const cOpts = { editablePaths: editablePaths ?? ["**"], message: msg };
+      const cOpts = { editablePaths: allowedPaths, message: msg };
       const commit = await commitTrialChanges(wt.worktreeDir, cOpts);
       const summary = turn.text.trim() || `Submitted ${attemptId}`;
       const sub = { type: "attempt.submitted" as const, runId, laneId, attemptId, parentId };

@@ -261,7 +261,7 @@ function mountThemeCssRoute(
     hash: sanitized.hash,
     ...(theme ? { theme } : {}),
   });
-  api.route("GET", "/theme.css", handler);
+  api.route("GET", "/theme.css", handler, { auth: "public" });
 }
 
 function resolvePluginDefinition(

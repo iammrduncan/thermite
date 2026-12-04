@@ -9,13 +9,26 @@ import {
   buildContainerArgs,
   type ContainerExecRunner,
   createHostTestWallPlugin,
+  createHostWallPlugin,
   createWallContainerPlugin,
 } from "../src/wall/index.ts";
 
-const assertPidDeadEsrch = (pid: number): void => {
-  assert.throws(
-    () => process.kill(pid, 0),
-    (err: unknown) => err instanceof Error && "code" in err && err.code === "ESRCH",
+const assertPidDeadEsrch = async (pid: number): Promise<void> => {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    assert.ok(err instanceof Error && "code" in err && err.code === "ESRCH", String(err));
+    return;
+  }
+  const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+  if (/\)\s+[ZX]\s/.test(stat)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Process exited between checks.
+  }
+  assert.fail(
+    `Expected grandchild PID ${pid} to be dead (ESRCH or Z/X), got stat="${stat.trim()}"`,
   );
 };
 
@@ -53,7 +66,7 @@ test("spawnInProcessGroup streams LIVE chunks, bounds maxOutputBytes, and kills 
     assert.equal(res.killedFor, "timeout");
     const gcPid = Number((await fs.readFile(pidFile, "utf8")).trim());
     assert.ok(Number.isInteger(gcPid) && gcPid > 1);
-    assertPidDeadEsrch(gcPid);
+    await assertPidDeadEsrch(gcPid);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -88,7 +101,7 @@ test("spawnInProcessGroup kills parent + grandchild via -pgid on AbortSignal can
     assert.equal(res.killedFor, "cancelled");
     const gcPid = Number((await fs.readFile(pidFile, "utf8")).trim());
     assert.ok(Number.isInteger(gcPid) && gcPid > 1);
-    assertPidDeadEsrch(gcPid);
+    await assertPidDeadEsrch(gcPid);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -370,11 +383,68 @@ test("wall-container active selfTest passes when probes are blocked and fails cl
     assert.match(killedNames[0] ?? "", /^thermite-r1-/);
     await zone.destroy();
 
-    // 6. Host test wall plugin passes selfTest with real -pgid orphan_kill and fails closed for EVERY failProbe without unhandled rejections
+    // 6. Host wall plugins report honest unisolated metadata (never boundary: "os" or "blocked" on unsandboxed exec)
+    const warnings: string[] = [];
+    const prodHost = createHostWallPlugin({ onWarning: (m) => warnings.push(m) });
+    assert.equal(prodHost.id, "wall-host");
+    assert.equal(prodHost.capabilities.boundary, "app");
+    const prodReport = await prodHost.selfTest(targets);
+    assert.equal(prodReport.ok, true, JSON.stringify(prodReport));
+    assert.equal(prodReport.wallId, "wall-host");
+    assert.equal(prodReport.boundary, "app");
+    assert.notEqual(prodReport.boundary, "os");
+    assert.equal(prodReport.probes.orphan_kill, "killed");
+    assert.equal(prodReport.probes.workspace_jail, "blocked");
+    assert.match(prodReport.probes.isolation ?? "", /UNISOLATED_HOST/);
+    for (const key of ["secret_read", "state_write", "sibling_read", "network_egress"] as const) {
+      assert.equal(prodReport.probes[key], "unisolated_host");
+      assert.notEqual(prodReport.probes[key], "blocked");
+      assert.ok(prodReport.skipped.includes(key), `expected ${key} in skipped`);
+    }
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /UNISOLATED_HOST/);
+
+    // Host wall scrubs unrelated host secrets from process.env while passing explicit job env
+    const prevSecret = process.env.THERMITE_TEST_HOST_SECRET;
+    process.env.THERMITE_TEST_HOST_SECRET = "should-not-leak-to-host-job";
+    const hostZone = await prodHost.createZone({
+      runId: "r-env",
+      laneId: "l-env",
+      workspaceDir: path.join(base, "hws"),
+      scratchDir: path.join(base, "hscr"),
+      limits: { memoryMb: 256, diskMb: 64 },
+    });
+    try {
+      const envRes = await hostZone.exec(
+        [
+          process.execPath,
+          "-e",
+          "process.stdout.write(JSON.stringify({ secret: process.env.THERMITE_TEST_HOST_SECRET ?? null, job: process.env.THERMITE_JOB_VAR ?? null }))",
+        ],
+        { env: { THERMITE_JOB_VAR: "allowed-val" } },
+      );
+      assert.equal(envRes.exitCode, 0, envRes.stderr);
+      assert.deepEqual(JSON.parse(envRes.stdout), { secret: null, job: "allowed-val" });
+    } finally {
+      await hostZone.destroy();
+      if (prevSecret === undefined) delete process.env.THERMITE_TEST_HOST_SECRET;
+      else process.env.THERMITE_TEST_HOST_SECRET = prevSecret;
+    }
+
+    // Host test wall plugin reports honest boundary: "app" / unisolated probes and fails closed for EVERY failProbe without unhandled rejections
     const hostOk = createHostTestWallPlugin();
+    assert.equal(hostOk.capabilities.boundary, "app");
     const hostPass = await hostOk.selfTest(targets);
     assert.equal(hostPass.ok, true, JSON.stringify(hostPass));
+    assert.equal(hostPass.boundary, "app");
     assert.equal(hostPass.probes.orphan_kill, "killed");
+    assert.equal(hostPass.probes.network_egress, "unisolated_host");
+    assert.deepEqual(hostPass.skipped, [
+      "secret_read",
+      "state_write",
+      "sibling_read",
+      "network_egress",
+    ]);
 
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {

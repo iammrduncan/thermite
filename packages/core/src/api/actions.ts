@@ -511,7 +511,13 @@ export function resolveInstallUrls(opts?: {
   };
 }
 const enI = o({ token: id, publicKey: id, name: id, ...wall, devices: devs });
-const enO = o({ machineId: s, natsUrl: s, status: MachSt });
+const enO = o({
+  machineId: s,
+  natsUrl: s,
+  status: MachSt.default("online"),
+  wsFallbackUrl: opt,
+  busCaPem: opt,
+});
 const drO = o({ machineId: s, status: lit("draining") });
 const rtO = o({ machineId: s, status: lit("retired") });
 const kcI = o({ kind: KbKind.optional(), campaignId: opt });
@@ -556,7 +562,7 @@ const pseO = o({ name: s, enabled: b });
 const pdI = o({ pluginName: id });
 const pdO = o({ name: s, uninstalled: lit(true) });
 const tmI = o({ runId: id, laneId: opt, data: id });
-const tmO = o({ runId: s, accepted: lit(true) });
+const tmO = o({ runId: s, accepted: lit(true), delivery: e(["live", "queued"]).optional() });
 const pvLO = o({ providers: arr(ProviderSummarySchema) });
 const pvMI = o({ providerId: id, refresh: ob });
 const pvM1 = {
@@ -570,10 +576,120 @@ const pu1 = { providerId: id, name: s.trim().min(1).max(200).optional(), enabled
 const pu2 = { defaultModel: mN, defaultEffort: efN, modelIds: arr(mIdStr).max(200).optional() };
 const pvUI = o({ ...pu1, ...pu2, contextWindow: cwNull, setAsWorkspaceDefault: ob }).strict();
 const pvUO = o({ provider: ProviderSummarySchema });
+const CampItem = o({
+  campaignId: s,
+  name: s,
+  mode: s,
+  repoUrl: s.nullable(),
+  yaml: s,
+  createdAt: s,
+});
+const clO = o({ campaigns: arr(CampItem) });
+const evI = o({
+  runId: opt,
+  type: opt,
+  sinceSeq: uInt,
+  limit: z.number().finite().optional(),
+});
+const EvItem = o({
+  seq: z.number(),
+  at: z.number(),
+  type: s,
+  runId: s.nullable(),
+  machineId: s.nullable(),
+  payload: rec,
+});
+const evO = o({ events: arr(EvItem) });
+const adI = o({ runId: id, attemptId: id });
+const adO = o({
+  attemptId: s,
+  runId: s,
+  commitRef: s,
+  parentRef: s.nullable(),
+  files: ss,
+  diffText: s,
+});
+const DirAct = e(["add", "remove"]);
+const DirKind = e(["avoid", "focus", "constraint"]);
+const dmI = o({
+  runId: id,
+  action: DirAct,
+  kind: DirKind.optional(),
+  instruction: s.trim().min(1).max(2000).optional(),
+  laneId: s.trim().min(1).max(128).optional(),
+  pathPattern: s.trim().min(1).max(256).optional(),
+  condition: s.trim().min(1).max(512).optional(),
+  directiveId: s.trim().min(1).max(128).optional(),
+}).superRefine((v, ctx) => {
+  if (v.action === "add") {
+    if (!v.kind)
+      ctx.addIssue({ code: "custom", path: ["kind"], message: 'Required when action is "add".' });
+    if (!v.instruction)
+      ctx.addIssue({
+        code: "custom",
+        path: ["instruction"],
+        message: 'Required when action is "add".',
+      });
+  } else if (!v.directiveId) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["directiveId"],
+      message: 'Required when action is "remove".',
+    });
+  }
+});
+const dmO = o({ runId: s, directives: arr(RunDirective) });
+const blO = o({ runId: s, entries: arr(rec) });
+const rvO = o({ queued: lit(true), machineId: s });
+const ProvCatEntry = z.looseObject({
+  id: s,
+  name: s,
+  about: s,
+  group: s,
+  connect: s,
+  authKind: s,
+  apiShape: s,
+  models: s,
+  order: z.number().int().optional(),
+  signIn: ob,
+  keyless: ob,
+  baseUrl: opt,
+  keyPage: opt,
+  hint: opt,
+  defaultModels: oss,
+});
+const pvCatO = o({ providers: arr(ProvCatEntry) });
+const LocalHostWallModeS = e(["host", "container"]);
+const LocalHostInfoS = o({
+  hostname: s,
+  platform: s,
+  arch: s,
+  wallMode: LocalHostWallModeS,
+  detectedAt: opt,
+  devices: devs,
+});
+const LocalHostMachS = o({ ...mBase, transport: s.max(64).optional() });
+const lhGetO = o({
+  available: b,
+  canConfigure: b,
+  host: LocalHostInfoS.optional(),
+  machine: LocalHostMachS.nullable(),
+  allowedDevices: ss.nullable(),
+});
+const LH_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const LH_DEV_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const lhCfgI = o({
+  name: s.regex(LH_NAME_RE).optional(),
+  devices: arr(s.regex(LH_DEV_RE)).nullable().optional(),
+  wall: LocalHostWallModeS.optional(),
+});
+const lhCfgO = o({ queued: lit(true), requestId: s, devices: ss.nullable() });
+const smO = o({ name: s, yaml: s });
 
 type Cap = Exclude<CoreCapability, "*">;
 type Spec = `${HttpMethod} /${string}|${Cap}|${string}`;
-type Extra = Pick<ActionDef, "idempotent" | "mcp" | "cli">;
+type HttpExtra = Partial<Pick<ActionDef["http"], "status" | "cacheControl">>;
+type Extra = Pick<ActionDef, "idempotent" | "mcp" | "cli"> & { readonly http?: HttpExtra };
 
 function autoScope(input: unknown): ActionScope {
   if (!input || typeof input !== "object") return {};
@@ -594,14 +710,26 @@ const mk =
   ): ActionDef<N, I, O> => {
     const [route, capability, summary] = spec.split("|") as [string, Cap, string];
     const sp = route.indexOf(" ");
-    const http = { method: route.slice(0, sp) as HttpMethod, path: `/v1${route.slice(sp + 1)}` };
+    const { http: httpExtra, ...restExtra } = extra ?? {};
+    const http = {
+      method: route.slice(0, sp) as HttpMethod,
+      path: `/v1${route.slice(sp + 1)}`,
+      ...httpExtra,
+    };
     const base = { name, summary, capability, http, input, output, extractScope: autoScope };
-    return defineAction({ ...base, ...extra });
+    return defineAction({ ...base, ...restExtra });
   };
 
 const act = mk();
 const ro = mk({ idempotent: true, mcp: { readOnly: true } });
+const roNoStore = mk({
+  idempotent: true,
+  mcp: { readOnly: true },
+  http: { cacheControl: "no-store" },
+});
 const idem = mk({ idempotent: true });
+const idem202 = mk({ idempotent: true, http: { status: 202, cacheControl: "no-store" } });
+const acc202 = mk({ http: { status: 202, cacheControl: "no-store" } });
 const ds = mk({ idempotent: true, mcp: { destructive: true } });
 const tok = mk({ cli: { path: "thermite machine token" } });
 const CP = "/campaigns/:campaignId" as const;
@@ -612,9 +740,11 @@ const PP = "/plugins/:pluginName" as const;
 const PR = "/providers/:providerId" as const;
 
 export const CORE_ACTIONS = [
+  ro("campaigns.list", "GET /campaigns|runs:read|List stored campaigns.", o({}), clO),
   ro("campaigns.validate", "POST /campaigns/validate|runs:read|Validate campaign yaml.", vI, vO),
   ro("campaigns.dry_run", "POST /campaigns/dry-run|runs:read|Dry-run campaign plan.", dI, dO),
   act("campaigns.create", "POST /campaigns|runs:write|Create a campaign.", cI, cO),
+  ro("events.list", "GET /events|runs:read|Query persisted control domain events.", evI, evO),
   ro("runs.list", "GET /runs|runs:read|List campaign runs.", rlI, o({ runs: arr(Run) })),
   ro("runs.get", "GET /runs/:runId|runs:read|Get run details and config.", o({ runId: id }), rO),
   act("runs.start", `POST ${CP}/runs|runs:write|Start a campaign run.`, stI, stO),
@@ -622,6 +752,12 @@ export const CORE_ACTIONS = [
   idem("runs.resume", "POST /runs/:runId/resume|runs:write|Resume a paused run.", rWhy, rSt),
   ds("runs.close", "POST /runs/:runId/close|runs:close|Permanently close a run.", rWhy, rCl),
   idem("runs.update_config", "PATCH /runs/:runId/config|runs:write|Patch run config.", cfI, cfO),
+  act(
+    "runs.directives_mutate",
+    "POST /runs/:runId/directives|runs:write|Add or dismiss scoped steering directives on a run.",
+    dmI,
+    dmO,
+  ),
   idem(
     "runs.confirm_bootstrap",
     "POST /runs/:runId/bootstrap/confirm|runs:write|Confirm Teacher bootstrap config and start run.",
@@ -634,7 +770,19 @@ export const CORE_ACTIONS = [
     rbI,
     rbO,
   ),
+  roNoStore(
+    "runs.bootstrap_log",
+    "GET /runs/:runId/bootstrap/log|runs:read|Fetch buffered Teacher bootstrap live log entries.",
+    o({ runId: id }),
+    blO,
+  ),
   ro("attempts.list", "GET /runs/:runId/attempts|runs:read|List run attempts.", alI, alO),
+  ro(
+    "attempts.diff",
+    `GET ${AP}/diff|runs:read|Inspect unified git diff for an attempt.`,
+    adI,
+    adO,
+  ),
   act("attempts.rejudge", `POST ${AP}/rejudge|attempts:rejudge|Rejudge an attempt.`, aW, rjO),
   ds(
     "attempts.invalidate",
@@ -646,9 +794,27 @@ export const CORE_ACTIONS = [
   ro("needs.list", "GET /needs|runs:read|List open or resolved needs.", nlI, nlO),
   idem("needs.resolve", "POST /needs/:needId/resolve|needs:resolve|Resolve open need.", nrI, nrO),
   ro("machines.list", "GET /machines|compute:read|List enrolled machines.", mlI, mlO),
+  roNoStore(
+    "machines.local_host_get",
+    "GET /machines/local-host|compute:read|Inspect local host hardware, runner status, and device constraints.",
+    o({}),
+    lhGetO,
+  ),
+  acc202(
+    "machines.local_host_configure",
+    "POST /machines/local-host/configure|compute:manage|Queue local host runner enrollment or update allowed devices.",
+    lhCfgI,
+    lhCfgO,
+  ),
   ro("machines.get", `GET ${MP}|compute:read|Get machine details.`, mId, Mach),
   tok("machines.token_create", "POST /machines/tokens|compute:manage|Mint join token.", mtI, mtO),
   act("machines.enroll", "POST /machines/enroll|compute:manage|Enroll machine runner.", enI, enO),
+  idem202(
+    "machines.reverify",
+    `POST ${MP}/reverify|compute:manage|Queue immediate wall self-test reverification on a runner.`,
+    mId,
+    rvO,
+  ),
   idem("machines.drain", `POST ${MP}/drain|compute:manage|Drain compute machine.`, mWhy, drO),
   ds("machines.retire", `DELETE ${MP}|compute:manage|Retire compute machine.`, mWhy, rtO),
   ro("kb.collections_list", "GET /kb/collections|runs:read|List KB collections.", kcI, kcO),
@@ -662,6 +828,12 @@ export const CORE_ACTIONS = [
   ro("settings.get", "GET /settings|settings:read|Read control settings.", setI, setO),
   idem("settings.update", "PATCH /settings|settings:write|Update control settings.", upI, setO),
   ro("providers.list", "GET /providers|settings:read|List connected model providers.", o({}), pvLO),
+  ro(
+    "providers.catalog",
+    "GET /providers/catalog|settings:read|List bundled model provider catalog definitions.",
+    o({}),
+    pvCatO,
+  ),
   ro(
     "providers.models",
     `GET ${PR}/models|settings:read|List available models for a provider.`,
@@ -687,6 +859,12 @@ export const CORE_ACTIONS = [
   ),
   ds("plugins.uninstall", `DELETE ${PP}|plugins:manage|Uninstall plugin package.`, pdI, pdO),
   act("terminal.input", "POST /runs/:runId/terminal|terminal:input|Send terminal input.", tmI, tmO),
+  ro(
+    "samples.matmul_cpu",
+    "GET /samples/matmul-cpu|runs:read|Fetch bundled matmul-cpu starter campaign YAML.",
+    o({}),
+    smO,
+  ),
 ] as const;
 
 export type CoreActionDef = (typeof CORE_ACTIONS)[number];

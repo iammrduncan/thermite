@@ -52,3 +52,4 @@ export * from "./guards.ts";
 export * from "./harness.ts";
 export * from "./pg-persistence.ts";
 export * from "./sse-usage.ts";
+export * from "./transport-errors.ts";

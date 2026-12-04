@@ -1,0 +1,4564 @@
+<!doctype html>
+<html lang="en" data-theme="light" class="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z' fill='%23f0712a' stroke='%23111315' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z' fill='%23ffcf94'/%3E%3Cpath d='M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z' fill='%23fff6da'/%3E%3C/svg%3E" />
+<title>Thermite v1 — Edit Existing Run Interactive Mockup (Magnesium)</title>
+<style>
+/* ==========================================================================
+   @iammrduncan/magnesium — Exact Thermite Preset Tokens
+   Source: packages/design-system/src/theme/presets/thermite.css + base.css
+   100% Offline & Self-Contained · Zero External CDNs/Fonts · 4px/6px/8px Radii
+   ========================================================================== */
+:root {
+  --sans-font: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --mono-font: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --weight-medium: 600;
+  --body-size: 0.875rem;
+  --control-h: 2.25rem;
+  --icon-stroke: 1.75;
+
+  /* Tight 4px / 6px / 8px geometry */
+  --radius: 0.375rem;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 6px;
+  --r-xl: 8px;
+
+  /* Mockup preview chrome strip */
+  --chrome-bg: oklch(0.145 0 0);
+  --chrome-surface: oklch(0.205 0 0);
+  --chrome-border: oklch(1 0 0 / 14%);
+  --chrome-text: oklch(0.985 0 0);
+  --chrome-quiet: oklch(0.73 0 0);
+  --chrome-flame: #fb923c;
+  --stage-bg: oklch(0.94 0 0);
+
+  /* Magnesium Light (Thermite preset) */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: #b83c0a;
+  --primary-hover: #9d3208;
+  --primary-foreground: #ffffff;
+  --secondary: oklch(0.948 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.948 0 0);
+  --muted-foreground: oklch(0.5 0 0);
+  --quiet: oklch(0.5 0 0);
+  --soft: oklch(0.36 0 0);
+  --accent: oklch(0.948 0 0);
+  --destructive: #b91c1c;
+  --border: oklch(0.885 0 0);
+  --input: oklch(0.835 0 0);
+  --ring: #b83c0a;
+  --sidebar: oklch(0.972 0 0);
+  --surface-header: oklch(0.96 0 0);
+  --code-bg: oklch(0.972 0 0);
+
+  --brand-accent: #b83c0a;
+  --brand-accent-tint: #fff1e2;
+  --brand-mark: #f0712a;
+
+  --good: #147538;
+  --good-tint: #e8f7ee;
+  --working: #1d4ed8;
+  --working-tint: #e8effe;
+  --needs: #a64b08;
+  --needs-tint: #fdf1dc;
+  --needs-card: #fff8eb;
+  --needs-edge: #e5c37e;
+  --wrong: #b91c1c;
+  --wrong-tint: #fdecec;
+  --wrong-edge: #ebb2b2;
+  --idle: #525252;
+  --idle-tint: #f5f5f5;
+  --idle-mark: #737373;
+  --grid: #e5e5e5;
+  --diff-add-bg: #e8f7ee;
+  --diff-add-ink: #147538;
+  --diff-del-bg: #fdecec;
+  --diff-del-ink: #b91c1c;
+  --toast: oklch(0.145 0 0);
+  --toast-foreground: oklch(0.985 0 0);
+
+  --sheet-scrim: rgba(0, 0, 0, 0.10);
+  --dialog-scrim: rgba(0, 0, 0, 0.36);
+  --elev-button: 0 1px 0 rgb(0 0 0 / 0.06);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.08);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.12);
+}
+
+html[data-theme="dark"], html.dark {
+  --stage-bg: oklch(0.09 0 0);
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: #f0712a;
+  --primary-hover: #ff823d;
+  --primary-foreground: #0a0a0a;
+  --secondary: oklch(0.28 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.28 0 0);
+  --muted-foreground: oklch(0.73 0 0);
+  --quiet: oklch(0.73 0 0);
+  --soft: oklch(0.83 0 0);
+  --accent: oklch(0.28 0 0);
+  --destructive: #f87171;
+  --border: oklch(1 0 0 / 14%);
+  --input: oklch(1 0 0 / 20%);
+  --ring: #fb923c;
+  --sidebar: oklch(0.175 0 0);
+  --surface-header: oklch(0.245 0 0);
+  --code-bg: oklch(0.175 0 0);
+
+  --brand-accent: #fb923c;
+  --brand-accent-tint: #351d0e;
+  --brand-mark: #f0712a;
+
+  --good: #4ade80;
+  --good-tint: #132e1d;
+  --working: #60a5fa;
+  --working-tint: #172744;
+  --needs: #fbbf24;
+  --needs-tint: #332410;
+  --needs-card: #2c200e;
+  --needs-edge: #6b5220;
+  --wrong: #f87171;
+  --wrong-tint: #381919;
+  --wrong-edge: #6e2d2d;
+  --idle: #a3a3a3;
+  --idle-tint: #262626;
+  --idle-mark: #737373;
+  --grid: #2e2e2e;
+  --diff-add-bg: #132e1d;
+  --diff-add-ink: #4ade80;
+  --diff-del-bg: #381919;
+  --diff-del-ink: #f87171;
+  --toast: oklch(0.985 0 0);
+  --toast-foreground: oklch(0.145 0 0);
+
+  --sheet-scrim: rgba(0, 0, 0, 0.28);
+  --dialog-scrim: rgba(0, 0, 0, 0.56);
+  --elev-button: 0 1px 0 rgb(0 0 0 / 0.24);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.32);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.44);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--sans-font);
+  font-size: var(--body-size);
+  line-height: 1.45;
+  color: var(--foreground);
+  background: var(--background);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: inherit; text-decoration: none; }
+.mono { font-family: var(--mono-font); }
+.tabular { font-variant-numeric: tabular-nums; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.icon-sm { width: 13.5px; height: 13.5px; }
+.icon-xs { width: 12px; height: 12px; }
+
+/* ==========================================================================
+   Top Mockup Control Strip (36px · Theme + 5 Scenarios + Viewport Preview)
+   ========================================================================== */
+.preview-bar {
+  flex: 0 0 auto;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--chrome-border);
+  color: var(--chrome-text);
+  overflow-x: auto;
+  scrollbar-width: none;
+  z-index: 80;
+}
+.preview-bar::-webkit-scrollbar { display: none; }
+.preview-bar.hidden { display: none; }
+
+.preview-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: -0.01em;
+}
+.preview-brand .tag {
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--chrome-quiet);
+}
+
+.preview-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.preview-group {
+  display: inline-flex;
+  align-items: center;
+  background: var(--chrome-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: var(--r-sm);
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.preview-group button {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--chrome-quiet);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.preview-group button:hover { color: var(--chrome-text); }
+.preview-group button[aria-pressed="true"] {
+  background: oklch(0.32 0 0);
+  color: var(--chrome-text);
+  font-weight: 600;
+}
+.preview-group button[data-scenario][aria-pressed="true"] {
+  box-shadow: inset 0 -2px 0 var(--chrome-flame);
+}
+
+.preview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-surface);
+  color: var(--chrome-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.preview-btn:hover { background: oklch(0.28 0 0); }
+
+.preview-restore {
+  position: fixed;
+  top: 6px;
+  right: 8px;
+  z-index: 95;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-bg);
+  color: var(--chrome-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  display: none;
+}
+.preview-restore.visible { display: inline-flex; align-items: center; gap: 4px; }
+
+/* Stage Wrapper (Auto fills 100%; optional simulated 390px frame on desktop) */
+.stage-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--background);
+}
+.stage-wrap.sim-mobile {
+  background: var(--stage-bg);
+  padding: 10px;
+}
+.stage-wrap.sim-mobile .app-shell {
+  width: 390px;
+  max-width: 100%;
+  height: 100%;
+  max-height: 844px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  box-shadow: var(--elev-dialog);
+}
+
+/* ==========================================================================
+   Thermite Frame / App Shell (Locked 5-Slot Nav + Workbench)
+   ========================================================================== */
+.app-shell {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+  background: var(--background);
+}
+
+.app-sidebar {
+  width: 224px;
+  flex: 0 0 224px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  z-index: 30;
+}
+.sidebar-head {
+  height: 52px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14.5px;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-foot {
+  flex: 0 0 auto;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.nav-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-line:hover { background: var(--muted); color: var(--foreground); }
+.nav-line.active { background: var(--muted); color: var(--foreground); font-weight: 600; }
+.nav-line.active .icon { color: var(--brand-accent); }
+.nav-line .icon { color: var(--quiet); }
+.nav-count {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+.nav-list {
+  list-style: none;
+  margin: 2px 0 6px 13px;
+  padding: 0 0 0 8px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 29px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-item:hover { background: var(--muted); color: var(--foreground); }
+.nav-item.active { background: var(--muted); color: var(--foreground); font-weight: 600; }
+.nav-delta {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.nav-sep { height: 1px; background: var(--border); margin: 6px 4px; }
+.avatar-sq {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-sm);
+  background: var(--foreground);
+  color: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono-font);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.sidebar-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background: var(--dialog-scrim);
+  z-index: 25;
+}
+
+/* Mobile PhoneBar */
+.phone-bar {
+  display: none;
+  height: 44px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+}
+.phone-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* ==========================================================================
+   Workbench Shell (Header + Subbar + KPI Strip + Main Scroll)
+   ========================================================================== */
+.workbench-inset {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.wb-bar {
+  flex: 0 0 auto;
+  min-height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.wb-ident {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.wb-crumb {
+  font-size: 12.5px;
+  color: var(--quiet);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-sep { color: var(--border); flex-shrink: 0; }
+.wb-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+  min-width: 0;
+}
+.wb-meta {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  position: relative;
+}
+
+/* Pending Revision Banner inside WorkbenchBar.children */
+.pending-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 16px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  border-left: 2px solid var(--working);
+  font-size: 12.5px;
+}
+.pending-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.pending-banner-acts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.wb-subbar {
+  flex: 0 0 auto;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.wb-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 18px;
+  height: 100%;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+}
+.wb-tabs::-webkit-scrollbar { display: none; }
+.wb-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wb-tab:hover { color: var(--foreground); }
+.wb-tab[aria-selected="true"] {
+  color: var(--foreground);
+  font-weight: 600;
+  border-bottom-color: var(--foreground);
+}
+.wb-tab .count {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--quiet);
+}
+.wb-sub-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* KPI Strip (Exact Magnesium KpiStrip columns={5}) */
+.kpi-strip {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 16px;
+  border-right: 1px solid var(--border);
+}
+.kpi-cell:last-child { border-right: 0; }
+.kpi-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--quiet);
+}
+.kpi-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.kpi-val {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+.kpi-delta {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.kpi-sub {
+  font-size: 11.5px;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Main Scroll Body */
+.wb-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px;
+  background: var(--background);
+}
+.wb-canvas {
+  width: 100%;
+  max-width: 1080px;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ==========================================================================
+   Shared Magnesium Controls & Semantic Tones
+   ========================================================================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: var(--elev-button);
+  transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
+}
+.btn:hover:not(:disabled) { background: var(--muted); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+.btn-sm { height: 28px; padding: 0 9px; font-size: 12px; }
+.btn-xs { height: 24px; padding: 0 7px; font-size: 11.5px; border-radius: var(--r-sm); box-shadow: none; }
+.btn-icon { width: 28px; height: 28px; padding: 0; }
+.btn-ghost { border-color: transparent; background: transparent; color: var(--soft); box-shadow: none; }
+.btn-ghost:hover:not(:disabled) { background: var(--muted); color: var(--foreground); }
+.btn-main {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+}
+.btn-main:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+.btn-danger {
+  border-color: var(--wrong-edge);
+  color: var(--wrong);
+  background: var(--background);
+}
+.btn-danger:hover:not(:disabled) { background: var(--wrong-tint); }
+.btn-text {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  height: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand-accent);
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: none;
+}
+.btn-text:hover { text-decoration: underline; text-underline-offset: 3px; }
+.btn-text.quiet { color: var(--quiet); font-weight: 500; }
+.btn-text.quiet:hover { color: var(--foreground); }
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.dot-good { background: var(--good); }
+.dot-working { background: var(--working); }
+.dot-needs { background: var(--needs); }
+.dot-wrong { background: var(--wrong); }
+.dot-idle { background: var(--idle-mark); }
+
+.status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tone-good { color: var(--good); }
+.tone-working { color: var(--working); }
+.tone-needs { color: var(--needs); }
+.tone-wrong { color: var(--wrong); }
+.tone-idle { color: var(--quiet); }
+
+.prov-mark {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  font-family: var(--mono-font);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+/* Flat chip button for Live switch in header */
+.live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--input);
+  border-radius: var(--r-md);
+  background: var(--background);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.live-chip:hover { background: var(--muted); }
+
+/* Magnesium Switch */
+.mg-switch {
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--input);
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease;
+}
+.mg-switch[aria-checked="true"] { background: var(--primary); }
+.mg-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--background);
+  transition: transform 120ms ease;
+}
+.mg-switch[aria-checked="true"]::after { transform: translateX(12px); }
+
+/* Magnesium Segmented Control */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 2px;
+  gap: 2px;
+  max-width: 100%;
+}
+.segmented button {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--soft);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.segmented button:hover { color: var(--foreground); }
+.segmented button[aria-selected="true"],
+.segmented button[aria-pressed="true"] {
+  background: var(--background);
+  color: var(--foreground);
+  font-weight: 600;
+  box-shadow: 0 1px 1px rgb(0 0 0 / 0.08);
+}
+.segmented.sm button { height: 24px; padding: 0 8px; font-size: 11.5px; }
+
+/* Magnesium M.Menu & Popover */
+.popover-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 196px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--elev-md);
+  padding: 4px;
+  z-index: 65;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+.popover-menu.open { display: flex; }
+.popover-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.popover-menu button:hover { background: var(--muted); }
+.popover-menu button.danger { color: var(--wrong); }
+.popover-menu button.danger:hover { background: var(--wrong-tint); }
+.popover-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+
+.gitsync-popover {
+  width: 300px;
+  padding: 12px;
+  gap: 10px;
+}
+.gitsync-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+/* M.Wrong Error Banner (states.tsx) */
+.wrong-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--r-xl);
+  border: 1px solid var(--wrong-edge);
+  background: var(--wrong-tint);
+  color: var(--wrong);
+}
+.wrong-banner-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wrong-banner-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.wrong-banner-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--foreground);
+  opacity: 0.86;
+}
+.wrong-banner-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* Needs Alert Box (--needs-card / --needs-edge) */
+.needs-card {
+  border: 1px solid var(--needs-edge);
+  border-left: 3px solid var(--needs);
+  border-radius: var(--r-md);
+  background: var(--needs-card);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.needs-card-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--needs);
+}
+.needs-card ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--foreground);
+}
+
+/* StepChart Card */
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.chart-card { padding: 14px 16px; }
+.chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.chart-title { font-size: 12.5px; font-weight: 500; color: var(--quiet); }
+.chart-headline-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 2px;
+  flex-wrap: wrap;
+}
+.chart-headline {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+.chart-delta { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.chart-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.chart-svg { display: block; width: 100%; height: 174px; overflow: visible; }
+
+/* Attempts Grid Card */
+.table-card { overflow: hidden; }
+.table-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+}
+.table-card-title { font-size: 12.5px; font-weight: 600; color: var(--foreground); }
+.attempts-list { display: flex; flex-direction: column; }
+.attempt-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 92px 72px 86px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.attempt-row:last-child { border-bottom: 0; }
+.attempt-row:hover { background: var(--sidebar); }
+.attempt-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+  text-align: center;
+}
+.attempt-divider.epoch-bump {
+  background: var(--needs-card);
+  color: var(--needs);
+  border-bottom-color: var(--needs-edge);
+  font-weight: 600;
+}
+.epoch-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+.epoch-tag.tone-needs {
+  border-color: var(--needs-edge);
+  background: var(--needs-card);
+  color: var(--needs);
+}
+
+/* ==========================================================================
+   RunConfigSheet — Wide Right Slide-Over P.Sheet (~700px desktop / 100vw mobile)
+   ========================================================================== */
+.sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  background: var(--sheet-scrim);
+  display: none;
+  justify-content: flex-end;
+}
+.sheet-backdrop.open { display: flex; }
+
+.config-sheet {
+  width: min(700px, calc(100% - 48px));
+  height: 100%;
+  background: var(--background);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--elev-dialog);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.sheet-head {
+  flex: 0 0 auto;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sheet-head-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sheet-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.sheet-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.sheet-meta {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+.sheet-head-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Pinned Context / Error / Conflict / Read-Only Strip (never scrolls away) */
+.sheet-pinned {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+}
+.pinned-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 16px;
+  background: var(--wrong-tint);
+  border-left: 3px solid var(--wrong);
+  color: var(--wrong);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.pinned-error strong { font-weight: 600; }
+.pinned-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--wrong-tint);
+  border-left: 3px solid var(--wrong);
+  color: var(--wrong);
+  font-size: 12px;
+}
+.pinned-readonly {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--sidebar);
+  color: var(--soft);
+  font-size: 12px;
+}
+
+.sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* Section Headers & Tier Metadata */
+.cfg-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.cfg-section:last-child {
+  border-bottom: 0;
+  padding-bottom: 4px;
+}
+.cfg-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cfg-sec-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--foreground);
+  letter-spacing: -0.01em;
+}
+.cfg-sec-tier {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+}
+.cfg-sec-tier.is-dirty-t3 {
+  color: var(--needs);
+  font-weight: 600;
+}
+
+/* Form Controls */
+.field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.field-hint { font-size: 11.5px; color: var(--quiet); line-height: 1.4; }
+.input, .textarea, .mg-select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--input);
+  border-radius: var(--r-md);
+  background: var(--background);
+  color: var(--foreground);
+  padding: 0 10px;
+  height: 34px;
+  font-size: 13px;
+}
+.input.mono, .textarea.mono { font-family: var(--mono-font); font-size: 12px; }
+.textarea {
+  height: auto;
+  min-height: 72px;
+  padding: 8px 10px;
+  resize: vertical;
+  line-height: 1.5;
+}
+.input::placeholder, .textarea::placeholder { color: var(--quiet); opacity: 0.78; }
+.input.is-changed, .textarea.is-changed, .mg-select.is-changed {
+  border-color: var(--brand-accent);
+}
+.mg-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23737373' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+}
+
+/* Remediation Quick-Add Row & Parsed Pattern Chips */
+.quick-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--wrong-edge);
+  background: var(--wrong-tint);
+}
+.quick-add-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--wrong);
+  margin-right: 2px;
+}
+.quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.quick-chip:hover:not(:disabled) {
+  border-color: var(--brand-accent);
+  background: var(--brand-accent-tint);
+  color: var(--brand-accent);
+}
+.quick-chip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pattern-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pattern-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--foreground);
+}
+.pattern-chip.is-new {
+  border-color: var(--good);
+  background: var(--good-tint);
+  color: var(--good);
+}
+.pattern-chip button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--quiet);
+  cursor: pointer;
+  border-radius: 2px;
+}
+.pattern-chip button:hover { color: var(--wrong); background: var(--muted); }
+
+/* Goals Editor Rows */
+.goal-list { display: flex; flex-direction: column; gap: 6px; }
+.goal-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) 74px 90px 28px;
+  gap: 6px;
+  align-items: center;
+}
+
+/* Magnesium M.Fold (Disclosure) */
+.mg-fold {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--background);
+  overflow: hidden;
+}
+.mg-fold summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--foreground);
+  background: var(--sidebar);
+  user-select: none;
+}
+.mg-fold summary::-webkit-details-marker { display: none; }
+.mg-fold summary:hover { background: var(--muted); }
+.mg-fold .fold-chev {
+  transition: transform 120ms ease;
+  color: var(--quiet);
+}
+.mg-fold[open] .fold-chev { transform: rotate(90deg); }
+.mg-fold-body {
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Git Sync 4-Option Flat Grid */
+.git-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.git-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--background);
+  text-align: left;
+  cursor: pointer;
+}
+.git-opt:hover { background: var(--sidebar); }
+.git-opt[aria-pressed="true"] {
+  border-color: var(--brand-accent);
+  background: var(--brand-accent-tint);
+}
+.git-opt-name { font-family: var(--mono-font); font-size: 11.5px; font-weight: 600; }
+.git-opt-desc { font-size: 11px; color: var(--quiet); }
+
+/* M.Facts Panel (Immutable Identity & Read-only Overview) */
+.facts-box {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  overflow: hidden;
+}
+.facts-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.facts-grid {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+}
+.fact-k, .fact-v {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  min-width: 0;
+}
+.fact-k { color: var(--quiet); font-weight: 500; }
+.fact-v {
+  color: var(--foreground);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  word-break: break-word;
+}
+.facts-grid > :nth-last-child(-n+2) { border-bottom: 0; }
+.facts-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--background);
+  font-size: 12px;
+  color: var(--soft);
+}
+
+/* Raw YAML Editor */
+.yaml-editor-wrap {
+  border: 1px solid var(--input);
+  border-radius: var(--r-md);
+  background: var(--code-bg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.yaml-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+.yaml-textarea {
+  width: 100%;
+  min-height: 310px;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-family: var(--mono-font);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: vertical;
+  outline: none;
+  white-space: pre;
+  overflow-x: auto;
+}
+.yaml-readonly-pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--mono-font);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--foreground);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/* M.DiffView (Exact packages/design-system/src/parts/diff-view.tsx) */
+.diff-view {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 12px;
+  overflow: hidden;
+}
+.diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 11px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header);
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+.diff-body {
+  max-height: 280px;
+  overflow: auto;
+  line-height: 1.5;
+}
+.diff-line {
+  display: flex;
+  padding: 0 10px;
+}
+.diff-line.add { background: var(--diff-add-bg); color: var(--diff-add-ink); }
+.diff-line.del { background: var(--diff-del-bg); color: var(--diff-del-ink); }
+.diff-line.hunk { background: var(--muted); color: var(--quiet); }
+.diff-line.ctx { color: var(--foreground); }
+.diff-num {
+  width: 28px;
+  flex: 0 0 28px;
+  padding-right: 8px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--quiet);
+  opacity: 0.78;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.diff-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* History Revision Hairline List */
+.rev-list {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+  overflow: hidden;
+}
+.rev-item { border-bottom: 1px solid var(--border); }
+.rev-item:last-child { border-bottom: 0; }
+.rev-head {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 10px 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+.rev-head:hover { background: var(--sidebar); }
+.rev-left {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.rev-top-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.rev-num {
+  font-family: var(--mono-font);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.rev-summary { font-size: 12.5px; color: var(--foreground); }
+.rev-meta { font-size: 11.5px; color: var(--quiet); font-family: var(--mono-font); }
+.rev-detail {
+  padding: 0 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Custom Magnesium Checkbox (Zero Raw Browser Checkboxes) */
+.mg-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  cursor: pointer;
+  user-select: none;
+}
+.mg-check-row.is-required { border-color: var(--needs-edge); background: var(--needs-card); }
+.mg-checkbox {
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  flex: 0 0 16px;
+  border-radius: var(--r-sm);
+  border: 1.5px solid var(--input);
+  background: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--primary-foreground);
+  cursor: pointer;
+  padding: 0;
+}
+.mg-checkbox[aria-checked="true"] {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.mg-check-copy { font-size: 12.5px; line-height: 1.45; color: var(--foreground); }
+
+/* Toggle Option Row (A/A Calibration) */
+.toggle-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+
+/* Changed Fields Summary Table in Review & Confirm */
+.change-summary-list {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+  overflow: hidden;
+}
+.change-summary-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.change-summary-row:last-child { border-bottom: 0; }
+.tier-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--soft);
+  white-space: nowrap;
+}
+.tier-tag.t3 {
+  border-color: var(--needs-edge);
+  background: var(--needs-card);
+  color: var(--needs);
+}
+.tier-tag.t2 {
+  border-color: var(--border);
+  background: var(--working-tint);
+  color: var(--working);
+}
+
+/* Sheet Sticky Footer */
+.sheet-foot {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+  padding: 10px 16px max(10px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sheet-foot-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.sheet-foot-timing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sheet-foot-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Modal Confirm / Clone Dialog (M.Confirm) */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--dialog-scrim);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.modal-backdrop.open { display: flex; }
+.modal-box {
+  width: min(440px, 100%);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  box-shadow: var(--elev-dialog);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.modal-title { margin: 0; font-size: 15px; font-weight: 600; }
+.modal-desc { margin: 0; font-size: 13px; color: var(--soft); line-height: 1.5; }
+.modal-acts { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+
+/* Toast */
+.toast {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 100;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--toast);
+  color: var(--toast-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--elev-dialog);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+  transition: opacity 140ms ease, transform 140ms ease;
+  max-width: min(360px, calc(100vw - 32px));
+}
+.toast.visible { opacity: 1; transform: translateY(0); }
+
+/* Responsive Visibility Helpers */
+.desktop-only { display: inline-flex; }
+.xl-only { display: inline-flex; }
+.wide-only { display: inline-flex; }
+.mobile-only { display: none; }
+
+@media (max-width: 1535px) {
+  .wide-only { display: none !important; }
+}
+
+@media (max-width: 1279px) {
+  .xl-only { display: none !important; }
+}
+
+@media (max-width: 960px) {
+  .phone-bar { display: flex; }
+  .app-sidebar {
+    position: absolute;
+    top: 0; bottom: 0; left: 0;
+    transform: translateX(-100%);
+    transition: transform 170ms ease;
+    box-shadow: var(--elev-dialog);
+  }
+  .app-shell.drawer-open .app-sidebar { transform: translateX(0); }
+  .app-shell.drawer-open .sidebar-scrim { display: block; }
+  .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpi-cell { border-bottom: 1px solid var(--border); }
+  .kpi-cell:nth-child(3n) { border-right: 0; }
+  .kpi-cell:nth-child(n+4) { border-bottom: 0; }
+  .viewport-toggle-wrap { display: none !important; }
+}
+
+@media (max-width: 767px) {
+  .desktop-only { display: none !important; }
+  .mobile-only { display: inline-flex; }
+  .preview-brand .tag { display: none; }
+  .wb-bar {
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-height: 44px;
+  }
+  .wb-crumb, .wb-sep, .wb-meta { display: none; }
+  .wb-title { font-size: 14px; }
+  .wb-actions { gap: 4px; width: 100%; justify-content: flex-start; flex-wrap: nowrap; }
+  .wb-actions .btn-model { max-width: 148px; min-width: 0; flex: 0 1 auto; }
+  .wb-actions .btn-steer { margin-left: auto; }
+  .wb-subbar { padding: 0 10px; height: 38px; }
+  .wb-sub-end { display: none; }
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-cell { padding: 8px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+  .kpi-cell:nth-child(2n) { border-right: 0; }
+  .kpi-cell:nth-child(3) { border-right: 1px solid var(--border); }
+  .kpi-cell:last-child { grid-column: 1 / -1; border-right: 0; border-bottom: 0; }
+  .wb-scroll { padding: 10px; }
+  .attempt-row {
+    grid-template-columns: 42px minmax(0, 1fr) 74px 66px;
+    gap: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .attempt-row .att-delta { display: none; }
+  .config-sheet {
+    width: 100%;
+    max-width: 100%;
+    border-left: 0;
+  }
+  .sheet-head { padding: 10px 12px; }
+  .sheet-head-tabs { gap: 6px; }
+  .sheet-head-tabs .segmented button { padding: 0 7px; font-size: 11.5px; }
+  .sheet-body { padding: 12px; }
+  .sheet-foot { padding: 10px 12px max(10px, env(safe-area-inset-bottom)); }
+  .pinned-error, .pinned-conflict, .pinned-readonly { padding: 8px 12px; }
+  .field-row { grid-template-columns: 1fr; }
+  .git-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .goal-row { grid-template-columns: minmax(0, 1fr) 64px 72px 28px; }
+  .facts-grid { grid-template-columns: 112px minmax(0, 1fr); }
+  .input, .textarea, .mg-select, .yaml-textarea { font-size: 16px; }
+  .pending-banner { padding: 7px 10px; }
+  .toast { left: 12px; right: 12px; bottom: 72px; max-width: none; }
+}
+
+/* Mirror mobile rules inside desktop 390px simulated frame */
+.stage-wrap.sim-mobile .desktop-only,
+.stage-wrap.sim-mobile .xl-only,
+.stage-wrap.sim-mobile .wide-only { display: none !important; }
+.stage-wrap.sim-mobile .mobile-only { display: inline-flex; }
+.stage-wrap.sim-mobile .phone-bar { display: flex; }
+.stage-wrap.sim-mobile .app-sidebar {
+  position: absolute; top: 0; bottom: 0; left: 0;
+  transform: translateX(-100%);
+  box-shadow: var(--elev-dialog);
+}
+.stage-wrap.sim-mobile .app-shell.drawer-open .app-sidebar { transform: translateX(0); }
+.stage-wrap.sim-mobile .app-shell.drawer-open .sidebar-scrim { display: block; }
+.stage-wrap.sim-mobile .wb-bar { padding: 6px 10px; gap: 6px; flex-wrap: wrap; min-height: 44px; }
+.stage-wrap.sim-mobile .wb-crumb,
+.stage-wrap.sim-mobile .wb-sep,
+.stage-wrap.sim-mobile .wb-meta { display: none; }
+.stage-wrap.sim-mobile .wb-title { font-size: 14px; }
+.stage-wrap.sim-mobile .wb-actions { gap: 4px; width: 100%; flex-wrap: nowrap; }
+.stage-wrap.sim-mobile .wb-actions .btn-model { max-width: 140px; min-width: 0; }
+.stage-wrap.sim-mobile .wb-actions .btn-steer { margin-left: auto; }
+.stage-wrap.sim-mobile .wb-subbar { padding: 0 10px; height: 38px; }
+.stage-wrap.sim-mobile .wb-sub-end { display: none; }
+.stage-wrap.sim-mobile .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.stage-wrap.sim-mobile .kpi-cell { padding: 8px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.stage-wrap.sim-mobile .kpi-cell:nth-child(2n) { border-right: 0; }
+.stage-wrap.sim-mobile .kpi-cell:last-child { grid-column: 1 / -1; border-right: 0; border-bottom: 0; }
+.stage-wrap.sim-mobile .wb-scroll { padding: 10px; }
+.stage-wrap.sim-mobile .attempt-row { grid-template-columns: 42px minmax(0, 1fr) 74px 66px; gap: 6px; padding: 8px 10px; }
+.stage-wrap.sim-mobile .attempt-row .att-delta { display: none; }
+.stage-wrap.sim-mobile .config-sheet { width: 100%; max-width: 100%; border-left: 0; }
+.stage-wrap.sim-mobile .sheet-head { padding: 10px 12px; }
+.stage-wrap.sim-mobile .sheet-body { padding: 12px; }
+.stage-wrap.sim-mobile .sheet-foot { padding: 10px 12px; }
+.stage-wrap.sim-mobile .field-row { grid-template-columns: 1fr; }
+.stage-wrap.sim-mobile .git-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.stage-wrap.sim-mobile .facts-grid { grid-template-columns: 112px minmax(0, 1fr); }
+</style>
+</head>
+<body>
+
+<!-- ========================================================================
+     Top Interactive Mockup Control Strip (Theme + 5 Scenarios + Viewport)
+     ======================================================================== -->
+<div class="preview-bar" id="previewBar" role="region" aria-label="Mockup scenario and theme controls">
+  <div class="preview-brand">
+    <svg width="15" height="15" viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a"/>
+    </svg>
+    <span>Edit Existing Run</span>
+    <span class="tag">Gate 4 · Magnesium</span>
+  </div>
+
+  <div class="preview-controls">
+    <div class="preview-group" role="group" aria-label="Theme">
+      <button type="button" id="btnThemeLight" data-testid="theme-light" aria-pressed="true">Light</button>
+      <button type="button" id="btnThemeDark" data-testid="theme-dark" aria-pressed="false">Dark</button>
+    </div>
+
+    <div class="preview-group" role="group" aria-label="Scenarios">
+      <button type="button" data-scenario="paused-paths" aria-pressed="true">1. Paused (editable_paths)</button>
+      <button type="button" data-scenario="active-tier2" aria-pressed="false">2. Active (Tier 2 edit)</button>
+      <button type="button" data-scenario="tier3-judge" aria-pressed="false">3. Tier 3 (Judge edit)</button>
+      <button type="button" data-scenario="readonly" aria-pressed="false">4. Viewer / Closed</button>
+      <button type="button" data-scenario="conflict-immutable" aria-pressed="false">5. 409 Conflict / Immutable</button>
+    </div>
+
+    <div class="preview-group viewport-toggle-wrap" role="group" aria-label="Viewport preview">
+      <button type="button" data-vp="auto" aria-pressed="true">1440</button>
+      <button type="button" data-vp="mobile" aria-pressed="false">390</button>
+    </div>
+
+    <button type="button" class="preview-btn" id="btnHidePreview" title="Hide mockup control bar">Hide</button>
+  </div>
+</div>
+<button type="button" class="preview-restore" id="btnShowPreview">Mockup controls</button>
+
+<!-- ========================================================================
+     Thermite v1 App Shell
+     ======================================================================== -->
+<div class="stage-wrap" id="stageWrap">
+<div class="app-shell" id="appShell">
+  <div class="sidebar-scrim" id="sidebarScrim" aria-hidden="true"></div>
+
+  <!-- Left 5-Slot Navigation Sidebar -->
+  <aside class="app-sidebar" aria-label="Primary navigation">
+    <div class="sidebar-head">
+      <a href="#summary" class="sidebar-brand">
+        <svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="#111315" stroke-width="3" stroke-linejoin="round"/>
+          <path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/>
+        </svg>
+        <span>Thermite</span>
+      </a>
+      <button type="button" class="btn btn-ghost btn-icon mobile-only" id="btnCloseNav" aria-label="Close navigation">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <nav class="sidebar-nav">
+      <button type="button" class="nav-line" data-nav-toast="Home">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+        <span>Home</span>
+      </button>
+      <button type="button" class="nav-line" data-nav-toast="Compute">
+        <svg class="icon" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+        <span>Compute</span>
+        <span class="nav-count">2</span>
+      </button>
+      <button type="button" class="nav-line" data-nav-toast="Knowledge">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span>Knowledge</span>
+      </button>
+
+      <div class="nav-sep"></div>
+
+      <button type="button" class="nav-line active" data-nav-toast="Campaigns">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>
+        <span>Campaigns</span>
+        <span class="nav-count">3</span>
+      </button>
+      <ul class="nav-list" aria-label="Campaign runs">
+        <li>
+          <button type="button" class="nav-item active" data-nav-toast="kernel-gemm-opt">
+            <span class="dot dot-wrong" id="sidebarDot"></span>
+            <span class="truncate">kernel-gemm-opt</span>
+            <span class="nav-delta tone-good" id="sidebarDelta">-24.5%</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-item" data-nav-toast="kv-cache-quant">
+            <span class="dot dot-good"></span>
+            <span class="truncate">kv-cache-quant</span>
+            <span class="nav-delta tone-good">-11.2%</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-item" data-nav-toast="utf8-simd-scan">
+            <span class="dot dot-idle"></span>
+            <span class="truncate">utf8-simd-scan</span>
+            <span class="nav-delta tone-idle">+18.0%</span>
+          </button>
+        </li>
+      </ul>
+
+      <div class="nav-sep"></div>
+
+      <button type="button" class="nav-line" data-nav-toast="Setup">
+        <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <span>Setup</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <span class="avatar-sq" id="sidebarAvatar">O</span>
+        <span class="truncate" style="font-size:12.5px;font-weight:500;" id="sidebarRole">Owner</span>
+      </div>
+      <button type="button" class="btn btn-ghost btn-icon" id="btnSidebarTheme" title="Toggle light or dark mode" aria-label="Toggle theme">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main RunView Workbench -->
+  <div class="workbench-inset">
+    <!-- Mobile PhoneBar -->
+    <div class="phone-bar">
+      <div class="phone-left">
+        <button type="button" class="btn btn-ghost btn-icon" id="btnOpenNav" aria-label="Open navigation">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <span style="font-weight:600;font-size:13.5px;" class="truncate">Thermite</span>
+      </div>
+      <span class="mono" style="font-size:11px;color:var(--quiet);" id="phoneRevMeta">rev 3 · epoch 1</span>
+    </div>
+
+    <!-- Single-Line WorkbenchBar Header -->
+    <header class="wb-bar">
+      <div class="wb-ident">
+        <span class="wb-crumb">Campaigns</span>
+        <span class="wb-sep">/</span>
+        <h1 class="wb-title truncate" title="kernel-gemm-opt">kernel-gemm-opt</h1>
+        <span class="wb-meta wide-only">run_demo_01</span>
+        <span class="status-inline tone-wrong" id="wbStatus">
+          <span class="dot dot-wrong" id="wbStatusDot"></span>
+          <span id="wbStatusText">Blocked</span>
+        </span>
+        <span class="wb-meta wide-only">· gpu-node-01 › cuda:0</span>
+      </div>
+
+      <div class="wb-actions">
+        <button type="button" class="btn btn-sm btn-model" id="btnModel" title="Switch active worker model">
+          <span class="prov-mark" aria-hidden="true">A</span>
+          <span class="truncate">claude-sonnet-4</span>
+        </button>
+
+        <button type="button" class="btn btn-sm" id="btnOpenConfig" data-testid="btn-config">
+          <svg class="icon icon-xs" viewBox="0 0 24 24"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
+          <span>Config</span>
+          <span class="dot dot-working" id="configPendingDot" hidden></span>
+        </button>
+
+        <button type="button" class="btn btn-sm desktop-only" id="btnGitSync" aria-expanded="false">
+          <span class="dot dot-good"></span>
+          <span id="gitSyncBtnLabel">git-sync: push</span>
+        </button>
+
+        <button type="button" class="live-chip desktop-only" id="btnLiveToggle" aria-pressed="false">
+          <span class="mg-switch" id="liveSwitchVisual" aria-checked="false" role="presentation"></span>
+          <span>Live</span>
+        </button>
+
+        <button type="button" class="btn btn-sm" id="btnPauseResume">
+          <svg class="icon icon-xs" id="pauseResumeIcon" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span id="pauseResumeLabel">Resume</span>
+        </button>
+
+        <button type="button" class="btn btn-sm xl-only" id="btnExplorer">
+          <svg class="icon icon-xs" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Explorer</span>
+        </button>
+
+        <button type="button" class="btn btn-sm btn-main btn-steer" id="btnSteer">Steer</button>
+
+        <button type="button" class="btn btn-sm btn-icon" id="btnMoreMenu" data-testid="btn-more-menu" aria-label="More run actions" aria-haspopup="menu" aria-expanded="false">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+        </button>
+
+        <!-- M.Menu Overflow Popover (⋯) -->
+        <div class="popover-menu" id="moreMenu" role="menu" aria-label="Run actions">
+          <button type="button" role="menuitem" id="menuRevisionHistory">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <span>Revision history</span>
+          </button>
+          <button type="button" role="menuitem" id="menuCloneRun">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+            <span>Clone as new run</span>
+          </button>
+          <button type="button" role="menuitem" class="mobile-only" id="menuMobileGitSync">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/></svg>
+            <span>Edit git-sync mode</span>
+          </button>
+          <button type="button" role="menuitem" class="mobile-only" id="menuMobileExplorer">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>Open Explorer</span>
+          </button>
+          <div class="popover-sep" id="menuCloseSep"></div>
+          <button type="button" role="menuitem" class="danger" id="menuCloseRun">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/></svg>
+            <span>Close run</span>
+          </button>
+        </div>
+
+        <!-- git-sync Popover -->
+        <div class="popover-menu gitsync-popover" id="gitSyncPopover" role="dialog" aria-label="Git auto-sync status">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:12.5px;font-weight:600;">Git auto-sync</span>
+            <span class="status-inline tone-good"><span class="dot dot-good"></span>Synced</span>
+          </div>
+          <div class="gitsync-row"><span style="color:var(--quiet);">Mode</span><span class="mono" id="gitPopMode">push</span></div>
+          <div class="gitsync-row"><span style="color:var(--quiet);">Branch</span><span class="mono" id="gitPopBranch">thermite/kernel-gemm-opt</span></div>
+          <div class="gitsync-row"><span style="color:var(--quiet);">Last commit</span><span class="mono">a4f92c1 (#6)</span></div>
+          <div style="display:flex;gap:6px;padding-top:4px;border-top:1px solid var(--border);">
+            <button type="button" class="btn btn-xs" id="btnCopyPullCmd">Copy pull cmd</button>
+            <button type="button" class="btn btn-xs btn-main" id="btnEditSyncMode">Edit sync mode</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Pending Next-Attempt Config Revision Banner -->
+    <div class="pending-banner" id="pendingRevBanner" hidden>
+      <div class="pending-banner-main">
+        <span class="dot dot-working"></span>
+        <span id="pendingRevText">Next attempt → Config <span class="mono">rev 4</span> (editable_paths, timeoutMs updated) · finishing current attempt #7 on <span class="mono">rev 3</span></span>
+      </div>
+      <div class="pending-banner-acts">
+        <button type="button" class="btn-text" id="btnInspectPending">Inspect</button>
+        <button type="button" class="btn-text quiet" id="btnUndoPending">Undo</button>
+      </div>
+    </div>
+
+    <!-- Workbench Subbar -->
+    <div class="wb-subbar">
+      <div class="wb-tabs" role="tablist" aria-label="Run views">
+        <button type="button" class="wb-tab" role="tab" data-run-tab="summary" aria-selected="true">Summary</button>
+        <button type="button" class="wb-tab" role="tab" data-run-tab="live" aria-selected="false">Live trace</button>
+        <button type="button" class="wb-tab" role="tab" data-run-tab="attempts" aria-selected="false">
+          Attempts <span class="count" id="tabAttemptsCount">6</span>
+        </button>
+        <button type="button" class="wb-tab" role="tab" data-run-tab="results" aria-selected="false">Results</button>
+        <button type="button" class="wb-tab" role="tab" data-run-tab="journal" aria-selected="false">Journal</button>
+      </div>
+      <div class="wb-sub-end">
+        <span class="mono" style="font-size:11.5px;color:var(--quiet);" id="subbarRevMeta">rev 3 · epoch 1 · goal</span>
+      </div>
+    </div>
+
+    <!-- 5-Column Flat Hairline KPI Strip -->
+    <section class="kpi-strip" aria-label="Run summary metrics">
+      <div class="kpi-cell">
+        <span class="kpi-label">Champion</span>
+        <div class="kpi-row">
+          <span class="kpi-val" id="kpiChampVal">1.42 ms</span>
+          <span class="kpi-delta tone-good" id="kpiChampDelta">-24.5%</span>
+        </div>
+        <span class="kpi-sub" id="kpiChampSub">#6 · 6 attempts</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Verdicts</span>
+        <div class="kpi-row">
+          <span class="kpi-val" id="kpiVerdictVal">3 promoted · 2 held</span>
+        </div>
+        <span class="kpi-sub" id="kpiVerdictSub">6 total · 1 invalid</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Active Lanes</span>
+        <div class="kpi-row">
+          <span class="kpi-val" id="kpiLaneVal">0 / 1 paused</span>
+        </div>
+        <span class="kpi-sub">gpu-node-01 › cuda:0</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Noise &amp; Breakers</span>
+        <div class="kpi-row">
+          <span class="kpi-val tone-wrong" id="kpiBreakerVal">Tripped</span>
+        </div>
+        <span class="kpi-sub" id="kpiBreakerSub">trial errors (3/3)</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-label">Usage &amp; Cost</span>
+        <div class="kpi-row">
+          <span class="kpi-val">$1.84</span>
+        </div>
+        <span class="kpi-sub">612k tok · 78% cached</span>
+      </div>
+    </section>
+
+    <!-- Main Scrollable Tab Content -->
+    <main class="wb-scroll" id="wbScroll">
+      <div class="wb-canvas">
+
+        <!-- Contextual M.Wrong Recovery Banner (Promoted out of generic visibleNeeds) -->
+        <div class="wrong-banner" id="pausedErrorBanner" role="alert">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <div class="wrong-banner-copy">
+            <div class="wrong-banner-title">Trial loop paused after 3 errors: Disallowed editable path(s): <span class="mono">zig/src/kernels/gemm.zig</span></div>
+            <div class="wrong-banner-sub">Allowed scope: <span class="mono">zig/src/families/attn/**</span> — edit paths to unblock the worker and resume.</div>
+          </div>
+          <div class="wrong-banner-acts">
+            <button type="button" class="btn btn-sm btn-main" id="btnFixEditablePaths" data-testid="btn-fix-paths">Edit editable paths</button>
+            <button type="button" class="btn btn-sm" id="btnResumeAnyway">Resume anyway</button>
+          </div>
+        </div>
+
+        <!-- TAB: SUMMARY -->
+        <div id="tabSummary" style="display:flex;flex-direction:column;gap:14px;">
+          <!-- M.StepChart -->
+          <section class="card chart-card" aria-label="Metric step chart">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title" id="chartTitle">Primary metric — latency_ms (minimize)</div>
+                <div class="chart-headline-row">
+                  <span class="chart-headline" id="chartHeadline">1.42 ms</span>
+                  <span class="chart-delta tone-good" id="chartDelta">-24.5% vs baseline</span>
+                </div>
+              </div>
+              <div class="chart-meta">
+                <div class="segmented sm" id="chartEpochSwitch" role="group" aria-label="Judge epoch" hidden>
+                  <button type="button" data-chart-epoch="2" aria-pressed="true">Epoch 2 (current)</button>
+                  <button type="button" data-chart-epoch="1" aria-pressed="false">Epoch 1 (6)</button>
+                </div>
+                <span style="font-size:11.5px;color:var(--quiet);" id="chartHint">Baseline 1.88 ms · Epoch 1</span>
+              </div>
+            </div>
+            <svg class="chart-svg" id="stepChartSvg" viewBox="0 0 760 174" preserveAspectRatio="none" role="img" aria-label="Champion progress step chart"></svg>
+          </section>
+
+          <!-- AttemptsGridCard -->
+          <section class="card table-card" aria-label="Recent attempts">
+            <div class="table-card-head">
+              <span class="table-card-title">Attempts</span>
+              <span class="mono" style="font-size:11.5px;color:var(--quiet);" id="attemptsHeadMeta">6 attempts · Epoch 1</span>
+            </div>
+            <div class="attempts-list" id="summaryAttemptsList"></div>
+          </section>
+        </div>
+
+        <!-- TAB: ATTEMPTS -->
+        <div id="tabAttempts" hidden>
+          <section class="card table-card" aria-label="All attempts">
+            <div class="table-card-head">
+              <span class="table-card-title">All attempts &amp; epoch boundaries</span>
+              <span class="mono" style="font-size:11.5px;color:var(--quiet);" id="fullAttemptsMeta">6 attempts</span>
+            </div>
+            <div class="attempts-list" id="fullAttemptsList"></div>
+          </section>
+        </div>
+
+        <!-- TAB: RESULTS -->
+        <div id="tabResults" hidden style="display:flex;flex-direction:column;gap:14px;">
+          <section class="facts-box" aria-label="Effective run configuration">
+            <div class="facts-head">
+              <span>Effective configuration</span>
+              <button type="button" class="btn btn-xs" id="btnResultsInspectConfig">Inspect / edit config</button>
+            </div>
+            <div class="facts-grid" id="resultsConfigFacts"></div>
+          </section>
+
+          <details class="mg-fold">
+            <summary>
+              <span>Raw runtime JSON</span>
+              <svg class="icon icon-xs fold-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+            </summary>
+            <div class="mg-fold-body">
+              <pre class="yaml-readonly-pre" id="resultsRawJson" style="padding:0;font-size:11.5px;"></pre>
+            </div>
+          </details>
+        </div>
+
+        <!-- TAB: LIVE TRACE -->
+        <div id="tabLive" hidden>
+          <section class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <span style="font-size:13px;font-weight:600;">Worker lane trace (lane-1)</span>
+              <span class="mono" style="font-size:11.5px;color:var(--quiet);" id="liveTraceMeta">rev 3 · epoch 1</span>
+            </div>
+            <div class="mono" style="font-size:12px;line-height:1.6;color:var(--soft);background:var(--code-bg);border:1px solid var(--border);border-radius:var(--r-sm);padding:10px;" id="liveTraceLog">
+[06:24:11] worker/lane-1  propose_patch: tile GEMM inner loop (64x64 register blocking)
+[06:24:13] wall/worktree  REJECTED: Disallowed editable path(s): zig/src/kernels/gemm.zig (allowed: zig/src/families/attn/**)
+[06:24:13] control/engine trial_err breaker tripped (3/3) -> pausing run for operator action
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB: JOURNAL -->
+        <div id="tabJournal" hidden>
+          <section class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px;">
+            <span style="font-size:13px;font-weight:600;">Run journal</span>
+            <p style="margin:0;font-size:12.5px;color:var(--soft);">
+              Records and worker notes remain intact across config revisions and judge epochs. Attempt #6 reduced <span class="mono">latency_ms</span> from <span class="mono">1.88 ms</span> to <span class="mono">1.42 ms</span> by fusing QK-norm prologue loads in <span class="mono">zig/src/families/attn/flash.zig</span>.
+            </p>
+          </section>
+        </div>
+
+      </div>
+    </main>
+  </div>
+
+  <!-- ======================================================================
+       RunConfigSheet — Wide Right Slide-Over P.Sheet (~700px desktop / 100vw mobile)
+       ====================================================================== -->
+  <div class="sheet-backdrop" id="sheetBackdrop" role="presentation">
+    <aside class="config-sheet" id="configSheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+
+      <!-- Sheet Sticky Header -->
+      <div class="sheet-head">
+        <div class="sheet-head-top">
+          <div class="sheet-title-wrap">
+            <button type="button" class="btn btn-xs btn-ghost" id="btnBackToEditor" hidden>
+              <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>
+              <span>Back to editor</span>
+            </button>
+            <h2 class="sheet-title" id="sheetTitle">Run configuration</h2>
+            <span class="sheet-meta" id="sheetMeta">rev 3 · epoch 1</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" id="btnCloseSheet" aria-label="Close configuration sheet">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <div class="sheet-head-tabs" id="sheetTabsBar">
+          <!-- Editable mode tabs -->
+          <div class="segmented" id="editableTabs" role="tablist" aria-label="Configuration view">
+            <button type="button" role="tab" data-sheet-tab="structured" aria-selected="true">Structured</button>
+            <button type="button" role="tab" data-sheet-tab="yaml" aria-selected="false">Raw YAML</button>
+            <button type="button" role="tab" data-sheet-tab="history" aria-selected="false"><span>History (<span id="histCountEdit">3</span>)</span></button>
+          </div>
+          <!-- Read-only mode tabs (Viewer / Closed) -->
+          <div class="segmented" id="readonlyTabs" role="tablist" aria-label="Read-only configuration view" hidden>
+            <button type="button" role="tab" data-sheet-tab="overview" aria-selected="true">Overview</button>
+            <button type="button" role="tab" data-sheet-tab="yaml" aria-selected="false">YAML</button>
+            <button type="button" role="tab" data-sheet-tab="history" aria-selected="false"><span>History (<span id="histCountRo">3</span>)</span></button>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnCopyYaml" title="Copy thermite.yaml">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span class="desktop-only">Copy YAML</span><span class="mobile-only">Copy</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Pinned Context / Error / Conflict / Read-only Strip -->
+      <div class="sheet-pinned" id="sheetPinned" hidden></div>
+
+      <!-- Sheet Scrollable Body -->
+      <div class="sheet-body" id="sheetBody">
+
+        <!-- VIEW 1: STRUCTURED EDITOR -->
+        <div id="viewStructured" style="display:flex;flex-direction:column;gap:18px;">
+
+          <!-- Section 1: Scope & Paths (Tier 2) -->
+          <section class="cfg-section" id="secPaths">
+            <div class="cfg-sec-head">
+              <h3 class="cfg-sec-title">1. Scope &amp; Paths</h3>
+              <span class="cfg-sec-tier">Tier 2 · Safe · Next attempt</span>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="inpEditablePaths">
+                <span>Editable paths</span>
+                <span style="font-weight:400;color:var(--quiet);font-size:11px;">comma-separated globs</span>
+              </label>
+              <input type="text" class="input mono" id="inpEditablePaths" placeholder="zig/src/**" />
+
+              <!-- 1-click Remediation Chips (visible when Disallowed editable path error is active) -->
+              <div class="quick-add-row" id="pathQuickAddRow" hidden>
+                <span class="quick-add-label">Quick add:</span>
+                <button type="button" class="quick-chip" data-quick-path="zig/src/kernels/**" id="chipAddDir">+ Add zig/src/kernels/**</button>
+                <button type="button" class="quick-chip" data-quick-path="zig/src/kernels/gemm.zig" id="chipAddFile">+ Add zig/src/kernels/gemm.zig</button>
+                <button type="button" class="quick-chip" data-quick-path="**" id="chipAllowAll">+ Allow all (**)</button>
+              </div>
+
+              <div class="pattern-chips" id="parsedPathChips" aria-label="Active editable path globs"></div>
+              <span class="field-hint">Workers may only edit files matching these globs. Judge files and benchmark harnesses stay read-only outside the worktree.</span>
+            </div>
+
+            <details class="mg-fold" id="foldObjective">
+              <summary>
+                <span>Objective &amp; worker instructions</span>
+                <svg class="icon icon-xs fold-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+              </summary>
+              <div class="mg-fold-body">
+                <div class="field">
+                  <label class="field-label" for="inpObjective">Objective</label>
+                  <textarea class="textarea" id="inpObjective" rows="3"></textarea>
+                </div>
+              </div>
+            </details>
+
+            <details class="mg-fold" id="foldGitSync">
+              <summary>
+                <span>Git auto-sync &amp; live stream</span>
+                <svg class="icon icon-xs fold-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+              </summary>
+              <div class="mg-fold-body">
+                <div class="field">
+                  <span class="field-label">Auto-sync mode</span>
+                  <div class="git-grid" role="group" aria-label="Git auto-sync mode">
+                    <button type="button" class="git-opt" data-git-mode="push" aria-pressed="true"><span class="git-opt-name">push</span><span class="git-opt-desc">Push champion</span></button>
+                    <button type="button" class="git-opt" data-git-mode="pr" aria-pressed="false"><span class="git-opt-name">pr</span><span class="git-opt-desc">Open PR</span></button>
+                    <button type="button" class="git-opt" data-git-mode="tag" aria-pressed="false"><span class="git-opt-name">tag</span><span class="git-opt-desc">Tag releases</span></button>
+                    <button type="button" class="git-opt" data-git-mode="none" aria-pressed="false"><span class="git-opt-name">none</span><span class="git-opt-desc">Mirror only</span></button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="inpGitBranch">Target branch</label>
+                  <input type="text" class="input mono" id="inpGitBranch" placeholder="thermite/kernel-gemm-opt" />
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <!-- Section 2: Commands, Score & Goals (Tier 3) -->
+          <section class="cfg-section" id="secJudge">
+            <div class="cfg-sec-head">
+              <h3 class="cfg-sec-title">2. Commands, Score &amp; Goals</h3>
+              <span class="cfg-sec-tier" id="tier3SecBadge">Tier 3 · Judge · Changes start Epoch 2</span>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="inpBuildCmd"><span>Build command</span><span class="mono" style="font-weight:400;color:var(--quiet);font-size:11px;">build</span></label>
+              <input type="text" class="input mono" id="inpBuildCmd" />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="inpEvalCmd"><span>Measure / eval command</span><span class="mono" style="font-weight:400;color:var(--quiet);font-size:11px;">eval_cmd</span></label>
+              <input type="text" class="input mono" id="inpEvalCmd" />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="inpCheckCmd"><span>Check / verifier script</span><span class="mono" style="font-weight:400;color:var(--quiet);font-size:11px;">check</span></label>
+              <input type="text" class="input mono" id="inpCheckCmd" />
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label class="field-label" for="inpMetric">Primary metric</label>
+                <input type="text" class="input mono" id="inpMetric" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="selDirection">Direction</label>
+                <select class="mg-select" id="selDirection">
+                  <option value="min">Minimize (lower is better)</option>
+                  <option value="max">Maximize (higher is better)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-label">
+                <span>Goals (<span class="mono" style="font-weight:400;">goals[]</span>)</span>
+                <button type="button" class="btn btn-xs" id="btnAddGoal">+ Add goal</button>
+              </div>
+              <div class="goal-list" id="goalListEditor"></div>
+            </div>
+
+            <details class="mg-fold">
+              <summary>
+                <span>Secondary &amp; guard metrics (2)</span>
+                <svg class="icon icon-xs fold-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+              </summary>
+              <div class="mg-fold-body">
+                <div style="display:flex;justify-content:space-between;font-size:12px;">
+                  <span class="mono">secondary: throughput_gflops</span>
+                  <span style="color:var(--quiet);">maximize · tracked</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;">
+                  <span class="mono">guard: max_vram_mb &lt;= 16384</span>
+                  <span style="color:var(--quiet);">hard gate</span>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <!-- Section 3: Limits & Budgets (Tier 1/2 — No Default Research Caps) -->
+          <section class="cfg-section" id="secLimits">
+            <div class="cfg-sec-head">
+              <h3 class="cfg-sec-title">3. Limits &amp; Budgets</h3>
+              <span class="cfg-sec-tier">Optional · Zero hidden defaults</span>
+            </div>
+
+            <details class="mg-fold" id="foldLimits">
+              <summary>
+                <span>Timeouts, memory &amp; optional spend caps</span>
+                <svg class="icon icon-xs fold-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+              </summary>
+              <div class="mg-fold-body">
+                <div class="field-row">
+                  <div class="field">
+                    <label class="field-label" for="inpTimeoutSec">Eval timeout (s)</label>
+                    <input type="number" min="5" step="5" class="input mono" id="inpTimeoutSec" placeholder="Host default: 5x baseline" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="inpMemoryMb">Memory limit (MiB)</label>
+                    <input type="number" min="256" step="256" class="input mono" id="inpMemoryMb" placeholder="Host default: 75% RAM" />
+                  </div>
+                </div>
+                <div class="field-row">
+                  <div class="field">
+                    <label class="field-label" for="inpMaxSpend">Max spend (USD)</label>
+                    <input type="number" min="1" step="1" class="input mono" id="inpMaxSpend" placeholder="No cap (unlimited)" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="inpMaxAttempts">Max attempts</label>
+                    <input type="number" min="1" step="1" class="input mono" id="inpMaxAttempts" placeholder="No cap (unlimited)" />
+                  </div>
+                </div>
+                <span class="field-hint">Clear any field to remove its cap. Thermite never imposes hidden default trial, turn, or spend caps.</span>
+              </div>
+            </details>
+          </section>
+
+          <!-- Section 4: Models & Compute (Tier 1) -->
+          <section class="cfg-section" id="secModels">
+            <div class="cfg-sec-head">
+              <h3 class="cfg-sec-title">4. Models &amp; Compute</h3>
+              <span class="cfg-sec-tier">Tier 1 · Live runtime</span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--sidebar);">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <span class="prov-mark">A</span>
+                <span class="mono truncate" style="font-size:12px;">anthropic / claude-sonnet-4 · high</span>
+              </div>
+              <button type="button" class="btn btn-xs" id="btnSheetModelPicker">Change model</button>
+            </div>
+            <details class="mg-fold">
+              <summary>
+                <span>Compute allocation (gpu-node-01 · 1× CUDA · 8 CPU)</span>
+                <svg class="icon icon-xs fold-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+              </summary>
+              <div class="mg-fold-body">
+                <div style="display:flex;justify-content:space-between;font-size:12px;">
+                  <span style="color:var(--quiet);">Assigned pool</span>
+                  <span class="mono">gpu-node-01 › cuda:0 (auto-attach disabled)</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;">
+                  <span style="color:var(--quiet);">Execution wall</span>
+                  <span class="mono">os-sandbox · network_egress: blocked</span>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <!-- Section 5: Immutable Run Identity (Tier 4) -->
+          <section class="cfg-section" id="secImmutable">
+            <div class="cfg-sec-head">
+              <h3 class="cfg-sec-title">5. Immutable Run Identity</h3>
+              <span class="cfg-sec-tier">Tier 4 · Read-only</span>
+            </div>
+
+            <div class="facts-box">
+              <div class="facts-grid">
+                <span class="fact-k">Mode</span>
+                <span class="fact-v"><span class="mono">goal</span><span class="epoch-tag">immutable</span></span>
+                <span class="fact-k">Repository</span>
+                <span class="fact-v"><span class="mono">acme/kernel-bench</span><span class="mono" style="color:var(--quiet);">main</span></span>
+                <span class="fact-k">Target device</span>
+                <span class="fact-v"><span class="mono">cuda</span></span>
+                <span class="fact-k">Campaign ID</span>
+                <span class="fact-v">
+                  <span class="mono">cmp_kernel_gemm_01</span>
+                  <button type="button" class="btn btn-xs btn-ghost" data-copy-val="cmp_kernel_gemm_01">Copy</button>
+                </span>
+                <span class="fact-k">Run ID</span>
+                <span class="fact-v">
+                  <span class="mono">run_demo_01</span>
+                  <button type="button" class="btn btn-xs btn-ghost" data-copy-val="run_demo_01">Copy</button>
+                </span>
+              </div>
+              <div class="facts-foot">
+                <span>Need to change repository, mode, or campaign identity?</span>
+                <button type="button" class="btn btn-xs" id="btnImmutableClone" data-testid="btn-immutable-clone">Clone as new run</button>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- VIEW 2: READ-ONLY OVERVIEW (Viewer / Closed runs) -->
+        <div id="viewOverview" hidden style="display:flex;flex-direction:column;gap:14px;">
+          <div class="facts-box">
+            <div class="facts-head"><span>Scope &amp; Paths</span><span class="mono" style="font-weight:400;color:var(--quiet);">Tier 2</span></div>
+            <div class="facts-grid" id="overviewScopeFacts"></div>
+          </div>
+          <div class="facts-box">
+            <div class="facts-head"><span>Commands, Score &amp; Goals</span><span class="mono" style="font-weight:400;color:var(--quiet);">Tier 3 · Epoch 1</span></div>
+            <div class="facts-grid" id="overviewJudgeFacts"></div>
+          </div>
+          <div class="facts-box">
+            <div class="facts-head"><span>Limits, Models &amp; Identity</span><span class="mono" style="font-weight:400;color:var(--quiet);">Tier 1 / 4</span></div>
+            <div class="facts-grid" id="overviewIdentityFacts"></div>
+          </div>
+        </div>
+
+        <!-- VIEW 3: RAW YAML -->
+        <div id="viewYaml" hidden style="display:flex;flex-direction:column;gap:12px;">
+          <div class="wrong-banner" id="yamlImmutableAlert" hidden style="padding:10px 12px;border-radius:var(--r-md);">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <div class="wrong-banner-copy">
+              <div class="wrong-banner-title" id="yamlImmutableMsg">Tier 4 immutable field(s) cannot be changed in-place: mode, repo.</div>
+            </div>
+            <div class="wrong-banner-acts">
+              <button type="button" class="btn btn-xs" id="btnRevertImmutable">Revert immutable fields</button>
+              <button type="button" class="btn btn-xs btn-main" id="btnCloneFromYaml">Clone as new run</button>
+            </div>
+          </div>
+
+          <div class="yaml-editor-wrap">
+            <div class="yaml-toolbar">
+              <span>thermite.yaml · surgical patcher (preserves comments &amp; hidden cases)</span>
+              <div style="display:flex;align-items:center;gap:6px;" id="yamlToolbarActs">
+                <button type="button" class="btn btn-xs" id="btnTestImmutableYaml" title="Test editing immutable repo/mode in YAML">Test Tier 4 edit</button>
+                <button type="button" class="btn btn-xs" id="btnValidateYaml">Validate</button>
+              </div>
+            </div>
+            <textarea class="yaml-textarea" id="yamlEditor" spellcheck="false" aria-label="Campaign YAML manifest"></textarea>
+            <pre class="yaml-readonly-pre" id="yamlReadonly" hidden></pre>
+          </div>
+
+          <div id="yamlLiveDiffWrap"></div>
+        </div>
+
+        <!-- VIEW 4: REVISION HISTORY -->
+        <div id="viewHistory" hidden style="display:flex;flex-direction:column;gap:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:12.5px;color:var(--soft);">Immutable event-sourced revisions. Loading an older revision creates a new forward revision.</span>
+          </div>
+          <div class="rev-list" id="historyList"></div>
+        </div>
+
+        <!-- VIEW 5: IN-SHEET REVIEW & CONFIRM (Tier 3 Judge Contract / Optional Diff Review) -->
+        <div id="viewReview" hidden style="display:flex;flex-direction:column;gap:14px;">
+
+          <!-- Explicit --needs-card Warning Banner (Tier 3 only) -->
+          <div class="needs-card" id="reviewTier3Banner">
+            <div class="needs-card-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <span id="reviewEpochHeading">Judge contract change — Epoch 1 → Epoch 2</span>
+            </div>
+            <ul>
+              <li><strong>Comparability break:</strong> New attempts cannot be compared directly to the 6 prior attempts measured under Epoch 1.</li>
+              <li><strong>Re-baseline on current champion:</strong> Control will materialize a fresh read-only judge snapshot and re-measure current champion <span class="mono">#6 (1.42 ms)</span> before promoting any Epoch 2 candidate.</li>
+              <li><strong>History preserved:</strong> All 6 Epoch 1 attempts, diffs, and commits stay intact under Epoch 1.</li>
+            </ul>
+          </div>
+
+          <!-- Changed Fields List -->
+          <div class="field">
+            <span class="field-label"><span>Changed fields (<span id="reviewChangedCount">0</span>)</span></span>
+            <div class="change-summary-list" id="reviewChangedList"></div>
+          </div>
+
+          <!-- Unified M.DiffView -->
+          <div class="field">
+            <span class="field-label">Unified diff (Before vs After)</span>
+            <div id="reviewDiffContainer"></div>
+          </div>
+
+          <!-- Optional 3-Block A/A Calibration Toggle (Tier 3) -->
+          <div class="toggle-card" id="reviewCalibrateWrap">
+            <div style="display:flex;flex-direction:column;gap:2px;">
+              <span style="font-size:12.5px;font-weight:600;">Run 3-block A/A calibration</span>
+              <span style="font-size:11.5px;color:var(--quiet);">Measure baseline variance on the updated judge before accepting Epoch 2 candidates (~45s).</span>
+            </div>
+            <button type="button" class="mg-switch" id="chkCalibrateAA" role="switch" aria-checked="true" aria-label="Run 3-block A/A calibration"></button>
+          </div>
+
+          <!-- Required Confirmation Checkbox (Tier 3) -->
+          <div class="mg-check-row is-required" id="reviewConfirmRow">
+            <button type="button" class="mg-checkbox" id="chkTier3Confirm" data-testid="chk-tier3-confirm" role="checkbox" aria-checked="false" aria-label="Confirm Epoch comparability break">
+              <svg class="icon icon-xs" viewBox="0 0 24 24" id="chkTier3Tick" hidden><polyline points="20 6 9 17 4 12"/></svg>
+            </button>
+            <span class="mg-check-copy" id="reviewConfirmLabel">
+              I understand this starts <strong>Judge Epoch 2</strong>, re-baselines on current champion (#6), and keeps Epoch 1 and Epoch 2 charts separate.
+            </span>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- Sheet Sticky Footer -->
+      <div class="sheet-foot" id="sheetFoot">
+        <div class="sheet-foot-meta" id="footMetaRow">
+          <span id="footSummaryText" style="color:var(--soft);">No unsaved changes</span>
+          <button type="button" class="btn-text" id="btnPreviewDiff" hidden>Review diff</button>
+        </div>
+
+        <div class="sheet-foot-timing" id="footTimingRow" hidden>
+          <span style="font-size:12px;font-weight:600;color:var(--soft);">Apply timing</span>
+          <div class="segmented sm" id="applyTimingSeg" role="group" aria-label="Apply timing">
+            <button type="button" data-timing="next_attempt" aria-pressed="true">Next attempt</button>
+            <button type="button" data-timing="apply_now" aria-pressed="false">Cancel turn &amp; apply now</button>
+          </div>
+        </div>
+
+        <div class="sheet-foot-acts" id="footActions"></div>
+      </div>
+
+    </aside>
+  </div>
+
+</div>
+</div>
+
+<!-- Modal Dialog (M.Confirm for Discard / Close Run / Clone Preview) -->
+<div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal-box">
+    <h3 class="modal-title" id="modalTitle">Confirm action</h3>
+    <p class="modal-desc" id="modalDesc"></p>
+    <div id="modalExtra"></div>
+    <div class="modal-acts" id="modalActs"></div>
+  </div>
+</div>
+
+<!-- Toast Feedback -->
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  /* ========================================================================
+     Pure Data Models & Initial Fixtures (100% Synthetic & Public-Safe)
+     ======================================================================== */
+  function deepClone(obj) { return JSON.parse(JSON.stringify(obj)); }
+
+  const BASE_CONFIG = {
+    name: "kernel-gemm-opt",
+    mode: "goal",
+    repo: "acme/kernel-bench",
+    branch: "main",
+    device: "cuda",
+    campaignId: "cmp_kernel_gemm_01",
+    runId: "run_demo_01",
+    editable_paths: ["zig/src/families/attn/**"],
+    objective: "Minimize FP16 GEMM + attention prologue latency without exceeding 16 GiB VRAM.",
+    gitMode: "push",
+    gitBranch: "thermite/kernel-gemm-opt",
+    build: "zig build -Doptimize=ReleaseFast",
+    eval_cmd: "zig build bench --size=4096",
+    check: "zig build test",
+    metric: "latency_ms",
+    direction: "min",
+    goals: [
+      { id: "g1", metric: "p99_ms", op: "<=", value: "1.50" },
+      { id: "g2", metric: "alloc_bytes", op: "<=", value: "4096" }
+    ],
+    timeoutSec: 90,
+    memoryMb: 16384,
+    maxSpend: "",
+    maxAttempts: ""
+  };
+
+  const EPOCH1_ATTEMPTS = [
+    { seq: 1, epoch: 1, title: "Unroll inner K-tile loop by 4", value: 1.79, delta: "-4.8%", verdict: "promoted" },
+    { seq: 2, epoch: 1, title: "Prefetch B-matrix tile into shared memory", value: 1.64, delta: "-12.8%", verdict: "promoted" },
+    { seq: 3, epoch: 1, title: "Experimental FP8 accumulator cast", value: 1.91, delta: "+1.6%", verdict: "held" },
+    { seq: 4, epoch: 1, title: "Double-buffered async copy stage", value: 1.55, delta: "-17.6%", verdict: "held" },
+    { seq: 5, epoch: 1, title: "Out-of-bounds warp shuffle variant", value: 0, delta: "err", verdict: "invalid" },
+    { seq: 6, epoch: 1, title: "Fuse QK-norm prologue loads in flash.zig", value: 1.42, delta: "-24.5%", verdict: "promoted" }
+  ];
+
+  function configToYaml(cfg) {
+    const pathsYaml = cfg.editable_paths.map((p) => `  - "${p}"`).join("\n");
+    const goalsYaml = cfg.goals.map((g) => `  - metric: ${g.metric}\n    op: "${g.op}"\n    value: ${g.value}`).join("\n");
+    const limitsLines = [];
+    if (cfg.timeoutSec !== "" && cfg.timeoutSec != null) limitsLines.push(`  timeout_s: ${cfg.timeoutSec}`);
+    if (cfg.memoryMb !== "" && cfg.memoryMb != null) limitsLines.push(`  memory_mb: ${cfg.memoryMb}`);
+    if (cfg.maxSpend !== "" && cfg.maxSpend != null) limitsLines.push(`  max_spend_usd: ${cfg.maxSpend}`);
+    if (cfg.maxAttempts !== "" && cfg.maxAttempts != null) limitsLines.push(`  max_attempts: ${cfg.maxAttempts}`);
+    const limitsBlock = limitsLines.length ? `limits:\n${limitsLines.join("\n")}` : `limits: {}`;
+
+    return [
+      `# Thermite campaign manifest (per-run snapshot)`,
+      `name: ${cfg.name}`,
+      `mode: ${cfg.mode}`,
+      `repo: ${cfg.repo}`,
+      `device: ${cfg.device}`,
+      ``,
+      `editable_paths:`,
+      pathsYaml || `  []`,
+      ``,
+      `objective: "${cfg.objective.replace(/"/g, '\\"')}"`,
+      ``,
+      `build: "${cfg.build}"`,
+      `eval_cmd: "${cfg.eval_cmd}"`,
+      `check: "${cfg.check}"`,
+      ``,
+      `score:`,
+      `  metric: ${cfg.metric}`,
+      `  direction: ${cfg.direction}`,
+      ``,
+      `goals:`,
+      goalsYaml || `  []`,
+      ``,
+      `git:`,
+      `  mode: ${cfg.gitMode}`,
+      `  branch: ${cfg.gitBranch}`,
+      ``,
+      limitsBlock
+    ].join("\n");
+  }
+
+  function makeInitialHistory(baseCfg) {
+    const cfg1 = deepClone(baseCfg);
+    cfg1.timeoutSec = 60;
+    cfg1.editable_paths = ["zig/src/families/attn/flash.zig"];
+    const cfg2 = deepClone(baseCfg);
+    cfg2.timeoutSec = 60;
+    cfg2.editable_paths = ["zig/src/families/attn/**"];
+    const cfg3 = deepClone(baseCfg);
+
+    return [
+      {
+        rev: 3, epoch: 1, actor: "owner", age: "14m ago",
+        summary: "Raised eval timeout from 60s to 90s",
+        tier: 2, cfg: cfg3, yaml: configToYaml(cfg3), prevYaml: configToYaml(cfg2)
+      },
+      {
+        rev: 2, epoch: 1, actor: "owner", age: "42m ago",
+        summary: "Widened editable_paths to zig/src/families/attn/**",
+        tier: 2, cfg: cfg2, yaml: configToYaml(cfg2), prevYaml: configToYaml(cfg1)
+      },
+      {
+        rev: 1, epoch: 1, actor: "bootstrap", age: "1h ago",
+        summary: "Initial confirmed bootstrap manifest",
+        tier: 1, cfg: cfg1, yaml: configToYaml(cfg1), prevYaml: ""
+      }
+    ];
+  }
+
+  /* ========================================================================
+     Pure Unified Diff Generator (LCS line diff -> M.DiffView format)
+     ======================================================================== */
+  function computeUnifiedDiff(beforeStr, afterStr) {
+    const a = beforeStr ? beforeStr.split("\n") : [];
+    const b = afterStr ? afterStr.split("\n") : [];
+    const n = a.length, m = b.length;
+    const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const ops = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) { ops.push({ k: "ctx", o: i + 1, n: j + 1, t: " " + a[i] }); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ k: "del", o: i + 1, n: null, t: "-" + a[i] }); i++; }
+      else { ops.push({ k: "add", o: null, n: j + 1, t: "+" + b[j] }); j++; }
+    }
+    while (i < n) { ops.push({ k: "del", o: i + 1, n: null, t: "-" + a[i] }); i++; }
+    while (j < m) { ops.push({ k: "add", o: null, n: j + 1, t: "+" + b[j] }); j++; }
+
+    // Filter to changed hunks with 2 lines of context
+    const changedIdx = new Set();
+    ops.forEach((op, idx) => {
+      if (op.k !== "ctx") {
+        for (let k = Math.max(0, idx - 2); k <= Math.min(ops.length - 1, idx + 2); k++) changedIdx.add(k);
+      }
+    });
+    const rows = [];
+    let added = 0, removed = 0;
+    let lastIncluded = -2;
+    ops.forEach((op, idx) => {
+      if (op.k === "add") added++;
+      if (op.k === "del") removed++;
+      if (!changedIdx.has(idx)) return;
+      if (idx > lastIncluded + 1) {
+        const oStart = op.o ?? 1;
+        const nStart = op.n ?? 1;
+        rows.push({ k: "hunk", o: null, n: null, t: `@@ -${oStart} +${nStart} @@` });
+      }
+      rows.push(op);
+      lastIncluded = idx;
+    });
+    return { rows, added, removed };
+  }
+
+  function escHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function renderDiffViewHtml(title, beforeYaml, afterYaml, idSuffix) {
+    const d = computeUnifiedDiff(beforeYaml, afterYaml);
+    if (d.added === 0 && d.removed === 0) {
+      return `<div class="diff-view"><div class="diff-head"><span>${escHtml(title)}</span><span>No changes</span></div><div style="padding:14px;text-align:center;font-family:var(--sans-font);color:var(--quiet);">Working draft matches active revision.</div></div>`;
+    }
+    const linesHtml = d.rows.map((r) => `
+      <div class="diff-line ${r.k}">
+        <span class="diff-num">${r.o ?? ""}</span>
+        <span class="diff-num">${r.n ?? ""}</span>
+        <span class="diff-code">${escHtml(r.t)}</span>
+      </div>
+    `).join("");
+    const patchText = d.rows.map((r) => r.t).join("\n");
+    return `
+      <div class="diff-view">
+        <div class="diff-head">
+          <span style="color:var(--foreground);font-weight:600;">${escHtml(title)}</span>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span class="tabular">
+              ${d.added ? `<span style="color:var(--diff-add-ink);">+${d.added}</span>` : ""}
+              ${d.removed ? `<span style="color:var(--diff-del-ink);margin-left:5px;">-${d.removed}</span>` : ""}
+            </span>
+            <button type="button" class="btn btn-xs" data-copy-diff="${escHtml(idSuffix)}" data-patch="${escHtml(patchText)}">Copy</button>
+          </div>
+        </div>
+        <div class="diff-body">${linesHtml}</div>
+      </div>
+    `;
+  }
+
+  /* ========================================================================
+     Application State
+     ======================================================================== */
+  const state = {
+    scenario: "paused-paths",
+    theme: "light",
+    viewport: "auto",
+    runTab: "summary",
+    runStatus: "paused", // paused | running | closed
+    pausedReason: "editable_paths", // editable_paths | null
+    liveBroadcast: false,
+    configRevision: 3,
+    judgeEpoch: 1,
+    activeChartEpoch: 1,
+    activeCfg: deepClone(BASE_CONFIG),
+    draftCfg: deepClone(BASE_CONFIG),
+    draftYaml: configToYaml(BASE_CONFIG),
+    yamlDirtyDirect: false,
+    immutableViolation: null, // null | string[]
+    history: makeInitialHistory(BASE_CONFIG),
+    expandedHistoryRev: 3,
+    attempts: deepClone(EPOCH1_ATTEMPTS),
+    epoch2Active: false,
+    epoch2DividerRev: null,
+    pendingRevision: null, // { rev, summary, applyMode, prevCfg }
+    conflict409: false,
+    readonlyMode: null, // null | "closed" | "viewer"
+
+    // Sheet UI state
+    sheetOpen: false,
+    sheetTab: "structured", // structured | overview | yaml | history | review
+    applyTiming: "next_attempt", // next_attempt | apply_now
+    calibrateAA: true,
+    tier3Confirmed: false
+  };
+
+  /* ========================================================================
+     Change & Tier Classification (Single Pure Logic Mirroring @thermite/core)
+     ======================================================================== */
+  function parsePaths(raw) {
+    return raw.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+
+  function analyzeDraft() {
+    const a = state.activeCfg;
+    const d = state.draftCfg;
+    const changes = [];
+    let highestTier = 0;
+
+    if (JSON.stringify(a.editable_paths) !== JSON.stringify(d.editable_paths)) {
+      highestTier = Math.max(highestTier, 2);
+      changes.push({ field: "editable_paths", tier: 2, desc: `${a.editable_paths.join(", ")} → ${d.editable_paths.join(", ")}` });
+    }
+    if (a.objective !== d.objective) {
+      highestTier = Math.max(highestTier, 2);
+      changes.push({ field: "objective", tier: 2, desc: "Updated worker objective" });
+    }
+    if (a.gitMode !== d.gitMode || a.gitBranch !== d.gitBranch) {
+      highestTier = Math.max(highestTier, 1);
+      changes.push({ field: "git", tier: 1, desc: `${a.gitMode} (${a.gitBranch}) → ${d.gitMode} (${d.gitBranch})` });
+    }
+    if (String(a.timeoutSec) !== String(d.timeoutSec)) {
+      highestTier = Math.max(highestTier, 2);
+      changes.push({ field: "limits.timeout_s", tier: 2, desc: `${a.timeoutSec || "default"}s → ${d.timeoutSec || "default"}s` });
+    }
+    if (String(a.memoryMb) !== String(d.memoryMb)) {
+      highestTier = Math.max(highestTier, 2);
+      changes.push({ field: "limits.memory_mb", tier: 2, desc: `${a.memoryMb || "default"} → ${d.memoryMb || "default"} MiB` });
+    }
+    if (String(a.maxSpend) !== String(d.maxSpend)) {
+      highestTier = Math.max(highestTier, 1);
+      changes.push({ field: "limits.max_spend_usd", tier: 1, desc: `${a.maxSpend || "unlimited"} → ${d.maxSpend || "unlimited"}` });
+    }
+    if (String(a.maxAttempts) !== String(d.maxAttempts)) {
+      highestTier = Math.max(highestTier, 1);
+      changes.push({ field: "limits.max_attempts", tier: 1, desc: `${a.maxAttempts || "unlimited"} → ${d.maxAttempts || "unlimited"}` });
+    }
+    if (a.build !== d.build) {
+      highestTier = Math.max(highestTier, 3);
+      changes.push({ field: "build", tier: 3, desc: `${a.build} → ${d.build}` });
+    }
+    if (a.eval_cmd !== d.eval_cmd) {
+      highestTier = Math.max(highestTier, 3);
+      changes.push({ field: "eval_cmd", tier: 3, desc: `${a.eval_cmd} → ${d.eval_cmd}` });
+    }
+    if (a.check !== d.check) {
+      highestTier = Math.max(highestTier, 3);
+      changes.push({ field: "check", tier: 3, desc: `${a.check} → ${d.check}` });
+    }
+    if (a.metric !== d.metric || a.direction !== d.direction) {
+      highestTier = Math.max(highestTier, 3);
+      changes.push({ field: "score", tier: 3, desc: `${a.metric} (${a.direction}) → ${d.metric} (${d.direction})` });
+    }
+    if (JSON.stringify(a.goals) !== JSON.stringify(d.goals)) {
+      highestTier = Math.max(highestTier, 3);
+      const aStr = a.goals.map((g) => `${g.metric} ${g.op} ${g.value}`).join(", ");
+      const dStr = d.goals.map((g) => `${g.metric} ${g.op} ${g.value}`).join(", ");
+      changes.push({ field: "goals", tier: 3, desc: `${aStr} → ${dStr}` });
+    }
+
+    const baseYaml = configToYaml(a);
+    const nextYaml = state.yamlDirtyDirect ? state.draftYaml : configToYaml(d);
+    const diff = computeUnifiedDiff(baseYaml, nextYaml);
+    const hasYamlDiff = diff.added > 0 || diff.removed > 0;
+    if (hasYamlDiff && changes.length === 0 && !state.immutableViolation) {
+      highestTier = Math.max(highestTier, 2);
+      changes.push({ field: "thermite.yaml", tier: 2, desc: "Direct YAML edit" });
+    }
+    return { changes, highestTier, diff, baseYaml, nextYaml, isDirty: changes.length > 0 || hasYamlDiff };
+  }
+
+  function parseYamlBackIntoDraft(yamlText) {
+    const violations = [];
+    const modeM = yamlText.match(/^mode:\s*(.+)$/m);
+    const repoM = yamlText.match(/^repo:\s*(.+)$/m);
+    if (modeM && modeM[1].trim() !== state.activeCfg.mode) violations.push("mode");
+    if (repoM && repoM[1].trim() !== state.activeCfg.repo) violations.push("repo");
+    state.immutableViolation = violations.length ? violations : null;
+
+    // Surgical field extraction back into draftCfg
+    const next = deepClone(state.draftCfg);
+    const buildM = yamlText.match(/^build:\s*"?([^"\n]+)"?/m);
+    if (buildM) next.build = buildM[1].trim();
+    const evalM = yamlText.match(/^eval_cmd:\s*"?([^"\n]+)"?/m);
+    if (evalM) next.eval_cmd = evalM[1].trim();
+    const checkM = yamlText.match(/^check:\s*"?([^"\n]+)"?/m);
+    if (checkM) next.check = checkM[1].trim();
+    const objM = yamlText.match(/^objective:\s*"?([^"\n]+)"?/m);
+    if (objM) next.objective = objM[1].trim();
+    const timeoutM = yamlText.match(/^\s+timeout_s:\s*(\d+)/m);
+    if (timeoutM) next.timeoutSec = Number(timeoutM[1]);
+    const memM = yamlText.match(/^\s+memory_mb:\s*(\d+)/m);
+    if (memM) next.memoryMb = Number(memM[1]);
+
+    // Extract editable_paths block
+    const epBlock = yamlText.match(/^editable_paths:\n((?:\s+-\s+.+\n?)+)/m);
+    if (epBlock) {
+      const items = epBlock[1].split("\n").map((l) => l.replace(/^\s+-\s+/, "").replace(/^["']|["']$/g, "").trim()).filter(Boolean);
+      if (items.length) next.editable_paths = items;
+    }
+    state.draftCfg = next;
+  }
+
+  /* ========================================================================
+     DOM References & Helpers
+     ======================================================================== */
+  const $ = (id) => document.getElementById(id);
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("visible");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("visible"), 2600);
+  }
+
+  function copyWithToast(text, label) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    showToast(label || "Copied to clipboard");
+  }
+
+  function openModal({ title, desc, extraHtml = "", buttons = [] }) {
+    $("modalTitle").textContent = title;
+    $("modalDesc").textContent = desc;
+    $("modalExtra").innerHTML = extraHtml;
+    const acts = $("modalActs");
+    acts.innerHTML = "";
+    buttons.forEach((b) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `btn btn-sm ${b.cls || ""}`;
+      btn.textContent = b.label;
+      btn.addEventListener("click", () => {
+        closeModal();
+        if (b.onClick) b.onClick();
+      });
+      acts.appendChild(btn);
+    });
+    $("modalBackdrop").classList.add("open");
+  }
+  function closeModal() { $("modalBackdrop").classList.remove("open"); }
+
+  /* ========================================================================
+     Scenario Loader (All 5 Required Gate 4 Scenarios)
+     ======================================================================== */
+  function loadScenario(name) {
+    clearTimeout(toastTimer);
+    $("toast").classList.remove("visible");
+    state.scenario = name;
+    state.runTab = "summary";
+    state.immutableViolation = null;
+    state.yamlDirtyDirect = false;
+    state.conflict409 = false;
+    state.readonlyMode = null;
+    state.pendingRevision = null;
+    state.tier3Confirmed = false;
+    state.calibrateAA = true;
+    state.applyTiming = "next_attempt";
+    state.configRevision = 3;
+    state.judgeEpoch = 1;
+    state.activeChartEpoch = 1;
+    state.epoch2Active = false;
+    state.epoch2DividerRev = null;
+    state.activeCfg = deepClone(BASE_CONFIG);
+    state.draftCfg = deepClone(BASE_CONFIG);
+    state.draftYaml = configToYaml(BASE_CONFIG);
+    state.history = makeInitialHistory(BASE_CONFIG);
+    state.expandedHistoryRev = 3;
+    state.attempts = deepClone(EPOCH1_ATTEMPTS);
+
+    if (name === "paused-paths") {
+      state.runStatus = "paused";
+      state.pausedReason = "editable_paths";
+      state.sheetOpen = false;
+      state.sheetTab = "structured";
+    } else if (name === "active-tier2") {
+      state.runStatus = "running";
+      state.pausedReason = null;
+      state.draftCfg.editable_paths = ["zig/src/families/attn/**", "zig/src/kernels/**"];
+      state.draftCfg.timeoutSec = 120;
+      state.draftYaml = configToYaml(state.draftCfg);
+      state.sheetOpen = true;
+      state.sheetTab = "structured";
+      $("foldLimits").open = true;
+    } else if (name === "tier3-judge") {
+      state.runStatus = "running";
+      state.pausedReason = null;
+      state.draftCfg.eval_cmd = "zig build bench --size=4096 --warmup=5 --release=fast";
+      state.draftCfg.goals[0].value = "1.25";
+      state.draftYaml = configToYaml(state.draftCfg);
+      state.sheetOpen = true;
+      state.sheetTab = "structured";
+      $("foldLimits").open = false;
+    } else if (name === "readonly") {
+      state.runStatus = "closed";
+      state.pausedReason = null;
+      state.readonlyMode = "closed";
+      state.sheetOpen = true;
+      state.sheetTab = "overview";
+    } else if (name === "conflict-immutable") {
+      state.runStatus = "running";
+      state.pausedReason = null;
+      state.conflict409 = true;
+      state.draftCfg.editable_paths = ["zig/src/families/attn/**", "zig/src/kernels/**"];
+      state.draftYaml = configToYaml(state.draftCfg);
+      state.sheetOpen = true;
+      state.sheetTab = "structured";
+      $("foldLimits").open = false;
+    }
+
+    // Update top preview buttons
+    document.querySelectorAll("[data-scenario]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.scenario === name));
+    });
+
+    renderAll();
+
+    // Auto-scroll sheet to the relevant section for scenarios 3 & 5
+    requestAnimationFrame(() => {
+      const body = $("sheetBody");
+      if (name === "tier3-judge") {
+        $("secJudge").scrollIntoView({ behavior: "instant", block: "start" });
+      } else if (name === "conflict-immutable") {
+        $("secImmutable").scrollIntoView({ behavior: "instant", block: "start" });
+      } else if (body) {
+        body.scrollTop = 0;
+      }
+    });
+  }
+
+  /* ========================================================================
+     Render Functions
+     ======================================================================== */
+  function renderStepChart() {
+    const svg = $("stepChartSvg");
+    const epoch = state.activeChartEpoch;
+    const pts = state.attempts.filter((a) => a.epoch === epoch && a.value > 0);
+    const baseline = epoch === 2 ? 1.38 : 1.88;
+
+    $("chartEpochSwitch").hidden = !state.epoch2Active;
+    if (state.epoch2Active) {
+      document.querySelectorAll("[data-chart-epoch]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(Number(b.dataset.chartEpoch) === epoch));
+      });
+    }
+
+    const best = pts.length ? Math.min(...pts.map((p) => p.value)) : baseline;
+    const deltaPct = (((best - baseline) / baseline) * 100).toFixed(1);
+    $("chartTitle").textContent = `Primary metric — ${state.activeCfg.metric} (${state.activeCfg.direction === "min" ? "minimize" : "maximize"})`;
+    $("chartHeadline").textContent = `${best.toFixed(2)} ms`;
+    $("chartDelta").textContent = `${Number(deltaPct) <= 0 ? "" : "+"}${deltaPct}% vs Epoch ${epoch} baseline`;
+    $("chartHint").textContent = `Baseline ${baseline.toFixed(2)} ms · Epoch ${epoch}${epoch === 2 ? " (re-baselined on #6)" : ""}`;
+
+    const W = 760, H = 174;
+    const pad = { l: 54, r: 22, t: 16, b: 26 };
+    const plotW = W - pad.l - pad.r;
+    const plotH = H - pad.t - pad.b;
+
+    const ys = [baseline, ...pts.map((p) => p.value)];
+    const minY = Math.min(...ys) - 0.12;
+    const maxY = Math.max(...ys) + 0.12;
+    const minSeq = epoch === 2 ? 6 : 0;
+    const maxSeq = Math.max(minSeq + 2, ...(pts.map((p) => p.seq)));
+    const sx = (s) => pad.l + ((s - minSeq) / Math.max(1, maxSeq - minSeq)) * plotW;
+    const sy = (v) => H - pad.b - ((v - minY) / Math.max(0.01, maxY - minY)) * plotH;
+
+    let out = "";
+    // Horizontal grid ticks
+    const ticks = [minY + (maxY - minY) * 0.18, minY + (maxY - minY) * 0.55, minY + (maxY - minY) * 0.85];
+    ticks.forEach((t) => {
+      const y = sy(t);
+      out += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--grid)" stroke-dasharray="3 3" stroke-width="1"/>`;
+      out += `<text x="${pad.l - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--quiet)" font-size="11" font-family="var(--mono-font)">${t.toFixed(2)}</text>`;
+    });
+
+    // Baseline dashed line
+    const by = sy(baseline);
+    out += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${by.toFixed(1)}" y2="${by.toFixed(1)}" stroke="var(--input)" stroke-dasharray="4 4" stroke-width="1"/>`;
+    out += `<text x="${W - pad.r}" y="${(by - 5).toFixed(1)}" text-anchor="end" fill="var(--quiet)" font-size="10.5" font-family="var(--mono-font)">epoch ${epoch} baseline (${baseline.toFixed(2)})</text>`;
+
+    // Champion step-line & subtle green fill
+    const promoted = pts.filter((p) => p.verdict === "promoted");
+    let dPath = `M${sx(minSeq).toFixed(1)},${by.toFixed(1)}`;
+    let curY = by;
+    promoted.forEach((p) => {
+      const px = sx(p.seq);
+      const py = sy(p.value);
+      dPath += ` H${px.toFixed(1)} V${py.toFixed(1)}`;
+      curY = py;
+    });
+    dPath += ` H${sx(maxSeq).toFixed(1)}`;
+    const areaPath = `${dPath} V${by.toFixed(1)} H${sx(minSeq).toFixed(1)} Z`;
+    out += `<path d="${areaPath}" fill="var(--good)" fill-opacity="0.08"/>`;
+    out += `<path d="${dPath}" fill="none" stroke="var(--good)" stroke-width="2" stroke-linejoin="round"/>`;
+
+    // Point markers
+    pts.forEach((p) => {
+      const cx = sx(p.seq).toFixed(1);
+      const cy = sy(p.value).toFixed(1);
+      if (p.verdict === "promoted") {
+        out += `<circle cx="${cx}" cy="${cy}" r="4.5" fill="var(--background)" stroke="var(--good)" stroke-width="2"/>`;
+      } else {
+        out += `<circle cx="${cx}" cy="${cy}" r="4" fill="var(--needs-tint)" stroke="var(--needs)" stroke-width="1.75"/>`;
+      }
+      out += `<text x="${cx}" y="${H - 7}" text-anchor="middle" fill="var(--quiet)" font-size="11" font-family="var(--mono-font)">#${p.seq}</text>`;
+    });
+    // Baseline X tick
+    out += `<text x="${sx(minSeq).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--quiet)" font-size="11" font-family="var(--mono-font)">${epoch === 2 ? "base" : "#0"}</text>`;
+
+    svg.innerHTML = out;
+  }
+
+  function renderAttemptsList(containerEl) {
+    const ordered = state.attempts.slice().reverse();
+    let html = "";
+    ordered.forEach((att, idx) => {
+      const older = ordered[idx + 1];
+      const verdictTone = att.verdict === "promoted" ? "tone-good" : att.verdict === "held" ? "tone-needs" : "tone-wrong";
+      const verdictDot = att.verdict === "promoted" ? "dot-good" : att.verdict === "held" ? "dot-needs" : "dot-wrong";
+      const metricStr = att.value > 0 ? `${att.value.toFixed(2)} ms` : "—";
+      html += `
+        <div class="attempt-row">
+          <span class="mono" style="font-weight:600;">#${att.seq}</span>
+          <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+            ${state.epoch2Active ? `<span class="epoch-tag ${att.epoch === 2 ? "tone-needs" : ""}">E${att.epoch}</span>` : ""}
+            <span class="truncate">${escHtml(att.title)}</span>
+          </div>
+          <span class="mono tabular" style="text-align:right;">${metricStr}</span>
+          <span class="mono tabular att-delta ${verdictTone}" style="text-align:right;">${escHtml(att.delta)}</span>
+          <span class="status-inline ${verdictTone}" style="justify-content:flex-end;">
+            <span class="dot ${verdictDot}"></span>${att.verdict}
+          </span>
+        </div>
+      `;
+      if (older && att.epoch !== older.epoch) {
+        html += `
+          <div class="attempt-divider epoch-bump">
+            — Config rev ${state.epoch2DividerRev || state.configRevision} · Judge Epoch ${att.epoch} (re-baselined on #6${state.calibrateAA ? " · 3-block A/A" : ""}) —
+          </div>
+        `;
+      }
+    });
+    containerEl.innerHTML = html;
+  }
+
+  function renderWorkbench() {
+    const isViewer = state.readonlyMode === "viewer";
+    const isClosed = state.runStatus === "closed";
+    const isPausedErr = state.runStatus === "paused" && state.pausedReason === "editable_paths";
+
+    // Role in sidebar
+    $("sidebarRole").textContent = isViewer ? "Viewer (runs:read)" : "Owner";
+    $("sidebarAvatar").textContent = isViewer ? "V" : "O";
+
+    // Status indicators
+    let stText = "Running", stTone = "tone-good", stDot = "dot-good";
+    if (isPausedErr) { stText = "Blocked"; stTone = "tone-wrong"; stDot = "dot-wrong"; }
+    else if (state.runStatus === "paused") { stText = "Paused"; stTone = "tone-needs"; stDot = "dot-needs"; }
+    else if (isClosed) { stText = "Closed"; stTone = "tone-idle"; stDot = "dot-idle"; }
+
+    $("wbStatus").className = `status-inline ${stTone}`;
+    $("wbStatusDot").className = `dot ${stDot}`;
+    $("wbStatusText").textContent = stText;
+    $("sidebarDot").className = `dot ${stDot}`;
+
+    // Header actions
+    $("configPendingDot").hidden = !state.pendingRevision;
+    $("gitSyncBtnLabel").textContent = `git-sync: ${state.activeCfg.gitMode}`;
+    $("gitPopMode").textContent = state.activeCfg.gitMode;
+    $("gitPopBranch").textContent = state.activeCfg.gitBranch;
+    $("liveSwitchVisual").setAttribute("aria-checked", String(state.liveBroadcast));
+    $("btnLiveToggle").setAttribute("aria-pressed", String(state.liveBroadcast));
+
+    $("btnPauseResume").hidden = isClosed || isViewer;
+    if (state.runStatus === "running") {
+      $("pauseResumeLabel").textContent = "Pause";
+      $("pauseResumeIcon").innerHTML = `<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>`;
+    } else {
+      $("pauseResumeLabel").textContent = "Resume";
+      $("pauseResumeIcon").innerHTML = `<polygon points="6 4 20 12 6 20 6 4"/>`;
+    }
+    $("btnSteer").disabled = isClosed || isViewer;
+    $("menuCloseRun").hidden = isClosed || isViewer;
+    $("menuCloseSep").hidden = isClosed || isViewer;
+    $("btnEditSyncMode").hidden = isClosed || isViewer;
+
+    // Pending revision banner
+    $("pendingRevBanner").hidden = !state.pendingRevision;
+    if (state.pendingRevision) {
+      $("pendingRevText").innerHTML = `Next attempt → Config <span class="mono">rev ${state.pendingRevision.rev}</span> (${escHtml(state.pendingRevision.summary)}) · finishing current attempt #${state.attempts.length + 1} on <span class="mono">rev ${state.pendingRevision.rev - 1}</span>`;
+    }
+
+    // Subbar & PhoneBar meta
+    const revStr = `rev ${state.configRevision} · epoch ${state.judgeEpoch}`;
+    $("subbarRevMeta").textContent = `${revStr} · ${state.activeCfg.mode}`;
+    $("phoneRevMeta").textContent = revStr;
+    $("liveTraceMeta").textContent = revStr;
+    $("tabAttemptsCount").textContent = String(state.attempts.length);
+    $("attemptsHeadMeta").textContent = `${state.attempts.length} attempts · Epoch ${state.judgeEpoch}`;
+    $("fullAttemptsMeta").textContent = `${state.attempts.length} attempts · Epoch ${state.judgeEpoch}`;
+
+    // KPI Strip
+    const activeEpochAtts = state.attempts.filter((a) => a.epoch === state.judgeEpoch);
+    const activeBest = activeEpochAtts.filter((a) => a.verdict === "promoted").pop();
+    if (state.epoch2Active && activeBest) {
+      $("kpiChampVal").textContent = `${activeBest.value.toFixed(2)} ms`;
+      $("kpiChampDelta").textContent = activeBest.delta;
+      $("kpiChampSub").textContent = `#${activeBest.seq} · Epoch 2 · ${activeEpochAtts.length} attempt`;
+    } else {
+      $("kpiChampVal").textContent = "1.42 ms";
+      $("kpiChampDelta").textContent = "-24.5%";
+      $("kpiChampSub").textContent = `#6 · ${state.attempts.length} attempts`;
+    }
+
+    const promoCount = state.attempts.filter((a) => a.verdict === "promoted").length;
+    const heldCount = state.attempts.filter((a) => a.verdict === "held").length;
+    const invCount = state.attempts.filter((a) => a.verdict === "invalid").length;
+    $("kpiVerdictVal").textContent = `${promoCount} promoted · ${heldCount} held`;
+    $("kpiVerdictSub").textContent = `${state.attempts.length} total · ${invCount} invalid`;
+
+    if (state.runStatus === "running") $("kpiLaneVal").textContent = "1 / 1 running";
+    else if (state.runStatus === "paused") $("kpiLaneVal").textContent = "0 / 1 paused";
+    else $("kpiLaneVal").textContent = "0 / 1 closed";
+
+    if (isPausedErr) {
+      $("kpiBreakerVal").textContent = "Tripped";
+      $("kpiBreakerVal").className = "kpi-val tone-wrong";
+      $("kpiBreakerSub").textContent = "trial errors (3/3)";
+    } else if (state.epoch2Active) {
+      $("kpiBreakerVal").textContent = "Calibrated";
+      $("kpiBreakerVal").className = "kpi-val tone-good";
+      $("kpiBreakerSub").textContent = state.calibrateAA ? "Epoch 2 · 3-block A/A CV 0.6%" : "Epoch 2 · re-baselined";
+    } else {
+      $("kpiBreakerVal").textContent = "Healthy";
+      $("kpiBreakerVal").className = "kpi-val tone-good";
+      $("kpiBreakerSub").textContent = "CV 0.8% · 0 trips";
+    }
+
+    // Error banner
+    $("pausedErrorBanner").hidden = !isPausedErr;
+
+    // Active sub-tab
+    document.querySelectorAll("[data-run-tab]").forEach((t) => {
+      t.setAttribute("aria-selected", String(t.dataset.runTab === state.runTab));
+    });
+    $("tabSummary").hidden = state.runTab !== "summary";
+    $("tabAttempts").hidden = state.runTab !== "attempts";
+    $("tabResults").hidden = state.runTab !== "results";
+    $("tabLive").hidden = state.runTab !== "live";
+    $("tabJournal").hidden = state.runTab !== "journal";
+
+    renderStepChart();
+    renderAttemptsList($("summaryAttemptsList"));
+    renderAttemptsList($("fullAttemptsList"));
+
+    // Results tab effective config facts
+    const c = state.activeCfg;
+    $("resultsConfigFacts").innerHTML = `
+      <span class="fact-k">Revision / Epoch</span><span class="fact-v mono">rev ${state.configRevision} · judgeEpoch ${state.judgeEpoch}</span>
+      <span class="fact-k">Editable paths</span><span class="fact-v mono">${escHtml(c.editable_paths.join(", "))}</span>
+      <span class="fact-k">Build / Eval</span><span class="fact-v mono">${escHtml(c.build)} · ${escHtml(c.eval_cmd)}</span>
+      <span class="fact-k">Git auto-sync</span><span class="fact-v mono">${escHtml(c.gitMode)} (${escHtml(c.gitBranch)})</span>
+    `;
+    $("resultsRawJson").textContent = JSON.stringify({
+      runId: c.runId,
+      campaignRevision: state.configRevision,
+      judgeEpoch: state.judgeEpoch,
+      applyTiming: state.applyTiming,
+      live: state.liveBroadcast,
+      git: { mode: c.gitMode, branch: c.gitBranch }
+    }, null, 2);
+  }
+
+  function renderSheetPinned() {
+    const pinned = $("sheetPinned");
+    if (state.sheetTab === "review") {
+      pinned.hidden = true;
+      return;
+    }
+
+    if (state.conflict409) {
+      pinned.hidden = false;
+      pinned.innerHTML = `
+        <div class="pinned-conflict" role="alert">
+          <div style="display:flex;align-items:flex-start;gap:8px;flex:1 1 280px;">
+            <svg class="icon icon-sm" style="margin-top:1px;" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <div>
+              <strong>409 Conflict: Revision 3 was updated by another operator</strong>
+              <div style="color:var(--foreground);opacity:0.86;margin-top:2px;">Control is now at <span class="mono">rev 4</span> (operator-2 updated <span class="mono">limits.timeout_s: 90 → 105</span>, 18s ago).</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button type="button" class="btn btn-xs btn-main" id="btnReloadMerge" data-testid="btn-reload-merge">Reload latest &amp; merge</button>
+          </div>
+        </div>
+      `;
+      $("btnReloadMerge").addEventListener("click", handleConflictMerge);
+      return;
+    }
+
+    if (state.readonlyMode) {
+      pinned.hidden = false;
+      const isViewer = state.readonlyMode === "viewer";
+      pinned.innerHTML = `
+        <div class="pinned-readonly">
+          <span style="flex:1 1 240px;">${
+            isViewer
+              ? `Read-only view — your grant (<span class="mono">runs:read</span>) can inspect active config and history but cannot modify runs.`
+              : `This run is closed — configuration is locked. Clone it to start a fresh run with edits.`
+          }</span>
+          <div class="segmented sm" role="group" aria-label="Read-only variant">
+            <button type="button" id="roClosedBtn" aria-pressed="${String(!isViewer)}">Closed run</button>
+            <button type="button" id="roViewerBtn" aria-pressed="${String(isViewer)}">Viewer grant</button>
+          </div>
+        </div>
+      `;
+      $("roClosedBtn").addEventListener("click", () => {
+        state.readonlyMode = "closed";
+        state.runStatus = "closed";
+        renderAll();
+      });
+      $("roViewerBtn").addEventListener("click", () => {
+        state.readonlyMode = "viewer";
+        state.runStatus = "running";
+        renderAll();
+      });
+      return;
+    }
+
+    if (state.runStatus === "paused" && state.pausedReason === "editable_paths") {
+      pinned.hidden = false;
+      pinned.innerHTML = `
+        <div class="pinned-error" role="alert">
+          <svg class="icon icon-sm" style="margin-top:1px;" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <div>
+            <strong>Paused (trial_err):</strong> Disallowed editable path(s): <span class="mono">zig/src/kernels/gemm.zig</span>
+            <span style="color:var(--foreground);opacity:0.82;">(allowed: <span class="mono">zig/src/families/attn/**</span>)</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    pinned.hidden = true;
+  }
+
+  function renderStructuredForm() {
+    const d = state.draftCfg;
+    const a = state.activeCfg;
+    const isPausedPaths = state.runStatus === "paused" && state.pausedReason === "editable_paths";
+
+    $("inpEditablePaths").value = d.editable_paths.join(", ");
+    $("inpEditablePaths").classList.toggle("is-changed", JSON.stringify(a.editable_paths) !== JSON.stringify(d.editable_paths));
+
+    // Remediation chips
+    $("pathQuickAddRow").hidden = !isPausedPaths;
+    if (isPausedPaths) {
+      document.querySelectorAll("[data-quick-path]").forEach((btn) => {
+        btn.disabled = d.editable_paths.includes(btn.dataset.quickPath);
+      });
+    }
+
+    // Live parsed pattern chips
+    const chipsHtml = d.editable_paths.map((p, idx) => {
+      const isNew = !a.editable_paths.includes(p);
+      return `<span class="pattern-chip ${isNew ? "is-new" : ""}"><span>${escHtml(p)}</span><button type="button" data-remove-path="${idx}" aria-label="Remove ${escHtml(p)}">×</button></span>`;
+    }).join("");
+    $("parsedPathChips").innerHTML = chipsHtml || `<span style="font-size:11.5px;color:var(--wrong);">At least one editable path glob is required.</span>`;
+
+    $("inpObjective").value = d.objective;
+    $("inpObjective").classList.toggle("is-changed", a.objective !== d.objective);
+
+    document.querySelectorAll("[data-git-mode]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.gitMode === d.gitMode));
+    });
+    $("inpGitBranch").value = d.gitBranch;
+    $("inpGitBranch").classList.toggle("is-changed", a.gitBranch !== d.gitBranch);
+
+    $("inpBuildCmd").value = d.build;
+    $("inpBuildCmd").classList.toggle("is-changed", a.build !== d.build);
+    $("inpEvalCmd").value = d.eval_cmd;
+    $("inpEvalCmd").classList.toggle("is-changed", a.eval_cmd !== d.eval_cmd);
+    $("inpCheckCmd").value = d.check;
+    $("inpCheckCmd").classList.toggle("is-changed", a.check !== d.check);
+    $("inpMetric").value = d.metric;
+    $("inpMetric").classList.toggle("is-changed", a.metric !== d.metric);
+    $("selDirection").value = d.direction;
+    $("selDirection").classList.toggle("is-changed", a.direction !== d.direction);
+
+    // Tier 3 section badge turns amber ONLY when dirty
+    const analysis = analyzeDraft();
+    const t3Dirty = analysis.changes.some((c) => c.tier === 3);
+    const t3Badge = $("tier3SecBadge");
+    t3Badge.textContent = t3Dirty
+      ? `Tier 3 · Judge modified · Starts Epoch ${state.judgeEpoch + 1}`
+      : `Tier 3 · Judge · Changes start Epoch ${state.judgeEpoch + 1}`;
+    t3Badge.classList.toggle("is-dirty-t3", t3Dirty);
+
+    // Goals editor
+    $("goalListEditor").innerHTML = d.goals.map((g, idx) => `
+      <div class="goal-row">
+        <input type="text" class="input mono" data-goal-idx="${idx}" data-goal-key="metric" value="${escHtml(g.metric)}" aria-label="Goal metric" />
+        <select class="mg-select mono" data-goal-idx="${idx}" data-goal-key="op" aria-label="Goal operator">
+          <option value="<=" ${g.op === "<=" ? "selected" : ""}>&lt;=</option>
+          <option value=">=" ${g.op === ">=" ? "selected" : ""}>&gt;=</option>
+          <option value="<" ${g.op === "<" ? "selected" : ""}>&lt;</option>
+          <option value=">" ${g.op === ">" ? "selected" : ""}>&gt;</option>
+        </select>
+        <input type="text" class="input mono" data-goal-idx="${idx}" data-goal-key="value" value="${escHtml(g.value)}" aria-label="Goal threshold" />
+        <button type="button" class="btn btn-ghost btn-icon" data-remove-goal="${idx}" aria-label="Remove goal" ${d.goals.length <= 1 ? "disabled" : ""}>
+          <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    `).join("");
+
+    $("inpTimeoutSec").value = d.timeoutSec;
+    $("inpTimeoutSec").classList.toggle("is-changed", String(a.timeoutSec) !== String(d.timeoutSec));
+    $("inpMemoryMb").value = d.memoryMb;
+    $("inpMemoryMb").classList.toggle("is-changed", String(a.memoryMb) !== String(d.memoryMb));
+    $("inpMaxSpend").value = d.maxSpend;
+    $("inpMaxAttempts").value = d.maxAttempts;
+  }
+
+  function renderReadonlyOverview() {
+    const c = state.activeCfg;
+    $("overviewScopeFacts").innerHTML = `
+      <span class="fact-k">Editable paths</span><span class="fact-v mono">${escHtml(c.editable_paths.join(", "))}</span>
+      <span class="fact-k">Objective</span><span class="fact-v">${escHtml(c.objective)}</span>
+      <span class="fact-k">Git auto-sync</span><span class="fact-v mono">${escHtml(c.gitMode)} · ${escHtml(c.gitBranch)}</span>
+    `;
+    $("overviewJudgeFacts").innerHTML = `
+      <span class="fact-k">Build</span><span class="fact-v mono">${escHtml(c.build)}</span>
+      <span class="fact-k">Eval command</span><span class="fact-v mono">${escHtml(c.eval_cmd)}</span>
+      <span class="fact-k">Check script</span><span class="fact-v mono">${escHtml(c.check)}</span>
+      <span class="fact-k">Primary score</span><span class="fact-v mono">${escHtml(c.metric)} (${escHtml(c.direction)})</span>
+      <span class="fact-k">Goals</span><span class="fact-v mono">${escHtml(c.goals.map((g) => `${g.metric} ${g.op} ${g.value}`).join(" · "))}</span>
+    `;
+    $("overviewIdentityFacts").innerHTML = `
+      <span class="fact-k">Limits</span><span class="fact-v mono">timeout ${c.timeoutSec}s · mem ${c.memoryMb} MiB · spend unlimited</span>
+      <span class="fact-k">Model / Compute</span><span class="fact-v mono">anthropic/claude-sonnet-4 · gpu-node-01 › cuda:0</span>
+      <span class="fact-k">Mode / Repo</span><span class="fact-v mono">${escHtml(c.mode)} · ${escHtml(c.repo)} (${escHtml(c.branch)})</span>
+      <span class="fact-k">Campaign / Run</span><span class="fact-v mono">${escHtml(c.campaignId)} · ${escHtml(c.runId)}</span>
+    `;
+  }
+
+  function renderYamlTab() {
+    const isRo = Boolean(state.readonlyMode);
+    const currentYaml = state.yamlDirtyDirect ? state.draftYaml : configToYaml(state.draftCfg);
+    $("yamlEditor").hidden = isRo;
+    $("yamlReadonly").hidden = !isRo;
+    $("yamlToolbarActs").hidden = isRo;
+
+    if (isRo) {
+      $("yamlReadonly").textContent = configToYaml(state.activeCfg);
+      $("yamlLiveDiffWrap").innerHTML = "";
+      $("yamlImmutableAlert").hidden = true;
+    } else {
+      if (document.activeElement !== $("yamlEditor")) {
+        $("yamlEditor").value = currentYaml;
+      }
+      $("yamlImmutableAlert").hidden = !state.immutableViolation;
+      if (state.immutableViolation) {
+        $("yamlImmutableMsg").textContent = `Tier 4 immutable field(s) cannot be changed in-place: ${state.immutableViolation.join(", ")}.`;
+      }
+      $("yamlLiveDiffWrap").innerHTML = renderDiffViewHtml(
+        `Live diff vs rev ${state.configRevision}`,
+        configToYaml(state.activeCfg),
+        currentYaml,
+        "yaml-live"
+      );
+    }
+  }
+
+  function renderHistoryTab() {
+    const isRo = Boolean(state.readonlyMode);
+    $("histCountEdit").textContent = String(state.history.length);
+    $("histCountRo").textContent = String(state.history.length);
+
+    $("historyList").innerHTML = state.history.map((item) => {
+      const open = state.expandedHistoryRev === item.rev;
+      return `
+        <div class="rev-item">
+          <button type="button" class="rev-head" data-toggle-rev="${item.rev}" aria-expanded="${String(open)}">
+            <div class="rev-left">
+              <div class="rev-top-line">
+                <span class="rev-num">rev ${item.rev}</span>
+                ${item.rev === state.configRevision ? `<span class="epoch-tag" style="color:var(--good);border-color:var(--good);">active</span>` : ""}
+                <span class="epoch-tag ${item.epoch > 1 ? "tone-needs" : ""}">Epoch ${item.epoch}</span>
+                <span class="rev-summary">${escHtml(item.summary)}</span>
+              </div>
+              <span class="rev-meta">${escHtml(item.actor)} · ${escHtml(item.age)}</span>
+            </div>
+            <svg class="icon icon-xs" style="color:var(--quiet);transform:${open ? "rotate(90deg)" : "none"};" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+          ${open ? `
+            <div class="rev-detail">
+              ${item.prevYaml
+                ? renderDiffViewHtml(`rev ${item.rev - 1} → rev ${item.rev}`, item.prevYaml, item.yaml, `rev-${item.rev}`)
+                : `<div class="diff-view"><div class="diff-head"><span>rev 1 (initial manifest)</span></div><pre class="yaml-readonly-pre" style="max-height:180px;">${escHtml(item.yaml)}</pre></div>`
+              }
+              ${!isRo && item.rev !== state.configRevision ? `
+                <div style="display:flex;justify-content:flex-end;">
+                  <button type="button" class="btn btn-xs" data-load-rev="${item.rev}">Load into editor (forward revision)</button>
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderReviewTab() {
+    const analysis = analyzeDraft();
+    const isTier3 = analysis.highestTier === 3;
+    const nextEpoch = state.judgeEpoch + 1;
+
+    $("reviewTier3Banner").hidden = !isTier3;
+    $("reviewCalibrateWrap").hidden = !isTier3;
+    $("reviewConfirmRow").hidden = !isTier3;
+
+    $("reviewEpochHeading").textContent = `Judge contract change — Epoch ${state.judgeEpoch} → Epoch ${nextEpoch}`;
+    $("reviewConfirmLabel").innerHTML = `I understand this starts <strong>Judge Epoch ${nextEpoch}</strong>, re-baselines on current champion (#6), and keeps Epoch ${state.judgeEpoch} and Epoch ${nextEpoch} charts separate.`;
+
+    $("reviewChangedCount").textContent = String(analysis.changes.length);
+    $("reviewChangedList").innerHTML = analysis.changes.map((c) => `
+      <div class="change-summary-row">
+        <div style="display:flex;align-items:center;gap:7px;">
+          <span class="mono" style="font-weight:600;">${escHtml(c.field)}</span>
+          <span class="tier-tag ${c.tier === 3 ? "t3" : "t2"}">Tier ${c.tier} · ${c.tier === 3 ? "Judge" : c.tier === 2 ? "Safe" : "Runtime"}</span>
+        </div>
+        <span class="mono" style="color:var(--soft);font-size:11.5px;">${escHtml(c.desc)}</span>
+      </div>
+    `).join("");
+
+    $("reviewDiffContainer").innerHTML = renderDiffViewHtml(
+      "thermite.yaml",
+      analysis.baseYaml,
+      analysis.nextYaml,
+      "review-diff"
+    );
+
+    $("chkCalibrateAA").setAttribute("aria-checked", String(state.calibrateAA));
+    $("chkTier3Confirm").setAttribute("aria-checked", String(state.tier3Confirmed));
+    $("chkTier3Tick").hidden = !state.tier3Confirmed;
+  }
+
+  function renderSheetFooter() {
+    const analysis = analyzeDraft();
+    const isRo = Boolean(state.readonlyMode);
+    const isReview = state.sheetTab === "review";
+    const isPausedErr = state.runStatus === "paused" && state.pausedReason === "editable_paths";
+    const isRunning = state.runStatus === "running";
+    const footActs = $("footActions");
+    const footMeta = $("footMetaRow");
+    const footTiming = $("footTimingRow");
+
+    footActs.innerHTML = "";
+
+    // Read-only footer
+    if (isRo) {
+      footMeta.hidden = true;
+      footTiming.hidden = true;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-sm";
+      copyBtn.textContent = "Copy YAML";
+      copyBtn.addEventListener("click", () => copyWithToast(configToYaml(state.activeCfg), "Copied active YAML"));
+      footActs.appendChild(copyBtn);
+
+      if (state.readonlyMode === "closed") {
+        const cloneBtn = document.createElement("button");
+        cloneBtn.type = "button";
+        cloneBtn.className = "btn btn-sm btn-main";
+        cloneBtn.setAttribute("data-testid", "btn-ro-clone");
+        cloneBtn.textContent = "Clone as new run";
+        cloneBtn.addEventListener("click", openCloneModal);
+        footActs.appendChild(cloneBtn);
+      }
+      return;
+    }
+
+    // Editable footer meta
+    footMeta.hidden = isReview;
+    if (!isReview) {
+      if (state.immutableViolation) {
+        $("footSummaryText").innerHTML = `<span class="tone-wrong" style="font-weight:600;">Tier 4 immutable edit blocked</span> · clone to change ${escHtml(state.immutableViolation.join(", "))}`;
+        $("btnPreviewDiff").hidden = true;
+      } else if (state.conflict409) {
+        $("footSummaryText").innerHTML = `<span class="tone-wrong" style="font-weight:600;">Stale revision (expected rev 3, live rev 4)</span> · reload before saving`;
+        $("btnPreviewDiff").hidden = true;
+      } else if (!analysis.isDirty) {
+        $("footSummaryText").textContent = "No unsaved changes";
+        $("btnPreviewDiff").hidden = true;
+      } else {
+        const tierLabel = analysis.highestTier === 3
+          ? `<span class="tone-needs" style="font-weight:600;">Tier 3 · Judge change · Epoch ${state.judgeEpoch} → ${state.judgeEpoch + 1}</span>`
+          : `<span class="tone-working" style="font-weight:600;">Tier ${analysis.highestTier} · Safe</span>`;
+        $("footSummaryText").innerHTML = `${tierLabel} · ${analysis.changes.length} ${analysis.changes.length === 1 ? "change" : "changes"} <span class="mono">(+${analysis.diff.added} -${analysis.diff.removed})</span>`;
+        $("btnPreviewDiff").hidden = false;
+      }
+    }
+
+    // Apply timing segmented control when run is active
+    footTiming.hidden = !isRunning || (!analysis.isDirty && !isReview) || state.conflict409 || Boolean(state.immutableViolation);
+    document.querySelectorAll("[data-timing]").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.timing === state.applyTiming));
+    });
+
+    // Review & Confirm footer buttons
+    if (isReview) {
+      const isTier3 = analysis.highestTier === 3;
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "btn btn-sm";
+      backBtn.textContent = "Back";
+      backBtn.addEventListener("click", () => { state.sheetTab = "structured"; renderSheet(); });
+      footActs.appendChild(backBtn);
+
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "btn btn-sm btn-main";
+      confirmBtn.setAttribute("data-testid", "btn-confirm-apply");
+      confirmBtn.disabled = isTier3 ? !state.tier3Confirmed : false;
+      confirmBtn.textContent = isTier3
+        ? `Apply & re-baseline (Epoch ${state.judgeEpoch + 1})`
+        : (isPausedErr ? "Save & resume" : (state.applyTiming === "apply_now" ? "Cancel turn & apply now" : "Apply on next attempt"));
+      confirmBtn.addEventListener("click", () => commitSave({ resumeAfter: isPausedErr }));
+      footActs.appendChild(confirmBtn);
+      return;
+    }
+
+    // Standard editor footer buttons
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-sm";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", requestCloseSheet);
+    footActs.appendChild(cancelBtn);
+
+    if (state.immutableViolation) {
+      const cloneBtn = document.createElement("button");
+      cloneBtn.type = "button";
+      cloneBtn.className = "btn btn-sm btn-main";
+      cloneBtn.textContent = "Clone as new run";
+      cloneBtn.addEventListener("click", openCloneModal);
+      footActs.appendChild(cloneBtn);
+      return;
+    }
+
+    if (analysis.highestTier === 3 && state.attempts.length > 0 && !state.conflict409) {
+      const reviewBtn = document.createElement("button");
+      reviewBtn.type = "button";
+      reviewBtn.className = "btn btn-sm btn-main";
+      reviewBtn.setAttribute("data-testid", "btn-review-confirm");
+      reviewBtn.textContent = "Review & confirm";
+      reviewBtn.addEventListener("click", () => {
+        state.tier3Confirmed = false;
+        state.sheetTab = "review";
+        renderSheet();
+        $("sheetBody").scrollTop = 0;
+      });
+      footActs.appendChild(reviewBtn);
+      return;
+    }
+
+    if (isPausedErr) {
+      const stayBtn = document.createElement("button");
+      stayBtn.type = "button";
+      stayBtn.className = "btn btn-sm";
+      stayBtn.disabled = !analysis.isDirty || state.conflict409;
+      stayBtn.textContent = "Save (stay paused)";
+      stayBtn.addEventListener("click", () => commitSave({ resumeAfter: false }));
+      footActs.appendChild(stayBtn);
+
+      const resumeBtn = document.createElement("button");
+      resumeBtn.type = "button";
+      resumeBtn.className = "btn btn-sm btn-main";
+      resumeBtn.setAttribute("data-testid", "btn-save-resume");
+      resumeBtn.disabled = !analysis.isDirty || state.conflict409;
+      resumeBtn.textContent = "Save & resume";
+      resumeBtn.addEventListener("click", () => commitSave({ resumeAfter: true }));
+      footActs.appendChild(resumeBtn);
+      return;
+    }
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-sm btn-main";
+    saveBtn.setAttribute("data-testid", "btn-save-tier2");
+    saveBtn.disabled = !analysis.isDirty || state.conflict409;
+    saveBtn.textContent = isRunning
+      ? (state.applyTiming === "apply_now" ? "Cancel turn & apply now" : "Apply on next attempt")
+      : "Save changes";
+    saveBtn.addEventListener("click", () => commitSave({ resumeAfter: false }));
+    footActs.appendChild(saveBtn);
+  }
+
+  function renderSheet() {
+    $("sheetBackdrop").classList.toggle("open", state.sheetOpen);
+    if (!state.sheetOpen) return;
+
+    const isRo = Boolean(state.readonlyMode);
+    const isReview = state.sheetTab === "review";
+
+    $("btnBackToEditor").hidden = !isReview;
+    $("sheetTabsBar").hidden = isReview;
+    $("sheetTitle").textContent = isReview ? "Review configuration changes" : "Run configuration";
+    $("sheetMeta").textContent = `rev ${state.configRevision} · epoch ${state.judgeEpoch}`;
+
+    $("editableTabs").hidden = isRo;
+    $("readonlyTabs").hidden = !isRo;
+    $("histCountEdit").textContent = String(state.history.length);
+    $("histCountRo").textContent = String(state.history.length);
+    const tabGroup = isRo ? $("readonlyTabs") : $("editableTabs");
+    tabGroup.querySelectorAll("[data-sheet-tab]").forEach((t) => {
+      t.setAttribute("aria-selected", String(t.dataset.sheetTab === state.sheetTab));
+    });
+
+    renderSheetPinned();
+
+    $("viewStructured").hidden = state.sheetTab !== "structured";
+    $("viewOverview").hidden = state.sheetTab !== "overview";
+    $("viewYaml").hidden = state.sheetTab !== "yaml";
+    $("viewHistory").hidden = state.sheetTab !== "history";
+    $("viewReview").hidden = state.sheetTab !== "review";
+
+    if (state.sheetTab === "structured") renderStructuredForm();
+    if (state.sheetTab === "overview") renderReadonlyOverview();
+    if (state.sheetTab === "yaml") renderYamlTab();
+    if (state.sheetTab === "history") renderHistoryTab();
+    if (state.sheetTab === "review") renderReviewTab();
+
+    renderSheetFooter();
+  }
+
+  function renderAll() {
+    renderWorkbench();
+    renderSheet();
+  }
+
+  /* ========================================================================
+     Actions & Mutations
+     ======================================================================== */
+  function openSheet(tab, scrollTargetId) {
+    state.sheetOpen = true;
+    if (state.readonlyMode) {
+      state.sheetTab = tab === "history" || tab === "yaml" ? tab : "overview";
+    } else {
+      state.sheetTab = tab || "structured";
+    }
+    renderAll();
+    requestAnimationFrame(() => {
+      if (scrollTargetId && $(scrollTargetId)) {
+        $(scrollTargetId).scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        $("sheetBody").scrollTop = 0;
+      }
+    });
+  }
+
+  function requestCloseSheet() {
+    const analysis = analyzeDraft();
+    if (!state.readonlyMode && analysis.isDirty) {
+      openModal({
+        title: "Discard unsaved configuration changes?",
+        desc: `You have ${analysis.changes.length} unsaved change(s) on rev ${state.configRevision}. Closing will discard this draft.`,
+        buttons: [
+          { label: "Keep editing" },
+          {
+            label: "Discard changes",
+            cls: "btn-danger",
+            onClick: () => {
+              state.draftCfg = deepClone(state.activeCfg);
+              state.draftYaml = configToYaml(state.activeCfg);
+              state.yamlDirtyDirect = false;
+              state.immutableViolation = null;
+              state.sheetOpen = false;
+              renderAll();
+            }
+          }
+        ]
+      });
+      return;
+    }
+    state.sheetOpen = false;
+    renderAll();
+  }
+
+  function commitSave({ resumeAfter }) {
+    const analysis = analyzeDraft();
+    if (!analysis.isDirty) return;
+
+    const prevYaml = configToYaml(state.activeCfg);
+    const prevCfg = deepClone(state.activeCfg);
+    const nextRev = state.configRevision + 1;
+    const isTier3 = analysis.highestTier === 3 && state.attempts.length > 0;
+    const nextEpoch = isTier3 ? state.judgeEpoch + 1 : state.judgeEpoch;
+    const changedFieldList = analysis.changes.map((c) => c.field).join(", ");
+
+    state.activeCfg = deepClone(state.draftCfg);
+    const nextYaml = configToYaml(state.activeCfg);
+    state.draftYaml = nextYaml;
+    state.yamlDirtyDirect = false;
+    state.configRevision = nextRev;
+    state.judgeEpoch = nextEpoch;
+
+    state.history.unshift({
+      rev: nextRev,
+      epoch: nextEpoch,
+      actor: "owner",
+      age: "just now",
+      summary: isTier3 ? `Updated judge contract (${changedFieldList})` : `Updated ${changedFieldList}`,
+      tier: analysis.highestTier,
+      cfg: deepClone(state.activeCfg),
+      yaml: nextYaml,
+      prevYaml
+    });
+    state.expandedHistoryRev = nextRev;
+
+    if (resumeAfter) {
+      state.runStatus = "running";
+      state.pausedReason = null;
+      state.pendingRevision = null;
+      $("liveTraceLog").textContent += `\n[06:26:02] control/config rev ${nextRev} applied (${changedFieldList}) -> resolved trial_err & resumed lane-1`;
+      showToast(`Saved rev ${nextRev} & resumed run (trial_err resolved)`);
+    } else if (isTier3) {
+      state.epoch2Active = true;
+      state.epoch2DividerRev = nextRev;
+      state.activeChartEpoch = nextEpoch;
+      state.pendingRevision = null;
+      if (!state.attempts.some((a) => a.epoch === nextEpoch)) {
+        state.attempts.push({
+          seq: state.attempts.length + 1,
+          epoch: nextEpoch,
+          title: "Warmup-calibrated GEMM epilogue vectorization",
+          value: 1.29,
+          delta: "-6.5%",
+          verdict: "promoted"
+        });
+      }
+      showToast(`Applied rev ${nextRev} · Started Judge Epoch ${nextEpoch} & re-baselined #6`);
+    } else if (state.runStatus === "running" && state.applyTiming === "next_attempt") {
+      state.pendingRevision = { rev: nextRev, summary: changedFieldList, prevCfg };
+      showToast(`Queued Config rev ${nextRev} for next attempt`);
+    } else if (state.runStatus === "running" && state.applyTiming === "apply_now") {
+      state.pendingRevision = null;
+      showToast(`Cancelled active turn & applied Config rev ${nextRev} immediately`);
+    } else {
+      showToast(`Saved Config rev ${nextRev} (run remains paused)`);
+    }
+
+    state.sheetOpen = false;
+    state.sheetTab = "structured";
+    state.tier3Confirmed = false;
+    renderAll();
+  }
+
+  function handleConflictMerge() {
+    // Simulate reloading rev 4 from server (operator-2 set timeoutSec: 105) while preserving user's editable_paths draft
+    const userPaths = deepClone(state.draftCfg.editable_paths);
+    const prevYaml = configToYaml(state.activeCfg);
+    state.configRevision = 4;
+    state.activeCfg.timeoutSec = 105;
+    const rev4Yaml = configToYaml(state.activeCfg);
+    state.history.unshift({
+      rev: 4, epoch: 1, actor: "operator-2", age: "18s ago",
+      summary: "Adjusted limits.timeout_s from 90s to 105s",
+      tier: 2, cfg: deepClone(state.activeCfg), yaml: rev4Yaml, prevYaml
+    });
+    state.draftCfg = deepClone(state.activeCfg);
+    state.draftCfg.editable_paths = userPaths;
+    state.draftYaml = configToYaml(state.draftCfg);
+    state.conflict409 = false;
+    renderAll();
+    showToast("Reloaded rev 4 & merged your editable_paths draft");
+  }
+
+  function openCloneModal() {
+    openModal({
+      title: "Clone as new run",
+      desc: "Creates a fresh draft in Campaigns › New Run pre-hydrated with this run's effective YAML, models, and compute allocation. You can change repository, mode, or campaign identity without touching run_demo_01.",
+      extraHtml: `
+        <div class="facts-box" style="font-size:12px;">
+          <div class="facts-grid">
+            <span class="fact-k">Source</span><span class="fact-v mono">run_demo_01 (rev ${state.configRevision} · Epoch ${state.judgeEpoch})</span>
+            <span class="fact-k">New draft name</span><span class="fact-v mono">${escHtml(state.activeCfg.name)}-copy</span>
+            <span class="fact-k">Destination</span><span class="fact-v mono">#/campaigns/new</span>
+          </div>
+        </div>
+      `,
+      buttons: [
+        { label: "Cancel" },
+        {
+          label: "Open pre-filled draft",
+          cls: "btn-main",
+          onClick: () => showToast(`Pre-hydrated #/campaigns/new from run_demo_01 rev ${state.configRevision}`)
+        }
+      ]
+    });
+  }
+
+  /* ========================================================================
+     Event Wiring
+     ======================================================================== */
+  // Theme switcher (Light / Dark)
+  function setTheme(theme) {
+    state.theme = theme;
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    document.documentElement.classList.toggle("light", theme === "light");
+    $("btnThemeLight").setAttribute("aria-pressed", String(theme === "light"));
+    $("btnThemeDark").setAttribute("aria-pressed", String(theme === "dark"));
+  }
+  $("btnThemeLight").addEventListener("click", () => setTheme("light"));
+  $("btnThemeDark").addEventListener("click", () => setTheme("dark"));
+  $("btnSidebarTheme").addEventListener("click", () => setTheme(state.theme === "light" ? "dark" : "light"));
+
+  // Scenario buttons
+  document.querySelectorAll("[data-scenario]").forEach((btn) => {
+    btn.addEventListener("click", () => loadScenario(btn.dataset.scenario));
+  });
+
+  // Desktop simulated viewport toggle
+  document.querySelectorAll("[data-vp]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.viewport = btn.dataset.vp;
+      $("stageWrap").classList.toggle("sim-mobile", state.viewport === "mobile");
+      document.querySelectorAll("[data-vp]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+    });
+  });
+
+  // Hide / restore preview chrome
+  $("btnHidePreview").addEventListener("click", () => {
+    $("previewBar").classList.add("hidden");
+    $("btnShowPreview").classList.add("visible");
+  });
+  $("btnShowPreview").addEventListener("click", () => {
+    $("previewBar").classList.remove("hidden");
+    $("btnShowPreview").classList.remove("visible");
+  });
+
+  // Mobile nav drawer
+  $("btnOpenNav").addEventListener("click", () => $("appShell").classList.add("drawer-open"));
+  $("btnCloseNav").addEventListener("click", () => $("appShell").classList.remove("drawer-open"));
+  $("sidebarScrim").addEventListener("click", () => $("appShell").classList.remove("drawer-open"));
+
+  // Sidebar demo links
+  document.querySelectorAll("[data-nav-toast]").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("appShell").classList.remove("drawer-open");
+      showToast(`Navigated: ${b.dataset.navToast}`);
+    });
+  });
+
+  // RunView header & tabs
+  $("btnOpenConfig").addEventListener("click", () => openSheet(state.readonlyMode ? "overview" : "structured"));
+  $("btnResultsInspectConfig").addEventListener("click", () => openSheet(state.readonlyMode ? "overview" : "structured"));
+  $("btnFixEditablePaths").addEventListener("click", () => openSheet("structured", "secPaths"));
+  $("btnResumeAnyway").addEventListener("click", () => {
+    state.runStatus = "running";
+    state.pausedReason = null;
+    renderAll();
+    showToast("Resumed run without modifying editable_paths");
+  });
+  $("btnPauseResume").addEventListener("click", () => {
+    state.runStatus = state.runStatus === "running" ? "paused" : "running";
+    if (state.runStatus === "running") state.pausedReason = null;
+    renderAll();
+    showToast(state.runStatus === "running" ? "Run resumed" : "Run paused");
+  });
+  $("btnLiveToggle").addEventListener("click", () => {
+    state.liveBroadcast = !state.liveBroadcast;
+    renderWorkbench();
+    showToast(state.liveBroadcast ? "Live broadcast enabled" : "Live broadcast disabled");
+  });
+  $("btnModel").addEventListener("click", () => showToast("Model picker: anthropic / claude-sonnet-4 · high"));
+  $("btnSheetModelPicker").addEventListener("click", () => showToast("Opened inline Model picker (reusing MP.ModelPicker)"));
+  $("btnExplorer").addEventListener("click", () => showToast("Opening Observability Explorer filtered to run_demo_01"));
+  $("btnSteer").addEventListener("click", () => showToast("Focused Steer & rules inspector"));
+
+  // Pending revision banner buttons
+  $("btnInspectPending").addEventListener("click", () => openSheet("history"));
+  $("btnUndoPending").addEventListener("click", () => {
+    if (!state.pendingRevision) return;
+    state.activeCfg = deepClone(state.pendingRevision.prevCfg);
+    state.draftCfg = deepClone(state.activeCfg);
+    state.draftYaml = configToYaml(state.activeCfg);
+    state.pendingRevision = null;
+    renderAll();
+    showToast("Cancelled queued next-attempt config revision");
+  });
+
+  // Popovers (M.Menu ⋯ & git-sync)
+  function closePopovers() {
+    $("moreMenu").classList.remove("open");
+    $("btnMoreMenu").setAttribute("aria-expanded", "false");
+    $("gitSyncPopover").classList.remove("open");
+    $("btnGitSync").setAttribute("aria-expanded", "false");
+  }
+  $("btnMoreMenu").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const next = !$("moreMenu").classList.contains("open");
+    closePopovers();
+    $("moreMenu").classList.toggle("open", next);
+    $("btnMoreMenu").setAttribute("aria-expanded", String(next));
+  });
+  $("btnGitSync").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const next = !$("gitSyncPopover").classList.contains("open");
+    closePopovers();
+    $("gitSyncPopover").classList.toggle("open", next);
+    $("btnGitSync").setAttribute("aria-expanded", String(next));
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#moreMenu") && !e.target.closest("#btnMoreMenu") && !e.target.closest("#gitSyncPopover") && !e.target.closest("#btnGitSync")) {
+      closePopovers();
+    }
+  });
+
+  $("menuRevisionHistory").addEventListener("click", () => { closePopovers(); openSheet("history"); });
+  $("menuCloneRun").addEventListener("click", () => { closePopovers(); openCloneModal(); });
+  $("menuMobileGitSync").addEventListener("click", () => {
+    closePopovers();
+    $("foldGitSync").open = true;
+    openSheet("structured", "foldGitSync");
+  });
+  $("menuMobileExplorer").addEventListener("click", () => { closePopovers(); showToast("Opening Explorer for run_demo_01"); });
+  $("menuCloseRun").addEventListener("click", () => {
+    closePopovers();
+    openModal({
+      title: "Close this run?",
+      desc: "Closing run_demo_01 stops all workers permanently. Attempts, champions, and config history remain inspectable in read-only mode.",
+      buttons: [
+        { label: "Cancel" },
+        {
+          label: "Close run",
+          cls: "btn-danger",
+          onClick: () => {
+            state.runStatus = "closed";
+            state.pausedReason = null;
+            state.readonlyMode = "closed";
+            renderAll();
+            showToast("Run closed — configuration is now read-only");
+          }
+        }
+      ]
+    });
+  });
+
+  $("btnCopyPullCmd").addEventListener("click", () => {
+    closePopovers();
+    copyWithToast("thermite pull run_demo_01", "Copied: thermite pull run_demo_01");
+  });
+  $("btnEditSyncMode").addEventListener("click", () => {
+    closePopovers();
+    $("foldGitSync").open = true;
+    openSheet("structured", "foldGitSync");
+  });
+
+  // RunView tabs
+  document.querySelectorAll("[data-run-tab]").forEach((t) => {
+    t.addEventListener("click", () => {
+      state.runTab = t.dataset.runTab;
+      renderWorkbench();
+    });
+  });
+
+  // StepChart Epoch switcher
+  document.querySelectorAll("[data-chart-epoch]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.activeChartEpoch = Number(b.dataset.chartEpoch);
+      renderStepChart();
+    });
+  });
+
+  // Sheet close & tabs
+  $("btnCloseSheet").addEventListener("click", requestCloseSheet);
+  $("sheetBackdrop").addEventListener("click", (e) => {
+    if (e.target === $("sheetBackdrop")) requestCloseSheet();
+  });
+  $("btnBackToEditor").addEventListener("click", () => {
+    state.sheetTab = "structured";
+    renderSheet();
+  });
+  $("btnCopyYaml").addEventListener("click", () => {
+    const text = state.readonlyMode ? configToYaml(state.activeCfg) : (state.yamlDirtyDirect ? state.draftYaml : configToYaml(state.draftCfg));
+    copyWithToast(text, "Copied thermite.yaml to clipboard");
+  });
+
+  document.querySelectorAll("[data-sheet-tab]").forEach((t) => {
+    t.addEventListener("click", () => {
+      const target = t.dataset.sheetTab;
+      if (state.sheetTab === "yaml" && target === "structured" && state.immutableViolation) {
+        showToast("Revert immutable fields before switching back to Structured view");
+        return;
+      }
+      if (target === "yaml" && !state.yamlDirtyDirect) {
+        state.draftYaml = configToYaml(state.draftCfg);
+      }
+      state.sheetTab = target;
+      renderSheet();
+    });
+  });
+
+  // Structured field bindings
+  function syncDraftAndFooter() {
+    state.yamlDirtyDirect = false;
+    state.draftYaml = configToYaml(state.draftCfg);
+    renderSheet();
+  }
+
+  $("inpEditablePaths").addEventListener("input", (e) => {
+    state.draftCfg.editable_paths = parsePaths(e.target.value);
+    state.yamlDirtyDirect = false;
+    state.draftYaml = configToYaml(state.draftCfg);
+    renderStructuredForm();
+    renderSheetFooter();
+  });
+
+  // 1-click Remediation Chips
+  document.querySelectorAll("[data-quick-path]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = btn.dataset.quickPath;
+      if (p === "**") {
+        state.draftCfg.editable_paths = ["**"];
+      } else if (!state.draftCfg.editable_paths.includes(p)) {
+        state.draftCfg.editable_paths.push(p);
+      }
+      syncDraftAndFooter();
+      showToast(`Added ${p} to editable_paths`);
+    });
+  });
+
+  // Delegated events inside Sheet Body (remove path chip, goal edits, copy IDs, history accordion, load into editor, copy diff)
+  $("sheetBody").addEventListener("click", (e) => {
+    const rmPath = e.target.closest("[data-remove-path]");
+    if (rmPath) {
+      state.draftCfg.editable_paths.splice(Number(rmPath.dataset.removePath), 1);
+      syncDraftAndFooter();
+      return;
+    }
+
+    const rmGoal = e.target.closest("[data-remove-goal]");
+    if (rmGoal && state.draftCfg.goals.length > 1) {
+      state.draftCfg.goals.splice(Number(rmGoal.dataset.removeGoal), 1);
+      syncDraftAndFooter();
+      return;
+    }
+
+    const copyBtn = e.target.closest("[data-copy-val]");
+    if (copyBtn) {
+      copyWithToast(copyBtn.dataset.copyVal, `Copied ${copyBtn.dataset.copyVal}`);
+      return;
+    }
+
+    const copyDiffBtn = e.target.closest("[data-copy-diff]");
+    if (copyDiffBtn) {
+      copyWithToast(copyDiffBtn.dataset.patch || "", "Copied unified diff patch");
+      return;
+    }
+
+    const toggleRev = e.target.closest("[data-toggle-rev]");
+    if (toggleRev) {
+      const rev = Number(toggleRev.dataset.toggleRev);
+      state.expandedHistoryRev = state.expandedHistoryRev === rev ? null : rev;
+      renderHistoryTab();
+      return;
+    }
+
+    const loadRev = e.target.closest("[data-load-rev]");
+    if (loadRev) {
+      const rev = Number(loadRev.dataset.loadRev);
+      const found = state.history.find((h) => h.rev === rev);
+      if (found) {
+        state.draftCfg = deepClone(found.cfg);
+        state.draftYaml = found.yaml;
+        state.yamlDirtyDirect = false;
+        state.immutableViolation = null;
+        state.sheetTab = "structured";
+        renderSheet();
+        showToast(`Loaded rev ${rev} into editor as forward-only draft`);
+      }
+    }
+  });
+
+  $("goalListEditor").addEventListener("input", (e) => {
+    const idx = e.target.dataset.goalIdx;
+    const key = e.target.dataset.goalKey;
+    if (idx === undefined || !key) return;
+    state.draftCfg.goals[Number(idx)][key] = e.target.value;
+    state.yamlDirtyDirect = false;
+    state.draftYaml = configToYaml(state.draftCfg);
+    renderSheetFooter();
+    // Update Tier 3 header highlight live
+    const t3Dirty = analyzeDraft().changes.some((c) => c.tier === 3);
+    $("tier3SecBadge").classList.toggle("is-dirty-t3", t3Dirty);
+  });
+  $("goalListEditor").addEventListener("change", (e) => {
+    const idx = e.target.dataset.goalIdx;
+    const key = e.target.dataset.goalKey;
+    if (idx === undefined || !key) return;
+    state.draftCfg.goals[Number(idx)][key] = e.target.value;
+    syncDraftAndFooter();
+  });
+
+  $("btnAddGoal").addEventListener("click", () => {
+    state.draftCfg.goals.push({ id: `g${Date.now()}`, metric: "p95_ms", op: "<=", value: "1.40" });
+    syncDraftAndFooter();
+  });
+
+  $("inpObjective").addEventListener("input", (e) => { state.draftCfg.objective = e.target.value; state.yamlDirtyDirect = false; renderSheetFooter(); });
+  document.querySelectorAll("[data-git-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.draftCfg.gitMode = btn.dataset.gitMode;
+      syncDraftAndFooter();
+    });
+  });
+  $("inpGitBranch").addEventListener("input", (e) => { state.draftCfg.gitBranch = e.target.value; state.yamlDirtyDirect = false; renderSheetFooter(); });
+
+  function bindTextInput(id, field, isNumeric) {
+    $(id).addEventListener("input", (e) => {
+      const val = e.target.value;
+      state.draftCfg[field] = isNumeric ? (val === "" ? "" : Number(val)) : val;
+      state.yamlDirtyDirect = false;
+      state.draftYaml = configToYaml(state.draftCfg);
+      const t3Dirty = analyzeDraft().changes.some((c) => c.tier === 3);
+      $("tier3SecBadge").classList.toggle("is-dirty-t3", t3Dirty);
+      $(id).classList.toggle("is-changed", String(state.activeCfg[field]) !== String(state.draftCfg[field]));
+      renderSheetFooter();
+    });
+  }
+  bindTextInput("inpBuildCmd", "build", false);
+  bindTextInput("inpEvalCmd", "eval_cmd", false);
+  bindTextInput("inpCheckCmd", "check", false);
+  bindTextInput("inpMetric", "metric", false);
+  bindTextInput("inpTimeoutSec", "timeoutSec", true);
+  bindTextInput("inpMemoryMb", "memoryMb", true);
+  bindTextInput("inpMaxSpend", "maxSpend", true);
+  bindTextInput("inpMaxAttempts", "maxAttempts", true);
+  $("selDirection").addEventListener("change", (e) => { state.draftCfg.direction = e.target.value; syncDraftAndFooter(); });
+
+  // Raw YAML bindings
+  $("yamlEditor").addEventListener("input", (e) => {
+    state.draftYaml = e.target.value;
+    state.yamlDirtyDirect = true;
+    parseYamlBackIntoDraft(state.draftYaml);
+    renderYamlTab();
+    renderSheetFooter();
+  });
+  $("btnValidateYaml").addEventListener("click", () => {
+    parseYamlBackIntoDraft($("yamlEditor").value);
+    renderYamlTab();
+    renderSheetFooter();
+    if (state.immutableViolation) {
+      showToast(`Validation blocked: immutable field(s) modified (${state.immutableViolation.join(", ")})`);
+    } else {
+      showToast("YAML valid — matches @thermite/core CampaignManifest schema");
+    }
+  });
+  $("btnTestImmutableYaml").addEventListener("click", () => {
+    const mutated = $("yamlEditor").value.replace(/^repo:\s*.+$/m, "repo: acme/other-benchmark");
+    $("yamlEditor").value = mutated;
+    state.draftYaml = mutated;
+    state.yamlDirtyDirect = true;
+    parseYamlBackIntoDraft(mutated);
+    renderYamlTab();
+    renderSheetFooter();
+  });
+  $("btnRevertImmutable").addEventListener("click", () => {
+    const fixed = $("yamlEditor").value
+      .replace(/^mode:\s*.+$/m, `mode: ${state.activeCfg.mode}`)
+      .replace(/^repo:\s*.+$/m, `repo: ${state.activeCfg.repo}`);
+    $("yamlEditor").value = fixed;
+    state.draftYaml = fixed;
+    parseYamlBackIntoDraft(fixed);
+    renderYamlTab();
+    renderSheetFooter();
+    showToast("Reverted Tier 4 immutable fields");
+  });
+  $("btnCloneFromYaml").addEventListener("click", openCloneModal);
+  $("btnImmutableClone").addEventListener("click", openCloneModal);
+
+  // Review & Confirm controls
+  $("btnPreviewDiff").addEventListener("click", () => {
+    state.sheetTab = "review";
+    renderSheet();
+    $("sheetBody").scrollTop = 0;
+  });
+  $("chkCalibrateAA").addEventListener("click", () => {
+    state.calibrateAA = !state.calibrateAA;
+    $("chkCalibrateAA").setAttribute("aria-checked", String(state.calibrateAA));
+  });
+  function toggleTier3Confirm() {
+    state.tier3Confirmed = !state.tier3Confirmed;
+    $("chkTier3Confirm").setAttribute("aria-checked", String(state.tier3Confirmed));
+    $("chkTier3Tick").hidden = !state.tier3Confirmed;
+    renderSheetFooter();
+  }
+  $("chkTier3Confirm").addEventListener("click", (e) => { e.stopPropagation(); toggleTier3Confirm(); });
+  $("reviewConfirmRow").addEventListener("click", toggleTier3Confirm);
+
+  // Apply timing segmented buttons
+  document.querySelectorAll("[data-timing]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.applyTiming = btn.dataset.timing;
+      renderSheetFooter();
+    });
+  });
+
+  // Escape key closes modal, popovers, or sheet (with dirty-state M.Confirm guard)
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if ($("modalBackdrop").classList.contains("open")) {
+      closeModal();
+      return;
+    }
+    if ($("moreMenu").classList.contains("open") || $("gitSyncPopover").classList.contains("open")) {
+      closePopovers();
+      return;
+    }
+    if (state.sheetOpen) {
+      requestCloseSheet();
+    }
+  });
+  $("modalBackdrop").addEventListener("click", (e) => {
+    if (e.target === $("modalBackdrop")) closeModal();
+  });
+
+  // Initialize Scenario 1
+  loadScenario("paused-paths");
+})();
+</script>
+</body>
+</html>

@@ -1,20 +1,59 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
-import type * as NC from "@nats-io/nats-core";
-import {
-  type ActiveRunnerTransport,
-  loadRunnerPluginModule,
-  type RunnerTransportFactory,
-} from "@thermite/runner";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket } from "ws";
 import * as K from "./crypto.ts";
 import * as W from "./webrtc-session.ts";
 
 type S = string;
 type R<T> = Readonly<T>;
+export type DataChannelWsSocketFactory = (
+  u: S,
+  opts: unknown,
+) => Promise<{ socket: globalThis.WebSocket }>;
+type AT1 = {
+  transportLabel: S;
+  wsFactory?: DataChannelWsSocketFactory;
+  natsUrlOverride?: S;
+};
+type AT2 = { loopbackControlUrl?: S; forceControlGitProxy?: boolean; close(): Promise<void> };
+export type ActiveRunnerTransport = R<AT1 & AT2>;
+type TF1 = R<{
+  controlUrl: S;
+  machineId?: S;
+  config?: Record<S, unknown>;
+  signal?: AbortSignal;
+}>;
+export type RunnerTransportFactory = (opts: TF1) => Promise<ActiveRunnerTransport>;
+
+const PLUGIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+async function loadSiblingPluginModule(
+  slug: S,
+  env: R<Record<S, S | undefined>> = process.env,
+): Promise<Record<S, unknown> | undefined> {
+  if (!PLUGIN_SLUG_RE.test(slug)) throw new Error(`Invalid runner plugin "${slug}".`);
+  const files = ["src/runner-adapter.ts", "dist/runner-adapter.js"];
+  const explicitDir = env.THERMITE_PLUGINS_DIR?.trim();
+  if (explicitDir) {
+    const p = files.map((x) => join(explicitDir, slug, x)).find(existsSync);
+    return p ? ((await import(pathToFileURL(p).href)) as Record<S, unknown>) : undefined;
+  }
+  const pluginsRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  const p = files.map((x) => join(pluginsRoot, slug, x)).find(existsSync);
+  try {
+    return (await import(p ? pathToFileURL(p).href : `@thermite/plugin-${slug}/runner`)) as Record<
+      S,
+      unknown
+    >;
+  } catch (err) {
+    if (p) throw err;
+    return undefined;
+  }
+}
 const MAX_PENDING_HTTP = 32;
 const MAX_RESP_BYTES = 128 * 1024 * 1024;
 const DIRECT_SCH = new Set(["http:", "https:", "ws:", "wss:"]);
@@ -397,7 +436,7 @@ export async function connectWebRtcOverSignal(
 export function createDataChannelWsFactory(
   initialSession: W.WebRtcPeerSession,
   reconnect?: () => Promise<W.WebRtcPeerSession>,
-): NC.WsSocketFactory {
+): DataChannelWsSocketFactory {
   type SockBinding = {
     session: W.WebRtcPeerSession;
     inbound: ArrayBuffer[];
@@ -756,7 +795,7 @@ export async function autoNegotiateAndJoin(opts: PairRunnerInput): Promise<R<{ d
             await opts.tailscaleBringUp(authKeyFile);
             return;
           }
-          const loadMod = opts.loadPluginModule ?? loadRunnerPluginModule;
+          const loadMod = opts.loadPluginModule ?? loadSiblingPluginModule;
           const mod = await loadMod("net-wireguard", opts.ctx.io.env);
           const bringUp = mod?.bringUpTailscaleWithAuthKeyFile;
           if (typeof bringUp !== "function") {

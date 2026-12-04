@@ -2,6 +2,7 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { createUser } from "@nats-io/nkeys";
+import { createThermiteClient } from "@thermite/core/client";
 import type { DeviceInfo } from "@thermite/core/machine";
 import type { DevicePlugin, WallPlugin, WallSelfTestTargets } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
@@ -147,11 +148,18 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
 
   // Step 3: Cryptographic enrollment (consumes token only after preflight + key write).
   const [wallPlugin, wallVersion, name] = [wall.id, wall.version, opts.name ?? hostname()];
-  const body = { token: opts.token, publicKey, name, wallPlugin, wallVersion, devices };
-  const en = await readJson<{ machineId?: string } & NetCfg>(
-    await post("/v1/machines/enroll", body),
-    "Enroll",
-  );
+  const client = createThermiteClient({ baseUrl: controlUrl, fetch: fetchFn });
+  const en = await client.call("machines.enroll", {
+    token: opts.token,
+    publicKey,
+    name,
+    wallPlugin,
+    wallVersion,
+    devices: devices.map(({ capabilities, ...d }) => ({
+      ...d,
+      ...(capabilities ? { capabilities: [...capabilities] } : {}),
+    })),
+  });
   const { machineId } = en;
   if (!machineId) throw new Error("Machine enroll returned no machineId");
 

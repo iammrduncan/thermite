@@ -5,9 +5,22 @@ import * as Fx from "libfx";
 import { createAnthropicMessagesFetch } from "./anthropic-shim.ts";
 import * as G from "./guards.ts";
 import { createSseUsageFetch, type ScannedSseUsage } from "./sse-usage.ts";
+import * as T from "./transport-errors.ts";
 
-type LiveFn = (subject: string, event: P.HarnessEvent) => void | Promise<void>;
-type O1 = { fetch?: Fx.FxFetch; maxRetries?: number; retryBaseDelayMs?: number };
+type LiveFn = (subject: string, event: P.AttributedHarnessEvent) => void | Promise<void>;
+type O1 = {
+  fetch?: Fx.FxFetch;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  streamMaxRetries?: number;
+  streamRetryBaseDelayMs?: number;
+  streamRetryMaxDelayMs?: number;
+  streamRetryBackoffFactor?: number;
+  retryJitterRatio?: number;
+  retryRandom?: () => number;
+  onRetry?: (info: T.TransportRetryInfo) => void;
+};
 type O2 = { onLiveEvent?: LiveFn; runId?: string; scratchDir?: string };
 export type LibfxHarnessOptions = Readonly<O1 & O2 & { checkpointAfterBytes?: number }>;
 type Emit = (ev: P.HarnessEvent) => void;
@@ -15,7 +28,17 @@ type Stop = Extract<P.HarnessEvent, { type: "turn_end" }>["stopReason"];
 type Purpose = P.ModelCallTelemetry["purpose"];
 type Creds = Fx.FxProviderCredentials;
 type S1 = { turn: Fx.FxEngineTurn | null; guard: G.TurnGuardState | null; emit: Emit | null };
-type SessionState = S1 & { scanned: ScannedSseUsage | null; counted: boolean };
+type S2 = {
+  scanned: ScannedSseUsage | null;
+  counted: boolean;
+  lastTransportError: unknown;
+  modelCallEntered: boolean;
+  onModelStepSuccess: (() => void) | null;
+};
+type SessionState = S1 & S2;
+const CONTINUE_AFTER_STREAM_ERROR_PROMPT =
+  "The previous response stream was interrupted by a transient transport error. " +
+  "Continue from where you left off using the tool results already in context without repeating completed tool calls.";
 const C1 = { tools: "host_fn", steering: "live", durableResume: true } as const;
 const C2 = { interactiveTerminal: false, compactionControl: "native_only" } as const;
 const CAPS: P.HarnessCapabilities = { ...C1, ...C2, supportsResearch: true };
@@ -122,6 +145,10 @@ function createHookHandler(
         type: "model_usage",
         usage: { ...u1, ...u2, ...u3, reasoning, costUsd, ...prov },
       });
+      if (!ev.data.error && !ev.data.cancelled) {
+        st.modelCallEntered = false;
+        if (purpose === "agent") st.onModelStepSuccess?.();
+      }
       if (purpose === "compaction" && !ev.data.error && !ev.data.cancelled) {
         const s0 = ev.data.output ? { summary: ev.data.output } : {};
         const b0 = tokensIn > 0 ? { tokensBefore: tokensIn } : {};
@@ -137,7 +164,16 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     throw new Error(`Unsupported authKind "${spec.provider.authKind}"`);
   const pub = opts.onLiveEvent;
   const subj = pub ? runLiveSubject(opts.runId ?? spec.sessionId, "harness") : null;
-  const st: SessionState = { turn: null, guard: null, emit: null, scanned: null, counted: false };
+  const st: SessionState = {
+    turn: null,
+    guard: null,
+    emit: null,
+    scanned: null,
+    counted: false,
+    lastTransportError: null,
+    modelCallEntered: false,
+    onModelStepSuccess: null,
+  };
   const queued: { id: string; text: string }[] = [];
   const countTokens = (n: number) => {
     if (st.counted || n <= 0) return;
@@ -150,19 +186,42 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     if (st.scanned) countTokens((st.scanned.tokensIn ?? 0) + (st.scanned.tokensOut ?? 0));
     const g = st.guard;
     g?.beforeModelCall();
-    [st.scanned, st.counted] = [null, false];
+    st.modelCallEntered = true;
+    [st.scanned, st.counted, st.lastTransportError] = [null, false, null];
     if (g) g.refused = null;
     let tr = route;
     const ms = g?.limits.stallMs;
     const onStall = (m: number) => g?.trigger("error", `Stream stalled after ${m}ms`);
     if (ms && ms > 0) tr = G.createStallGuardFetch(tr, ms, onStall);
-    const r1 = { maxRetries: opts.maxRetries, baseDelayMs: opts.retryBaseDelayMs };
     const onProviderWait = (w: G.ProviderWaitInfo) => st.emit?.({ type: "provider_wait", ...w });
     const onRefused = (s: number, detail?: string) => g?.markRefused(s, detail);
     const onExhausted = (s: number, n: number) =>
       g?.trigger("error", `Provider HTTP ${s} after ${n} attempts`);
-    tr = G.createRetryFetch(tr, { ...r1, onProviderWait, onRefused, onExhausted });
-    return createSseUsageFetch(tr, (u) => Object.assign(st, { scanned: u }))(input, init);
+    const onTransportError = (err: unknown) => {
+      st.lastTransportError = err;
+    };
+    const onFatalTransportError = (_err: unknown, detail: string) => g?.trigger("error", detail);
+    const onTransportExhausted = (_err: unknown, n: number, detail: string) =>
+      g?.trigger("error", `Transport error after ${n} attempts: ${detail}`);
+    tr = G.createRetryFetch(tr, {
+      maxRetries: opts.maxRetries,
+      baseDelayMs: opts.retryBaseDelayMs,
+      maxDelayMs: opts.retryMaxDelayMs,
+      jitterRatio: opts.retryJitterRatio,
+      random: opts.retryRandom,
+      onProviderWait,
+      onRefused,
+      onExhausted,
+      onRetry: opts.onRetry,
+      onTransportError,
+      onFatalTransportError,
+      onTransportExhausted,
+    });
+    tr = createSseUsageFetch(tr, (u) => Object.assign(st, { scanned: u }));
+    tr = G.createStreamErrorObserverFetch(tr, onTransportError);
+    const res = await tr(input, init);
+    st.lastTransportError = null;
+    return res;
   };
   const tools: Fx.FxHostTool[] = spec.tools.map((t) => {
     const base = { name: t.name, description: t.description, inputSchema: t.inputSchema };
@@ -219,7 +278,26 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
       : spec.provider.authKind === "grok_plan"
         ? { ...shared, provider: "grok", ...sub }
         : { ...shared, provider: customProv, ...keyCreds };
+  const streamMaxRetries = Math.max(
+    0,
+    opts.streamMaxRetries ?? opts.maxRetries ?? T.DEFAULT_STREAM_MAX_RETRIES,
+  );
+  const streamBackoffCfg: T.BackoffOptions = {
+    baseDelayMs:
+      opts.streamRetryBaseDelayMs ?? opts.retryBaseDelayMs ?? T.DEFAULT_STREAM_RETRY_BASE_DELAY_MS,
+    maxDelayMs:
+      opts.streamRetryMaxDelayMs ?? opts.retryMaxDelayMs ?? T.DEFAULT_STREAM_RETRY_MAX_DELAY_MS,
+    backoffFactor: opts.streamRetryBackoffFactor ?? T.DEFAULT_STREAM_RETRY_BACKOFF_FACTOR,
+    jitterRatio: opts.retryJitterRatio ?? T.DEFAULT_RETRY_JITTER_RATIO,
+    random: opts.retryRandom,
+  };
   const engine = await Fx.createFxEngine(engineOpts);
+  const liveAttr: P.HarnessLiveAttribution = {
+    sessionId: engine.sessionId,
+    role: spec.role,
+    ...(spec.laneId !== undefined ? { laneId: spec.laneId } : {}),
+    ...(spec.attemptId !== undefined ? { attemptId: spec.attemptId } : {}),
+  };
   return {
     sessionId: engine.sessionId,
     runTurn(input, turnOpts) {
@@ -229,37 +307,136 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
           let liveTail = Promise.resolve();
           const emit: Emit = (ev) => {
             if (open) chCtrl.enqueue(ev);
-            if (pub && subj) liveTail = liveTail.then(() => pub(subj, ev)).catch(() => {});
+            if (pub && subj) {
+              const attributed: P.AttributedHarnessEvent = { ...ev, ...liveAttr };
+              liveTail = liveTail.then(() => pub(subj, attributed)).catch(() => {});
+            }
           };
           const g = G.createTurnGuardController(turnOpts?.limits, turnOpts?.signal);
-          [st.guard, st.emit] = [g, emit];
+          const getTriggered = () => g.triggered;
+          [st.guard, st.emit, st.lastTransportError, st.modelCallEntered] = [g, emit, null, false];
+          const pre = queued.splice(0).map((s) => s.text);
+          const initialPrompt = pre.length ? [...pre, input].join("\n\n") : input;
+          const pendingRetrySteers: string[] = [];
+          let hasProgress = false;
+          let consecutiveStreamRetries = 0;
+          let firstAttempt = true;
+          st.onModelStepSuccess = () => {
+            hasProgress = true;
+            consecutiveStreamRetries = 0;
+            pendingRetrySteers.length = 0;
+          };
           void (async () => {
             try {
-              let t = turnOpts?.resume ? engine.resume({ signal: g.signal }) : null;
-              if (turnOpts?.resume && !t && !input)
-                return emit({ type: "turn_end", stopReason: "end_turn" });
-              if (!t) {
-                const pre = queued.splice(0).map((s) => s.text);
-                const prompt = pre.length ? [...pre, input].join("\n\n") : input;
-                t = engine.prompt(prompt, { turnId: turnOpts?.turnId, signal: g.signal });
+              for (;;) {
+                try {
+                  let t: Fx.FxEngineTurn | null = null;
+                  if (firstAttempt && turnOpts?.resume) {
+                    t = engine.resume({ signal: g.signal });
+                    if (t) hasProgress = true;
+                    else if (!input) {
+                      emit({ type: "turn_end", stopReason: "end_turn" });
+                      return;
+                    }
+                  }
+                  if (!t) {
+                    let prompt: string;
+                    if (firstAttempt) {
+                      prompt = initialPrompt;
+                    } else {
+                      pendingRetrySteers.push(...queued.splice(0).map((s) => s.text));
+                      const basePrompt = hasProgress
+                        ? CONTINUE_AFTER_STREAM_ERROR_PROMPT
+                        : initialPrompt;
+                      prompt = pendingRetrySteers.length
+                        ? [...pendingRetrySteers, basePrompt].join("\n\n")
+                        : basePrompt;
+                    }
+                    t = engine.prompt(prompt, { turnId: turnOpts?.turnId, signal: g.signal });
+                  }
+                  firstAttempt = false;
+                  st.turn = t;
+                  for await (const ev of t) {
+                    if (ev.type === "tool_end") hasProgress = true;
+                    emitTurnEvent(ev, emit);
+                  }
+                  const r = (await t.result).stopReason;
+                  const err = g.refused ?? (r === "refused" ? "Provider refused request" : null);
+                  const stop: Stop = err ? "error" : (STOP_MAP[r] ?? "cancelled");
+                  const fb = err ? { stopReason: stop, error: err } : { stopReason: stop };
+                  emit({ type: "turn_end", ...(g.triggered ?? fb) });
+                  return;
+                } catch (err) {
+                  st.turn = null;
+                  if (isFenced(err)) {
+                    if (open) chCtrl.error(err);
+                    open = false;
+                    return;
+                  }
+                  const triggeredBefore = getTriggered();
+                  if (triggeredBefore) {
+                    emit({ type: "turn_end", ...triggeredBefore });
+                    return;
+                  }
+                  if (g.refused) {
+                    emit({ type: "turn_end", stopReason: "error", error: g.refused });
+                    return;
+                  }
+                  if (g.signal.aborted || !open) {
+                    emit({ type: "turn_end", stopReason: "cancelled" });
+                    return;
+                  }
+                  const capturedCause = st.lastTransportError;
+                  st.lastTransportError = null;
+                  const diagnostic = T.formatTransportError(err, capturedCause);
+                  const retryable = T.isTransientTransportError(err, capturedCause);
+                  if (!retryable || consecutiveStreamRetries >= streamMaxRetries) {
+                    const error =
+                      retryable && consecutiveStreamRetries > 0
+                        ? `${diagnostic} (after ${consecutiveStreamRetries + 1} attempts)`
+                        : diagnostic;
+                    emit({ type: "turn_end", stopReason: "error", error });
+                    return;
+                  }
+                  consecutiveStreamRetries++;
+                  if (st.modelCallEntered) {
+                    st.modelCallEntered = false;
+                    g.rollbackFailedModelCall();
+                  }
+                  const delayMs = T.computeBackoffMs(
+                    consecutiveStreamRetries - 1,
+                    streamBackoffCfg,
+                  );
+                  const untilIso = new Date(Date.now() + delayMs).toISOString();
+                  const reason = `stream_retry (${diagnostic}; attempt ${consecutiveStreamRetries}/${streamMaxRetries})`;
+                  emit({ type: "provider_wait", untilIso, reason });
+                  opts.onRetry?.({
+                    scope: "stream",
+                    attempt: consecutiveStreamRetries,
+                    maxRetries: streamMaxRetries,
+                    delayMs,
+                    reason: diagnostic,
+                  });
+                  try {
+                    await T.sleepWithAbort(delayMs, g.signal);
+                  } catch {
+                    emit({ type: "turn_end", ...(getTriggered() ?? { stopReason: "cancelled" }) });
+                    return;
+                  }
+                  const triggeredAfter = getTriggered();
+                  if (triggeredAfter) {
+                    emit({ type: "turn_end", ...triggeredAfter });
+                    return;
+                  }
+                  if (g.signal.aborted || !open) {
+                    emit({ type: "turn_end", stopReason: "cancelled" });
+                    return;
+                  }
+                }
               }
-              st.turn = t;
-              for await (const ev of t) emitTurnEvent(ev, emit);
-              const r = (await t.result).stopReason;
-              const err = g.refused ?? (r === "refused" ? "Provider refused request" : null);
-              const stop: Stop = err ? "error" : (STOP_MAP[r] ?? "cancelled");
-              const fb = err ? { stopReason: stop, error: err } : { stopReason: stop };
-              emit({ type: "turn_end", ...(g.triggered ?? fb) });
-            } catch (err) {
-              if (isFenced(err)) {
-                if (open) chCtrl.error(err);
-                open = false;
-                return;
-              }
-              const error = g.refused ?? (err instanceof Error ? err.message : String(err));
-              emit({ type: "turn_end", ...(g.triggered ?? { stopReason: "error", error }) });
             } finally {
-              st.turn = st.guard = st.emit = null;
+              st.turn = st.guard = st.emit = st.onModelStepSuccess = st.lastTransportError = null;
+              st.modelCallEntered = false;
               g.dispose();
               await liveTail;
               if (open) chCtrl.close();
@@ -270,6 +447,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
         cancel() {
           open = false;
           st.turn?.cancel();
+          st.guard?.cancel();
         },
       });
     },
@@ -282,6 +460,7 @@ async function openLibfxSession(spec: P.HarnessSessionSpec, opts: LibfxHarnessOp
     async cancel(reason?: "abort" | "handoff") {
       if (reason === "handoff" && spec.persistence) st.turn?.cancel({ reason: "handoff" });
       else st.turn?.cancel();
+      if (!st.turn || reason !== "handoff") st.guard?.cancel();
     },
     close: () => engine.close(),
   } satisfies P.HarnessSession;

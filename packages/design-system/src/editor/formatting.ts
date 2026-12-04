@@ -484,13 +484,10 @@ function write(doc: Node, chips?: Chips): Written {
     };
     // The line must read back as it is. A mix of markers the careful way gets wrong is written with every one escaped.
     const want = Fragment.fromArray(
-      pieces.map((p) =>
-        p.code
-          ? schema.text(p.text!, [p.code])
-          : p.text !== undefined
-            ? schema.text(p.text, p.marks)
-            : p.node!.mark(p.marks),
-      ),
+      pieces.flatMap((p) => {
+        if (p.text !== undefined) return [schema.text(p.text, p.code ? [p.code] : p.marks)];
+        return p.node ? [p.node.mark(p.code ? [p.code] : p.marks)] : [];
+      }),
     );
     const same = (out: string) => Fragment.fromArray(readInline(out, schema, chips)).eq(want);
     let done = render(careful());
@@ -503,8 +500,12 @@ function write(doc: Node, chips?: Chips): Written {
   }
   blocks(doc, 0, "", "");
   const out = { text, anchors: anchors.sort((a, b) => a[0] - b[0] || a[1] - b[1]) };
-  if (!written.has(doc)) written.set(doc, new Map());
-  written.get(doc)!.set(chips, out);
+  let cache = written.get(doc);
+  if (!cache) {
+    cache = new Map();
+    written.set(doc, cache);
+  }
+  cache.set(chips, out);
   return out;
 }
 

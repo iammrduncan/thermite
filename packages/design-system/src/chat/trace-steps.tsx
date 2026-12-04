@@ -25,6 +25,7 @@ export interface TraceToolStep {
   output?: string;
   error?: boolean;
   done: boolean;
+  durationMs?: number;
 }
 
 export type TraceStep = TraceReasoningStep | TraceToolStep;
@@ -45,9 +46,56 @@ const isFailedCall = (call: TraceToolStep) =>
 const firstText = (input: Record<string, unknown> | undefined) =>
   Object.values(input ?? {}).find((v): v is string => typeof v === "string" && v.trim() !== "");
 
+function parsePreviewObject(preview: string | undefined): Record<string, unknown> | undefined {
+  if (!preview) return undefined;
+  const trimmed = preview.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Truncated JSON preview: fall back to single-line extraction below.
+  }
+  return undefined;
+}
+
+function gistFromPreview(preview: string | undefined): string {
+  if (!preview) return "";
+  const trimmed = preview.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{")) {
+    const match = trimmed.match(/"[^"\\]+"\s*:\s*"((?:[^"\\]|\\.)+)"/);
+    if (match?.[1]) {
+      const extracted = match[1]
+        .replace(/\\n/g, " ")
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (extracted) return extracted;
+    }
+  }
+  return trimmed.replace(/\s+/g, " ");
+}
+
+function formatDurationMs(durationMs: number | undefined): string | undefined {
+  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+    return undefined;
+  }
+  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+  const seconds = durationMs / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const mins = Math.floor(seconds / 60);
+  const remSecs = Math.round(seconds % 60);
+  return remSecs === 0 ? `${mins}m` : `${mins}m ${remSecs}s`;
+}
+
 /**
  * API-agnostic collapsible agent trace rendering reasoning thoughts and tool invocations on top
- * of the stock `Trace` primitive. Two or more steps fold under one summary row (open while active).
+ * of the stock `Trace` primitive. Reasoning starts folded with user-controlled expansion, while
+ * compact 1-line tool rows stay stably visible across `turn_end` without violent auto-collapse.
  */
 export function TraceSteps({
   steps,
@@ -63,7 +111,6 @@ export function TraceSteps({
   renderToolBody?: (call: TraceToolStep) => ReactNode | undefined;
   maxOutputChars?: number;
 }) {
-  const [open, setOpen] = useState<boolean>();
   if (steps.length === 0) return null;
 
   const rows = steps.map((step, i) =>
@@ -85,51 +132,13 @@ export function TraceSteps({
     ),
   );
 
-  if (steps.length === 1) {
-    return <Trace>{rows}</Trace>;
-  }
-
-  const tools = steps.filter((s): s is TraceToolStep => s.type === "tool");
-  const failed = tools.filter(isFailedCall).length;
-  const thought = steps.some((s) => s.type === "reasoning");
-  const title = working
-    ? "Working"
-    : tools.length === 0
-      ? "Thought"
-      : `${thought ? "Thought and used" : "Used"} ${tools.length} tool${tools.length === 1 ? "" : "s"}`;
-
-  return (
-    <Trace>
-      <TraceCollapsible open={open ?? working} onOpenChange={setOpen}>
-        <TraceCollapsibleTrigger>
-          <TraceLine status={working ? "running" : failed ? "error" : undefined}>
-            <TraceIcon>
-              {working ? (
-                <LoaderCircleIcon className="animate-spin" />
-              ) : failed ? (
-                <CircleAlertIcon />
-              ) : (
-                <CircleCheckIcon />
-              )}
-            </TraceIcon>
-            <TraceTitle>{title}</TraceTitle>
-            <TraceDescription>
-              {failed ? `${failed} failed` : `${steps.length} steps`}
-            </TraceDescription>
-          </TraceLine>
-        </TraceCollapsibleTrigger>
-        <TraceCollapsibleContent>
-          <Trace>{rows}</Trace>
-        </TraceCollapsibleContent>
-      </TraceCollapsible>
-    </Trace>
-  );
+  return <Trace>{rows}</Trace>;
 }
 
 function ThinkingRow({ text, running }: { text: string; running: boolean }) {
-  const [open, setOpen] = useState<boolean>();
+  const [open, setOpen] = useState(false);
   return (
-    <TraceCollapsible open={open ?? running} onOpenChange={setOpen}>
+    <TraceCollapsible open={open} onOpenChange={setOpen}>
       <TraceCollapsibleTrigger>
         <TraceLine status={running ? "running" : undefined}>
           <TraceIcon>
@@ -157,7 +166,7 @@ function ToolCallRow({
   const input =
     call.input && typeof call.input === "object"
       ? (call.input as Record<string, unknown>)
-      : undefined;
+      : parsePreviewObject(call.inputPreview);
   const failed = isFailedCall(call);
   const Icon = !call.done
     ? LoaderCircleIcon
@@ -181,7 +190,13 @@ function ToolCallRow({
     <>Ran {nameEl}</>
   );
   const gistValue = known?.gist ? known.gist(input) : firstText(input);
-  const gist = gistValue != null ? String(gistValue) : "";
+  const gist =
+    gistValue != null && String(gistValue).trim() !== ""
+      ? String(gistValue).replace(/\s+/g, " ").trim()
+      : gistFromPreview(call.inputPreview);
+  const duration = formatDurationMs(call.durationMs);
+  const inputText =
+    call.inputPreview !== undefined ? call.inputPreview : JSON.stringify(call.input ?? {}, null, 2);
   const shown =
     call.output !== undefined && call.output.length > maxOutputChars
       ? `${call.output.slice(0, maxOutputChars)}…`
@@ -198,6 +213,11 @@ function ToolCallRow({
           {gist && (
             <TraceDescription className="max-w-48 truncate sm:max-w-80">{gist}</TraceDescription>
           )}
+          {duration && (
+            <TraceDescription className="font-mono text-[11px] tabular-nums">
+              {duration}
+            </TraceDescription>
+          )}
         </TraceLine>
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="grid gap-2">
@@ -205,14 +225,7 @@ function ToolCallRow({
           customBody
         ) : (
           <>
-            <ToolOutput
-              label="Input"
-              text={
-                call.inputPreview
-                  ? `${call.inputPreview}…`
-                  : JSON.stringify(call.input ?? {}, null, 2)
-              }
-            />
+            <ToolOutput label="Input" text={inputText} />
             {shown !== undefined && (
               <ToolOutput label={call.error ? "Error" : "Result"} text={shown} error={call.error} />
             )}

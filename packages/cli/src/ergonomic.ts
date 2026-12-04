@@ -16,6 +16,7 @@ import {
   usageErr,
 } from "./format.ts";
 import { parseFlags, renderFlagsHelp, type SchemaProp } from "./generated.ts";
+import { invokePluginActionByName } from "./plugins.ts";
 
 type S = string;
 type V = Record<S, unknown>;
@@ -243,12 +244,12 @@ const pullCmd: Fn = async (v, pos, ctx) => {
   const runId = (v.runId as S | undefined) ?? pos[0] ?? usageErr("Missing required <runId>.");
   const since = (v.since as S | undefined) ?? (v.sinceCommit as S | undefined);
   const safe = runId.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^[-.]+/, "") || "run";
-  const headers: Record<S, S> = { accept: "application/json", "content-type": "application/json" };
-  if (ctx.token) headers.authorization = `Bearer ${ctx.token}`;
   const outName = `${safe}-${Date.now()}.bundle`;
   const reqBody = { runId, outputPath: outName, ...opt("sinceCommit", since) };
-  const init = { method: "POST", headers, body: JSON.stringify(reqBody) };
-  const res = await fetchJson(ctx, `${ctx.baseUrl}/v1/plugins/git-sync/pull`, init, "git-sync");
+  const res = await invokePluginActionByName(ctx, "git-sync.pull_bundle", reqBody, {
+    method: "POST",
+    path: "/v1/plugins/git-sync/pull",
+  });
   let copiedTo: S | undefined;
   if (typeof v.out === "string") {
     const bp = typeof res.bundlePath === "string" ? res.bundlePath : "";
@@ -287,7 +288,12 @@ type JF2 = {
 };
 export type ParsedJoinFlags = Readonly<JF1 & JF2 & { skipService: boolean }>;
 export type RunnerPairHandler = (
-  o: ParsedJoinFlags & Readonly<{ pair: S; ctx: CliContext }>,
+  o: ParsedJoinFlags &
+    Readonly<{
+      pair: S;
+      ctx: CliContext;
+      loadPluginModule?: typeof loadRunnerPluginModule;
+    }>,
 ) => Promise<ErgonomicResult>;
 type PJO1 = { isPairAlias?: boolean; env?: Readonly<Record<S, S | undefined>>; cwd?: S };
 type PJO = Readonly<PJO1 & { explicitUrl?: S; cliToken?: S }>;
@@ -382,7 +388,12 @@ export async function runJoinCommand(
         throw new Error(
           'P2P pairing requires the "p2p-webrtc" plugin (not installed). Use: thermite join <url> --token <tok>',
         );
-      return await (fn as RunnerPairHandler)({ ...p, pair: p.pair, ctx });
+      return await (fn as RunnerPairHandler)({
+        ...p,
+        pair: p.pair,
+        ctx,
+        loadPluginModule: loadRunnerPluginModule,
+      });
     }
     const { config, service, ...rest } = await ctx.io.joinMachine({
       controlUrl: p.controlUrl as S,
@@ -552,6 +563,23 @@ export const ERGONOMIC_COMMANDS: readonly ErgonomicCommand[] = [
   joinCmdSpec(false),
   joinCmdSpec(true),
   ...LIFE.map(makeLifecycle),
+];
+export type ErgonomicCliCommandDoc = Readonly<{
+  command: S;
+  usage: S;
+  summary: S;
+}>;
+export const ERGONOMIC_CLI_COMMANDS: readonly ErgonomicCliCommandDoc[] = [
+  ...ERGONOMIC_COMMANDS.map((c) => ({
+    command: c.path.join(" "),
+    usage: c.usage,
+    summary: c.summary,
+  })),
+  {
+    command: "plugin",
+    usage: "thermite plugin [list | <action> [args] [flags]]",
+    summary: "Discover and invoke actions registered by loaded Control plugins.",
+  },
 ];
 export const findErgonomicCommand = (tokens: readonly S[]) => {
   const hit = (c: ErgonomicCommand) =>

@@ -5,11 +5,27 @@ import { bootRunnerDaemon, detectHostHardware, joinMachine } from "@thermite/run
 import * as E from "./ergonomic.ts";
 import * as F from "./format.ts";
 import * as G from "./generated.ts";
+import * as P from "./plugins.ts";
 
 export const PACKAGE = { name: "@thermite/cli", version: THERMITE_VERSION } as const;
-export { ERGONOMIC_COMMANDS, type ErgonomicCommand } from "./ergonomic.ts";
+export {
+  ERGONOMIC_CLI_COMMANDS,
+  ERGONOMIC_COMMANDS,
+  type ErgonomicCliCommandDoc,
+  type ErgonomicCommand,
+} from "./ergonomic.ts";
 export * from "./format.ts";
-export { buildGeneratedCommands, type GeneratedCommand } from "./generated.ts";
+export {
+  buildGeneratedCommands,
+  canonicalCliCommandPath,
+  type GeneratedCommand,
+} from "./generated.ts";
+export {
+  type DynamicPluginCommand,
+  fetchDynamicPluginCommands,
+  findDynamicPluginCommand,
+  parseCatalogPluginCommands,
+} from "./plugins.ts";
 
 const DEFAULT_URL = "http://127.0.0.1:8800";
 function defaultExec(cmd: F.ExecCommandInput): Promise<F.ExecCommandResult> {
@@ -69,12 +85,24 @@ function groupGenerated(commands: readonly G.GeneratedCommand[]) {
   for (const c of commands) groups.set(c.group, [...(groups.get(c.group) ?? []), c]);
   return groups;
 }
-function renderRootHelp(groups: Map<string, G.GeneratedCommand[]>): string {
-  const fE = (c: E.ErgonomicCommand) => `  ${c.path.join(" ").padEnd(16)} ${c.summary}`;
-  const fA = ([g, cs]: [string, G.GeneratedCommand[]]) =>
+function renderRootHelp(
+  groups: Map<string, G.GeneratedCommand[]>,
+  pluginGroups?: Map<string, P.DynamicPluginCommand[]>,
+): string {
+  const fE = (c: { path: readonly string[]; summary: string }) =>
+    `  ${c.path.join(" ").padEnd(16)} ${c.summary}`;
+  const fA = ([g, cs]: [string, readonly { subcommand: string }[]]) =>
     `  ${g.padEnd(16)} ${cs.map((c) => c.subcommand).join(", ")}`;
-  const [erg, api] = [E.ERGONOMIC_COMMANDS.map(fE).join("\n"), [...groups].map(fA).join("\n")];
-  return `thermite ${THERMITE_VERSION} - Unified CLI for Thermite Control and compute runners\n\nUsage: thermite <command> [args] [flags]\n\nGlobal flags:\n  --url <url>      Control URL ($THERMITE_URL or http://127.0.0.1:8800)\n  --token <token>  Bearer token ($THERMITE_TOKEN) or join token for \`join\`\n  --json           Output pure JSON to stdout\n  -h, --help       Show help | -v, --version  Show Thermite version\n\nCommands:\n${erg}\n\nAPI resource groups (auto-generated from core/api):\n${api}\n\nRun "thermite <group> --help" or "thermite <command> --help" for detailed flags.\n`;
+  const ergRows = [
+    ...E.ERGONOMIC_COMMANDS,
+    { path: ["plugin"], summary: "Discover and invoke loaded Control plugin actions." },
+  ];
+  const [erg, api] = [ergRows.map(fE).join("\n"), [...groups].map(fA).join("\n")];
+  const plugSec =
+    pluginGroups && pluginGroups.size > 0
+      ? `\n\nPlugin action groups (loaded on Control):\n${[...pluginGroups].map(fA).join("\n")}`
+      : "";
+  return `thermite ${THERMITE_VERSION} - Unified CLI for Thermite Control and compute runners\n\nUsage: thermite <command> [args] [flags]\n\nGlobal flags:\n  --url <url>      Control URL ($THERMITE_URL or http://127.0.0.1:8800)\n  --token <token>  Bearer token ($THERMITE_TOKEN) or join token for \`join\`\n  --json           Output pure JSON to stdout\n  -h, --help       Show help | -v, --version  Show Thermite version\n\nCommands:\n${erg}\n\nAPI resource groups (auto-generated from core/api):\n${api}${plugSec}\n\nRun "thermite <group> --help" or "thermite <command> --help" for detailed flags.\n`;
 }
 function findGenerated(commands: readonly G.GeneratedCommand[], tokens: readonly string[]) {
   for (const cmd of commands)
@@ -101,7 +129,50 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
       ? F.formatOutput({ version: THERMITE_VERSION }, true)
       : `${THERMITE_VERSION}\n`;
     if (g.version && !g.rest.length) return ok(ver);
-    if (!g.rest.length) return ok(renderRootHelp(groups));
+    if (!g.rest.length) {
+      const probeControl = ctx.explicitUrl || Boolean(io.env.THERMITE_URL?.trim());
+      const dyn = probeControl
+        ? await P.fetchDynamicPluginCommands(ctx, { timeoutMs: 300, silent: true })
+        : [];
+      return ok(renderRootHelp(groups, dyn.length ? P.groupDynamicPluginCommands(dyn) : undefined));
+    }
+    if (g.rest[0] === "plugin" || g.rest[0] === "plugin-call") {
+      const sub = g.rest.slice(1);
+      if (!sub.length || (sub.length === 1 && sub[0] === "list")) {
+        const dyn = await P.fetchDynamicPluginCommands(ctx, { silent: g.help || !sub.length });
+        if (g.help || !sub.length) return ok(P.renderPluginRootHelp(dyn));
+        const listData = {
+          actions: dyn.map((c) => ({
+            name: c.name,
+            command: `thermite ${c.group} ${c.subcommand}`,
+            method: c.method,
+            path: c.path,
+            capability: c.capability,
+            summary: c.summary,
+          })),
+        };
+        return ok(F.formatOutput(listData, ctx.json));
+      }
+      const dyn = await P.fetchDynamicPluginCommands(ctx, { silent: false });
+      const hit = P.findDynamicPluginCommand(dyn, sub);
+      if (hit) {
+        if (g.help) return ok(P.renderDynamicPluginHelp(hit.cmd));
+        return ok(
+          F.formatOutput(await P.runDynamicPluginCommand(hit.cmd, hit.rest, ctx), ctx.json),
+        );
+      }
+      const dynGroups = P.groupDynamicPluginCommands(dyn);
+      const grpCmds = sub.length === 1 ? dynGroups.get(sub[0] ?? "") : undefined;
+      if (grpCmds && sub[0]) {
+        const text = P.renderPluginGroupHelp(sub[0], grpCmds);
+        if (g.help) return ok(text);
+        io.stderr(`${text}\nError: Missing subcommand for plugin "${sub[0]}".\n`);
+        return 2;
+      }
+      F.usageErr(
+        `Unknown plugin action "${sub.join(" ")}". Run "thermite plugin list" to inspect loaded plugins.`,
+      );
+    }
     const erg = E.findErgonomicCommand(g.rest);
     if (erg) {
       if (g.help) return ok(E.renderErgonomicHelp(erg.cmd));
@@ -128,6 +199,23 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
       if (g.help) return ok(text);
       io.stderr(`${text}\nError: Missing subcommand for "${grp}".\n`);
       return 2;
+    }
+    const dyn = await P.fetchDynamicPluginCommands(ctx, { timeoutMs: 2_000, silent: true });
+    const dynHit = P.findDynamicPluginCommand(dyn, g.rest);
+    if (dynHit) {
+      if (g.help) return ok(P.renderDynamicPluginHelp(dynHit.cmd));
+      return ok(
+        F.formatOutput(await P.runDynamicPluginCommand(dynHit.cmd, dynHit.rest, ctx), ctx.json),
+      );
+    }
+    if (grp) {
+      const dynGrp = P.groupDynamicPluginCommands(dyn).get(grp);
+      if (dynGrp) {
+        const text = P.renderPluginGroupHelp(grp, dynGrp);
+        if (g.help) return ok(text);
+        io.stderr(`${text}\nError: Missing subcommand for plugin "${grp}".\n`);
+        return 2;
+      }
     }
     F.usageErr(`Unknown command "${g.rest.join(" ")}". Run "thermite --help" for usage.`);
   } catch (err) {

@@ -36,8 +36,9 @@ const STEPS: TraceStep[] = [
     type: "tool",
     id: "t1",
     name: "read_file",
-    input: { path: "kernels/gemv_f16.cu" },
+    inputPreview: '{"path":"kernels/gemv_f16.cu"}',
     output: "Read 148 lines from kernels/gemv_f16.cu",
+    durationMs: 18,
     done: true,
   },
   {
@@ -46,6 +47,7 @@ const STEPS: TraceStep[] = [
     name: "run_bench",
     input: { target: "matmul-cpu" },
     output: "median: 14.2 ms (baseline 16.1 ms, +13.4% speedup)",
+    durationMs: 1840,
     done: true,
   },
 ];

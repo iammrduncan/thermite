@@ -1,0 +1,345 @@
+type R<T> = Readonly<T>;
+type Obj = Record<string, unknown>;
+
+export const DEFAULT_LIVE_BUFFER_MAX_TURNS = 25;
+export const DEFAULT_LIVE_BUFFER_MAX_BYTES = 256 * 1024;
+export const DEFAULT_LIVE_BUFFER_MAX_RUNS = 64;
+
+const RUN_LIVE_SUBJECT_RE = /^t\.run\.([^.]+)\.live\.([^.]+)$/;
+
+export type RunLiveEntry = R<{
+  seq: number;
+  subject: string;
+  data: unknown;
+  at: number;
+}>;
+
+export type RunLiveSnapshot = R<{
+  runId: string;
+  lastSeq: number;
+  entries: readonly RunLiveEntry[];
+  truncated: boolean;
+  bytes: number;
+}>;
+
+export type RunLiveAppendInput = R<{
+  subject: string;
+  data: unknown;
+  at?: number;
+}>;
+
+export type RunLiveBufferOptions = R<{
+  maxTurnsPerRun?: number;
+  maxBytesPerRun?: number;
+  maxRuns?: number;
+}>;
+
+type DeltaObj = Obj & {
+  type: "text_delta" | "reasoning_delta";
+  delta: string;
+};
+
+type InternalEntry = {
+  entry: RunLiveEntry;
+  bytes: number;
+  turnGroup: number | null;
+  sessionId: string | null;
+};
+
+type RunBucket = {
+  items: InternalEntry[];
+  bytes: number;
+  lastSeq: number;
+  truncated: boolean;
+  activeTurnBySession: Map<string, number>;
+  turnOrder: number[];
+};
+
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+const isDeltaObj = (v: unknown): v is DeltaObj =>
+  isObj(v) &&
+  (v.type === "text_delta" || v.type === "reasoning_delta") &&
+  typeof v.delta === "string";
+
+const sessionIdOf = (v: unknown): string | null =>
+  isObj(v) && typeof v.sessionId === "string" && v.sessionId.length > 0 ? v.sessionId : null;
+
+const entryByteSize = (entry: RunLiveEntry): number => {
+  try {
+    return Buffer.byteLength(JSON.stringify(entry), "utf8");
+  } catch {
+    return 128;
+  }
+};
+
+function tailUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let start = buf.byteLength - maxBytes;
+  while (start < buf.byteLength && ((buf[start] ?? 0) & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString("utf8");
+}
+
+function fitDeltaEntry(entry: RunLiveEntry, data: DeltaObj, maxBytes: number): RunLiveEntry {
+  const overhead = entryByteSize({ ...entry, data: { ...data, delta: "" } });
+  const budget = Math.max(0, maxBytes - overhead - 8);
+  const clipped =
+    budget > 4 ? `…${tailUtf8(data.delta, budget - 3)}` : tailUtf8(data.delta, budget);
+  return { ...entry, data: { ...data, delta: clipped } };
+}
+
+export function parseRunIdFromLiveSubject(subject: string): string | null {
+  const m = RUN_LIVE_SUBJECT_RE.exec(subject);
+  const runId = m?.[1];
+  if (!runId || runId === "global") return null;
+  return runId;
+}
+
+export class RunLiveBuffer {
+  readonly #maxTurnsPerRun: number;
+  readonly #maxBytesPerRun: number;
+  readonly #maxRuns: number;
+  readonly #runs = new Map<string, RunBucket>();
+  #seq = 0;
+  #turnSeq = 0;
+
+  constructor(opts: RunLiveBufferOptions = {}) {
+    this.#maxTurnsPerRun = Math.max(
+      1,
+      Math.trunc(opts.maxTurnsPerRun ?? DEFAULT_LIVE_BUFFER_MAX_TURNS),
+    );
+    this.#maxBytesPerRun = Math.max(
+      256,
+      Math.trunc(opts.maxBytesPerRun ?? DEFAULT_LIVE_BUFFER_MAX_BYTES),
+    );
+    this.#maxRuns = Math.max(1, Math.trunc(opts.maxRuns ?? DEFAULT_LIVE_BUFFER_MAX_RUNS));
+  }
+
+  #getOrCreateBucket(runId: string): RunBucket {
+    const existing = this.#runs.get(runId);
+    if (existing) {
+      this.#runs.delete(runId);
+      this.#runs.set(runId, existing);
+      return existing;
+    }
+    const created: RunBucket = {
+      items: [],
+      bytes: 0,
+      lastSeq: 0,
+      truncated: false,
+      activeTurnBySession: new Map(),
+      turnOrder: [],
+    };
+    this.#runs.set(runId, created);
+    while (this.#runs.size > this.#maxRuns) {
+      const oldestKey = this.#runs.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#runs.delete(oldestKey);
+    }
+    return created;
+  }
+
+  #findCoalesceTarget(
+    bucket: RunBucket,
+    subject: string,
+    deltaType: DeltaObj["type"],
+    sessionId: string | null,
+  ): InternalEntry | null {
+    if (sessionId === null) {
+      const last = bucket.items.at(-1);
+      if (
+        last &&
+        last.sessionId === null &&
+        last.entry.subject === subject &&
+        isDeltaObj(last.entry.data) &&
+        last.entry.data.type === deltaType
+      ) {
+        return last;
+      }
+      return null;
+    }
+    for (let i = bucket.items.length - 1; i >= 0; i -= 1) {
+      const item = bucket.items[i];
+      if (!item || item.sessionId !== sessionId) continue;
+      if (
+        item.entry.subject === subject &&
+        isDeltaObj(item.entry.data) &&
+        item.entry.data.type === deltaType
+      ) {
+        return item;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  #evictOldestTurn(bucket: RunBucket): boolean {
+    const oldestTurn = bucket.turnOrder.shift();
+    if (oldestTurn === undefined) return false;
+    bucket.truncated = true;
+    const kept: InternalEntry[] = [];
+    let removedBytes = 0;
+    for (const item of bucket.items) {
+      if (item.turnGroup === oldestTurn) {
+        removedBytes += item.bytes;
+      } else {
+        kept.push(item);
+      }
+    }
+    bucket.items = kept;
+    bucket.bytes = Math.max(0, bucket.bytes - removedBytes);
+    for (const [sid, tg] of bucket.activeTurnBySession.entries()) {
+      if (tg === oldestTurn) bucket.activeTurnBySession.delete(sid);
+    }
+    if (bucket.turnOrder.length > 0) {
+      while (bucket.items.length > 0 && bucket.items[0]?.turnGroup === null) {
+        const dropped = bucket.items.shift();
+        if (dropped) bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
+      }
+    }
+    return true;
+  }
+
+  #evictOldestItem(bucket: RunBucket): boolean {
+    const dropped = bucket.items.shift();
+    if (!dropped) return false;
+    bucket.truncated = true;
+    bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
+    if (dropped.turnGroup !== null) {
+      const stillPresent = bucket.items.some((item) => item.turnGroup === dropped.turnGroup);
+      if (!stillPresent) {
+        const idx = bucket.turnOrder.indexOf(dropped.turnGroup);
+        if (idx >= 0) bucket.turnOrder.splice(idx, 1);
+        for (const [sid, tg] of bucket.activeTurnBySession.entries()) {
+          if (tg === dropped.turnGroup) bucket.activeTurnBySession.delete(sid);
+        }
+      }
+    }
+    return true;
+  }
+
+  #enforceBounds(bucket: RunBucket): void {
+    while (bucket.turnOrder.length > this.#maxTurnsPerRun) {
+      if (!this.#evictOldestTurn(bucket)) break;
+    }
+    while (bucket.bytes > this.#maxBytesPerRun && bucket.items.length > 1) {
+      if (bucket.turnOrder.length > 1) {
+        if (!this.#evictOldestTurn(bucket)) break;
+      } else if (!this.#evictOldestItem(bucket)) {
+        break;
+      }
+    }
+  }
+
+  append(runId: string, input: RunLiveAppendInput): RunLiveEntry {
+    const bucket = this.#getOrCreateBucket(runId);
+    const seq = ++this.#seq;
+    const at = typeof input.at === "number" && Number.isFinite(input.at) ? input.at : Date.now();
+    const { subject, data } = input;
+    bucket.lastSeq = seq;
+
+    const sessionId = sessionIdOf(data);
+    if (isDeltaObj(data)) {
+      const target = this.#findCoalesceTarget(bucket, subject, data.type, sessionId);
+      if (target && isDeltaObj(target.entry.data)) {
+        const mergedData: DeltaObj = {
+          ...target.entry.data,
+          ...data,
+          delta: `${target.entry.data.delta}${data.delta}`,
+        };
+        let nextEntry: RunLiveEntry = { seq, subject, data: mergedData, at };
+        let nextBytes = entryByteSize(nextEntry);
+        if (nextBytes > this.#maxBytesPerRun) {
+          bucket.truncated = true;
+          nextEntry = fitDeltaEntry(nextEntry, mergedData, this.#maxBytesPerRun);
+          nextBytes = entryByteSize(nextEntry);
+        }
+        bucket.bytes = Math.max(0, bucket.bytes - target.bytes) + nextBytes;
+        target.entry = nextEntry;
+        target.bytes = nextBytes;
+        this.#enforceBounds(bucket);
+        return target.entry;
+      }
+    }
+
+    let turnGroup: number | null = null;
+    if (sessionId !== null) {
+      let existingTurn = bucket.activeTurnBySession.get(sessionId);
+      if (existingTurn === undefined) {
+        existingTurn = ++this.#turnSeq;
+        bucket.activeTurnBySession.set(sessionId, existingTurn);
+        bucket.turnOrder.push(existingTurn);
+      }
+      turnGroup = existingTurn;
+      if (isObj(data) && data.type === "turn_end") {
+        bucket.activeTurnBySession.delete(sessionId);
+      }
+    } else if (subject.endsWith(".live.terminal")) {
+      turnGroup = ++this.#turnSeq;
+      bucket.turnOrder.push(turnGroup);
+    }
+
+    let entry: RunLiveEntry = { seq, subject, data, at };
+    let bytes = entryByteSize(entry);
+    if (bytes > this.#maxBytesPerRun) {
+      bucket.truncated = true;
+      if (isDeltaObj(data)) {
+        entry = fitDeltaEntry(entry, data, this.#maxBytesPerRun);
+      } else {
+        const evType = isObj(data) && typeof data.type === "string" ? data.type : "truncated";
+        entry = {
+          seq,
+          subject,
+          data: {
+            type: evType,
+            ...(sessionId ? { sessionId } : {}),
+            truncated: true,
+          },
+          at,
+        };
+      }
+      bytes = entryByteSize(entry);
+    }
+
+    bucket.items.push({ entry, bytes, turnGroup, sessionId });
+    bucket.bytes += bytes;
+    this.#enforceBounds(bucket);
+    return entry;
+  }
+
+  recordSubject(subject: string, data: unknown, at?: number): number | undefined {
+    const runId = parseRunIdFromLiveSubject(subject);
+    if (!runId) return undefined;
+    return this.append(runId, { subject, data, at }).seq;
+  }
+
+  getSnapshot(runId: string): RunLiveSnapshot {
+    const bucket = this.#runs.get(runId);
+    if (!bucket) {
+      return { runId, lastSeq: 0, entries: [], truncated: false, bytes: 0 };
+    }
+    return {
+      runId,
+      lastSeq: bucket.lastSeq,
+      entries: bucket.items.map((item) => item.entry),
+      truncated: bucket.truncated,
+      bytes: bucket.bytes,
+    };
+  }
+
+  clear(runId: string): void {
+    this.#runs.delete(runId);
+  }
+
+  clearAll(): void {
+    this.#runs.clear();
+  }
+
+  stats(): R<{ runs: number; totalBytes: number }> {
+    let totalBytes = 0;
+    for (const bucket of this.#runs.values()) totalBytes += bucket.bytes;
+    return { runs: this.#runs.size, totalBytes };
+  }
+}

@@ -69,11 +69,14 @@ import {
 } from "./campaigns/index.ts";
 import {
   BootstrapLogBuffer,
+  classifyModelTurnError,
   createAdvisorRunner,
   createCampaignEngine,
   createKbBridge,
+  createTrialRecoveryTracker,
   type EngineKbContext,
   type EngineKbRole,
+  formatModelSpecLabel,
   type HarnessModelConfig,
   type JobRunContext,
   type JobRunner,
@@ -83,9 +86,13 @@ import {
   type RecordResearchHookInput,
   type RecordVerdictHookInput,
   type ResolvedAttemptModel,
+  RunLiveBuffer,
+  RunSteeringRegistry,
   registerDefaultJudge,
   runTeacherBootstrap,
   type StatisticalJudgeOptions,
+  sleepWithAbort,
+  type TransientRetryConfig,
 } from "./engine/index.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import { createGitSyncPlugin } from "./plugins/git-sync/index.ts";
@@ -163,6 +170,7 @@ export type ControlRuntimeOptions = Readonly<{
   hillClimbBlocks?: number;
   jobTimeoutMs?: number;
   trialPollMs?: number;
+  transientRetry?: TransientRetryConfig;
   autoResumeRuns?: boolean;
   onLog?: (msg: string) => void;
 }>;
@@ -615,20 +623,11 @@ function normalizeMetrics(m: MetricSamples | undefined, metric: string): MetricS
     ? { ...m, primary: named }
     : m;
 }
-const AUTH_ERR_RE =
-  /\bHTTP\s*(?:401|403)\b|\b(?:invalid_api_key|authentication_error|unauthorized|invalid\s+api\s+key|expired\s+token)\b/i;
-const MODEL_ERR_RE =
-  /\b(?:model_not_found|invalid_model|unknown_model|unsupported_model|not_found_error|LIBFX_MODEL_UNSUPPORTED_EFFORT)\b|\bHTTP\s*404\b|\bHTTP\s*400\b[^\n]*\b(?:model|effort|reasoning|thinking)\b|\bmodel\b[^.\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|unavailable|not\s+supported|unsupported|invalid|unknown|deprecated)\b|\b(?:unsupported|invalid)\b[^.\n]{0,60}\b(?:model|effort|reasoning)\b/i;
 const nonEmpty = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 const modelBlock = (reason: "no_provider" | "no_model", tag: string, msg: string) =>
   new ThermiteError("CONFLICT", msg, { blockReason: reason, blockTag: tag });
 
-export function classifyModelTurnError(err: unknown) {
-  const msg = errMsg(err);
-  if ((isThermiteError(err) && err.code === "UNAUTHORIZED") || AUTH_ERR_RE.test(msg))
-    return { reason: "provider_auth" as const, tag: "provider_auth" };
-  return MODEL_ERR_RE.test(msg) ? { reason: "model_not_found" as const, tag: "model" } : null;
-}
+export { classifyModelTurnError };
 
 type RMO1 = {
   run: RunState;
@@ -1029,15 +1028,26 @@ export async function bootControlRuntime(
             : host
     }:${port}`;
 
+    const runLiveBuffer = new RunLiveBuffer();
+    const steeringRegistry = new RunSteeringRegistry();
+    const emitRawLive = (subject: string, payload: unknown): Promise<void> => {
+      const at = Date.now();
+      const seq = runLiveBuffer.recordSubject(subject, payload, at);
+      const wirePayload =
+        seq !== undefined && payload && typeof payload === "object" && !Array.isArray(payload)
+          ? { ...(payload as Record<string, unknown>), liveSeq: seq }
+          : payload;
+      return rawBus.publishLive(subject, wirePayload);
+    };
     const gitBaseUrl = () => (publicControlUrl ? publicControlUrl.replace(/\/+$/, "") : serverUrl);
     const publishLive = (
       runId: string,
       payload: Readonly<Record<string, unknown>>,
       channel = "control",
     ) => {
-      void rawBus
-        .publishLive(runLiveSubject(runId, channel), { runId, at: Date.now(), ...payload })
-        .catch(() => {});
+      void emitRawLive(runLiveSubject(runId, channel), { runId, at: Date.now(), ...payload }).catch(
+        () => {},
+      );
     };
     const openNeed = async (runId: string, summary: string, tag: string) => {
       const rec = recordRef;
@@ -1179,7 +1189,7 @@ export async function bootControlRuntime(
           ? Promise.resolve({ duplicate: false })
           : rawBus.dispatchJob(mId, job),
       cancelJob: (mId, jId, r) => rawBus.cancelJob(mId, jId, r),
-      publishLive: (s, p) => rawBus.publishLive(s, p),
+      publishLive: (s, p) => emitRawLive(s, p),
       subscribeJobResults: (handler) =>
         rawBus.subscribeJobResults(async (msg) => {
           await handler(msg);
@@ -1323,30 +1333,61 @@ export async function bootControlRuntime(
       });
       return text || undefined;
     };
-    const makeHarness = (runId: string, forwardLiveEvents = true): HarnessPlugin =>
-      opts.harness ??
-      (() => {
-        const base = createLibfxHarnessPlugin({
-          runId,
-          scratchDir: join(scratchDir, sanitizeId(runId, "run")),
-          fetch: opts.fetch,
-          ...(forwardLiveEvents
-            ? {
-                onLiveEvent: (subj, ev) => {
-                  void rawBus.publishLive(subj, ev).catch(() => {});
-                },
-              }
-            : {}),
-        });
+    const makeHarness = (runId: string, forwardLiveEvents = true): HarnessPlugin => {
+      if (opts.harness) {
+        if (!forwardLiveEvents) return opts.harness;
+        const injected = opts.harness;
+        const liveSubject = runLiveSubject(runId, "harness");
         return {
-          ...base,
-          openSession: (spec) =>
-            base.openSession({
-              ...spec,
-              persistence: spec.persistence ?? createPgHarnessPersistence(sql, spec.sessionId),
-            }),
+          ...injected,
+          supportsAuth: (k) => injected.supportsAuth(k),
+          openSession: async (spec) => {
+            const sess = await injected.openSession(spec);
+            const attr = {
+              sessionId: sess.sessionId,
+              role: spec.role,
+              ...(spec.laneId !== undefined ? { laneId: spec.laneId } : {}),
+              ...(spec.attemptId !== undefined ? { attemptId: spec.attemptId } : {}),
+            };
+            return {
+              ...sess,
+              runTurn(input, turnOpts) {
+                const inner = sess.runTurn(input, turnOpts);
+                return (async function* () {
+                  for await (const ev of inner) {
+                    void emitRawLive(liveSubject, { ...ev, ...attr }).catch(() => {});
+                    yield ev;
+                  }
+                })();
+              },
+              steer: (text, id) => sess.steer(text, id),
+              cancel: (reason) => sess.cancel(reason),
+              close: () => sess.close(),
+            };
+          },
         };
-      })();
+      }
+      const base = createLibfxHarnessPlugin({
+        runId,
+        scratchDir: join(scratchDir, sanitizeId(runId, "run")),
+        fetch: opts.fetch,
+        ...(forwardLiveEvents
+          ? {
+              onLiveEvent: (subj, ev) => {
+                void emitRawLive(subj, ev).catch(() => {});
+              },
+            }
+          : {}),
+      });
+      return {
+        ...base,
+        openSession: (spec) =>
+          base.openSession({
+            ...spec,
+            persistence: spec.persistence ?? createPgHarnessPersistence(sql, spec.sessionId),
+          }),
+      };
+    };
 
     const runBootstrapCoordinator = async (runId: string, signal: AbortSignal): Promise<void> => {
       const [rec, srv] = [recordRef, server];
@@ -1479,7 +1520,9 @@ export async function bootControlRuntime(
           ? errMsg(err)
           : reason === "provider_auth"
             ? `Provider auth failed for ${pn} (${errMsg(err)}). Update credentials in Setup or switch providers, then resume.`
-            : `Model ${prov?.modelId ?? "selected model"} was rejected by ${pn} (${errMsg(err)}). Switch to an available model to continue without restarting this run.`;
+            : reason === "bad_request"
+              ? `Request to ${prov?.modelId ?? "selected model"} was rejected by ${pn} (${errMsg(err)}). Check model settings or switch models, then resume.`
+              : `Model ${prov?.modelId ?? "selected model"} was rejected by ${pn} (${errMsg(err)}). Switch to an available model to continue without restarting this run.`;
         const extra = { ...(attemptId && { attemptId }), ...(prov && { model: prov }) };
         publishLive(runId, { type: "control.blocked", reason, ...extra, summary });
         await blockRun(runId, summary, tag, reason);
@@ -1526,6 +1569,7 @@ export async function bootControlRuntime(
         publishLive,
         kbToolsForRole,
         kbBriefForRole,
+        steering: steeringRegistry,
       });
       const onRecordVerdict = async (input: RecordVerdictHookInput) => {
         const curState = rec.getState();
@@ -1606,6 +1650,7 @@ export async function bootControlRuntime(
           return ac.signal;
         },
         onTurnDone,
+        steering: steeringRegistry,
       };
 
       if (manifest.mode === "research") {
@@ -1853,8 +1898,8 @@ export async function bootControlRuntime(
         let attemptSeq = prior.length;
         let completedAttempts = prior.filter((a) => a.verdict !== undefined).length;
         let claimedAttempts = completedAttempts;
-        let errStreak = 0;
         let completionDispatched = false;
+        const transientSleep = opts.transientRetry?.sleep ?? sleepWithAbort;
 
         const markCompletedOnce = async (reason: string) => {
           if (completionDispatched || signal.aborted || closed) return;
@@ -1870,6 +1915,7 @@ export async function bootControlRuntime(
         };
 
         const runLaneLoop = async (laneId: string, preferredMachineId?: string) => {
+          const recovery = createTrialRecoveryTracker(opts.transientRetry);
           while (!signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
@@ -1920,6 +1966,7 @@ export async function bootControlRuntime(
             const baseRef =
               (champId ? rec.getState().attempts[champId]?.commitRef : undefined) ?? "HEAD";
             const { instructions, prompt } = buildWorkerPrompts(manifest, curRun, thisAttemptSeq);
+            const specOverride = recovery.activeSpecOverride(curRun.config, laneId);
             const baseReq = {
               runId,
               laneId,
@@ -1933,6 +1980,7 @@ export async function bootControlRuntime(
               instructions,
               prompt,
               snapshotDir: snapshot.dir,
+              ...(specOverride ? { specOverride } : {}),
             };
 
             try {
@@ -1959,11 +2007,12 @@ export async function bootControlRuntime(
                     });
               if (res.abortedBySwitch) {
                 claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+                recovery.recordSwitch();
                 publishLive(runId, { type: "control.attempt_switched", attemptId });
                 continue;
               }
               completedAttempts += 1;
-              errStreak = 0;
+              recovery.recordSuccess();
               publishLive(runId, {
                 type: "control.attempt_done",
                 attemptId,
@@ -1978,18 +2027,111 @@ export async function bootControlRuntime(
               claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
               if (signal.aborted || closed) break;
               if (await handleModelBlock(err, attemptId)) break;
-              errStreak += 1;
+              const errDetails =
+                isThermiteError(err) && err.details && typeof err.details === "object"
+                  ? (err.details as Record<string, unknown>)
+                  : null;
+              const prov = errDetails?.model as AttemptModelProvenance | undefined;
+              const latestConfig = rec.getState().runs[runId]?.config ?? curRun.config;
+              const decision = recovery.onError({
+                err,
+                config: latestConfig,
+                laneId,
+                provenance: prov,
+              });
               const message = errMsg(err);
-              log(`run ${runId} attempt ${attemptId} error (${errStreak}/3): ${message}`);
-              publishLive(runId, { type: "control.trial_error", attemptId, message });
-              if (errStreak >= 3) {
-                await blockRun(
-                  runId,
-                  `Trial loop paused after ${errStreak} errors: ${message}`,
-                  "trial_err",
-                  "trial_err",
+              if (decision.action === "block") {
+                if (await handleModelBlock(err, attemptId)) break;
+              } else if (decision.action === "backoff") {
+                log(
+                  `run ${runId} attempt ${attemptId} transient model/stream error (${decision.streak}/${decision.maxErrors}); retrying in ${decision.delayMs}ms: ${message}`,
                 );
+                publishLive(runId, {
+                  type: "control.trial_error",
+                  attemptId,
+                  laneId,
+                  message,
+                  transient: true,
+                  retryInMs: decision.delayMs,
+                  streak: decision.streak,
+                  maxErrors: decision.maxErrors,
+                  usingFallback: decision.usingFallback,
+                });
+                const sleepAc = new AbortController();
+                registerWorkerTurn(runId, sleepAc);
+                const backoffSig = AbortSignal.any([signal, sleepAc.signal]);
+                let completedWait = false;
+                try {
+                  completedWait = await transientSleep(decision.delayMs, backoffSig);
+                } finally {
+                  unregisterWorkerTurn(runId, sleepAc);
+                }
+                if (signal.aborted || closed) break;
+                if (!completedWait) {
+                  recovery.recordSwitch();
+                  publishLive(runId, { type: "control.attempt_switched", attemptId });
+                }
+                continue;
+              } else if (decision.action === "failover") {
+                const toModel = formatModelSpecLabel(decision.fallbackSpec);
+                log(
+                  `run ${runId} failing over lane ${laneId} from ${decision.fromModel} to fallback model ${toModel} after ${decision.streak} transient errors: ${message}`,
+                );
+                publishLive(runId, {
+                  type: "control.trial_error",
+                  attemptId,
+                  laneId,
+                  message,
+                  transient: true,
+                  streak: decision.streak,
+                  maxErrors: decision.maxErrors,
+                  failingOverTo: decision.fallbackSpec,
+                });
+                publishLive(runId, {
+                  type: "control.model_fallback",
+                  attemptId,
+                  laneId,
+                  fromModel: decision.fromModel,
+                  fallbackModel: decision.fallbackSpec,
+                  reason: "transient_stream_error",
+                  error: message,
+                });
+                continue;
+              } else if (decision.action === "pause") {
+                log(
+                  `run ${runId} attempt ${attemptId} error (${decision.streak}/${decision.maxErrors}): ${message}`,
+                );
+                publishLive(runId, {
+                  type: "control.trial_error",
+                  attemptId,
+                  laneId,
+                  message,
+                  ...(decision.reason === "transient_model_error"
+                    ? {
+                        transient: true,
+                        streak: decision.streak,
+                        maxErrors: decision.maxErrors,
+                        usingFallback: decision.usedFallback,
+                      }
+                    : {}),
+                });
+                if (decision.reason === "transient_model_error") {
+                  publishLive(runId, {
+                    type: "control.blocked",
+                    reason: decision.reason,
+                    attemptId,
+                    laneId,
+                    ...(prov ? { model: prov } : {}),
+                    summary: decision.summary,
+                  });
+                }
+                await blockRun(runId, decision.summary, decision.tag, decision.reason);
                 break;
+              } else {
+                log(
+                  `run ${runId} attempt ${attemptId} error (${decision.streak}/${decision.maxErrors}): ${message}`,
+                );
+                publishLive(runId, { type: "control.trial_error", attemptId, laneId, message });
               }
             }
             await sleep(opts.trialPollMs ?? 200, signal);
@@ -2082,7 +2224,13 @@ export async function bootControlRuntime(
           } else {
             stopRunLoop(ev.runId, ev.status);
             stopBootstrapLoop(ev.runId, ev.status);
-            if (ev.status === "closed") bootstrapLogBuffer.clear(ev.runId);
+            if (ev.status === "completed") {
+              steeringRegistry.clearRun(ev.runId);
+            } else if (ev.status === "closed") {
+              bootstrapLogBuffer.clear(ev.runId);
+              runLiveBuffer.clear(ev.runId);
+              steeringRegistry.clearRun(ev.runId);
+            }
           }
         } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
           abortActiveWorkerTurn(ev.runId);
@@ -2230,7 +2378,9 @@ export async function bootControlRuntime(
       onPluginUninstall,
       onPluginSetEnabled,
       onReverifyMachine: reverifyMachineWall,
+      onTerminalInput: (input) => steeringRegistry.steer(input),
       getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
+      liveBuffer: runLiveBuffer,
     });
     doorRef = server.door;
     recordRef = server.record;
@@ -2470,6 +2620,8 @@ export async function bootControlRuntime(
           ]);
           activeRuns.clear();
           activeBootstraps.clear();
+          runLiveBuffer.clearAll();
+          steeringRegistry.clearAll();
           await Promise.allSettled([...pendingResumes]);
           pendingResumes.clear();
           await unloadAllPlugins();

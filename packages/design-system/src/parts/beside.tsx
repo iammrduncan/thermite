@@ -71,7 +71,7 @@ export function BesidePanel({
       ref={aside}
       aria-label={label}
       className={cn(
-        "relative flex max-w-[calc(100%-20rem)] shrink-0 flex-col border-l bg-background print:w-full! print:max-w-none print:border-0",
+        "relative flex min-h-0 max-w-[calc(100%-20rem)] shrink-0 flex-col border-l bg-background print:w-full! print:max-w-none print:border-0",
         className,
       )}
       style={{ width: width ?? defaultWidth }}
@@ -105,7 +105,7 @@ export function BesideHost({
 }) {
   return (
     <div className={cn("flex min-h-0 flex-1", className)}>
-      <div data-chat className="flex min-w-0 flex-1 flex-col">
+      <div data-chat className="flex min-h-0 min-w-0 flex-1 flex-col">
         {children}
       </div>
       {panel}

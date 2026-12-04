@@ -7,7 +7,11 @@ import type { WallPlugin } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import type { RunnerConfigFile } from "./join.ts";
 import { createNatsRunnerBus, type RunnerBus, type RunnerTransportFactory } from "./nats.ts";
-import { createHostTestWallPlugin, createWallContainerPlugin } from "./wall/index.ts";
+import {
+  createHostWallPlugin,
+  createWallContainerPlugin,
+  type WallHostOptions,
+} from "./wall/index.ts";
 import { createRunnerWorker, type RunnerDevicePlugin } from "./worker.ts";
 
 export type RunnerDaemonOptions = Readonly<{
@@ -165,17 +169,21 @@ async function readOptionalCaPem(caPath: string): Promise<string | undefined> {
   }
 }
 
-export function createWallHostPlugin(): WallPlugin {
-  return createHostTestWallPlugin({ id: "wall-host" });
+export function createWallHostPlugin(opts?: WallHostOptions): WallPlugin {
+  return createHostWallPlugin(opts);
 }
 
-function selectRunnerWall(opts: RunnerDaemonOptions, cfg: RunnerConfigFile): WallPlugin {
+function selectRunnerWall(
+  opts: RunnerDaemonOptions,
+  cfg: RunnerConfigFile,
+  onWarning?: (msg: string) => void,
+): WallPlugin {
   if (opts.wall) return opts.wall;
   if (opts.wallMode && opts.wallMode !== "container" && opts.wallMode !== "host") {
     throw new Error(`Unsupported runner wallMode "${String(opts.wallMode)}"`);
   }
   const useHost = opts.wallMode === "host" || (!opts.wallMode && cfg.wallPlugin === "wall-host");
-  if (useHost) return createWallHostPlugin();
+  if (useHost) return createWallHostPlugin(onWarning ? { onWarning } : undefined);
   return createWallContainerPlugin();
 }
 
@@ -203,7 +211,8 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   const devicePlugins = effectiveAllowed?.length
     ? filterDevicePlugins(rawDevicePlugins, effectiveAllowed)
     : rawDevicePlugins;
-  const wall = selectRunnerWall(opts, cfg);
+  const onError = opts.onError ?? createStderrErrorLogger();
+  const wall = selectRunnerWall(opts, cfg, (msg) => onError(new Error(msg), "wall_host"));
   const slug =
     !opts.transportFactory && typeof cfg.transport?.plugin === "string"
       ? cfg.transport.plugin.trim()
@@ -221,7 +230,6 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
         ...(opts.signal ? { signal: opts.signal } : {}),
       })
     : undefined;
-  const onError = opts.onError ?? createStderrErrorLogger();
   const ownsBus = !opts.bus;
   const bus =
     opts.bus ??

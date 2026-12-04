@@ -424,6 +424,7 @@ const normManifest = (i: unknown) => {
   const o1 = al(
     i,
     "device:target",
+    "editable_paths:editablePaths",
     "reviewPanel:review_panel",
     "maxRounds:max_rounds",
     "secondaryMetrics:secondary_metrics",
@@ -431,6 +432,12 @@ const normManifest = (i: unknown) => {
     "guards:guard_metrics",
     "knowledge:kb",
   );
+  if (
+    o1.editable_paths === null ||
+    (Array.isArray(o1.editable_paths) && o1.editable_paths.length === 0)
+  ) {
+    delete o1.editable_paths;
+  }
   if (o1.score !== undefined && o1.score !== null && o1.scoreExplicit === undefined)
     o1.scoreExplicit = true;
   if (isObj(o1.git)) o1.git = al(o1.git, "onChampion:on_champion");

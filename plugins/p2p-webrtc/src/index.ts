@@ -246,15 +246,20 @@ export function createP2pWebrtcPlugin(opts?: P2pWebrtcPluginOptions): {
     };
 
     // C3: serve browser-executable zero-bare-import ESM module at /v1/plugins/p2p-webrtc/ui.js.
-    t.route("GET", "/ui.js", () => ({
-      status: 200,
-      headers: {
-        "content-type": "text/javascript; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-      },
-      body: UI_CLIENT_JS,
-    }));
+    t.route(
+      "GET",
+      "/ui.js",
+      () => ({
+        status: 200,
+        headers: {
+          "content-type": "text/javascript; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
+        body: UI_CLIENT_JS,
+      }),
+      { auth: "public" },
+    );
 
     type PeerEntry = {
       peerId: S;

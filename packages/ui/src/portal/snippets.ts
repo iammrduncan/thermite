@@ -120,7 +120,9 @@ export function buildCodeSnippet(opts: SnippetOptions): string {
       const tokenExpr = rawMode ? JSON.stringify(activeToken) : 'process.env.THERMITE_TOKEN ?? ""';
       clientConfig.push(`  token: ${tokenExpr},`);
     } else if (authMode === "cookie") {
-      clientConfig.push('  credentials: "same-origin",');
+      clientConfig.push(
+        '  fetch: (url, init) => fetch(url, { ...init, credentials: "same-origin" }),',
+      );
     }
     if (internalRole) {
       clientConfig.push(

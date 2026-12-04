@@ -40,9 +40,26 @@ function jsonOf<T>(text: S, pred: (v: unknown) => v is T, msg: S): T {
   }
   return pred(p) ? p : usageErr(msg);
 }
+export function canonicalCliCommandPath(def: Api.ActionDef): S {
+  const raw = Api.cliCommandPath(def)
+    .replace(/^thermite\s+/, "")
+    .trim();
+  const segs = raw.split(/\s+/).filter(Boolean);
+  if (segs.length >= 2) {
+    const [group, ...rest] = segs;
+    return `thermite ${group} ${rest.join("-").replaceAll("_", "-")}`;
+  }
+  const parts = def.name.split(".");
+  const group = parts[0] ?? "core";
+  const sub = (parts.slice(1).join("-") || "run").replaceAll("_", "-");
+  return `thermite ${group} ${sub}`;
+}
 export function buildGeneratedCommands(): readonly GeneratedCommand[] {
   return Api.CORE_ACTIONS.map((def) => {
-    const cli = Api.cliCommandPath(def).slice(9).trim().split(/\s+/);
+    const cli = Api.cliCommandPath(def)
+      .replace(/^thermite\s+/, "")
+      .trim()
+      .split(/\s+/);
     const parts = def.name.split(".");
     const group = parts[0] ?? cli[0] ?? "core";
     const subcommand = (parts.slice(1).join("-") || cli.slice(1).join("-")).replaceAll("_", "-");
@@ -141,19 +158,34 @@ export async function parseFlags(
   }
   return { values, positionals };
 }
-export async function parseSchemaArgs(cmd: GeneratedCommand, args: readonly S[], ctx: CliContext) {
-  const [props, label] = [getProps(cmd.schema), `thermite ${cmd.canonicalPath.join(" ")}`];
+export async function parseObjectSchemaArgs(
+  schema: Api.JsonSchema,
+  pathParams: readonly S[],
+  label: S,
+  args: readonly S[],
+  ctx: CliContext,
+) {
+  const props = getProps(schema);
   const { values, positionals } = await parseFlags(args, props, ctx.io.cwd, label, true);
   if (Object.hasOwn(props, "token") && values.token === undefined && ctx.cliTokens.length)
     values.token = ctx.cliTokens.at(-1);
-  const unbound = cmd.pathParams.filter((p) => values[p] === undefined);
+  const unbound = pathParams.filter((p) => values[p] === undefined);
   if (positionals.length > unbound.length)
     usageErr(`Unexpected argument "${positionals[unbound.length]}" for "${label}".`);
   for (let i = 0; i < positionals.length; i += 1)
     if (unbound[i]) values[unbound[i] as S] = positionals[i];
-  const miss = [...getReq(cmd.schema, props)].filter((k) => values[k] === undefined);
+  const miss = [...getReq(schema, props)].filter((k) => values[k] === undefined);
   if (miss.length) usageErr(`Missing required: ${miss.map((k) => `--${toKebab(k)}`).join(", ")}.`);
   return values;
+}
+export async function parseSchemaArgs(cmd: GeneratedCommand, args: readonly S[], ctx: CliContext) {
+  return parseObjectSchemaArgs(
+    cmd.schema,
+    cmd.pathParams,
+    `thermite ${cmd.canonicalPath.join(" ")}`,
+    args,
+    ctx,
+  );
 }
 export function renderFlagsHelp(props: Props, req = new Set<S>(), pos: readonly S[] = []) {
   return Object.entries(props).map(([k, p]) => {

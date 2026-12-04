@@ -99,7 +99,9 @@ export function createNetWireguardPlugin(opts?: NetWireguardPluginOptions) {
     const defTun =
       opts?.controlTunnelIp ?? (t.settings.controlTunnelIp?.trim() || "198.51.100.1/32");
     const defEp = opts?.controlEndpoint ?? (t.settings.controlEndpoint?.trim() || undefined);
-    t.route("GET", "/ui.js", () => ({ status: 200, headers: UI_HDR, body: UI_JS }));
+    t.route("GET", "/ui.js", () => ({ status: 200, headers: UI_HDR, body: UI_JS }), {
+      auth: "public",
+    });
     t.registerActions([
       definePluginAction(tsD, async () => {
         const r = await TS.probeTailscale(opts?.tailscale);

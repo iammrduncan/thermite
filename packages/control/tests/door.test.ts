@@ -458,10 +458,14 @@ test("control door: auth, REST + ThermiteClient, MCP policy filtering, revocatio
             (i) => ({ echoed: i.text }),
           ),
         ]);
-        t.route("GET", "/ping", () => ({ status: 200, body: { pong: true } }));
-        t.socket("/ws", (ws) => {
-          ws.onMessage((d) => ws.send(`echo:${String(d)}`));
-        });
+        t.route("GET", "/ping", () => ({ status: 200, body: { pong: true } }), { auth: "public" });
+        t.socket(
+          "/ws",
+          (ws) => {
+            ws.onMessage((d) => ws.send(`echo:${String(d)}`));
+          },
+          { auth: "public" },
+        );
       },
     });
     const echoRes = await postJson(

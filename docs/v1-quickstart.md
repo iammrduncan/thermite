@@ -367,6 +367,26 @@ thermite runs update-config <runId> \
 
 In the Web UI, pick models across **any connected provider** in **Campaigns › New campaign** (`Model` section with collapsed `Role overrides & fallback` covering `Worker`, `Planner`, `Teacher 1..5`, `Combiner`, `Auditor`, `Strategist`, `Reviewer`, and `Fallback`) or switch live from the **Run Workspace** topbar Model button (with auto-clearing `Next attempt` strip + `Undo`, and 1-click **Change model → Save & resume** recovery if a provider rejects a model with `model_not_found`). Raw provider credentials and `baseUrl` remain strictly rejected by `providers.update` and MCP; editing a provider's custom `baseUrl` in place is restricted to the owner-session-only **Setup › Providers › Edit endpoint** route (`PATCH /v1/providers/:providerId/endpoint`). Internal `run_worker` / `run_advisor` agents stay structurally blocked from the Control Door and Judge.
 
+### Live Trace: Agent Thread View & Live Steering
+
+Open the **Live trace** tab on any active or completed run to follow workers, planners, and advisors without outer page scrolling (at both `1440px` desktop and `390px` mobile):
+
+- **`Agent | Events` toggle** *(saved in `localStorage`)*:
+  - **Agent view:** A single-rail CLI stream scoped to **one lane/actor at a time** (`planner`, `lane-1`, `lane-2`, `advisor` tabs with live status dots — no interleaved `"All"` feed) rendering streaming Markdown, compact 1-line tool rows with durations, folded reasoning blocks, and left-aligned `> ...` operator steers. Hydrates with zero gaps from both persisted `DomainEvent` history (for reloads and completed runs) and Control's bounded in-memory `RunLiveBuffer` (`25` turns / `256 KiB` per active run) delivered inline as the first SSE `snapshot` frame on `GET /v1/runs/:runId/live`.
+  - **Events view:** Chronological (`tail -f`) stream with `"All"` + per-lane filters, consecutive delta coalescing (`×N`), and a 300-row windowed tail (`Show earlier`) plus a `Jump to latest` button when scrolled up.
+- **Viewport-locked bottom-docked steering composer:** Anchored across both Agent view and Events view inside `ThreadViewport` / `SteeringComposer` (`M.KpiStrip` hides on `Live trace` for maximum reading height). Selecting a lane in Agent view automatically syncs the composer's target lane, with an explicit `"All lanes"` override:
+  - Plain **Send** (`Enter` on desktop, `Shift+Enter` for newline; tap **Send** on mobile) calls `terminal.input` (`POST /v1/runs/:runId/terminal`), routing straight into `HarnessSession.steer()` (`delivery: "live"`) for active lanes or queueing 1 turn (`delivery: "queued"`) for idle lanes or paused runs (`"All lanes"` broadcasts live to active lanes and queues idle lanes; completed/closed runs reject with `409`).
+  - Opt-in **Keep as active rule** (`Focus` / `Avoid` / `Constraint`, OFF by default and auto-resetting OFF after saving) persists a directive via `runs.directives_mutate` (`POST /v1/runs/:runId/directives`).
+- **Deduplicated Inspector on `Live trace`:** When on `Live trace`, the right Inspector drawer shows only **Diff** (suppressing duplicate `Live trace` and `Steer & rules` tabs), while the topbar **Rules** button toggles a compact in-place popover to view and dismiss active rules. On `Summary`, `Attempts`, `Results`, and `Journal`, the Inspector retains all 3 tabs (`Live trace` read-only `Agent | Events`, `Diff`, and `Steer & rules`).
+
+```sh
+# Steer an active lane (or omit --lane-id to broadcast to all active lanes / queue idle lanes)
+thermite terminal input --run-id <runId> --lane-id lane-1 --data "Focus on register tiling next"
+
+# Save or dismiss a persistent prompt directive
+thermite runs directives-mutate --run-id <runId> --action add --kind focus --instruction "Avoid unaligned loads"
+```
+
 ### Setup › Plugins (Installed vs. Available & Deterministic Fingerprints)
 
 **Setup › Plugins** separates **Installed plugins** (with Enable/Disable toggles via `plugins.set_enabled`, Uninstall, and a `Default` badge for plugins seeded via `THERMITE_ENABLE_PLUGINS`) from **Available bundled plugins** discovered from `plugins/` (with 1-click Install). Unknown plugin sources are rejected by `plugins.install` instead of inserting placeholder rows. Every plugin row, Setup plugin tab, and sidebar plugin tab renders a deterministic `<PluginIcon>` bloom fingerprint that adapts automatically to both Light and Dark themes.

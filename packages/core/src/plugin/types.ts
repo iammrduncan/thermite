@@ -1,6 +1,6 @@
 import type { CoreActionName, InputOf, OutputOf, PluginActionBinding } from "../api/index.ts";
 import type { DeviceInfo, DomainEvent, RunMode, Verdict } from "../machine/index.ts";
-import type { PolicyGrant } from "../policy/index.ts";
+import type { Capability, PolicyGrant } from "../policy/index.ts";
 import type { HarnessPlugin } from "./harness.ts";
 import type { KbPluginHooks } from "./kb.ts";
 import type { WallPlugin } from "./wall.ts";
@@ -53,6 +53,12 @@ export type JudgeEvalContext = Ev1 & Ev2;
 type JudgeOut = { verdict: Verdict; judgePlugin: string; judgeVersion: string };
 type J1 = { calibrateAA(): P<JudgeCalibrationReport> };
 export type JudgePlugin = IdVer & J1 & { evaluate(ctx: JudgeEvalContext): P<JudgeOut> };
+export type PluginEndpointAuth =
+  | "public"
+  | "authenticated"
+  | "owner"
+  | { readonly capability: Capability };
+export type PluginEndpointOptions = R<{ readonly auth?: PluginEndpointAuth }>;
 export type PluginRoute = (req: RouteReq) => RouteRes | P<RouteRes>;
 export type PluginSocketHandler = (ws: Sock, req: SockReq) => void | P<void>;
 type SetupRet = void | Cleanup | P<void> | P<Cleanup | undefined>;
@@ -64,8 +70,11 @@ type A3 = { log(...p: unknown[]): void; provide(api: Row): void };
 type A4 = { need<T = Row>(name: string): T | null; dependents(): readonly Dep[] };
 type A5 = { onEvent<K extends DomainEvent["type"] | "*">(f: K, fn: EvFn<K>): void };
 type A6 = { registerActions(a: readonly PluginActionBinding[]): void; callAction: Call };
-type A7 = { route(m: string, p: string, h: PluginRoute): void };
-type A8 = { socket(p: string, h: PluginSocketHandler): void; registerJudge(j: JudgePlugin): void };
+type A7 = { route(m: string, p: string, h: PluginRoute, o?: PluginEndpointOptions): void };
+type A8 = {
+  socket(p: string, h: PluginSocketHandler, o?: PluginEndpointOptions): void;
+  registerJudge(j: JudgePlugin): void;
+};
 type A9 = { registerHarness(h: HarnessPlugin): void; registerDevice(d: DevicePlugin): void };
 type A10 = { registerCompute(c: ComputePlugin): void; registerWall(w: WallPlugin): void };
 type ApiCore = A1 & A2 & A3 & A4 & A5;

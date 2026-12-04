@@ -1,0 +1,3989 @@
+<!doctype html>
+<html lang="en" data-theme="light" class="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z' fill='%23f0712a' stroke='%23111315' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z' fill='%23ffcf94'/%3E%3Cpath d='M33 26C33 26 35.83 29.08 37.5 31C39.17 32.92 41.75 35.08 43 37.5C44.25 39.92 45.17 42.92 45 45.5C44.83 48.08 44.17 51.25 42 53C39.83 54.75 35.33 56 32 56C28.67 56 24.17 54.75 22 53C19.83 51.25 19.17 48.08 19 45.5C18.83 42.92 19.75 39.83 21 37.5C22.25 35.17 24.5 33.42 26.5 31.5C28.5 29.58 33 26 33 26Z' fill='%23fff6da'/%3E%3Cellipse cx='20.4' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='43.6' cy='48.2' rx='3.6' ry='2.1' fill='%23ffad7c' opacity='0.9'/%3E%3Cellipse cx='25' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='23.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cellipse cx='39' cy='41.5' rx='3.8' ry='5.1' fill='%23111315'/%3E%3Ccircle cx='37.63' cy='39.26' r='1.05' fill='%23fdfdfd'/%3E%3Cpath d='M28.2 47.6Q32 48.2 35.8 47.6Q35.65 52.4 32 52.55Q28.35 52.4 28.2 47.6Z' fill='%23642d24' stroke='%23111315' stroke-width='1.4' stroke-linejoin='round'/%3E%3Cpath d='M30.1 51.56Q32 49.82 33.9 51.56Q32 52.48 30.1 51.56Z' fill='%23df482e'/%3E%3C/svg%3E" />
+<title>Thermite v1 — Live Trace Agent Thread Mockup (Magnesium)</title>
+<style>
+/* ==========================================================================
+   @iammrduncan/magnesium — Thermite Preset Tokens (packages/design-system/src/theme/presets/thermite.css)
+   OKLCH neutral surfaces · Restrained flame accent · 4px / 6px / 8px geometry
+   Zero external fonts/CDNs · Viewport-locked 100dvh · Zero outer page scroll
+   ========================================================================== */
+:root {
+  --sans-font: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --mono-font: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-xl: 8px;
+  --thread-col-max: 896px;
+
+  /* Preview chrome bar */
+  --chrome-bg: oklch(0.145 0 0);
+  --chrome-surface: oklch(0.205 0 0);
+  --chrome-border: oklch(1 0 0 / 14%);
+  --chrome-text: oklch(0.985 0 0);
+  --chrome-quiet: oklch(0.73 0 0);
+  --chrome-flame: #fb923c;
+
+  /* Magnesium Light (Thermite preset) */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --sidebar: oklch(0.972 0 0);
+  --surface-header: oklch(0.96 0 0);
+  --muted: oklch(0.948 0 0);
+  --soft: oklch(0.36 0 0);
+  --quiet: oklch(0.5 0 0);
+  --border: oklch(0.885 0 0);
+  --input: oklch(0.835 0 0);
+  --ring: #b83c0a;
+
+  --primary: #b83c0a;
+  --primary-hover: #9f3207;
+  --primary-foreground: #ffffff;
+  --brand-accent: #b83c0a;
+  --brand-accent-tint: #fff1e2;
+  --brand-mark: #f0712a;
+
+  --good: #147538;
+  --good-tint: #e8f7ee;
+  --working: #1d4ed8;
+  --working-tint: #e8effe;
+  --needs: #a64b08;
+  --needs-tint: #fdf1dc;
+  --needs-card: #fff8eb;
+  --needs-edge: #e5c37e;
+  --wrong: #b91c1c;
+  --wrong-tint: #fdecec;
+  --wrong-edge: #ebb2b2;
+  --idle: #525252;
+  --idle-tint: #f5f5f5;
+  --idle-mark: #737373;
+
+  --code-bg: oklch(0.972 0 0);
+  --diff-add-bg: #e8f7ee;
+  --diff-add-ink: #147538;
+  --diff-del-bg: #fdecec;
+  --diff-del-ink: #b91c1c;
+
+  --toast: oklch(0.145 0 0);
+  --toast-foreground: oklch(0.985 0 0);
+  --scrim: rgb(0 0 0 / 0.36);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.08);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.12);
+}
+
+html[data-theme="dark"] {
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --sidebar: oklch(0.175 0 0);
+  --surface-header: oklch(0.245 0 0);
+  --muted: oklch(0.28 0 0);
+  --soft: oklch(0.83 0 0);
+  --quiet: oklch(0.73 0 0);
+  --border: oklch(1 0 0 / 14%);
+  --input: oklch(1 0 0 / 20%);
+  --ring: #fb923c;
+
+  --primary: #f0712a;
+  --primary-hover: #ff823d;
+  --primary-foreground: #0a0a0a;
+  --brand-accent: #fb923c;
+  --brand-accent-tint: #351d0e;
+  --brand-mark: #f0712a;
+
+  --good: #4ade80;
+  --good-tint: #132e1d;
+  --working: #60a5fa;
+  --working-tint: #172744;
+  --needs: #fbbf24;
+  --needs-tint: #332410;
+  --needs-card: #2c200e;
+  --needs-edge: #6b5220;
+  --wrong: #f87171;
+  --wrong-tint: #381919;
+  --wrong-edge: #6e2d2d;
+  --idle: #a3a3a3;
+  --idle-tint: #262626;
+  --idle-mark: #737373;
+
+  --code-bg: oklch(0.185 0 0);
+  --diff-add-bg: #132e1d;
+  --diff-add-ink: #4ade80;
+  --diff-del-bg: #381919;
+  --diff-del-ink: #f87171;
+
+  --toast: oklch(0.985 0 0);
+  --toast-foreground: oklch(0.145 0 0);
+  --scrim: rgb(0 0 0 / 0.56);
+  --elev-md: 0 8px 24px rgb(0 0 0 / 0.32);
+  --elev-dialog: 0 16px 40px rgb(0 0 0 / 0.44);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--sans-font);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--foreground);
+  background: var(--background);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: inherit; text-decoration: none; }
+.mono { font-family: var(--mono-font); }
+.tabular { font-variant-numeric: tabular-nums; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+/* ==========================================================================
+   Subtle Collapsible Preview Chrome Bar (34px, zero outer scroll)
+   ========================================================================== */
+.preview-bar {
+  flex: 0 0 auto;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--chrome-border);
+  color: var(--chrome-text);
+  overflow-x: auto;
+  scrollbar-width: none;
+  z-index: 60;
+}
+.preview-bar::-webkit-scrollbar { display: none; }
+.preview-bar.hidden { display: none; }
+
+.preview-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: -0.01em;
+}
+.preview-brand .tag {
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--chrome-quiet);
+}
+
+.preview-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.preview-group {
+  display: inline-flex;
+  align-items: center;
+  background: var(--chrome-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: var(--r-sm);
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.preview-group button {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--chrome-quiet);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.preview-group button:hover { color: var(--chrome-text); }
+.preview-group button[aria-pressed="true"] {
+  background: oklch(0.3 0 0);
+  color: var(--chrome-text);
+  font-weight: 600;
+}
+.preview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-surface);
+  color: var(--chrome-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.preview-btn:hover { background: oklch(0.26 0 0); }
+.preview-btn[aria-pressed="true"] {
+  border-color: var(--chrome-flame);
+  color: var(--chrome-flame);
+}
+
+.preview-restore {
+  position: fixed;
+  top: 6px;
+  right: 8px;
+  z-index: 80;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-bg);
+  color: var(--chrome-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  display: none;
+}
+.preview-restore.visible { display: inline-flex; align-items: center; gap: 4px; }
+
+/* ==========================================================================
+   Thermite Frame / App Shell (Locked inside remaining 100dvh)
+   ========================================================================== */
+.app-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+  background: var(--background);
+}
+
+.icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.icon-sm { width: 13px; height: 13px; }
+.icon-xs { width: 12px; height: 12px; }
+
+/* Sidebar */
+.app-sidebar {
+  width: 224px;
+  flex: 0 0 224px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  z-index: 30;
+}
+.sidebar-head {
+  height: 52px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14.5px;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+.sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-foot {
+  flex: 0 0 auto;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.nav-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-line:hover { background: var(--muted); color: var(--foreground); }
+.nav-line.active { background: var(--muted); color: var(--foreground); font-weight: 600; }
+.nav-line.active .icon { color: var(--brand-accent); }
+.nav-line .icon { color: var(--quiet); }
+.nav-count {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+.nav-list {
+  list-style: none;
+  margin: 2px 0 6px 13px;
+  padding: 0 0 0 8px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 29px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.nav-item:hover { background: var(--muted); color: var(--foreground); }
+.nav-item.active { background: var(--muted); color: var(--foreground); font-weight: 600; }
+.nav-delta {
+  margin-left: auto;
+  font-family: var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.nav-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 6px 4px;
+}
+.avatar-sq {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-sm);
+  background: var(--foreground);
+  color: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono-font);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.sidebar-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 25;
+}
+
+/* Mobile PhoneBar */
+.phone-bar {
+  display: none;
+  height: 44px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+}
+.phone-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* ==========================================================================
+   Workbench Shell (Main + Optional BesidePanel Inspector)
+   ========================================================================== */
+.workbench-inset {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.workbench-split {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+
+.workbench-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--background);
+}
+
+/* WorkbenchBar (52px desktop, 46px mobile) */
+.wb-bar {
+  flex: 0 0 auto;
+  min-height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.wb-ident {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.wb-crumb {
+  font-size: 12.5px;
+  color: var(--quiet);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+  min-width: 0;
+}
+.wb-meta {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  position: relative;
+}
+
+/* WorkbenchSubbar (42px single-row overflow-x-auto) */
+.wb-subbar {
+  flex: 0 0 auto;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.wb-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 18px;
+  height: 100%;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+}
+.wb-tabs::-webkit-scrollbar { display: none; }
+.wb-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wb-tab:hover { color: var(--foreground); }
+.wb-tab[aria-selected="true"] {
+  color: var(--foreground);
+  font-weight: 600;
+  border-bottom-color: var(--foreground);
+}
+.wb-tab .count {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--quiet);
+}
+.wb-sub-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   Shared Magnesium Controls (4px / 6px / 8px)
+   ========================================================================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
+}
+.btn:hover:not(:disabled) { background: var(--muted); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-sm { height: 28px; padding: 0 9px; font-size: 12px; }
+.btn-xs { height: 24px; padding: 0 7px; font-size: 11.5px; border-radius: var(--r-sm); }
+.btn-icon { width: 28px; height: 28px; padding: 0; }
+.btn-ghost { border-color: transparent; background: transparent; color: var(--soft); }
+.btn-ghost:hover:not(:disabled) { background: var(--muted); color: var(--foreground); }
+.btn-ghost[aria-pressed="true"] { background: var(--muted); color: var(--foreground); }
+.btn-danger { border-color: var(--wrong-edge); color: var(--wrong); background: var(--background); }
+.btn-danger:hover:not(:disabled) { background: var(--wrong-tint); }
+.btn-main {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+}
+.btn-main:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.dot-good { background: var(--good); }
+.dot-working { background: var(--working); }
+.dot-needs { background: var(--needs); }
+.dot-wrong { background: var(--wrong); }
+.dot-idle { background: var(--idle-mark); }
+
+.status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tone-good { color: var(--good); }
+.tone-working { color: var(--working); }
+.tone-needs { color: var(--needs); }
+.tone-wrong { color: var(--wrong); }
+.tone-idle { color: var(--quiet); }
+
+/* Segmented Control (Magnesium) */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.segmented button {
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--soft);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.segmented button:hover { color: var(--foreground); }
+.segmented button[aria-selected="true"] {
+  background: var(--background);
+  color: var(--foreground);
+  font-weight: 600;
+  box-shadow: 0 1px 1px rgb(0 0 0 / 0.08);
+}
+
+/* Overflow Popover (mobile WorkbenchBar) */
+.overflow-menu {
+  position: absolute;
+  top: 34px;
+  right: 0;
+  min-width: 170px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--elev-md);
+  padding: 4px;
+  z-index: 45;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+.overflow-menu.open { display: flex; }
+.overflow-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.overflow-menu button:hover { background: var(--muted); }
+.overflow-menu button.danger { color: var(--wrong); }
+
+/* Active Rules Popover (in-place on Live trace; zero duplicate right-drawer form) */
+.rules-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(360px, calc(100vw - 24px));
+  max-height: min(380px, calc(100dvh - 140px));
+  display: none;
+  flex-direction: column;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--elev-dialog);
+  z-index: 50;
+  overflow: hidden;
+}
+.rules-popover.open { display: flex; }
+.rules-popover-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.rules-popover-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rules-popover-foot {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 11px;
+  color: var(--quiet);
+}
+
+/* Lightweight Non-Live Tab Views (Summary / Attempts / Results / Journal) */
+.run-alt-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px;
+  background: var(--background);
+}
+.run-alt-inner {
+  width: 100%;
+  max-width: var(--thread-col-max);
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+  overflow: hidden;
+}
+.kpi-cell {
+  padding: 10px 12px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.kpi-cell:last-child { border-right: 0; }
+.kpi-label { font-size: 11px; color: var(--quiet); }
+.kpi-val {
+  font-family: var(--mono-font);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+.kpi-sub { font-family: var(--mono-font); font-size: 11px; color: var(--quiet); }
+.alt-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.alt-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.alt-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+.alt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.alt-table th, .alt-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.alt-table th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--quiet);
+  background: var(--sidebar);
+}
+.alt-table tr:last-child td { border-bottom: 0; }
+
+/* ==========================================================================
+   Disconnected / Status Banner (shrink-0)
+   ========================================================================== */
+.stream-banner {
+  flex: 0 0 auto;
+  display: none;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.stream-banner.visible { display: block; }
+.stream-banner-inner {
+  width: 100%;
+  max-width: var(--thread-col-max);
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.stream-banner.tone-wrong {
+  background: var(--wrong-tint);
+  border-bottom-color: var(--wrong-edge);
+  color: var(--wrong);
+}
+.stream-banner.tone-needs {
+  background: var(--needs-tint);
+  border-bottom-color: var(--needs-edge);
+  color: var(--needs);
+}
+
+/* ==========================================================================
+   TraceFilterBar (40px desktop single-row; 2 compact rows on < 960px)
+   ========================================================================== */
+.trace-bar {
+  flex: 0 0 auto;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.trace-bar-primary {
+  width: 100%;
+  max-width: var(--thread-col-max);
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.trace-lanes {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+}
+.trace-lanes::-webkit-scrollbar { display: none; }
+
+.lane-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--soft);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.lane-pill:hover { background: var(--muted); color: var(--foreground); }
+.lane-pill[aria-selected="true"] {
+  background: var(--background);
+  border-color: var(--input);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.lane-live-tag {
+  font-family: var(--sans-font);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--good);
+}
+
+.trace-bar-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.trace-search {
+  height: 26px;
+  width: 170px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12px;
+}
+.trace-search::placeholder { color: var(--quiet); }
+
+/* ==========================================================================
+   ThreadViewport (Scrollable Stream + Floating Jump to Latest + Docked Composer)
+   ========================================================================== */
+.thread-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  background: var(--background);
+}
+
+.thread-scroller-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.thread-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 14px 16px 44px;
+}
+@container (min-width: 960px) {
+  .thread-scroll {
+    scrollbar-gutter: stable both-edges;
+  }
+}
+.thread-scroll.events-mode {
+  padding: 0 16px 44px;
+}
+
+.thread-rail {
+  width: 100%;
+  max-width: var(--thread-col-max);
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Floating Jump to latest pill (size="sm", never icon-only) */
+.jump-latest-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: none;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--input);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--elev-md);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.jump-latest-btn:hover { background: var(--muted); }
+.jump-latest-btn.visible { display: inline-flex; }
+
+/* ==========================================================================
+   CLI-Style Agent Stream Elements (Single Left-Aligned Rail — Zero Chat Bubbles)
+   ========================================================================== */
+.turn-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.turn-block:last-child { border-bottom: 0; }
+
+.turn-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--quiet);
+}
+.turn-actor {
+  font-family: var(--mono-font);
+  font-weight: 600;
+  color: var(--foreground);
+}
+.turn-model {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+}
+.turn-sep { color: var(--border); }
+.turn-meta {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--quiet);
+  margin-left: auto;
+}
+
+/* Collapsible Reasoning Row */
+.step-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.reasoning-row,
+.tool-row {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-sm);
+}
+.reasoning-trigger,
+.tool-trigger {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 26px;
+  padding: 2px 6px;
+  margin: 0 -6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+.reasoning-trigger:hover,
+.tool-trigger:hover { background: var(--muted); }
+
+.chev {
+  width: 12px;
+  height: 12px;
+  color: var(--quiet);
+  flex-shrink: 0;
+  transition: transform 110ms ease;
+}
+.is-open > .reasoning-trigger .chev,
+.is-open > .tool-trigger .chev { transform: rotate(90deg); }
+
+.reasoning-label {
+  font-size: 12px;
+  color: var(--quiet);
+  font-weight: 500;
+}
+.reasoning-body {
+  display: none;
+  margin: 4px 0 4px 12px;
+  padding: 7px 10px;
+  border-left: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--soft);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.is-open > .reasoning-body { display: block; }
+
+/* Dense 1-line Tool Row */
+.tool-verb {
+  font-family: var(--mono-font);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+  flex-shrink: 0;
+}
+.tool-gist {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--quiet);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.tool-dur {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--quiet);
+  flex-shrink: 0;
+  margin-left: 6px;
+}
+.tool-body {
+  display: none;
+  margin: 4px 0 6px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--code-bg);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--soft);
+  overflow-x: auto;
+}
+.is-open > .tool-body { display: flex; flex-direction: column; gap: 6px; }
+.tool-body-lbl {
+  font-family: var(--sans-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--quiet);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.tool-body pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Assistant Markdown Prose */
+.md-prose {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--foreground);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.md-prose h3 {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.md-prose p { margin: 0; }
+.md-prose ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.md-prose li { color: var(--soft); }
+.md-prose li strong { color: var(--foreground); font-weight: 600; }
+.md-prose code {
+  font-family: var(--mono-font);
+  font-size: 12px;
+  padding: 1px 4px;
+  border-radius: var(--r-sm);
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+/* Fenced Code Block with Copy Button */
+.code-block {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+}
+.code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--soft);
+  font-family: var(--sans-font);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.code-copy:hover { background: var(--muted); color: var(--foreground); }
+.code-block pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--mono-font);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  color: var(--foreground);
+}
+.code-line-add {
+  display: block;
+  margin: 0 -12px;
+  padding: 0 12px;
+  background: var(--diff-add-bg);
+  color: var(--diff-add-ink);
+}
+.code-line-del {
+  display: block;
+  margin: 0 -12px;
+  padding: 0 12px;
+  background: var(--diff-del-bg);
+  color: var(--diff-del-ink);
+}
+
+/* Streaming Caret (only active when running; honors prefers-reduced-motion) */
+.stream-caret {
+  display: inline-block;
+  width: 6px;
+  height: 13px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: var(--foreground);
+  border-radius: 1px;
+  animation: caret-blink 1.05s steps(2, start) infinite;
+}
+@keyframes caret-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0.15; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stream-caret { animation: none; opacity: 0.7; }
+}
+
+/* Left-Aligned Operator Steer Prompt Block (NEVER a right-aligned chat bubble) */
+.operator-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--brand-accent);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+}
+.operator-prompt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--foreground);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.operator-chevron {
+  font-family: var(--mono-font);
+  font-weight: 600;
+  color: var(--brand-accent);
+  flex-shrink: 0;
+  user-select: none;
+}
+.operator-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--quiet);
+  padding-left: 16px;
+}
+
+.delivery-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--background);
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.delivery-tag.live { color: var(--good); border-color: color-mix(in srgb, var(--good) 35%, var(--border)); }
+.delivery-tag.queued { color: var(--needs); border-color: var(--needs-edge); }
+.delivery-tag.rule { color: var(--working); border-color: color-mix(in srgb, var(--working) 35%, var(--border)); }
+
+/* Inline Notices & Milestones */
+.notice-hairline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--sidebar);
+  font-size: 12px;
+  color: var(--quiet);
+}
+.notice-hairline.amber {
+  background: var(--needs-card);
+  border-color: var(--needs-edge);
+  border-left: 2px solid var(--needs);
+  color: var(--needs);
+}
+.notice-hairline.milestone {
+  border-left: 2px solid var(--good);
+  color: var(--foreground);
+}
+.notice-hairline.muted-done {
+  border-left: 2px solid var(--idle-mark);
+  color: var(--soft);
+}
+.inline-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand-accent);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.inline-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* ==========================================================================
+   Events View (Chronological tail -f, Coalesced Deltas, Show Earlier)
+   ========================================================================== */
+.events-wrap {
+  width: 100%;
+  max-width: var(--thread-col-max);
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+}
+.show-earlier-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+}
+.event-list {
+  display: flex;
+  flex-direction: column;
+}
+.event-row {
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.event-row-btn {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 6px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  font-size: 12px;
+}
+.event-row-btn:hover { background: var(--sidebar); }
+.ev-time {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--quiet);
+  flex-shrink: 0;
+}
+.ev-actor {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--foreground);
+  width: 68px;
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ev-kind {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--soft);
+  width: 118px;
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ev-summary {
+  color: var(--soft);
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ev-coalesce {
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--soft);
+  flex-shrink: 0;
+}
+.ev-body {
+  display: none;
+  padding: 0 6px 10px 88px;
+}
+.event-row.is-open .ev-body { display: block; }
+.ev-body pre {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--code-bg);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ==========================================================================
+   Bottom-Docked CLI SteeringComposer (Anchored on BOTH Agent & Events Views)
+   ========================================================================== */
+.composer-dock {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  background: var(--background);
+  padding: 8px 16px max(8px, env(safe-area-inset-bottom));
+}
+
+.composer-readonly {
+  display: none;
+  width: 100%;
+  max-width: var(--thread-col-max);
+  margin-inline: auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-size: 12.5px;
+  color: var(--quiet);
+}
+.composer-dock.is-readonly .composer-readonly { display: flex; }
+.composer-dock.is-readonly .composer-box { display: none; }
+
+.composer-box {
+  width: 100%;
+  max-width: var(--thread-col-max);
+  margin-inline: auto;
+  border: 1px solid var(--input);
+  border-radius: var(--r-md);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  transition: border-color 100ms ease;
+}
+.composer-box:focus-within {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 1px var(--ring);
+}
+
+.composer-input-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px 4px;
+}
+.composer-prompt-sigil {
+  font-family: var(--mono-font);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--brand-accent);
+  line-height: 1.45;
+  user-select: none;
+  flex-shrink: 0;
+}
+.composer-textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 22px;
+  max-height: 168px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 14px;
+  line-height: 1.45;
+  resize: none;
+  outline: none;
+  overflow-y: auto;
+}
+.composer-textarea:focus-visible { outline: none; }
+.composer-textarea::placeholder { color: var(--quiet); }
+
+.composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 8px 6px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+  border-bottom-left-radius: calc(var(--r-md) - 1px);
+  border-bottom-right-radius: calc(var(--r-md) - 1px);
+}
+.composer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.target-select {
+  height: 26px;
+  padding: 0 22px 0 8px;
+  border: 1px solid var(--input);
+  border-radius: var(--r-sm);
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23737373' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 6px center;
+}
+
+.rule-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--soft);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.rule-toggle input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.rule-kind-group {
+  display: none;
+  align-items: center;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 1px;
+  gap: 1px;
+}
+.rule-kind-group.visible { display: inline-flex; }
+.rule-kind-group button {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--soft);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.rule-kind-group button[aria-pressed="true"] {
+  background: var(--background);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.composer-hint {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Inspector BesidePanel (390px desktop; overlay drawer on <= 960px)
+   ========================================================================== */
+.inspector-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 35;
+}
+.beside-panel {
+  width: 390px;
+  flex: 0 0 390px;
+  min-height: 0;
+  display: none;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--background);
+  overflow: hidden;
+  z-index: 40;
+}
+.beside-panel.open { display: flex; }
+
+.beside-head {
+  height: 40px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.beside-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+  height: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+}
+.beside-tabs::-webkit-scrollbar { display: none; }
+.beside-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--quiet);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  padding: 0;
+}
+.beside-tab:hover { color: var(--foreground); }
+.beside-tab[aria-selected="true"] {
+  color: var(--foreground);
+  font-weight: 600;
+  border-bottom-color: var(--foreground);
+}
+
+/* Inspector Trace Tab: dedicated non-scrolling flex container */
+.beside-trace-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+}
+.beside-trace-wrap.active { display: flex; }
+
+.beside-trace-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.beside-trace-lanes {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.beside-trace-lanes::-webkit-scrollbar { display: none; }
+.beside-trace-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px 16px;
+}
+.beside-trace-scroll .ev-body {
+  padding: 0 2px 8px 2px;
+}
+.beside-trace-foot {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 11.5px;
+  color: var(--quiet);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Inspector Scrollable Tabs (Diff & Steer Rules) */
+.beside-scroll-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: none;
+  flex-direction: column;
+  gap: 12px;
+}
+.beside-scroll-pane.active { display: flex; }
+
+.diff-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: var(--code-bg);
+}
+.diff-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--foreground);
+}
+.diff-card pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--mono-font);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+.rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+.rule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.rule-kind-badge {
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--foreground);
+}
+.rule-text {
+  font-size: 12.5px;
+  color: var(--soft);
+  line-height: 1.45;
+}
+
+/* Toast Notification (top-right, never overlaps docked composer or inspector footer) */
+.toast {
+  position: fixed;
+  right: 16px;
+  top: 44px;
+  z-index: 90;
+  padding: 7px 12px;
+  border-radius: var(--r-md);
+  background: var(--toast);
+  color: var(--toast-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--elev-dialog);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-4px);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+.toast.visible { opacity: 1; transform: translateY(0); }
+
+/* ==========================================================================
+   Responsive Breakpoints (Desktop 1440×900 · Tablet <= 960px · Mobile 390×844)
+   ========================================================================== */
+.desktop-only { display: inline-flex; }
+.mobile-only { display: none; }
+
+@media (max-width: 960px) {
+  .phone-bar { display: flex; }
+  .app-sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    transform: translateX(-100%);
+    transition: transform 170ms ease;
+    box-shadow: var(--elev-dialog);
+  }
+  .app-shell.drawer-open .app-sidebar { transform: translateX(0); }
+  .app-shell.drawer-open .sidebar-scrim { display: block; }
+
+  .beside-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(390px, 100%);
+    max-width: 100%;
+    box-shadow: var(--elev-dialog);
+  }
+  .beside-panel.open + .inspector-scrim,
+  .workbench-split.inspector-open .inspector-scrim { display: block; }
+
+  .trace-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 6px 12px;
+  }
+  .trace-bar-primary {
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .trace-lanes {
+    order: 2;
+    width: 100%;
+    padding-top: 2px;
+  }
+  .trace-search { display: none; }
+}
+
+@media (max-width: 767px) {
+  .desktop-only { display: none !important; }
+  .mobile-only { display: inline-flex; }
+
+  .preview-brand .tag { display: none; }
+  .preview-bar { height: 32px; padding: 0 8px; gap: 6px; }
+  .preview-group button { padding: 0 5px; font-size: 10.5px; }
+
+  .wb-bar {
+    min-height: 44px;
+    padding: 0 12px;
+    gap: 6px;
+  }
+  .wb-crumb, .wb-meta { display: none; }
+  .wb-title { font-size: 14px; }
+
+  .wb-subbar {
+    height: 38px;
+    padding: 0 12px;
+  }
+  .wb-sub-end { display: none; }
+
+  .stream-banner { padding: 7px 12px; }
+  .thread-scroll {
+    padding: 10px 12px 42px;
+    scrollbar-gutter: auto;
+  }
+  .thread-scroll.events-mode { padding: 0 12px 42px; }
+  .event-row-btn { padding: 7px 2px; gap: 6px; }
+  .ev-time { font-size: 10.5px; }
+  .ev-kind { width: 76px; }
+  .ev-actor { width: 52px; }
+  .ev-body { padding: 0 2px 8px 2px; }
+
+  .composer-dock {
+    padding: 6px 12px max(8px, env(safe-area-inset-bottom));
+  }
+  /* Locked mobile 16px floor to prevent iOS Safari auto-zoom */
+  .composer-textarea {
+    font-size: 16px;
+    max-height: 104px;
+  }
+  .composer-hint { display: none; }
+  .composer-foot { padding: 5px 8px; gap: 6px; }
+
+  .run-alt-pane { padding: 12px; }
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-cell { border-bottom: 1px solid var(--border); }
+  .kpi-cell:nth-child(2n) { border-right: 0; }
+  .kpi-cell:last-child { grid-column: 1 / -1; border-bottom: 0; border-right: 0; }
+}
+</style>
+</head>
+<body>
+
+<!-- ========================================================================
+     Subtle Preview Controls Bar (Collapsible · Zero Outer Scroll)
+     ======================================================================== -->
+<div class="preview-bar" id="previewBar" role="region" aria-label="Mockup preview controls">
+  <div class="preview-brand">
+    <svg width="15" height="15" viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a"/>
+    </svg>
+    <span>Agent Thread</span>
+    <span class="tag">Gate 4 · Magnesium</span>
+  </div>
+
+  <div class="preview-controls">
+    <div class="preview-group" role="group" aria-label="Theme">
+      <button type="button" id="btnThemeLight" data-testid="theme-light" aria-pressed="true">Light</button>
+      <button type="button" id="btnThemeDark" data-testid="theme-dark" aria-pressed="false">Dark</button>
+    </div>
+
+    <div class="preview-group" role="group" aria-label="Run state">
+      <button type="button" data-state="running" aria-pressed="true">Running</button>
+      <button type="button" data-state="paused" aria-pressed="false">Paused</button>
+      <button type="button" data-state="completed" aria-pressed="false">Completed</button>
+      <button type="button" data-state="provider_wait" aria-pressed="false">Provider wait</button>
+      <button type="button" data-state="disconnected" aria-pressed="false">Disconnected</button>
+    </div>
+
+    <button type="button" class="preview-btn" id="btnPreviewInspector" data-testid="toggle-inspector" aria-pressed="false">
+      Inspector
+    </button>
+    <button type="button" class="preview-btn" id="btnCollapsePreview" title="Hide preview controls">
+      Hide
+    </button>
+  </div>
+</div>
+
+<button type="button" class="preview-restore" id="btnRestorePreview">Mockup controls</button>
+
+<!-- ========================================================================
+     Thermite Frame / Workbench Shell (100% of remaining 100dvh)
+     ======================================================================== -->
+<div class="app-shell" id="appShell">
+  <div class="sidebar-scrim" id="sidebarScrim" aria-hidden="true"></div>
+
+  <!-- Left Navigation Sidebar -->
+  <aside class="app-sidebar" aria-label="Primary navigation">
+    <div class="sidebar-head">
+      <a href="#live" class="sidebar-brand" id="brandLink">
+        <svg width="20" height="20" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a" stroke="#111315" stroke-width="3" stroke-linejoin="round"/>
+          <path d="M33.5 15C33.5 15 36.25 19.58 38 22C39.75 24.42 42.25 26.67 44 29.5C45.75 32.33 47.83 35.75 48.5 39C49.17 42.25 49 46.17 48 49C47 51.83 45.17 54.42 42.5 56C39.83 57.58 35.5 58.5 32 58.5C28.5 58.5 24.17 57.58 21.5 56C18.83 54.42 17 51.75 16 49C15 46.25 15.08 42.58 15.5 39.5C15.92 36.42 17.42 33.17 18.5 30.5C19.58 27.83 22 23.5 22 23.5C22 23.5 24.92 28.71 25.5 28.5C26.08 28.29 27.67 23.25 29 21C30.33 18.75 33.5 15 33.5 15Z" fill="#ffcf94"/>
+        </svg>
+        <span>Thermite</span>
+      </a>
+      <button type="button" class="btn btn-ghost btn-icon mobile-only" id="btnCloseDrawer" aria-label="Close navigation">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <nav class="sidebar-nav">
+      <button type="button" class="nav-line" data-nav="Home">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+        <span>Home</span>
+      </button>
+      <button type="button" class="nav-line" data-nav="Compute">
+        <svg class="icon" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+        <span>Compute</span>
+        <span class="nav-count">3</span>
+      </button>
+      <button type="button" class="nav-line" data-nav="Knowledge">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span>Knowledge</span>
+      </button>
+
+      <div class="nav-sep"></div>
+
+      <button type="button" class="nav-line active" data-nav="Campaigns">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>
+        <span>Campaigns</span>
+        <span class="nav-count">3</span>
+      </button>
+      <ul class="nav-list" aria-label="Active campaigns">
+        <li>
+          <button type="button" class="nav-item active" data-nav="stream-batch-perf">
+            <span class="dot dot-good" id="sidebarRunDot"></span>
+            <span class="truncate">stream-batch-perf</span>
+            <span class="nav-delta tone-good">-31%</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-item" data-nav="kv-int4-arena">
+            <span class="dot dot-needs"></span>
+            <span class="truncate">kv-int4-arena</span>
+            <span class="nav-delta tone-idle">+4.2%</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="nav-item" data-nav="simd-utf8-scan">
+            <span class="dot dot-idle"></span>
+            <span class="truncate">simd-utf8-scan</span>
+            <span class="nav-delta tone-good">+11%</span>
+          </button>
+        </li>
+      </ul>
+
+      <div class="nav-sep"></div>
+
+      <button type="button" class="nav-line" data-nav="Setup">
+        <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <span>Setup</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <span class="avatar-sq">O</span>
+        <span class="truncate" style="font-size:12.5px;font-weight:500;">Operator</span>
+      </div>
+      <button type="button" class="btn btn-ghost btn-icon" id="btnSidebarTheme" title="Switch light or dark theme" aria-label="Switch theme">
+        <svg class="icon-sm icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Workbench Inset -->
+  <div class="workbench-inset">
+    <!-- Mobile PhoneBar (<= 960px) -->
+    <div class="phone-bar">
+      <div class="phone-left">
+        <button type="button" class="btn btn-ghost btn-icon" id="btnOpenDrawer" aria-label="Open navigation">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <svg width="16" height="16" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M35 3C35 3 37.67 8.17 39 10.5C40.33 12.83 42.25 16.89 43 17C43.75 17.11 49 12 49 12C49 12 51.33 17.42 52.5 20.5C53.67 23.58 55.25 27 56 30.5C56.75 34 57.42 37.83 57 41.5C56.58 45.17 55.5 49.5 53.5 52.5C51.5 55.5 48.58 57.92 45 59.5C41.42 61.08 36.33 62 32 62C27.67 62 22.58 61.08 19 59.5C15.42 57.92 12.5 55.5 10.5 52.5C8.5 49.5 7.33 45.08 7 41.5C6.67 37.92 7.75 34.17 8.5 31C9.25 27.83 10.92 25.25 11.5 22.5C12.08 19.75 12 14.5 12 14.5C12 14.5 15.92 18.08 17.5 19.5C19.08 20.92 21.05 23.34 21.5 23C21.95 22.66 22.33 17.5 23.5 15C24.67 12.5 26.58 10 28.5 8C30.42 6 35 3 35 3Z" fill="#f0712a"/>
+        </svg>
+        <span style="font-weight:600;font-size:13.5px;" class="truncate">Thermite</span>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="btnPhoneInspector" aria-pressed="false">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
+        <span>Inspector</span>
+      </button>
+    </div>
+
+    <div class="workbench-split" id="workbenchSplit">
+      <!-- Primary Run Workspace Column -->
+      <main class="workbench-main">
+        <!-- WorkbenchBar: ghost Rules button (NO colliding look="main" Steer button!) -->
+        <header class="wb-bar">
+          <div class="wb-ident">
+            <span class="wb-crumb">Campaigns /</span>
+            <h1 class="wb-title truncate">stream-batch-perf</h1>
+            <span class="wb-meta">feat/raf-coalesce</span>
+            <span class="status-inline tone-good" id="runStatusBadge">
+              <span class="dot dot-good" id="runStatusDot"></span>
+              <span id="runStatusText">Running</span>
+            </span>
+          </div>
+
+          <div class="wb-actions">
+            <button type="button" class="btn btn-sm desktop-only" id="btnPauseResume">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" id="pauseResumeIcon"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+              <span id="pauseResumeLabel">Pause</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnRulesTop" data-testid="btn-rules" aria-haspopup="dialog" aria-expanded="false" title="View or dismiss active steering rules">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+              <span>Rules</span>
+              <span class="mono tabular" id="rulesCountBadge" style="font-size:11px;color:var(--quiet);">2</span>
+            </button>
+            <button type="button" class="btn btn-sm desktop-only" id="btnWorkbenchInspector" aria-pressed="false">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
+              <span>Inspector</span>
+            </button>
+            <button type="button" class="btn btn-danger btn-sm desktop-only" id="btnCloseRun">Close</button>
+
+            <!-- Compact Active Rules Popover (in-place on Live trace; zero duplicate right-drawer form) -->
+            <div class="rules-popover" id="rulesPopover" data-testid="rules-popover" role="dialog" aria-label="Active prompt rules">
+              <div class="rules-popover-head">
+                <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                  <span style="font-weight:600;font-size:12.5px;">Active prompt rules</span>
+                  <span class="mono" style="font-size:10.5px;color:var(--quiet);">Injected every turn</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-icon" id="btnCloseRulesPopover" aria-label="Close active rules">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+              </div>
+              <div class="rules-popover-body" id="popoverRulesList"></div>
+              <div class="rules-popover-foot" id="popoverRulesFoot">
+                Check &ldquo;Keep as active rule&rdquo; in the composer below to add a new rule.
+              </div>
+            </div>
+
+            <!-- Mobile overflow menu (keeps WorkbenchBar single-row at 390px) -->
+            <button type="button" class="btn btn-ghost btn-icon mobile-only" id="btnMobileOverflow" aria-label="More run actions" aria-expanded="false">
+              <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+            </button>
+            <div class="overflow-menu" id="mobileOverflowMenu" role="menu">
+              <button type="button" id="mBtnPauseResume" role="menuitem">Pause run</button>
+              <button type="button" id="mBtnInspectorTrace" role="menuitem">Open Attempt #14 diff</button>
+              <button type="button" id="mBtnCloseRun" class="danger" role="menuitem">Mark completed</button>
+            </div>
+          </div>
+        </header>
+
+        <!-- WorkbenchSubbar: single-row overflow-x-auto · M.KpiStrip HIDDEN on Live trace -->
+        <div class="wb-subbar">
+          <div class="wb-tabs" role="tablist" aria-label="Run views">
+            <button type="button" class="wb-tab" role="tab" aria-selected="false" data-run-tab="summary">Summary</button>
+            <button type="button" class="wb-tab" role="tab" aria-selected="true" data-run-tab="live">Live trace</button>
+            <button type="button" class="wb-tab" role="tab" aria-selected="false" data-run-tab="attempts">
+              Attempts <span class="count">14</span>
+            </button>
+            <button type="button" class="wb-tab" role="tab" aria-selected="false" data-run-tab="results">Results</button>
+            <button type="button" class="wb-tab" role="tab" aria-selected="false" data-run-tab="journal">Journal</button>
+          </div>
+          <div class="wb-sub-end">
+            <span class="mono" style="font-size:11.5px;color:var(--quiet);">hill-climb · 2 worker lanes</span>
+          </div>
+        </div>
+
+        <!-- Disconnected / Provider Wait Banner (shrink-0) -->
+        <div class="stream-banner tone-wrong" id="disconnectedBanner" role="status">
+          <div class="stream-banner-inner">
+            <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+              <span class="dot dot-wrong"></span>
+              <span class="truncate"><strong>Stream disconnected</strong> — waiting for SSE reconnect. Last frame 14:22:09 UTC.</span>
+            </div>
+            <button type="button" class="btn btn-xs" id="btnReconnectNow">Reconnect</button>
+          </div>
+        </div>
+
+        <!-- TraceFilterBar: Agent | Events toggle + Lane Switcher -->
+        <div class="trace-bar" id="traceFilterBar">
+          <div class="trace-bar-primary">
+            <div class="segmented" role="tablist" aria-label="Live trace view mode">
+              <button type="button" role="tab" id="tabViewAgent" data-testid="view-agent" aria-selected="true">Agent</button>
+              <button type="button" role="tab" id="tabViewEvents" data-testid="view-events" aria-selected="false">Events</button>
+            </div>
+
+            <!-- Lane Switcher (Agent: single lane only; Events: All + per-lane filters) -->
+            <div class="trace-lanes" id="mainLaneBar" role="tablist" aria-label="Lane selector"></div>
+
+            <div class="trace-bar-meta">
+              <input type="search" class="trace-search" id="eventsSearchInput" placeholder="Filter events…" aria-label="Filter events" style="display:none;" />
+              <span class="status-inline tone-good" id="sseStatusPill" style="font-size:11.5px;">
+                <span class="dot dot-good" id="sseDot"></span>
+                <span class="mono" id="sseLabel">SSE live</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- ThreadViewport: Scrollable Stream + Jump to Latest + Bottom-Docked SteeringComposer -->
+        <section class="thread-viewport" id="liveThreadViewport" aria-label="Live agent trace">
+          <div class="thread-scroller-wrap">
+            <div class="thread-scroll" id="mainThreadScroll" data-testid="main-thread-scroll" tabindex="0">
+              <div id="mainThreadContent"></div>
+            </div>
+
+            <button type="button" class="jump-latest-btn" id="btnJumpLatest" data-testid="jump-latest">
+              <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
+              <span>Jump to latest</span>
+            </button>
+          </div>
+
+          <!-- Bottom-Docked CLI SteeringComposer (Anchored on BOTH Agent & Events Views) -->
+          <div class="composer-dock" id="composerDock" data-testid="steering-composer">
+            <div class="composer-readonly" id="composerReadonly">
+              <span>Run is completed — steering is unavailable.</span>
+              <button type="button" class="inline-link" id="btnReadonlyRules">View active rules</button>
+            </div>
+
+            <form class="composer-box" id="composerForm">
+              <div class="composer-input-row">
+                <span class="composer-prompt-sigil" aria-hidden="true">&gt;</span>
+                <textarea
+                  id="composerInput"
+                  data-testid="composer-textarea"
+                  class="composer-textarea"
+                  rows="1"
+                  placeholder="Steer lane-1 mid-turn… (Enter to send, Shift+Enter for newline)"
+                  aria-label="Steer agent"
+                ></textarea>
+              </div>
+
+              <div class="composer-foot">
+                <div class="composer-left">
+                  <select id="composerTarget" data-testid="composer-target" class="target-select" aria-label="Target lane">
+                    <option value="lane-1">lane-1</option>
+                    <option value="lane-2">lane-2</option>
+                    <option value="planner">planner</option>
+                    <option value="advisor">advisor</option>
+                    <option value="all">All lanes</option>
+                  </select>
+
+                  <label class="rule-toggle">
+                    <input type="checkbox" id="composerKeepRule" data-testid="keep-as-rule" />
+                    <span>Keep as active rule</span>
+                  </label>
+
+                  <div class="rule-kind-group" id="ruleKindGroup" role="group" aria-label="Rule kind">
+                    <button type="button" data-rule-kind="focus" aria-pressed="true">Focus</button>
+                    <button type="button" data-rule-kind="avoid" aria-pressed="false">Avoid</button>
+                    <button type="button" data-rule-kind="constraint" aria-pressed="false">Constraint</button>
+                  </div>
+                </div>
+
+                <div class="composer-right">
+                  <span class="delivery-tag live" id="composerDeliveryBadge" data-testid="delivery-badge">Live</span>
+                  <span class="composer-hint" id="composerKeyHint">Enter ↵</span>
+                  <button type="submit" class="btn btn-main btn-sm" id="btnSendSteer" data-testid="btn-send" disabled>Send</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- Non-Live Tab Placeholder Pane (Summary / Attempts / Results / Journal) -->
+        <section class="run-alt-pane" id="runAltPane" data-testid="run-alt-pane" aria-label="Run overview" hidden></section>
+      </main>
+
+      <!-- Mobile Inspector Scrim -->
+      <div class="inspector-scrim" id="inspectorScrim" aria-hidden="true"></div>
+
+      <!-- Inspector BesidePanel (390px desktop · deduplicated on Live trace; all 3 tabs on Summary/Attempts/Results/Journal) -->
+      <aside class="beside-panel" id="besidePanel" data-testid="inspector-panel" aria-label="Run inspector">
+        <div class="beside-head">
+          <div class="beside-tabs" role="tablist" aria-label="Inspector tabs">
+            <button type="button" class="beside-tab" role="tab" id="inspTabTrace" data-insp-tab="trace" data-testid="insp-tab-trace" aria-selected="false" hidden>Live trace</button>
+            <button type="button" class="beside-tab" role="tab" id="inspTabDiff" data-insp-tab="diff" data-testid="insp-tab-diff" aria-selected="true">Attempt #14 diff</button>
+            <button type="button" class="beside-tab" role="tab" id="inspTabSteer" data-insp-tab="steer" data-testid="insp-tab-steer" aria-selected="false" hidden>Steer &amp; rules</button>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" id="btnCloseInspector" aria-label="Close inspector">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <!-- Inspector Trace Tab (Read-Only, Own Agent | Events Toggle, Isolated Scroll; shown on non-live tabs only) -->
+        <div class="beside-trace-wrap" id="inspPaneTrace">
+          <div class="beside-trace-bar">
+            <div class="segmented" role="tablist" aria-label="Inspector trace mode">
+              <button type="button" role="tab" id="inspViewAgent" data-testid="insp-view-agent" aria-selected="true">Agent</button>
+              <button type="button" role="tab" id="inspViewEvents" data-testid="insp-view-events" aria-selected="false">Events</button>
+            </div>
+            <span class="mono" style="font-size:11px;color:var(--quiet);">Read-only</span>
+          </div>
+          <div class="beside-trace-lanes" id="inspLaneBar"></div>
+          <div class="beside-trace-scroll" id="inspTraceScroll"></div>
+          <div class="beside-trace-foot">
+            <span>Steering lives in Live trace or Steer &amp; rules.</span>
+            <button type="button" class="inline-link" id="btnInspGoRules">Rules</button>
+          </div>
+        </div>
+
+        <!-- Inspector Attempt Diff Tab -->
+        <div class="beside-scroll-pane active" id="inspPaneDiff">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span style="font-weight:600;font-size:13px;">Attempt #14 · lane-1</span>
+            <span class="status-inline tone-good" style="font-size:11.5px;"><span class="dot dot-good"></span>Promoted +4.8%</span>
+          </div>
+          <div class="diff-card">
+            <div class="diff-card-head">
+              <span>packages/control/src/runtime.ts</span>
+              <span class="tone-good">+12</span>
+            </div>
+            <pre>@@ -1324,7 +1324,14 @@ export function bindHarnessLive(
+   onLiveEvent(subject, ev) {
+<span class="code-line-del">-    bus.publishLive(runLiveSubject(runId, "harness"), ev);</span>
+<span class="code-line-add">+    bus.publishLive(runLiveSubject(runId, "harness"), {</span>
+<span class="code-line-add">+      ...ev,</span>
+<span class="code-line-add">+      sessionId: spec.sessionId,</span>
+<span class="code-line-add">+      role: spec.role,</span>
+<span class="code-line-add">+      laneId: spec.laneId,</span>
+<span class="code-line-add">+      attemptId: spec.attemptId,</span>
+<span class="code-line-add">+    });</span>
+   }</pre>
+          </div>
+          <div class="diff-card">
+            <div class="diff-card-head">
+              <span>packages/ui/src/app/RunView.tsx</span>
+              <span class="tone-good">+6 / -9</span>
+            </div>
+            <pre>@@ -1535,9 +1535,6 @@ function useLiveTraceBuffer(runId) {
+<span class="code-line-del">-  const sorted = raw.slice(-199).reverse().sort((a, b) =&gt; b.atMs - a.atMs);</span>
+<span class="code-line-add">+  // rAF-batched chronological stream; zero per-frame re-sort</span>
+<span class="code-line-add">+  const windowed = state.events.slice(-windowSize);</span></pre>
+          </div>
+        </div>
+
+        <!-- Inspector Steer & Rules Tab -->
+        <div class="beside-scroll-pane" id="inspPaneSteer">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-weight:600;font-size:13px;">Active prompt rules</span>
+            <span class="mono" style="font-size:11px;color:var(--quiet);" id="inspRulesSub">Injected every turn</span>
+          </div>
+          <div id="inspRulesList" style="display:flex;flex-direction:column;gap:8px;"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  /* ========================================================================
+     Seed Data (100% public-safe, realistic Thermite v1 campaign data)
+     ======================================================================== */
+  const AGENT_LANES = [
+    { id: "planner", label: "planner", live: false, dot: "idle" },
+    { id: "lane-1", label: "lane-1", live: true, dot: "good" },
+    { id: "lane-2", label: "lane-2", live: true, dot: "working" },
+    { id: "advisor", label: "advisor", live: false, dot: "idle" },
+  ];
+
+  const EVENT_FILTERS = [
+    { id: "all", label: "All" },
+    { id: "planner", label: "planner" },
+    { id: "lane-1", label: "lane-1" },
+    { id: "lane-2", label: "lane-2" },
+    { id: "advisor", label: "advisor" },
+    { id: "control", label: "control" },
+    { id: "operator", label: "operator" },
+  ];
+
+  const INITIAL_RULES = [
+    {
+      id: "dir_01",
+      kind: "focus",
+      lane: "lane-1",
+      text: "Focus on reducing p99 allocation overhead in the frame batcher before touching serialization.",
+      at: "14:15:02",
+    },
+    {
+      id: "dir_02",
+      kind: "constraint",
+      lane: "all",
+      text: "Keep packages/core strictly Sans-I/O with zero node:* imports or timers.",
+      at: "14:12:40",
+    },
+  ];
+
+  const INITIAL_TURNS = {
+    planner: [
+      {
+        id: "t-plan-1",
+        type: "agent",
+        actor: "planner",
+        model: "claude-sonnet-4-5",
+        time: "14:12:04",
+        tokens: "3.1k in / 480 out · $0.011",
+        reasoning: {
+          duration: "1.9s",
+          text: "Baseline profile shows 64% of frame-flush time is spent allocating intermediate arrays during SSE burst replay. Splitting work across two orthogonal worker lanes avoids merge conflicts:\n- lane-1: rAF ring-buffer batching & attribution in runtime/RunView\n- lane-2: event windowing & delta coalescing ceiling",
+        },
+        tools: [
+          {
+            id: "c-p1",
+            status: "good",
+            name: "read_file",
+            gist: "packages/core/src/bus/streams.ts",
+            dur: "12ms",
+            input: '{"path":"packages/core/src/bus/streams.ts","startLine":1,"endLine":90}',
+            output: "Stream LIVE maxMsgsPerSubject=1000, retention=limits, storage=memory",
+          },
+        ],
+        markdownHtml:
+          "<h3>Campaign plan: stream-batch-perf</h3>" +
+          "<p>Assigned two parallel lanes targeting the <code>&lt;50ms</code> p99 frame-flush budget at <code>200 deltas/s</code>:</p>" +
+          "<ul>" +
+          "<li><strong>lane-1</strong> — Eliminate per-frame array reversal and stamp <code>{ sessionId, role, laneId, attemptId }</code> on harness frames.</li>" +
+          "<li><strong>lane-2</strong> — Coalesce consecutive <code>text_delta</code> / <code>reasoning_delta</code> bursts and cap mounted DOM rows to a 300-row tail window.</li>" +
+          "</ul>",
+        milestone: {
+          text: "Dispatched lane-1 and lane-2 across 2 idle runner slots.",
+          linkDiff: false,
+        },
+      },
+    ],
+
+    "lane-1": [
+      {
+        id: "t-l1-1",
+        type: "agent",
+        actor: "lane-1",
+        model: "claude-sonnet-4-5",
+        time: "14:19:12",
+        tokens: "6.4k in / 740 out · $0.024",
+        reasoning: {
+          duration: "2.1s",
+          text: "RunView currently slices to -199 and runs .reverse().map().sort() on every SSE frame. Moving frame queueing into a ref flushed on requestAnimationFrame removes 95% of intermediate allocations.",
+        },
+        tools: [
+          {
+            id: "c-l1-1",
+            status: "good",
+            name: "read_file",
+            gist: "packages/control/src/runtime.ts",
+            dur: "18ms",
+            input: '{"path":"packages/control/src/runtime.ts","startLine":1315,"endLine":1355}',
+            output: "1323: const onLiveEvent = (subj, ev) => bus.publishLive(subj, ev);",
+          },
+          {
+            id: "c-l1-2",
+            status: "good",
+            name: "edit_file",
+            gist: "packages/ui/src/app/RunView.tsx",
+            dur: "42ms",
+            input: '{"path":"packages/ui/src/app/RunView.tsx","replacements":2}',
+            output: '{"replacements":2}',
+          },
+          {
+            id: "c-l1-3",
+            status: "good",
+            name: "run_command",
+            gist: "npm test",
+            dur: "1.8s",
+            input: '{"cmd":"node scripts/test.mjs packages/ui/tests/agent-thread-reducer.test.ts"}',
+            output: "pass 24 / fail 0 · 1,000-delta batch reduced in 11.4ms (target < 50ms)",
+          },
+        ],
+        markdownHtml:
+          "<p>Moved live frame ingestion out of <code>RunView.tsx</code> into an isolated <code>rAF</code>-flushed reducer and stamped session metadata in <code>runtime.ts</code>. The 1,000-delta burst test dropped from <code>148ms</code> to <code>11.4ms</code>.</p>",
+        milestone: {
+          text: "Attempt #13 judged — p99 frame flush 148ms → 11.4ms (+4.8% promoted)",
+          linkDiff: true,
+        },
+      },
+      {
+        id: "n-l1-compact",
+        type: "notice",
+        kind: "compacted",
+        text: "Context compacted — summarized 16 prior steps (reclaimed 24.6k input tokens)",
+        time: "14:20:48",
+      },
+      {
+        id: "op-l1-1",
+        type: "operator",
+        actor: "operator",
+        target: "lane-1",
+        delivery: "live",
+        time: "14:21:04",
+        text: "Focus on reducing p99 allocation overhead in the frame batcher; avoid changing public HarnessSession signatures.",
+      },
+      {
+        id: "t-l1-2",
+        type: "agent",
+        streaming: true,
+        actor: "lane-1",
+        model: "claude-sonnet-4-5",
+        time: "14:21:06",
+        tokens: "4.2k in / 512 out · $0.017",
+        reasoning: {
+          duration: "3.2s",
+          text: "Operator steered toward allocation overhead without breaking HarnessSession. I will reuse a single pending queue array via length = 0 swap inside useRunLiveStream and verify zero cross-lane interleaving with concurrent lane-2 frames.",
+        },
+        tools: [
+          {
+            id: "c-l1-4",
+            status: "good",
+            name: "read_file",
+            gist: "packages/control/src/runtime.ts",
+            dur: "18ms",
+            input: '{"path":"packages/control/src/runtime.ts","startLine":975,"endLine":1015}',
+            output: "981: activeWorkerTurns: Map<string, AbortController>",
+          },
+          {
+            id: "c-l1-5",
+            status: "good",
+            name: "edit_file",
+            gist: "packages/ui/src/app/RunView.tsx",
+            dur: "42ms",
+            input: '{"path":"packages/ui/src/app/RunView.tsx","replacements":1}',
+            output: '{"replacements":1}',
+          },
+          {
+            id: "c-l1-6",
+            status: "good",
+            name: "run_command",
+            gist: "npm test",
+            dur: "1.8s",
+            input: '{"cmd":"npm test -- packages/control/tests/steering.test.ts"}',
+            output: "pass 18 / fail 0 · live steer delivered in 4ms, closed run rejected 409",
+          },
+        ],
+        markdownHtml:
+          "<h3>Zero-copy queue swap in <code>useRunLiveStream</code></h3>" +
+          "<p>Verified the active-session steering registry keeps <code>HarnessSession</code> unchanged while routing <code>terminal.input</code> directly to <code>session.steer()</code> for active lanes:</p>" +
+          "<ul>" +
+          "<li>Double-buffered the pending SSE frame queue so each <code>requestAnimationFrame</code> flush allocates <strong>0</strong> temporary slices.</li>" +
+          "<li>Keyed in-flight turns strictly by <code>sessionId</code> so concurrent <code>lane-1</code> and <code>lane-2</code> deltas never interleave.</li>" +
+          "</ul>",
+        codeBlock: {
+          lang: "ts · packages/ui/src/app/useRunLiveStream.ts",
+          code:
+            "function flushBatch() {\n" +
+            "  rafId = null;\n" +
+            "  if (pending.length === 0) return;\n" +
+            "  const batch = pending;\n" +
+            "  pending = spare;\n" +
+            "  pending.length = 0;\n" +
+            "  spare = batch;\n" +
+            "  dispatch({ type: \"batch\", frames: batch });\n" +
+            "}",
+        },
+        streamingTail: "Next I am running the 300-row Event view scroll-preservation benchmark against coalesced delta bursts",
+      },
+    ],
+
+    "lane-2": [
+      {
+        id: "t-l2-1",
+        type: "agent",
+        streaming: true,
+        actor: "lane-2",
+        model: "claude-sonnet-4-5",
+        time: "14:20:31",
+        tokens: "3.8k in / 410 out · $0.014",
+        reasoning: {
+          duration: "1.8s",
+          text: "MessageScroller measures every direct child on scroll and mutation. Coalescing adjacent text_delta frames per (sessionId, type) and rendering only the last 300 rows keeps DOM layout well under 4ms.",
+        },
+        tools: [
+          {
+            id: "c-l2-1",
+            status: "good",
+            name: "read_file",
+            gist: "packages/design-system/src/primitives/message-scroller.tsx",
+            dur: "15ms",
+            input: '{"path":"packages/design-system/src/primitives/message-scroller.tsx"}',
+            output: "MessageScrollerProvider autoScroll=true scrollEdgeThreshold=32",
+          },
+          {
+            id: "c-l2-2",
+            status: "working",
+            name: "run_command",
+            gist: "node scripts/bench-coalesce.mjs --deltas 2000",
+            dur: "running",
+            input: '{"cmd":"node scripts/bench-coalesce.mjs --deltas 2000"}',
+            output: "Streaming benchmark output: 2000 raw deltas -> 42 coalesced rows (97.9% reduction)...",
+          },
+        ],
+        markdownHtml:
+          "<h3>Delta coalescing &amp; tail window cap</h3>" +
+          "<p>Adjacent <code>text_delta</code> and <code>reasoning_delta</code> events sharing <code>(sessionId, type)</code> now fold into a single chronological row with an incrementing <code>deltaCount</code> badge.</p>",
+        streamingTail: "Validating preserveScrollOnPrepend when expanding earlier 142-event history slices",
+      },
+    ],
+
+    advisor: [
+      {
+        id: "t-adv-1",
+        type: "agent",
+        actor: "advisor",
+        model: "claude-opus-4-5",
+        time: "14:19:55",
+        tokens: "5.1k in / 320 out · $0.041",
+        reasoning: {
+          duration: "2.7s",
+          text: "Reviewed attempts #10–#13 across both lanes. Watch out for orphan tool_end events when a browser reconnects mid-tool: TraceSteps treats undefined output as a failure unless normalized to empty string.",
+        },
+        tools: [
+          {
+            id: "c-a1",
+            status: "good",
+            name: "read_file",
+            gist: "packages/design-system/src/chat/trace-steps.tsx",
+            dur: "11ms",
+            input: '{"path":"packages/design-system/src/chat/trace-steps.tsx","startLine":38,"endLine":50}',
+            output: "42: const isFailedCall = (call) => call.error === true || (call.done && call.output === undefined);",
+          },
+        ],
+        markdownHtml:
+          "<h3>Advisor check on attempts #10–#13</h3>" +
+          "<ul>" +
+          "<li>Normalize <code>outputPreview ?? \"\"</code> on <code>tool_end</code> so empty-stdout tools never render false error states.</li>" +
+          "<li>Keep completed 1-line tool rows visible on <code>turn_end</code> instead of collapsing them abruptly.</li>" +
+          "</ul>",
+        milestone: {
+          text: "Advisor note recorded in campaign journal.",
+          linkDiff: true,
+        },
+      },
+    ],
+  };
+
+  const EARLIER_EVENTS = [
+    { id: "ev-old-1", time: "14:12:01.044", actor: "control", lane: "control", kind: "control.started", summary: "Run stream-batch-perf started (hill-climb · 2 lanes)", body: '{"runId":"run_sbp01","mode":"hill-climb","lanes":["lane-1","lane-2"]}' },
+    { id: "ev-old-2", time: "14:12:04.210", actor: "planner", lane: "planner", kind: "reasoning_delta", summary: "Baseline profile shows 64% of frame-flush time is spent allocating…", deltas: 27, body: '{"sessionId":"sess_plan_01","deltaCount":27,"chars":284}' },
+    { id: "ev-old-3", time: "14:12:05.882", actor: "planner", lane: "planner", kind: "tool_start", summary: "read_file packages/core/src/bus/streams.ts", body: '{"callId":"c-p1","name":"read_file","inputPreview":"packages/core/src/bus/streams.ts"}' },
+    { id: "ev-old-4", time: "14:12:05.894", actor: "planner", lane: "planner", kind: "tool_end", summary: "read_file completed (12ms)", body: '{"callId":"c-p1","durationMs":12,"isError":false}' },
+    { id: "ev-old-5", time: "14:12:08.105", actor: "planner", lane: "planner", kind: "text_delta", summary: "Assigned two parallel lanes targeting the <50ms p99 frame-flush budget…", deltas: 34, body: '{"sessionId":"sess_plan_01","deltaCount":34,"chars":312}' },
+  ];
+
+  const INITIAL_EVENTS = [
+    { id: "ev-0a", time: "14:15:02.041", actor: "operator", lane: "operator", kind: "runs.directives", summary: "> Focus on reducing p99 allocation overhead in the frame batcher… [Saved rule → lane-1]", body: '{"action":"add","kind":"focus","laneId":"lane-1"}' },
+    { id: "ev-0b", time: "14:16:10.115", actor: "lane-2", lane: "lane-2", kind: "tool_start", summary: "read_file packages/ui/src/app/BootstrapView.tsx", body: '{"callId":"c-l2-0a","name":"read_file","laneId":"lane-2"}' },
+    { id: "ev-0c", time: "14:16:10.129", actor: "lane-2", lane: "lane-2", kind: "tool_end", summary: "read_file completed (14ms)", body: '{"callId":"c-l2-0a","durationMs":14,"isError":false}' },
+    { id: "ev-0d", time: "14:16:44.802", actor: "lane-2", lane: "lane-2", kind: "text_delta", summary: "Audited BootstrapLogBuffer ring-buffer eviction cap (256 KiB per active run)…", deltas: 22, body: '{"sessionId":"sess_l2_08","laneId":"lane-2","deltaCount":22}' },
+    { id: "ev-0e", time: "14:17:19.004", actor: "control", lane: "control", kind: "attempt.submitted", summary: "Attempt #12 submitted by lane-2 (branch feat/raf-coalesce)", body: '{"attemptId":"att_12","laneId":"lane-2"}' },
+    { id: "ev-0f", time: "14:17:28.510", actor: "control", lane: "control", kind: "attempt.judged", summary: "Attempt #12 held — p99 149ms (-0.6%, below promotion threshold)", body: '{"attemptId":"att_12","verdict":"rejected","deltaPct":-0.6}' },
+    { id: "ev-0g", time: "14:18:05.331", actor: "lane-1", lane: "lane-1", kind: "tool_start", summary: "read_file packages/control/src/engine/scheduler.ts", body: '{"callId":"c-l1-0a","name":"read_file","laneId":"lane-1"}' },
+    { id: "ev-0h", time: "14:18:05.347", actor: "lane-1", lane: "lane-1", kind: "tool_end", summary: "read_file completed (16ms)", body: '{"callId":"c-l1-0a","durationMs":16,"isError":false}' },
+    { id: "ev-0i", time: "14:18:42.900", actor: "lane-1", lane: "lane-1", kind: "model_usage", summary: "3.9k in / 420 out · cache 2.1k · $0.015", body: '{"sessionId":"sess_l1_13","inputTokens":3900,"outputTokens":420,"costUsd":0.015}' },
+    { id: "ev-1", time: "14:19:12.018", actor: "lane-1", lane: "lane-1", kind: "reasoning_delta", summary: "RunView currently slices to -199 and runs .reverse().map().sort()…", deltas: 19, body: '{"sessionId":"sess_l1_13","role":"worker","laneId":"lane-1","deltaCount":19}' },
+    { id: "ev-2", time: "14:19:14.120", actor: "lane-1", lane: "lane-1", kind: "tool_start", summary: "read_file packages/control/src/runtime.ts", body: '{"callId":"c-l1-1","name":"read_file","laneId":"lane-1"}' },
+    { id: "ev-3", time: "14:19:14.138", actor: "lane-1", lane: "lane-1", kind: "tool_end", summary: "read_file completed (18ms)", body: '{"callId":"c-l1-1","durationMs":18,"outputPreview":"1323: const onLiveEvent..."}' },
+    { id: "ev-4", time: "14:19:16.405", actor: "lane-1", lane: "lane-1", kind: "tool_end", summary: "edit_file packages/ui/src/app/RunView.tsx (42ms)", body: '{"callId":"c-l1-2","durationMs":42,"outputPreview":"{\\"replacements\\":2}"}' },
+    { id: "ev-5", time: "14:19:18.210", actor: "lane-1", lane: "lane-1", kind: "tool_end", summary: "run_command npm test (1.8s · pass 24/24)", body: '{"callId":"c-l1-3","durationMs":1800,"isError":false}' },
+    { id: "ev-6", time: "14:19:21.500", actor: "control", lane: "control", kind: "attempt.judged", summary: "Attempt #13 promoted · p99 148ms → 11.4ms (+4.8%)", body: '{"attemptId":"att_13","verdict":"promoted","deltaPct":4.8}' },
+    { id: "ev-7", time: "14:19:55.102", actor: "advisor", lane: "advisor", kind: "advisor.completed", summary: "Recorded empty-stdout normalization note for TraceSteps", body: '{"sessionId":"sess_adv_04","role":"advisor","tokens":5420}' },
+    { id: "ev-8", time: "14:20:31.440", actor: "lane-2", lane: "lane-2", kind: "reasoning_delta", summary: "MessageScroller measures every direct child on scroll and mutation…", deltas: 14, body: '{"sessionId":"sess_l2_09","laneId":"lane-2","deltaCount":14}' },
+    { id: "ev-9", time: "14:20:48.009", actor: "lane-1", lane: "lane-1", kind: "compacted", summary: "Context compacted — reclaimed 24.6k input tokens", body: '{"sessionId":"sess_l1_14","laneId":"lane-1","savedTokens":24600}' },
+    { id: "ev-10", time: "14:21:04.212", actor: "operator", lane: "operator", kind: "terminal.input", summary: "> Focus on reducing p99 allocation overhead in the frame batcher… [Live → lane-1]", body: '{"laneId":"lane-1","delivery":"live","actor":"operator"}' },
+    { id: "ev-11", time: "14:21:06.100", actor: "lane-1", lane: "lane-1", kind: "reasoning_delta", summary: "Operator steered toward allocation overhead without breaking HarnessSession…", deltas: 31, body: '{"sessionId":"sess_l1_14","laneId":"lane-1","deltaCount":31}' },
+    { id: "ev-12", time: "14:21:09.418", actor: "lane-1", lane: "lane-1", kind: "tool_end", summary: "run_command npm test (1.8s · pass 18/18)", body: '{"callId":"c-l1-6","durationMs":1800,"isError":false}' },
+    { id: "ev-13", time: "14:21:11.904", actor: "lane-2", lane: "lane-2", kind: "tool_start", summary: "run_command node scripts/bench-coalesce.mjs --deltas 2000", body: '{"callId":"c-l2-2","laneId":"lane-2","name":"run_command"}' },
+    { id: "ev-14", time: "14:21:14.032", actor: "lane-1", lane: "lane-1", kind: "text_delta", summary: "Verified the active-session steering registry keeps HarnessSession unchanged…", deltas: 48, body: '{"sessionId":"sess_l1_14","laneId":"lane-1","deltaCount":48,"chars":512}' },
+    { id: "ev-15", time: "14:21:14.280", actor: "lane-1", lane: "lane-1", kind: "model_usage", summary: "4.2k in / 512 out · cache 2.9k · $0.017", body: '{"sessionId":"sess_l1_14","inputTokens":4200,"outputTokens":512,"costUsd":0.017}' },
+  ];
+
+  /* ========================================================================
+     Application State
+     ======================================================================== */
+  const state = {
+    theme: "light",
+    runTab: "live",      // summary | live | attempts | results | journal
+    runState: "running", // running | paused | completed | provider_wait | disconnected
+    viewMode: "agent",   // agent | events
+    agentLane: "lane-1", // single lane in Agent view
+    eventFilter: "all",  // all or per-lane in Events view
+    eventSearch: "",
+    earlierRemaining: 142,
+    earlierLoaded: false,
+
+    // Composer state
+    composerTarget: "lane-1",
+    composerManualAll: false,
+    keepAsRule: false,
+    ruleKind: "focus",
+    lastDeliveryFeedback: null,
+
+    // In-place Active Rules popover (used on Live trace; zero duplicate right-drawer form)
+    rulesPopoverOpen: false,
+
+    // Inspector state (on Live trace: diff only; on non-live tabs: trace | diff | steer)
+    inspectorOpen: false,
+    inspectorTab: "diff", // trace | diff | steer
+    inspViewMode: "agent",
+    inspAgentLane: "lane-1",
+    inspEventFilter: "all",
+
+    // Mutable session data
+    turns: JSON.parse(JSON.stringify(INITIAL_TURNS)),
+    events: JSON.parse(JSON.stringify(INITIAL_EVENTS)),
+    rules: JSON.parse(JSON.stringify(INITIAL_RULES)),
+
+    // UI expansion tracking
+    openKeys: new Set(),
+    scrollPositions: { agent: { atBottom: true, scrollTop: 0 }, events: { atBottom: true, scrollTop: 0 } },
+    mainAtBottom: true,
+  };
+
+  /* ========================================================================
+     DOM References
+     ======================================================================== */
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    html: document.documentElement,
+    previewBar: $("previewBar"),
+    btnRestorePreview: $("btnRestorePreview"),
+    btnCollapsePreview: $("btnCollapsePreview"),
+    btnThemeLight: $("btnThemeLight"),
+    btnThemeDark: $("btnThemeDark"),
+    btnPreviewInspector: $("btnPreviewInspector"),
+    appShell: $("appShell"),
+    sidebarScrim: $("sidebarScrim"),
+    btnOpenDrawer: $("btnOpenDrawer"),
+    btnCloseDrawer: $("btnCloseDrawer"),
+    btnSidebarTheme: $("btnSidebarTheme"),
+    btnPhoneInspector: $("btnPhoneInspector"),
+    workbenchSplit: $("workbenchSplit"),
+    sidebarRunDot: $("sidebarRunDot"),
+    runStatusBadge: $("runStatusBadge"),
+    runStatusDot: $("runStatusDot"),
+    runStatusText: $("runStatusText"),
+    btnPauseResume: $("btnPauseResume"),
+    pauseResumeLabel: $("pauseResumeLabel"),
+    btnRulesTop: $("btnRulesTop"),
+    rulesCountBadge: $("rulesCountBadge"),
+    rulesPopover: $("rulesPopover"),
+    btnCloseRulesPopover: $("btnCloseRulesPopover"),
+    popoverRulesList: $("popoverRulesList"),
+    popoverRulesFoot: $("popoverRulesFoot"),
+    btnWorkbenchInspector: $("btnWorkbenchInspector"),
+    btnCloseRun: $("btnCloseRun"),
+    btnMobileOverflow: $("btnMobileOverflow"),
+    mobileOverflowMenu: $("mobileOverflowMenu"),
+    mBtnPauseResume: $("mBtnPauseResume"),
+    mBtnInspectorTrace: $("mBtnInspectorTrace"),
+    mBtnCloseRun: $("mBtnCloseRun"),
+    disconnectedBanner: $("disconnectedBanner"),
+    btnReconnectNow: $("btnReconnectNow"),
+    traceFilterBar: $("traceFilterBar"),
+    liveThreadViewport: $("liveThreadViewport"),
+    runAltPane: $("runAltPane"),
+    tabViewAgent: $("tabViewAgent"),
+    tabViewEvents: $("tabViewEvents"),
+    mainLaneBar: $("mainLaneBar"),
+    eventsSearchInput: $("eventsSearchInput"),
+    sseStatusPill: $("sseStatusPill"),
+    sseDot: $("sseDot"),
+    sseLabel: $("sseLabel"),
+    mainThreadScroll: $("mainThreadScroll"),
+    mainThreadContent: $("mainThreadContent"),
+    btnJumpLatest: $("btnJumpLatest"),
+    composerDock: $("composerDock"),
+    composerForm: $("composerForm"),
+    composerInput: $("composerInput"),
+    composerTarget: $("composerTarget"),
+    composerKeepRule: $("composerKeepRule"),
+    ruleKindGroup: $("ruleKindGroup"),
+    composerDeliveryBadge: $("composerDeliveryBadge"),
+    btnSendSteer: $("btnSendSteer"),
+    btnReadonlyRules: $("btnReadonlyRules"),
+    besidePanel: $("besidePanel"),
+    inspectorScrim: $("inspectorScrim"),
+    btnCloseInspector: $("btnCloseInspector"),
+    inspTabTrace: $("inspTabTrace"),
+    inspTabDiff: $("inspTabDiff"),
+    inspTabSteer: $("inspTabSteer"),
+    inspPaneTrace: $("inspPaneTrace"),
+    inspPaneDiff: $("inspPaneDiff"),
+    inspPaneSteer: $("inspPaneSteer"),
+    inspViewAgent: $("inspViewAgent"),
+    inspViewEvents: $("inspViewEvents"),
+    inspLaneBar: $("inspLaneBar"),
+    inspTraceScroll: $("inspTraceScroll"),
+    btnInspGoRules: $("btnInspGoRules"),
+    inspRulesList: $("inspRulesList"),
+    toast: $("toast"),
+  };
+
+  /* ========================================================================
+     Helpers
+     ======================================================================== */
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    el.toast.textContent = msg;
+    el.toast.classList.add("visible");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.toast.classList.remove("visible"), 2200);
+  }
+
+  function nowTime(withMs = false) {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    if (!withMs) return `${hh}:${mm}:${ss}`;
+    const ms = String(d.getMilliseconds()).padStart(3, "0");
+    return `${hh}:${mm}:${ss}.${ms}`;
+  }
+
+  function computeDeliveryMode() {
+    if (state.keepAsRule) return { mode: "rule", label: "Saved rule", cls: "rule" };
+    if (state.runState === "paused") return { mode: "queued", label: "Queued", cls: "queued" };
+    if (state.runState === "completed") return { mode: "disabled", label: "Closed", cls: "queued" };
+    if (state.composerTarget === "all") return { mode: "live", label: "Live + Queued", cls: "live" };
+    const laneMeta = AGENT_LANES.find((l) => l.id === state.composerTarget);
+    if (laneMeta && laneMeta.live) return { mode: "live", label: "Live", cls: "live" };
+    return { mode: "queued", label: "Queued", cls: "queued" };
+  }
+
+  /* ========================================================================
+     Rendering: Status & Chrome
+     ======================================================================== */
+  function renderStatusChrome() {
+    const rs = state.runState;
+    const statusMap = {
+      running: { text: "Running", tone: "tone-good", dot: "dot-good", sse: "SSE live", sseTone: "tone-good", sseDot: "dot-good" },
+      paused: { text: "Paused", tone: "tone-needs", dot: "dot-needs", sse: "SSE paused", sseTone: "tone-needs", sseDot: "dot-needs" },
+      completed: { text: "Completed", tone: "tone-idle", dot: "dot-idle", sse: "Hydrated", sseTone: "tone-idle", sseDot: "dot-idle" },
+      provider_wait: { text: "Provider wait", tone: "tone-needs", dot: "dot-needs", sse: "Rate-limited", sseTone: "tone-needs", sseDot: "dot-needs" },
+      disconnected: { text: "Reconnecting", tone: "tone-wrong", dot: "dot-wrong", sse: "Disconnected", sseTone: "tone-wrong", sseDot: "dot-wrong" },
+    };
+    const info = statusMap[rs];
+
+    el.runStatusBadge.className = `status-inline ${info.tone}`;
+    el.runStatusDot.className = `dot ${info.dot}`;
+    el.runStatusText.textContent = info.text;
+    el.sidebarRunDot.className = `dot ${info.dot}`;
+
+    el.sseStatusPill.className = `status-inline ${info.sseTone}`;
+    el.sseDot.className = `dot ${info.sseDot}`;
+    el.sseLabel.textContent = info.sse;
+
+    el.disconnectedBanner.classList.toggle("visible", rs === "disconnected");
+
+    const isPaused = rs === "paused";
+    const isCompleted = rs === "completed";
+    el.btnPauseResume.style.display = isCompleted ? "none" : "";
+    el.pauseResumeLabel.textContent = isPaused ? "Resume" : "Pause";
+    el.mBtnPauseResume.textContent = isPaused ? "Resume run" : "Pause run";
+    el.mBtnPauseResume.style.display = isCompleted ? "none" : "";
+
+    el.rulesCountBadge.textContent = String(state.rules.length);
+
+    // Sync preview bar state buttons
+    document.querySelectorAll("[data-state]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.state === rs));
+    });
+
+    // Composer readonly on completed
+    el.composerDock.classList.toggle("is-readonly", isCompleted);
+    el.popoverRulesFoot.textContent = isCompleted
+      ? "Run is completed — active rules are read-only."
+      : 'Check "Keep as active rule" in the composer below to add a new rule.';
+    if (state.rulesPopoverOpen) renderRulesPopover();
+    renderComposerMeta();
+  }
+
+  function renderComposerMeta() {
+    el.composerTarget.value = state.composerTarget;
+    el.composerKeepRule.checked = state.keepAsRule;
+    el.ruleKindGroup.classList.toggle("visible", state.keepAsRule);
+
+    el.ruleKindGroup.querySelectorAll("button").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.ruleKind === state.ruleKind));
+    });
+
+    const targetLabel = state.composerTarget === "all" ? "all lanes" : state.composerTarget;
+    if (state.keepAsRule) {
+      el.composerInput.placeholder = `Save active ${state.ruleKind} rule for ${targetLabel}…`;
+    } else if (state.runState === "paused") {
+      el.composerInput.placeholder = `Queue steer for ${targetLabel} on resume…`;
+    } else {
+      el.composerInput.placeholder = `Steer ${targetLabel} mid-turn…`;
+    }
+
+    const d = state.lastDeliveryFeedback || computeDeliveryMode();
+    el.composerDeliveryBadge.className = `delivery-tag ${d.cls}`;
+    el.composerDeliveryBadge.textContent = d.label;
+
+    const hasText = el.composerInput.value.trim().length > 0;
+    el.btnSendSteer.disabled = !hasText || state.runState === "completed";
+  }
+
+  /* ========================================================================
+     Rendering: Lane Switcher Bars
+     ======================================================================== */
+  function renderLaneBar(container, mode, selectedId, onSelect) {
+    const items = mode === "agent" ? AGENT_LANES : EVENT_FILTERS;
+    container.innerHTML = items
+      .map((item) => {
+        const selected = item.id === selectedId;
+        const isLive = mode === "agent" && item.live && (state.runState === "running" || state.runState === "provider_wait");
+        const dotCls =
+          mode === "agent"
+            ? isLive
+              ? `dot dot-${item.dot}`
+              : state.runState === "paused" && item.live
+                ? "dot dot-needs"
+                : "dot dot-idle"
+            : "";
+        return (
+          `<button type="button" class="lane-pill" role="tab" data-lane-id="${item.id}" aria-selected="${selected}">` +
+          (dotCls ? `<span class="${dotCls}"></span>` : "") +
+          `<span>${escapeHtml(item.label)}</span>` +
+          (isLive ? `<span class="lane-live-tag">live</span>` : "") +
+          `</button>`
+        );
+      })
+      .join("");
+
+    container.querySelectorAll(".lane-pill").forEach((btn) => {
+      btn.addEventListener("click", () => onSelect(btn.dataset.laneId));
+    });
+  }
+
+  /* ========================================================================
+     Rendering: Agent Stream HTML
+     ======================================================================== */
+  function buildAgentStreamHtml(laneId, compact = false) {
+    const list = state.turns[laneId] || [];
+    const parts = [];
+
+    if (state.runState === "completed") {
+      parts.push(
+        `<div class="notice-hairline muted-done">` +
+          `<span><strong>Hydrated history</strong> — loaded from persisted DomainEvents (14 attempts, 4 promoted).</span>` +
+          `<span class="mono" style="font-size:11px;">source: domain</span>` +
+        `</div>`
+      );
+    }
+
+    for (const item of list) {
+      if (item.type === "notice") {
+        parts.push(
+          `<div class="notice-hairline">` +
+            `<span>${escapeHtml(item.text)}</span>` +
+            `<span class="mono tabular" style="font-size:11px;">${escapeHtml(item.time)}</span>` +
+          `</div>`
+        );
+        continue;
+      }
+
+      if (item.type === "operator") {
+        const tagCls = item.delivery === "rule" ? "rule" : item.delivery === "queued" ? "queued" : "live";
+        const tagLabel = item.delivery === "rule" ? "Saved rule" : item.delivery === "queued" ? "Queued" : "Live";
+        const ruleNote = item.ruleKind ? ` · ${item.ruleKind}` : "";
+        parts.push(
+          `<div class="operator-turn">` +
+            `<div class="operator-prompt">` +
+              `<span class="operator-chevron" aria-hidden="true">&gt;</span>` +
+              `<span>${escapeHtml(item.text)}</span>` +
+            `</div>` +
+            `<div class="operator-meta">` +
+              `<span class="mono">operator → ${escapeHtml(item.target === "all" ? "All lanes" : item.target)}</span>` +
+              `<span class="mono tabular">${escapeHtml(item.time)}</span>` +
+              `<span class="delivery-tag ${tagCls}">${tagLabel}${escapeHtml(ruleNote)}</span>` +
+            `</div>` +
+          `</div>`
+        );
+        continue;
+      }
+
+      const isActivelyStreaming = Boolean(item.streaming) && state.runState === "running";
+      const isWaiting = Boolean(item.streaming) && state.runState === "provider_wait";
+      const isInterrupted = Boolean(item.streaming) && state.runState === "disconnected";
+
+      let statusHtml = "";
+      if (isActivelyStreaming) {
+        statusHtml = `<span class="status-inline tone-good" style="font-size:11px;"><span class="dot dot-good"></span>Streaming</span>`;
+      } else if (isWaiting) {
+        statusHtml = `<span class="status-inline tone-needs" style="font-size:11px;"><span class="dot dot-needs"></span>Waiting</span>`;
+      } else if (isInterrupted) {
+        statusHtml = `<span class="status-inline tone-wrong" style="font-size:11px;"><span class="dot dot-wrong"></span>Interrupted</span>`;
+      }
+
+      // Reasoning step (collapsed by default)
+      let stepsHtml = "";
+      if (item.reasoning) {
+        const rKey = `${compact ? "i-" : "m-"}r-${item.id}`;
+        const rOpen = state.openKeys.has(rKey);
+        stepsHtml +=
+          `<div class="reasoning-row ${rOpen ? "is-open" : ""}" data-toggle-key="${rKey}">` +
+            `<button type="button" class="reasoning-trigger" aria-expanded="${rOpen}">` +
+              `<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>` +
+              `<span class="reasoning-label">Thought for ${escapeHtml(item.reasoning.duration)}</span>` +
+            `</button>` +
+            `<div class="reasoning-body">${escapeHtml(item.reasoning.text)}</div>` +
+          `</div>`;
+      }
+
+      // Dense 1-line tool rows (NO violent auto-collapse, NO fake diffs inside tool rows)
+      if (item.tools && item.tools.length) {
+        for (const t of item.tools) {
+          const tKey = `${compact ? "i-" : "m-"}t-${t.id}`;
+          const tOpen = state.openKeys.has(tKey);
+          const dotTone = t.status === "working" && state.runState !== "completed" ? "working" : t.status === "error" ? "wrong" : "good";
+          stepsHtml +=
+            `<div class="tool-row ${tOpen ? "is-open" : ""}" data-toggle-key="${tKey}">` +
+              `<button type="button" class="tool-trigger" aria-expanded="${tOpen}">` +
+                `<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg>` +
+                `<span class="dot dot-${dotTone}"></span>` +
+                `<span class="tool-verb">${escapeHtml(t.name)}</span>` +
+                `<span class="tool-gist">${escapeHtml(t.gist)}</span>` +
+                `<span class="tool-dur">${escapeHtml(t.dur)}</span>` +
+              `</button>` +
+              `<div class="tool-body">` +
+                `<div class="tool-body-lbl">Input preview</div>` +
+                `<pre>${escapeHtml(t.input)}</pre>` +
+                `<div class="tool-body-lbl">Output preview</div>` +
+                `<pre>${escapeHtml(t.output)}</pre>` +
+              `</div>` +
+            `</div>`;
+        }
+      }
+
+      // Optional fenced code block with working Copy button
+      let codeHtml = "";
+      if (item.codeBlock) {
+        const codeId = `code-${item.id}-${compact ? "i" : "m"}`;
+        codeHtml =
+          `<div class="code-block">` +
+            `<div class="code-head">` +
+              `<span>${escapeHtml(item.codeBlock.lang)}</span>` +
+              `<button type="button" class="code-copy" data-copy-target="${codeId}">Copy</button>` +
+            `</div>` +
+            `<pre id="${codeId}">${escapeHtml(item.codeBlock.code)}</pre>` +
+          `</div>`;
+      }
+
+      // Active streaming tail paragraph
+      let tailHtml = "";
+      if (item.streamingTail) {
+        const caret = isActivelyStreaming ? `<span class="stream-caret" aria-hidden="true"></span>` : "";
+        const suffix = state.runState === "completed" ? "." : "…";
+        tailHtml = `<p>${escapeHtml(item.streamingTail)}${suffix}${caret}</p>`;
+      }
+
+      // Provider wait inline amber notice
+      let waitNoticeHtml = "";
+      if (isWaiting) {
+        waitNoticeHtml =
+          `<div class="notice-hairline amber">` +
+            `<span><strong>Provider wait (HTTP 429)</strong> — backing off until 14:22:45 UTC (18s remaining)</span>` +
+            `<span class="mono" style="font-size:11px;">retry #2</span>` +
+          `</div>`;
+      }
+
+      // Milestone hairline with real link to Diff
+      let milestoneHtml = "";
+      if (item.milestone) {
+        milestoneHtml =
+          `<div class="notice-hairline milestone">` +
+            `<span>${escapeHtml(item.milestone.text)}</span>` +
+            (item.milestone.linkDiff
+              ? `<button type="button" class="inline-link" data-open-diff="true">Diff</button>`
+              : "") +
+          `</div>`;
+      }
+
+      parts.push(
+        `<article class="turn-block">` +
+          `<div class="turn-head">` +
+            `<span class="turn-actor">${escapeHtml(item.actor)}</span>` +
+            `<span class="turn-model">${escapeHtml(item.model)}</span>` +
+            statusHtml +
+            `<span class="turn-meta">${escapeHtml(item.time)}${compact ? "" : " · " + escapeHtml(item.tokens)}</span>` +
+          `</div>` +
+          (stepsHtml ? `<div class="step-stack">${stepsHtml}</div>` : "") +
+          `<div class="md-prose">${item.markdownHtml || ""}${codeHtml}${tailHtml}</div>` +
+          waitNoticeHtml +
+          milestoneHtml +
+        `</article>`
+      );
+    }
+
+    if (state.runState === "paused") {
+      parts.push(
+        `<div class="notice-hairline amber">` +
+          `<span><strong>Run paused</strong> — steers send as Queued for resume, or check Keep as active rule.</span>` +
+          `<span class="mono" style="font-size:11px;">paused</span>` +
+        `</div>`
+      );
+    }
+
+    return `<div class="thread-rail">${parts.join("")}</div>`;
+  }
+
+  /* ========================================================================
+     Rendering: Events Stream HTML (Chronological tail -f)
+     ======================================================================== */
+  function buildEventsStreamHtml(filterLane, searchQuery, compact = false) {
+    const q = (searchQuery || "").trim().toLowerCase();
+    const filtered = state.events.filter((ev) => {
+      if (filterLane !== "all" && ev.lane !== filterLane) return false;
+      if (q && !`${ev.actor} ${ev.kind} ${ev.summary}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const showEarlierBtn =
+      !compact && state.earlierRemaining > 0
+        ? `<div class="show-earlier-bar">` +
+            `<button type="button" class="btn btn-xs" id="btnShowEarlier" data-testid="show-earlier">` +
+              `Show earlier (${state.earlierRemaining} events)` +
+            `</button>` +
+          `</div>`
+        : "";
+
+    if (filtered.length === 0) {
+      return (
+        `<div class="events-wrap">` +
+          showEarlierBtn +
+          `<div style="padding:28px 16px;text-align:center;color:var(--quiet);font-size:12.5px;">` +
+            `No events match this filter. Clear the search or choose All lanes.` +
+          `</div>` +
+        `</div>`
+      );
+    }
+
+    const rowsHtml = filtered
+      .map((ev) => {
+        const key = `${compact ? "i-" : "m-"}ev-${ev.id}`;
+        const open = state.openKeys.has(key);
+        const deltaBadge = ev.deltas
+          ? `<span class="ev-coalesce" title="Coalesced streaming deltas">&times;${ev.deltas} deltas</span>`
+          : "";
+        return (
+          `<div class="event-row ${open ? "is-open" : ""}" data-toggle-key="${key}">` +
+            `<button type="button" class="event-row-btn" aria-expanded="${open}">` +
+              `<span class="ev-time">${escapeHtml(ev.time)}</span>` +
+              `<span class="ev-actor">${escapeHtml(ev.actor)}</span>` +
+              `<span class="ev-kind">${escapeHtml(ev.kind)}</span>` +
+              `<span class="ev-summary">${escapeHtml(ev.summary)}</span>` +
+              deltaBadge +
+            `</button>` +
+            `<div class="ev-body"><pre>${escapeHtml(ev.body)}</pre></div>` +
+          `</div>`
+        );
+      })
+      .join("");
+
+    return `<div class="events-wrap">${showEarlierBtn}<div class="event-list">${rowsHtml}</div></div>`;
+  }
+
+  /* ========================================================================
+     Bind Dynamic Listeners Inside Rendered Thread Containers
+     ======================================================================== */
+  function bindStreamInteractions(rootEl) {
+    rootEl.querySelectorAll("[data-toggle-key]").forEach((node) => {
+      const btn = node.querySelector(":scope > button");
+      if (!btn) return;
+      btn.addEventListener("click", () => {
+        const k = node.dataset.toggleKey;
+        const nextOpen = !node.classList.contains("is-open");
+        node.classList.toggle("is-open", nextOpen);
+        btn.setAttribute("aria-expanded", String(nextOpen));
+        if (nextOpen) state.openKeys.add(k);
+        else state.openKeys.delete(k);
+      });
+    });
+
+    rootEl.querySelectorAll("[data-copy-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pre = document.getElementById(btn.dataset.copyTarget);
+        const text = pre ? pre.textContent : "";
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+        btn.textContent = "Copied";
+        setTimeout(() => {
+          btn.textContent = "Copy";
+        }, 1400);
+      });
+    });
+
+    rootEl.querySelectorAll("[data-open-diff]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openInspector("diff");
+      });
+    });
+
+    const earlierBtn = rootEl.querySelector("#btnShowEarlier");
+    if (earlierBtn) {
+      earlierBtn.addEventListener("click", () => {
+        const scroller = el.mainThreadScroll;
+        const prevHeight = scroller.scrollHeight;
+        const prevTop = scroller.scrollTop;
+
+        const batch = EARLIER_EVENTS.map((ev, idx) => ({
+          ...ev,
+          id: `${ev.id}-${Date.now()}-${idx}`,
+        }));
+        state.events = [...batch, ...state.events];
+        state.earlierRemaining = Math.max(0, state.earlierRemaining - batch.length);
+
+        renderMainThread(false);
+        // Preserve scroll position on prepend
+        const nextHeight = scroller.scrollHeight;
+        scroller.scrollTop = prevTop + (nextHeight - prevHeight);
+        updateJumpLatestButton();
+        showToast(`Loaded ${batch.length} earlier events`);
+      });
+    }
+  }
+
+  /* ========================================================================
+     Render Main Thread, Non-Live Tabs, Active Rules Popover & Inspector
+     ======================================================================== */
+  function pinMainThreadToBottom() {
+    if (state.runTab !== "live") return;
+    const sc = el.mainThreadScroll;
+    state.mainAtBottom = true;
+    sc.scrollTop = sc.scrollHeight;
+    el.btnJumpLatest.classList.remove("visible");
+    requestAnimationFrame(() => {
+      if (state.runTab !== "live" || !state.mainAtBottom) return;
+      sc.scrollTop = sc.scrollHeight;
+      updateJumpLatestButton();
+    });
+  }
+
+  function renderMainThread(scrollToBottom = false) {
+    const isAgent = state.viewMode === "agent";
+    el.tabViewAgent.setAttribute("aria-selected", String(isAgent));
+    el.tabViewEvents.setAttribute("aria-selected", String(!isAgent));
+    el.eventsSearchInput.style.display = isAgent ? "none" : "";
+    el.mainThreadScroll.classList.toggle("events-mode", !isAgent);
+
+    renderLaneBar(
+      el.mainLaneBar,
+      state.viewMode,
+      isAgent ? state.agentLane : state.eventFilter,
+      (id) => {
+        if (isAgent) {
+          state.agentLane = id;
+          // Locked Decision #3: clicking a lane in Agent view automatically syncs SteeringComposer target!
+          state.composerTarget = id;
+          state.composerManualAll = false;
+          state.lastDeliveryFeedback = null;
+          renderMainThread(true);
+          renderComposerMeta();
+        } else {
+          state.eventFilter = id;
+          renderMainThread(true);
+        }
+      }
+    );
+
+    el.mainThreadContent.innerHTML = isAgent
+      ? buildAgentStreamHtml(state.agentLane, false)
+      : buildEventsStreamHtml(state.eventFilter, state.eventSearch, false);
+
+    bindStreamInteractions(el.mainThreadContent);
+
+    if (scrollToBottom) {
+      pinMainThreadToBottom();
+    } else {
+      updateJumpLatestButton();
+    }
+  }
+
+  function updateJumpLatestButton() {
+    if (state.runTab !== "live") {
+      el.btnJumpLatest.classList.remove("visible");
+      return;
+    }
+    const s = el.mainThreadScroll;
+    if (s.clientHeight === 0) return;
+    const distFromBottom = s.scrollHeight - s.scrollTop - s.clientHeight;
+    const atBottom = distFromBottom <= 32;
+    state.mainAtBottom = atBottom;
+    el.btnJumpLatest.classList.toggle("visible", !atBottom);
+  }
+
+  function buildNonLiveTabHtml(tab) {
+    if (tab === "summary") {
+      return (
+        `<div class="run-alt-inner">` +
+          `<div class="kpi-strip">` +
+            `<div class="kpi-cell"><span class="kpi-label">Best p99 flush</span><span class="kpi-val tone-good">11.4ms</span><span class="kpi-sub">-31% vs baseline</span></div>` +
+            `<div class="kpi-cell"><span class="kpi-label">Attempts</span><span class="kpi-val">14</span><span class="kpi-sub">4 promoted</span></div>` +
+            `<div class="kpi-cell"><span class="kpi-label">Active lanes</span><span class="kpi-val">2 / 2</span><span class="kpi-sub">lane-1 · lane-2</span></div>` +
+            `<div class="kpi-cell"><span class="kpi-label">Spend</span><span class="kpi-val">$0.41</span><span class="kpi-sub">28.4k tokens</span></div>` +
+            `<div class="kpi-cell"><span class="kpi-label">Elapsed</span><span class="kpi-val">14m 18s</span><span class="kpi-sub">hill-climb</span></div>` +
+          `</div>` +
+          `<div class="alt-card">` +
+            `<div class="alt-card-head">` +
+              `<strong style="font-size:13.5px;">Campaign overview · stream-batch-perf</strong>` +
+              `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">` +
+                `<button type="button" class="btn btn-xs" data-open-insp-trace="true">Watch live in Inspector</button>` +
+                `<button type="button" class="btn btn-xs" data-go-live="true">Open full Live trace</button>` +
+              `</div>` +
+            `</div>` +
+            `<p style="margin:0;font-size:13px;color:var(--soft);line-height:1.5;">` +
+              `Goal: reduce p99 SSE frame-flush latency below <code>50ms</code> at <code>200 deltas/s</code> without introducing cross-lane interleaving. On non-live tabs like Summary, the right Inspector keeps all 3 tabs (<code>Live trace</code>, <code>Attempt #14 diff</code>, and <code>Steer &amp; rules</code>) so you can watch the read-only Agent/Events stream alongside run metrics.` +
+            `</p>` +
+          `</div>` +
+          `<div class="alt-card">` +
+            `<div class="alt-card-head">` +
+              `<strong style="font-size:13px;">Latest promoted attempt</strong>` +
+              `<button type="button" class="inline-link" data-open-diff="true">Inspect Attempt #14 diff</button>` +
+            `</div>` +
+            `<div style="font-size:12.5px;color:var(--soft);">` +
+              `<span class="mono">Attempt #14</span> (lane-1) — stamped <code>{ sessionId, role, laneId, attemptId }</code> on harness live frames and eliminated per-frame reverse/sort allocations.` +
+            `</div>` +
+          `</div>` +
+        `</div>`
+      );
+    }
+
+    if (tab === "attempts") {
+      const rows = [
+        { num: "#14", lane: "lane-1", verdict: "Promoted", tone: "tone-good", delta: "+4.8%", p99: "11.4ms", note: "Zero-copy rAF queue swap + session attribution" },
+        { num: "#13", lane: "lane-1", verdict: "Promoted", tone: "tone-good", delta: "+4.8%", p99: "11.9ms", note: "Isolated LiveTracePanel state from RunView" },
+        { num: "#12", lane: "lane-2", verdict: "Held", tone: "tone-idle", delta: "-0.6%", p99: "149.0ms", note: "Audited ring-buffer eviction cap (below threshold)" },
+        { num: "#11", lane: "lane-2", verdict: "Promoted", tone: "tone-good", delta: "+2.1%", p99: "148.0ms", note: "Windowed 300-row Event view tail cap" },
+      ];
+      return (
+        `<div class="run-alt-inner">` +
+          `<div class="alt-card-head">` +
+            `<strong style="font-size:13.5px;">Attempts (14 total · 4 promoted)</strong>` +
+            `<div style="display:flex;align-items:center;gap:6px;">` +
+              `<button type="button" class="btn btn-xs" data-open-insp-trace="true">Watch live in Inspector</button>` +
+              `<button type="button" class="btn btn-xs" data-go-live="true">Open full Live trace</button>` +
+            `</div>` +
+          `</div>` +
+          `<div class="alt-table-wrap">` +
+            `<table class="alt-table">` +
+              `<thead><tr><th>Attempt</th><th>Lane</th><th>Verdict</th><th>p99</th><th>Delta</th><th>Summary</th><th></th></tr></thead>` +
+              `<tbody>` +
+                rows.map((r) =>
+                  `<tr>` +
+                    `<td class="mono" style="font-weight:600;">${r.num}</td>` +
+                    `<td class="mono">${r.lane}</td>` +
+                    `<td class="${r.tone}" style="font-weight:600;">${r.verdict}</td>` +
+                    `<td class="mono tabular">${r.p99}</td>` +
+                    `<td class="mono tabular ${r.tone}">${r.delta}</td>` +
+                    `<td style="color:var(--soft);white-space:normal;min-width:200px;">${escapeHtml(r.note)}</td>` +
+                    `<td><button type="button" class="inline-link" data-open-diff="true">Diff</button></td>` +
+                  `</tr>`
+                ).join("") +
+              `</tbody>` +
+            `</table>` +
+          `</div>` +
+        `</div>`
+      );
+    }
+
+    if (tab === "results") {
+      return (
+        `<div class="run-alt-inner">` +
+          `<div class="alt-card">` +
+            `<div class="alt-card-head">` +
+              `<strong style="font-size:13.5px;">Judge results · p99 frame flush</strong>` +
+              `<button type="button" class="btn btn-xs" data-open-insp-trace="true">Watch live in Inspector</button>` +
+            `</div>` +
+            `<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--soft);">` +
+              `<span>Baseline: <strong class="mono" style="color:var(--foreground);">16.5ms</strong></span>` +
+              `<span>Best promoted: <strong class="mono tone-good">11.4ms (-31%)</strong></span>` +
+              `<span>Target: <strong class="mono" style="color:var(--foreground);">&lt; 50ms</strong></span>` +
+            `</div>` +
+            `<p style="margin:0;font-size:12.5px;color:var(--quiet);">All 4 promoted attempts passed judge verification outside agent worktrees.</p>` +
+          `</div>` +
+        `</div>`
+      );
+    }
+
+    return (
+      `<div class="run-alt-inner">` +
+        `<div class="alt-card">` +
+          `<div class="alt-card-head">` +
+            `<strong style="font-size:13.5px;">Campaign journal</strong>` +
+            `<button type="button" class="btn btn-xs" data-open-insp-trace="true">Watch live in Inspector</button>` +
+          `</div>` +
+          `<div class="notice-hairline"><span><strong>advisor</strong> — Normalize <code>outputPreview ?? ""</code> on <code>tool_end</code> so empty-stdout tools never render false errors.</span><span class="mono">14:19:55</span></div>` +
+          `<div class="notice-hairline"><span><strong>planner</strong> — Split work into orthogonal lanes: lane-1 (rAF batching) and lane-2 (delta coalescing &amp; 300-row tail cap).</span><span class="mono">14:12:04</span></div>` +
+        `</div>` +
+      `</div>`
+    );
+  }
+
+  function renderRunTab() {
+    const isLive = state.runTab === "live";
+
+    document.querySelectorAll("[data-run-tab]").forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.runTab === state.runTab));
+    });
+
+    el.traceFilterBar.hidden = !isLive;
+    el.liveThreadViewport.hidden = !isLive;
+    el.disconnectedBanner.hidden = !isLive;
+    el.runAltPane.hidden = isLive;
+
+    el.mBtnInspectorTrace.textContent = isLive ? "Open Attempt #14 diff" : "Open Inspector trace";
+
+    if (!isLive) {
+      setRulesPopoverOpen(false);
+      el.runAltPane.innerHTML = buildNonLiveTabHtml(state.runTab);
+      el.runAltPane.querySelectorAll("[data-open-diff]").forEach((btn) => {
+        btn.addEventListener("click", () => openInspector("diff"));
+      });
+      el.runAltPane.querySelectorAll("[data-open-insp-trace]").forEach((btn) => {
+        btn.addEventListener("click", () => openInspector("trace"));
+      });
+      el.runAltPane.querySelectorAll("[data-go-live]").forEach((btn) => {
+        btn.addEventListener("click", () => setRunTab("live"));
+      });
+    } else {
+      const saved = state.scrollPositions[state.viewMode];
+      if (!saved || saved.atBottom) {
+        pinMainThreadToBottom();
+      } else {
+        requestAnimationFrame(() => {
+          el.mainThreadScroll.scrollTop = saved.scrollTop;
+          updateJumpLatestButton();
+        });
+      }
+    }
+
+    renderInspector();
+  }
+
+  function setRunTab(nextTab) {
+    if (state.runTab === nextTab) return;
+    if (state.runTab === "live") {
+      const sc = el.mainThreadScroll;
+      const atBottom = sc.clientHeight === 0 ? state.mainAtBottom : sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 32;
+      state.scrollPositions[state.viewMode] = { atBottom, scrollTop: sc.scrollTop };
+    }
+    state.runTab = nextTab;
+    renderRunTab();
+  }
+
+  function defaultInspectorTab() {
+    return state.runTab === "live" ? "diff" : "trace";
+  }
+
+  function renderInspector() {
+    const isLive = state.runTab === "live";
+    const wasAtBottom = isLive && state.mainAtBottom;
+
+    // On Live trace, deduplicate the right drawer: hide BOTH Live trace & Steer & rules tabs,
+    // showing ONLY Attempt #14 diff. On all other tabs, keep all 3 tabs intact.
+    el.inspTabTrace.hidden = isLive;
+    el.inspTabSteer.hidden = isLive;
+    if (isLive && state.inspectorTab !== "diff") {
+      state.inspectorTab = "diff";
+    }
+
+    el.besidePanel.classList.toggle("open", state.inspectorOpen);
+    el.workbenchSplit.classList.toggle("inspector-open", state.inspectorOpen);
+    el.btnPreviewInspector.setAttribute("aria-pressed", String(state.inspectorOpen));
+    el.btnWorkbenchInspector.setAttribute("aria-pressed", String(state.inspectorOpen));
+    el.btnPhoneInspector.setAttribute("aria-pressed", String(state.inspectorOpen));
+
+    document.querySelectorAll("[data-insp-tab]").forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.inspTab === state.inspectorTab));
+    });
+
+    el.inspPaneTrace.classList.toggle("active", !isLive && state.inspectorTab === "trace");
+    el.inspPaneDiff.classList.toggle("active", state.inspectorTab === "diff");
+    el.inspPaneSteer.classList.toggle("active", !isLive && state.inspectorTab === "steer");
+
+    if (!isLive && state.inspectorTab === "trace") {
+      const isAgent = state.inspViewMode === "agent";
+      el.inspViewAgent.setAttribute("aria-selected", String(isAgent));
+      el.inspViewEvents.setAttribute("aria-selected", String(!isAgent));
+
+      renderLaneBar(
+        el.inspLaneBar,
+        state.inspViewMode,
+        isAgent ? state.inspAgentLane : state.inspEventFilter,
+        (id) => {
+          if (isAgent) state.inspAgentLane = id;
+          else state.inspEventFilter = id;
+          renderInspector();
+        }
+      );
+
+      el.inspTraceScroll.innerHTML = isAgent
+        ? buildAgentStreamHtml(state.inspAgentLane, true)
+        : buildEventsStreamHtml(state.inspEventFilter, "", true);
+      bindStreamInteractions(el.inspTraceScroll);
+      requestAnimationFrame(() => {
+        el.inspTraceScroll.scrollTop = el.inspTraceScroll.scrollHeight;
+      });
+    }
+
+    if (!isLive && state.inspectorTab === "steer") {
+      renderRulesInto(el.inspRulesList);
+    }
+
+    if (wasAtBottom) {
+      pinMainThreadToBottom();
+    }
+  }
+
+  function renderRulesInto(container) {
+    if (state.rules.length === 0) {
+      container.innerHTML =
+        `<div style="font-size:12px;color:var(--quiet);padding:12px 0;">No active rules. Check &ldquo;Keep as active rule&rdquo; in the composer to add one.</div>`;
+      return;
+    }
+    container.innerHTML = state.rules
+      .map(
+        (r) =>
+          `<div class="rule-card">` +
+            `<div class="rule-card-head">` +
+              `<div style="display:flex;align-items:center;gap:6px;">` +
+                `<span class="rule-kind-badge">${escapeHtml(r.kind)}</span>` +
+                `<span class="mono" style="color:var(--quiet);">${escapeHtml(r.lane === "all" ? "All lanes" : r.lane)}</span>` +
+              `</div>` +
+              `<button type="button" class="inline-link" data-remove-rule="${r.id}" style="color:var(--quiet);font-weight:500;">Remove</button>` +
+            `</div>` +
+            `<div class="rule-text">${escapeHtml(r.text)}</div>` +
+            `<div class="mono tabular" style="font-size:10.5px;color:var(--quiet);">Saved ${escapeHtml(r.at)}</div>` +
+          `</div>`
+      )
+      .join("");
+
+    container.querySelectorAll("[data-remove-rule]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.rules = state.rules.filter((r) => r.id !== btn.dataset.removeRule);
+        el.rulesCountBadge.textContent = String(state.rules.length);
+        if (state.rulesPopoverOpen) renderRulesPopover();
+        if (state.inspectorOpen && state.runTab !== "live" && state.inspectorTab === "steer") {
+          renderRulesInto(el.inspRulesList);
+        }
+        showToast("Removed active rule");
+      });
+    });
+  }
+
+  function renderRulesPopover() {
+    renderRulesInto(el.popoverRulesList);
+  }
+
+  function setRulesPopoverOpen(open) {
+    state.rulesPopoverOpen = Boolean(open);
+    el.rulesPopover.classList.toggle("open", state.rulesPopoverOpen);
+    el.btnRulesTop.setAttribute("aria-expanded", String(state.rulesPopoverOpen));
+    el.btnRulesTop.setAttribute("aria-pressed", String(state.rulesPopoverOpen));
+    if (state.rulesPopoverOpen) {
+      el.mobileOverflowMenu.classList.remove("open");
+      el.btnMobileOverflow.setAttribute("aria-expanded", "false");
+      renderRulesPopover();
+    }
+  }
+
+  function openInspector(tab) {
+    const requested = tab || defaultInspectorTab();
+    state.inspectorOpen = true;
+    state.inspectorTab = state.runTab === "live" ? "diff" : requested;
+    renderInspector();
+  }
+
+  /* ========================================================================
+     Composer Auto-Grow & Submit Logic
+     ======================================================================== */
+  function resizeTextarea() {
+    const ta = el.composerInput;
+    ta.style.height = "auto";
+    const maxH = window.innerWidth < 768 ? 104 : 168;
+    ta.style.height = `${Math.min(ta.scrollHeight, maxH)}px`;
+  }
+
+  function submitSteer() {
+    if (state.runState === "completed") return;
+    const text = el.composerInput.value.trim();
+    if (!text) return;
+
+    const target = state.composerTarget;
+    const isRule = state.keepAsRule;
+    const ruleKind = state.ruleKind;
+    const tStr = nowTime(false);
+    const tMs = nowTime(true);
+
+    let delivery = "live";
+    let feedbackLabel = "Live";
+    let feedbackCls = "live";
+
+    if (isRule) {
+      delivery = "rule";
+      feedbackLabel = "Saved rule";
+      feedbackCls = "rule";
+      state.rules.unshift({
+        id: `dir_${Date.now().toString(36)}`,
+        kind: ruleKind,
+        lane: target,
+        text,
+        at: tStr,
+      });
+    } else if (state.runState === "paused") {
+      delivery = "queued";
+      feedbackLabel = "Queued";
+      feedbackCls = "queued";
+    } else if (target === "all") {
+      delivery = "live";
+      feedbackLabel = "Live";
+      feedbackCls = "live";
+    } else {
+      const laneMeta = AGENT_LANES.find((l) => l.id === target);
+      if (laneMeta && laneMeta.live) {
+        delivery = "live";
+        feedbackLabel = "Live";
+        feedbackCls = "live";
+      } else {
+        delivery = "queued";
+        feedbackLabel = "Queued";
+        feedbackCls = "queued";
+      }
+    }
+
+    const opEntry = {
+      id: `op-${Date.now()}`,
+      type: "operator",
+      actor: "operator",
+      target,
+      delivery,
+      ruleKind: isRule ? ruleKind : undefined,
+      time: tStr,
+      text,
+    };
+
+    // Append to targeted lane(s) in Agent view
+    if (target === "all") {
+      for (const lane of AGENT_LANES) {
+        if (lane.live || lane.id === state.agentLane) {
+          state.turns[lane.id].push(opEntry);
+        }
+      }
+    } else {
+      state.turns[target].push(opEntry);
+    }
+
+    // Append chronological event row in Events view
+    state.events.push({
+      id: `ev-${Date.now()}`,
+      time: tMs,
+      actor: "operator",
+      lane: "operator",
+      kind: isRule ? "runs.directives" : "terminal.input",
+      summary: `> ${text} [${feedbackLabel} → ${target === "all" ? "All lanes" : target}]`,
+      body: JSON.stringify(
+        isRule
+          ? { action: "add", kind: ruleKind, laneId: target === "all" ? undefined : target, text }
+          : { laneId: target === "all" ? undefined : target, data: text, delivery },
+        null,
+        2
+      ),
+    });
+
+    // Clear input + auto-reset Keep as active rule OFF after saving (Locked Decision #1)
+    el.composerInput.value = "";
+    resizeTextarea();
+    if (isRule) {
+      state.keepAsRule = false;
+    }
+    state.lastDeliveryFeedback = { mode: delivery, label: feedbackLabel, cls: feedbackCls };
+
+    renderStatusChrome();
+    renderMainThread(true);
+    if (state.inspectorOpen) renderInspector();
+    showToast(`${feedbackLabel} → ${target === "all" ? "All lanes" : target}`);
+  }
+
+  /* ========================================================================
+     Theme & View Event Listeners
+     ======================================================================== */
+  function setTheme(theme) {
+    state.theme = theme;
+    el.html.setAttribute("data-theme", theme);
+    el.html.classList.toggle("dark", theme === "dark");
+    el.html.classList.toggle("light", theme === "light");
+    el.btnThemeLight.setAttribute("aria-pressed", String(theme === "light"));
+    el.btnThemeDark.setAttribute("aria-pressed", String(theme === "dark"));
+  }
+
+  function setRunState(nextState) {
+    state.runState = nextState;
+    state.lastDeliveryFeedback = null;
+    renderStatusChrome();
+    renderMainThread(false);
+    if (state.inspectorOpen) renderInspector();
+  }
+
+  el.btnThemeLight.addEventListener("click", () => setTheme("light"));
+  el.btnThemeDark.addEventListener("click", () => setTheme("dark"));
+  el.btnSidebarTheme.addEventListener("click", () =>
+    setTheme(state.theme === "light" ? "dark" : "light")
+  );
+
+  document.querySelectorAll("[data-state]").forEach((btn) => {
+    btn.addEventListener("click", () => setRunState(btn.dataset.state));
+  });
+
+  el.btnCollapsePreview.addEventListener("click", () => {
+    el.previewBar.classList.add("hidden");
+    el.btnRestorePreview.classList.add("visible");
+  });
+  el.btnRestorePreview.addEventListener("click", () => {
+    el.previewBar.classList.remove("hidden");
+    el.btnRestorePreview.classList.remove("visible");
+  });
+
+  // Mobile sidebar drawer
+  el.btnOpenDrawer.addEventListener("click", () => el.appShell.classList.add("drawer-open"));
+  el.btnCloseDrawer.addEventListener("click", () => el.appShell.classList.remove("drawer-open"));
+  el.sidebarScrim.addEventListener("click", () => el.appShell.classList.remove("drawer-open"));
+
+  // Inspector & Active Rules toggles
+  function toggleInspector() {
+    if (state.inspectorOpen) {
+      state.inspectorOpen = false;
+      renderInspector();
+    } else {
+      openInspector(defaultInspectorTab());
+    }
+  }
+  el.btnPreviewInspector.addEventListener("click", () => toggleInspector());
+  el.btnWorkbenchInspector.addEventListener("click", () => toggleInspector());
+  el.btnPhoneInspector.addEventListener("click", () => toggleInspector());
+  el.btnRulesTop.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.runTab === "live") {
+      setRulesPopoverOpen(!state.rulesPopoverOpen);
+    } else {
+      openInspector("steer");
+    }
+  });
+  el.btnReadonlyRules.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setRulesPopoverOpen(true);
+  });
+  el.btnCloseRulesPopover.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setRulesPopoverOpen(false);
+  });
+  el.rulesPopover.addEventListener("click", (e) => {
+    e.stopPropagation();
+  });
+  el.btnInspGoRules.addEventListener("click", () => openInspector("steer"));
+  el.btnCloseInspector.addEventListener("click", () => {
+    state.inspectorOpen = false;
+    renderInspector();
+  });
+  el.inspectorScrim.addEventListener("click", () => {
+    state.inspectorOpen = false;
+    renderInspector();
+  });
+
+  document.querySelectorAll("[data-insp-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (state.runTab === "live" && btn.dataset.inspTab !== "diff") return;
+      state.inspectorTab = btn.dataset.inspTab;
+      renderInspector();
+    });
+  });
+
+  el.inspViewAgent.addEventListener("click", () => {
+    state.inspViewMode = "agent";
+    renderInspector();
+  });
+  el.inspViewEvents.addEventListener("click", () => {
+    state.inspViewMode = "events";
+    renderInspector();
+  });
+
+  // Pause / Resume / Close / Reconnect
+  el.btnPauseResume.addEventListener("click", () =>
+    setRunState(state.runState === "paused" ? "running" : "paused")
+  );
+  el.btnCloseRun.addEventListener("click", () => setRunState("completed"));
+  el.btnReconnectNow.addEventListener("click", () => {
+    setRunState("running");
+    showToast("SSE stream reconnected");
+  });
+
+  // Mobile overflow menu & popover dismiss
+  el.btnMobileOverflow.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setRulesPopoverOpen(false);
+    const open = el.mobileOverflowMenu.classList.toggle("open");
+    el.btnMobileOverflow.setAttribute("aria-expanded", String(open));
+  });
+  document.addEventListener("click", () => {
+    el.mobileOverflowMenu.classList.remove("open");
+    el.btnMobileOverflow.setAttribute("aria-expanded", "false");
+    if (state.rulesPopoverOpen) setRulesPopoverOpen(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.rulesPopoverOpen) {
+      setRulesPopoverOpen(false);
+    }
+  });
+  el.mBtnPauseResume.addEventListener("click", () =>
+    setRunState(state.runState === "paused" ? "running" : "paused")
+  );
+  el.mBtnInspectorTrace.addEventListener("click", () => openInspector(defaultInspectorTab()));
+  el.mBtnCloseRun.addEventListener("click", () => setRunState("completed"));
+
+  // Main Agent | Events segmented toggle (preserves scroll per mode; starts cleanly at bottom)
+  function switchMainView(nextMode) {
+    if (state.viewMode === nextMode) return;
+    const sc = el.mainThreadScroll;
+    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 32;
+    state.scrollPositions[state.viewMode] = { atBottom, scrollTop: sc.scrollTop };
+
+    state.viewMode = nextMode;
+    renderMainThread(false);
+
+    const saved = state.scrollPositions[nextMode];
+    if (!saved || saved.atBottom) {
+      pinMainThreadToBottom();
+    } else {
+      sc.scrollTop = saved.scrollTop;
+      requestAnimationFrame(() => {
+        sc.scrollTop = saved.scrollTop;
+        updateJumpLatestButton();
+      });
+    }
+  }
+  el.tabViewAgent.addEventListener("click", () => switchMainView("agent"));
+  el.tabViewEvents.addEventListener("click", () => switchMainView("events"));
+
+  el.eventsSearchInput.addEventListener("input", (e) => {
+    state.eventSearch = e.target.value;
+    renderMainThread(false);
+  });
+
+  // Scroll listener for Jump to latest pill
+  el.mainThreadScroll.addEventListener("scroll", updateJumpLatestButton, { passive: true });
+  el.btnJumpLatest.addEventListener("click", () => {
+    el.mainThreadScroll.scrollTo({ top: el.mainThreadScroll.scrollHeight, behavior: "smooth" });
+  });
+
+  // Composer inputs & keyboard shortcuts
+  el.composerInput.addEventListener("input", () => {
+    state.lastDeliveryFeedback = null;
+    resizeTextarea();
+    renderComposerMeta();
+  });
+
+  el.composerInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      el.composerInput.blur();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      const coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+      if (!coarse) {
+        e.preventDefault();
+        submitSteer();
+      }
+    }
+  });
+
+  el.composerForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitSteer();
+  });
+
+  el.composerTarget.addEventListener("change", (e) => {
+    state.composerTarget = e.target.value;
+    state.composerManualAll = e.target.value === "all";
+    state.lastDeliveryFeedback = null;
+    renderComposerMeta();
+  });
+
+  el.composerKeepRule.addEventListener("change", (e) => {
+    state.keepAsRule = e.target.checked;
+    state.lastDeliveryFeedback = null;
+    renderComposerMeta();
+  });
+
+  el.ruleKindGroup.querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.ruleKind = btn.dataset.ruleKind;
+      renderComposerMeta();
+    });
+  });
+
+  // Non-dead feedback for sibling sidebar & clickable subbar tabs
+  document.querySelectorAll("[data-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      el.appShell.classList.remove("drawer-open");
+      showToast(`Mockup focused on stream-batch-perf (${btn.dataset.nav})`);
+    });
+  });
+  document.querySelectorAll("[data-run-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setRunTab(btn.dataset.runTab);
+    });
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.runTab === "live" && state.mainAtBottom) {
+      pinMainThreadToBottom();
+    } else {
+      updateJumpLatestButton();
+    }
+  });
+
+  /* ========================================================================
+     Initial Render
+     ======================================================================== */
+  renderStatusChrome();
+  renderMainThread(true);
+  renderRunTab();
+  window.addEventListener("load", () => {
+    if (state.runTab === "live" && state.mainAtBottom) {
+      pinMainThreadToBottom();
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -12,6 +12,7 @@ import {
   type EngineKbToolsFn,
   type ModelConfigResolver,
   type RecordAdvisorHookInput,
+  type RunSteeringRegistry,
 } from "./scheduler.ts";
 
 type R<T> = Readonly<T>;
@@ -76,6 +77,7 @@ export type AdvisorRunnerDeps = R<{
   kbToolsForRole?: EngineKbToolsFn;
   kbBriefForRole?: EngineKbBriefFn;
   onRecordAdvisor?: (input: RecordAdvisorHookInput) => Promise<void> | void;
+  steering?: RunSteeringRegistry;
 }>;
 
 export type AdvisorRunner = R<{
@@ -438,12 +440,22 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       session = await deps.harness.openSession({
         sessionId: safeSid(run.runId, sessionTag, String(++seq)),
         role: "advisor",
+        laneId: "advisor",
+        ...(attemptId ? { attemptId } : {}),
         model: config.model,
         provider: config.provider,
         credentials: config.credentials,
         ...(config.onCredentials ? { onCredentials: config.onCredentials } : {}),
         instructions,
         tools: [...extraTools, ...kbTools],
+      });
+      deps.steering?.registerSession({
+        runId: run.runId,
+        sessionId: session.sessionId,
+        laneId: "advisor",
+        role: "advisor",
+        ...(attemptId ? { attemptId } : {}),
+        session,
       });
       const turnOpts = sig ? { limits: config.limits, signal: sig } : { limits: config.limits };
       for await (const ev of session.runTurn(prompt, turnOpts)) {
@@ -456,7 +468,10 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       hasCaught = true;
     } finally {
       sig?.removeEventListener("abort", onAbort);
-      if (session) await session.close();
+      if (session) {
+        deps.steering?.unregisterSession(run.runId, session.sessionId);
+        await session.close();
+      }
     }
     const usage = aggregateModelUsage(events);
     await recordUsage(run.runId, attemptId, provenance, usage).catch(() => undefined);

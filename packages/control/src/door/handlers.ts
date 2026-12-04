@@ -11,12 +11,13 @@ import { runLiveSubject } from "@thermite/core/bus";
 import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type { PluginHost, PluginSql, ThemeMeta } from "@thermite/core/plugin";
-import type { ActorRef, PolicyGrant } from "@thermite/core/policy";
+import { type ActorRef, evaluatePolicy, type PolicyGrant } from "@thermite/core/policy";
 import * as A from "../auth/index.ts";
 import type { ControlBus, SyncUsersConfigOptions } from "../bus/index.ts";
 import {
   type CampaignManifest,
   computeHostProportionalLimits,
+  MATMUL_CPU_SAMPLE_YAML,
   manifestToRunConfig,
   needsTeacherBootstrap,
   parseCampaignYaml,
@@ -30,7 +31,7 @@ import {
   resolvePluginsDir,
 } from "../plugins/loader.ts";
 import { createProviderModelCache, type ProviderModelCache } from "../providers/cache.ts";
-import { getProviderCatalogEntry } from "../providers/catalog.ts";
+import { getProviderCatalogEntry, loadProviderCatalog } from "../providers/catalog.ts";
 import type { ResolveProviderHost } from "../providers/ssrf.ts";
 import type {
   ProviderRecord,
@@ -48,10 +49,14 @@ import {
   machineMatchesResources,
   validateRunComputeAllocation,
 } from "../resources.ts";
-import { listVisibleDirectives } from "./run-data.ts";
+import * as LH from "./local-host.ts";
+import * as RD from "./run-data.ts";
 
 type S = string;
 type Row = Record<S, unknown>;
+export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
+export type BootstrapLogResponse = Readonly<{ entries: readonly Row[] }>;
+export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
 export type PluginInstallHookResult = Readonly<{ name: S; version: S; description: S }>;
 export type OnPluginInstall = (input: {
   source: S;
@@ -59,10 +64,24 @@ export type OnPluginInstall = (input: {
 }) => Promise<PluginInstallHookResult | null | undefined>;
 export type OnPluginUninstall = (pluginName: S) => Promise<void>;
 export type OnPluginSetEnabled = (pluginName: S, enabled: boolean) => Promise<void>;
+export type OnTerminalInput = (input: {
+  runId: S;
+  laneId?: S;
+  data: S;
+  actor: S;
+  runStatus: M.RunStatus;
+  knownLaneIds: readonly S[];
+  nowMs: number;
+}) => Promise<{ delivery: "live" | "queued" }> | { delivery: "live" | "queued" };
 type D1 = { record: ControlRecord; sql: PluginSql; bus?: ControlBus; kb?: KnowledgeStore };
 type D2 = { pluginHost?: PluginHost; natsUrl: S; installedPluginPrefixes?: readonly S[] };
 type NUC = Omit<SyncUsersConfigOptions, "runners">;
 type D3 = {
+  wsFallbackUrl?: S;
+  busCaPem?: S;
+  dataDir?: S;
+  reposDir?: S;
+  controlRequestsDir?: S;
   natsUsersConfig?: NUC;
   machineTransports?: ReadonlyMap<S, S>;
   providerStore?: ProviderStore;
@@ -73,6 +92,10 @@ type D3 = {
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
   onPluginSetEnabled?: OnPluginSetEnabled;
+  onReverifyMachine?: OnReverifyMachine;
+  onTerminalInput?: OnTerminalInput;
+  getBootstrapLog?: GetBootstrapLog;
+  now?: () => number;
   installUrl?: S;
   appTarballUrl?: S;
 };
@@ -958,7 +981,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       await q`INSERT INTO thermite_settings (section,value,updated_at) VALUES ('theme',${JSON.stringify({ plugin: null })}::jsonb,NOW()) ON CONFLICT (section) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()`;
     }
   };
+  let door!: DoorExecutor;
   const handlers: CoreActionHandlers = {
+    "campaigns.list": (_i, { grant }) => RD.listCampaigns(q, grant.scope?.campaignIds),
     "campaigns.validate": ({ yaml }) => {
       const { valid, errors, warnings } = parseCampaignYaml(yaml);
       return { valid, errors, warnings };
@@ -1146,6 +1171,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       return { campaignId, name, mode: p.mode, createdAt, collectionId: col.collectionId };
     },
+    "events.list": ({ runId, type, sinceSeq, limit }, { grant }) =>
+      RD.listEvents(q, {
+        runId,
+        type,
+        sinceSeq: sinceSeq !== undefined ? str(sinceSeq) : undefined,
+        limit: limit !== undefined ? str(limit) : undefined,
+        allowedRunIds: grant.scope?.runIds,
+        allowedCampaignIds: grant.scope?.campaignIds,
+        runsById: st().runs,
+      }),
     "runs.list": async ({ campaignId: c, status: s, limit }) => {
       const curState = st();
       const runs = filt(
@@ -1189,7 +1224,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           ...(activeJobId ? { activeJobId } : {}),
         };
       });
-      const directives = listVisibleDirectives(r, nowMs);
+      const directives = RD.listVisibleDirectives(r, nowMs);
       const gs = r.lastGitSync;
       const gitSync = gs
         ? {
@@ -1520,6 +1555,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         res.state.runs[runId]?.bootstrap?.attempt ?? (run.bootstrap?.attempt ?? 0) + 1;
       return { runId, status: "bootstrapping" as const, attempt };
     },
+    "runs.directives_mutate": ({ runId, ...body }, { auth, nowMs }) =>
+      RD.mutateRunDirectives({
+        record,
+        door,
+        auth,
+        runId,
+        body,
+        nowMs,
+      }),
+    "runs.bootstrap_log": async ({ runId }) => {
+      const logRes = (await deps.getBootstrapLog?.(runId)) ?? { entries: [] };
+      return { runId, entries: [...logRes.entries] };
+    },
     "attempts.list": async ({ runId, limit }) => {
       const curState = st();
       const run = must(curState.runs[runId], `Run "${runId}" not found.`);
@@ -1563,6 +1611,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         }),
       };
     },
+    "attempts.diff": async ({ runId, attemptId }) => {
+      const res = await RD.getAttemptDiff({
+        sql: q,
+        record,
+        reposDir: deps.reposDir,
+        runId,
+        attemptId,
+      });
+      return { ...res, files: [...res.files] };
+    },
     "attempts.rejudge": async ({ runId, attemptId, reason }, { actor }) => {
       reqAtt(runId, attemptId);
       const ev = { type: "attempt.rejudge_requested" as const, runId, attemptId, reason, actor };
@@ -1595,6 +1653,64 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "machines.list": async ({ status }) => {
       const rows = await q`SELECT * FROM thermite_machines ORDER BY enrolled_at ASC`;
       return { machines: rows.map(mapM).filter((m) => !status || m.status === status) };
+    },
+    "machines.local_host_get": async (_i, { grant, actor, nowMs }) => {
+      const canManage = evaluatePolicy(
+        grant,
+        { capability: "compute:manage", principalId: actor.principalId },
+        nowMs,
+      ).ok;
+      const status = await LH.getLocalHostStatus({
+        sql: q,
+        record,
+        machineTransports: deps.machineTransports,
+        dataDir: deps.dataDir,
+        controlRequestsDir: deps.controlRequestsDir,
+        canManage,
+      });
+      return {
+        available: status.available,
+        canConfigure: status.canConfigure,
+        ...(status.host
+          ? {
+              host: {
+                ...status.host,
+                devices: status.host.devices.map(({ capabilities, ...d }) => ({
+                  ...d,
+                  ...(capabilities ? { capabilities: [...capabilities] } : {}),
+                })),
+              },
+            }
+          : {}),
+        machine: status.machine
+          ? {
+              ...status.machine,
+              devices: status.machine.devices.map(({ capabilities, ...d }) => ({
+                ...d,
+                ...(capabilities ? { capabilities: [...capabilities] } : {}),
+              })),
+            }
+          : null,
+        allowedDevices: status.allowedDevices ? [...status.allowedDevices] : null,
+      };
+    },
+    "machines.local_host_configure": async (body, { auth }) => {
+      const res = await LH.configureLocalHost({
+        body,
+        auth,
+        door,
+        sql: q,
+        record,
+        machineTransports: deps.machineTransports,
+        dataDir: deps.dataDir,
+        controlRequestsDir: deps.controlRequestsDir,
+        now: deps.now ?? Date.now,
+      });
+      return {
+        queued: res.queued,
+        requestId: res.requestId,
+        devices: res.devices ? [...res.devices] : null,
+      };
     },
     "machines.get": async ({ machineId }) => {
       const [r] = await q`SELECT * FROM thermite_machines WHERE machine_id=${machineId}`;
@@ -1630,7 +1746,30 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       }
       const { devices, wallPlugin, wallVersion } = i;
       await disp({ type: "machine.enrolled", machineId, devices, wallPlugin, wallVersion });
-      return { machineId, natsUrl, status: "online" };
+      return {
+        machineId,
+        natsUrl,
+        status: "online",
+        ...(deps.wsFallbackUrl ? { wsFallbackUrl: deps.wsFallbackUrl } : {}),
+        ...(deps.busCaPem ? { busCaPem: deps.busCaPem } : {}),
+      };
+    },
+    "machines.reverify": async ({ machineId }) => {
+      if (deps.onReverifyMachine) return deps.onReverifyMachine(machineId);
+      const live = st().machines[machineId];
+      let status: S | undefined = live?.status;
+      if (!status) {
+        const [row] = await q<{ status: S }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        status = str(must(row, `Machine "${machineId}" not found.`).status);
+      }
+      check(
+        status !== "retired",
+        "CONFLICT",
+        `Machine "${machineId}" is retired and cannot be reverified.`,
+      );
+      return { queued: true, machineId };
     },
     "machines.drain": (i) => setMach(i.machineId, "draining"),
     "machines.retire": (i) => setMach(i.machineId, "retired"),
@@ -1877,6 +2016,15 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const ps = await loadProviders();
       return { providers: ps ? ps.list.map((p) => toProviderSummary(p, ps.defId)) : [] };
     },
+    "providers.catalog": () => {
+      const hfSignInReady = Boolean(process.env.THERMITE_HF_OAUTH_CLIENT_ID?.trim());
+      const providers = loadProviderCatalog().map((entry) => {
+        if (entry.id !== "huggingface" || hfSignInReady) return entry;
+        const { signIn: _omit, ...rest } = entry;
+        return rest;
+      });
+      return { providers };
+    },
     "providers.models": async ({ providerId, refresh }) => {
       const store = must(deps.providerStore, `Provider "${providerId}" not found.`);
       const prov = must(
@@ -2080,18 +2228,52 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       await resetActiveThemeIfMatches(pluginName);
       return { name: pluginName, uninstalled: true };
     },
-    "terminal.input": async ({ runId, laneId, data }, { actor }) => {
-      reqRun(runId);
-      const m = { laneId, data, actor: actor.principalId };
+    "terminal.input": async ({ runId, laneId, data }, { actor, nowMs }) => {
+      const run = reqRun(runId);
+      check(
+        run.status !== "completed" && run.status !== "closed",
+        "CONFLICT",
+        `Run "${runId}" is ${run.status} and cannot receive steering input.`,
+      );
+      const cleanLane = trimOpt(laneId);
+      const laneSet = new Set<S>(Object.keys(run.lanes));
+      if (run.mode === "research") {
+        laneSet.add("research");
+      } else {
+        const allocCount = run.config.resources?.machines?.length ?? 0;
+        const count = Math.max(1, allocCount);
+        for (let i = 1; i <= count; i += 1) laneSet.add(`lane-${i}`);
+      }
+      const delivery = deps.onTerminalInput
+        ? (
+            await deps.onTerminalInput({
+              runId,
+              ...(cleanLane !== undefined ? { laneId: cleanLane } : {}),
+              data,
+              actor: actor.principalId,
+              runStatus: run.status,
+              knownLaneIds: [...laneSet],
+              nowMs,
+            })
+          ).delivery
+        : ("queued" as const);
+      const m = {
+        ...(cleanLane !== undefined ? { laneId: cleanLane } : {}),
+        data,
+        actor: actor.principalId,
+        delivery,
+      };
       await bus?.publishLive(runLiveSubject(runId, "terminal"), m);
-      return { runId, accepted: true };
+      return { runId, accepted: true as const, delivery };
     },
+    "samples.matmul_cpu": () => ({ name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML }),
   };
-  return createDoorExecutor({
+  door = createDoorExecutor({
     handlers,
     installedPluginPrefixes: deps.installedPluginPrefixes,
     onAudit: async (e) => {
       await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok) VALUES (${iso(e.at)},${e.action},${e.capability},${e.principalId},${e.principalKind},${e.grantId},TRUE)`;
     },
   });
+  return door;
 }

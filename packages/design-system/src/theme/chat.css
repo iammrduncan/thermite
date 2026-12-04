@@ -30,8 +30,10 @@
   color: rgb(255 255 255 / 0.85);
 }
 .said-md[data-color] [data-streamdown="code-block-body"] pre {
+  /* biome-ignore lint/complexity/noImportantStyles: override third-party streamdown inline code-block background */
   background: transparent !important;
 }
 .said-md[data-color] [data-streamdown="code-block-body"] span {
+  /* biome-ignore lint/complexity/noImportantStyles: override third-party streamdown inline syntax color on colored bubbles */
   color: inherit !important;
 }

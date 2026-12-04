@@ -86,12 +86,12 @@ On every confirmed promotion, the bundled `git-sync` plugin applies `git.onChamp
 
 ## Unified API, MCP & CLI parity
 
-Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `38` actions):
+Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `55` actions):
 
 - **REST (`/v1/*`) & Live Portal (`/docs`):** Auto-generated OpenAPI 3.1 (`/v1/openapi.json`), machine-readable catalog (`/v1/catalog.json`), and interactive Magnesium portal at `/docs`.
-- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`38 / 38`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
+- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`55 / 55`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
 - **Composable delegation (`@thermite/core/policy`):** Built-in profiles (`viewer`, `operator`, `autonomous_delegate`, `owner`) allow full autonomous campaign delegation without hardcoded owner-only walls, while internal `run_worker` and `run_advisor` principals are structurally denied the Control Door regardless of grant.
-- **Unified CLI (`packages/cli`):** Auto-registers all `38` Core actions alongside `15` ergonomic workflows (`init`, `run`, `status`, `pull`, `machine token`, `join`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
+- **Unified CLI (`packages/cli`):** Auto-registers all `55` Core actions alongside dynamic `/v1/catalog.json` plugin action discovery (`thermite plugin`) and `18` ergonomic workflows (`init`, `run`, `status`, `pull`, `machine token`, `join`, `pair`, `detect-devices`, `plugin`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
 
 See the auto-generated [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) for every route, MCP tool, CLI command, schema field, and policy matrix.
 
@@ -105,7 +105,7 @@ Control serves the React 19 / Vite Web UI (`packages/ui`) at `/` and the interac
 - **Home / Needs you** (auto-clearing readiness strip + non-blocking approval cards)
 - **Compute** (`machine › device` inventory + copy-only masked `thermite join` tokens)
 - **Knowledge** (PostgreSQL 18 FTS + `pg_trgm` collections & search, excluding compaction transcripts by default)
-- **Campaigns + Run** (sticky campaign creator with per-run `Model` & effort picker, dry-run, live mid-run model switching & recovery, Summary, Live SSE trace, Attempts with immutable model provenance, Results)
+- **Campaigns + Run** (sticky campaign creator with per-run `Model` & effort picker, dry-run, live mid-run model switching & recovery, Summary, viewport-locked `Live trace` with `Agent | Events` toggle — single-lane CLI stream + chronological Events view, bottom-docked steering composer wired to `HarnessSession.steer()` + opt-in `Keep as active rule`, and `Diff`-only Inspector deduplication — Attempts with immutable model provenance, Results)
 - **Setup** (Providers with live `/models` refresh & per-provider default models, Git, PolicyGrant tokens, Plugins, System status & updates)
 
 ---
@@ -130,13 +130,13 @@ flowchart TB
 
 | Package | Role |
 | --- | --- |
-| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 38-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure KB query/chunker/RRF, and `PluginHost`. |
+| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 55-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure KB query/chunker/RRF, Git remote parser, and `PluginHost`. |
 | [`packages/control`](packages/control) | Production `thermite-control` daemon: single-writer `EVENTS` -> PostgreSQL 18 (`postgres.js` + `plugin_<name>` schemas), NATS provisioning & WSS `/nats` proxy, read-only Git Smart HTTP mirror, AES-256-GCM sealed secrets, 3-tier control walls (`wall-tools` with virtual bash, `wall-os`, `wall-microsandbox`), campaign modes + statistical judge, PG 18 FTS KB, and bundled `git-sync`. |
 | [`packages/runner`](packages/runner) | Hardware-only `thermite-runner` daemon (zero Postgres, zero UI, zero model keys): `thermite join`, Ed25519 NKey auth, `device-cpu` / `device-cuda` / `device-metal`, hardened `wall-container` + fail-closed `selfTest()`, `-pgid` process-group timeout kills, and `systemd` / `launchd` units. |
 | [`packages/harness-libfx`](packages/harness-libfx) | Built-in agent execution loop on `libfx` (`createFxEngine`) behind `HarnessPlugin`: fenced PostgreSQL checkpoints, LAN HTTP loopback routing, Anthropic Messages caching translator, SSE usage telemetry, stall/retry guards, and 60 KiB UTF-8 tool caps. |
 | [`packages/cli`](packages/cli) | Auto-generated CLI over `CORE_ACTIONS` plus ergonomic campaign, runner enrollment, and Compose lifecycle commands (`--json` everywhere). |
 | [`packages/ui`](packages/ui) | Thin React 19 Web UI (`/`) and API & MCP Portal (`/docs`) plus frozen same-origin plugin UI bridge (`window.__THERMITE_PLUGIN_RUNTIME__`). |
-| [`packages/design-system`](packages/design-system) | Shared `@iammrduncan/magnesium` primitives, operator parts (`SecretValue`, `SettingsShell`, `NeedCard`), dual presets (`thermite.css`, `fxbot.css`), and lazy MIT provider logos (`./provider-logos`). |
+| [`packages/design-system`](packages/design-system) | Shared `@iammrduncan/magnesium` primitives, operator parts (`SecretValue`, `SettingsShell`, `NeedCard`, `ThreadViewport`, `SteeringComposer`), chat trace parts (`TraceSteps`, `Markdown`, `MessageScroller`), dual presets (`thermite.css`, `fxbot.css`), and lazy MIT provider logos (`./provider-logos`). |
 
 ---
 
@@ -158,7 +158,7 @@ THERMITE_DATABASE_URL=postgres://thermite:thermite-dev@127.0.0.1:5432/thermite \
   THERMITE_NO_AUTH_LOOPBACK=1 \
   npm run control
 
-# Run the fast local check pipeline (typecheck, Biome lint, public check, design-system check, tests)
+# Run the fast local check pipeline (typecheck, Biome lint, public, design-system, boundaries, docs freshness, tests)
 npm run check -- --all
 ```
 

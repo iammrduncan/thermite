@@ -1,5 +1,4 @@
 import * as M from "@iammrduncan/magnesium/parts";
-import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   ActivityIcon,
@@ -103,7 +102,6 @@ function clearPluginThemeDom() {
 }
 
 function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean }) {
-  const { setOpenMobile } = P.useSidebar();
   const href = `#/plugins/${encodeURIComponent(tab.id)}`;
   if (tab.icon) {
     return (
@@ -111,21 +109,12 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
     );
   }
   return (
-    <a
+    <M.NavLine
       href={href}
-      onClick={() => setOpenMobile(false)}
-      aria-current={chosen ? "page" : undefined}
-      className={
-        chosen
-          ? "flex h-8.5 w-full items-center gap-2.5 rounded-sm bg-chosen px-2.5 text-left text-[13.5px] font-semibold text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
-          : "flex h-8.5 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-[13.5px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-      }
-    >
-      <span className="inline-flex w-4 flex-none justify-center">
-        <M.PluginIcon iconKey={`com.usethermite/${tab.pluginName}`} size={16} />
-      </span>
-      <span className="min-w-0 flex-1 truncate">{tab.label}</span>
-    </a>
+      iconNode={<M.PluginIcon iconKey={`com.usethermite/${tab.pluginName}`} size={16} />}
+      label={tab.label}
+      chosen={chosen}
+    />
   );
 }
 
@@ -746,18 +735,11 @@ export function App() {
             label="Setup"
             chosen={route.kind === "setup"}
           />
-          <button
-            type="button"
+          <M.NavLine
+            icon={theme.isDark ? SunIcon : MoonIcon}
+            label={theme.isDark ? "Light theme" : "Dark theme"}
             onClick={toggleTheme}
-            className="flex h-8.5 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-[13.5px] text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <span className="inline-flex w-4 flex-none justify-center text-quiet">
-              {theme.isDark ? <SunIcon className="size-4" /> : <MoonIcon className="size-4" />}
-            </span>
-            <span className="min-w-0 flex-1 truncate">
-              {theme.isDark ? "Light theme" : "Dark theme"}
-            </span>
-          </button>
+          />
           <M.NavLine out icon={BookMarkedIcon} label="Docs & API" href="/docs" />
           <M.NavAccount
             name={auth.displayName || auth.username || auth.principalId || "Owner"}

@@ -1,17 +1,36 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import type { TurnLimits } from "@thermite/core/plugin";
 import type { FxFetch } from "libfx";
+import {
+  computeBackoffMs,
+  DEFAULT_RETRY_JITTER_RATIO,
+  formatTransportError,
+  isTransientTransportError,
+  sanitizeErrorDetail,
+  sleepWithAbort,
+  type TransportRetryInfo,
+} from "./transport-errors.ts";
 
 export const LIBFX_PIN = "0.0.18" as const;
 export const HOST_TOOL_CAP_BYTES = 60 * 1024;
 export type GuardStopReason = "turns_limit" | "token_limit" | "wall_limit" | "error";
 export type ProviderWaitInfo = Readonly<{ untilIso: string; reason: string }>;
-type R1 = { maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number };
+type R1 = {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  backoffFactor?: number;
+  jitterRatio?: number;
+  random?: () => number;
+};
 type R2 = {
   onProviderWait?: (w: ProviderWaitInfo) => void;
   onRefused?: (s: number, detail?: string) => void;
+  onRetry?: (info: TransportRetryInfo) => void;
+  onTransportError?: (err: unknown) => void;
+  onFatalTransportError?: (err: unknown, detail: string) => void;
+  onTransportExhausted?: (err: unknown, attempts: number, detail: string) => void;
 };
 type OnEx = (s: number, n: number) => void;
 export type RetryFetchOptions = Readonly<R1 & R2 & { onExhausted?: OnEx }>;
@@ -19,30 +38,11 @@ type CapOpts = { callId: string; scratchDir?: string; maxBytes?: number };
 type OnStall = (ms: number) => void;
 type S = string;
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
-const MAX_ERR_DETAIL = 280;
 const MAX_ERR_BODY_BYTES = 16 * 1024;
 const KEEP_ALIVE = /^(?::|event:\s*ping\s*$|data:\s*\{\s*"type"\s*:\s*"ping"\s*\}\s*$)/;
 const enc = new TextEncoder();
 const trimSlash = (u: S) => (u.endsWith("/") ? u.slice(0, -1) : u);
 const abortErr = (msg: S) => new DOMException(msg, "AbortError");
-
-function sanitizeErrorDetail(raw: S): S | undefined {
-  let msg = raw.replace(/\s+/g, " ").trim();
-  if (!msg) return undefined;
-  msg = msg
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[redacted]")
-    .replace(
-      /\b(?:sk-(?:ant-|proj-)?|xai-|gsk_|hf_|ghp_|AIza|thm_[a-z]+_)[A-Za-z0-9._-]{8,}\b/g,
-      "[redacted]",
-    )
-    .replace(
-      /\b(access_token|refresh_token|api_key|authorization|token)\s*([:=])\s*["']?[A-Za-z0-9._~+/=-]{12,}["']?/gi,
-      "$1$2[redacted]",
-    );
-  const clipped = msg.length > MAX_ERR_DETAIL ? msg.slice(0, MAX_ERR_DETAIL).trimEnd() : msg;
-  return clipped || undefined;
-}
 
 async function readBoundedText(res: Response, maxBytes = MAX_ERR_BODY_BYTES): Promise<S> {
   if (!res.body) return "";
@@ -210,12 +210,79 @@ export function createStallGuardFetch(inner: FxFetch, stallMs: number, onStall: 
   };
 }
 
+export function createStreamErrorObserverFetch(
+  inner: FxFetch,
+  onStreamError: (err: unknown) => void,
+): FxFetch {
+  return async (input, init) => {
+    const res = await inner(input, init);
+    if (!res.body) return res;
+    const reader = res.body.getReader();
+    const observed = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          onStreamError(err);
+          controller.error(err);
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    });
+    return new Response(observed, { status: res.status, headers: res.headers });
+  };
+}
+
 export function createRetryFetch(inner: FxFetch, opts: RetryFetchOptions = {}): FxFetch {
   const maxR = opts.maxRetries ?? 3;
   const [base, maxD] = [opts.baseDelayMs ?? 250, opts.maxDelayMs ?? 30_000];
+  const backoffFactor = opts.backoffFactor ?? 2;
+  const jitterRatio = opts.jitterRatio ?? DEFAULT_RETRY_JITTER_RATIO;
+  const backoffCfg = {
+    baseDelayMs: base,
+    maxDelayMs: maxD,
+    backoffFactor,
+    jitterRatio,
+    random: opts.random,
+  };
   return async (input, init) => {
     for (let i = 0; ; i++) {
-      const res = await inner(input, init);
+      let res: Response;
+      try {
+        res = await inner(input, init);
+      } catch (err) {
+        if (init.signal?.aborted) throw err;
+        opts.onTransportError?.(err);
+        const detail = formatTransportError(err);
+        if (!isTransientTransportError(err)) {
+          opts.onFatalTransportError?.(err, detail);
+          throw err;
+        }
+        if (i >= maxR) {
+          opts.onTransportExhausted?.(err, i + 1, detail);
+          throw abortErr(`Transport error after ${i + 1} attempts: ${detail}`);
+        }
+        const waitMs = computeBackoffMs(i, backoffCfg);
+        const untilIso = new Date(Date.now() + waitMs).toISOString();
+        const reason = `transport_error (${detail}; retry ${i + 1}/${maxR})`;
+        opts.onProviderWait?.({ untilIso, reason });
+        opts.onRetry?.({
+          scope: "fetch",
+          attempt: i + 1,
+          maxRetries: maxR,
+          delayMs: waitMs,
+          reason: detail,
+        });
+        await sleepWithAbort(waitMs, init.signal);
+        continue;
+      }
       if (res.status >= 400 && !RETRYABLE.has(res.status)) {
         const detail = await extractProviderErrorDetail(res);
         opts.onRefused?.(res.status, detail);
@@ -228,12 +295,19 @@ export function createRetryFetch(inner: FxFetch, opts: RetryFetchOptions = {}): 
         throw abortErr(`Provider HTTP ${res.status} after ${i + 1} attempts`);
       }
       const ra = parseRetryAfterMs(res.headers.get("retry-after"));
-      const waitMs = ra ?? Math.min(base * 2 ** i, maxD);
+      const waitMs = ra ?? computeBackoffMs(i, backoffCfg);
       const kind = res.status === 429 ? "rate_limited" : "provider_error";
       const untilIso = new Date(Date.now() + waitMs).toISOString();
-      opts.onProviderWait?.({ untilIso, reason: `${kind} (HTTP ${res.status})` });
-      if (waitMs > 0) await sleep(waitMs, undefined, { signal: init.signal ?? undefined });
-      else if (init.signal?.aborted) throw abortErr("Aborted");
+      const reason = `${kind} (HTTP ${res.status}; retry ${i + 1}/${maxR})`;
+      opts.onProviderWait?.({ untilIso, reason });
+      opts.onRetry?.({
+        scope: "fetch",
+        attempt: i + 1,
+        maxRetries: maxR,
+        delayMs: waitMs,
+        reason: `${kind} (HTTP ${res.status})`,
+      });
+      await sleepWithAbort(waitMs, init.signal);
     }
   };
 }
@@ -258,6 +332,9 @@ export function createTurnGuardController(limits: TurnLimits = {}, outer?: Abort
       }
       calls++;
     },
+    rollbackFailedModelCall() {
+      if (calls > 0) calls--;
+    },
     recordTokens: (d: number) => {
       if (Number.isFinite(d) && d > 0) tokens += d;
     },
@@ -269,6 +346,9 @@ export function createTurnGuardController(limits: TurnLimits = {}, outer?: Abort
       if (!st.triggered)
         st.triggered = error !== undefined ? { stopReason, error } : { stopReason };
       if (!ctrl.signal.aborted) ctrl.abort(abortErr(error ?? stopReason));
+    },
+    cancel() {
+      if (!ctrl.signal.aborted) ctrl.abort(abortErr("Cancelled"));
     },
     dispose() {
       if (wallTimer) clearTimeout(wallTimer);

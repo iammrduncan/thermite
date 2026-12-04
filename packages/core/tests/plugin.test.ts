@@ -785,6 +785,86 @@ test("createPluginHost wires device/compute registries, rolls back failed setup,
   assert.equal(host.computes.get("compute-ssh"), undefined);
 });
 
+test("createPluginHost records endpoint auth metadata and rejects invalid route/socket capabilities", async () => {
+  const host = createPluginHost({
+    thermiteVersion: "1.0.0",
+    callAction: async () => {
+      throw new Error("unused");
+    },
+  });
+
+  await host.load({
+    manifest: {
+      name: "auth-demo",
+      version: "1.0.0",
+      description: "Endpoint auth test plugin",
+      license: "Apache-2.0",
+      extensions: { "com.usethermite": { minThermite: "1.0.0" } },
+    },
+    setup(t) {
+      t.route("GET", "/default-deny", () => ({ status: 200 }));
+      t.route("GET", "/pub", () => ({ status: 200 }), { auth: "public" });
+      t.route("GET", "/authed", () => ({ status: 200 }), { auth: "authenticated" });
+      t.route("GET", "/owner", () => ({ status: 200 }), { auth: "owner" });
+      t.route("GET", "/core-cap", () => ({ status: 200 }), { auth: { capability: "runs:read" } });
+      t.route("GET", "/plug-cap", () => ({ status: 200 }), {
+        auth: { capability: "auth-demo:read" },
+      });
+      t.socket("/ws-pub", () => {}, { auth: "public" });
+      t.socket("/ws-cap", () => {}, { auth: { capability: "auth-demo:stream" } });
+    },
+  });
+
+  assert.equal(host.routes.get("GET /v1/plugins/auth-demo/default-deny")?.auth, undefined);
+  assert.equal(host.routes.get("GET /v1/plugins/auth-demo/pub")?.auth, "public");
+  assert.equal(host.routes.get("GET /v1/plugins/auth-demo/authed")?.auth, "authenticated");
+  assert.equal(host.routes.get("GET /v1/plugins/auth-demo/owner")?.auth, "owner");
+  assert.deepEqual(host.routes.get("GET /v1/plugins/auth-demo/core-cap")?.auth, {
+    capability: "runs:read",
+  });
+  assert.deepEqual(host.routes.get("GET /v1/plugins/auth-demo/plug-cap")?.auth, {
+    capability: "auth-demo:read",
+  });
+  assert.equal(host.sockets.get("/v1/plugins/auth-demo/ws-pub")?.auth, "public");
+  assert.deepEqual(host.sockets.get("/v1/plugins/auth-demo/ws-cap")?.auth, {
+    capability: "auth-demo:stream",
+  });
+
+  await assert.rejects(
+    () =>
+      host.load({
+        manifest: {
+          name: "bad-wild",
+          version: "1.0.0",
+          description: "Bad wildcard capability",
+          license: "Apache-2.0",
+          extensions: { "com.usethermite": { minThermite: "1.0.0" } },
+        },
+        setup(t) {
+          t.route("GET", "/x", () => ({ status: 200 }), { auth: { capability: "*" } });
+        },
+      }),
+    /Invalid route capability/,
+  );
+
+  await assert.rejects(
+    () =>
+      host.load({
+        manifest: {
+          name: "bad-foreign",
+          version: "1.0.0",
+          description: "Bad cross-plugin capability",
+          license: "Apache-2.0",
+          extensions: { "com.usethermite": { minThermite: "1.0.0" } },
+        },
+        setup(t) {
+          t.socket("/x", () => {}, { auth: { capability: "other-plugin:read" } });
+        },
+      }),
+    /Invalid capability/,
+  );
+});
+
 test("packages/core/src/plugin stays pure (zero node:/db/nats imports, zero legacy topology terms)", () => {
   const pluginDir = new URL("../src/plugin/", import.meta.url).pathname;
   const files = readdirSync(pluginDir).filter((f) => f.endsWith(".ts") || f.endsWith(".json"));

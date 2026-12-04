@@ -334,6 +334,7 @@
 /* A panel open beside the main view prints alone. */
 @media print {
   body:has([data-beside]) [data-chat] {
+    /* biome-ignore lint/complexity/noImportantStyles: print view must hide docked chat panel regardless of display */
     display: none !important;
   }
 }
@@ -392,8 +393,11 @@
 }
 html[data-resizing],
 html[data-resizing] * {
+  /* biome-ignore lint/complexity/noImportantStyles: active pane drag lock must override child element cursors */
   cursor: var(--resize-cursor) !important;
+  /* biome-ignore lint/complexity/noImportantStyles: active pane drag lock must prevent text selection across descendants */
   user-select: none !important;
+  /* biome-ignore lint/complexity/noImportantStyles: active pane drag lock must disable transitions while dragging */
   transition: none !important;
 }
 html[data-resizing] iframe {

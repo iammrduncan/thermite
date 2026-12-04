@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { THERMITE_VERSION } from "@thermite/core";
-import { CORE_ACTIONS } from "@thermite/core/api";
+import { CORE_ACTIONS, cliCommandPath } from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
 import { createPluginHost } from "@thermite/core/plugin";
 import {
@@ -26,6 +26,8 @@ import { createTestPgSql } from "../../control/tests/helpers/pg-test.ts";
 import {
   buildGeneratedCommands,
   type CliIo,
+  canonicalCliCommandPath,
+  ERGONOMIC_CLI_COMMANDS,
   type ExecCommandInput,
   PACKAGE,
   redactAuth,
@@ -61,16 +63,18 @@ async function invokeCli(
   return { code, stdout, stderr, json };
 }
 
-test("@thermite/cli resolves workspace @thermite/core version and covers all 45 CORE_ACTIONS", async () => {
+test("@thermite/cli resolves workspace @thermite/core version and covers all CORE_ACTIONS", async () => {
   assert.equal(PACKAGE.name, "@thermite/cli");
   assert.equal(PACKAGE.version, THERMITE_VERSION);
 
   const generated = buildGeneratedCommands();
   assert.equal(generated.length, CORE_ACTIONS.length);
-  assert.equal(generated.length, 45);
+  assert.ok(generated.length >= 45);
   const names = new Set(generated.map((c) => c.def.name));
   for (const def of CORE_ACTIONS) {
     assert.equal(names.has(def.name), true, `missing generated command for ${def.name}`);
+    const canon = canonicalCliCommandPath(def);
+    assert.equal(canon.includes("_"), false, `canonical CLI path must use hyphens: ${canon}`);
   }
 
   // Every generated command renders per-command --help cleanly with exit code 0.
@@ -676,7 +680,7 @@ test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean
           detail: "ok",
           report: {
             wallId: wallPlugin,
-            boundary: opts.wallMode === "host" ? "os" : "container",
+            boundary: opts.wallMode === "host" ? "app" : "container",
             ok: true,
             probes: {},
             skipped: [],
@@ -1405,6 +1409,213 @@ test("CLI model selection: thermite run --provider/--model/--effort and generate
     assert.equal(swCfg.models?.default?.effort, "low");
   } finally {
     await ctl.close();
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI dynamic plugin action discovery, direct & `plugin` dispatch, ERGONOMIC_CLI_COMMANDS, and canonical hyphenated paths", async () => {
+  // 1. ERGONOMIC_CLI_COMMANDS includes pair, detect-devices, and plugin
+  const ergNames = new Set(ERGONOMIC_CLI_COMMANDS.map((c) => c.command));
+  assert.equal(ergNames.has("pair"), true, "ERGONOMIC_CLI_COMMANDS must include pair");
+  assert.equal(
+    ergNames.has("detect-devices"),
+    true,
+    "ERGONOMIC_CLI_COMMANDS must include detect-devices",
+  );
+  assert.equal(ergNames.has("plugin"), true, "ERGONOMIC_CLI_COMMANDS must include plugin");
+
+  // 2. Canonical CLI command paths match core cliCommandPath (hyphenated, dispatchable via aliases)
+  for (const cmd of buildGeneratedCommands()) {
+    const cliPath = cliCommandPath(cmd.def);
+    assert.equal(canonicalCliCommandPath(cmd.def), cliPath);
+    assert.equal(
+      cliPath.includes("_"),
+      false,
+      `${cmd.def.name} CLI path must use hyphens: ${cliPath}`,
+    );
+    const tokens = cliPath.replace(/^thermite\s+/, "").split(/\s+/);
+    assert.equal(
+      cmd.aliases.some((a) => a.join(" ") === tokens.join(" ")),
+      true,
+      `${cmd.def.name} aliases must include cliCommandPath (${cliPath})`,
+    );
+    if (!cmd.def.cli?.path) {
+      assert.equal(cliPath, `thermite ${cmd.canonicalPath.join(" ")}`);
+    }
+  }
+
+  // 3. Dynamic plugin catalog discovery & invocation (GET path+query params + POST body + --help)
+  const requests: Array<{ method: string; url: string; body?: string; auth?: string }> = [];
+  const catalogPayload = {
+    version: THERMITE_VERSION,
+    actions: [
+      {
+        name: "demo-ext.items_get",
+        group: "demo-ext",
+        summary: "Fetch demo plugin item.",
+        capability: "demo-ext:read",
+        http: { method: "GET", path: "/v1/plugins/demo-ext/items/:itemId", pathParams: ["itemId"] },
+        cli: { command: "thermite demo-ext items-get" },
+        inputSchema: {
+          type: "object",
+          required: ["itemId"],
+          properties: {
+            itemId: { type: "string" },
+            limit: { type: "integer" },
+          },
+        },
+      },
+      {
+        name: "demo-ext.trigger_sync",
+        group: "demo-ext",
+        summary: "Trigger demo plugin sync.",
+        capability: "demo-ext:write",
+        http: { method: "POST", path: "/v1/plugins/demo-ext/sync", pathParams: [] },
+        cli: { command: "thermite demo-ext trigger-sync" },
+        inputSchema: {
+          type: "object",
+          required: ["target"],
+          properties: {
+            target: { type: "string" },
+            force: { type: "boolean" },
+          },
+        },
+      },
+    ],
+  };
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const hdrs = new Headers(init?.headers);
+    requests.push({
+      method,
+      url,
+      ...(typeof init?.body === "string" ? { body: init.body } : {}),
+      ...(hdrs.get("authorization") ? { auth: hdrs.get("authorization") ?? undefined } : {}),
+    });
+    if (url.endsWith("/v1/catalog.json")) {
+      return new Response(JSON.stringify(catalogPayload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/v1/plugins/demo-ext/items/item_42")) {
+      return new Response(JSON.stringify({ id: "item_42", count: 5 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/v1/plugins/demo-ext/sync")) {
+      return new Response(JSON.stringify({ synced: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ error: { code: "NOT_FOUND", message: "missing" } }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const io: CliIo = {
+    env: { THERMITE_URL: "http://127.0.0.1:8899", THERMITE_TOKEN: "thm_tok_plugin_demo" },
+    fetch: mockFetch,
+  };
+
+  // Root --help connected to Control surfaces live plugin action groups
+  const rootHelp = await invokeCli(["--help"], io);
+  assert.equal(rootHelp.code, 0, rootHelp.stderr);
+  assert.ok(rootHelp.stdout.includes("Plugin action groups (loaded on Control):"));
+  assert.ok(rootHelp.stdout.includes("demo-ext"));
+  assert.ok(rootHelp.stdout.includes("items-get"));
+
+  // `thermite plugin list --json` returns loaded plugin actions
+  const listRes = await invokeCli(["plugin", "list", "--json"], io);
+  assert.equal(listRes.code, 0, listRes.stderr);
+  const listed = (listRes.json as { actions: Array<{ name: string; command: string }> }).actions;
+  assert.deepEqual(
+    listed.map((a) => [a.name, a.command]),
+    [
+      ["demo-ext.items_get", "thermite demo-ext items-get"],
+      ["demo-ext.trigger_sync", "thermite demo-ext trigger-sync"],
+    ],
+  );
+
+  // `thermite demo-ext --help` & `thermite plugin demo-ext.items_get --help`
+  const grpHelp = await invokeCli(["demo-ext", "--help"], io);
+  assert.equal(grpHelp.code, 0, grpHelp.stderr);
+  assert.ok(grpHelp.stdout.includes("items-get") && grpHelp.stdout.includes("trigger-sync"));
+
+  const actHelp = await invokeCli(["plugin", "demo-ext.items_get", "--help"], io);
+  assert.equal(actHelp.code, 0, actHelp.stderr);
+  assert.ok(actHelp.stdout.includes("--item-id") && actHelp.stdout.includes("--limit"));
+
+  // Direct auto-dispatch with positional path param + query flag
+  const getRes = await invokeCli(
+    ["demo-ext", "items-get", "item_42", "--limit", "5", "--json"],
+    io,
+  );
+  assert.equal(getRes.code, 0, getRes.stderr);
+  assert.deepEqual(getRes.json, { id: "item_42", count: 5 });
+  const getReq = requests.find((r) => r.url.includes("/v1/plugins/demo-ext/items/"));
+  assert.equal(getReq?.method, "GET");
+  assert.equal(getReq?.url, "http://127.0.0.1:8899/v1/plugins/demo-ext/items/item_42?limit=5");
+  assert.equal(getReq?.auth, "Bearer thm_tok_plugin_demo");
+
+  // Explicit `thermite plugin <dot-name>` POST dispatch
+  const postRes = await invokeCli(
+    ["plugin", "demo-ext.trigger_sync", "--target", "main", "--force", "--json"],
+    io,
+  );
+  assert.equal(postRes.code, 0, postRes.stderr);
+  assert.deepEqual(postRes.json, { synced: true });
+  const postReq = requests.find((r) => r.url.endsWith("/v1/plugins/demo-ext/sync"));
+  assert.equal(postReq?.method, "POST");
+  assert.deepEqual(JSON.parse(postReq?.body ?? "{}"), { target: "main", force: true });
+
+  // Real Control server E2E: loaded bundled `git-sync` plugin discovered via /v1/catalog.json
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-plugin-e2e-"));
+  const sql = await createTestPgSql();
+  let ctl: Awaited<ReturnType<typeof createControlServer>> | null = null;
+  const pluginHost = createPluginHost({
+    thermiteVersion: THERMITE_VERSION.replace(/-.+$/, ""),
+    callAction: () => Promise.reject(new Error("unused")),
+    registerPluginActions: (p, b) => ctl?.door.registerPluginActions(p, b),
+    unregisterPluginActions: (p) => ctl?.door.unregisterPluginActions(p),
+  });
+  const server = await createControlServer({
+    sql,
+    port: 0,
+    noAuthLoopback: true,
+    pluginHost,
+    reposDir: join(dir, "repos"),
+  });
+  ctl = server;
+  try {
+    const syncPlugin = createGitSyncPlugin({
+      getRun: () => undefined,
+      getAttempt: () => undefined,
+      getBareRepoPath: () => null,
+      dispatchEvent: async () => ({ state: server.record.getState(), effects: [] }),
+      bundlesDir: join(dir, "bundles"),
+    });
+    await pluginHost.load(syncPlugin);
+
+    const liveList = await invokeCli(["plugin", "list", "--url", server.url, "--json"]);
+    assert.equal(liveList.code, 0, liveList.stderr);
+    const liveNames = (liveList.json as { actions: Array<{ name: string }> }).actions.map(
+      (a) => a.name,
+    );
+    assert.ok(liveNames.includes("git-sync.pull_bundle"));
+    assert.ok(liveNames.includes("git-sync.sync_now"));
+
+    const liveHelp = await invokeCli(["git-sync", "pull-bundle", "--url", server.url, "--help"]);
+    assert.equal(liveHelp.code, 0, liveHelp.stderr);
+    assert.ok(liveHelp.stdout.includes("--run-id"));
+  } finally {
+    await server.close();
     await sql.end();
     await rm(dir, { recursive: true, force: true });
   }

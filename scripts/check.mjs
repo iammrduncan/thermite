@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // @ts-check
 // Fast local check pipeline (< 60s): typecheck, lint, public check, design-system check,
-// unit tests, and conditional UI build (when packages/ui or packages/design-system changed,
-// or when --all is passed).
+// architectural boundary guardrails, API/MCP/CLI docs freshness, unit tests, and conditional UI
+// build (when packages/ui or packages/design-system changed, or when --all is passed).
 import { execFileSync, spawnSync } from "node:child_process";
 
 const forceAll = process.argv.includes("--all");
@@ -29,6 +29,8 @@ const steps = [
   { name: "lint", args: ["run", "lint"] },
   { name: "check:public", args: ["run", "check:public"] },
   { name: "check:design", args: ["run", "check:design"] },
+  { name: "check:boundaries", args: ["run", "check:boundaries"] },
+  { name: "docs:check", args: ["run", "docs:generate", "--", "--check"] },
   { name: "test", args: ["test"] },
 ];
 

@@ -373,7 +373,7 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
       `export default function createHybrid() {
   return {
     setup(t) {
-      t.route("GET", "/ping", () => ({ status: 200, body: { pong: true } }));
+      t.route("GET", "/ping", () => ({ status: 200, body: { pong: true } }), { auth: "public" });
     },
   };
 }

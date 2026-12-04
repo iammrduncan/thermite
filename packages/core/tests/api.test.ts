@@ -89,6 +89,18 @@ function buildAllCoreHandlers(): CoreActionHandlers {
   };
 
   return {
+    "campaigns.list": () => ({
+      campaigns: [
+        {
+          campaignId: "camp-1",
+          name: "matmul",
+          mode: "hill_climb",
+          repoUrl: null,
+          yaml: "name: matmul\nmode: hill_climb\n",
+          createdAt: "2026-11-28T00:00:00Z",
+        },
+      ],
+    }),
     "campaigns.validate": () => ({ valid: true, errors: [], warnings: [] }),
     "campaigns.dry_run": () => ({
       valid: true,
@@ -103,6 +115,18 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       mode: "hill_climb",
       createdAt: "2026-11-28T00:00:00Z",
     }),
+    "events.list": () => ({
+      events: [
+        {
+          seq: 1,
+          at: NOW,
+          type: "run.created",
+          runId: "run-1",
+          machineId: null,
+          payload: {},
+        },
+      ],
+    }),
     "runs.list": () => ({ runs: [sampleRun] }),
     "runs.get": (i) => ({ ...sampleRun, runId: i.runId, config: { live: false } }),
     "runs.start": (i) => ({ runId: "run-1", campaignId: i.campaignId, status: "running" }),
@@ -116,6 +140,17 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       ...(i.yaml ? { yaml: i.yaml } : {}),
     }),
     "runs.retry_bootstrap": (i) => ({ runId: i.runId, status: "bootstrapping", attempt: 2 }),
+    "runs.directives_mutate": (i) => ({
+      runId: i.runId,
+      directives: [
+        {
+          id: "dir_1",
+          kind: i.kind ?? "focus",
+          instruction: i.instruction ?? "Keep changes focused",
+        },
+      ],
+    }),
+    "runs.bootstrap_log": (i) => ({ runId: i.runId, entries: [] }),
     "attempts.list": (i) => ({
       attempts: [
         {
@@ -128,6 +163,14 @@ function buildAllCoreHandlers(): CoreActionHandlers {
           promoted: false,
         },
       ],
+    }),
+    "attempts.diff": (i) => ({
+      attemptId: i.attemptId,
+      runId: i.runId,
+      commitRef: "abc1234",
+      parentRef: null,
+      files: ["kernel.c"],
+      diffText: "diff --git a/kernel.c b/kernel.c\n",
     }),
     "attempts.rejudge": (i) => ({ runId: i.runId, attemptId: i.attemptId, jobId: "job-9" }),
     "attempts.invalidate": (i) => ({ runId: i.runId, attemptId: i.attemptId, invalidated: true }),
@@ -149,6 +192,24 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       resolvedAt: "2026-11-28T12:00:00Z",
     }),
     "machines.list": () => ({ machines: [sampleMachine] }),
+    "machines.local_host_get": () => ({
+      available: true,
+      canConfigure: true,
+      host: {
+        hostname: "workstation-1",
+        platform: "linux",
+        arch: "x64",
+        wallMode: "host",
+        devices: sampleMachine.devices,
+      },
+      machine: sampleMachine,
+      allowedDevices: null,
+    }),
+    "machines.local_host_configure": (i) => ({
+      queued: true,
+      requestId: "local-runner-1",
+      devices: i.devices ?? null,
+    }),
     "machines.get": (i) => ({ ...sampleMachine, machineId: i.machineId }),
     "machines.token_create": () => ({
       tokenId: "mtok-1",
@@ -159,7 +220,10 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       machineId: "m-2",
       natsUrl: "tls://control.example:4222",
       status: "online",
+      wsFallbackUrl: "wss://control.example/nats",
+      busCaPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
     }),
+    "machines.reverify": (i) => ({ queued: true, machineId: i.machineId }),
     "machines.drain": (i) => ({ machineId: i.machineId, status: "draining" }),
     "machines.retire": (i) => ({ machineId: i.machineId, status: "retired" }),
     "kb.collections_list": () => ({ collections: [sampleCollection] }),
@@ -244,6 +308,20 @@ function buildAllCoreHandlers(): CoreActionHandlers {
         },
       ],
     }),
+    "providers.catalog": () => ({
+      providers: [
+        {
+          id: "anthropic",
+          name: "Anthropic",
+          about: "Claude models",
+          group: "key",
+          connect: "key",
+          authKind: "api_key",
+          apiShape: "anthropic_messages",
+          models: "list",
+        },
+      ],
+    }),
     "providers.models": (i) => ({
       providerId: i.providerId,
       models: [
@@ -291,13 +369,19 @@ function buildAllCoreHandlers(): CoreActionHandlers {
     "plugins.set_enabled": (i) => ({ name: i.name, enabled: i.enabled }),
     "plugins.uninstall": (i) => ({ name: i.pluginName, uninstalled: true }),
     "terminal.input": (i) => ({ runId: i.runId, accepted: true }),
+    "samples.matmul_cpu": () => ({
+      name: "matmul-cpu",
+      yaml: "name: matmul-cpu\nmode: hill_climb\n",
+    }),
   };
 }
 
 const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
+  "campaigns.list": {},
   "campaigns.validate": { yaml: "name: matmul\nmode: hill_climb\n" },
   "campaigns.dry_run": { yaml: "name: matmul\nmode: hill_climb\n", machineIds: ["m-1"] },
   "campaigns.create": { name: "matmul", yaml: "name: matmul\nmode: hill_climb\n" },
+  "events.list": { runId: "run-1", sinceSeq: 0, limit: 10 },
   "runs.list": { campaignId: "camp-1", status: "running", limit: 10 },
   "runs.get": { runId: "run-1" },
   "runs.start": { campaignId: "camp-1", live: true },
@@ -305,15 +389,25 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "runs.resume": { runId: "run-1" },
   "runs.close": { runId: "run-1", reason: "target reached" },
   "runs.update_config": { runId: "run-1", patch: { live: true } },
+  "runs.directives_mutate": {
+    runId: "run-1",
+    action: "add",
+    kind: "focus",
+    instruction: "Unroll inner loop",
+  },
   "runs.confirm_bootstrap": { runId: "run-1", yaml: "name: matmul\nmode: hill_climb\n" },
   "runs.retry_bootstrap": { runId: "run-1", feedback: "use cmake --build" },
+  "runs.bootstrap_log": { runId: "run-1" },
   "attempts.list": { runId: "run-1", limit: 20 },
+  "attempts.diff": { runId: "run-1", attemptId: "att-1" },
   "attempts.rejudge": { runId: "run-1", attemptId: "att-1", reason: "verify thermal drift" },
   "attempts.invalidate": { runId: "run-1", attemptId: "att-1", reason: "stale harness" },
   "promotions.approve": { runId: "run-1", attemptId: "att-1", note: "verified" },
   "needs.list": { runId: "run-1", status: "open" },
   "needs.resolve": { needId: "need-1", runId: "run-1", resolution: "approve" },
   "machines.list": { status: "online" },
+  "machines.local_host_get": {},
+  "machines.local_host_configure": { devices: ["cpu-0"], wall: "host" },
   "machines.get": { machineId: "m-1" },
   "machines.token_create": { label: "gpu-box", ttlSeconds: 600 },
   "machines.enroll": {
@@ -324,6 +418,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
     wallVersion: "1.0.0",
     devices: [{ id: "gpu-0", kind: "cuda", name: "GPU 0", capabilities: ["fp16"] }],
   },
+  "machines.reverify": { machineId: "m-1" },
   "machines.drain": { machineId: "m-1", reason: "reboot" },
   "machines.retire": { machineId: "m-1", reason: "retired" },
   "kb.collections_list": { kind: "shared" },
@@ -337,6 +432,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "settings.get": { section: "providers" },
   "settings.update": { patch: { defaultWall: "wall-tools" } },
   "providers.list": {},
+  "providers.catalog": {},
   "providers.models": { providerId: "prv_1", refresh: true },
   "providers.update": {
     providerId: "prv_1",
@@ -356,11 +452,12 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "plugins.set_enabled": { name: "git-sync", enabled: false },
   "plugins.uninstall": { pluginName: "live-publish" },
   "terminal.input": { runId: "run-1", laneId: "lane-1", data: "status\n" },
+  "samples.matmul_cpu": {},
 };
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 45);
+    assert.equal(CORE_ACTIONS.length, 55);
 
     const names = new Set<string>();
     const routes = new Set<string>();
@@ -382,6 +479,7 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
 
       const cli = cliCommandPath(def);
       assert.equal(cliPaths.has(cli), false, `duplicate cli path: ${cli}`);
+      assert.equal(cli.includes("_"), false, `cli path must use hyphens, not underscores: ${cli}`);
       cliPaths.add(cli);
 
       assert.equal(validCaps.has(def.capability), true, `invalid capability on ${def.name}`);
@@ -417,6 +515,61 @@ describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
     assert.equal(createDef.input.safeParse({ name: "A", kind: "campaign" }).success, true);
     assert.equal(createDef.input.safeParse({ name: "B", kind: "shared" }).success, true);
     assert.equal(createDef.input.safeParse({ name: "C", kind: "private" }).success, false);
+  });
+
+  it("validates promoted action contracts (directives_mutate superRefine, machines.enroll wsFallbackUrl/busCaPem, 202 status)", async () => {
+    const dirDef = CORE_ACTIONS.find((a) => a.name === "runs.directives_mutate");
+    assert.ok(dirDef);
+    assert.equal(cliCommandPath(dirDef), "thermite runs directives-mutate");
+    const dirSchema = actionToJsonSchema(dirDef);
+    assert.equal(dirSchema.type, "object");
+    assert.ok(Object.hasOwn((dirSchema.properties ?? {}) as Record<string, unknown>, "action"));
+    assert.equal(dirDef.input.safeParse({ runId: "run-1", action: "add" }).success, false);
+    assert.equal(dirDef.input.safeParse({ runId: "run-1", action: "remove" }).success, false);
+    assert.equal(
+      dirDef.input.safeParse({
+        runId: "run-1",
+        action: "add",
+        kind: "focus",
+        instruction: "Tile loops",
+      }).success,
+      true,
+    );
+    assert.equal(
+      dirDef.input.safeParse({ runId: "run-1", action: "remove", directiveId: "dir_1" }).success,
+      true,
+    );
+
+    const revDef = CORE_ACTIONS.find((a) => a.name === "machines.reverify");
+    const cfgDef = CORE_ACTIONS.find((a) => a.name === "machines.local_host_configure");
+    assert.equal(revDef?.http.status, 202);
+    assert.equal(cfgDef?.http.status, 202);
+
+    const client = createThermiteClient({
+      baseUrl: "https://control.example",
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            machineId: "m-9",
+            natsUrl: "tls://control.example:4222",
+            wsFallbackUrl: "wss://control.example/nats",
+            busCaPem: "-----BEGIN CERTIFICATE-----\nDEMO\n-----END CERTIFICATE-----\n",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const enrolled = await client.call("machines.enroll", {
+      token: "thm_join_1",
+      publicKey: "UDUMMY",
+      name: "box-1",
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+      devices: [],
+    });
+    assert.equal(enrolled.machineId, "m-9");
+    assert.equal(enrolled.status, "online");
+    assert.equal(enrolled.wsFallbackUrl, "wss://control.example/nats");
+    assert.match(enrolled.busCaPem ?? "", /BEGIN CERTIFICATE/);
   });
 });
 
@@ -519,7 +672,7 @@ describe("createDoorExecutor", () => {
       principalKind: "owner_session",
       grantId: "g-owner",
       capability: "runs:read",
-      action: "campaigns.validate",
+      action: "campaigns.list",
       at: NOW,
     });
 

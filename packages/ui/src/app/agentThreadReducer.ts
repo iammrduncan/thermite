@@ -1,0 +1,1901 @@
+import type { DomainEvent, PersistedDomainEvent } from "@thermite/core/machine";
+
+export const DEFAULT_MAX_TURNS = 100;
+export const DEFAULT_MAX_EVENTS = 2000;
+export const DEFAULT_MAX_TEXT_BYTES = 64 * 1024;
+export const DEFAULT_MAX_REASONING_BYTES = 64 * 1024;
+export const DEFAULT_MAX_TOOL_PREVIEW_BYTES = 16 * 1024;
+export const DEFAULT_VISIBLE_EVENT_LIMIT = 300;
+
+const TRUNC_SUFFIX = "\n… [truncated]";
+const TRUNC_SUFFIX_BYTES = 17;
+const MAX_SUMMARY_CHARS = 160;
+
+type R<T> = Readonly<T>;
+type Obj = Record<string, unknown>;
+
+export type ThreadViewMode = "agent" | "events";
+export type ThreadTone = "good" | "working" | "needs" | "wrong" | "none";
+export type ThreadTurnKind = "agent" | "operator" | "milestone";
+export type ThreadTurnStatus =
+  | "streaming"
+  | "waiting"
+  | "done"
+  | "error"
+  | "cancelled"
+  | "interrupted";
+export type LaneStatus = "streaming" | "waiting" | "idle";
+export type SseStatus = "connecting" | "open" | "error";
+export type ThreadNoticeKind =
+  | "compacted"
+  | "provider_wait"
+  | "control"
+  | "advisor"
+  | "kb"
+  | "bootstrap"
+  | "error"
+  | "live";
+
+export type LiveMessage = R<{
+  id?: string | number;
+  seq?: number;
+  subject: string;
+  data: unknown;
+  at?: string | number;
+}>;
+
+export type ThreadReasoningStep = R<{ type: "reasoning"; text: string; truncated?: boolean }>;
+
+/** Structurally compatible with `@iammrduncan/magnesium/chat` `TraceToolStep` (+ optional `durationMs`). */
+export type ThreadToolCall = R<{
+  type: "tool";
+  id: string;
+  name: string;
+  input?: unknown;
+  inputPreview?: string;
+  output?: string;
+  error?: boolean;
+  done: boolean;
+  startedAtMs?: number;
+  endedAtMs?: number;
+  durationMs?: number;
+  interrupted?: boolean;
+}>;
+
+export type ThreadStep = ThreadReasoningStep | ThreadToolCall;
+
+export type TurnUsageTotals = R<{
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  modelId?: string;
+  effort?: string;
+}>;
+
+export type ThreadNotice = R<{
+  id: string;
+  kind: ThreadNoticeKind;
+  text: string;
+  atMs: number;
+  untilIso?: string;
+  attemptId?: string;
+  tone?: ThreadTone;
+  eventType?: string;
+}>;
+
+export type ThreadTurn = R<{
+  id: string;
+  kind: ThreadTurnKind;
+  sessionId?: string;
+  actor: string;
+  laneKey: string;
+  role?: string;
+  laneId?: string;
+  attemptId?: string;
+  source: "live" | "domain";
+  startedAtMs: number;
+  updatedAtMs: number;
+  endedAtMs?: number;
+  status: ThreadTurnStatus;
+  steps: readonly ThreadStep[];
+  text: string;
+  textTruncated?: boolean;
+  usage?: TurnUsageTotals;
+  stopReason?: string;
+  delivery?: "live" | "queued" | "rule";
+  badge?: string;
+  tone?: ThreadTone;
+  error?: string;
+  notices: readonly ThreadNotice[];
+}>;
+
+export type EventRow = R<{
+  id: string;
+  atMs: number;
+  subject: string;
+  sessionId?: string;
+  laneId?: string;
+  laneKey: string;
+  actor: string;
+  kind: string;
+  summary: string;
+  body?: string;
+  tone: ThreadTone;
+  attemptId?: string;
+  coalescedCount?: number;
+}>;
+
+export type CoalescedEventRow = EventRow;
+
+export type LaneDescriptor = R<{
+  id: string;
+  label: string;
+  role: string;
+  streaming: boolean;
+  status: LaneStatus;
+  lastActivityMs: number;
+  turnCount: number;
+}>;
+
+export type AgentThreadOptions = R<{
+  maxTurns?: number;
+  maxEvents?: number;
+  maxTextBytes?: number;
+  maxReasoningBytes?: number;
+  maxToolPreviewBytes?: number;
+}>;
+
+export type AgentThreadState = R<{
+  turns: readonly ThreadTurn[];
+  activeTurnBySession: R<Record<string, string>>;
+  events: readonly EventRow[];
+  maxTurns: number;
+  maxEvents: number;
+  maxTextBytes: number;
+  maxReasoningBytes: number;
+  maxToolPreviewBytes: number;
+  connected: boolean;
+  hasOpenedOnce: boolean;
+  sseStatus: SseStatus;
+  nextSeq: number;
+  attemptLaneById: R<Record<string, string>>;
+  seenDomainKeys: ReadonlySet<string>;
+  seenLiveKeys: ReadonlySet<string>;
+}>;
+
+export type PersistedEventListItem = R<{
+  seq?: number;
+  at?: number | string;
+  id?: string;
+  type: string;
+  runId?: string | null;
+  machineId?: string | null;
+  payload: R<Obj>;
+}>;
+
+export type PersistedStoredEvent = R<{
+  seq?: number;
+  at?: number | string;
+  id?: string;
+  event: DomainEvent | PersistedDomainEvent;
+}>;
+
+export type PersistedEventInput =
+  | PersistedEventListItem
+  | PersistedStoredEvent
+  | (DomainEvent & R<{ seq?: number; at?: number | string; id?: string }>);
+
+export type SnapshotInput =
+  | readonly LiveMessage[]
+  | R<{ entries?: readonly LiveMessage[]; events?: readonly LiveMessage[] }>;
+
+export type SelectEventRowsOptions = R<{
+  laneFilter?: string;
+  search?: string;
+  visibleLimit?: number;
+}>;
+
+export type EventRowsWindow = R<{
+  rows: readonly EventRow[];
+  hiddenCount: number;
+  totalCount: number;
+}>;
+
+const ADVISOR_ROLES = new Set([
+  "advisor",
+  "teacher",
+  "auditor",
+  "strategist",
+  "reviewer",
+  "combiner",
+]);
+const HARNESS_TYPES = new Set([
+  "text_delta",
+  "reasoning_delta",
+  "tool_start",
+  "tool_end",
+  "model_usage",
+  "compacted",
+  "provider_wait",
+  "turn_end",
+]);
+const GENERIC_CHANS = new Set([
+  "harness",
+  "live",
+  "control",
+  "terminal",
+  "kb",
+  "run",
+  "state",
+  "events",
+  "delta",
+]);
+
+const isObj = (v: unknown): v is Obj => v !== null && typeof v === "object" && !Array.isArray(v);
+const str = (v: unknown): string | undefined =>
+  typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
+const num = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+function parseTs(raw: unknown, fallbackMs: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    if (t) {
+      const n = /^\d+$/.test(t) ? Number(t) : Date.parse(t);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return fallbackMs;
+}
+
+function charUtf8Step(text: string, i: number): [number, number] {
+  const code = text.charCodeAt(i);
+  if (code < 0x80) return [1, 1];
+  if (code < 0x800) return [2, 1];
+  if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+    const next = text.charCodeAt(i + 1);
+    if (next >= 0xdc00 && next <= 0xdfff) return [4, 2];
+  }
+  return [3, 1];
+}
+
+function sliceUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (maxBytes <= 0) return { text: "", truncated: text.length > 0 };
+  if (text.length * 3 <= maxBytes) return { text, truncated: false };
+  let bytes = 0;
+  for (let i = 0; i < text.length; ) {
+    const [b, step] = charUtf8Step(text, i);
+    if (bytes + b > maxBytes) return { text: text.slice(0, i), truncated: true };
+    bytes += b;
+    i += step;
+  }
+  return { text, truncated: false };
+}
+
+function appendCapped(
+  existing: string,
+  wasTruncated: boolean | undefined,
+  delta: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  if (wasTruncated) return { text: existing, truncated: true };
+  if (!delta) return { text: existing, truncated: false };
+  const combined = existing + delta;
+  const full = sliceUtf8(combined, maxBytes);
+  if (!full.truncated) return full;
+  if (maxBytes > TRUNC_SUFFIX_BYTES + 16) {
+    return {
+      text: `${sliceUtf8(combined, maxBytes - TRUNC_SUFFIX_BYTES).text}${TRUNC_SUFFIX}`,
+      truncated: true,
+    };
+  }
+  return full;
+}
+
+const capPreview = (s: string, maxBytes: number): string => sliceUtf8(s, maxBytes).text;
+
+function singleLine(text: string, max = MAX_SUMMARY_CHARS): string {
+  const flat = (text.length > max * 2 ? text.slice(0, max * 2) : text).replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+}
+
+function stringifyCompact(v: unknown, maxBytes: number): string {
+  if (typeof v === "string") return capPreview(v, maxBytes);
+  try {
+    return capPreview(JSON.stringify(v, null, 2) ?? "", maxBytes);
+  } catch {
+    return capPreview(String(v), maxBytes);
+  }
+}
+
+function parseSubject(subject: string): { channel: string; laneFromSubject?: string } {
+  const parts = subject.split(".").filter(Boolean);
+  const idx = parts.indexOf("live");
+  const tail = idx >= 0 ? parts.slice(idx + 1) : parts.slice(-1);
+  const li = tail.indexOf("lane");
+  return { channel: tail.join(".") || "live", laneFromSubject: li >= 0 ? tail[li + 1] : undefined };
+}
+
+function canonicalLane(laneId?: string, role?: string, channel?: string): string {
+  const lid = laneId?.trim();
+  if (lid && lid !== "all" && lid !== "*") return ADVISOR_ROLES.has(lid) ? "advisor" : lid;
+  const r = role?.trim();
+  if (r === "planner") return "planner";
+  if (r && ADVISOR_ROLES.has(r)) return "advisor";
+  if (r && r !== "worker" && r !== "agent") return r;
+  const seg = channel?.split(".").at(-1)?.trim();
+  if (seg) {
+    if (ADVISOR_ROLES.has(seg)) return "advisor";
+    if (seg === "planner") return "planner";
+    if (!GENERIC_CHANS.has(seg)) return seg;
+  }
+  return "agent";
+}
+
+function extractUsage(raw: unknown): TurnUsageTotals | null {
+  if (!isObj(raw)) return null;
+  const calls = num(raw.calls);
+  const modelId = str(raw.modelId);
+  const effort = str(raw.effort);
+  return {
+    calls: calls !== undefined && calls > 0 ? calls : 1,
+    inputTokens: num(raw.tokensIn) ?? num(raw.inputTokens) ?? 0,
+    outputTokens: num(raw.tokensOut) ?? num(raw.outputTokens) ?? 0,
+    cacheReadTokens: num(raw.cachedIn) ?? num(raw.cacheReadTokens) ?? 0,
+    cacheWriteTokens: num(raw.cacheWriteIn) ?? num(raw.cacheWriteTokens) ?? 0,
+    costUsd: num(raw.costUsd) ?? 0,
+    ...(modelId ? { modelId } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
+function mergeUsage(prev: TurnUsageTotals | undefined, inc: TurnUsageTotals): TurnUsageTotals {
+  if (!prev) return inc;
+  const modelId = inc.modelId ?? prev.modelId;
+  const effort = inc.effort ?? prev.effort;
+  return {
+    calls: prev.calls + inc.calls,
+    inputTokens: prev.inputTokens + inc.inputTokens,
+    outputTokens: prev.outputTokens + inc.outputTokens,
+    cacheReadTokens: prev.cacheReadTokens + inc.cacheReadTokens,
+    cacheWriteTokens: prev.cacheWriteTokens + inc.cacheWriteTokens,
+    costUsd: prev.costUsd + inc.costUsd,
+    ...(modelId ? { modelId } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
+function formatModel(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (isObj(v)) {
+    const prov = str(v.providerId);
+    const mod = str(v.modelId) ?? str(v.id);
+    if (prov && mod) return `${prov}/${mod}`;
+    if (mod) return mod;
+  }
+  return "fallback model";
+}
+
+function closeOpenTools(steps: readonly ThreadStep[], atMs: number): readonly ThreadStep[] {
+  let changed = false;
+  const next = steps.map((s) => {
+    if (s.type !== "tool" || s.done) return s;
+    changed = true;
+    const durationMs = s.startedAtMs !== undefined ? Math.max(0, atMs - s.startedAtMs) : undefined;
+    return {
+      ...s,
+      done: true,
+      interrupted: true,
+      endedAtMs: atMs,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  });
+  return changed ? next : steps;
+}
+
+function outcomeTone(outcome: string): ThreadTone {
+  if (outcome === "pass" || outcome === "improve" || outcome === "promoted") return "good";
+  if (
+    outcome === "fail" ||
+    outcome === "failed" ||
+    outcome === "invalid" ||
+    outcome === "regress" ||
+    outcome === "rejected"
+  ) {
+    return "wrong";
+  }
+  return "needs";
+}
+
+export function createInitialThreadState(options?: AgentThreadOptions): AgentThreadState {
+  return {
+    turns: [],
+    activeTurnBySession: {},
+    events: [],
+    maxTurns: Math.max(1, options?.maxTurns ?? DEFAULT_MAX_TURNS),
+    maxEvents: Math.max(1, options?.maxEvents ?? DEFAULT_MAX_EVENTS),
+    maxTextBytes: Math.max(64, options?.maxTextBytes ?? DEFAULT_MAX_TEXT_BYTES),
+    maxReasoningBytes: Math.max(64, options?.maxReasoningBytes ?? DEFAULT_MAX_REASONING_BYTES),
+    maxToolPreviewBytes: Math.max(
+      64,
+      options?.maxToolPreviewBytes ?? DEFAULT_MAX_TOOL_PREVIEW_BYTES,
+    ),
+    connected: false,
+    hasOpenedOnce: false,
+    sseStatus: "connecting",
+    nextSeq: 1,
+    attemptLaneById: {},
+    seenDomainKeys: new Set<string>(),
+    seenLiveKeys: new Set<string>(),
+  };
+}
+
+interface Draft {
+  turns: ThreadTurn[];
+  active: Record<string, string>;
+  events: EventRow[];
+  attemptLane: Record<string, string>;
+  seenDomain: Set<string>;
+  seenLive: Set<string>;
+  nextSeq: number;
+  dirty: number; // bitmask: 1=turns, 2=active, 4=events, 8=attemptLane, 16=seenDomain, 32=seenLive
+  readonly s: AgentThreadState;
+}
+
+const mkDraft = (s: AgentThreadState): Draft => ({
+  turns: s.turns as ThreadTurn[],
+  active: s.activeTurnBySession as Record<string, string>,
+  events: s.events as EventRow[],
+  attemptLane: s.attemptLaneById as Record<string, string>,
+  seenDomain: s.seenDomainKeys as Set<string>,
+  seenLive: s.seenLiveKeys as Set<string>,
+  nextSeq: s.nextSeq,
+  dirty: 0,
+  s,
+});
+
+function mutTurns(d: Draft): ThreadTurn[] {
+  if (!(d.dirty & 1)) {
+    d.turns = d.turns.slice();
+    d.dirty |= 1;
+  }
+  return d.turns;
+}
+function mutActive(d: Draft): Record<string, string> {
+  if (!(d.dirty & 2)) {
+    d.active = { ...d.active };
+    d.dirty |= 2;
+  }
+  return d.active;
+}
+function mutEvents(d: Draft): EventRow[] {
+  if (!(d.dirty & 4)) {
+    d.events = d.events.slice();
+    d.dirty |= 4;
+  }
+  return d.events;
+}
+function mutAttempt(d: Draft): Record<string, string> {
+  if (!(d.dirty & 8)) {
+    d.attemptLane = { ...d.attemptLane };
+    d.dirty |= 8;
+  }
+  return d.attemptLane;
+}
+function mutDomain(d: Draft): Set<string> {
+  if (!(d.dirty & 16)) {
+    d.seenDomain = new Set(d.seenDomain);
+    d.dirty |= 16;
+  }
+  return d.seenDomain;
+}
+function mutLive(d: Draft): Set<string> {
+  if (!(d.dirty & 32)) {
+    d.seenLive = new Set(d.seenLive);
+    d.dirty |= 32;
+  }
+  return d.seenLive;
+}
+function nextId(d: Draft, prefix: string): string {
+  const n = d.nextSeq;
+  d.nextSeq = n + 1;
+  return `${prefix}-${n}`;
+}
+
+function recordAttemptLane(d: Draft, attemptId?: string, laneId?: string): void {
+  if (
+    attemptId &&
+    laneId &&
+    laneId !== "*" &&
+    laneId !== "all" &&
+    d.attemptLane[attemptId] !== laneId
+  ) {
+    mutAttempt(d)[attemptId] = laneId;
+  }
+}
+
+function findTurnIdx(turns: readonly ThreadTurn[], pred: (t: ThreadTurn) => boolean): number {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const t = turns[i];
+    if (t && pred(t)) return i;
+  }
+  return -1;
+}
+
+function trimBuffers(d: Draft): void {
+  if (d.turns.length > d.s.maxTurns) {
+    const removed = mutTurns(d).splice(0, d.turns.length - d.s.maxTurns);
+    if (removed.length > 0 && Object.keys(d.active).length > 0) {
+      const dead = new Set(removed.map((t) => t.id));
+      for (const [sid, tid] of Object.entries(d.active)) {
+        if (dead.has(tid)) delete mutActive(d)[sid];
+      }
+    }
+  }
+  if (d.events.length > d.s.maxEvents) {
+    mutEvents(d).splice(0, d.events.length - d.s.maxEvents);
+  }
+}
+
+function pushTurn(d: Draft, turn: ThreadTurn): number {
+  const turns = mutTurns(d);
+  turns.push(turn);
+  trimBuffers(d);
+  return turns.length - 1;
+}
+
+function appendEvent(d: Draft, row: EventRow, coalesce?: { key: string; delta: string }): void {
+  const events = mutEvents(d);
+  if (coalesce) {
+    const last = events[events.length - 1];
+    if (last && last.kind === row.kind && (last.sessionId ?? last.laneKey) === coalesce.key) {
+      const prevBody = last.body ?? "";
+      const body =
+        prevBody.length >= d.s.maxToolPreviewBytes
+          ? prevBody
+          : capPreview(`${prevBody}${coalesce.delta}`, d.s.maxToolPreviewBytes);
+      events[events.length - 1] = {
+        ...last,
+        atMs: Math.max(last.atMs, row.atMs),
+        summary: singleLine(body || row.summary),
+        body,
+        coalescedCount: (last.coalescedCount ?? 1) + 1,
+      };
+      return;
+    }
+    events.push({ ...row, coalescedCount: 1 });
+    trimBuffers(d);
+    return;
+  }
+  events.push(row);
+  trimBuffers(d);
+}
+
+function emitMilestone(
+  d: Draft,
+  opts: {
+    id?: string;
+    eventId?: string;
+    subject: string;
+    evType: string;
+    noticeKind: ThreadNoticeKind;
+    actor: string;
+    role?: string;
+    laneKey: string;
+    laneId?: string;
+    attemptId?: string;
+    source: "live" | "domain";
+    atMs: number;
+    text: string;
+    badge?: string;
+    tone: ThreadTone;
+    status?: ThreadTurnStatus;
+    error?: string;
+    body?: string;
+  },
+): void {
+  const turnId = opts.id ?? nextId(d, "milestone");
+  const notice: ThreadNotice = {
+    id: `${turnId}:n`,
+    kind: opts.noticeKind,
+    text: capPreview(opts.text, d.s.maxToolPreviewBytes),
+    atMs: opts.atMs,
+    ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+    tone: opts.tone,
+    eventType: opts.evType,
+  };
+  pushTurn(d, {
+    id: turnId,
+    kind: "milestone",
+    actor: opts.actor,
+    laneKey: opts.laneKey,
+    ...(opts.role ? { role: opts.role } : {}),
+    ...(opts.laneId ? { laneId: opts.laneId } : {}),
+    ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+    source: opts.source,
+    startedAtMs: opts.atMs,
+    updatedAtMs: opts.atMs,
+    endedAtMs: opts.atMs,
+    status: opts.status ?? "done",
+    steps: [],
+    text: capPreview(opts.text, d.s.maxTextBytes),
+    ...(opts.badge ? { badge: opts.badge } : {}),
+    tone: opts.tone,
+    ...(opts.error ? { error: opts.error } : {}),
+    notices: [notice],
+  });
+  appendEvent(d, {
+    id: opts.eventId ?? nextId(d, "ev"),
+    atMs: opts.atMs,
+    subject: opts.subject,
+    ...(opts.laneId ? { laneId: opts.laneId } : {}),
+    laneKey: opts.laneKey,
+    actor: opts.actor,
+    kind: opts.evType,
+    summary: singleLine(opts.text),
+    ...(opts.body !== undefined ? { body: opts.body } : {}),
+    tone: opts.tone,
+    ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+  });
+}
+
+interface Attr {
+  sessionId: string;
+  role: string;
+  laneId?: string;
+  attemptId?: string;
+  laneKey: string;
+  actor: string;
+}
+
+function extractAttr(obj: Obj, subject: string, d: Draft): Attr {
+  const { channel, laneFromSubject } = parseSubject(subject);
+  const rawLaneId = str(obj.laneId) ?? laneFromSubject;
+  const rawRole = str(obj.role);
+  const attemptId = str(obj.attemptId);
+  const laneKey = canonicalLane(rawLaneId, rawRole, channel);
+  const role =
+    rawRole ??
+    (laneKey === "planner" || laneKey === "advisor"
+      ? laneKey
+      : laneKey.startsWith("lane-")
+        ? "worker"
+        : "agent");
+  const laneId = rawLaneId ?? (laneKey.startsWith("lane-") ? laneKey : undefined);
+  recordAttemptLane(d, attemptId, laneId);
+  return {
+    sessionId: str(obj.sessionId) ?? `fallback:${laneKey}`,
+    role,
+    laneId,
+    attemptId,
+    laneKey,
+    actor: rawRole && ADVISOR_ROLES.has(rawRole) && rawRole !== "advisor" ? rawRole : laneKey,
+  };
+}
+
+function getOrCreateTurn(d: Draft, attr: Attr, atMs: number): number {
+  const activeId = d.active[attr.sessionId];
+  if (activeId) {
+    const idx = findTurnIdx(d.turns, (t) => t.id === activeId);
+    if (idx >= 0) {
+      const cur = d.turns[idx];
+      if (cur && ((!cur.attemptId && attr.attemptId) || (!cur.laneId && attr.laneId))) {
+        mutTurns(d)[idx] = {
+          ...cur,
+          ...(attr.attemptId && !cur.attemptId ? { attemptId: attr.attemptId } : {}),
+          ...(attr.laneId && !cur.laneId ? { laneId: attr.laneId } : {}),
+        };
+      }
+      return idx;
+    }
+  }
+  const id = nextId(d, "turn");
+  const turn: ThreadTurn = {
+    id,
+    kind: "agent",
+    sessionId: attr.sessionId,
+    actor: attr.actor,
+    laneKey: attr.laneKey,
+    role: attr.role,
+    ...(attr.laneId ? { laneId: attr.laneId } : {}),
+    ...(attr.attemptId ? { attemptId: attr.attemptId } : {}),
+    source: "live",
+    startedAtMs: atMs,
+    updatedAtMs: atMs,
+    status: "streaming",
+    steps: [],
+    text: "",
+    notices: [],
+  };
+  const domIdx = attr.attemptId
+    ? findTurnIdx(
+        d.turns,
+        (t) => t.source === "domain" && t.kind === "agent" && t.attemptId === attr.attemptId,
+      )
+    : -1;
+  let idx: number;
+  if (domIdx >= 0) {
+    mutTurns(d)[domIdx] = turn;
+    idx = domIdx;
+  } else {
+    idx = pushTurn(d, turn);
+  }
+  mutActive(d)[attr.sessionId] = id;
+  return idx;
+}
+
+function liveDedupKey(msg: LiveMessage, fromSnap: boolean): string | null {
+  if (msg.seq !== undefined && Number.isFinite(msg.seq)) return `seq:${msg.seq}`;
+  const obj = isObj(msg.data) ? msg.data : null;
+  const liveSeq = num(obj?.liveSeq);
+  if (liveSeq !== undefined) return `seq:${liveSeq}`;
+  if (msg.id !== undefined && msg.id !== "") return `id:${String(msg.id)}`;
+  const evId = str(obj?.eventId);
+  if (evId) return `ev:${evId}`;
+  if (!fromSnap) return null;
+  const body =
+    typeof obj?.delta === "string"
+      ? `${obj.delta.length}:${obj.delta.slice(0, 64)}`
+      : (str(obj?.data) ?? str(obj?.message) ?? str(obj?.summary) ?? "").slice(0, 64);
+  return `snap:${msg.subject}|${msg.at ?? ""}|${str(obj?.type) ?? ""}|${str(obj?.sessionId) ?? ""}|${str(obj?.callId) ?? ""}|${str(obj?.attemptId) ?? ""}|${body}`;
+}
+
+function emitHarnessRow(
+  d: Draft,
+  attr: Attr,
+  subject: string,
+  atMs: number,
+  kind: string,
+  summary: string,
+  tone: ThreadTone,
+  body?: string,
+  coalesceDelta?: string,
+): void {
+  appendEvent(
+    d,
+    {
+      id: nextId(d, "ev"),
+      atMs,
+      subject,
+      sessionId: attr.sessionId,
+      ...(attr.laneId ? { laneId: attr.laneId } : {}),
+      laneKey: attr.laneKey,
+      actor: attr.actor,
+      kind,
+      summary: singleLine(summary),
+      ...(body !== undefined ? { body } : {}),
+      tone,
+      ...(attr.attemptId ? { attemptId: attr.attemptId } : {}),
+    },
+    coalesceDelta !== undefined ? { key: attr.sessionId, delta: coalesceDelta } : undefined,
+  );
+}
+
+function applyHarness(
+  d: Draft,
+  evType: string,
+  obj: Obj,
+  attr: Attr,
+  subject: string,
+  atMs: number,
+): void {
+  if (evType === "text_delta" || evType === "reasoning_delta") {
+    const delta = typeof obj.delta === "string" ? obj.delta : "";
+    const idx = getOrCreateTurn(d, attr, atMs);
+    const turns = mutTurns(d);
+    const prev = turns[idx];
+    if (!prev) return;
+    if (evType === "text_delta") {
+      const next = appendCapped(prev.text, prev.textTruncated, delta, d.s.maxTextBytes);
+      turns[idx] = {
+        ...prev,
+        status: "streaming",
+        updatedAtMs: Math.max(prev.updatedAtMs, atMs),
+        text: next.text,
+        ...(next.truncated ? { textTruncated: true } : {}),
+      };
+    } else {
+      const steps = prev.steps.slice();
+      const last = steps[steps.length - 1];
+      if (last?.type === "reasoning") {
+        const r = appendCapped(last.text, last.truncated, delta, d.s.maxReasoningBytes);
+        steps[steps.length - 1] = {
+          type: "reasoning",
+          text: r.text,
+          ...(r.truncated ? { truncated: true } : {}),
+        };
+      } else {
+        const r = appendCapped("", false, delta, d.s.maxReasoningBytes);
+        steps.push({
+          type: "reasoning",
+          text: r.text,
+          ...(r.truncated ? { truncated: true } : {}),
+        });
+      }
+      turns[idx] = {
+        ...prev,
+        status: "streaming",
+        updatedAtMs: Math.max(prev.updatedAtMs, atMs),
+        steps,
+      };
+    }
+    emitHarnessRow(
+      d,
+      attr,
+      subject,
+      atMs,
+      evType,
+      delta || evType,
+      "working",
+      capPreview(delta, d.s.maxToolPreviewBytes),
+      delta,
+    );
+    return;
+  }
+
+  if (evType === "tool_start") {
+    const idx = getOrCreateTurn(d, attr, atMs);
+    const turns = mutTurns(d);
+    const prev = turns[idx];
+    if (!prev) return;
+    const id =
+      str(obj.callId) ?? str(obj.toolCallId) ?? str(obj.id) ?? `tool-${prev.steps.length + 1}`;
+    const name = str(obj.name) ?? str(obj.tool) ?? "tool";
+    const input = obj.input ?? obj.args ?? obj.arguments;
+    const rawPrev =
+      typeof obj.inputPreview === "string"
+        ? obj.inputPreview
+        : input !== undefined
+          ? stringifyCompact(input, d.s.maxToolPreviewBytes)
+          : undefined;
+    const inputPreview =
+      rawPrev !== undefined ? capPreview(rawPrev, d.s.maxToolPreviewBytes) : undefined;
+    const step: ThreadToolCall = {
+      type: "tool",
+      id,
+      name,
+      ...(input !== undefined ? { input } : {}),
+      ...(inputPreview !== undefined ? { inputPreview } : {}),
+      done: false,
+      startedAtMs: atMs,
+    };
+    turns[idx] = {
+      ...prev,
+      status: "streaming",
+      updatedAtMs: Math.max(prev.updatedAtMs, atMs),
+      steps: [...prev.steps, step],
+    };
+    emitHarnessRow(
+      d,
+      attr,
+      subject,
+      atMs,
+      "tool_start",
+      inputPreview ? `${name} ${inputPreview}` : `Running ${name}`,
+      "working",
+      inputPreview,
+    );
+    return;
+  }
+
+  if (evType === "tool_end") {
+    const idx = getOrCreateTurn(d, attr, atMs);
+    const turns = mutTurns(d);
+    const prev = turns[idx];
+    if (!prev) return;
+    const callId = str(obj.callId) ?? str(obj.toolCallId) ?? str(obj.id) ?? "";
+    const name = str(obj.name) ?? str(obj.tool) ?? "tool";
+    const isError =
+      obj.isError === true ||
+      obj.ok === false ||
+      (typeof obj.error === "boolean" ? obj.error : Boolean(obj.error));
+    const rawOut =
+      obj.outputPreview ??
+      obj.output ??
+      obj.result ??
+      (isError && typeof obj.error === "string" ? obj.error : undefined);
+    const output = rawOut !== undefined ? stringifyCompact(rawOut, d.s.maxToolPreviewBytes) : "";
+    const expDur = num(obj.durationMs);
+    const steps = prev.steps.slice();
+    let matchIdx = -1;
+    if (callId) {
+      for (let i = steps.length - 1; i >= 0; i -= 1) {
+        const s = steps[i];
+        if (s?.type === "tool" && s.id === callId) {
+          matchIdx = i;
+          break;
+        }
+      }
+    }
+    let durationMs: number | undefined;
+    if (matchIdx >= 0) {
+      const ex = steps[matchIdx] as ThreadToolCall;
+      durationMs =
+        expDur !== undefined
+          ? Math.max(0, Math.round(expDur))
+          : ex.startedAtMs !== undefined
+            ? Math.max(0, atMs - ex.startedAtMs)
+            : undefined;
+      steps[matchIdx] = {
+        ...ex,
+        name: ex.name || name,
+        output,
+        error: isError,
+        done: true,
+        endedAtMs: atMs,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      };
+    } else {
+      durationMs = expDur !== undefined ? Math.max(0, Math.round(expDur)) : undefined;
+      steps.push({
+        type: "tool",
+        id: callId || `orphan-tool-${steps.length + 1}`,
+        name,
+        output,
+        error: isError,
+        done: true,
+        endedAtMs: atMs,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      });
+    }
+    turns[idx] = {
+      ...prev,
+      status: "streaming",
+      updatedAtMs: Math.max(prev.updatedAtMs, atMs),
+      steps,
+    };
+    const dur = durationMs !== undefined ? ` (${durationMs}ms)` : "";
+    emitHarnessRow(
+      d,
+      attr,
+      subject,
+      atMs,
+      "tool_end",
+      `${name} ${isError ? "failed" : "done"}${dur}${output ? `: ${output}` : ""}`,
+      isError ? "wrong" : "good",
+      output,
+    );
+    return;
+  }
+
+  if (evType === "model_usage") {
+    const inc = extractUsage(obj.usage ?? obj);
+    if (!inc) return;
+    const activeId = d.active[attr.sessionId];
+    let idx = activeId ? findTurnIdx(d.turns, (t) => t.id === activeId) : -1;
+    if (idx < 0) idx = findTurnIdx(d.turns, (t) => t.sessionId === attr.sessionId);
+    if (idx < 0) idx = getOrCreateTurn(d, attr, atMs);
+    const turns = mutTurns(d);
+    const prev = turns[idx];
+    if (!prev) return;
+    turns[idx] = {
+      ...prev,
+      updatedAtMs: Math.max(prev.updatedAtMs, atMs),
+      usage: mergeUsage(prev.usage, inc),
+    };
+    emitHarnessRow(
+      d,
+      attr,
+      subject,
+      atMs,
+      "model_usage",
+      `${inc.inputTokens} in / ${inc.outputTokens} out${inc.modelId ? ` (${inc.modelId})` : ""}`,
+      "none",
+      stringifyCompact(obj.usage ?? obj, d.s.maxToolPreviewBytes),
+    );
+    return;
+  }
+
+  if (evType === "compacted" || evType === "provider_wait") {
+    const idx = getOrCreateTurn(d, attr, atMs);
+    const turns = mutTurns(d);
+    const prev = turns[idx];
+    if (!prev) return;
+    const isWait = evType === "provider_wait";
+    const untilIso = isWait ? str(obj.untilIso) : undefined;
+    const text = isWait
+      ? `Waiting on provider (${str(obj.reason) ?? "rate limit"})${untilIso ? ` until ${untilIso}` : ""}`
+      : `Context compacted${num(obj.tokensBefore) !== undefined && num(obj.tokensAfter) !== undefined ? ` (${num(obj.tokensBefore)} → ${num(obj.tokensAfter)} tokens)` : ""}${str(obj.summary) ? `: ${str(obj.summary)}` : ""}`;
+    const notice: ThreadNotice = {
+      id: nextId(d, "notice"),
+      kind: isWait ? "provider_wait" : "compacted",
+      text: capPreview(text, d.s.maxToolPreviewBytes),
+      atMs,
+      ...(untilIso ? { untilIso } : {}),
+      tone: isWait ? "needs" : "none",
+      eventType: evType,
+    };
+    turns[idx] = {
+      ...prev,
+      ...(isWait ? { status: "waiting" as const } : {}),
+      updatedAtMs: Math.max(prev.updatedAtMs, atMs),
+      notices: [...prev.notices, notice],
+    };
+    emitHarnessRow(d, attr, subject, atMs, evType, notice.text, isWait ? "needs" : "none");
+    return;
+  }
+
+  if (evType === "turn_end") {
+    const stopReason = str(obj.stopReason) ?? "end_turn";
+    const errText = str(obj.error);
+    const status: ThreadTurnStatus =
+      stopReason === "cancelled" ? "cancelled" : stopReason === "error" ? "error" : "done";
+    const activeId = d.active[attr.sessionId];
+    let idx = activeId ? findTurnIdx(d.turns, (t) => t.id === activeId) : -1;
+    if (idx < 0) idx = getOrCreateTurn(d, attr, atMs);
+    const turns = mutTurns(d);
+    const prev = turns[idx];
+    if (prev) {
+      turns[idx] = {
+        ...prev,
+        status,
+        stopReason,
+        ...(errText ? { error: errText } : {}),
+        endedAtMs: atMs,
+        updatedAtMs: Math.max(prev.updatedAtMs, atMs),
+        steps: closeOpenTools(prev.steps, atMs),
+      };
+    }
+    if (d.active[attr.sessionId] !== undefined) delete mutActive(d)[attr.sessionId];
+    emitHarnessRow(
+      d,
+      attr,
+      subject,
+      atMs,
+      "turn_end",
+      errText ? `Turn ended (${stopReason}): ${errText}` : `Turn ended (${stopReason})`,
+      status === "error" ? "wrong" : status === "cancelled" ? "needs" : "good",
+      errText ? capPreview(errText, d.s.maxToolPreviewBytes) : undefined,
+    );
+  }
+}
+
+function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boolean): void {
+  const key = liveDedupKey(msg, fromSnap);
+  if (key) {
+    if (d.seenLive.has(key)) return;
+    mutLive(d).add(key);
+  }
+  const obj = isObj(msg.data) ? msg.data : null;
+  const atMs = parseTs(msg.at ?? obj?.at ?? obj?.atMs, nowMs);
+  const { channel, laneFromSubject } = parseSubject(msg.subject);
+  const evType = str(obj?.type) ?? "";
+
+  if (obj && HARNESS_TYPES.has(evType)) {
+    applyHarness(d, evType, obj, extractAttr(obj, msg.subject, d), msg.subject, atMs);
+    return;
+  }
+
+  if (channel === "terminal" || channel.endsWith(".terminal") || evType === "terminal.input") {
+    const raw =
+      (obj && typeof obj.data === "string" ? obj.data : undefined) ??
+      (typeof msg.data === "string" ? msg.data : "");
+    const rl = str(obj?.laneId) ?? laneFromSubject;
+    const laneId = rl && rl !== "all" && rl !== "*" ? rl : undefined;
+    const laneKey = laneId ?? "*";
+    const actor = str(obj?.actor) ?? "operator";
+    const delivery =
+      obj?.delivery === "live" || obj?.delivery === "queued" || obj?.delivery === "rule"
+        ? obj.delivery
+        : undefined;
+    const capped = sliceUtf8(raw, d.s.maxTextBytes);
+    pushTurn(d, {
+      id: nextId(d, "steer"),
+      kind: "operator",
+      actor,
+      laneKey,
+      role: "operator",
+      ...(laneId ? { laneId } : {}),
+      source: "live",
+      startedAtMs: atMs,
+      updatedAtMs: atMs,
+      endedAtMs: atMs,
+      status: "done",
+      steps: [],
+      text: capped.text,
+      ...(capped.truncated ? { textTruncated: true } : {}),
+      ...(delivery ? { delivery } : {}),
+      notices: [],
+    });
+    appendEvent(d, {
+      id: nextId(d, "ev"),
+      atMs,
+      subject: msg.subject,
+      ...(laneId ? { laneId } : {}),
+      laneKey,
+      actor,
+      kind: "terminal.input",
+      summary: singleLine(
+        delivery ? `[${delivery}] ${capped.text}` : capped.text || "Operator steer",
+      ),
+      body: capPreview(raw, d.s.maxToolPreviewBytes),
+      tone: "none",
+    });
+    return;
+  }
+
+  if (obj && evType.startsWith("control.")) {
+    const attemptId = str(obj.attemptId);
+    const rl = str(obj.laneId) ?? laneFromSubject;
+    recordAttemptLane(d, attemptId, rl);
+    const mapped = rl ?? (attemptId ? d.attemptLane[attemptId] : undefined);
+    const laneKey = mapped && mapped !== "all" && mapped !== "*" ? mapped : "*";
+    const body = stringifyCompact(obj, d.s.maxToolPreviewBytes);
+    let text = str(obj.summary) ?? str(obj.message) ?? evType;
+    let badge: string | undefined;
+    let tone: ThreadTone = "none";
+    let status: ThreadTurnStatus = "done";
+    let error: string | undefined;
+    if (evType === "control.started") {
+      text = str(obj.mode) ? `Run started (${str(obj.mode)})` : "Run started";
+      badge = "Started";
+      tone = "working";
+    } else if (evType === "control.blocked") {
+      const r = str(obj.reason) ?? "blocked";
+      text = str(obj.summary) ? `Run blocked (${r}): ${str(obj.summary)}` : `Run blocked: ${r}`;
+      badge = "Blocked";
+      tone = "needs";
+    } else if (evType === "control.attempt_switched") {
+      text = attemptId ? `Attempt ${attemptId} switched` : "Attempt switched";
+      badge = "Switched";
+      tone = "needs";
+    } else if (evType === "control.attempt_done") {
+      const v = str(obj.verdict) ?? "done";
+      const prom = obj.promoted === true;
+      text = `${attemptId ? `Attempt ${attemptId}` : "Attempt"} ${prom ? "promoted" : v}`;
+      badge = prom ? "Promoted" : v;
+      tone = prom ? "good" : outcomeTone(v);
+    } else if (evType === "control.trial_error") {
+      const m = str(obj.message) ?? str(obj.error) ?? "Trial error";
+      const tr = obj.transient === true;
+      text =
+        tr && num(obj.retryInMs) !== undefined
+          ? `Transient error (retrying in ${num(obj.retryInMs)}ms): ${m}`
+          : `Trial error: ${m}`;
+      badge = tr ? "Retrying" : "Trial error";
+      tone = tr ? "needs" : "wrong";
+      error = m;
+    } else if (evType === "control.completed") {
+      text =
+        str(obj.summary) ??
+        (str(obj.reason) ? `Run completed (${str(obj.reason)})` : "Run completed");
+      badge = "Completed";
+      tone = "good";
+    } else if (evType === "control.model_fallback") {
+      const r = str(obj.reason);
+      text = `Model fallback: ${formatModel(obj.fromModel)} → ${formatModel(obj.fallbackModel)}${r ? ` (${r})` : ""}`;
+      badge = "Fallback";
+      tone = "needs";
+    } else if (evType === "control.error") {
+      const m = str(obj.message) ?? str(obj.error) ?? "Control error";
+      text = `Control error: ${m}`;
+      badge = "Error";
+      tone = "wrong";
+      status = "error";
+      error = m;
+    }
+    emitMilestone(d, {
+      subject: msg.subject,
+      evType,
+      noticeKind: status === "error" ? "error" : "control",
+      actor: "control",
+      role: "control",
+      laneKey,
+      laneId: mapped,
+      attemptId,
+      source: "live",
+      atMs,
+      text,
+      badge,
+      tone,
+      status,
+      error,
+      body,
+    });
+    return;
+  }
+
+  if (obj && (evType === "advisor.started" || evType === "advisor.completed")) {
+    const roleName = str(obj.role) ?? "advisor";
+    const targetId = str(obj.targetId);
+    const done = evType === "advisor.completed";
+    const dc = num(obj.directiveCount);
+    const text = done
+      ? [
+          `Advisor (${roleName}) completed`,
+          dc !== undefined ? `${dc} directive${dc === 1 ? "" : "s"}` : "",
+          str(obj.findingKind) ? `finding: ${str(obj.findingKind)}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : [
+          `Advisor (${roleName}) started`,
+          (num(obj.teacherCount) ?? 0) > 1 ? `${num(obj.teacherCount)} teachers` : "",
+          str(obj.reason) ?? "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+    emitMilestone(d, {
+      subject: msg.subject,
+      evType,
+      noticeKind: "advisor",
+      actor: roleName,
+      role: "advisor",
+      laneKey: "advisor",
+      attemptId: targetId,
+      source: "live",
+      atMs,
+      text,
+      badge: done && dc && dc > 0 ? `${dc} directive${dc === 1 ? "" : "s"}` : "Advisor",
+      tone: done ? "good" : "working",
+      body: stringifyCompact(obj, d.s.maxToolPreviewBytes),
+    });
+    return;
+  }
+
+  if (
+    evType.startsWith("bootstrap.") ||
+    channel === "bootstrap" ||
+    channel.startsWith("bootstrap.")
+  ) {
+    const k = evType || channel;
+    const isErr = k === "bootstrap.error" || k.endsWith(".error");
+    const stage = str(obj?.stage) ?? str(obj?.label);
+    const msgTxt = str(obj?.error) ?? str(obj?.message) ?? str(obj?.detail) ?? stage ?? k;
+    emitMilestone(d, {
+      subject: msg.subject,
+      evType: k,
+      noticeKind: isErr ? "error" : "bootstrap",
+      actor: "bootstrap",
+      role: "bootstrap",
+      laneKey: "*",
+      source: "live",
+      atMs,
+      text: isErr
+        ? `Bootstrap error: ${msgTxt}`
+        : stage && msgTxt !== stage
+          ? `Bootstrap (${stage}): ${msgTxt}`
+          : `Bootstrap: ${msgTxt}`,
+      badge: isErr ? "Bootstrap error" : (stage ?? "Bootstrap"),
+      tone: isErr ? "wrong" : "working",
+      status: isErr ? "error" : "done",
+      ...(isErr ? { error: msgTxt } : {}),
+      ...(obj ? { body: stringifyCompact(obj, d.s.maxToolPreviewBytes) } : {}),
+    });
+    return;
+  }
+
+  if (channel === "kb" || channel.endsWith(".kb") || evType.startsWith("kb.")) {
+    const k = evType || "kb.event";
+    const title = str(obj?.title) ?? str(obj?.summary);
+    const text = title
+      ? `KB (${k}): ${title}`
+      : str(obj?.collectionId) && obj?.itemId !== undefined
+        ? `KB ${k}: item #${String(obj.itemId)} in ${str(obj?.collectionId)}`
+        : `KB ${k}`;
+    emitMilestone(d, {
+      subject: msg.subject,
+      evType: k,
+      noticeKind: "kb",
+      actor: "kb",
+      role: "kb",
+      laneKey: "*",
+      source: "live",
+      atMs,
+      text,
+      badge: "KB",
+      tone: "none",
+      ...(obj ? { body: stringifyCompact(obj, d.s.maxToolPreviewBytes) } : {}),
+    });
+    return;
+  }
+
+  const rl = str(obj?.laneId) ?? laneFromSubject;
+  const attemptId = str(obj?.attemptId);
+  recordAttemptLane(d, attemptId, rl);
+  const mapped = rl ?? (attemptId ? d.attemptLane[attemptId] : undefined);
+  const laneKey = mapped && mapped !== "all" && mapped !== "*" ? mapped : "*";
+  const summary =
+    str(obj?.summary) ??
+    str(obj?.message) ??
+    (str(obj?.status) ? `Status updated: ${str(obj?.status)}` : undefined) ??
+    (typeof msg.data === "string" && msg.data.trim() ? msg.data.trim() : undefined) ??
+    `${evType || "notify_live"} (${channel})`;
+  emitMilestone(d, {
+    subject: msg.subject,
+    evType: evType || "notify_live",
+    noticeKind: "live",
+    actor: mapped ?? (channel === "judge" ? "judge" : "control"),
+    laneKey,
+    laneId: mapped,
+    attemptId,
+    source: "live",
+    atMs,
+    text: summary,
+    tone: "none",
+    body: stringifyCompact(msg.data, d.s.maxToolPreviewBytes),
+  });
+}
+
+function finalize(s: AgentThreadState, d: Draft): AgentThreadState {
+  if (d.dirty === 0 && d.nextSeq === s.nextSeq) return s;
+  return {
+    ...s,
+    turns: d.turns,
+    activeTurnBySession: d.active,
+    events: d.events,
+    attemptLaneById: d.attemptLane,
+    seenDomainKeys: d.seenDomain,
+    seenLiveKeys: d.seenLive,
+    nextSeq: d.nextSeq,
+  };
+}
+
+export function reduceLiveMessage(
+  state: AgentThreadState,
+  msg: LiveMessage,
+  nowMs = 0,
+): AgentThreadState {
+  const d = mkDraft(state);
+  applyLiveMsg(d, msg, nowMs, false);
+  return finalize(state, d);
+}
+
+export function reduceLiveBatch(
+  state: AgentThreadState,
+  msgs: readonly LiveMessage[],
+  nowMs = 0,
+): AgentThreadState {
+  if (msgs.length === 0) return state;
+  const d = mkDraft(state);
+  for (const msg of msgs) applyLiveMsg(d, msg, nowMs, false);
+  return finalize(state, d);
+}
+
+export function applySnapshot(
+  state: AgentThreadState,
+  snapshotEvents: SnapshotInput,
+  nowMs = 0,
+): AgentThreadState {
+  const env = snapshotEvents as R<{
+    entries?: readonly LiveMessage[];
+    events?: readonly LiveMessage[];
+  }>;
+  const list: readonly LiveMessage[] = Array.isArray(snapshotEvents)
+    ? snapshotEvents
+    : (env.entries ?? env.events ?? []);
+  if (list.length === 0) return state;
+  const d = mkDraft(state);
+  for (const msg of list) applyLiveMsg(d, msg, nowMs, true);
+  return finalize(state, d);
+}
+
+export function seedPersistedEvents(
+  state: AgentThreadState,
+  events: readonly PersistedEventInput[],
+  nowMs = 0,
+): AgentThreadState {
+  if (events.length === 0) return state;
+  const norm: Array<{ key: string; seq?: number; atMs: number; type: string; p: Obj }> = [];
+  for (let i = 0; i < events.length; i += 1) {
+    const raw = events[i];
+    if (!isObj(raw)) continue;
+    const rec: Obj = raw;
+    const inner = isObj(rec.event) ? rec.event : null;
+    const p = inner ?? (isObj(rec.payload) ? rec.payload : rec);
+    const type = str(inner ? inner.type : rec.type);
+    if (!type) continue;
+    const seq = num(rec.seq) ?? (inner ? num(inner.seq) : undefined);
+    const atMs = parseTs(rec.at ?? inner?.at, nowMs);
+    const id = str(rec.id) ?? (inner ? str(inner.id) : undefined);
+    const key =
+      seq !== undefined
+        ? `seq:${seq}`
+        : id
+          ? `id:${id}`
+          : `dom:${type}|${atMs}|${str(p.attemptId) ?? str(p.targetId) ?? ""}|${str(p.needId) ?? ""}|${str(p.status) ?? ""}|${num(p.epoch) ?? ""}|${i}`;
+    if (!state.seenDomainKeys.has(key)) norm.push({ key, seq, atMs, type, p });
+  }
+  if (norm.length === 0) return state;
+  norm.sort((a, b) => (a.atMs !== b.atMs ? a.atMs - b.atMs : (a.seq ?? 0) - (b.seq ?? 0)));
+
+  const d = mkDraft(state);
+  const seen = mutDomain(d);
+  const lastT = d.turns.at(-1)?.startedAtMs ?? -Infinity;
+  const lastE = d.events.at(-1)?.atMs ?? -Infinity;
+  let outOfOrder = false;
+
+  for (const ev of norm) {
+    if (ev.type === "attempt.submitted")
+      recordAttemptLane(d, str(ev.p.attemptId), str(ev.p.laneId));
+  }
+
+  for (const { key, atMs, type, p } of norm) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (atMs < lastT || atMs < lastE) outOfOrder = true;
+
+    const id = `domain:${key}`;
+    const eventId = `domain-ev:${key}`;
+    const subject = `domain.${type}`;
+    const body = stringifyCompact(p, d.s.maxToolPreviewBytes);
+
+    if (type === "attempt.submitted") {
+      const attemptId = str(p.attemptId);
+      const laneId = str(p.laneId) ?? "lane-1";
+      recordAttemptLane(d, attemptId, laneId);
+      const summary = str(p.summary) ?? `Submitted attempt ${attemptId ?? ""}`.trim();
+      const usage = extractUsage(p.usage);
+      const hasLive = attemptId
+        ? findTurnIdx(
+            d.turns,
+            (t) => t.source === "live" && t.kind === "agent" && t.attemptId === attemptId,
+          ) >= 0
+        : false;
+      if (!hasLive) {
+        pushTurn(d, {
+          id,
+          kind: "agent",
+          actor: laneId,
+          laneKey: laneId,
+          role: "worker",
+          laneId,
+          ...(attemptId ? { attemptId } : {}),
+          source: "domain",
+          startedAtMs: atMs,
+          updatedAtMs: atMs,
+          endedAtMs: atMs,
+          status: "done",
+          steps: [],
+          text: capPreview(summary, d.s.maxTextBytes),
+          ...(usage ? { usage } : {}),
+          badge: "Submitted",
+          tone: "working",
+          notices: [],
+        });
+      }
+      appendEvent(d, {
+        id: eventId,
+        atMs,
+        subject,
+        laneId,
+        laneKey: laneId,
+        actor: laneId,
+        kind: type,
+        summary: singleLine(summary),
+        body,
+        tone: "working",
+        ...(attemptId ? { attemptId } : {}),
+      });
+    } else if (type === "attempt.judged") {
+      const attemptId = str(p.attemptId);
+      const mapped = attemptId ? d.attemptLane[attemptId] : undefined;
+      const vObj = isObj(p.verdict) ? p.verdict : p;
+      const outcome = str(vObj.outcome) ?? "judged";
+      const delta = num(vObj.metricDelta) ?? num(p.metricDelta);
+      const reason = str(vObj.summary) ?? str(p.reason);
+      const text =
+        `Attempt ${attemptId ?? ""} judged: ${outcome}${delta !== undefined ? ` (Δ ${delta >= 0 ? "+" : ""}${delta})` : ""}${reason ? ` — ${reason}` : ""}`.trim();
+      emitMilestone(d, {
+        id,
+        eventId,
+        subject,
+        evType: type,
+        noticeKind: "control",
+        actor: "judge",
+        role: "judge",
+        laneKey: mapped ?? "*",
+        laneId: mapped,
+        attemptId,
+        source: "domain",
+        atMs,
+        text,
+        badge: outcome,
+        tone: outcomeTone(outcome),
+        body,
+      });
+    } else if (type === "attempt.promoted") {
+      const attemptId = str(p.attemptId);
+      const mapped = attemptId ? d.attemptLane[attemptId] : undefined;
+      const delta = num(p.metricDelta);
+      const ref = str(p.commitRef);
+      const text = [
+        `Promoted ${attemptId ?? "attempt"}`,
+        delta !== undefined ? `Δ ${delta >= 0 ? "+" : ""}${delta}` : "",
+        ref ? ref.slice(0, 12) : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      emitMilestone(d, {
+        id,
+        eventId,
+        subject,
+        evType: type,
+        noticeKind: "control",
+        actor: "judge",
+        role: "judge",
+        laneKey: mapped ?? "*",
+        laneId: mapped,
+        attemptId,
+        source: "domain",
+        atMs,
+        text,
+        badge: "Promoted",
+        tone: "good",
+        body,
+      });
+    } else if (type === "attempt.invalidated" || type === "attempt.rejudge_requested") {
+      const attemptId = str(p.attemptId);
+      const mapped = attemptId ? d.attemptLane[attemptId] : undefined;
+      const reason = str(p.reason);
+      const inv = type === "attempt.invalidated";
+      const text =
+        `${inv ? `Attempt ${attemptId ?? ""} invalidated` : `Rejudge requested for ${attemptId ?? "attempt"}`}${reason ? `: ${reason}` : ""}`.trim();
+      emitMilestone(d, {
+        id,
+        eventId,
+        subject,
+        evType: type,
+        noticeKind: "control",
+        actor: "judge",
+        role: "judge",
+        laneKey: mapped ?? "*",
+        laneId: mapped,
+        attemptId,
+        source: "domain",
+        atMs,
+        text,
+        badge: inv ? "Invalidated" : "Rejudge",
+        tone: inv ? "wrong" : "needs",
+        body,
+      });
+    } else if (type === "advisor.completed") {
+      const roleName = str(p.role) ?? "advisor";
+      const targetId = str(p.targetId);
+      const fSum = isObj(p.finding) ? str(p.finding.summary) : undefined;
+      const dirs = Array.isArray(p.directives) ? p.directives : [];
+      const lines = [
+        ...(fSum ? [fSum] : []),
+        ...dirs
+          .filter(isObj)
+          .map((x) =>
+            str(x.instruction) ? `- [${str(x.kind) ?? "directive"}] ${str(x.instruction)}` : "",
+          )
+          .filter(Boolean),
+      ];
+      const text = lines.length > 0 ? lines.join("\n") : `Advisor (${roleName}) completed review.`;
+      const badge =
+        dirs.length > 0 ? `${dirs.length} directive${dirs.length === 1 ? "" : "s"}` : "Advisor";
+      pushTurn(d, {
+        id,
+        kind: "agent",
+        actor: roleName,
+        laneKey: "advisor",
+        role: "advisor",
+        ...(targetId ? { attemptId: targetId } : {}),
+        source: "domain",
+        startedAtMs: atMs,
+        updatedAtMs: atMs,
+        endedAtMs: atMs,
+        status: "done",
+        steps: [],
+        text: capPreview(text, d.s.maxTextBytes),
+        badge,
+        tone: "good",
+        notices: [],
+      });
+      appendEvent(d, {
+        id: eventId,
+        atMs,
+        subject,
+        laneKey: "advisor",
+        actor: roleName,
+        kind: type,
+        summary: singleLine(text),
+        body,
+        tone: "good",
+        ...(targetId ? { attemptId: targetId } : {}),
+      });
+    } else if (type === "planner.epoch_completed") {
+      const epoch = num(p.epoch);
+      const valid = p.valid !== false;
+      const errText = str(p.error);
+      const assigns = Array.isArray(p.assignments) ? p.assignments : [];
+      const lines = [
+        epoch !== undefined
+          ? `Planner epoch ${epoch}${valid ? "" : " (invalid)"}`
+          : "Planner epoch completed",
+        ...(errText ? [errText] : []),
+        ...assigns
+          .filter(isObj)
+          .map((a) =>
+            str(a.laneId) && (str(a.goal) ?? str(a.task))
+              ? `- ${str(a.laneId)}: ${str(a.goal) ?? str(a.task)}`
+              : "",
+          )
+          .filter(Boolean),
+      ];
+      const text = lines.join("\n");
+      pushTurn(d, {
+        id,
+        kind: "agent",
+        actor: "planner",
+        laneKey: "planner",
+        role: "planner",
+        source: "domain",
+        startedAtMs: atMs,
+        updatedAtMs: atMs,
+        endedAtMs: atMs,
+        status: valid ? "done" : "error",
+        steps: [],
+        text: capPreview(text, d.s.maxTextBytes),
+        badge: epoch !== undefined ? `Epoch ${epoch}` : "Planner",
+        tone: valid ? "good" : "wrong",
+        ...(errText ? { error: errText } : {}),
+        notices: [],
+      });
+      appendEvent(d, {
+        id: eventId,
+        atMs,
+        subject,
+        laneKey: "planner",
+        actor: "planner",
+        kind: type,
+        summary: singleLine(text),
+        body,
+        tone: valid ? "good" : "wrong",
+      });
+    } else if (type === "need.opened" || type === "need.resolved") {
+      const opened = type === "need.opened";
+      const text = opened
+        ? `Need opened (${str(p.kind) ?? "input"}): ${str(p.summary) ?? "Operator input needed"}`
+        : `Need resolved (${str(p.resolution) ?? "resolved"})${str(p.note) ? `: ${str(p.note)}` : ""}`;
+      emitMilestone(d, {
+        id,
+        eventId,
+        subject,
+        evType: type,
+        noticeKind: "control",
+        actor: "control",
+        role: "control",
+        laneKey: "*",
+        source: "domain",
+        atMs,
+        text,
+        badge: opened ? "Needs input" : "Resolved",
+        tone: opened ? "needs" : "good",
+        body,
+      });
+    } else if (type === "run.status_changed") {
+      const nextSt = str(p.status) ?? "updated";
+      const text = str(p.reason) ? `Run ${nextSt}: ${str(p.reason)}` : `Run status → ${nextSt}`;
+      const tone: ThreadTone =
+        nextSt === "completed"
+          ? "good"
+          : nextSt === "paused" || nextSt === "awaiting_confirmation"
+            ? "needs"
+            : nextSt === "running"
+              ? "working"
+              : "none";
+      emitMilestone(d, {
+        id,
+        eventId,
+        subject,
+        evType: type,
+        noticeKind: "control",
+        actor: "control",
+        role: "control",
+        laneKey: "*",
+        source: "domain",
+        atMs,
+        text,
+        badge: nextSt,
+        tone,
+        body,
+      });
+    } else {
+      const laneId = str(p.laneId);
+      const role = str(p.role);
+      const attemptId = str(p.attemptId);
+      const laneKey = laneId ?? (role && ADVISOR_ROLES.has(role) ? "advisor" : "*");
+      appendEvent(d, {
+        id: eventId,
+        atMs,
+        subject,
+        ...(laneId ? { laneId } : {}),
+        laneKey,
+        actor: laneId ?? role ?? "control",
+        kind: type,
+        summary: singleLine(str(p.summary) ?? str(p.reason) ?? str(p.error) ?? type),
+        body,
+        tone: type.includes("failed") ? "wrong" : "none",
+        ...(attemptId ? { attemptId } : {}),
+      });
+    }
+  }
+
+  if (outOfOrder) {
+    mutTurns(d).sort((a, b) => a.startedAtMs - b.startedAtMs);
+    mutEvents(d).sort((a, b) => a.atMs - b.atMs);
+    trimBuffers(d);
+  }
+  return finalize(state, d);
+}
+
+export function reduceLiveReconnect(state: AgentThreadState, nowMs?: number): AgentThreadState {
+  const activeIds = new Set(Object.values(state.activeTurnBySession));
+  let changed = Object.keys(state.activeTurnBySession).length > 0;
+  const turns = state.turns.map((t) => {
+    if (t.status !== "streaming" && t.status !== "waiting" && !activeIds.has(t.id)) return t;
+    changed = true;
+    const endMs = nowMs ?? t.updatedAtMs;
+    return {
+      ...t,
+      status: "interrupted" as const,
+      endedAtMs: t.endedAtMs ?? endMs,
+      updatedAtMs: Math.max(t.updatedAtMs, endMs),
+      steps: closeOpenTools(t.steps, endMs),
+    };
+  });
+  return {
+    ...state,
+    ...(changed ? { turns, activeTurnBySession: {} } : {}),
+    connected: true,
+    hasOpenedOnce: true,
+    sseStatus: "open",
+  };
+}
+
+export function handleSseStatusChange(
+  state: AgentThreadState,
+  status: SseStatus,
+  nowMs?: number,
+): AgentThreadState {
+  if (status === "connecting" || status === "error") {
+    return state.sseStatus === status && !state.connected
+      ? state
+      : { ...state, sseStatus: status, connected: false };
+  }
+  if (state.hasOpenedOnce) return reduceLiveReconnect(state, nowMs);
+  return { ...state, connected: true, hasOpenedOnce: true, sseStatus: "open" };
+}
+
+function laneOrder(id: string): [number, number, string] {
+  if (id === "planner") return [0, 0, id];
+  const m = /^lane-(\d+)$/.exec(id);
+  if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
+  if (id === "advisor") return [3, 0, id];
+  if (id === "control") return [4, 0, id];
+  return [2, 0, id];
+}
+
+const laneLabel = (id: string): string =>
+  id === "planner"
+    ? "Planner"
+    : id === "advisor"
+      ? "Advisor"
+      : id === "control"
+        ? "Control"
+        : id === "agent"
+          ? "Agent"
+          : id;
+
+export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] {
+  const map = new Map<
+    string,
+    {
+      role: string;
+      streaming: boolean;
+      waiting: boolean;
+      lastActivityMs: number;
+      turnCount: number;
+    }
+  >();
+  let bcCount = 0;
+  let bcLast = 0;
+  for (const t of state.turns) {
+    const ts = t.endedAtMs ?? t.updatedAtMs ?? t.startedAtMs;
+    if (t.laneKey === "*") {
+      bcCount += 1;
+      if (ts > bcLast) bcLast = ts;
+      continue;
+    }
+    const cur = map.get(t.laneKey);
+    if (cur) {
+      if (t.status === "streaming") cur.streaming = true;
+      if (t.status === "waiting") cur.waiting = true;
+      if (ts > cur.lastActivityMs) cur.lastActivityMs = ts;
+      cur.turnCount += 1;
+      if (cur.role === "agent" && t.role && t.role !== "operator") cur.role = t.role;
+    } else {
+      const defRole =
+        t.laneKey === "planner" || t.laneKey === "advisor" || t.laneKey === "control"
+          ? t.laneKey
+          : t.laneKey.startsWith("lane-")
+            ? "worker"
+            : "agent";
+      map.set(t.laneKey, {
+        role: t.role && t.role !== "operator" ? t.role : defRole,
+        streaming: t.status === "streaming",
+        waiting: t.status === "waiting",
+        lastActivityMs: ts,
+        turnCount: 1,
+      });
+    }
+  }
+  if (map.size === 0 && bcCount > 0) {
+    return [
+      {
+        id: "control",
+        label: "Control",
+        role: "control",
+        streaming: false,
+        status: "idle",
+        lastActivityMs: bcLast,
+        turnCount: bcCount,
+      },
+    ];
+  }
+  return [...map.entries()]
+    .map(
+      ([id, v]): LaneDescriptor => ({
+        id,
+        label: laneLabel(id),
+        role: v.role,
+        streaming: v.streaming,
+        status: v.streaming ? "streaming" : v.waiting ? "waiting" : "idle",
+        lastActivityMs: v.lastActivityMs,
+        turnCount: v.turnCount,
+      }),
+    )
+    .sort((a, b) => {
+      const [ap, an, as] = laneOrder(a.id);
+      const [bp, bn, bs] = laneOrder(b.id);
+      return ap - bp || an - bn || as.localeCompare(bs);
+    });
+}
+
+/** Single-lane scoped selector for Agent view (rejects `"all"` / `"*"` — no interleaved feed). */
+export function selectTurnsForLane(
+  state: AgentThreadState,
+  laneKey: string,
+): readonly ThreadTurn[] {
+  const key = laneKey.trim();
+  if (!key || key === "all" || key === "*") return [];
+  return state.turns.filter(
+    (t) =>
+      t.laneKey === key || (t.laneKey === "*" && (t.kind === "operator" || t.kind === "milestone")),
+  );
+}
+
+export function selectEventRows(
+  state: AgentThreadState,
+  options?: SelectEventRowsOptions,
+): EventRowsWindow {
+  const lf = options?.laneFilter?.trim();
+  const hasLane = Boolean(lf) && lf !== "all" && lf !== "*";
+  const q = options?.search?.trim().toLowerCase() ?? "";
+  const limit =
+    options?.visibleLimit !== undefined
+      ? Math.max(0, Math.floor(options.visibleLimit))
+      : DEFAULT_VISIBLE_EVENT_LIMIT;
+  const filtered =
+    !hasLane && !q
+      ? state.events
+      : state.events.filter((r) => {
+          if (hasLane && r.laneKey !== lf && r.laneId !== lf && r.actor !== lf) return false;
+          if (!q) return true;
+          return `${r.summary}\n${r.body ?? ""}\n${r.kind}\n${r.actor}\n${r.subject}\n${r.laneKey}\n${r.attemptId ?? ""}`
+            .toLowerCase()
+            .includes(q);
+        });
+  const totalCount = filtered.length;
+  if (limit === 0) return { rows: [], hiddenCount: totalCount, totalCount };
+  if (totalCount <= limit) return { rows: filtered, hiddenCount: 0, totalCount };
+  const start = totalCount - limit;
+  return { rows: filtered.slice(start), hiddenCount: start, totalCount };
+}

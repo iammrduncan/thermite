@@ -23,6 +23,7 @@ const OUTPUT_PATH = resolve(REPO_ROOT, "docs/reference/api-mcp-cli.md");
 const RESOURCE_ORDER = [
   "campaigns",
   "runs",
+  "events",
   "attempts",
   "promotions",
   "needs",
@@ -33,6 +34,7 @@ const RESOURCE_ORDER = [
   "tokens",
   "plugins",
   "terminal",
+  "samples",
 ];
 
 /** @type {readonly { key: CoverageKey; label: string; scope: string; notes: string }[]} */
@@ -121,10 +123,32 @@ const ERGONOMIC_CLI_COMMANDS = [
   {
     command: "join",
     usage:
-      "thermite join <controlUrl> --token <tok> [--name <label>] [--wall container|host] [--config-dir <dir>] [--skip-service]",
+      "thermite join [<controlUrl> --token <tok> | --pair <tok>] [--name <label>] [--wall container|host] [--devices <id>] [--via auto|direct|tailscale|wireguard|webrtc] [--config-dir <dir>] [--skip-service]",
     layer: "CLI (`packages/cli`)",
     summary:
-      "Run preflight, probe hardware devices, mint a local Ed25519 NKey, enroll a runner (respecting `--wall` / `THERMITE_RUNNER_WALL`), and write its OS service file.",
+      "Run preflight, probe hardware devices, mint a local Ed25519 NKey, enroll a runner (directly or via P2P pairing, respecting `--wall`, `--devices`, and `--via`), and write its OS service file.",
+  },
+  {
+    command: "pair",
+    usage:
+      "thermite pair [<pairToken>] [--name <label>] [--wall container|host] [--devices <id>] [--via auto|direct|tailscale|wireguard|webrtc] [--config-dir <dir>] [--skip-service]",
+    layer: "CLI (`packages/cli`)",
+    summary:
+      "Pair a compute runner with Control via P2P (`p2p-webrtc` / `net-wireguard`) using a pairing token.",
+  },
+  {
+    command: "detect-devices",
+    usage: "thermite detect-devices [--json]",
+    layer: "CLI (`packages/cli`)",
+    summary:
+      "Probe local host hardware devices (`cpu`, `cuda`, `metal`) and wall mode without enrolling.",
+  },
+  {
+    command: "plugin",
+    usage: "thermite plugin [list | <action> [args] [flags]]",
+    layer: "CLI (`packages/cli`)",
+    summary:
+      "Discover and invoke actions registered dynamically by loaded Control plugins via `/v1/catalog.json` (also supports `plugin-call` and direct `thermite <group> <subcommand>` dispatch).",
   },
   {
     command: "leave",

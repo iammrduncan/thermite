@@ -1,0 +1,727 @@
+import type * as Api from "./api.ts";
+import {
+  countRoleOverrides,
+  defaultModelFor,
+  defaultProviderFor,
+  formatEffort,
+} from "./model-helpers.ts";
+
+export type CampaignMode = "hill_climb" | "goal" | "research";
+export type GitSyncMode = "push" | "pr" | "tag" | "none";
+export type GoalDirection = Api.MetricDirection;
+
+export type MetricDraft = {
+  key: string;
+  metric: string;
+  direction: GoalDirection;
+  unit: string;
+  label: string;
+};
+
+export type GuardDraft = {
+  key: string;
+  metric: string;
+  op: Api.GuardOp;
+  value: string;
+  label: string;
+};
+
+let draftRowSeq = 0;
+export const nextRowKey = (prefix: string) => `${prefix}-${++draftRowSeq}`;
+
+export type StructuredDraft = {
+  mode: CampaignMode;
+  name: string;
+  device: string;
+  repoUrl: string;
+  objective: string;
+  build: string;
+  run: string;
+  check: string;
+  metric: string;
+  direction: GoalDirection;
+  secondaryMetrics: MetricDraft[];
+  tertiaryMetrics: MetricDraft[];
+  guards: GuardDraft[];
+  goalTarget: string;
+  gitMode: GitSyncMode;
+  gitBranch: string;
+  editablePaths: string;
+  topic: string;
+  questions: string;
+  seeds: string;
+  casesBlock: string;
+  live: boolean;
+};
+
+export type KnowledgeDraft = {
+  readableCollectionIds: string[];
+  briefingItemIds: number[];
+  briefingText: string;
+};
+
+export const MODE_OPTIONS = [
+  { value: "hill_climb", label: "Hill climb" },
+  { value: "goal", label: "Goal" },
+  { value: "research", label: "Research" },
+] as const;
+
+export const GUARD_OPS: readonly Api.GuardOp[] = ["<", "<=", ">", ">=", "=="];
+
+export const GIT_SYNC_OPTIONS: readonly { id: GitSyncMode; label: string; sub: string }[] = [
+  { id: "push", label: "Push", sub: "Fast-forward branch" },
+  { id: "pr", label: "PR", sub: "Open or update PR" },
+  { id: "tag", label: "Tag", sub: "Push + champion tag" },
+  { id: "none", label: "None", sub: "Keep in mirror only" },
+];
+
+export const STANDARD_DEVICE_POOLS: readonly { id: string; label: string }[] = [
+  { id: "cpu", label: "CPU" },
+  { id: "cuda", label: "CUDA GPU" },
+  { id: "metal", label: "Apple Silicon (Metal / MLX)" },
+  { id: "rocm", label: "AMD ROCm GPU" },
+  { id: "vulkan-gpu", label: "Vulkan GPU" },
+];
+
+export const INITIAL_DRAFT: StructuredDraft = {
+  mode: "hill_climb",
+  name: "",
+  device: "cpu",
+  repoUrl: "",
+  objective: "",
+  build: "",
+  run: "",
+  check: "",
+  metric: "time_ms",
+  direction: "min",
+  secondaryMetrics: [],
+  tertiaryMetrics: [],
+  guards: [],
+  goalTarget: "",
+  gitMode: "push",
+  gitBranch: "thermite/champion",
+  editablePaths: "",
+  topic: "",
+  questions: "",
+  seeds: "",
+  casesBlock: "",
+  live: true,
+};
+
+export const EMPTY_KNOWLEDGE: KnowledgeDraft = {
+  readableCollectionIds: [],
+  briefingItemIds: [],
+  briefingText: "",
+};
+
+const YAML_NUM_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const YAML_LITS = new Set(["true", "false", "null", "~"]);
+
+function hasBalancedBrackets(s: string): boolean {
+  let depth = 0;
+  for (const ch of s) {
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+export function yamlScalar(value: string, inFlow = false): string {
+  if (!value) return '""';
+  const trimmed = value.trim();
+  const unsafeStart = /^[-?:,[\]{}#&*!|>'"%@`]/.test(value);
+  const unsafeBody =
+    value !== trimmed ||
+    /[\r\n\t"']/.test(value) ||
+    value.includes(": ") ||
+    value.endsWith(":") ||
+    value.includes(" #") ||
+    YAML_LITS.has(value) ||
+    YAML_NUM_RE.test(value) ||
+    !hasBalancedBrackets(value) ||
+    (inFlow && /[,{}[\]]/.test(value));
+  return unsafeStart || unsafeBody ? JSON.stringify(value) : value;
+}
+
+export function unquoteYaml(raw: string): string {
+  const t = raw.trim();
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+    try {
+      return String(JSON.parse(t));
+    } catch {
+      return t.slice(1, -1);
+    }
+  }
+  if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) {
+    return t.slice(1, -1).replaceAll("''", "'");
+  }
+  return t;
+}
+
+export function parseFlowMapEntries(inner: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  let part = "";
+  let quote: "'" | '"' | null = null;
+  let depth = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i] ?? "";
+    if (quote) {
+      part += ch;
+      if (quote === '"' && ch === "\\" && i + 1 < inner.length) {
+        part += inner[++i] ?? "";
+      } else if (ch === quote) {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      part += ch;
+    } else if (ch === "{" || ch === "[") {
+      depth += 1;
+      part += ch;
+    } else if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      part += ch;
+    } else if (ch === "," && depth === 0) {
+      parts.push(part);
+      part = "";
+    } else {
+      part += ch;
+    }
+  }
+  if (part.trim()) parts.push(part);
+  for (const item of parts) {
+    const idx = item.indexOf(":");
+    if (idx <= 0) continue;
+    const k = unquoteYaml(item.slice(0, idx));
+    const v = unquoteYaml(item.slice(idx + 1));
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+export function parseFlowListItems(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return [];
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return [];
+  const items: string[] = [];
+  let part = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i] ?? "";
+    if (quote) {
+      part += ch;
+      if (quote === '"' && ch === "\\" && i + 1 < inner.length) {
+        part += inner[++i] ?? "";
+      } else if (ch === quote) {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      part += ch;
+    } else if (ch === ",") {
+      const cleaned = unquoteYaml(part);
+      if (cleaned) items.push(cleaned);
+      part = "";
+    } else {
+      part += ch;
+    }
+  }
+  const tail = unquoteYaml(part);
+  if (tail) items.push(tail);
+  return items;
+}
+
+export function parseEditablePathsInput(raw: string): string[] {
+  if (!raw.trim()) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function isAllEditablePaths(paths: readonly string[]): boolean {
+  return paths.length === 0 || (paths.length === 1 && paths[0] === "**");
+}
+
+export function parseEditablePathsFromYaml(yaml: string): string[] {
+  if (!yaml.trim()) return [];
+  const lines = yaml.split(/\r?\n/);
+  const out: string[] = [];
+  let inSection = false;
+  for (const rawLine of lines) {
+    const stripped = rawLine.trimEnd();
+    const trimmed = stripped.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = stripped.length - stripped.trimStart().length;
+    if (indent > 0) {
+      if (inSection && trimmed.startsWith("- ")) {
+        const val = unquoteYaml(trimmed.slice(2));
+        if (val) out.push(val);
+      }
+      continue;
+    }
+    inSection = false;
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) continue;
+    const key = trimmed.slice(0, colon).trim();
+    if (key !== "editable_paths" && key !== "editablePaths") continue;
+    const valRaw = trimmed.slice(colon + 1).trim();
+    if (valRaw.startsWith("[")) out.push(...parseFlowListItems(valRaw));
+    else inSection = true;
+  }
+  return out;
+}
+
+export function parseYamlToStructured(
+  yaml: string,
+  fallback: StructuredDraft,
+  opts?: { preserveLive?: boolean },
+): StructuredDraft {
+  const next: StructuredDraft = {
+    ...fallback,
+    objective: "",
+    build: "",
+    run: "",
+    check: "",
+    secondaryMetrics: [],
+    tertiaryMetrics: [],
+    guards: [],
+    casesBlock: "",
+    editablePaths: "",
+    topic: "",
+    questions: "",
+    seeds: "",
+    goalTarget: "",
+  };
+  const lines = yaml.split(/\r?\n/);
+  const questions: string[] = [];
+  const seeds: string[] = [];
+  const editable: string[] = [];
+  const casesLines: string[] = [];
+  let section:
+    | ""
+    | "cases"
+    | "score"
+    | "git"
+    | "editable_paths"
+    | "questions"
+    | "seeds"
+    | "goals"
+    | "secondary_metrics"
+    | "tertiary_metrics"
+    | "guards" = "";
+
+  for (const rawLine of lines) {
+    const stripped = rawLine.trimEnd();
+    const trimmed = stripped.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = stripped.length - stripped.trimStart().length;
+
+    if (indent > 0) {
+      if (section === "cases") {
+        casesLines.push(stripped);
+      } else if (section === "questions" && trimmed.startsWith("- ")) {
+        questions.push(unquoteYaml(trimmed.slice(2)));
+      } else if (section === "seeds" && trimmed.startsWith("- ")) {
+        seeds.push(unquoteYaml(trimmed.slice(2)));
+      } else if (section === "editable_paths" && trimmed.startsWith("- ")) {
+        const val = unquoteYaml(trimmed.slice(2));
+        if (val) editable.push(val);
+      } else if (section === "score") {
+        const idx = trimmed.indexOf(":");
+        if (idx > 0) {
+          const k = trimmed.slice(0, idx).trim();
+          const v = unquoteYaml(trimmed.slice(idx + 1));
+          if (k === "metric" && v) next.metric = v;
+          if (k === "direction" && (v === "min" || v === "max")) next.direction = v;
+        }
+      } else if (section === "git") {
+        const idx = trimmed.indexOf(":");
+        if (idx > 0) {
+          const k = trimmed.slice(0, idx).trim();
+          const v = unquoteYaml(trimmed.slice(idx + 1));
+          if (
+            (k === "onChampion" || k === "on_champion") &&
+            (v === "push" || v === "pr" || v === "tag" || v === "none")
+          ) {
+            next.gitMode = v;
+          }
+          if (k === "branch") next.gitBranch = v;
+        }
+      } else if (section === "goals" && trimmed.startsWith("- ")) {
+        const rest = trimmed.slice(2).trim();
+        if (rest.startsWith("{") && rest.endsWith("}")) {
+          const map = parseFlowMapEntries(rest.slice(1, -1));
+          if (map.run && !next.run) next.run = map.run;
+          if (map.metric) next.metric = map.metric;
+          if (map.value !== undefined) next.goalTarget = map.value;
+          if (map.op === "<" || map.op === "<=") next.direction = "min";
+          if (map.op === ">" || map.op === ">=") next.direction = "max";
+        }
+      } else if (
+        (section === "secondary_metrics" || section === "tertiary_metrics") &&
+        trimmed.startsWith("- ")
+      ) {
+        const rest = trimmed.slice(2).trim();
+        if (rest.startsWith("{") && rest.endsWith("}")) {
+          const map = parseFlowMapEntries(rest.slice(1, -1));
+          if (map.metric) {
+            const entry: MetricDraft = {
+              key: nextRowKey("metric"),
+              metric: map.metric,
+              direction: map.direction === "max" ? "max" : "min",
+              unit: map.unit ?? "",
+              label: map.label ?? "",
+            };
+            if (section === "secondary_metrics") next.secondaryMetrics.push(entry);
+            else next.tertiaryMetrics.push(entry);
+          }
+        }
+      } else if (section === "guards" && trimmed.startsWith("- ")) {
+        const rest = trimmed.slice(2).trim();
+        if (rest.startsWith("{") && rest.endsWith("}")) {
+          const map = parseFlowMapEntries(rest.slice(1, -1));
+          if (map.metric && map.value !== undefined) {
+            const op = GUARD_OPS.includes(map.op as Api.GuardOp) ? (map.op as Api.GuardOp) : "<=";
+            next.guards.push({
+              key: nextRowKey("guard"),
+              metric: map.metric,
+              op,
+              value: map.value,
+              label: map.label ?? "",
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    section = "";
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) continue;
+    const key = trimmed.slice(0, colon).trim();
+    const valRaw = trimmed.slice(colon + 1).trim();
+
+    if (key === "name" && valRaw) next.name = unquoteYaml(valRaw);
+    else if (key === "mode") {
+      const m = unquoteYaml(valRaw);
+      if (m === "hill_climb" || m === "goal" || m === "research") next.mode = m;
+    } else if ((key === "device" || key === "target") && valRaw) {
+      const dev = unquoteYaml(valRaw);
+      next.device = dev === "mps" || dev === "mlx" ? "metal" : dev;
+    } else if (key === "repo") next.repoUrl = unquoteYaml(valRaw);
+    else if (key === "objective") next.objective = unquoteYaml(valRaw);
+    else if (key === "build") next.build = unquoteYaml(valRaw);
+    else if (key === "run") next.run = unquoteYaml(valRaw);
+    else if (key === "check") next.check = unquoteYaml(valRaw);
+    else if (key === "topic") next.topic = unquoteYaml(valRaw);
+    else if (key === "live" && !opts?.preserveLive) {
+      const lv = unquoteYaml(valRaw).toLowerCase();
+      if (lv === "true") next.live = true;
+      else if (lv === "false") next.live = false;
+    } else if (key === "cases") {
+      section = "cases";
+    } else if (key === "goals") {
+      section = "goals";
+    } else if (key === "secondary_metrics" || key === "secondaryMetrics") {
+      section = "secondary_metrics";
+    } else if (key === "tertiary_metrics" || key === "tertiaryMetrics") {
+      section = "tertiary_metrics";
+    } else if (key === "guards") {
+      section = "guards";
+    } else if (key === "questions") {
+      if (valRaw.startsWith("[")) questions.push(...parseFlowListItems(valRaw));
+      else section = "questions";
+    } else if (key === "seeds") {
+      if (valRaw.startsWith("[")) seeds.push(...parseFlowListItems(valRaw));
+      else section = "seeds";
+    } else if (key === "editable_paths" || key === "editablePaths") {
+      if (valRaw.startsWith("[")) editable.push(...parseFlowListItems(valRaw));
+      else section = "editable_paths";
+    } else if (key === "score") {
+      if (valRaw.startsWith("{") && valRaw.endsWith("}")) {
+        const map = parseFlowMapEntries(valRaw.slice(1, -1));
+        if (map.metric) next.metric = map.metric;
+        if (map.direction === "min" || map.direction === "max") next.direction = map.direction;
+      } else {
+        section = "score";
+      }
+    } else if (key === "git") {
+      if (valRaw.startsWith("{") && valRaw.endsWith("}")) {
+        const map = parseFlowMapEntries(valRaw.slice(1, -1));
+        const mode = map.onChampion ?? map.on_champion;
+        if (mode === "push" || mode === "pr" || mode === "tag" || mode === "none") {
+          next.gitMode = mode;
+        }
+        next.gitBranch = map.branch ?? "";
+      } else {
+        section = "git";
+      }
+    }
+  }
+
+  if (casesLines.length > 0) next.casesBlock = casesLines.join("\n");
+  if (questions.length > 0) next.questions = questions.join("\n");
+  if (seeds.length > 0) next.seeds = seeds.join("\n");
+  if (!isAllEditablePaths(editable)) next.editablePaths = editable.join(", ");
+  return next;
+}
+
+export function isDefaultModel(
+  m: Api.RunModelConfig,
+  ps: readonly Api.ProviderRecord[],
+  cat?: readonly Api.ProviderCatalogItem[],
+) {
+  const [def, d] = [defaultProviderFor(ps), m.default];
+  if (!def || !d?.modelId) return true;
+  const split = Boolean(m.fallback?.modelId || countRoleOverrides(m) > 0);
+  return (
+    (!d.providerId || d.providerId === def.id) &&
+    d.modelId === defaultModelFor(def, cat) &&
+    formatEffort(d.effort) === formatEffort(def.defaultEffort) &&
+    !split
+  );
+}
+
+export function hasAnyModelConfig(m: Api.RunModelConfig): boolean {
+  return Boolean(
+    m.default?.modelId || m.default?.providerId || m.fallback?.modelId || countRoleOverrides(m) > 0,
+  );
+}
+
+function formatMetricSpecFlow(m: MetricDraft): string | null {
+  const key = m.metric.trim();
+  if (!key) return null;
+  const parts = [`metric: ${yamlScalar(key, true)}`, `direction: ${m.direction}`];
+  if (m.unit.trim()) parts.push(`unit: ${yamlScalar(m.unit.trim(), true)}`);
+  if (m.label.trim()) parts.push(`label: ${yamlScalar(m.label.trim(), true)}`);
+  return `{ ${parts.join(", ")} }`;
+}
+
+function formatGuardFlow(g: GuardDraft): string | null {
+  const key = g.metric.trim();
+  const num = g.value.trim() !== "" ? Number(g.value.trim()) : Number.NaN;
+  if (!key || !Number.isFinite(num)) return null;
+  const parts = [
+    `metric: ${yamlScalar(key, true)}`,
+    `op: ${JSON.stringify(g.op)}`,
+    `value: ${num}`,
+  ];
+  if (g.label.trim()) parts.push(`label: ${yamlScalar(g.label.trim(), true)}`);
+  return `{ ${parts.join(", ")} }`;
+}
+
+export function willDraftBootstrap(d: StructuredDraft): boolean {
+  if (!d.objective.trim()) return false;
+  if (d.mode === "hill_climb") return !d.run.trim();
+  if (d.mode === "goal") return !d.run.trim() && !d.goalTarget.trim();
+  return false;
+}
+
+export function buildStructuredYaml(
+  d: StructuredDraft,
+  allocation: Api.ResourceAllocation = {},
+  models: Api.RunModelConfig = {},
+  ps: readonly Api.ProviderRecord[] = [],
+  cat?: readonly Api.ProviderCatalogItem[],
+  knowledge: KnowledgeDraft = EMPTY_KNOWLEDGE,
+): string {
+  const lines: string[] = [];
+  lines.push(`name: ${yamlScalar(d.name.trim() || "my-campaign")}`);
+  lines.push(`mode: ${d.mode}`);
+  lines.push(`device: ${yamlScalar(d.device.trim() || "cpu")}`);
+  if (d.repoUrl.trim()) lines.push(`repo: ${yamlScalar(d.repoUrl.trim())}`);
+
+  if (d.mode !== "research") {
+    const willBootstrap = willDraftBootstrap(d);
+    if (d.objective.trim()) {
+      lines.push(`objective: ${yamlScalar(d.objective.trim())}`);
+    }
+    if (d.build.trim()) lines.push(`build: ${yamlScalar(d.build.trim())}`);
+    if (d.run.trim()) lines.push(`run: ${yamlScalar(d.run.trim())}`);
+    if (d.check.trim()) lines.push(`check: ${yamlScalar(d.check.trim())}`);
+    if (d.casesBlock.trim()) {
+      lines.push("cases:");
+      for (const l of d.casesBlock.split(/\r?\n/)) lines.push(l);
+    }
+    const metric = d.metric.trim() || "time_ms";
+    if (!willBootstrap) {
+      lines.push(`score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction} }`);
+    }
+    const secFlows = d.secondaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
+    if (secFlows.length > 0) {
+      lines.push("secondary_metrics:");
+      for (const f of secFlows) lines.push(`  - ${f}`);
+    }
+    const terFlows = d.tertiaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
+    if (terFlows.length > 0) {
+      lines.push("tertiary_metrics:");
+      for (const f of terFlows) lines.push(`  - ${f}`);
+    }
+    const guardFlows = d.guards.map(formatGuardFlow).filter(Boolean) as string[];
+    if (guardFlows.length > 0) {
+      lines.push("guards:");
+      for (const f of guardFlows) lines.push(`  - ${f}`);
+    }
+    if (d.mode === "goal" && !willBootstrap) {
+      const op = d.direction === "min" ? "<=" : ">=";
+      const goalRun = d.run.trim() || "npm test";
+      const parsedVal = d.goalTarget.trim() !== "" ? Number(d.goalTarget.trim()) : Number.NaN;
+      const valPart = Number.isFinite(parsedVal) ? `, value: ${parsedVal}` : "";
+      lines.push("goals:");
+      lines.push(
+        `  - { id: target, run: ${yamlScalar(goalRun, true)}, metric: ${yamlScalar(metric, true)}, op: ${JSON.stringify(op)}${valPart} }`,
+      );
+    }
+    const branch = d.gitBranch.trim();
+    if (d.gitMode === "none") {
+      lines.push("git: { onChampion: none }");
+    } else if (branch) {
+      lines.push(`git: { onChampion: ${d.gitMode}, branch: ${yamlScalar(branch, true)} }`);
+    } else {
+      lines.push(`git: { onChampion: ${d.gitMode} }`);
+    }
+  } else {
+    if (d.topic.trim()) lines.push(`topic: ${yamlScalar(d.topic.trim())}`);
+    const qs = d.questions
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (qs.length > 0) {
+      lines.push("questions:");
+      for (const q of qs) lines.push(`  - ${yamlScalar(q)}`);
+    }
+    const ss = d.seeds
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (ss.length > 0) {
+      lines.push("seeds:");
+      for (const s of ss) lines.push(`  - ${yamlScalar(s)}`);
+    }
+  }
+
+  const paths = parseEditablePathsInput(d.editablePaths);
+  if (!isAllEditablePaths(paths)) {
+    lines.push(`editable_paths: [${paths.map((p) => yamlScalar(p, true)).join(", ")}]`);
+  }
+
+  if (!isDefaultModel(models, ps, cat)) {
+    const flow = (s: Api.ModelSpec) => {
+      const k = s.providerKind || ps.find((p) => p.id === s.providerId)?.kind;
+      const ef = formatEffort(s.effort);
+      return `{ ${[
+        k && `provider_kind: ${yamlScalar(k, true)}`,
+        s.modelId && `model: ${yamlScalar(s.modelId, true)}`,
+        ef && `effort: ${yamlScalar(ef, true)}`,
+      ]
+        .filter(Boolean)
+        .join(", ")} }`;
+    };
+    const rEnts = Object.entries(models.roles ?? {}).filter(([, v]) => v?.modelId);
+    const adv = models.advisors;
+    const hasAdv = Boolean(
+      adv &&
+        ((adv.teachers && (adv.teachers.length > 1 || adv.teachers[0]?.modelId)) ||
+          adv.combiner?.modelId ||
+          adv.combinerEnabled === false ||
+          adv.auditor?.modelId ||
+          adv.strategist?.modelId ||
+          adv.reviewer?.modelId),
+    );
+    if (!rEnts.length && !hasAdv && !models.fallback?.modelId && models.default?.modelId) {
+      lines.push(`model: ${flow(models.default)}`);
+    } else {
+      lines.push("models:");
+      if (models.default?.modelId) lines.push(`  default: ${flow(models.default)}`);
+      if (models.fallback?.modelId) lines.push(`  fallback: ${flow(models.fallback)}`);
+      if (rEnts.length) {
+        lines.push("  roles:", ...rEnts.map(([k, v]) => `    ${k}: ${flow(v)}`));
+      }
+      if (hasAdv && adv) {
+        lines.push("  advisors:");
+        if (adv.teachers && (adv.teachers.length > 1 || adv.teachers[0]?.modelId)) {
+          lines.push("    teachers:");
+          for (const t of adv.teachers) {
+            lines.push(`      - ${t.modelId ? flow(t) : "{}"}`);
+          }
+        }
+        if (adv.teachers && adv.teachers.length >= 2) {
+          if (adv.combinerEnabled === false) {
+            lines.push("    combinerEnabled: false");
+          } else if (adv.combiner?.modelId) {
+            lines.push(`    combiner: ${flow(adv.combiner)}`);
+          }
+        }
+        if (adv.auditor?.modelId) lines.push(`    auditor: ${flow(adv.auditor)}`);
+        if (adv.strategist?.modelId) lines.push(`    strategist: ${flow(adv.strategist)}`);
+        if (adv.reviewer?.modelId) lines.push(`    reviewer: ${flow(adv.reviewer)}`);
+      }
+    }
+  }
+
+  if (d.mode !== "research") {
+    if (allocation.machines && allocation.machines.length > 0) {
+      lines.push("resources:");
+      lines.push("  machines:");
+      for (const m of allocation.machines) {
+        const parts = [`machineId: ${yamlScalar(m.machineId, true)}`];
+        if (m.cpuCores !== undefined && m.cpuCores > 0) parts.push(`cpuCores: ${m.cpuCores}`);
+        if (m.memoryMb !== undefined && m.memoryMb > 0)
+          parts.push(`memoryMb: ${Math.round(m.memoryMb)}`);
+        if (m.gpuCount !== undefined && m.gpuCount >= 0)
+          parts.push(`gpuCount: ${Math.round(m.gpuCount)}`);
+        if (m.gpuMemoryMb !== undefined && m.gpuMemoryMb > 0)
+          parts.push(`gpuMemoryMb: ${Math.round(m.gpuMemoryMb)}`);
+        lines.push(`    - { ${parts.join(", ")} }`);
+      }
+    } else {
+      const resEntries: string[] = [];
+      if (allocation.cpuCores !== undefined && allocation.cpuCores > 0) {
+        resEntries.push(`cpuCores: ${allocation.cpuCores}`);
+      }
+      if (allocation.memoryMb !== undefined && allocation.memoryMb > 0) {
+        resEntries.push(`memoryMb: ${Math.round(allocation.memoryMb)}`);
+      }
+      if (allocation.gpuCount !== undefined && allocation.gpuCount > 0) {
+        resEntries.push(`gpuCount: ${Math.round(allocation.gpuCount)}`);
+      }
+      if (allocation.gpuMemoryMb !== undefined && allocation.gpuMemoryMb > 0) {
+        resEntries.push(`gpuMemoryMb: ${Math.round(allocation.gpuMemoryMb)}`);
+      }
+      if (allocation.machineId) {
+        resEntries.push(`machineId: ${yamlScalar(allocation.machineId, true)}`);
+      }
+      if (resEntries.length > 0) {
+        lines.push(`resources: { ${resEntries.join(", ")} }`);
+      }
+    }
+  }
+
+  const hasKb =
+    knowledge.readableCollectionIds.length > 0 ||
+    knowledge.briefingItemIds.length > 0 ||
+    Boolean(knowledge.briefingText.trim());
+  if (hasKb) {
+    lines.push("knowledge:");
+    if (knowledge.readableCollectionIds.length > 0) {
+      lines.push(
+        `  readable_collections: [${knowledge.readableCollectionIds.map((c) => yamlScalar(c, true)).join(", ")}]`,
+      );
+    }
+    if (knowledge.briefingItemIds.length > 0) {
+      lines.push(`  briefing_items: [${knowledge.briefingItemIds.join(", ")}]`);
+    }
+    if (knowledge.briefingText.trim()) {
+      lines.push(`  briefing_text: ${yamlScalar(knowledge.briefingText.trim())}`);
+    }
+  }
+
+  lines.push(`live: ${d.live ? "true" : "false"}`);
+  return lines.join("\n");
+}

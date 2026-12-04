@@ -238,8 +238,22 @@ export type ConfigureLocalHostResult = Readonly<{
   requestId: S;
   devices: readonly S[] | null;
 }>;
-export type LiveMessage = { id: number; subject: S; data: unknown; at: S };
+export type LiveMessage = { id: number; seq?: number; subject: S; data: unknown; at: S };
 export type LiveStatus = "connecting" | "open" | "error";
+export type RunLiveSnapshotEntry = Readonly<{
+  seq: number;
+  subject: S;
+  data: unknown;
+  at: number;
+}>;
+export type RunLiveSnapshot = Readonly<{
+  runId: S;
+  lastSeq: number;
+  entries: readonly RunLiveSnapshotEntry[];
+  truncated: B;
+  bytes: number;
+}>;
+export type TerminalInputResult = OutputOf<"terminal.input">;
 export type CampaignListItem = Readonly<{
   campaignId: S;
   name: S;
@@ -276,7 +290,7 @@ export type AddDirectiveInput = Readonly<{
 
 export const createAppClient = (): ThermiteClient =>
   createThermiteClient({
-    baseUrl: window.location.origin,
+    baseUrl: typeof window !== "undefined" ? window.location.origin : "",
     fetch: (u, init) => fetch(u, { ...init, credentials: "same-origin" }),
   });
 export const errMsg = (e: unknown): S => (e instanceof Error ? e.message : String(e));
@@ -344,18 +358,16 @@ export async function getDevDemoLogin(): Promise<DemoLoginInfo | null> {
   }
 }
 
-export const getProviderCatalog = () =>
-  reqJson<{ providers: ProviderCatalogItem[] }>("/v1/providers/catalog");
-export const listProviders = () => reqJson<{ providers: ProviderRecord[] }>("/v1/providers");
+export const getProviderCatalog = (): Promise<{ providers: ProviderCatalogItem[] }> =>
+  createAppClient().call("providers.catalog", {}) as Promise<{ providers: ProviderCatalogItem[] }>;
+export const listProviders = () => createAppClient().call("providers.list", {});
 export const listProviderModels = (id: S, refresh?: B) =>
-  reqJson<ProviderModelsResult>(
-    `/v1/providers/${encodeURIComponent(id)}/models${refresh ? "?refresh=1" : ""}`,
-  );
-export const updateProvider = (id: S, patch: UpdateProviderPatch) =>
-  reqJson<{ provider: ProviderRecord }>(`/v1/providers/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
+  createAppClient().call("providers.models", {
+    providerId: id,
+    ...(refresh !== undefined ? { refresh } : {}),
   });
+export const updateProvider = (id: S, patch: UpdateProviderPatch) =>
+  createAppClient().call("providers.update", { providerId: id, ...patch });
 export const updateProviderEndpoint = (providerId: S, baseUrl: S) =>
   reqJson<{ provider: ProviderRecord }>(
     `/v1/providers/${encodeURIComponent(providerId)}/endpoint`,
@@ -404,67 +416,74 @@ export const deleteGitCredential = (id: S) =>
   });
 export const testGitCredential = (input: TestGitCredentialInput) =>
   post<TestGitCredentialResult>("/v1/git/credentials/test", input);
-export const getMatmulSample = () => reqJson<{ name: S; yaml: S }>("/v1/samples/matmul-cpu");
-export const getLocalHost = () => reqJson<LocalHostStatus>("/v1/machines/local-host");
-export const configureLocalHost = (body: ConfigureLocalHostBody = {}) =>
-  post<ConfigureLocalHostResult>("/v1/machines/local-host/configure", body);
+export const getMatmulSample = () => createAppClient().call("samples.matmul_cpu", {});
+export const getLocalHost = (): Promise<LocalHostStatus> =>
+  createAppClient().call("machines.local_host_get", {});
+export const configureLocalHost = (
+  body: ConfigureLocalHostBody = {},
+): Promise<ConfigureLocalHostResult> =>
+  createAppClient().call("machines.local_host_configure", {
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.devices !== undefined ? { devices: body.devices ? [...body.devices] : null } : {}),
+    ...(body.wall !== undefined ? { wall: body.wall } : {}),
+  });
 export const reverifyMachine = (machineId: S) =>
-  post<{ queued: true; machineId: S }>(`/v1/machines/${encodeURIComponent(machineId)}/reverify`);
-export const listCampaigns = () => reqJson<{ campaigns: CampaignListItem[] }>("/v1/campaigns");
-export const listEvents = (params?: { runId?: S; type?: S; sinceSeq?: number; limit?: number }) => {
-  const sp = new URLSearchParams();
-  if (params?.runId) sp.set("runId", params.runId);
-  if (params?.type) sp.set("type", params.type);
-  if (params?.sinceSeq !== undefined) sp.set("sinceSeq", String(params.sinceSeq));
-  if (params?.limit !== undefined) sp.set("limit", String(params.limit));
-  const qs = sp.toString();
-  return reqJson<{ events: EventListItem[] }>(`/v1/events${qs ? `?${qs}` : ""}`);
-};
-export const getAttemptDiff = (runId: S, attemptId: S) =>
-  reqJson<AttemptDiffResult>(
-    `/v1/runs/${encodeURIComponent(runId)}/attempts/${encodeURIComponent(attemptId)}/diff`,
-  );
+  createAppClient().call("machines.reverify", { machineId });
+export const listCampaigns = (): Promise<{ campaigns: CampaignListItem[] }> =>
+  createAppClient().call("campaigns.list", {});
+export const listEvents = (params?: {
+  runId?: S;
+  type?: S;
+  sinceSeq?: number;
+  limit?: number;
+}): Promise<{ events: EventListItem[] }> =>
+  createAppClient().call("events.list", {
+    ...(params?.runId ? { runId: params.runId } : {}),
+    ...(params?.type ? { type: params.type } : {}),
+    ...(params?.sinceSeq !== undefined ? { sinceSeq: params.sinceSeq } : {}),
+    ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+  });
+export const getAttemptDiff = (runId: S, attemptId: S): Promise<AttemptDiffResult> =>
+  createAppClient().call("attempts.diff", { runId, attemptId });
 export const addRunDirective = (runId: S, body: AddDirectiveInput) =>
-  post<{ runId: S; directives: RunDirectiveItem[] }>(
-    `/v1/runs/${encodeURIComponent(runId)}/directives`,
-    { action: "add", ...body },
-  );
+  createAppClient().call("runs.directives_mutate", { runId, action: "add", ...body });
 export const removeRunDirective = (runId: S, directiveId: S) =>
-  post<{ runId: S; directives: RunDirectiveItem[] }>(
-    `/v1/runs/${encodeURIComponent(runId)}/directives`,
-    { action: "remove", directiveId },
-  );
+  createAppClient().call("runs.directives_mutate", { runId, action: "remove", directiveId });
+export const sendTerminalInput = (runId: S, data: S, laneId?: S): Promise<TerminalInputResult> =>
+  createAppClient().call("terminal.input", {
+    runId,
+    ...(laneId ? { laneId } : {}),
+    data,
+  });
 export const confirmBootstrap = (runId: S, body?: Omit<ConfirmBootstrapInput, "runId">) =>
-  post<ConfirmBootstrapResult>(
-    `/v1/runs/${encodeURIComponent(runId)}/bootstrap/confirm`,
-    body ?? {},
-  );
+  createAppClient().call("runs.confirm_bootstrap", { runId, ...body });
 export const retryBootstrap = (runId: S, body?: Omit<RetryBootstrapInput, "runId">) =>
-  post<RetryBootstrapResult>(`/v1/runs/${encodeURIComponent(runId)}/bootstrap/retry`, body ?? {});
-export const getBootstrapLog = (runId: S) =>
-  reqJson<BootstrapLogResult>(`/v1/runs/${encodeURIComponent(runId)}/bootstrap/log`);
+  createAppClient().call("runs.retry_bootstrap", { runId, ...body });
+export const getBootstrapLog = async (runId: S): Promise<BootstrapLogResult> => {
+  const res = await createAppClient().call("runs.bootstrap_log", { runId });
+  return {
+    runId: res.runId,
+    entries: res.entries.map((entry, idx) => ({
+      id: typeof entry.id === "number" && Number.isFinite(entry.id) ? entry.id : idx + 1,
+      subject: typeof entry.subject === "string" ? entry.subject : "live",
+      data: entry.data,
+      at: normalizeIsoTimestamp(entry.at),
+    })),
+  };
+};
 export const getKbItem = (itemId: S | number) =>
-  reqJson<OutputOf<"kb.item_get">>(`/v1/kb/items/${encodeURIComponent(String(itemId))}`);
-export const listKbGrants = (params?: InputOf<"kb.grants_list">) => {
-  const sp = new URLSearchParams();
-  if (params?.granteeCollection) sp.set("granteeCollection", params.granteeCollection);
-  if (params?.targetCollection) sp.set("targetCollection", params.targetCollection);
-  const qs = sp.toString();
-  return reqJson<OutputOf<"kb.grants_list">>(`/v1/kb/grants${qs ? `?${qs}` : ""}`);
-};
+  createAppClient().call("kb.item_get", { itemId: String(itemId) });
+export const listKbGrants = (params?: InputOf<"kb.grants_list">) =>
+  createAppClient().call("kb.grants_list", {
+    ...(params?.granteeCollection ? { granteeCollection: params.granteeCollection } : {}),
+    ...(params?.targetCollection ? { targetCollection: params.targetCollection } : {}),
+  });
 export const grantKbCollection = (granteeCollection: S, targetCollection: S) =>
-  post<OutputOf<"kb.grant_create">>("/v1/kb/grants", { granteeCollection, targetCollection });
-export const revokeKbGrant = (granteeCollection: S, targetCollection: S) => {
-  const sp = new URLSearchParams({ granteeCollection, targetCollection });
-  return reqJson<OutputOf<"kb.grant_revoke">>(`/v1/kb/grants?${sp.toString()}`, {
-    method: "DELETE",
-  });
-};
+  createAppClient().call("kb.grant_create", { granteeCollection, targetCollection });
+export const revokeKbGrant = (granteeCollection: S, targetCollection: S) =>
+  createAppClient().call("kb.grant_revoke", { granteeCollection, targetCollection });
 export const setPluginEnabled = (name: S, enabled: B) =>
-  reqJson<OutputOf<"plugins.set_enabled">>(`/v1/plugins/${encodeURIComponent(name)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ enabled }),
-  });
+  createAppClient().call("plugins.set_enabled", { name, enabled });
 
 function normalizeIsoTimestamp(raw: unknown): S {
   if (typeof raw === "number" && Number.isFinite(raw)) {
@@ -487,16 +506,65 @@ export function subscribeRunLive(
   runId: S,
   onEvent: (m: LiveMessage) => void,
   onStatus: (s: LiveStatus) => void,
+  onSnapshot?: (snapshot: RunLiveSnapshot) => void,
 ): () => void {
   onStatus("connecting");
   const es = new EventSource(`/v1/runs/${encodeURIComponent(runId)}/live`);
   es.addEventListener("connected", () => onStatus("open"));
+  es.addEventListener("snapshot", (ev) => {
+    if (!onSnapshot) return;
+    const raw = (ev as MessageEvent<S>).data;
+    try {
+      const parsed = JSON.parse(raw) as Partial<RunLiveSnapshot> | null;
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.entries)) return;
+      const entries: RunLiveSnapshotEntry[] = [];
+      for (const item of parsed.entries) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Partial<RunLiveSnapshotEntry>;
+        if (typeof rec.subject !== "string") continue;
+        entries.push({
+          seq: typeof rec.seq === "number" && Number.isFinite(rec.seq) ? rec.seq : 0,
+          subject: rec.subject,
+          data: rec.data,
+          at: typeof rec.at === "number" && Number.isFinite(rec.at) ? rec.at : Date.now(),
+        });
+      }
+      onSnapshot({
+        runId: typeof parsed.runId === "string" ? parsed.runId : runId,
+        lastSeq:
+          typeof parsed.lastSeq === "number" && Number.isFinite(parsed.lastSeq)
+            ? parsed.lastSeq
+            : 0,
+        entries,
+        truncated: Boolean(parsed.truncated),
+        bytes: typeof parsed.bytes === "number" && Number.isFinite(parsed.bytes) ? parsed.bytes : 0,
+      });
+    } catch {
+      // Ignore malformed SSE snapshot payload; subsequent live frames continue normally.
+    }
+  });
   es.addEventListener("live", (ev) => {
     const raw = (ev as MessageEvent<S>).data;
     try {
-      const p = JSON.parse(raw) as { subject?: unknown; data?: unknown; at?: unknown };
+      const p = JSON.parse(raw) as {
+        seq?: unknown;
+        subject?: unknown;
+        data?: unknown;
+        at?: unknown;
+      };
+      const dataObj =
+        p.data && typeof p.data === "object" && !Array.isArray(p.data)
+          ? (p.data as Record<S, unknown>)
+          : null;
+      const seq =
+        typeof p.seq === "number" && Number.isFinite(p.seq)
+          ? p.seq
+          : typeof dataObj?.liveSeq === "number" && Number.isFinite(dataObj.liveSeq)
+            ? dataObj.liveSeq
+            : undefined;
       onEvent({
         id: ++liveSeq,
+        ...(seq !== undefined ? { seq } : {}),
         subject: typeof p.subject === "string" ? p.subject : "live",
         data: p.data,
         at: normalizeIsoTimestamp(p.at),

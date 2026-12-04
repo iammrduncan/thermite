@@ -9,6 +9,27 @@ import {
 import { ChevronDownIcon, ChevronRightIcon, PlusIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
+import {
+  countRoleOverrides,
+  defaultModelFor,
+  defaultProviderFor,
+  defaultRunModelConfig,
+  EFFORT_OPTIONS,
+  formatEffort,
+  formatModelShort,
+  providerMarkEntry,
+} from "./model-helpers.ts";
+
+export {
+  countRoleOverrides,
+  defaultModelFor,
+  defaultProviderFor,
+  defaultRunModelConfig,
+  EFFORT_OPTIONS,
+  formatEffort,
+  formatModelShort,
+  providerMarkEntry,
+};
 
 type Pv = Api.ProviderRecord;
 type Cat = readonly Api.ProviderCatalogItem[] | null | undefined;
@@ -47,60 +68,26 @@ const CARD = "flex max-w-[720px] flex-col gap-4 rounded-md border bg-sidebar p-4
 const SEL_SM = "max-w-none flex-1 [&_select]:h-8 [&_select]:text-xs";
 const OFF_MSG = "Could not reach /models — showing defaults. Type any model ID.";
 
-export const EFFORT_OPTIONS: readonly { value: Api.ReasoningEffort; label: string }[] = [
-  { value: "default", label: "Auto" },
-  { value: "low", label: "Low" },
-  { value: "medium", label: "Medium" },
-  { value: "high", label: "High" },
-  { value: "xhigh", label: "XHigh" },
-];
-
-export const formatEffort = (e?: string) => (!e || e === "default" || e === "off" ? "" : e);
-export const formatModelShort = (id?: string, e?: string) =>
-  !id ? "" : formatEffort(e) ? `${id} (${formatEffort(e)})` : id;
-
-export function countRoleOverrides(c?: Cfg | null): number {
-  if (!c) return 0;
-  let n = 0;
-  if (c.roles?.worker?.modelId) n += 1;
-  if (c.roles?.planner?.modelId) n += 1;
-  if (c.roles?.research?.modelId) n += 1;
-
-  const adv = c.advisors;
-  const teachers = adv?.teachers ?? [];
-  const hasTeacher0 = Boolean(teachers[0]?.modelId);
-  if (hasTeacher0 || c.roles?.advisor?.modelId) n += 1;
-  if (teachers.length > 1) n += teachers.length - 1;
-  if (teachers.length >= 2 && (adv?.combiner?.modelId || adv?.combinerEnabled === false)) n += 1;
-  if (adv?.auditor?.modelId) n += 1;
-  if (adv?.strategist?.modelId) n += 1;
-  if (adv?.reviewer?.modelId) n += 1;
-  return n;
-}
-
-export const providerMarkEntry = (p: Pick<Pv, "kind" | "name">, cat?: Cat) => {
-  const md = cat?.find((x) => x.id === p.kind)?.modelsDev;
-  return { id: p.kind, name: p.name, ...(md ? { modelsDev: md } : {}) };
-};
-
-export const defaultProviderFor = (ps: readonly Pv[]) =>
-  ps.find((p) => p.enabled && p.isDefault) ?? ps.find((p) => p.enabled);
-
-export const defaultModelFor = (p?: Pv, cat?: Cat) => {
-  const c = cat?.find((x) => x.id === p?.kind);
-  return p?.defaultModel || p?.modelIds?.[0] || c?.defaultModels?.[0] || c?.recommended || "";
-};
+const ROLE_HELP = {
+  worker: "Implements candidate code changes and runs experiments on each attempt.",
+  planner: "Plans and assigns upcoming experiment directions across worker lanes.",
+  teacher:
+    "Provides independent high-leverage guidance and scoped directives (avoid, focus, constraint) for upcoming experiments. With multiple teachers, all run in parallel.",
+  combiner:
+    "Synthesizes multiple independent teacher reviews into one unified set of directives without dropping distinct ideas.",
+  auditor:
+    "Inspects candidate attempts for defects, benchmark gaming, overfitting, or contract violations.",
+  strategist:
+    "Analyzes recent trial outcomes (promotions and regressions) and emits actionable directives (avoid, focus, constraint) to steer upcoming attempts.",
+  reviewer:
+    "Reviews whether a goal attempt genuinely satisfies the campaign's acceptance criteria.",
+} as const;
 
 const toSpec = (p?: Pv, modelId?: string, effort?: Api.ReasoningEffort): Spec => ({
   ...(p && { providerId: p.id, providerKind: p.kind }),
   ...(modelId && { modelId }),
   ...(effort && effort !== "default" && { effort }),
 });
-
-export const defaultRunModelConfig = (ps: readonly Pv[], cat?: Cat): Cfg => {
-  const p = defaultProviderFor(ps);
-  return p ? { default: toSpec(p, defaultModelFor(p, cat), p.defaultEffort) } : {};
-};
 
 const readRecents = (): Record<string, string[]> => {
   try {
@@ -715,7 +702,10 @@ export function ModelPicker(p: {
             ] as const
           ).map(([key, label]) => (
             <div key={key} className="flex flex-col gap-1">
-              <span className={LBL}>{label}</span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className={LBL}>{label}</span>
+                <M.Info>{ROLE_HELP[key]}</M.Info>
+              </span>
               <CrossProviderModelBox
                 providers={enabled}
                 catalog={p.catalog}
@@ -755,7 +745,10 @@ export function ModelPicker(p: {
               return (
                 <div key={slotKey} className="flex flex-col gap-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className={LBL}>Teacher {idx + 1}</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={LBL}>Teacher {idx + 1}</span>
+                      <M.Info>{ROLE_HELP.teacher}</M.Info>
+                    </span>
                     {!isPrimary && (
                       <button
                         type="button"
@@ -786,7 +779,10 @@ export function ModelPicker(p: {
             {hasMultiTeachers && (
               <div className="flex flex-col gap-1 rounded-md border bg-sidebar/60 p-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className={LBL}>Combiner</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className={LBL}>Combiner</span>
+                    <M.Info>{ROLE_HELP.combiner}</M.Info>
+                  </span>
                   <div className="inline-flex items-center gap-1.5 text-[11px] text-quiet">
                     <P.Switch
                       id={`${id}-combiner`}
@@ -828,7 +824,10 @@ export function ModelPicker(p: {
               ] as const
             ).map(([key, label]) => (
               <div key={key} className="flex flex-col gap-1">
-                <span className={LBL}>{label}</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className={LBL}>{label}</span>
+                  <M.Info>{ROLE_HELP[key]}</M.Info>
+                </span>
                 <CrossProviderModelBox
                   providers={enabled}
                   catalog={p.catalog}

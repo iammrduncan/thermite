@@ -154,13 +154,16 @@ export const GROUP_META: readonly {
     label: "Attempts & Promotions",
     groups: ["attempts", "promotions"],
   },
+  { id: "events", label: "Events", groups: ["events"] },
   { id: "needs", label: "Needs", groups: ["needs"] },
   { id: "machines", label: "Machines", groups: ["machines"] },
   { id: "kb", label: "Knowledge", groups: ["kb"] },
+  { id: "providers", label: "Providers", groups: ["providers"] },
   { id: "settings", label: "Settings", groups: ["settings"] },
   { id: "tokens", label: "Tokens", groups: ["tokens"] },
   { id: "plugins", label: "Plugins", groups: ["plugins"] },
   { id: "terminal", label: "Terminal", groups: ["terminal"] },
+  { id: "samples", label: "Samples", groups: ["samples"] },
 ];
 
 export function isCoverageKey(mode: string): mode is CoverageKey {

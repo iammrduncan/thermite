@@ -27,7 +27,15 @@ type Loaded = { checkpoint?: Cp; journal?: { cursor: string; data: Bytes }[] };
 type Persist1 = { load(): P<Loaded>; append(rec: JRec): P<{ cursor: string }> };
 type Persist = Persist1 & { saveCheckpoint(cp: Cp): P<void> };
 type Bridge = { mcpUrl: string; cliEnv: StrRec };
-type Spec1 = { sessionId: string; role: Role; model: Model; provider: Prov; instructions: string };
+type Spec1 = {
+  sessionId: string;
+  role: Role;
+  laneId?: string;
+  attemptId?: string;
+  model: Model;
+  provider: Prov;
+  instructions: string;
+};
 type Spec2 = { credentials: () => P<Creds>; onCredentials?: (next: ObjRec) => P<void> };
 type Spec3 = { workspaceDir?: string; tools: readonly HarnessTool[]; toolBridge?: Bridge };
 export type HarnessSessionSpec = R<Spec1 & Spec2 & Spec3 & { persistence?: Persist }>;
@@ -50,6 +58,13 @@ export type HarnessEvent =
   | { type: "compacted"; summary?: string; tokensBefore?: number; tokensAfter?: number }
   | { type: "provider_wait"; untilIso: string; reason: string }
   | { type: "turn_end"; stopReason: StopReason; error?: string };
+export type HarnessLiveAttribution = R<{
+  sessionId: string;
+  role: Role;
+  laneId?: string;
+  attemptId?: string;
+}>;
+export type AttributedHarnessEvent = HarnessEvent & HarnessLiveAttribution;
 type TurnOpts = { turnId?: string; resume?: boolean; limits?: TurnLimits; signal?: AbortSignal };
 type Pty1 = { write(d: string | Bytes): void; resize(cols: number, rows: number): void };
 type Pty = Pty1 & { onData(cb: (d: Bytes) => void): () => void };

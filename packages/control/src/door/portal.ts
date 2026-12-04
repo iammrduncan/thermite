@@ -7,6 +7,7 @@ import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import * as P from "@thermite/core/policy";
 import { z } from "zod";
 import { getLoadedPluginCssEntry, PLUGIN_SLUG_STRICT_RE } from "../plugins/loader.ts";
+import { ApiShapeSchema, AuthKindSchema } from "../providers/catalog.ts";
 
 type S = string;
 type Obj = Record<S, unknown>;
@@ -61,7 +62,7 @@ export type ApiCatalog = Readonly<{
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
 const TAGS =
-  "auth system campaigns runs attempts promotions needs machines kb settings providers tokens plugins terminal".split(
+  "auth system campaigns events runs attempts promotions needs machines kb settings providers tokens plugins terminal samples".split(
     " ",
   );
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -158,6 +159,27 @@ const sp = (
 };
 
 const PROV_EX = { kind: "ollama", baseUrl: "http://127.0.0.1:11434/v1" };
+export const CONNECT_PROVIDER_SCHEMA = z.object({
+  id: z.string().optional(),
+  kind: z.string().trim().min(1),
+  name: z.string().optional(),
+  authKind: AuthKindSchema.optional(),
+  apiShape: ApiShapeSchema.optional(),
+  baseUrl: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  enabled: z.boolean().optional(),
+  apiKey: z.string().optional(),
+  accessToken: z.string().optional(),
+  refreshToken: z.string().optional(),
+  accountId: z.string().optional(),
+  serviceAccount: z.string().optional(),
+  expiresAt: z.number().finite().optional(),
+  fields: z.record(z.string(), z.string()).optional(),
+  modelIds: z.array(z.string()).optional(),
+  contextWindow: z.number().int().positive().nullable().optional(),
+});
+const CONNECT_PROVIDER_IN = strip(z.toJSONSchema(CONNECT_PROVIDER_SCHEMA) as Schema);
 const SPECIAL: readonly SpecialEndpointEntry[] = [
   sp(
     "system.health|GET|/v1/health|system|none",
@@ -259,186 +281,25 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
-    "machines.local_host|GET|/v1/machines/local-host|machines|compute:read",
-    "Inspect detected local host hardware, enrolled runner status, and device constraints.",
-    "Reads host hardware probe metadata from Control's data directory outside MCP.",
-    {
-      outputSchema: {
-        type: "object",
-        properties: {
-          available: { type: "boolean" },
-          canConfigure: { type: "boolean" },
-          host: { type: "object" },
-          machine: { anyOf: [{ type: "object" }, { type: "null" }] },
-          allowedDevices: {
-            anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
-          },
-        },
-        required: ["available", "canConfigure", "allowedDevices"],
-      },
-    },
-  ),
-  sp(
-    "machines.local_host_configure|POST|/v1/machines/local-host/configure|machines|compute:manage",
-    "Queue local host runner enrollment or update allowed device constraints.",
-    "Writes a host-applied local runner enrollment request with a short-lived join token outside MCP.",
-    {
-      exampleInput: { devices: null, wall: "host" },
-      inputSchema: {
-        type: "object",
-        properties: {
-          name: { type: "string" },
-          devices: {
-            anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
-          },
-          wall: { type: "string", enum: ["host", "container"] },
-        },
-      },
-      outputSchema: {
-        type: "object",
-        properties: {
-          queued: { type: "boolean" },
-          requestId: { type: "string" },
-          devices: {
-            anyOf: [{ type: "array", items: { type: "string" } }, { type: "null" }],
-          },
-        },
-        required: ["queued", "requestId", "devices"],
-      },
-    },
-  ),
-  sp(
-    "machines.reverify|POST|/v1/machines/:machineId/reverify|machines|compute:manage",
-    "Queue an immediate wall self-test reverification probe on an enrolled runner.",
-    "Dispatches a fresh JetStream self_test probe outside MCP to re-verify runner isolation.",
-    {
-      outputSchema: {
-        type: "object",
-        properties: {
-          queued: { type: "boolean" },
-          machineId: { type: "string" },
-        },
-        required: ["queued", "machineId"],
-      },
-    },
-  ),
-  sp(
     "runs.live|GET|/v1/runs/:runId/live|runs|runs:read",
     "Stream live run events over Server-Sent Events (SSE).",
     "Long-lived SSE event stream forwarding NATS live subjects to browsers, not an RPC MCP tool.",
     { tryable: false },
   ),
   sp(
-    "runs.bootstrap_log|GET|/v1/runs/:runId/bootstrap/log|runs|runs:read",
-    "Fetch buffered Teacher bootstrap live log entries for late-joining clients.",
-    "Read-only SSE backfill snapshot for Teacher bootstrap streams outside MCP.",
-    {
-      outputSchema: {
-        type: "object",
-        properties: {
-          runId: { type: "string" },
-          entries: { type: "array", items: { type: "object" } },
-        },
-        required: ["runId", "entries"],
-      },
-    },
-  ),
-  sp(
-    "campaigns.list|GET|/v1/campaigns|runs|runs:read",
-    "List stored campaign manifests ordered by newest first.",
-    "Read-only campaign catalog query over thermite_campaigns powering the Campaigns and Explorer screens.",
-    {
-      outputSchema: {
-        type: "object",
-        properties: { campaigns: { type: "array", items: { type: "object" } } },
-        required: ["campaigns"],
-      },
-    },
-  ),
-  sp(
-    "events.list|GET|/v1/events|runs|runs:read",
-    "Query persisted Control domain events with optional runId, type, sinceSeq, and limit filters.",
-    "Read-only event ledger slice powering the Explorer histogram, event log, and live trace backfill.",
-    {
-      outputSchema: {
-        type: "object",
-        properties: { events: { type: "array", items: { type: "object" } } },
-        required: ["events"],
-      },
-    },
-  ),
-  sp(
-    "attempts.diff|GET|/v1/runs/:runId/attempts/:attemptId/diff|runs|runs:read",
-    "Inspect the unified git diff and changed files for a submitted run attempt.",
-    "Read-only bare-mirror git diff extraction powering the Run workbench diff viewer outside MCP.",
-    {
-      outputSchema: {
-        type: "object",
-        properties: {
-          attemptId: { type: "string" },
-          runId: { type: "string" },
-          commitRef: { type: "string" },
-          parentRef: NULLABLE_STR,
-          files: { type: "array", items: { type: "string" } },
-          diffText: { type: "string" },
-        },
-        required: ["attemptId", "runId", "commitRef", "parentRef", "files", "diffText"],
-      },
-    },
-  ),
-  sp(
-    "runs.directives|POST|/v1/runs/:runId/directives|runs|runs:write",
-    "Add or dismiss scoped steering directives on a run.",
-    "Interactive owner steering route dispatching strategist directives or dismissing active ones outside MCP.",
-    {
-      exampleInput: {
-        action: "add",
-        kind: "focus",
-        instruction: "Unroll inner loop for cache locality",
-      },
-      inputSchema: {
-        type: "object",
-        properties: {
-          action: { type: "string", enum: ["add", "remove"] },
-          kind: { type: "string", enum: ["avoid", "focus", "constraint"] },
-          instruction: { type: "string" },
-          laneId: { type: "string" },
-          pathPattern: { type: "string" },
-          condition: { type: "string" },
-          directiveId: { type: "string" },
-        },
-        required: ["action"],
-      },
-      outputSchema: {
-        type: "object",
-        properties: {
-          runId: { type: "string" },
-          directives: { type: "array", items: { type: "object" } },
-        },
-        required: ["runId", "directives"],
-      },
-    },
-  ),
-  sp(
-    "providers.catalog|GET|/v1/providers/catalog|settings|settings:read",
-    "List bundled model provider catalog definitions.",
-    "Static provider catalog metadata powering onboarding and Setup forms outside MCP.",
-    { outputSchema: strObj("providers") },
-  ),
-  sp(
-    "providers.connect|POST|/v1/providers|settings|settings:write",
+    "providers.connect|POST|/v1/providers|settings|session_cookie",
     "Connect or update a model provider and seal its credentials at rest.",
-    "Ingests raw provider credentials directly into Control's encrypted secrets store outside MCP.",
+    "Owner browser session route ingesting raw provider credentials into Control's encrypted secrets store outside MCP.",
     {
       exampleInput: { ...PROV_EX, name: "Local Ollama" },
-      inputSchema: strObj("kind name baseUrl apiKey accessToken", "kind"),
+      inputSchema: CONNECT_PROVIDER_IN,
       outputSchema: strObj("provider"),
     },
   ),
   sp(
-    "providers.test|POST|/v1/providers/test|settings|settings:write",
+    "providers.test|POST|/v1/providers/test|settings|session_cookie",
     "Run an SSRF-hardened live connectivity check against a model provider.",
-    "Credentialed outbound connectivity probe for Setup and onboarding outside MCP.",
+    "Owner browser session outbound connectivity probe for Setup and onboarding outside MCP.",
     {
       exampleInput: PROV_EX,
       inputSchema: strObj("providerId kind baseUrl apiKey accessToken", "kind"),
@@ -446,9 +307,9 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
-    "providers.remove|DELETE|/v1/providers/:providerId|settings|settings:write",
+    "providers.remove|DELETE|/v1/providers/:providerId|settings|session_cookie",
     "Remove a connected model provider and delete its sealed credentials.",
-    "Credentialed provider removal route managed by Control outside MCP.",
+    "Owner browser session provider removal route outside MCP.",
     { outputSchema: strObj("providerId removed") },
   ),
   sp(
@@ -462,9 +323,9 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
-    "providers.signin_start|POST|/v1/providers/signin/start|settings|settings:write",
+    "providers.signin_start|POST|/v1/providers/signin/start|settings|session_cookie",
     "Start an OAuth or device-code provider sign-in session.",
-    "Initiates interactive browser or device-code sign-in inside Control; OAuth secrets never leave Control.",
+    "Owner browser session OAuth/device-code start inside Control; OAuth secrets never leave Control.",
     {
       exampleInput: { kind: "openai-chatgpt" },
       inputSchema: strObj("kind way name callbackOrigin", "kind"),
@@ -472,15 +333,15 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
-    "providers.signin_poll|GET|/v1/providers/signin/:id|settings|settings:write",
+    "providers.signin_poll|GET|/v1/providers/signin/:id|settings|session_cookie",
     "Poll an active provider sign-in session once without blocking.",
-    "Checks interactive OAuth or device-code completion inside Control without exposing tokens or device secrets.",
+    "Owner browser session OAuth/device-code status poll without exposing tokens or device secrets.",
     { outputSchema: strObj("status signIn provider error", "status") },
   ),
   sp(
-    "providers.signin_finish|POST|/v1/providers/signin/:id/finish|settings|settings:write",
+    "providers.signin_finish|POST|/v1/providers/signin/:id/finish|settings|session_cookie",
     "Complete a paste-based provider sign-in with an authorization code or callback URL.",
-    "Exchanges pasted OAuth codes inside Control and seals credentials directly into the secrets store.",
+    "Owner browser session OAuth code exchange sealing credentials directly into Control's secrets store.",
     {
       exampleInput: { code: "auth-code-example" },
       inputSchema: strObj("code"),
@@ -488,9 +349,9 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     },
   ),
   sp(
-    "providers.signin_cancel|DELETE|/v1/providers/signin/:id|settings|settings:write",
+    "providers.signin_cancel|DELETE|/v1/providers/signin/:id|settings|session_cookie",
     "Cancel and discard an in-progress provider sign-in session.",
-    "Clears in-memory OAuth/device-code session secrets inside Control outside MCP.",
+    "Owner browser session cleanup discarding in-memory OAuth/device-code secrets outside MCP.",
     { outputSchema: strObj("cancelled") },
   ),
   sp(
@@ -498,12 +359,6 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     "Browser OAuth redirect callback completing a PKCE sign-in session.",
     "Browser redirect target validated by single-use 192-bit session/state token; returns static CSP-locked HTML.",
     { tryable: false },
-  ),
-  sp(
-    "samples.matmul_cpu|GET|/v1/samples/matmul-cpu|runs|runs:read",
-    "Fetch the bundled matmul-cpu starter campaign YAML.",
-    "Bundled starter campaign manifest helper for onboarding and quick-start flows.",
-    { outputSchema: strObj("name yaml") },
   ),
   sp(
     "system.mcp|POST|/mcp|system|bearer_or_session",
@@ -532,12 +387,19 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
   "campaigns.create": { name: "matmul-cpu-demo", yaml: YAML },
   "runs.start": { campaignId: "cmp_demo", live: true },
   "runs.update_config": { runId: "run_demo", patch: { live: true } },
+  "runs.directives_mutate": {
+    runId: "run_demo",
+    action: "add",
+    kind: "focus",
+    instruction: "Unroll inner loop for cache locality",
+  },
   "runs.confirm_bootstrap": { runId: "run_demo", yaml: YAML },
   "runs.retry_bootstrap": {
     runId: "run_demo",
     feedback: "Use make bench instead of python3 bench.py",
   },
   "needs.resolve": { needId: "need_demo", resolution: "approve", note: "Verified in portal" },
+  "machines.local_host_configure": { devices: null, wall: "host" },
   "machines.token_create": { label: "workstation-runner", ttlSeconds: 900 },
   "machines.enroll": {
     token: "thm_join_example",
@@ -724,7 +586,10 @@ function buildOp(def: Api.ActionDef): Obj {
       ? { security: [{ bearerAuth: [] }, { sessionCookie: [] }, {}] }
       : {}),
     responses: {
-      "200": { description: def.summary, content: { "application/json": { schema: out } } },
+      [String(def.http.status ?? 200)]: {
+        description: def.summary,
+        content: { "application/json": { schema: out } },
+      },
       "400": { description: "Validation error" },
       "401": { description: "Authentication required" },
       "403": { description: "Forbidden by policy" },
