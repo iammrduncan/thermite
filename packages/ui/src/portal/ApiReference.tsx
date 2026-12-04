@@ -144,7 +144,7 @@ function SchemaSection({
         <div className="relative overflow-x-auto rounded-md border border-border">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-border bg-sidebar text-quiet">
+              <tr className="border-b border-border bg-surface-header text-quiet">
                 <th className="px-2.5 py-2 font-semibold sm:px-3">Field</th>
                 {showLocation && (
                   <th className="hidden px-3 py-2 font-semibold sm:table-cell">In</th>

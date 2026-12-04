@@ -446,7 +446,7 @@ function AttemptsGridCard({
       aria-label={title}
       className={`overflow-hidden rounded-md border bg-card ${scrollable ? "flex min-h-0 flex-col" : ""}`}
     >
-      <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-sidebar px-3.5 py-2.5">
+      <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2.5">
         <strong className="text-[13.5px] font-semibold text-foreground">{title}</strong>
         <span className="text-xs text-quiet">{hint}</span>
       </div>
@@ -464,7 +464,7 @@ function AttemptsGridCard({
           }
         >
           <div
-            className={`grid grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 border-b bg-background px-3 py-2 text-[11.5px] font-semibold text-quiet sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
+            className={`grid grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 border-b bg-surface-header px-3 py-2 text-[11.5px] font-semibold text-quiet sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
               scrollable ? "sticky top-0 z-10" : ""
             }`}
           >
@@ -534,7 +534,7 @@ function AttemptsGridCard({
                     </span>
                   </button>
                   {showDivider && a.model?.modelId && (
-                    <div className="flex h-6 items-center justify-center bg-sidebar/50 px-3 font-mono text-[11px] text-quiet">
+                    <div className="flex h-6 items-center justify-center bg-surface-header px-3 font-mono text-[11px] text-quiet">
                       — Switched to {MP.formatModelShort(a.model.modelId, a.model.effort)} —
                     </div>
                   )}

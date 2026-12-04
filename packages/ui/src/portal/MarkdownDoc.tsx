@@ -902,7 +902,7 @@ function CodeBlock({
 
   return (
     <div className="my-4 overflow-hidden rounded-md border border-border bg-sidebar">
-      <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
+      <div className="flex items-center justify-between border-b border-border bg-surface-header px-3 py-1.5">
         <span className="font-mono text-[11px] font-medium text-quiet">{headerLabel}</span>
         <Button
           type="button"
@@ -1097,7 +1097,7 @@ function renderBlocks(
         rendered.push(
           <div key={key} className="my-4 overflow-x-auto rounded-md border border-border">
             <table className="w-full border-collapse text-xs">
-              <thead className="bg-muted/40">
+              <thead className="bg-surface-header">
                 <tr className="border-b border-border text-foreground">
                   {block.headers.map((header) => (
                     <th
@@ -1135,7 +1135,7 @@ function renderBlocks(
             key={key}
             className="group my-4 overflow-hidden rounded-md border border-border bg-card"
           >
-            <summary className="flex cursor-pointer list-none items-center gap-2 bg-sidebar px-3.5 py-2.5 text-xs font-semibold text-foreground select-none hover:bg-chosen">
+            <summary className="flex cursor-pointer list-none items-center gap-2 bg-surface-header px-3.5 py-2.5 text-xs font-semibold text-foreground select-none hover:bg-chosen">
               <ChevronRightIcon
                 className="portal-details-chevron size-3.5 shrink-0 text-quiet transition-transform"
                 aria-hidden="true"

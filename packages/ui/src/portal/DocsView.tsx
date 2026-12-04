@@ -340,7 +340,7 @@ export function DocsView({
             e.preventDefault();
             onSelectDoc("quickstart");
           }}
-          className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-sidebar focus-visible:ring-2 focus-visible:ring-ring"
+          className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -360,7 +360,7 @@ export function DocsView({
         <button
           type="button"
           onClick={onOpenApi}
-          className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-sidebar focus-visible:ring-2 focus-visible:ring-ring"
+          className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -381,7 +381,7 @@ export function DocsView({
         <button
           type="button"
           onClick={onOpenMcp}
-          className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-sidebar focus-visible:ring-2 focus-visible:ring-ring"
+          className="group flex flex-col gap-1 rounded-md border border-border bg-card p-3.5 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -527,7 +527,7 @@ export function DocsView({
                   e.preventDefault();
                   onSelectDoc(prevDoc.slug);
                 }}
-                className="group flex flex-col gap-0.5 rounded-md border border-border bg-card px-3.5 py-3 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-sidebar focus-visible:ring-2 focus-visible:ring-ring"
+                className="group flex flex-col gap-0.5 rounded-md border border-border bg-card px-3.5 py-3 text-left transition-colors outline-none hover:border-brand-accent/60 hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="flex items-center gap-1 text-[11px] font-medium text-quiet">
                   <ArrowLeftIcon
@@ -551,7 +551,7 @@ export function DocsView({
                   e.preventDefault();
                   onSelectDoc(nextDoc.slug);
                 }}
-                className="group flex flex-col items-end gap-0.5 rounded-md border border-border bg-card px-3.5 py-3 text-right transition-colors outline-none hover:border-brand-accent/60 hover:bg-sidebar focus-visible:ring-2 focus-visible:ring-ring"
+                className="group flex flex-col items-end gap-0.5 rounded-md border border-border bg-card px-3.5 py-3 text-right transition-colors outline-none hover:border-brand-accent/60 hover:bg-surface-header focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="flex items-center gap-1 text-[11px] font-medium text-quiet">
                   <span>{nextDoc.section} · Next</span>

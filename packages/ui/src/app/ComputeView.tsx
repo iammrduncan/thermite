@@ -891,7 +891,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                         aria-label={m.name}
                         className="overflow-hidden rounded-md border bg-card"
                       >
-                        <div className="flex flex-col gap-2 border-b bg-sidebar/50 px-4 py-3">
+                        <div className="flex flex-col gap-2 border-b bg-surface-header px-4 py-3">
                           {/* Tier 1: Primary header row */}
                           <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 sm:items-center">
                             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">

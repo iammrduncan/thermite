@@ -473,7 +473,7 @@ function BootstrapThinkingLog({
   return (
     <div className="flex flex-col gap-4">
       <section className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center justify-between gap-2 border-b bg-sidebar px-3.5 py-2">
+        <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2">
           <span className="inline-flex items-center gap-2 text-xs font-semibold text-foreground">
             {streaming ? (
               <LoaderCircleIcon className="size-3.5 animate-spin text-brand-accent" />
@@ -503,7 +503,7 @@ function BootstrapThinkingLog({
 
       {stream.output && (
         <section className="overflow-hidden rounded-md border bg-card">
-          <div className="border-b bg-sidebar px-3.5 py-2 text-xs font-semibold text-foreground">
+          <div className="border-b bg-surface-header px-3.5 py-2 text-xs font-semibold text-foreground">
             Teacher output
           </div>
           <pre className="m-0 max-h-[220px] overflow-auto bg-background px-3.5 py-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
@@ -1460,7 +1460,7 @@ export function BootstrapView({
           {/* Right sticky live thermite.yaml preview & confirmation actions */}
           <aside className="flex min-w-0 flex-col gap-4 lg:sticky lg:top-4">
             <div className="overflow-hidden rounded-md border bg-card">
-              <div className="flex items-center justify-between gap-2 border-b bg-sidebar px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2.5">
                 <strong className="font-mono text-xs font-semibold text-foreground">
                   thermite.yaml
                 </strong>

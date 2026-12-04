@@ -1897,7 +1897,7 @@ export function CampaignsView({
             {/* Right sticky preview & preflight aside */}
             <aside className="flex min-w-0 flex-col gap-4 lg:sticky lg:top-4">
               <div className="overflow-hidden rounded-md border bg-card">
-                <div className="flex items-center justify-between gap-2 border-b bg-sidebar px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2.5">
                   <strong className="font-mono text-xs font-semibold text-foreground">
                     thermite.yaml
                   </strong>

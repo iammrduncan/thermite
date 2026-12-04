@@ -171,7 +171,7 @@ export function TryItPanel({
       className="portal-sticky-xl scroll-mt-24 flex min-w-0 flex-col border-t border-border bg-sidebar/50 xl:overflow-y-auto xl:border-t-0 xl:border-l"
     >
       {/* Pane header: clean /v1/... URL + Magnesium mode Tabs */}
-      <div className="flex flex-col gap-3 border-b border-border bg-sidebar px-4 pt-3.5 pb-0 sm:px-5">
+      <div className="flex flex-col gap-3 border-b border-border bg-surface-header px-4 pt-3.5 pb-0 sm:px-5">
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="font-semibold text-foreground">Live Console</span>
           <span className="truncate text-quiet">{authCallerLabel(authMode, activeToken)}</span>

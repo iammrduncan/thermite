@@ -536,7 +536,7 @@ export function McpMatrix({
         <div className="relative overflow-x-auto rounded-md border border-border">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-border bg-sidebar text-quiet">
+              <tr className="border-b border-border bg-surface-header text-quiet">
                 <th className="px-3 py-2 font-semibold">Action</th>
                 <th className="px-3 py-2 font-semibold">MCP Tool</th>
                 <th className="px-3 py-2 font-semibold">Capability</th>
@@ -663,7 +663,7 @@ export function McpMatrix({
         <div className="relative overflow-x-auto rounded-md border border-border">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-border bg-sidebar text-quiet">
+              <tr className="border-b border-border bg-surface-header text-quiet">
                 <th className="px-3 py-2 font-semibold">Method</th>
                 <th className="px-3 py-2 font-semibold">Path</th>
                 <th className="px-3 py-2 font-semibold">Auth</th>

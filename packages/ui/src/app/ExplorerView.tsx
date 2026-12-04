@@ -1435,7 +1435,7 @@ function FacetRailContent({
                             aria-hidden="true"
                             className={`inline-flex size-3.5 flex-none items-center justify-center rounded-[3px] border ${
                               checked
-                                ? "border-brand-accent bg-brand-accent text-primary-foreground"
+                                ? "border-primary bg-primary text-primary-foreground"
                                 : "border-input bg-background"
                             }`}
                           >
@@ -2289,7 +2289,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Inspector Header */}
-          <div className="flex flex-none flex-col gap-2 border-b bg-sidebar/40 px-3.5 py-2.5">
+          <div className="flex flex-none flex-col gap-2 border-b bg-surface-header px-3.5 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px] text-quiet">
                 <M.Status tone={selectedEvent.tone}>{selectedEvent.outcome}</M.Status>
@@ -2671,7 +2671,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
       />
 
       {/* Query Bar Strip (Visual Filter OR Safe Read-Only SQL Editor) */}
-      <div className="flex-none border-b bg-sidebar/30 px-4 py-2">
+      <div className="flex-none border-b bg-surface-header px-4 py-2">
         {mode === "visual" ? (
           <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center gap-2">
@@ -2903,7 +2903,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
           >
             {mode === "visual" ? (
               <>
-                <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-sidebar/30 px-3 py-1.5 text-xs">
+                <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-xs">
                   <div className="flex flex-wrap items-center gap-2 text-quiet">
                     <span className="font-mono tabular-nums">
                       {matchedEvents.length} {matchedEvents.length === 1 ? "event" : "events"}
@@ -3069,7 +3069,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
               </>
             ) : (
               <>
-                <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-sidebar/30 px-3 py-1.5 text-xs text-quiet">
+                <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-3 py-1.5 text-xs text-quiet">
                   <span className="font-mono tabular-nums">
                     {sqlResult?.error
                       ? "Query rejected"
@@ -3091,7 +3091,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
                     </div>
                   ) : (
                     <table className="w-full border-collapse text-left text-xs">
-                      <thead className="sticky top-0 z-10 border-b bg-sidebar text-[11px] text-quiet">
+                      <thead className="sticky top-0 z-10 border-b bg-surface-header text-[11px] text-quiet">
                         <tr>
                           {sqlResult.cols.map((col) => (
                             <th key={col} className="px-3 py-2 font-mono font-semibold">
