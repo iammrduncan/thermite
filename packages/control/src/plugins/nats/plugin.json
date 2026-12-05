@@ -1,0 +1,16 @@
+{
+  "name": "nats",
+  "version": "1.0.0",
+  "description": "Live NATS & JetStream system metrics, connection/subscription inspection, and restart-persistent stream retention & scaling controls.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "control": "./index.ts",
+      "page": "./ui/client.mjs",
+      "uiEntry": "/v1/plugins/nats/ui.js",
+      "migrations": "./migrations",
+      "uiSlots": ["setup.section"]
+    }
+  }
+}

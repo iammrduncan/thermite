@@ -1103,6 +1103,106 @@ describe("createThermiteClient", () => {
     assert.equal(fetchCount, beforeInvalid, "invalid input must fail before fetch");
     responseQueue = [];
   });
+
+  it("callPlugin enforces /v1/plugins/ prefix, encodes query/body, handles credentials, and maps 503", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const mockFetch: typeof globalThis.fetch = async (input, init = {}) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.includes("/unavailable"))
+        return new Response(
+          JSON.stringify({
+            error: { code: "SERVICE_UNAVAILABLE", message: "NATS in-memory bus." },
+          }),
+          { status: 503 },
+        );
+      if (url.includes("/raw-503")) return new Response("down", { status: 503 });
+      if (url.includes("/forbidden"))
+        return new Response(JSON.stringify({ error: { code: "FORBIDDEN", message: "no grant" } }), {
+          status: 403,
+        });
+      return new Response(JSON.stringify({ ok: true, method: init.method }), { status: 200 });
+    };
+    const cookieClient = createThermiteClient({
+      baseUrl: "https://control.example/",
+      fetch: mockFetch,
+    });
+    const bearerClient = createThermiteClient({
+      baseUrl: "https://control.example",
+      token: "tok-p",
+      fetch: mockFetch,
+    });
+
+    for (const bad of [
+      "/v1/runs",
+      "/v1/plugins",
+      "https://evil.example/v1/plugins/nats/overview",
+      "/v1/plugins/../runs",
+      "/v1/plugins/%2e%2e/runs",
+      "/v1/plugins/nats\\..\\runs",
+      "",
+    ]) {
+      await assert.rejects(
+        () => cookieClient.callPlugin("GET", bad),
+        (e) => isThermiteError(e) && e.code === "VALIDATION_ERROR" && e.status === 400,
+      );
+    }
+    assert.equal(calls.length, 0, "invalid paths must fail before fetch");
+
+    const ac = new AbortController();
+    assert.deepEqual(
+      await cookieClient.callPlugin(
+        "GET",
+        "/v1/plugins/nats/streams",
+        { stream: "LIVE", omitted: undefined },
+        { signal: ac.signal },
+      ),
+      { ok: true, method: "GET" },
+    );
+    assert.equal(calls[0]?.url, "https://control.example/v1/plugins/nats/streams?stream=LIVE");
+    assert.equal(calls[0]?.init.credentials, "same-origin");
+    assert.equal(calls[0]?.init.body, undefined);
+    assert.equal(calls[0]?.init.signal, ac.signal);
+
+    await bearerClient.callPlugin("PATCH", "/v1/plugins/nats/streams/LIVE/config", {
+      patch: { maxAgeSec: 7200 },
+      dryRun: true,
+    });
+    assert.equal(calls[1]?.init.credentials, undefined);
+    assert.equal(
+      ((calls[1]?.init.headers ?? {}) as Record<string, string>).authorization,
+      "Bearer tok-p",
+    );
+    assert.deepEqual(JSON.parse(String(calls[1]?.init.body)), {
+      patch: { maxAgeSec: 7200 },
+      dryRun: true,
+    });
+
+    await cookieClient.callPlugin("POST", "/v1/plugins/nats/streams/LIVE/reset", { dryRun: true });
+    assert.equal(calls[2]?.init.method, "POST");
+    await cookieClient.callPlugin("DELETE", "/v1/plugins/demo/item?force=1", { reason: "cleanup" });
+    assert.equal(
+      calls[3]?.url,
+      "https://control.example/v1/plugins/demo/item?force=1&reason=cleanup",
+    );
+
+    await assert.rejects(
+      () => cookieClient.callPlugin("POST", "/v1/plugins/nats/unavailable", {}),
+      (e) =>
+        isThermiteError(e) &&
+        e.code === "SERVICE_UNAVAILABLE" &&
+        e.status === 503 &&
+        e.message === "NATS in-memory bus.",
+    );
+    await assert.rejects(
+      () => cookieClient.callPlugin("POST", "/v1/plugins/nats/raw-503", {}),
+      (e) => isThermiteError(e) && e.code === "SERVICE_UNAVAILABLE" && e.status === 503,
+    );
+    await assert.rejects(
+      () => cookieClient.callPlugin("GET", "/v1/plugins/nats/forbidden"),
+      (e) => isThermiteError(e) && e.code === "FORBIDDEN" && e.status === 403,
+    );
+  });
 });
 
 describe("providers & run model selection actions", () => {

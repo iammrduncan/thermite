@@ -161,9 +161,74 @@ jobs:
               await nc.close();
             }
           '
-      - name: Clean up JetStream test container
+      - name: Verify real NATS 2.15.1 bundled nats plugin ($SYS, HTTP fallback, overrides/reset, bounded subjects)
+        run: |
+          NATS_SYS_DIR="$(mktemp -d)"
+          trap 'rm -rf "$NATS_SYS_DIR"' EXIT
+          chmod 755 "$NATS_SYS_DIR"
+          node --experimental-strip-types --disable-warning=ExperimentalWarning -e '
+            import { chmodSync, writeFileSync } from "node:fs";
+            import { join } from "node:path";
+            import { createUser } from "@nats-io/nkeys";
+            import { renderNatsUsersConfig } from "@thermite/control";
+
+            const dir = process.argv[1];
+            const control = createUser();
+            const system = createUser();
+            const runner = createUser();
+            const usersConf = renderNatsUsersConfig({
+              controlPubKey: control.getPublicKey(),
+              systemPubKey: system.getPublicKey(),
+              runners: [{ machineId: "ci-m1", publicKey: runner.getPublicKey() }],
+              includeJetstream: false,
+            });
+            const natsConf = [
+              "port: 4222",
+              "http_port: 8222",
+              "jetstream {",
+              "  store_dir: /tmp/nats-js",
+              "}",
+              "include ./users.conf",
+              "",
+            ].join("\n");
+            writeFileSync(join(dir, "users.conf"), usersConf, { mode: 0o644 });
+            chmodSync(join(dir, "users.conf"), 0o644);
+            writeFileSync(join(dir, "nats.conf"), natsConf, { mode: 0o644 });
+            chmodSync(join(dir, "nats.conf"), 0o644);
+            writeFileSync(
+              join(dir, "seeds.env"),
+              `THERMITE_CI_NATS_CONTROL_SEED=${new TextDecoder().decode(control.getSeed())}\nTHERMITE_CI_NATS_SYSTEM_SEED=${new TextDecoder().decode(system.getSeed())}\n`,
+              { mode: 0o600 },
+            );
+          ' "$NATS_SYS_DIR"
+          docker run -d --name thermite-ci-nats-sys \
+            -p 127.0.0.1:24222:4222 \
+            -p 127.0.0.1:28222:8222 \
+            -v "$NATS_SYS_DIR/nats.conf:/etc/nats/nats.conf:ro" \
+            -v "$NATS_SYS_DIR/users.conf:/etc/nats/users.conf:ro" \
+            docker.io/library/nats:2.15.1-alpine@sha256:7ae34c25dfd6fe2e01c6483eabef20d796690fdcac6c4d94ca780a6cf9877fde \
+            -c /etc/nats/nats.conf
+          for _ in $(seq 1 20); do
+            if curl -fsS "http://127.0.0.1:28222/healthz?js-enabled-only=true" >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS "http://127.0.0.1:28222/healthz?js-enabled-only=true" >/dev/null || {
+            docker logs thermite-ci-nats-sys
+            exit 1
+          }
+          set -a
+          . "$NATS_SYS_DIR/seeds.env"
+          set +a
+          THERMITE_NATS_INTEGRATION=1 \
+            THERMITE_CI_NATS_SYS_URL=nats://127.0.0.1:24222 \
+            THERMITE_CI_NATS_NO_SYS_URL=nats://127.0.0.1:14222 \
+            THERMITE_CI_NATS_NO_SYS_HTTP_URL=http://127.0.0.1:18222 \
+            node scripts/test.mjs packages/control/tests/nats-plugin.integration.test.ts
+      - name: Clean up JetStream test containers
         if: always()
-        run: docker rm -f thermite-ci-nats-js 2>/dev/null || true
+        run: docker rm -f thermite-ci-nats-js thermite-ci-nats-sys 2>/dev/null || true
 
   gitleaks:
     name: gitleaks secret scan

@@ -6,6 +6,7 @@ export const ERROR_HTTP_STATUS = {
   CONFLICT: 409,
   RATE_LIMITED: 429,
   INTERNAL: 500,
+  SERVICE_UNAVAILABLE: 503,
 } as const;
 
 export type ThermiteErrorCode = keyof typeof ERROR_HTTP_STATUS;

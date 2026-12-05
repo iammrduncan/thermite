@@ -14,7 +14,7 @@ import {
   type RuntimePrepareStatus,
   sanitizeJobError,
 } from "@thermite/core/machine";
-import type { PluginHost, PluginSql } from "@thermite/core/plugin";
+import type { PluginHost, PluginManifest, PluginSql } from "@thermite/core/plugin";
 import { WebSocketServer } from "ws";
 import { assertNotInternalCaller } from "./auth/index.ts";
 import type * as B from "./bus/index.ts";
@@ -70,6 +70,7 @@ type O5 = {
   onRunCampaignUpdated?: OnRunCampaignUpdated;
   kb?: KnowledgeStore;
   pluginsDir?: S | null;
+  bundledPluginManifests?: readonly PluginManifest[];
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
   onPluginSetEnabled?: OnPluginSetEnabled;
@@ -406,6 +407,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     bus && !opts.liveBuffer
       ? {
           ...bus,
+          ...(bus.natsAdmin ? { natsAdmin: bus.natsAdmin } : {}),
           publishLive: (subject, payload) => {
             const seq = liveBuffer.recordSubject(subject, payload, now());
             const wirePayload =
@@ -574,6 +576,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onRunConfigUpdated: opts.onRunConfigUpdated,
     onRunCampaignUpdated: opts.onRunCampaignUpdated,
     pluginsDir: opts.pluginsDir,
+    bundledPluginManifests: opts.bundledPluginManifests,
     onPluginInstall: opts.onPluginInstall,
     onPluginUninstall: opts.onPluginUninstall,
     onPluginSetEnabled: opts.onPluginSetEnabled,

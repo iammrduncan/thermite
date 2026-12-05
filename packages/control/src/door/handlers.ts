@@ -32,7 +32,7 @@ import {
 } from "@thermite/core/campaign";
 import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
-import type { PluginHost, PluginSql, ThemeMeta } from "@thermite/core/plugin";
+import type { PluginHost, PluginManifest, PluginSql, ThemeMeta } from "@thermite/core/plugin";
 import {
   type ActorRef,
   type CoreCapability,
@@ -142,6 +142,7 @@ type D3 = {
   onRunConfigUpdated?: (runId: S, applyMode?: M.ModelApplyMode) => void;
   onRunCampaignUpdated?: OnRunCampaignUpdated;
   pluginsDir?: S | null;
+  bundledPluginManifests?: readonly PluginManifest[];
   onPluginInstall?: OnPluginInstall;
   onPluginUninstall?: OnPluginUninstall;
   onPluginSetEnabled?: OnPluginSetEnabled;
@@ -3649,8 +3650,23 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
           });
         }
-        available.sort((a, b) => a.name.localeCompare(b.name));
       }
+      const seenAvail = new Set(available.map((a) => a.name));
+      for (const manifest of deps.bundledPluginManifests ?? []) {
+        if (byName.has(manifest.name) || seenAvail.has(manifest.name)) continue;
+        const theme = manifest.extensions["com.usethermite"].theme;
+        available.push({
+          name: manifest.name,
+          version: manifest.version,
+          description: manifest.description,
+          source: manifest.name,
+          installed: false,
+          ...(theme ? { theme } : {}),
+          ...(seeded.has(manifest.name) ? { seededByDefault: true } : {}),
+        });
+        seenAvail.add(manifest.name);
+      }
+      available.sort((a, b) => a.name.localeCompare(b.name));
       return {
         plugins: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
         available,

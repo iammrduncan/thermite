@@ -7,7 +7,12 @@ type Exec = Api.DoorExecutor;
 type Auth = Api.DoorAuth;
 type Opts = Api.CompileMcpOptions;
 const C1 = { UNAUTHORIZED: -32001, FORBIDDEN: -32003, NOT_FOUND: -32004, VALIDATION_ERROR: -32602 };
-const C2 = { CONFLICT: -32009, RATE_LIMITED: -32029, INTERNAL: -32603 };
+const C2 = {
+  CONFLICT: -32009,
+  RATE_LIMITED: -32029,
+  INTERNAL: -32603,
+  SERVICE_UNAVAILABLE: -32053,
+};
 const CODE: Record<ThermiteErrorCode, number> = { ...C1, ...C2 };
 const ok = (id: unknown, result: unknown): McpHttpResult => ({
   status: 200,

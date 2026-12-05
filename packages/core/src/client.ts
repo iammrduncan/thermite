@@ -14,6 +14,7 @@ export type CallOptions = {
   readonly signal?: AbortSignal;
   readonly headers?: Readonly<Record<string, string>>;
 };
+export type PluginHttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
 export type ThermiteClient = {
   call<K extends A.CoreActionName>(
     name: K,
@@ -25,6 +26,12 @@ export type ThermiteClient = {
     input: z.input<I>,
     opts?: CallOptions,
   ): Promise<z.output<O>>;
+  callPlugin<T = unknown>(
+    method: PluginHttpMethod,
+    path: string,
+    input?: Record<string, unknown>,
+    opts?: CallOptions,
+  ): Promise<T>;
 };
 
 const PARAM_RE = /:([A-Za-z_][A-Za-z0-9_]*)/g;
@@ -106,8 +113,62 @@ export function createThermiteClient(options: ThermiteClientOptions): ThermiteCl
     return out.data as T;
   }
 
+  async function callPlugin<T = unknown>(
+    method: PluginHttpMethod,
+    path: string,
+    input?: Record<string, unknown>,
+    opts?: CallOptions,
+  ): Promise<T> {
+    let decoded = "";
+    try {
+      decoded = typeof path === "string" ? decodeURIComponent(path) : "";
+    } catch {
+      fail("VALIDATION_ERROR", `Invalid plugin path encoding: "${String(path)}".`);
+    }
+    const hasDotDot = (s: string) => s.includes("\\") || /(?:^|\/)\.\.(?:\/|$|\?|#)/.test(s);
+    if (
+      typeof path !== "string" ||
+      !path.startsWith("/v1/plugins/") ||
+      hasDotDot(path) ||
+      hasDotDot(decoded)
+    )
+      fail("VALIDATION_ERROR", `Plugin path must start with "/v1/plugins/": "${String(path)}".`);
+    const isQuery = method === "GET" || method === "DELETE";
+    const rem = input
+      ? Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined))
+      : {};
+    const rawQs = isQuery ? buildQuery(rem) : "";
+    const qs = rawQs ? (path.includes("?") ? `&${rawQs.slice(1)}` : rawQs) : "";
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      ...options.headers,
+      ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+      ...opts?.headers,
+      ...(!isQuery ? { "content-type": "application/json" } : {}),
+    };
+    const res = await fetchImpl(`${baseUrl}${path}${qs}`, {
+      method,
+      headers,
+      ...(!options.token ? { credentials: "same-origin" } : {}),
+      ...(!isQuery ? { body: JSON.stringify(rem) } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+    const text = await res.text();
+    let payload: unknown;
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = { message: text };
+      }
+    }
+    if (!res.ok) throw mapHttpError(res.status, `${method} ${path}`, payload);
+    return payload as T;
+  }
+
   return {
     call: (n, i, o) => invoke(getCoreAction(n) as A.AnyActionDef, i, o),
     callAction: (d, i, o) => invoke(d as A.AnyActionDef, i, o),
+    callPlugin,
   };
 }

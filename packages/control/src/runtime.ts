@@ -48,6 +48,8 @@ import {
   type MachineArtifactOpRequest,
   type MachineArtifactOpResult,
   type PluginHost,
+  type PluginManifest,
+  type PluginSetup,
   type PluginSql,
   type WallPlugin,
   type WallSelfTestReport,
@@ -120,6 +122,11 @@ import {
   resolvePluginsDir,
 } from "./plugins/loader.ts";
 import {
+  createNatsPlugin,
+  NATS_PLUGIN_MANIFEST,
+  type NatsPrincipalEntry,
+} from "./plugins/nats/index.ts";
+import {
   createProviderModelCache,
   createProviderStore,
   getProviderCatalogEntry,
@@ -130,6 +137,7 @@ import {
   type CloseablePluginSql,
   type ControlRecord,
   createPgSql,
+  createPluginSql,
   migrateControlDb,
 } from "./record/index.ts";
 import {
@@ -1537,6 +1545,7 @@ export async function bootControlRuntime(
       subscribeLive: (pat, h) => rawBus.subscribeLive(pat, h),
       reloadServer: () => rawBus.reloadServer(),
       syncUsersConfig: (o) => rawBus.syncUsersConfig(o),
+      ...(rawBus.natsAdmin ? { natsAdmin: rawBus.natsAdmin } : {}),
       close: () => rawBus.close(),
     };
 
@@ -3387,6 +3396,99 @@ export async function bootControlRuntime(
       }
     };
 
+    type BundledPluginSpec = Readonly<{
+      manifest: PluginManifest;
+      defaultEnabled: boolean;
+      create: () => { manifest: PluginManifest; setup: PluginSetup };
+    }>;
+    const getPrincipalDirectory = async (): Promise<readonly NatsPrincipalEntry[]> => {
+      const mRows = await sql<{ machine_id: string; public_key: string }>`
+        SELECT machine_id, public_key FROM thermite_machines WHERE status <> 'retired' ORDER BY machine_id
+      `;
+      return [
+        {
+          account: "THERMITE",
+          role: "control",
+          nkeyPrefix: `${controlKey.publicKey.slice(0, 8)}…`,
+        },
+        {
+          account: "SYS",
+          role: "system",
+          nkeyPrefix: `${systemKey.publicKey.slice(0, 8)}…`,
+        },
+        ...mRows.map((r) => ({
+          account: "THERMITE" as const,
+          role: `runner:${String(r.machine_id)}`,
+          nkeyPrefix: `${String(r.public_key).slice(0, 8)}…`,
+        })),
+      ];
+    };
+    const BUNDLED_PLUGINS = new Map<string, BundledPluginSpec>([
+      [
+        NATS_PLUGIN_MANIFEST.name,
+        {
+          manifest: NATS_PLUGIN_MANIFEST,
+          defaultEnabled: true,
+          create: () =>
+            createNatsPlugin({
+              bus: serverBus,
+              natsUrl,
+              getPrincipalDirectory,
+              ...(opts.fetch ? { fetch: opts.fetch } : {}),
+            }),
+        },
+      ],
+    ]);
+    const parseRowSettings = (raw: unknown): Record<string, unknown> =>
+      typeof raw === "string"
+        ? (JSON.parse(raw) as Record<string, unknown>)
+        : raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+    const toStringSettings = (raw?: Readonly<Record<string, unknown>>): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (!raw) return out;
+      for (const [k, v] of Object.entries(raw)) {
+        if (v !== undefined && v !== null) out[k] = typeof v === "string" ? v : JSON.stringify(v);
+      }
+      return out;
+    };
+    const deriveBundledOrDiskSlug = (source: string): string | null => {
+      const trimmed = source.trim();
+      if (trimmed.startsWith("bundled:")) {
+        const sub = trimmed.slice(8).trim();
+        return PLUGIN_SLUG_STRICT_RE.test(sub) ? sub : null;
+      }
+      return derivePluginSlugFromSource(trimmed);
+    };
+    const loadBundledPlugin = async (
+      spec: BundledPluginSpec,
+      settings?: Readonly<Record<string, unknown>>,
+    ) => {
+      if (!realPluginHost) return null;
+      const def = spec.create();
+      const usesSql = Boolean(def.manifest.extensions["com.usethermite"].migrations);
+      const pluginSql = usesSql
+        ? sql.begin && sql.unsafe
+          ? await createPluginSql(sql, def.manifest.name)
+          : sql
+        : undefined;
+      await realPluginHost.load({
+        manifest: def.manifest,
+        setup: def.setup,
+        ...(pluginSql ? { sql: pluginSql } : {}),
+        secrets: secrets.forPlugin(def.manifest.name),
+        settings: toStringSettings(settings),
+        log: (...parts: unknown[]) =>
+          log(`[plugin:${def.manifest.name}] ${parts.map(String).join(" ")}`),
+      });
+      return {
+        name: def.manifest.name,
+        version: def.manifest.version,
+        description: def.manifest.description,
+      };
+    };
+
     const onPluginInstall = async ({
       source,
       settings,
@@ -3394,9 +3496,17 @@ export async function bootControlRuntime(
       source: string;
       settings?: Readonly<Record<string, string>>;
     }) => {
-      if (!pluginsDir || !realPluginHost) return null;
-      const slug = derivePluginSlugFromSource(source);
-      if (!slug || !hasLocalPluginManifest(pluginsDir, slug)) return null;
+      if (!realPluginHost) return null;
+      const slug = deriveBundledOrDiskSlug(source);
+      if (!slug) return null;
+      const bundled = BUNDLED_PLUGINS.get(slug);
+      if (bundled) {
+        if (realPluginHost.getPlugin(bundled.manifest.name)) {
+          await realPluginHost.unload(bundled.manifest.name);
+        }
+        return loadBundledPlugin(bundled, settings);
+      }
+      if (!pluginsDir || !hasLocalPluginManifest(pluginsDir, slug)) return null;
       const manifest = await readLocalPluginManifest(pluginsDir, slug);
       if (!manifest) return null;
       if (realPluginHost.getPlugin(manifest.name)) {
@@ -3426,21 +3536,21 @@ export async function bootControlRuntime(
         return;
       }
       if (realPluginHost.getPlugin(pluginName)) return;
-      if (!pluginsDir) return;
       const [row] = await sql<{ source: string; settings: unknown }>`
         SELECT source, settings FROM thermite_plugins WHERE name = ${pluginName}
       `;
       if (!row) return;
+      const rawSettings = parseRowSettings(row.settings);
+      const bundled = BUNDLED_PLUGINS.get(pluginName);
+      if (bundled) {
+        await loadBundledPlugin(bundled, rawSettings);
+        return;
+      }
+      if (!pluginsDir) return;
       const slug = PLUGIN_SLUG_STRICT_RE.test(pluginName)
         ? pluginName
         : derivePluginSlugFromSource(String(row.source ?? ""));
       if (!slug || !hasLocalPluginManifest(pluginsDir, slug)) return;
-      const rawSettings =
-        typeof row.settings === "string"
-          ? (JSON.parse(row.settings) as Record<string, unknown>)
-          : row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
-            ? (row.settings as Record<string, unknown>)
-            : {};
       await loadPluginFromDisk({
         pluginsDir,
         slug,
@@ -3473,6 +3583,7 @@ export async function bootControlRuntime(
       noAuthLoopback,
       portalDistDir: opts.portalDistDir,
       pluginsDir,
+      bundledPluginManifests: [...BUNDLED_PLUGINS.values()].map((b) => b.manifest),
       natsUsersConfig: {
         configPath: natsUsersConfigPath,
         controlPubKey: controlKey.publicKey,
@@ -3605,7 +3716,7 @@ export async function bootControlRuntime(
       settings: { bundlesDir },
     });
 
-    // 12b. Seed initial optional plugins once per database & load enabled plugins from disk
+    // 12b. Seed initial optional & bundled plugins once per database & load enabled plugins
     const [bootRow] = await sql<{ value: unknown }>`
       SELECT value FROM thermite_settings WHERE section = 'plugins_bootstrap'
     `;
@@ -3616,6 +3727,9 @@ export async function bootControlRuntime(
     const recordedSlugs = Array.isArray(bootVal?.slugs)
       ? bootVal.slugs.filter((s): s is string => typeof s === "string")
       : null;
+    const recordedBundledSlugs = Array.isArray(bootVal?.bundledSeededSlugs)
+      ? bootVal.bundledSeededSlugs.filter((s): s is string => typeof s === "string")
+      : [];
     const [existingCountRow] = await sql<{ n: string | number }>`
       SELECT COUNT(*) AS n FROM thermite_plugins
     `;
@@ -3624,8 +3738,10 @@ export async function bootControlRuntime(
     const needsBootstrap =
       !bootVal?.seeded ||
       (recordedSlugs === null && existingPluginCount === 0 && enablePlugins.length > 0);
+    const seededSlugs = new Set<string>(recordedSlugs ?? []);
+    const bundledSeededSlugs = new Set<string>(recordedBundledSlugs);
+    let bootstrapDirty = false;
     if (needsBootstrap) {
-      const seededSlugs = new Set<string>(recordedSlugs ?? []);
       if (pluginsDir) {
         for (const slug of enablePlugins) {
           if (seededSlugs.has(slug)) continue;
@@ -3648,9 +3764,27 @@ export async function bootControlRuntime(
           seededSlugs.add(slug);
         }
       }
+      bootstrapDirty = true;
+    }
+    for (const [slug, spec] of BUNDLED_PLUGINS) {
+      if (bundledSeededSlugs.has(slug)) continue;
+      await sql`
+        INSERT INTO thermite_plugins (name, version, description, source, settings, enabled)
+        VALUES (${spec.manifest.name}, ${spec.manifest.version}, ${spec.manifest.description}, ${`bundled:${slug}`}, '{}'::jsonb, ${spec.defaultEnabled})
+        ON CONFLICT (name) DO NOTHING
+      `;
+      bundledSeededSlugs.add(slug);
+      if (spec.defaultEnabled) seededSlugs.add(slug);
+      bootstrapDirty = true;
+    }
+    if (bootstrapDirty) {
       await sql`
         INSERT INTO thermite_settings (section, value, updated_at)
-        VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: [...seededSlugs] })}::jsonb, NOW())
+        VALUES ('plugins_bootstrap', ${JSON.stringify({
+          seeded: true,
+          slugs: [...seededSlugs],
+          bundledSeededSlugs: [...bundledSeededSlugs],
+        })}::jsonb, NOW())
         ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
       `;
     }
@@ -3661,6 +3795,16 @@ export async function bootControlRuntime(
     for (const row of enabledPlugins) {
       const rowName = String(row.name);
       if (pluginHost.getPlugin(rowName)) continue;
+      const rawSettings = parseRowSettings(row.settings);
+      const bundled = BUNDLED_PLUGINS.get(rowName);
+      if (bundled) {
+        try {
+          await loadBundledPlugin(bundled, rawSettings);
+        } catch (err) {
+          log(`Failed to load bundled plugin "${rowName}": ${errMsg(err)}`);
+        }
+        continue;
+      }
       const slug = PLUGIN_SLUG_STRICT_RE.test(rowName)
         ? rowName
         : derivePluginSlugFromSource(String(row.source ?? ""));
@@ -3669,12 +3813,6 @@ export async function bootControlRuntime(
         continue;
       }
       try {
-        const rawSettings =
-          typeof row.settings === "string"
-            ? (JSON.parse(row.settings) as Record<string, unknown>)
-            : row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
-              ? (row.settings as Record<string, unknown>)
-              : {};
         await loadPluginFromDisk({
           pluginsDir,
           slug,

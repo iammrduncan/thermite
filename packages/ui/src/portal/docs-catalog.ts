@@ -19,6 +19,7 @@ import overviewRaw from "../../../../README.md?raw";
 import securityRaw from "../../../../SECURITY.md?raw";
 import pkgCliRaw from "../../../cli/README.md?raw";
 import pkgControlRaw from "../../../control/README.md?raw";
+import pluginNatsRaw from "../../../control/src/plugins/nats/README.md?raw";
 import pkgCoreRaw from "../../../core/README.md?raw";
 import pkgDesignSystemRaw from "../../../design-system/README.md?raw";
 import pkgHarnessRaw from "../../../harness-libfx/README.md?raw";
@@ -200,6 +201,14 @@ export const DOC_PAGES: readonly DocPage[] = [
     repoPath: "plugins/README.md",
     format: "markdown",
     content: pluginsOverviewRaw,
+  },
+  {
+    slug: "plugin-nats",
+    title: "NATS Bus (Bundled)",
+    section: "Plugins",
+    repoPath: "packages/control/src/plugins/nats/README.md",
+    format: "markdown",
+    content: pluginNatsRaw,
   },
   {
     slug: "plugin-p2p-webrtc",

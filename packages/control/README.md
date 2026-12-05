@@ -1,6 +1,6 @@
 # `@thermite/control`
 
-Central Thermite control service (`thermite-control`) owning the PostgreSQL 18 Record, unified REST/MCP Door, campaign scheduler and statistical judge, read-only bare-Git HTTP mirror, NATS JetStream provisioning and WebSocket proxy, control walls, knowledge store, and bundled `git-sync` plugin.
+Central Thermite control service (`thermite-control`) owning the PostgreSQL 18 Record, unified REST/MCP Door, campaign scheduler and statistical judge, read-only bare-Git HTTP mirror, NATS JetStream provisioning and WebSocket proxy, control walls, knowledge store, and bundled `git-sync` and `nats` plugins.
 
 ## Role & boundaries
 
@@ -10,7 +10,7 @@ Central Thermite control service (`thermite-control`) owning the PostgreSQL 18 R
 - **Door (`src/door/`, `src/auth/`):** `createControlDoor()` registers handlers for all `35` `CORE_ACTIONS` and logs executions to `thermite_audit`. `createRestHandler()` serves `/v1/*`, `/v1/openapi.json`, `/v1/catalog.json`, `/v1/runs/:runId/live` SSE, `/v1/providers/*` (with SSRF/metadata address blocking), `/v1/plugins/*`, the Web UI (`/`), and the API Portal (`/docs`). `POST /mcp` runs policy-filtered JSON-RPC 2.0 MCP (`handleMcpRpc`). Auth supports `scrypt` owner login cookies (`thermite_session`), hashed `PolicyGrant` bearer tokens (`thm_tok_*`), and single-use join tokens (`thm_join_*`).
 - **Scheduler & Judge (`src/engine/`, `src/campaigns/`):** `createCampaignEngine()` orchestrates `hill_climb` (interleaved `AB`/`BA` blocks, held-out cases, `thermite-stat-judge` A/A-calibrated statistical verdicts), `goal` (deterministic verifier commands, metric thresholds, optional reviewer), and `research` (SSRF-safe seed archiving, verbatim quote verification, report synthesis). `parseCampaignYaml()` validates manifests, `createJudgeSnapshot()` writes read-only (`0444`/`0555`) snapshots outside worker worktrees, and boot seeds the bundled `matmul-cpu` bare sample repository.
 - **Git mirror & Smart HTTP (`src/git-http.ts`, `src/walls/worktree.ts`, `src/plugins/git-sync/`):** Maintains bare Git mirrors under `<dataDir>/repos/`, creates per-trial detached worktrees with `editablePaths` and symlink-escape checks, serves read-only `git-upload-pack` on `/git/<repoId>.git/*` gated by `JobTokenStore` (`thm_git_*`, rejecting `git-receive-pack` with `403`), and runs the bundled `git-sync` plugin (`push`, `tag`, GitHub/GitLab/Gitea `pr`, and incremental `git-sync.pull_bundle`).
-- **Bus & WS proxy (`src/bus/`, `src/ws-proxy.ts`):** `createNatsControlBus()` provisions `EVENTS`, `JOBS`, and `LIVE` JetStream streams plus per-runner `JOBS` consumers (`runner-<machineId>`), renders `users.conf` atomically (`renderNatsUsersConfig`), reloads NATS, and bridges runner WebSocket upgrades on `/nats` via `attachNatsWsProxy()`.
+- **Bus, WS proxy & bundled `nats` plugin (`src/bus/`, `src/ws-proxy.ts`, [`src/plugins/nats/`](src/plugins/nats/README.md)):** `createNatsControlBus()` provisions `EVENTS`, `JOBS`, and `LIVE` JetStream streams (`info()`-first so restarts preserve tuned limits) plus per-runner `JOBS` consumers (`runner-<machineId>`), renders `users.conf` atomically (`renderNatsUsersConfig`), reloads NATS, bridges runner WebSocket upgrades on `/nats` via `attachNatsWsProxy()`, and exposes optional `natsAdmin` handles consumed by the disableable bundled [`nats`](src/plugins/nats/README.md) plugin (`nats.*` telemetry, `$SYS`/HTTP `:8222` fallback, guarded stream retention overrides in `plugin_nats`, and dynamic **Setup › NATS Bus** UI).
 - **Secrets, providers, KB & control walls:** AES-256-GCM sealed `thermite_secrets` (`src/secrets.ts`), provider catalog and encrypted credentials (`src/providers/`), PostgreSQL 18 FTS (`tsv_en`, `tsv_code`) + `pg_trgm` knowledge search (`src/kb/`), and 3-tier control walls (`wall-tools` with virtual bash and SSRF-safe fetch, `wall-os` with `bwrap`/Seatbelt and egress allowlist proxy, `wall-microsandbox` for `libkrun` microVMs) verified by `selfTest()` on startup.
 
 **Stays out**
@@ -36,6 +36,7 @@ Central Thermite control service (`thermite-control`) owning the PostgreSQL 18 R
 | [`src/kb/`](src/kb/index.ts) | Knowledge collections, content-addressed blobs, chunk indexing (`store.ts`), FTS + `pg_trgm` search (`search.ts`) |
 | [`src/walls/`](src/walls/index.ts) | `wall-tools` (with `virtual-bash.ts` & `ssrf.ts`), `wall-os`, `wall-microsandbox`, path jail (`jail.ts`), Git `worktree.ts` |
 | [`src/plugins/git-sync/`](src/plugins/git-sync/index.ts) | Bundled `git-sync` plugin (GitHub, GitLab, Gitea PR/MR sync, branch push/tag, incremental bundles) |
+| [`src/plugins/nats/`](src/plugins/nats/README.md) | Bundled `nats` plugin (on-demand NATS/JetStream telemetry, `$SYS`/HTTP fallback, restart-persistent stream retention overrides in `plugin_nats`, dynamic **Setup › NATS Bus** UI) |
 
 ## Running / configuration
 
@@ -57,6 +58,7 @@ THERMITE_DATABASE_URL=postgres://thermite:thermite-dev@127.0.0.1:5432/thermite \
 | `THERMITE_DATA_DIR` | `/var/lib/thermite/data` or `.thermite-data` | Root directory for `repos/`, `bundles/`, `worktrees/`, `scratch/`, `snapshots/`, `nats/` |
 | `THERMITE_SECRET_KEY_PATH` | `<dataDir>/secret.key` | 32-byte or 64-hex AES-256-GCM key file (auto-generated `0600` if missing) |
 | `THERMITE_NATS_URL` | `nats://127.0.0.1:4222` | NATS JetStream server URL |
+| `THERMITE_NATS_HTTP_URL` | *(unset)* | Optional NATS HTTP monitoring URL (e.g. `http://127.0.0.1:8222`) used by the bundled `nats` plugin when `$SYS` is unavailable |
 | `THERMITE_NATS_WS_URL` | *(unset)* | Upstream NATS WebSocket URL proxied at `/nats` |
 | `THERMITE_NATS_CONFIG_PATH` | `<dataDir>/nats/users.conf` | Generated NATS auth config path reloaded on runner changes |
 | `THERMITE_NATS_OMIT_JETSTREAM` | *(unset)* | Set to `1` to omit the `jetstream {}` block from generated `users.conf` |

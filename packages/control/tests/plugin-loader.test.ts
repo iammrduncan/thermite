@@ -350,7 +350,12 @@ describe("Generic disk plugin loader (packages/control/src/plugins/loader.ts)", 
       try {
         assert.equal(rt1.pluginHost.getPlugin("p2p-webrtc"), null);
         assert.equal(rt1.server.door.getAction("p2p.status"), undefined);
-        assert.deepEqual((await rt1.server.door.execute("plugins.list", {}, auth)).plugins, []);
+        assert.deepEqual(
+          (await rt1.server.door.execute("plugins.list", {}, auth)).plugins.filter(
+            (p) => p.name !== "nats",
+          ),
+          [],
+        );
 
         // 2. Live install by bare slug ("p2p-webrtc") -> works immediately without restart!
         const inst1 = await rt1.server.door.execute(

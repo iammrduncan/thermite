@@ -3,10 +3,15 @@ import { chmod, lstat, mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   AckPolicy,
+  type ConsumerInfo,
   type ConsumerMessages,
+  type JetStreamAccountStats,
+  JetStreamApiCodes,
   jetstream,
   jetstreamManager,
   type StreamConfig,
+  type StreamInfo,
+  type StreamUpdateConfig,
 } from "@nats-io/jetstream";
 import {
   headers as createNatsHeaders,
@@ -115,7 +120,34 @@ export type NatsControlBusOptions = R<{
   timeoutMs?: number;
   onError?: (err: unknown) => void;
 }>;
+export type NatsSysOp = "VARZ" | "JSZ" | "CONNZ" | "SUBSZ";
+export type JetStreamAccountInfo = JetStreamAccountStats;
+export type StreamSubjectsBoundedResult = R<{
+  subjects: Record<string, number>;
+  total: number;
+  truncated: boolean;
+}>;
+export type NatsAdminBus = R<{
+  readonly servers: readonly string[];
+  getAccountInfo(): Promise<JetStreamAccountInfo>;
+  getStreamInfo(name: B.JetStreamName): Promise<StreamInfo>;
+  getStreamSubjectsBounded(
+    name: B.JetStreamName,
+    opts: { maxSubjects: number; filter?: string },
+  ): Promise<StreamSubjectsBoundedResult>;
+  listStreamConsumers(name: B.JetStreamName): Promise<readonly ConsumerInfo[]>;
+  updateStreamConfig(
+    name: B.JetStreamName,
+    effective: B.NormalizedStreamConfig,
+  ): Promise<StreamInfo>;
+  sysRequest(
+    op: NatsSysOp,
+    payload?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+}>;
 export type ControlBus = {
+  readonly natsAdmin?: NatsAdminBus;
   provisionStreams(): Promise<void>;
   ensureRunnerConsumer(machineId: string): Promise<void>;
   publishEvent(subject: string, payload: unknown, opts?: PublishEventOptions): Promise<void>;
@@ -173,9 +205,200 @@ export function streamSpecToNatsConfig(
   };
 }
 
+export function streamSpecToNatsUpdateConfig(
+  s: B.NormalizedStreamConfig,
+): Partial<StreamUpdateConfig> {
+  return {
+    subjects: [...s.subjects],
+    discard: s.discard as StreamUpdateConfig["discard"],
+    discard_new_per_subject: s.discardNewPerSubject,
+    compression: s.compression as StreamUpdateConfig["compression"],
+    max_age: s.maxAgeSec * 1_000_000_000,
+    max_bytes: s.maxBytes,
+    max_msgs_per_subject: s.maxMsgsPerSubject,
+    max_msg_size: s.maxMsgSizeBytes,
+    duplicate_window: s.duplicateWindowSec * 1_000_000_000,
+  };
+}
+
+export function isNatsStreamNotFound(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as Record<string, unknown>;
+  if (rec.name === "StreamNotFoundError") return true;
+  if (typeof rec.apiError === "function") {
+    try {
+      const apiErr = (rec.apiError as () => Record<string, unknown> | undefined)();
+      if (apiErr?.err_code === JetStreamApiCodes.StreamNotFound) return true;
+    } catch {
+      // ignore non-standard accessor failure
+    }
+  }
+  const apiErr = rec.api_error as Record<string, unknown> | undefined;
+  if (apiErr?.err_code === JetStreamApiCodes.StreamNotFound) return true;
+  return (
+    rec.err_code === JetStreamApiCodes.StreamNotFound ||
+    rec.code === JetStreamApiCodes.StreamNotFound
+  );
+}
+
+export async function provisionJetStreamStreams(streams: {
+  info(name: string): Promise<StreamInfo>;
+  add(cfg: Partial<StreamConfig> & { name: string }): Promise<unknown>;
+  update(name: string, cfg: Partial<StreamUpdateConfig>): Promise<unknown>;
+}): Promise<void> {
+  for (const spec of Object.values(B.JETSTREAM_STREAMS)) {
+    let existing: StreamInfo | null = null;
+    try {
+      existing = await streams.info(spec.name);
+    } catch (err) {
+      if (!isNatsStreamNotFound(err)) throw err;
+    }
+    if (!existing) {
+      await streams.add(streamSpecToNatsConfig(spec));
+      continue;
+    }
+    const liveSubjects = existing.config.subjects ?? [];
+    const missing = spec.subjects.filter((s) => !liveSubjects.includes(s));
+    if (missing.length > 0) {
+      await streams.update(spec.name, { subjects: [...liveSubjects, ...missing] });
+    }
+  }
+}
+
+const MAX_SUBJECT_PAGES = 4;
+const MAX_RAW_SUBJECTS = 1_000;
+
+export async function fetchStreamSubjectsBounded(
+  requestRaw: (subject: string, payload: Uint8Array) => Promise<Uint8Array>,
+  name: B.JetStreamName,
+  opts: { maxSubjects: number; filter?: string },
+): Promise<StreamSubjectsBoundedResult> {
+  const cap = Math.max(1, Math.min(200, Math.trunc(opts.maxSubjects)));
+  const filter = opts.filter?.trim() || ">";
+  const collected = new Map<string, number>();
+  let offset = 0;
+  let reportedTotal = 0;
+  let hitCap = false;
+  let exhausted = false;
+
+  for (let page = 0; page < MAX_SUBJECT_PAGES; page += 1) {
+    const body = enc.encode(
+      JSON.stringify({ subjects_filter: filter, ...(offset > 0 ? { offset } : {}) }),
+    );
+    const raw = await requestRaw(`$JS.API.STREAM.INFO.${name}`, body);
+    const parsed = JSON.parse(dec.decode(raw)) as {
+      total?: number;
+      limit?: number;
+      state?: { subjects?: Record<string, number>; num_subjects?: number };
+      error?: { code?: number; err_code?: number; description?: string };
+    };
+    if (parsed.error) {
+      throw new ThermiteError(
+        "INTERNAL",
+        `JetStream stream info failed for ${name}: ${parsed.error.description ?? parsed.error.code ?? "error"}`,
+      );
+    }
+    const pageSubjects = parsed.state?.subjects ?? {};
+    const entries = Object.entries(pageSubjects);
+    if (typeof parsed.total === "number" && parsed.total > reportedTotal) {
+      reportedTotal = parsed.total;
+    }
+    if (
+      filter === ">" &&
+      typeof parsed.state?.num_subjects === "number" &&
+      parsed.state.num_subjects > reportedTotal
+    ) {
+      reportedTotal = parsed.state.num_subjects;
+    }
+    for (const [subj, count] of entries) {
+      if (!collected.has(subj) && collected.size >= MAX_RAW_SUBJECTS) {
+        hitCap = true;
+        break;
+      }
+      collected.set(subj, typeof count === "number" && count >= 0 ? Math.trunc(count) : 0);
+    }
+    const limit = typeof parsed.limit === "number" ? parsed.limit : 0;
+    if (hitCap) break;
+    if (entries.length === 0 || limit <= 0 || entries.length < limit) {
+      exhausted = true;
+      break;
+    }
+    if (reportedTotal > 0 && collected.size >= reportedTotal) {
+      exhausted = true;
+      break;
+    }
+    offset = limit * (page + 1);
+  }
+
+  const sorted = [...collected.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const total = Math.max(reportedTotal, sorted.length);
+  const top = sorted.slice(0, cap);
+  const subjects: Record<string, number> = {};
+  for (const [subj, count] of top) subjects[subj] = count;
+  const truncated = hitCap || !exhausted || sorted.length < total || sorted.length > cap;
+  return { subjects, total, truncated };
+}
+
+export function unwrapSysReply(raw: Uint8Array, op: NatsSysOp): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(dec.decode(raw));
+  } catch {
+    throw new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} returned invalid JSON.`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} returned unexpected envelope.`);
+  }
+  const env = parsed as { server?: unknown; data?: unknown; error?: unknown };
+  if (env.error) {
+    const e = env.error;
+    const desc =
+      typeof e === "string"
+        ? e
+        : typeof e === "object" && e !== null
+          ? String(
+              (e as Record<string, unknown>).description ??
+                (e as Record<string, unknown>).message ??
+                (e as Record<string, unknown>).code ??
+                "error",
+            )
+          : String(e);
+    throw new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} failed: ${desc}`);
+  }
+  return env.data !== undefined ? env.data : env;
+}
+
+function classifySysError(err: unknown, op: NatsSysOp): ThermiteError {
+  if (err instanceof ThermiteError) return err;
+  const rec = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const code = typeof rec?.code === "string" ? rec.code : "";
+  const msg = err instanceof Error ? err.message : String(err);
+  if (code === "503" || code === "NO_RESPONDERS" || /\b503\b|no responders/i.test(msg)) {
+    return new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} unavailable (503).`, {
+      natsCode: "503",
+    });
+  }
+  if (code === "TIMEOUT" || /timeout/i.test(msg)) {
+    return new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} timed out.`, {
+      natsCode: "TIMEOUT",
+    });
+  }
+  if (
+    code === "PERMISSIONS_VIOLATION" ||
+    code === "AUTHORIZATION_VIOLATION" ||
+    /permissions? violation|authorization violation/i.test(msg)
+  ) {
+    return new ThermiteError("FORBIDDEN", `NATS $SYS ${op} permissions violation.`, {
+      natsCode: "PERMISSIONS_VIOLATION",
+    });
+  }
+  return new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} failed: ${msg}`);
+}
+
 function buildConnOpts(
   opts: NatsControlBusOptions,
   seed: string | Uint8Array,
+  name: string,
 ): NodeConnectionOptions {
   const t = opts.tls;
   const tls = t
@@ -187,6 +410,7 @@ function buildConnOpts(
       }
     : undefined;
   return {
+    name,
     servers: typeof opts.servers === "string" ? opts.servers : [...opts.servers],
     authenticator: nkeyAuthenticator(toSeed(seed)),
     timeout: opts.timeoutMs ?? 5_000,
@@ -214,13 +438,88 @@ export async function writeNatsConfigAtomic(
 }
 
 export async function createNatsControlBus(opts: NatsControlBusOptions): Promise<ControlBus> {
-  const nc = await connect(buildConnOpts(opts, opts.controlSeed));
+  const nc = await connect(buildConnOpts(opts, opts.controlSeed, "control"));
   const js = jetstream(nc);
   const jsm = await jetstreamManager(nc);
   let sysNc: NatsConnection | null = null;
   const subs = new Set<Subscription>();
   const iters = new Set<ConsumerMessages>();
   const reportErr = (err: unknown) => opts.onError?.(err);
+  const serverList = (typeof opts.servers === "string" ? opts.servers.split(",") : opts.servers)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  async function ensureSysConn(): Promise<NatsConnection> {
+    if (!opts.systemSeed) {
+      throw new ThermiteError("SERVICE_UNAVAILABLE", "NATS systemSeed not configured.");
+    }
+    if (!sysNc || sysNc.isClosed()) {
+      sysNc = await connect(buildConnOpts(opts, opts.systemSeed, "system"));
+    }
+    return sysNc;
+  }
+
+  const natsAdmin: NatsAdminBus = {
+    servers: serverList,
+    getAccountInfo: () => jsm.getAccountInfo(),
+    getStreamInfo: (name) => jsm.streams.info(name),
+    getStreamSubjectsBounded: (name, reqOpts) =>
+      fetchStreamSubjectsBounded(
+        async (subject, payload) => {
+          const reply = await nc.request(subject, payload, { timeout: opts.timeoutMs ?? 5_000 });
+          return reply.data;
+        },
+        name,
+        reqOpts,
+      ),
+    async listStreamConsumers(name) {
+      const out: ConsumerInfo[] = [];
+      for await (const c of jsm.consumers.list(name)) out.push(c);
+      return out;
+    },
+    updateStreamConfig: (name, effective) =>
+      jsm.streams.update(name, streamSpecToNatsUpdateConfig(effective)),
+    async sysRequest(op, payload, signal) {
+      if (signal?.aborted) {
+        throw new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} aborted.`);
+      }
+      let conn: NatsConnection;
+      try {
+        conn = await ensureSysConn();
+      } catch (err) {
+        throw classifySysError(err, op);
+      }
+      const serverId = conn.info?.server_id?.trim();
+      if (!serverId) {
+        throw new ThermiteError("SERVICE_UNAVAILABLE", "NATS server_id unavailable for $SYS.");
+      }
+      const subj = `$SYS.REQ.SERVER.${serverId}.${op}`;
+      const data =
+        payload && Object.keys(payload).length > 0
+          ? enc.encode(JSON.stringify(payload))
+          : undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        const reqPromise = conn.request(subj, data, { timeout: opts.timeoutMs ?? 5_000 });
+        const reply = signal
+          ? await Promise.race([
+              reqPromise,
+              new Promise<never>((_, rej) => {
+                onAbort = () =>
+                  rej(new ThermiteError("SERVICE_UNAVAILABLE", `NATS $SYS ${op} aborted.`));
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
+              }),
+            ])
+          : await reqPromise;
+        return unwrapSysReply(reply.data, op);
+      } catch (err) {
+        throw classifySysError(err, op);
+      } finally {
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    },
+  };
 
   function trackSub(
     sub: Subscription,
@@ -245,11 +544,9 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
   }
 
   const bus: ControlBus = {
+    natsAdmin,
     async provisionStreams() {
-      for (const spec of Object.values(B.JETSTREAM_STREAMS)) {
-        const cfg = streamSpecToNatsConfig(spec);
-        await jsm.streams.add(cfg).catch(() => jsm.streams.update(spec.name, cfg));
-      }
+      await provisionJetStreamStreams(jsm.streams);
     },
     async ensureRunnerConsumer(machineId) {
       const id = B.assertSubjectToken(machineId, "machineId");
@@ -324,12 +621,10 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
     async reloadServer() {
       if (!opts.systemSeed)
         throw new ThermiteError("INTERNAL", "NATS systemSeed required for reload");
-      if (!sysNc || sysNc.isClosed()) {
-        sysNc = await connect(buildConnOpts(opts, opts.systemSeed));
-      }
-      const serverId = sysNc.info?.server_id?.trim();
+      const conn = await ensureSysConn();
+      const serverId = conn.info?.server_id?.trim();
       const subj = serverId ? `$SYS.REQ.SERVER.${serverId}.RELOAD` : "$SYS.REQ.SERVER.PING.RELOAD";
-      const reply = await sysNc.request(subj, undefined, {
+      const reply = await conn.request(subj, undefined, {
         timeout: opts.timeoutMs ?? 5_000,
       });
       if (reply.data.byteLength > 0) {

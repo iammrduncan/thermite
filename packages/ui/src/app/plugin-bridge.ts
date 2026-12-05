@@ -49,7 +49,13 @@ type SlotCbs = {
   machine?: Api.MachineSummary;
 };
 export type PluginSlotContext = PluginTabContext & SlotCbs;
-type SlotMeta = { slot: PluginSlotName; label?: string; order?: number; campaignMode?: string };
+type SlotMeta = {
+  slot: PluginSlotName;
+  label?: string;
+  order?: number;
+  campaignMode?: string;
+  width?: "default" | "wide";
+};
 export type PluginSlotSpec = Omit<PluginTabSpec, "label" | "render"> &
   SlotMeta & { render: (ctx: PluginSlotContext) => ReactNode };
 

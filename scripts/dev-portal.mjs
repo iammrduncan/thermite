@@ -18,6 +18,8 @@ import {
   createControlServer,
   createGitSyncPlugin,
   createMatmulSampleBareRepo,
+  createNatsPlugin,
+  createPluginSql,
   createProviderStore,
   createWallToolsPlugin,
   createWorktreeManager,
@@ -26,6 +28,7 @@ import {
   loadProviderCatalog,
   MATMUL_CPU_OPTIMIZED_KERNEL,
   MATMUL_CPU_SAMPLE_YAML,
+  NATS_PLUGIN_MANIFEST,
   normalizeProviderBaseUrl,
   registerDefaultJudge,
   renderNatsUsersConfig,
@@ -544,6 +547,51 @@ const pluginHost = createPluginHost({
   unregisterPluginActions: (p) => doorRef?.unregisterPluginActions(p),
 });
 
+/** @type {import("@thermite/control").SecretsStore | undefined} */
+let secretsRef;
+const getDevPrincipalDirectory = async () => {
+  const mRows = await sql`
+    SELECT machine_id, public_key FROM thermite_machines WHERE status <> 'retired' ORDER BY machine_id
+  `;
+  return [
+    {
+      account: /** @type {"THERMITE"} */ ("THERMITE"),
+      role: "control",
+      nkeyPrefix: `${ctrlPubKey.slice(0, 8)}…`,
+    },
+    {
+      account: /** @type {"SYS"} */ ("SYS"),
+      role: "system",
+      nkeyPrefix: `${sysPubKey.slice(0, 8)}…`,
+    },
+    ...mRows.map((r) => ({
+      account: /** @type {"THERMITE"} */ ("THERMITE"),
+      role: `runner:${String(r.machine_id)}`,
+      nkeyPrefix: `${String(r.public_key).slice(0, 8)}…`,
+    })),
+  ];
+};
+const loadDevNatsPlugin = async () => {
+  if (!secretsRef) throw new Error("Secrets store not ready.");
+  const natsPlugin = createNatsPlugin({
+    bus,
+    natsUrl: "nats://127.0.0.1:4222",
+    getPrincipalDirectory: getDevPrincipalDirectory,
+  });
+  const pluginSql = await createPluginSql(sql, natsPlugin.manifest.name);
+  await pluginHost.load({
+    manifest: natsPlugin.manifest,
+    setup: natsPlugin.setup,
+    sql: pluginSql,
+    secrets: secretsRef.forPlugin(natsPlugin.manifest.name),
+  });
+  return {
+    name: natsPlugin.manifest.name,
+    version: natsPlugin.manifest.version,
+    description: natsPlugin.manifest.description,
+  };
+};
+
 const ctl = await createControlServer({
   sql,
   bus,
@@ -560,11 +608,33 @@ const ctl = await createControlServer({
     systemPubKey: sysPubKey,
   },
   noAuthLoopback: false,
+  bundledPluginManifests: [NATS_PLUGIN_MANIFEST],
+  onPluginInstall: async ({ source }) => {
+    const clean = source.trim();
+    if (clean === "nats" || clean === "bundled:nats" || clean === "@thermite/plugin-nats") {
+      if (pluginHost.getPlugin("nats")) await pluginHost.unload("nats");
+      return loadDevNatsPlugin();
+    }
+    return null;
+  },
+  onPluginUninstall: async (pluginName) => {
+    if (pluginHost.getPlugin(pluginName)) await pluginHost.unload(pluginName);
+  },
+  onPluginSetEnabled: async (pluginName, enabled) => {
+    if (!enabled) {
+      if (pluginHost.getPlugin(pluginName)) await pluginHost.unload(pluginName);
+      return;
+    }
+    if (pluginName === "nats" && !pluginHost.getPlugin("nats")) {
+      await loadDevNatsPlugin();
+    }
+  },
   devDemoTokens: () => demoPayload,
   testProvider: createPlaygroundTestProvider(() => providerStoreRef),
 });
 doorRef = ctl.door;
 providerStoreRef = ctl.providerStore;
+secretsRef = ctl.secrets;
 
 // 1. Bootstrap dev owner account
 await bootstrapOwner(sql, "owner", "thermite-dev");
@@ -1244,6 +1314,14 @@ await sql`INSERT INTO thermite_plugins (name,version,description,source,settings
 const gitSyncActionNames = Array.from(pluginHost.actions.keys())
   .filter((name) => name.startsWith("git-sync."))
   .join(", ");
+
+const devNats = await loadDevNatsPlugin();
+await sql`INSERT INTO thermite_plugins (name,version,description,source,settings,enabled)
+  VALUES (${devNats.name},${devNats.version},${devNats.description},${"bundled:nats"},'{}'::jsonb,TRUE)
+  ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version,description=EXCLUDED.description,enabled=TRUE`;
+await sql`INSERT INTO thermite_settings (section, value, updated_at)
+  VALUES ('plugins_bootstrap', ${JSON.stringify({ seeded: true, slugs: ["nats"], bundledSeededSlugs: ["nats"] })}::jsonb, NOW())
+  ON CONFLICT (section) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`;
 
 const judgeCalibration = await registerDefaultJudge(pluginHost, {
   aaBlocks: [

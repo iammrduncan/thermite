@@ -68,6 +68,7 @@ describe("ThermiteError", () => {
       CONFLICT: 409,
       RATE_LIMITED: 429,
       INTERNAL: 500,
+      SERVICE_UNAVAILABLE: 503,
     };
 
     for (const [code, status] of Object.entries(expected) as [ThermiteErrorCode, number][]) {

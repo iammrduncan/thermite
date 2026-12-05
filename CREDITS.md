@@ -110,6 +110,18 @@ Thermite v1's domain-agnostic Core Pluggable Artifact Staging System (`packages/
 
 Existing credited works above and below also informed this phase (zero code copied): **`Podman`** & **`Docker`** (engine-managed named volumes `volume create` / `-v name:/target:ro` / `volume rm` for zero host-FS artifact writes in `container_volume` mode), **`Ollama`** (MIT; opt-in local `~/.ollama/models` manifest/blob discovery in `runner_host` mode and single-file `manifest.json` referencing verified SHA-256 blobs), **`llama.cpp`** (offline GGUF consumption), **`MLflow`** & **`Weights & Biases`** (immutable versioned artifact manifests and per-run lineage provenance), and **`SkyPilot`** (`file_mounts`) & **`Ray`** (`runtime_env`, declarative read-only artifact mounts separated from job execution containers).
 
+### Thermite v1 Bundled `nats` Core Plugin (Prior Art Studied)
+
+The bundled `nats` observability and stream-tuning plugin (`packages/control/src/plugins/nats/`) and Core stream-override seams (`packages/core/src/bus/streams.ts`) drew on the following public works (studied for operator workflows, monitoring semantics, and UI patterns only; zero code copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [`natscli`](https://github.com/nats-io/natscli) | The NATS authors | Apache-2.0 | Operator mental model separating broker overview (`nats server report`), stream/consumer inspection (`nats stream info`), and mutable vs. immutable stream configuration (`nats stream edit`) across **Setup › NATS Bus** and `thermite nats` CLI actions. |
+| [`NUI`](https://github.com/nats-nui/nui) | NATS NUI authors | Unlicense | Tabular browser inspection of JetStream streams, consumer delivery configuration (`ack_wait`, `max_deliver`), and filtered connections/subscriptions without shipping a standalone broker-management app. |
+| [`prometheus-nats-exporter`](https://github.com/nats-io/prometheus-nats-exporter) | The NATS authors | Apache-2.0 | Monitoring endpoint mapping (`/varz`, `/jsz`, `/connz`, `/subsz`) and monotonic counter-vs-gauge separation (`in_msgs`/`out_msgs`/`in_bytes`/`out_bytes`) for lazy on-demand rate deltas with server-restart guards (`{ serverId, start }`) instead of a continuous scrape daemon. |
+
+Existing credited works above and below also informed this phase (zero code copied beyond the pinned `@nats-io/*` clients and `nats:2.15.1-alpine` image already listed): **`nats-server`** & **[NATS Docs](https://docs.nats.io)** (`$SYS.REQ.SERVER.<id>.{VARZ,JSZ,CONNZ,SUBSZ}` envelopes, HTTP `:8222` monitoring, `$JS.API` stream update/purge semantics, and `max_payload` ceilings), **`nats.js`** (`@nats-io/{jetstream,nats-core,transport-node}`), and **`nkeys.js`** (`@nats-io/nkeys`).
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

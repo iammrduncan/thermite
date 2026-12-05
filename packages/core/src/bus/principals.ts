@@ -98,7 +98,7 @@ export const systemPrincipal = (): NKeyPrincipalSpec =>
     "SYS",
     "system",
     "system",
-    ["RELOAD", "VARZ", "CONNZ", "JSZ"].map((op) => `$SYS.REQ.SERVER.*.${op}`),
+    ["RELOAD", "VARZ", "CONNZ", "JSZ", "SUBSZ"].map((op) => `$SYS.REQ.SERVER.*.${op}`),
     ["_INBOX.>"],
   );
 

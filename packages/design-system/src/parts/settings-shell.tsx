@@ -25,6 +25,7 @@ export function SettingsShell({
   onSelect,
   header,
   error,
+  size = "default",
   className,
   children,
 }: {
@@ -34,6 +35,7 @@ export function SettingsShell({
   onSelect?: (id: string, event: MouseEvent<HTMLElement>) => void;
   header?: ReactNode;
   error?: string;
+  size?: "default" | "wide";
   className?: string;
   children: ReactNode;
 }) {
@@ -99,7 +101,12 @@ export function SettingsShell({
           })}
         </nav>
         <div className="min-w-0 flex-1 overflow-y-auto px-4 py-6">
-          <div className="mx-auto grid min-w-0 max-w-xl grid-cols-1 gap-5">
+          <div
+            className={cn(
+              "mx-auto grid min-w-0 grid-cols-1 gap-5",
+              size === "wide" ? "max-w-4xl" : "max-w-xl",
+            )}
+          >
             {error && (
               <p
                 role="alert"

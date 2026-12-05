@@ -145,6 +145,7 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   const mid = opts.machineId;
   const auth = nkeyAuthenticator(seedBytes);
   const base = {
+    name: `runner:${mid}`,
     authenticator: auth,
     inboxPrefix: `_INBOX.m.${mid}`,
     timeout: opts.connectTimeoutMs ?? 3_000,

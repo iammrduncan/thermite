@@ -720,6 +720,7 @@ test("two-account 5-principal security matrix enforces least-privilege boundarie
     "$SYS.REQ.SERVER.PING.VARZ",
     "$SYS.REQ.SERVER.PING.CONNZ",
     "$SYS.REQ.SERVER.PING.JSZ",
+    "$SYS.REQ.SERVER.PING.SUBSZ",
   ]) {
     assert.equal(isPrincipalAllowed(system, "publish", okPub), true, `system allow pub ${okPub}`);
   }

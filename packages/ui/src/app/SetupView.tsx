@@ -1399,6 +1399,26 @@ function SystemTab() {
   );
 }
 
+function SetupSlotBody({
+  slot,
+  client,
+  onSelect,
+}: {
+  slot: Bridge.PluginSlotSpec;
+  client: ThermiteClient;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <>
+      {slot.render({
+        client,
+        pluginId: slot.id,
+        navigate: (h) => Bridge.goPluginHash(h, onSelect),
+      })}
+    </>
+  );
+}
+
 export function SetupView({
   client,
   colorMode,
@@ -1438,6 +1458,7 @@ export function SetupView({
       activeId={tab}
       onSelect={onSelect}
       error={error}
+      size={activeSlot?.width ?? "default"}
       header={
         <M.WorkbenchBar
           title="Setup"
@@ -1464,11 +1485,11 @@ export function SetupView({
         />
       )}
       {tab === "system" && <SystemTab />}
-      {activeSlot?.render({
-        client,
-        pluginId: activeSlot.id,
-        navigate: (h) => Bridge.goPluginHash(h, onSelect),
-      })}
+      {activeSlot && (
+        <Bridge.PluginErrorBoundary key={activeSlot.id} pluginName={activeSlot.pluginName}>
+          <SetupSlotBody slot={activeSlot} client={client} onSelect={onSelect} />
+        </Bridge.PluginErrorBoundary>
+      )}
     </M.SettingsShell>
   );
 }
