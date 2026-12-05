@@ -1028,11 +1028,12 @@ try {
           await page.goto(`${ctl.url}/#/runs/${rPrep.runId}`, { waitUntil: "domcontentloaded" });
           await page.getByTestId("runtime-preparing-screen").waitFor({ state: "visible" });
           await page.getByTestId("prepare-stage-prepare_artifacts").waitFor({ state: "visible" });
-          const stage1Txt =
-            (await page.getByTestId("prepare-stage-prepare_artifacts").textContent()) ?? "";
+          const stage1El = page.getByTestId("prepare-stage-prepare_artifacts");
+          const stage1Txt = (await stage1El.textContent()) ?? "";
           assert(
-            stage1Txt.includes("1. Stage & verify artifacts"),
-            `${lbl}: expected Stage 1 label, got "${stage1Txt}"`,
+            stage1Txt.includes("Stage & verify artifacts") &&
+              (await stage1El.getAttribute("data-step-state")) === "active",
+            `${lbl}: expected active Stage 1 StepFlow item, got "${stage1Txt}"`,
           );
           await page.getByTestId("runtime-prepare-artifacts").waitFor({ state: "visible" });
           await page.getByTestId(`prepare-artifact-row-${pinnedSlug}`).waitFor({

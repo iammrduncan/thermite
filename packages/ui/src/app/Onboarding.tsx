@@ -172,9 +172,20 @@ export function Onboarding({
 
   return (
     <M.Lone kind={step === 1 ? "form" : "detail"} brand={<Mark />} name="Thermite" sentence={title}>
-      <p className="text-center text-xs text-quiet tabular-nums">
-        Step {step} of 3 · {step === 1 ? "Account" : step === 2 ? "Provider" : "Campaign"}
-      </p>
+      <M.StepFlow
+        compact
+        label="Onboarding steps"
+        data-testid="onboarding-step-flow"
+        steps={[
+          { id: "account", label: "Account", status: step > 1 ? "done" : "active" },
+          {
+            id: "provider",
+            label: "Provider",
+            status: step > 2 ? "done" : step === 2 ? "active" : "pending",
+          },
+          { id: "campaign", label: "Campaign", status: step === 3 ? "active" : "pending" },
+        ]}
+      />
       {step === 1 && (
         <M.Form onSubmit={onAuth}>
           <FieldInput

@@ -414,3 +414,211 @@ html[data-resizing] iframe {
     display: none;
   }
 }
+
+/*
+ * Magnesium Instrument Track (step-flow.tsx): connected squircle nodes + directional 3 px rail.
+ * Horizontal CSS grid at >= 640 px, clean vertical rail below 640 px; all motion respects
+ * prefers-reduced-motion.
+ */
+@keyframes mg-step-dash {
+  to {
+    stroke-dashoffset: -84;
+  }
+}
+@keyframes mg-step-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+@keyframes mg-step-scan-x {
+  0% {
+    transform: translateX(-100%) scaleX(0.45);
+  }
+  50% {
+    transform: translateX(65%) scaleX(0.65);
+  }
+  100% {
+    transform: translateX(220%) scaleX(0.45);
+  }
+}
+@keyframes mg-step-scan-y {
+  0% {
+    transform: translateY(-100%) scaleY(0.45);
+  }
+  50% {
+    transform: translateY(65%) scaleY(0.65);
+  }
+  100% {
+    transform: translateY(220%) scaleY(0.45);
+  }
+}
+@keyframes mg-step-pop {
+  0% {
+    transform: scale(0.74);
+    opacity: 0.25;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.mg-step-flow {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+}
+.mg-step-item {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.75rem;
+  min-width: 0;
+}
+.mg-step-rail-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  align-self: stretch;
+}
+.mg-step-trace {
+  position: absolute;
+  inset: -1px;
+  width: calc(100% + 2px);
+  height: calc(100% + 2px);
+  pointer-events: none;
+}
+.mg-step-trace-bg {
+  stroke: var(--brand-accent);
+  stroke-opacity: 0.28;
+  stroke-width: 1.25;
+}
+.mg-step-trace-fg {
+  stroke: var(--brand-accent);
+  stroke-width: 1.75;
+  stroke-dasharray: 26 58;
+  stroke-linecap: round;
+  animation: mg-step-dash 1.5s linear infinite;
+}
+.mg-step-pop {
+  animation: mg-step-pop 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mg-step-conn {
+  flex: 1;
+  width: 2.5px;
+  min-height: 1.25rem;
+  margin-top: 4px;
+  margin-bottom: -0.75rem;
+  border-radius: 2px;
+  background: var(--border);
+  position: relative;
+  overflow: hidden;
+}
+.mg-step-conn-bar {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 0%;
+  background: transparent;
+  transition:
+    height 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms ease;
+}
+.mg-step-bar-done {
+  height: 100%;
+  background: var(--good);
+}
+.mg-step-bar-det {
+  height: var(--mg-step-pct, 0%);
+  background: var(--working);
+}
+.mg-step-bar-indet {
+  height: 45%;
+  background: var(--brand-accent);
+  animation: mg-step-scan-y 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.mg-step-bar-fail {
+  height: 32%;
+  background: var(--wrong);
+}
+
+@media (min-width: 640px) {
+  .mg-step-flow {
+    grid-template-columns: repeat(var(--mg-step-count, 4), minmax(0, 1fr));
+    gap: 0;
+  }
+  .mg-step-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.5rem;
+    padding-right: 1rem;
+  }
+  .mg-step-item:last-child {
+    padding-right: 0;
+  }
+  .mg-step-rail-row {
+    flex-direction: row;
+    align-items: center;
+    align-self: auto;
+  }
+  .mg-step-conn {
+    width: auto;
+    height: 3px;
+    min-height: 0;
+    margin-top: 0;
+    margin-bottom: 0;
+    margin-left: 6px;
+    margin-right: -1rem;
+  }
+  .mg-step-conn-bar {
+    inset-inline: auto;
+    inset-block: 0;
+    left: 0;
+    height: 100%;
+    width: 0%;
+  }
+  .mg-step-bar-done {
+    width: 100%;
+  }
+  .mg-step-bar-det {
+    width: var(--mg-step-pct, 0%);
+    overflow: hidden;
+  }
+  .mg-step-bar-det::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.5), transparent);
+    background-size: 200% 100%;
+    animation: mg-step-shimmer 1.4s linear infinite;
+  }
+  .mg-step-bar-indet {
+    width: 45%;
+    animation: mg-step-scan-x 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  .mg-step-bar-fail {
+    width: 32%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mg-step-trace-fg {
+    stroke-dasharray: none;
+    animation: none;
+  }
+  .mg-step-pop {
+    animation: none;
+  }
+  .mg-step-bar-det::after {
+    animation: none;
+    background: none;
+  }
+  .mg-step-bar-indet {
+    animation: none;
+    width: 55%;
+  }
+}

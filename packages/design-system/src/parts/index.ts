@@ -26,6 +26,7 @@ export * from "./stat.tsx";
 export * from "./states.tsx";
 export * from "./steering-composer.tsx";
 export * from "./step-chart.tsx";
+export * from "./step-flow.tsx";
 export * from "./tabs.tsx";
 export * from "./thread-viewport.tsx";
 export * from "./tone.ts";

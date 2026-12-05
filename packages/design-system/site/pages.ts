@@ -183,6 +183,11 @@ export const PAGES: Page[] = [
         title: "Change direction",
         rule: "Green means better and red means worse regardless of arrow direction.",
       },
+      {
+        file: "step-flow",
+        title: "StepFlow",
+        rule: "Magnesium Instrument Track for multi-step pipelines and setup wizards: tight 5 px squircle nodes, animated SVG perimeter trace on the active node, 3 px directional rail with determinate % or indeterminate scanning progress, and automatic vertical stacking on narrow viewports.",
+      },
     ],
   },
   {

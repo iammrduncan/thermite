@@ -625,42 +625,63 @@ export function BootstrapView({
               </div>
             </div>
 
-            {/* Stage progress pills */}
-            <div className="flex flex-wrap items-center gap-2 border-t pt-3">
-              {DEFAULT_STAGES.map((st, idx) => {
-                const isCurrent = st.id === activeStage;
-                const isDone =
-                  stream.seenStages.includes(st.id) &&
-                  !isCurrent &&
-                  (activeIdx === -1 || idx < activeIdx);
-                const tone: M.Tone = isCurrent ? "working" : isDone ? "good" : "none";
-                return (
-                  <span
-                    key={st.id}
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs ${
-                      isCurrent
-                        ? "border-brand-accent bg-brand-accent-tint font-semibold text-foreground"
-                        : isDone
-                          ? "border-border bg-sidebar text-foreground"
-                          : "border-border bg-background text-quiet"
-                    }`}
-                  >
-                    <M.Dot tone={tone} className="size-1.5" />
-                    {st.label}
+            {/* Connected Magnesium Instrument Track */}
+            <div className="border-t pt-3.5">
+              <M.StepFlow
+                label="Bootstrap stages"
+                data-testid="bootstrap-step-flow"
+                trailing={
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-quiet">
+                    <M.Dot
+                      tone={
+                        liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "needs"
+                      }
+                      className="size-1.5"
+                    />
+                    {liveStatus === "open"
+                      ? "LIVE"
+                      : liveStatus === "error"
+                        ? "RECONNECTING"
+                        : "CONNECTING"}
                   </span>
-                );
-              })}
-              <span className="ml-auto inline-flex items-center gap-1.5 font-mono text-[11px] text-quiet">
-                <M.Dot
-                  tone={liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "needs"}
-                  className="size-1.5"
-                />
-                {liveStatus === "open"
-                  ? "LIVE"
-                  : liveStatus === "error"
-                    ? "RECONNECTING"
-                    : "CONNECTING"}
-              </span>
+                }
+                steps={DEFAULT_STAGES.map((st, idx): M.StepFlowItem => {
+                  const isCurrent = st.id === activeStage;
+                  const isDone =
+                    stream.seenStages.includes(st.id) &&
+                    !isCurrent &&
+                    (activeIdx === -1 || idx < activeIdx);
+                  const status: M.StepFlowStatus = isCurrent
+                    ? teacherError
+                      ? "failed"
+                      : "active"
+                    : isDone
+                      ? "done"
+                      : "pending";
+                  return {
+                    id: st.id,
+                    label: st.label,
+                    status,
+                    detail:
+                      status === "active"
+                        ? stream.stageMessage || "Running"
+                        : status === "done"
+                          ? "Complete"
+                          : status === "failed"
+                            ? "Failed"
+                            : "Queued",
+                    meta:
+                      status === "active"
+                        ? formatElapsed(startedAtMs, nowMs)
+                        : status === "failed"
+                          ? "ERR"
+                          : status === "done"
+                            ? "OK"
+                            : "—",
+                    testId: `bootstrap-stage-${st.id}`,
+                  };
+                })}
+              />
             </div>
 
             {(bootstrap?.objective || bootstrap?.repoUrl) && (

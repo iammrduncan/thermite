@@ -550,16 +550,16 @@ function shortDigest(digest?: string): string {
 }
 
 const RUNTIME_PREPARE_STAGES = [
-  { id: "prepare_image", label: "1. Prepare image online (zero secrets)" },
-  { id: "allocate_device", label: "2. Allocate device" },
-  { id: "verify_wall", label: "3. Offline wall ready" },
+  { id: "prepare_image", label: "Prepare image online" },
+  { id: "allocate_device", label: "Allocate device" },
+  { id: "verify_wall", label: "Offline wall ready" },
 ] as const;
 
 const RUNTIME_PREPARE_STAGES_WITH_ARTIFACTS = [
-  { id: "prepare_artifacts", label: "1. Stage & verify artifacts" },
-  { id: "prepare_image", label: "2. Prepare image online (zero secrets)" },
-  { id: "allocate_device", label: "3. Allocate device" },
-  { id: "verify_wall", label: "4. Offline wall ready" },
+  { id: "prepare_artifacts", label: "Stage & verify artifacts" },
+  { id: "prepare_image", label: "Prepare image online" },
+  { id: "allocate_device", label: "Allocate device" },
+  { id: "verify_wall", label: "Offline wall ready" },
 ] as const;
 
 function formatArtifactBytes(bytes: number): string {
@@ -752,6 +752,91 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
         ? "runtime.dockerfile_inline (Judge Snapshot)"
         : prep?.image || "Runner default container";
 
+  const totalArtBytes = artifactRows.reduce((sum, a) => sum + (a.bytesTotal ?? 0), 0);
+  const doneArtBytes = artifactRows.reduce(
+    (sum, a) =>
+      sum + (a.stage === "cached" ? (a.bytesTotal ?? a.bytesDone ?? 0) : (a.bytesDone ?? 0)),
+    0,
+  );
+  const artPct =
+    totalArtBytes > 0
+      ? Math.min(100, Math.round((doneArtBytes / totalArtBytes) * 100))
+      : artifactRows.length > 0 && artifactRows.every((a) => a.stage === "cached")
+        ? 100
+        : undefined;
+  const activeArtRate = formatTransferRate(
+    artifactRows.find((a) => a.stage === "downloading" && (a.rateBps ?? 0) > 0)?.rateBps,
+  );
+  const elapsedLabel = formatElapsedMmSs(startedAtMs, nowMs);
+  const isPrepFailed = prep?.status === "failed";
+  const allReady = stage === "ready";
+  const stepFlowItems: M.StepFlowItem[] = activeStages.map((st, idx) => {
+    const status: M.StepFlowStatus = allReady
+      ? "done"
+      : idx < stageIdx
+        ? "done"
+        : idx === stageIdx
+          ? isPrepFailed
+            ? "failed"
+            : "active"
+          : "pending";
+    let detail: string = status === "done" ? "Complete" : status === "failed" ? "Failed" : "Queued";
+    let progressPct: number | undefined;
+    if (st.id === "prepare_artifacts") {
+      if (status === "done") {
+        detail =
+          totalArtBytes > 0
+            ? `${formatArtifactBytes(totalArtBytes)} · verified`
+            : `${artifactRows.length} verified`;
+      } else if (status === "active") {
+        const verifying = artifactRows.some((a) => a.stage === "verifying");
+        if (verifying) {
+          detail = "Verifying SHA-256";
+          progressPct = 100;
+        } else if (artPct !== undefined) {
+          detail = activeArtRate ? `${artPct}% · ${activeArtRate}` : `${artPct}%`;
+          progressPct = artPct;
+        } else {
+          detail = "Resolving manifest";
+        }
+      } else if (status === "failed") {
+        detail = prep?.detail ? prep.detail.slice(0, 48) : "Artifact sync failed";
+      }
+    } else if (status === "active") {
+      detail =
+        st.id === "prepare_image"
+          ? "Zero-secret online build"
+          : st.id === "allocate_device"
+            ? "Binding runner devices"
+            : "Checking egress block";
+    } else if (status === "done") {
+      detail =
+        st.id === "prepare_image"
+          ? prep?.imageDigest
+            ? shortDigest(prep.imageDigest)
+            : "Image ready"
+          : st.id === "allocate_device"
+            ? "Devices reserved"
+            : "Wall verified";
+    }
+    return {
+      id: st.id,
+      label: st.label,
+      status,
+      detail,
+      meta:
+        status === "active"
+          ? elapsedLabel
+          : status === "failed"
+            ? "ERR"
+            : status === "done"
+              ? "OK"
+              : "—",
+      ...(progressPct !== undefined ? { progressPct } : {}),
+      testId: `prepare-stage-${st.id}`,
+    };
+  });
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div
@@ -775,7 +860,7 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                   ) : null}
                 </h2>
                 <P.Badge variant="outline" className="font-mono text-xs tabular-nums">
-                  {formatElapsedMmSs(startedAtMs, nowMs)}
+                  {elapsedLabel}
                 </P.Badge>
                 {storageTargetLabel && (
                   <P.Badge
@@ -793,32 +878,7 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                   : "Runs once per OCI digest before Attempt 1 (or after a Tier 3 runtime edit), then caches locally on the runner. Attempts stay blocked until the digest is pinned and the offline wall is verified."}
               </p>
             </div>
-          </div>
-
-          {/* Stage progress strip (3 stages normally, 4 when artifact mounts exist) */}
-          <div className="flex flex-wrap items-center gap-2 border-t pt-3">
-            {activeStages.map((st, idx) => {
-              const isCurrent = idx === stageIdx;
-              const isDone = idx < stageIdx;
-              const tone: M.Tone = isCurrent ? "working" : isDone ? "good" : "none";
-              return (
-                <span
-                  key={st.id}
-                  data-testid={`prepare-stage-${st.id}`}
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs ${
-                    isCurrent
-                      ? "border-brand-accent bg-brand-accent-tint font-semibold text-foreground"
-                      : isDone
-                        ? "border-border bg-sidebar text-foreground"
-                        : "border-border bg-background text-quiet"
-                  }`}
-                >
-                  <M.Dot tone={tone} className="size-1.5" />
-                  {st.label}
-                </span>
-              );
-            })}
-            <span className="ml-auto inline-flex items-center gap-1.5 font-mono text-[11px] text-quiet">
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-quiet">
               <M.Dot
                 tone={liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "needs"}
                 className="size-1.5"
@@ -829,6 +889,15 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                   ? "RECONNECTING"
                   : "CONNECTING"}
             </span>
+          </div>
+
+          {/* Connected Magnesium Instrument Track (3 stages normally, 4 when artifact mounts exist) */}
+          <div className="border-t pt-3.5">
+            <M.StepFlow
+              label="Runtime preparation stages"
+              data-testid="runtime-prepare-step-flow"
+              steps={stepFlowItems}
+            />
           </div>
 
           {/* Per-artifact staging & SHA-256 verification progress */}
