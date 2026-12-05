@@ -513,13 +513,21 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       );
     }
     const createArgs = [engine, "volume", "create"];
+    if (engine === "podman") {
+      createArgs.push("--ignore");
+    }
     for (const [k, v] of Object.entries(spec.labels ?? {})) {
       if (!k || k.includes("\0") || v.includes("\0")) continue;
       createArgs.push("--label", `${k}=${v}`);
     }
     createArgs.push(volumeName);
     const createRes = await exec(createArgs, { timeoutMs: 30_000, signal: stageOpts?.signal });
-    if (createRes.exitCode !== 0 || createRes.timedOut || createRes.cancelled) {
+    const alreadyExists =
+      createRes.exitCode !== 0 &&
+      !createRes.timedOut &&
+      !createRes.cancelled &&
+      /already exists/i.test(`${createRes.stderr}\n${createRes.stdout}`);
+    if ((createRes.exitCode !== 0 && !alreadyExists) || createRes.timedOut || createRes.cancelled) {
       const detail = createRes.cancelled
         ? "cancelled"
         : createRes.timedOut

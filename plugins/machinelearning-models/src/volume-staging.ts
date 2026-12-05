@@ -213,12 +213,28 @@ async function main() {
   }
 
   await fsp.mkdir(STAGING, { recursive: true, mode: 0o700 });
-  const verifiedFiles = [];
+  const verifiedFiles = new Array(cfg.files.length);
+  const inFlightBytes = new Map();
   let completedBytes = 0;
+  let networkBytes = 0;
   let lastReportAt = Date.now();
-  let lastReportBytes = 0;
+  let lastReportNetBytes = 0;
+  const totalDoneNow = () => {
+    let sum = completedBytes;
+    for (const v of inFlightBytes.values()) sum += v;
+    return sum;
+  };
+  const maybeReport = (force) => {
+    const nowMs = Date.now();
+    if (!force && nowMs - lastReportAt < 1500) return;
+    const dtSec = Math.max(0.001, (nowMs - lastReportAt) / 1000);
+    const rateBps = Math.max(0, (networkBytes - lastReportNetBytes) / dtSec);
+    emitProgress("downloading", totalDoneNow(), rateBps);
+    lastReportAt = nowMs;
+    lastReportNetBytes = networkBytes;
+  };
 
-  for (let i = 0; i < cfg.files.length; i++) {
+  async function processFile(i) {
     const f = cfg.files[i];
     const rel = safeRel(f.path);
     const part = path.join(STAGING, i + ".part");
@@ -226,22 +242,18 @@ async function main() {
     await fsp.mkdir(path.dirname(finalPath), { recursive: true, mode: 0o755 });
 
     // Resume-friendly per-file skip if already downloaded & verified on this volume.
-    let reused = false;
     try {
       const existingStat = await fsp.stat(finalPath);
       if (existingStat.isFile() && (!f.sizeBytes || existingStat.size === f.sizeBytes)) {
         const existingHash = await hashExistingFile(finalPath);
         if (!f.sha256 || existingHash.sha === f.sha256.toLowerCase()) {
           completedBytes += existingHash.bytes;
-          verifiedFiles.push({ path: rel, sizeBytes: existingHash.bytes, sha256: existingHash.sha });
-          reused = true;
+          verifiedFiles[i] = { path: rel, sizeBytes: existingHash.bytes, sha256: existingHash.sha };
+          maybeReport(false);
+          return;
         }
       }
     } catch {}
-    if (reused) {
-      emitProgress("downloading", completedBytes, 0);
-      continue;
-    }
 
     let downloadUrl = f.directUrl;
     let inlineBuf = f.inlineBase64 ? Buffer.from(f.inlineBase64, "base64") : null;
@@ -270,62 +282,70 @@ async function main() {
 
     const hash = crypto.createHash("sha256");
     let bytes = 0;
-    if (inlineBuf) {
-      hash.update(inlineBuf);
-      bytes = inlineBuf.byteLength;
-      await fsp.writeFile(part, inlineBuf, { mode: 0o600 });
-    } else {
-      if (!downloadUrl) throw new Error("Missing download URL for " + rel);
-      const res = await fetchWithValidatedRedirects(downloadUrl, cfg.sourceKind === "huggingface");
-      if (!res.ok) throw new Error("Download failed HTTP " + res.status + " for " + rel);
-      const fh = await fsp.open(part, "w", 0o600);
-      try {
-        for await (const chunk of res.body) {
-          const buf = Buffer.from(chunk);
-          hash.update(buf);
-          await fh.write(buf, 0, buf.length);
-          bytes += buf.length;
-          const nowMs = Date.now();
-          if (nowMs - lastReportAt >= 1500) {
-            const totalDone = completedBytes + bytes;
-            const dtSec = Math.max(0.001, (nowMs - lastReportAt) / 1000);
-            const rateBps = (totalDone - lastReportBytes) / dtSec;
-            emitProgress("downloading", totalDone, rateBps);
-            lastReportAt = nowMs;
-            lastReportBytes = totalDone;
+    inFlightBytes.set(i, 0);
+    try {
+      if (inlineBuf) {
+        hash.update(inlineBuf);
+        bytes = inlineBuf.byteLength;
+        networkBytes += bytes;
+        inFlightBytes.set(i, bytes);
+        await fsp.writeFile(part, inlineBuf, { mode: 0o600 });
+      } else {
+        if (!downloadUrl) throw new Error("Missing download URL for " + rel);
+        const res = await fetchWithValidatedRedirects(downloadUrl, cfg.sourceKind === "huggingface");
+        if (!res.ok) throw new Error("Download failed HTTP " + res.status + " for " + rel);
+        const fh = await fsp.open(part, "w", 0o600);
+        try {
+          for await (const chunk of res.body) {
+            const buf = Buffer.from(chunk);
+            hash.update(buf);
+            await fh.write(buf, 0, buf.length);
+            bytes += buf.length;
+            networkBytes += buf.length;
+            inFlightBytes.set(i, bytes);
+            maybeReport(false);
           }
+          await fh.sync();
+        } finally {
+          await fh.close();
         }
-        await fh.sync();
-      } finally {
-        await fh.close();
       }
-    }
-    const sha = hash.digest("hex");
-    if (f.sizeBytes && bytes !== f.sizeBytes) {
-      await fsp.rm(part, { force: true });
-      throw new Error("Size mismatch on " + rel + " (expected " + f.sizeBytes + ", got " + bytes + ")");
-    }
-    if (f.sha256 && sha !== f.sha256.toLowerCase()) {
-      await fsp.rm(part, { force: true });
-      throw new Error("SHA-256 mismatch on " + rel);
-    }
-    if (cfg.requireSha256 && !f.sha256 && !sha) {
-      await fsp.rm(part, { force: true });
-      throw new Error("Missing SHA-256 for " + rel);
-    }
-    await fsp.chmod(part, 0o444);
-    await fsp.rename(part, finalPath);
-    completedBytes += bytes;
-    verifiedFiles.push({ path: rel, sizeBytes: bytes, sha256: sha });
-    const nowMs = Date.now();
-    if (nowMs - lastReportAt >= 500 || i === cfg.files.length - 1) {
-      const dtSec = Math.max(0.001, (nowMs - lastReportAt) / 1000);
-      const rateBps = (completedBytes - lastReportBytes) / dtSec;
-      emitProgress("downloading", completedBytes, rateBps);
-      lastReportAt = nowMs;
-      lastReportBytes = completedBytes;
+      const sha = hash.digest("hex");
+      if (f.sizeBytes && bytes !== f.sizeBytes) {
+        await fsp.rm(part, { force: true });
+        throw new Error("Size mismatch on " + rel + " (expected " + f.sizeBytes + ", got " + bytes + ")");
+      }
+      if (f.sha256 && sha !== f.sha256.toLowerCase()) {
+        await fsp.rm(part, { force: true });
+        throw new Error("SHA-256 mismatch on " + rel);
+      }
+      if (cfg.requireSha256 && !f.sha256 && !sha) {
+        await fsp.rm(part, { force: true });
+        throw new Error("Missing SHA-256 for " + rel);
+      }
+      await fsp.chmod(part, 0o444);
+      await fsp.rename(part, finalPath);
+      inFlightBytes.delete(i);
+      completedBytes += bytes;
+      verifiedFiles[i] = { path: rel, sizeBytes: bytes, sha256: sha };
+      maybeReport(false);
+    } catch (err) {
+      inFlightBytes.delete(i);
+      throw err;
     }
   }
+
+  let cursor = 0;
+  const concurrency = Math.max(1, Math.min(4, cfg.files.length));
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (cursor < cfg.files.length) {
+        const idx = cursor++;
+        await processFile(idx);
+      }
+    }),
+  );
+  maybeReport(true);
   await fsp.rm(STAGING, { recursive: true, force: true });
   const manifest = { ...cfg.manifestBase, verifiedAt: new Date().toISOString(), totalBytes: verifiedFiles.reduce((s, x) => s + x.sizeBytes, 0), files: verifiedFiles };
   const mPath = path.join(STAGE, "manifest.json");

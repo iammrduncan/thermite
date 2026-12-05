@@ -1171,3 +1171,58 @@ test("runtime provisioner prefers runner opts.controlUrl over loopback rt.contro
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("stageIntoVolume uses --ignore on podman volume create and tolerates already-existing volumes on retry", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-art-vol-exists-"));
+  const workRoot = path.join(dir, "work");
+  try {
+    const createCalls: string[][] = [];
+    let runCalls = 0;
+
+    const mockExec: ContainerExecRunner = async (argv) => {
+      if (argv[1] === "volume" && argv[2] === "create") {
+        createCalls.push([...argv]);
+        return {
+          stdout: "",
+          stderr: `Error: volume with name ${VOL_ML} already exists: volume already exists`,
+          exitCode: 125,
+          signal: null,
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      if (argv[1] === "run") {
+        runCalls += 1;
+      }
+      return {
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        cancelled: false,
+      };
+    };
+
+    const prov = createRuntimeProvisioner({
+      workRoot,
+      machineId: "gpu-retry-01",
+      engine: "podman",
+      execRunner: mockExec,
+    });
+
+    await prov.stageIntoVolume({
+      volumeName: VOL_ML,
+      labels: { "com.usethermite.artifact.provider": "machinelearning-models" },
+      helperImage: "docker.io/library/node:22-alpine",
+      argv: ["node", "-e", "process.exit(0)"],
+      stdinJson: "{}",
+    });
+
+    assert.equal(createCalls.length, 1);
+    assert.ok(createCalls[0]?.includes("--ignore"), "podman volume create must pass --ignore");
+    assert.equal(runCalls, 1);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
