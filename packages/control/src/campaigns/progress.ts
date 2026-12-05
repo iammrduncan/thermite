@@ -159,8 +159,11 @@ export async function resolvePluginProgressMap(
 }
 
 function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: CampaignManifest) {
+  const activeRunJobs = jobsOf(state, run.runId);
   const jobByGoal = new Map<string, M.JobState>();
-  for (const j of jobsOf(state, run.runId)) if (j.goalId) jobByGoal.set(j.goalId, j);
+  for (const j of activeRunJobs) if (j.goalId) jobByGoal.set(j.goalId, j);
+  const activeMultiStepJob =
+    jobByGoal.size === 0 ? activeRunJobs.find((j) => j.kind === "experiment") : undefined;
   const latest = [...epAtts(run, attsOf(state, run.runId))].reverse().find((a) => a.verdict);
   const det = asObj(latest?.verdict?.details);
   const ex = latest?.verdict?.metrics?.extra;
@@ -190,7 +193,7 @@ function buildGoalProgress(run: M.RunState, state: M.ControlState, mf?: Campaign
       }));
   const goals: Api.GoalProgress[] = specs.map((g) => {
     const chk = chkByGoal.get(g.id);
-    const job = jobByGoal.get(g.id);
+    const job = jobByGoal.get(g.id) ?? activeMultiStepJob;
     const revReq = Boolean(g.review || mf?.reviewPanel || detReq);
     const exRs: RevSt =
       ex?.reviewPassed === 1 ? "passed" : ex?.reviewPassed === 0 ? "failed" : "pending";

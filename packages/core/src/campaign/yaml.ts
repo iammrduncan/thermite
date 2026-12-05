@@ -1,5 +1,19 @@
 import { z } from "zod";
-import { ModelSpecSchema, RunModelConfigSchema } from "../api/actions.ts";
+import {
+  CampaignRuntimeInputSchema,
+  CampaignRuntimeMountSchema,
+  CampaignRuntimeSchema,
+  DEFAULT_RUNTIME_MAX_PROCS,
+  DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
+  DEFAULT_RUNTIME_TMPFS_EXEC,
+  DEFAULT_RUNTIME_TMPFS_MB,
+  MAX_DOCKERFILE_INLINE_BYTES,
+  MAX_RUNTIME_GUIDANCE_CHARS,
+  ModelSpecSchema,
+  normalizeCampaignRuntime,
+  OCI_IMAGE_REF_RE,
+  RunModelConfigSchema,
+} from "../api/actions.ts";
 import { ThermiteError } from "../errors.ts";
 import {
   type MachineResourceAllocation,
@@ -10,15 +24,32 @@ import {
   type RunKbConfig,
   type RunMode,
 } from "../machine/index.ts";
+import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/types.ts";
+
+export {
+  CampaignRuntimeInputSchema,
+  CampaignRuntimeMountSchema,
+  CampaignRuntimeSchema,
+  DEFAULT_RUNTIME_MAX_PROCS,
+  DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
+  DEFAULT_RUNTIME_TMPFS_EXEC,
+  DEFAULT_RUNTIME_TMPFS_MB,
+  MAX_DOCKERFILE_INLINE_BYTES,
+  MAX_RUNTIME_GUIDANCE_CHARS,
+  normalizeCampaignRuntime,
+  OCI_IMAGE_REF_RE,
+};
 
 type R<T> = Readonly<T>;
 type S = string;
 type Obj = Record<S, unknown>;
-type Line = R<{ ln: number; indent: number; text: S }>;
+type Line = R<{ ln: number; indent: number; text: S; blockValue?: S }>;
 type Cur = { readonly s: S; p: number; readonly ln: number };
 
 const NUM_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const SAFE_PLAIN_RE = /^[A-Za-z0-9._/@+-]+$/;
+const BLOCK_SCALAR_RE = /^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?$/;
+const PINNED_DIGEST_RE = /@sha256:[a-f0-9]{64}$/;
 const MODES = new Set<RunMode>(["hill_climb", "goal", "research"]);
 const BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const BAD_EDITABLE_SEG = new Set(["", ".", "..", ".git", ".thermite"]);
@@ -162,12 +193,20 @@ function parseSeq(ls: readonly Line[], cur: { i: number }, ind: number): unknown
     const nxt = ls[cur.i];
     const col = !rest || rest[0] === "{" || rest[0] === "[" ? -1 : findColon(rest);
     if (!rest) out.push(!nxt || nxt.indent <= ind ? null : child(ls, cur, nxt));
-    else if (col === -1) out.push(parseInline(rest, l.ln));
+    else if (col === -1)
+      out.push(l.blockValue !== undefined ? l.blockValue : parseInline(rest, l.ln));
     else {
       const kInd = l.indent + l.text.length - l.text.slice(1).trimStart().length;
       const [k, vr] = [blockKey(rest.slice(0, col).trim(), l.ln), rest.slice(col + 1).trim()];
       const sub = !vr && nxt && (nxt.indent > kInd || (nxt.indent === kInd && isSeq(nxt.text)));
-      const val = vr ? parseInline(vr, l.ln) : sub ? child(ls, cur, nxt) : null;
+      const val =
+        l.blockValue !== undefined
+          ? l.blockValue
+          : vr
+            ? parseInline(vr, l.ln)
+            : sub
+              ? child(ls, cur, nxt)
+              : null;
       const item: Obj = { [k]: val };
       const sib = ls[cur.i];
       if (sib && sib.indent === kInd && !isSeq(sib.text))
@@ -195,17 +234,134 @@ function parseMap(ls: readonly Line[], cur: { i: number }, ind: number): Obj {
     cur.i += 1;
     const nxt = ls[cur.i];
     const noCh = !nxt || nxt.indent < ind || (nxt.indent === ind && !isSeq(nxt.text));
-    out[k] = rest ? parseInline(rest, l.ln) : noCh ? null : child(ls, cur, nxt);
+    out[k] =
+      l.blockValue !== undefined
+        ? l.blockValue
+        : rest
+          ? parseInline(rest, l.ln)
+          : noCh
+            ? null
+            : child(ls, cur, nxt);
   }
   return out;
 }
+function matchBlockScalarLine(
+  indent: number,
+  text: S,
+): {
+  style: "|" | ">";
+  chomp: "" | "-" | "+";
+  explicitIndent: number;
+  parentIndent: number;
+} | null {
+  let candidate = "";
+  let parentIndent = indent;
+  if (isSeq(text)) {
+    const seqRest = text.slice(1).trim();
+    if (!seqRest || seqRest[0] === "{" || seqRest[0] === "[") return null;
+    const col = findColon(seqRest);
+    if (col === -1) {
+      candidate = seqRest;
+      parentIndent = indent;
+    } else {
+      candidate = seqRest.slice(col + 1).trim();
+      parentIndent = indent + text.length - text.slice(1).trimStart().length;
+    }
+  } else {
+    const col = findColon(text);
+    if (col === -1) return null;
+    candidate = text.slice(col + 1).trim();
+  }
+  const m = BLOCK_SCALAR_RE.exec(candidate);
+  if (!m) return null;
+  const style = (m[1] ?? "|") as "|" | ">";
+  const chomp = (m[2] ?? m[5] ?? "") as "" | "-" | "+";
+  const explicitIndent = Number(m[3] ?? m[4] ?? 0);
+  return { style, chomp, explicitIndent, parentIndent };
+}
+function consumeBlockScalar(
+  rawLines: readonly S[],
+  startIdx: number,
+  meta: { style: "|" | ">"; chomp: "" | "-" | "+"; explicitIndent: number; parentIndent: number },
+): { value: S; nextIdx: number } {
+  const items: { blank: boolean; raw: S; spaces: number }[] = [];
+  let contentIndent: number | null =
+    meta.explicitIndent > 0 ? meta.parentIndent + meta.explicitIndent : null;
+  let j = startIdx;
+  while (j < rawLines.length) {
+    const raw = rawLines[j] ?? "";
+    let sp = 0;
+    while (sp < raw.length && raw[sp] === " ") sp += 1;
+    const isBlank = raw.trim().length === 0;
+    if (!isBlank && raw[sp] === "\t" && (contentIndent === null || sp < contentIndent))
+      throw yErr(j + 1, "Tabs are not allowed in indentation.");
+    if (isBlank) {
+      items.push({ blank: true, raw, spaces: sp });
+      j += 1;
+      continue;
+    }
+    if (sp <= meta.parentIndent) break;
+    if (contentIndent === null) contentIndent = sp;
+    else if (sp < contentIndent) throw yErr(j + 1, "Invalid indentation in block scalar.");
+    items.push({ blank: false, raw, spaces: sp });
+    j += 1;
+  }
+  let lastNonBlank = items.length - 1;
+  while (lastNonBlank >= 0 && items[lastNonBlank]?.blank) lastNonBlank -= 1;
+  if (lastNonBlank < 0) {
+    return { value: meta.chomp === "+" ? "\n".repeat(items.length) : "", nextIdx: j };
+  }
+  const baseIndent = contentIndent ?? meta.parentIndent + 1;
+  const bodyLines = items.slice(0, lastNonBlank + 1).map((it) => {
+    if (it.blank) return it.spaces > baseIndent ? it.raw.slice(baseIndent) : "";
+    return it.raw.slice(baseIndent);
+  });
+  let body: S;
+  if (meta.style === "|") {
+    body = bodyLines.join("\n");
+  } else {
+    body = "";
+    for (let k = 0; k < bodyLines.length; k += 1) {
+      const cur = bodyLines[k] ?? "";
+      if (k === 0) {
+        body = cur;
+        continue;
+      }
+      const prev = bodyLines[k - 1] ?? "";
+      const curMore = cur.startsWith(" ") || cur.startsWith("\t");
+      const prevMore = prev.startsWith(" ") || prev.startsWith("\t");
+      if (cur === "" || prev === "" || curMore || prevMore) body += `\n${cur}`;
+      else body += ` ${cur}`;
+    }
+  }
+  const trailingBlanks = items.length - 1 - lastNonBlank;
+  const suffix =
+    meta.chomp === "-" ? "" : meta.chomp === "+" ? `\n${"\n".repeat(trailingBlanks)}` : "\n";
+  return { value: `${body}${suffix}`, nextIdx: j };
+}
 export function parseSimpleYaml(src: S): Record<S, unknown> {
   const ls: Line[] = [];
-  for (const [i, raw] of src.split(/\r?\n/).entries()) {
+  const rawLines = src.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; ) {
+    const raw = rawLines[i] ?? "";
     if (/^[ \t]*\t/.test(raw)) throw yErr(i + 1, "Tabs are not allowed in indentation.");
     const ci = scan(raw, (ch, x) => ch === "#" && (x === 0 || /\s/.test(raw[x - 1] ?? "")));
     const c = (ci === -1 ? raw : raw.slice(0, ci)).trimEnd();
-    if (c.trim()) ls.push({ ln: i + 1, indent: c.length - c.trimStart().length, text: c.trim() });
+    if (!c.trim()) {
+      i += 1;
+      continue;
+    }
+    const indent = c.length - c.trimStart().length;
+    const text = c.trim();
+    const blockMeta = matchBlockScalarLine(indent, text);
+    if (blockMeta) {
+      const consumed = consumeBlockScalar(rawLines, i + 1, blockMeta);
+      ls.push({ ln: i + 1, indent, text, blockValue: consumed.value });
+      i = consumed.nextIdx;
+      continue;
+    }
+    ls.push({ ln: i + 1, indent, text });
+    i += 1;
   }
   const f = ls[0];
   if (!f) return {};
@@ -375,6 +531,7 @@ const MODE = en(["hill_climb", "goal", "research"]).default("hill_climb");
 const M1 = { name: ne, mode: MODE, repo: opt, kit: opt, device: ne.default("cpu") };
 const M2 = { editable_paths: arr(ne).default(["**"]), live: b.default(false) };
 const M3 = {
+  runtime: CampaignRuntimeSchema.optional(),
   git: GitS.default({ onChampion: "none" }),
   limits: LimS.optional(),
   resources: ResS.optional(),
@@ -536,6 +693,8 @@ const normManifest = (i: unknown) => {
       "maxDurationMs:max_duration_ms",
       "maxSpendUsd:max_spend_usd",
     );
+  if (o1.runtime === null) delete o1.runtime;
+  else if (o1.runtime !== undefined) o1.runtime = normalizeCampaignRuntime(o1.runtime);
   if (o1.resources !== undefined) o1.resources = normResources(o1.resources);
   if (o1.secondaryMetrics !== undefined) o1.secondaryMetrics = normMetrics(o1.secondaryMetrics);
   if (o1.tertiaryMetrics !== undefined) o1.tertiaryMetrics = normMetrics(o1.tertiaryMetrics);
@@ -593,9 +752,61 @@ const failYaml = (errors: S[], mode: RunMode = "hill_climb"): ParsedCampaignResu
   warnings: [],
 });
 
-export function needsTeacherBootstrap(
-  manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals">,
+export function isUnpinnedRuntimeImage(image: string): boolean {
+  return !PINNED_DIGEST_RE.test(image.trim());
+}
+
+export function validateManifestRuntimeWarnings(m: Pick<RawManifest, "runtime">): S[] {
+  const rt = m.runtime;
+  if (!rt) return [];
+  const out: S[] = [];
+  if (rt.image && isUnpinnedRuntimeImage(rt.image)) {
+    out.push(
+      `Runtime image "${rt.image}" is not pinned by @sha256 digest and may drift across machines.`,
+    );
+  }
+  if (rt.env && Object.hasOwn(rt.env, "PYTHONPATH")) {
+    out.push(
+      'runtime.env overrides "PYTHONPATH"; verify this does not shadow container Python libraries.',
+    );
+  }
+  if (rt.tmpfsExec) {
+    out.push("runtime.tmpfs_exec is enabled (executable /tmp inside container wall).");
+  }
+  if (rt.hostEnvAllowlist?.length) {
+    out.push(
+      "runtime.host_env_allowlist is honored only under --wall host and intersected with runner allowedHostEnv.",
+    );
+  }
+  return out;
+}
+
+export function isPathBlockedByRuntime(
+  relPath: string,
+  manifest?: Pick<RawManifest, "runtime"> | null,
 ): boolean {
+  const df = manifest?.runtime?.dockerfile;
+  if (!df) return false;
+  const clean = (p: string) =>
+    p
+      .trim()
+      .replaceAll("\\", "/")
+      .replace(/\/{2,}/g, "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+  const target = clean(relPath);
+  const blocked = clean(df);
+  if (!target || !blocked) return false;
+  return target === blocked || target.startsWith(`${blocked}/`);
+}
+
+export function needsTeacherBootstrap(
+  manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals" | "runtime">,
+  plugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
+): boolean {
+  const modeReqs = resolveModeRuntimeRequirements(manifest.mode, plugin);
+  if (manifest.runtime?.bootstrap === true && modeReqs.supportsBootstrapRuntime) return true;
   if (manifest.mode === "hill_climb")
     return Boolean(manifest.objective?.trim()) && !manifest.run?.trim();
   if (manifest.mode === "goal")
@@ -622,6 +833,19 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
     return failYaml(es, rm);
   }
   const m = p.data;
+  const modeReqs = resolveModeRuntimeRequirements(m.mode);
+  const hardErrors: S[] = [];
+  if (m.runtime !== undefined && !modeReqs.supportsRuntimeConfig) {
+    hardErrors.push(
+      `Mode "${m.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
+    );
+  }
+  if (m.runtime?.dockerfile && m.editable_paths.some((ep) => isPathBlockedByRuntime(ep, m))) {
+    hardErrors.push(
+      `editable_paths cannot include runtime.dockerfile ("${m.runtime.dockerfile}"); Dockerfile is Judge-snapshotted and read-only to workers.`,
+    );
+  }
+  if (hardErrors.length) return failYaml(hardErrors, m.mode);
   const miss = [
     ...(m.mode === "hill_climb" && !m.run && !needsTeacherBootstrap(m)
       ? ['Hill-climb campaign should define "run".']
@@ -632,8 +856,10 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
     ...(m.mode === "research" && !m.topic ? ['Research campaign should define "topic".'] : []),
   ];
   const mw = m.modelWarnings ? [...m.modelWarnings] : [];
+  const rtw = validateManifestRuntimeWarnings(m);
+  const baseWarnings = [...mw, ...rtw];
   const bad = Boolean(opts?.strict && miss.length);
-  const [errors, warnings] = bad ? [miss, mw] : [[], [...miss, ...mw]];
+  const [errors, warnings] = bad ? [miss, baseWarnings] : [[], [...miss, ...baseWarnings]];
   return { valid: !bad, mode: m.mode, manifest: m, errors, warnings };
 }
 

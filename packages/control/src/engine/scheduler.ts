@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isPathBlockedByRuntime } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
@@ -28,9 +29,22 @@ export type ThresholdOp = "<" | "<=" | ">" | ">=" | "==";
 type Role = "baseline" | "candidate" | "held_out" | "goal_check" | "rejudge";
 type JC1 = { snapshotDir?: string; worktreeDir?: string; commitRef?: string; role?: Role };
 type JC2 = { blockOrder?: BlockOrder; blockIndex?: number; goalId?: string; command?: string };
-export type JobRunContext = R<JC1 & JC2 & { caseName?: string; rejudgeOf?: string }>;
-type JR1 = { outcome: M.JobOutcome; errorHash?: string; metrics?: M.MetricSamples };
-export type JobRunResult = R<JR1 & { artifactsDigest?: string; passed?: boolean }>;
+type JC3 = {
+  caseName?: string;
+  rejudgeOf?: string;
+  steps?: readonly M.JobStepSpec[];
+  runtime?: M.CampaignRuntimeSpec;
+};
+export type JobRunContext = R<JC1 & JC2 & JC3>;
+type JR1 = { outcome: M.JobOutcome; errorHash?: string; error?: string; metrics?: M.MetricSamples };
+type JR2 = {
+  artifactsDigest?: string;
+  passed?: boolean;
+  runtimeImageDigest?: string;
+  runtimeCacheHit?: boolean;
+  stepResults?: readonly M.JobStepResult[];
+};
+export type JobRunResult = R<JR1 & JR2>;
 export type JobRunner = (job: M.JobSpec, ctx: JobRunContext) => Promise<JobRunResult>;
 export type AdvisorEffect = Extract<M.Effect, { readonly kind: "trigger_advisor" }>;
 type AdvOut = { finding?: M.AuditFinding; directives?: readonly M.ScopedDirective[] };
@@ -364,11 +378,22 @@ export type CampaignEngineDeps = R<D1 & D2 & D3 & D4 & D5 & D6>;
 type TB1 = { runId: string; laneId: string; attemptId: string; repoId: string; baseRef?: string };
 type TB2 = { parentId?: string; machineId: string; deviceIds?: Strs; editablePaths?: Strs };
 type TB3 = { instructions: string; prompt: string; commitMessage?: string; judgeId?: string };
-type EpochProv = { campaignRevision?: number; judgeEpoch?: number; judgeDigest?: string };
+type EpochProv = {
+  campaignRevision?: number;
+  judgeEpoch?: number;
+  judgeDigest?: string;
+  runtimeImageDigest?: string;
+  runtimeCacheHit?: boolean;
+};
 type TrialBase = TB1 &
   TB2 &
   TB3 &
-  EpochProv & { turnSignal?: AbortSignal; runSignal?: AbortSignal; specOverride?: M.ModelSpec };
+  EpochProv & {
+    turnSignal?: AbortSignal;
+    runSignal?: AbortSignal;
+    specOverride?: M.ModelSpec;
+    runtime?: M.CampaignRuntimeSpec;
+  };
 type MS1 = { snapshotDir: string; direction?: ScoreDirection; minEffect?: number };
 type MSpec = MS1 & {
   blocks?: number;
@@ -376,6 +401,7 @@ type MSpec = MS1 & {
   guards?: readonly M.GuardMetric[];
   secondaryMetrics?: readonly M.MetricSpec[];
   tertiaryMetrics?: readonly M.MetricSpec[];
+  runtime?: M.CampaignRuntimeSpec;
 };
 export type HillClimbAttemptRequest = R<TrialBase & MSpec>;
 type RJ1 = { runId: string; attemptId: string; reason: string; baselineCommitRef?: string };
@@ -384,7 +410,13 @@ export type RejudgeAttemptRequest = R<
 >;
 type GC1 = { id: string; run: string; metric?: string; op?: ThresholdOp };
 export type GoalCheckSpec = R<GC1 & { value?: number; review?: boolean }>;
-type GA1 = { snapshotDir?: string; goals: readonly GoalCheckSpec[]; reviewPanel?: boolean };
+type GA1 = {
+  snapshotDir?: string;
+  goals: readonly GoalCheckSpec[];
+  reviewPanel?: boolean;
+  build?: string;
+  check?: string;
+};
 export type GoalAttemptRequest = R<TrialBase & GA1>;
 type RP1 = { hypothesisId: string; decision: M.ResearchDecision; certainty: M.Certainty };
 type RP2 = { summary: string; citations?: readonly Res.ResearchCitation[] };
@@ -503,17 +535,41 @@ const mkTool = ([name, description, keys, req, writes, execute]: ToolDef): P.Har
   const inputSchema = { type: "object", properties, ...(req.length ? { required: [...req] } : {}) };
   return { name, description, inputSchema, idempotent: !writes, writes, execute };
 };
+type RuntimeManifestRef = R<{ runtime?: M.CampaignRuntimeSpec }> | null;
+const toRuntimeBlockArg = (m?: RuntimeManifestRef) =>
+  m?.runtime?.dockerfile
+    ? {
+        runtime: {
+          dockerfile: m.runtime.dockerfile,
+          tmpfsMb: m.runtime.tmpfsMb,
+          tmpfsExec: m.runtime.tmpfsExec,
+          maxProcs: m.runtime.maxProcs,
+          prepareTimeoutMs: m.runtime.prepareTimeoutMs,
+        },
+      }
+    : undefined;
+
 async function assertEditableToolPath(
   workspaceDir: string,
   rawPath: string,
   editablePaths: Strs,
+  manifest?: RuntimeManifestRef,
 ): Promise<void> {
+  const rtArg = toRuntimeBlockArg(manifest);
   const allowedDesc = editablePaths.length ? `[${editablePaths.join(", ")}]` : "[] (none)";
   const deny = (label: string): never => {
     throw new ThermiteError(
       "VALIDATION_ERROR",
       `Cannot modify "${label}": path is outside the campaign's allowed editable_paths ${allowedDesc}. Only files matching editable_paths may be written or edited.`,
       { path: label, editablePaths: [...editablePaths] },
+    );
+  };
+  const denyRuntimeDockerfile = (label: string): never => {
+    const df = manifest?.runtime?.dockerfile ?? label;
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Cannot modify "${label}": runtime.dockerfile ("${df}") is Judge-snapshotted and read-only to workers.`,
+      { path: label, runtimeDockerfile: df, editablePaths: [...editablePaths] },
     );
   };
   if (!rawPath || rawPath.includes("\0")) deny(rawPath);
@@ -530,29 +586,35 @@ async function assertEditableToolPath(
       deny(rawPath);
     }
   }
+  if (isPathBlockedByRuntime(rel, rtArg)) denyRuntimeDockerfile(rawPath);
   if (!matchesEditablePaths(rel, editablePaths)) deny(rawPath);
   if (wsReal) {
     // Also verify the resolved target path (following existing symlinks) stays inside editablePaths.
     const resolvedTarget = await real(path.resolve(wsReal, rel));
     if (!isInsideRoot(wsReal, resolvedTarget)) deny(rawPath);
     const targetRel = path.relative(wsReal, resolvedTarget).replaceAll(path.sep, "/");
+    if (targetRel && isPathBlockedByRuntime(targetRel, rtArg)) denyRuntimeDockerfile(rawPath);
     if (!targetRel || !matchesEditablePaths(targetRel, editablePaths)) deny(rawPath);
   }
 }
 
-export function buildZoneTools(z: P.Zone, editablePaths: Strs = ["**"]): P.HarnessTool[] {
+export function buildZoneTools(
+  z: P.Zone,
+  editablePaths: Strs = ["**"],
+  manifest?: RuntimeManifestRef,
+): P.HarnessTool[] {
   const [p, pc, ed] = [["path"], ["path", "content"], ["path", "old_text", "new_text"]];
   const allowedDesc = editablePaths.length ? editablePaths.join(", ") : "(none)";
   const wr: P.HarnessTool["execute"] = async (i) => {
     const fp = str(of(i).path);
-    await assertEditableToolPath(z.workspaceDir, fp, editablePaths);
+    await assertEditableToolPath(z.workspaceDir, fp, editablePaths, manifest);
     await z.writeFile(fp, str(of(i).content));
     return `wrote ${fp}`;
   };
   const edFn: P.HarnessTool["execute"] = async (i) => {
     const o = of(i);
     const fp = str(o.path);
-    await assertEditableToolPath(z.workspaceDir, fp, editablePaths);
+    await assertEditableToolPath(z.workspaceDir, fp, editablePaths, manifest);
     return { replacements: await z.editFile(fp, str(o.old_text), str(o.new_text)) };
   };
   const ls: P.HarnessTool["execute"] = (i) => z.listFiles(str(of(i)?.path) || ".");
@@ -660,6 +722,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       if (ef.kind === "persist_pg")
         for (const s of ef.events) await deps.pluginHost.emitEvent(s.event);
       else if (ef.kind === "trigger_advisor" && deps.onAdvisor && depth < 3) {
+        const advRun = st().runs[ef.runId];
+        if (advRun?.status !== "running" || advRun.advisorsPaused) continue;
         const out = await deps.onAdvisor(ef, st());
         if (!out) continue;
         const { runId, role, targetId } = ef;
@@ -815,12 +879,38 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     return { events, text, turnEnd, provenance, usage, abortedBySwitch: sw(turnEnd) };
   }
   async function execJob(spec: JobIn, machineId: string, ctx: JobRunContext) {
-    const jobId = `job:${spec.runId}:${++jobSeq}`;
+    let jobId = `job:${spec.runId}:${++jobSeq}`;
+    while (st().jobs[jobId]) {
+      jobId = `job:${spec.runId}:${++jobSeq}`;
+    }
     const timeoutMs =
       st().runs[spec.runId]?.config.defaultJobTimeoutMs ??
       M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
     const deadlineAt = now() + timeoutMs;
-    await dispatch({ type: "job.dispatched", jobId, machineId, ...spec, deadlineAt });
+    const dispRes = await dispatch({
+      type: "job.dispatched",
+      jobId,
+      machineId,
+      ...spec,
+      deadlineAt,
+    });
+    const dispEf = dispRes.effects.find((ef): ef is DispEf => ef.kind === "dispatch_job");
+    const dispatchedJobId = dispEf?.job.jobId;
+    if (!dispatchedJobId || !dispRes.state.jobs[dispatchedJobId]) {
+      const m = dispRes.state.machines[machineId];
+      const reason = !dispRes.state.runs[spec.runId]
+        ? `Run "${spec.runId}" is not available for job dispatch`
+        : !m
+          ? `Machine "${machineId}" is not enrolled`
+          : m.degraded
+            ? `Machine "${machineId}" is degraded`
+            : !m.wallPassed
+              ? `Machine "${machineId}" wall self-test has not passed`
+              : m.status !== "online"
+                ? `Machine "${machineId}" is ${m.status}`
+                : `Job "${jobId}" dispatch rejected`;
+      return { outcome: "crash_infra" as const, passed: false, error: reason };
+    }
     const base = { type: "job.finished" as const, jobId, machineId, runId: spec.runId };
     let res: JobRunResult;
     try {
@@ -829,9 +919,28 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       await dispatch({ ...base, outcome: "cancelled" });
       throw err;
     }
-    const { outcome, errorHash, metrics, artifactsDigest } = res;
-    await dispatch({ ...base, outcome, errorHash, metrics, artifactsDigest });
-    return res;
+    const {
+      outcome,
+      errorHash,
+      metrics,
+      artifactsDigest,
+      runtimeImageDigest,
+      runtimeCacheHit,
+      stepResults,
+    } = res;
+    const error = M.sanitizeJobError(res.error);
+    await dispatch({
+      ...base,
+      outcome,
+      errorHash,
+      ...(error !== undefined ? { error } : {}),
+      metrics,
+      artifactsDigest,
+      ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+      ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+      ...(stepResults !== undefined ? { stepResults } : {}),
+    });
+    return error !== undefined ? { ...res, error } : res;
   }
   async function runWorkerTrial(req: TrialBase & { snapshotDir?: string }) {
     const { runId, laneId, attemptId, repoId, baseRef, parentId, editablePaths } = req;
@@ -847,6 +956,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           throw new ThermiteError("FORBIDDEN", "Judge snapshot overlaps worker worktree");
       }
       const allowedPaths = editablePaths ?? ["**"];
+      const runtimeManifest = req.runtime ? { runtime: req.runtime } : undefined;
       const scratchDir = path.join(deps.scratchRoot, `${runId}-${attemptId}`);
       const limits = { memoryMb: 512, diskMb: 256, timeoutMs: 30_000 };
       const zSpec = { runId, laneId, workspaceDir: wt.worktreeDir, scratchDir, limits };
@@ -860,7 +970,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const t1 = { runId, attemptId, laneId, sid: safeSid(runId, attemptId) };
         const t2 = { role: "worker" as const, instr, prompt: req.prompt };
         const t3 = {
-          tools: [...buildZoneTools(zone, allowedPaths), ...kbTools],
+          tools: [...buildZoneTools(zone, allowedPaths, runtimeManifest), ...kbTools],
           ws: zone.workspaceDir,
         };
         turn = await runTurn({
@@ -906,7 +1016,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         );
       }
       const msg = req.commitMessage ?? `Attempt ${attemptId}`;
-      const cOpts = { editablePaths: allowedPaths, message: msg };
+      const cOpts = {
+        editablePaths: allowedPaths,
+        message: msg,
+        ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
+      };
       const commit = await commitTrialChanges(wt.worktreeDir, cOpts);
       const summary = turn.text.trim() || `Submitted ${attemptId}`;
       const sub = { type: "attempt.submitted" as const, runId, laneId, attemptId, parentId };
@@ -958,6 +1072,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ...(prov?.campaignRevision !== undefined ? { campaignRevision: prov.campaignRevision } : {}),
       ...(prov?.judgeEpoch !== undefined ? { judgeEpoch: prov.judgeEpoch } : {}),
       ...(prov?.judgeDigest !== undefined ? { judgeDigest: prov.judgeDigest } : {}),
+      ...(prov?.runtimeImageDigest !== undefined
+        ? { runtimeImageDigest: prov.runtimeImageDigest }
+        : {}),
+      ...(prov?.runtimeCacheHit !== undefined ? { runtimeCacheHit: prov.runtimeCacheHit } : {}),
     });
     const att = st().attempts[attemptId];
     const held = att?.status === "held" || att?.pendingNeedId !== undefined;
@@ -987,6 +1105,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const [bVals, cVals]: [number[], number[]] = [[], []];
     const baseExtraBuckets = new Map<string, number[]>();
     const candExtraBuckets = new Map<string, number[]>();
+    let runtimeImageDigest: string | undefined;
+    let runtimeCacheHit: boolean | undefined;
     const jBase = { runId, attemptId, laneId, deviceIds, kind: "measure" as const, rejudgeOf };
     for (let i = 0; i < schedule.length; i += 1) {
       const blockOrder = schedule[i] ?? "AB";
@@ -995,8 +1115,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       for (const role of legs) {
         assertDevicesDrained(st(), machineId, deviceIds);
         const commitRef = role === "baseline" ? opts.baselineRef : opts.candidateRef;
-        const c = { snapshotDir, commitRef, blockOrder, blockIndex: i, role, rejudgeOf };
+        const c = {
+          snapshotDir,
+          commitRef,
+          blockOrder,
+          blockIndex: i,
+          role,
+          rejudgeOf,
+          ...(opts.runtime ? { runtime: opts.runtime } : {}),
+        };
         const res = await execJob({ ...jBase, commitRef }, machineId, c);
+        if (res.runtimeImageDigest !== undefined) {
+          runtimeImageDigest = res.runtimeImageDigest;
+          if (res.runtimeCacheHit !== undefined) runtimeCacheHit = res.runtimeCacheHit;
+        }
         if (res.outcome !== "ok" || res.metrics?.primary === undefined)
           return { ok: false as const, schedule, outcome: res.outcome };
         (role === "baseline" ? bVals : cVals).push(res.metrics.primary);
@@ -1014,8 +1146,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     let heldOutOk = 1;
     for (const caseName of opts.heldOutCases ?? []) {
       const commitRef = opts.candidateRef;
-      const c = { snapshotDir, commitRef, role: "held_out" as const, caseName, rejudgeOf };
+      const c = {
+        snapshotDir,
+        commitRef,
+        role: "held_out" as const,
+        caseName,
+        rejudgeOf,
+        ...(opts.runtime ? { runtime: opts.runtime } : {}),
+      };
       const h = await execJob({ ...jBase, commitRef }, machineId, c);
+      if (h.runtimeImageDigest !== undefined) {
+        runtimeImageDigest = h.runtimeImageDigest;
+        if (h.runtimeCacheHit !== undefined) runtimeCacheHit = h.runtimeCacheHit;
+      }
       if (h.outcome !== "ok" || h.passed === false) heldOutOk = 0;
     }
     const packed = packMetrics(
@@ -1026,7 +1169,14 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       avgBuckets(baseExtraBuckets),
       avgBuckets(candExtraBuckets),
     );
-    return { ok: true as const, schedule, ...packed, heldOutOk };
+    return {
+      ok: true as const,
+      schedule,
+      ...packed,
+      heldOutOk,
+      ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+      ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+    };
   }
   const switchedBase = (attemptId: string, harnessEvents: P.HarnessEvent[]) => {
     const a = { attemptId, commitRef: "", promoted: false, held: false };
@@ -1076,6 +1226,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           campaignRevision: req.campaignRevision,
           judgeEpoch: req.judgeEpoch,
           judgeDigest: req.judgeDigest,
+          ...(meas.runtimeImageDigest !== undefined
+            ? { runtimeImageDigest: meas.runtimeImageDigest }
+            : {}),
+          ...(meas.runtimeCacheHit !== undefined ? { runtimeCacheHit: meas.runtimeCacheHit } : {}),
         },
       );
       return { ...b1, ...res, ...tail };
@@ -1133,6 +1287,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         campaignRevision: req.campaignRevision ?? curRun?.campaignRevision,
         judgeEpoch: req.judgeEpoch ?? curRun?.judgeEpoch,
         judgeDigest: req.judgeDigest,
+        ...(meas.runtimeImageDigest !== undefined
+          ? { runtimeImageDigest: meas.runtimeImageDigest }
+          : {}),
+        ...(meas.runtimeCacheHit !== undefined ? { runtimeCacheHit: meas.runtimeCacheHit } : {}),
       },
     );
     return { jobId: job.jobId, verdict, attempt: st().attempts[attemptId] };
@@ -1152,45 +1310,231 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     try {
       let [vOk, tOk, primary] = [1, 1, undefined as number | undefined];
       const goalChecks: GoalCheckOutcome[] = [];
-      for (const g of req.goals) {
-        const j1 = { runId, attemptId, laneId, deviceIds: req.deviceIds ?? [], goalId: g.id };
+      let abortedOutcome: M.JobOutcome | null = null;
+      let runtimeImageDigest: string | undefined;
+      let runtimeCacheHit: boolean | undefined;
+
+      const preRun = st().runs[runId];
+      if (
+        preRun?.status !== "running" ||
+        preRun.advisorsPaused ||
+        !M.isMachineEligible(st().machines[machineId])
+      ) {
+        abortedOutcome = "crash_infra";
+      } else {
+        const buildCmd = req.build?.trim() || "";
+        const checkCmd = req.check?.trim() || "";
+        const steps: M.JobStepSpec[] = [
+          ...(buildCmd
+            ? [{ id: "build", kind: "build" as const, command: ["sh", "-c", buildCmd] }]
+            : []),
+          ...(checkCmd
+            ? [{ id: "check", kind: "check" as const, command: ["sh", "-c", checkCmd] }]
+            : []),
+          ...req.goals.map((g) => ({
+            id: g.id,
+            kind: "goal" as const,
+            command: ["sh", "-c", g.run],
+            ...(g.metric ? { metric: g.metric } : {}),
+          })),
+        ];
+        const singleGoalCompat =
+          req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
+        const j1 = {
+          runId,
+          attemptId,
+          laneId,
+          deviceIds: req.deviceIds ?? [],
+          ...(singleGoalCompat ? { goalId: singleGoalCompat.id } : {}),
+        };
         const j = { ...j1, kind: "experiment" as const, commitRef: commit.commitRef };
         const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
-        const c2 = { role: "goal_check" as const, goalId: g.id, command: g.run };
+        const c2 = {
+          role: "goal_check" as const,
+          steps,
+          ...(req.runtime ? { runtime: req.runtime } : {}),
+          ...(singleGoalCompat
+            ? { goalId: singleGoalCompat.id, command: singleGoalCompat.run }
+            : {}),
+        };
         const res = await execJob(j, machineId, { ...c1, ...c2 });
-        const vPass = res.outcome === "ok" && res.passed !== false;
-        if (!vPass) vOk = 0;
-        let [actual, tPass] = [undefined as number | undefined, true];
-        if (g.metric && g.op && g.value !== undefined) {
-          const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
-          if (Number.isFinite(val)) [primary, actual] = [val, val];
-          tPass = evaluateThreshold(val, g.op, g.value);
-          if (!tPass) tOk = 0;
+        runtimeImageDigest = res.runtimeImageDigest;
+        runtimeCacheHit = res.runtimeCacheHit;
+
+        const stepResults = res.stepResults;
+        if (stepResults?.length) {
+          const buildStep = stepResults.find((sr) => sr.kind === "build");
+          const checkStep = stepResults.find((sr) => sr.kind === "check");
+          const failedPre =
+            buildStep && buildStep.outcome !== "ok"
+              ? buildStep
+              : checkStep && checkStep.outcome !== "ok"
+                ? checkStep
+                : undefined;
+          if (failedPre) vOk = 0;
+          const byGoalId = new Map<string, M.JobStepResult>();
+          for (const sr of stepResults) {
+            if (sr.kind === "goal") byGoalId.set(sr.id, sr);
+          }
+          for (const g of req.goals) {
+            const sr = byGoalId.get(g.id);
+            let passed = false;
+            let actual: number | undefined;
+            let detail: string | undefined;
+            let jobOutcome: M.JobOutcome = res.outcome;
+            if (!sr) {
+              vOk = 0;
+              jobOutcome = failedPre ? "invalid" : res.outcome;
+              const preErr = failedPre ? M.sanitizeJobError(failedPre.error, 120) : undefined;
+              detail = failedPre
+                ? `Skipped: ${failedPre.kind} failed${preErr ? ` (${preErr})` : ""}`.slice(0, 200)
+                : `Job ${res.outcome}`.slice(0, 200);
+            } else if (sr.outcome === "skipped") {
+              vOk = 0;
+              jobOutcome = "invalid";
+              detail = (sr.detail ?? "Skipped: build/check failed").slice(0, 200);
+            } else {
+              jobOutcome = sr.outcome;
+              const vPass = sr.outcome === "ok";
+              if (!vPass) vOk = 0;
+              let tPass = true;
+              if (g.metric && g.op && g.value !== undefined) {
+                const val = sr.metrics?.extra?.[g.metric] ?? sr.metrics?.primary ?? Number.NaN;
+                if (Number.isFinite(val)) [primary, actual] = [val, val];
+                tPass = evaluateThreshold(val, g.op, g.value);
+                if (!tPass) tOk = 0;
+              }
+              passed = vPass && tPass;
+              const errText = M.sanitizeJobError(sr.error, 140);
+              const hashTag = sr.errorHash
+                ? ` (${errText && sr.errorHash.length > 16 ? sr.errorHash.slice(0, 12) : sr.errorHash})`
+                : "";
+              detail = !vPass
+                ? (
+                    sr.detail ?? `Step ${sr.outcome}${errText ? `: ${errText}` : ""}${hashTag}`
+                  ).slice(0, 200)
+                : !tPass
+                  ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
+                  : undefined;
+            }
+            if (goalChecks.length < 50) {
+              goalChecks.push({
+                goalId: g.id,
+                command: g.run.slice(0, 200),
+                jobOutcome,
+                passed,
+                ...(g.metric ? { metric: g.metric } : {}),
+                ...(g.op ? { op: g.op } : {}),
+                ...(g.value !== undefined ? { target: g.value } : {}),
+                ...(actual !== undefined ? { actual } : {}),
+                ...(detail ? { detail } : {}),
+              });
+            }
+          }
+        } else {
+          // Backwards-compatible mapping when a test mock runJob returns flat JobRunResult without stepResults.
+          const vPass = res.outcome === "ok" && res.passed !== false;
+          if (!vPass) vOk = 0;
+          const errText = M.sanitizeJobError(res.error, 140);
+          const hashTag = res.errorHash
+            ? ` (${errText && res.errorHash.length > 16 ? res.errorHash.slice(0, 12) : res.errorHash})`
+            : "";
+          for (const g of req.goals) {
+            let [actual, tPass] = [undefined as number | undefined, true];
+            if (g.metric && g.op && g.value !== undefined) {
+              const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
+              if (Number.isFinite(val)) [primary, actual] = [val, val];
+              tPass = evaluateThreshold(val, g.op, g.value);
+              if (!tPass) tOk = 0;
+            }
+            const passed = vPass && tPass;
+            const detail = !vPass
+              ? `Job ${res.outcome}${errText ? `: ${errText}` : ""}${hashTag}`.slice(0, 200)
+              : !tPass
+                ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
+                : undefined;
+            if (goalChecks.length < 50) {
+              goalChecks.push({
+                goalId: g.id,
+                command: g.run.slice(0, 200),
+                jobOutcome: res.outcome,
+                passed,
+                ...(g.metric ? { metric: g.metric } : {}),
+                ...(g.op ? { op: g.op } : {}),
+                ...(g.value !== undefined ? { target: g.value } : {}),
+                ...(actual !== undefined ? { actual } : {}),
+                ...(detail ? { detail } : {}),
+              });
+            }
+            if (
+              res.outcome === "crash_infra" ||
+              res.outcome === "cancelled" ||
+              res.outcome === "timeout"
+            ) {
+              break;
+            }
+          }
         }
-        const passed = vPass && tPass;
-        const detail = !vPass
-          ? `Job ${res.outcome}${res.errorHash ? ` (${res.errorHash})` : ""}`.slice(0, 200)
-          : !tPass
-            ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
-            : undefined;
-        if (goalChecks.length < 50) {
-          goalChecks.push({
-            goalId: g.id,
-            command: g.run.slice(0, 200),
-            jobOutcome: res.outcome,
-            passed,
-            ...(g.metric ? { metric: g.metric } : {}),
-            ...(g.op ? { op: g.op } : {}),
-            ...(g.value !== undefined ? { target: g.value } : {}),
-            ...(actual !== undefined ? { actual } : {}),
-            ...(detail ? { detail } : {}),
-          });
+
+        const postRun = st().runs[runId];
+        const stepAborted = stepResults?.some(
+          (sr) =>
+            sr.outcome === "crash_infra" || sr.outcome === "cancelled" || sr.outcome === "timeout",
+        );
+        if (
+          res.outcome === "crash_infra" ||
+          res.outcome === "cancelled" ||
+          res.outcome === "timeout" ||
+          stepAborted ||
+          !postRun ||
+          postRun.status !== "running" ||
+          postRun.advisorsPaused
+        ) {
+          abortedOutcome =
+            res.outcome === "crash_infra" ||
+            res.outcome === "cancelled" ||
+            res.outcome === "timeout"
+              ? res.outcome
+              : stepAborted
+                ? (stepResults?.find(
+                    (sr) =>
+                      sr.outcome === "crash_infra" ||
+                      sr.outcome === "cancelled" ||
+                      sr.outcome === "timeout",
+                  )?.outcome as M.JobOutcome)
+                : res.outcome;
         }
+      }
+      const tail = doneTail(turn.events, commit.changedFiles);
+      if (abortedOutcome !== null) {
+        return {
+          attemptId,
+          commitRef: commit.commitRef,
+          verdict: undefined as M.Verdict | undefined,
+          promoted: false,
+          held: false,
+          jobOutcome: abortedOutcome,
+          goalChecks,
+          ...tail,
+        };
       }
       const reviewReq = Boolean(req.reviewPanel || req.goals.some((g) => g.review));
       const cm: Record<string, number> = { verifiersPassed: vOk, thresholdsPassed: tOk };
       let reviewStatus: "passed" | "failed" | "pending" | undefined;
       if (reviewReq) {
+        const revRun = st().runs[runId];
+        if (revRun?.status !== "running" || revRun.advisorsPaused) {
+          return {
+            attemptId,
+            commitRef: commit.commitRef,
+            verdict: undefined as M.Verdict | undefined,
+            promoted: false,
+            held: false,
+            jobOutcome: "crash_infra" as const,
+            goalChecks,
+            ...tail,
+          };
+        }
         const dl = now() + M.DEFAULT_BREAKER_CONFIG.auditTimeoutMs;
         const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
         const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
@@ -1229,9 +1573,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         campaignRevision: req.campaignRevision,
         judgeEpoch: req.judgeEpoch,
         judgeDigest: req.judgeDigest,
+        ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+        ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
       });
-      const tail = doneTail(turn.events, commit.changedFiles);
-      return { attemptId, commitRef: commit.commitRef, ...res, ...tail };
+      return { attemptId, commitRef: commit.commitRef, ...res, goalChecks, ...tail };
     } finally {
       await wt.destroy();
     }

@@ -4,6 +4,11 @@ import { patchRunModelConfig } from "../machine/index.ts";
 import {
   type CampaignManifest,
   CampaignManifestSchema,
+  DEFAULT_RUNTIME_MAX_PROCS,
+  DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
+  DEFAULT_RUNTIME_TMPFS_EXEC,
+  DEFAULT_RUNTIME_TMPFS_MB,
+  normalizeCampaignRuntime,
   validateEditablePaths,
   yamlFlowObj,
   yamlScalar,
@@ -30,6 +35,7 @@ const RENDER_ORDER = [
   "repo",
   "kit",
   "device",
+  "runtime",
   "objective",
   "build",
   "run",
@@ -76,6 +82,50 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
     case "topic":
     case "live":
       return optScalar(key, m[key]);
+    case "runtime": {
+      const rt = m.runtime;
+      if (!rt) return [];
+      const out: string[] = [];
+      if (rt.bootstrap !== undefined) out.push(`  bootstrap: ${rt.bootstrap ? "true" : "false"}`);
+      if (rt.guidance) out.push(`  guidance: ${yamlScalar(rt.guidance)}`);
+      if (rt.image) out.push(`  image: ${yamlScalar(rt.image)}`);
+      if (rt.dockerfile) out.push(`  dockerfile: ${yamlScalar(rt.dockerfile)}`);
+      if (rt.dockerfileInline) {
+        const norm = rt.dockerfileInline.replace(/\r\n/g, "\n");
+        const header = norm.endsWith("\n\n")
+          ? "  dockerfile_inline: |+"
+          : norm.endsWith("\n")
+            ? "  dockerfile_inline: |"
+            : "  dockerfile_inline: |-";
+        const body = norm.endsWith("\n") ? norm.slice(0, -1) : norm;
+        out.push(header, ...body.split("\n").map((ln) => (ln ? `    ${ln}` : "")));
+      }
+      if (rt.context) out.push(`  context: ${yamlScalar(rt.context)}`);
+      if (rt.buildArgs && Object.keys(rt.buildArgs).length) {
+        out.push(
+          "  build_args:",
+          ...Object.entries(rt.buildArgs).map(([k, v]) => `    ${k}: ${yamlScalar(v)}`),
+        );
+      }
+      if (rt.tmpfsMb !== DEFAULT_RUNTIME_TMPFS_MB) out.push(`  tmpfs_mb: ${rt.tmpfsMb}`);
+      if (rt.tmpfsExec !== DEFAULT_RUNTIME_TMPFS_EXEC)
+        out.push(`  tmpfs_exec: ${rt.tmpfsExec ? "true" : "false"}`);
+      if (rt.maxProcs !== DEFAULT_RUNTIME_MAX_PROCS) out.push(`  max_procs: ${rt.maxProcs}`);
+      if (rt.prepareTimeoutMs !== DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS)
+        out.push(`  prepare_timeout_ms: ${rt.prepareTimeoutMs}`);
+      if (rt.mounts?.length) {
+        out.push("  mounts:", ...rt.mounts.map((mt) => `    - ${yamlFlowObj(mt)}`));
+      }
+      if (rt.env && Object.keys(rt.env).length) {
+        out.push("  env:", ...Object.entries(rt.env).map(([k, v]) => `    ${k}: ${yamlScalar(v)}`));
+      }
+      if (rt.hostEnvAllowlist?.length) {
+        out.push(
+          `  host_env_allowlist: [${rt.hostEnvAllowlist.map((v) => yamlScalar(v)).join(", ")}]`,
+        );
+      }
+      return out.length ? ["runtime:", ...out] : ["runtime:", `  tmpfs_mb: ${rt.tmpfsMb}`];
+    }
     case "reviewPanel":
       return optScalar("review_panel", m.reviewPanel);
     case "maxRounds":
@@ -217,6 +267,10 @@ export function applyCampaignManifestPatch(
 
   if (patch.name !== undefined) next.name = patch.name;
   if (patch.device !== undefined) next.device = patch.device;
+  if (patch.runtime !== undefined) {
+    if (patch.runtime === null) delete next.runtime;
+    else next.runtime = normalizeCampaignRuntime(patch.runtime);
+  }
   if (patch.live !== undefined) next.live = patch.live;
   setStr("objective", patch.objective);
   setStr("build", patch.build);

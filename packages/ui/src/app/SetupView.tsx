@@ -1462,9 +1462,9 @@ export function SetupView({
       }
     >
       {notice && (
-        <p role="status" className="text-sm font-semibold text-good">
-          {notice}
-        </p>
+        <M.Callout tone="good" className="py-2.5">
+          <span className="text-sm font-semibold text-good">{notice}</span>
+        </M.Callout>
       )}
       {tab === "providers" && <ProvidersTab {...fb} />}
       {tab === "git" && <GitTab client={client} {...fb} />}

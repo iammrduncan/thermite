@@ -1,4 +1,4 @@
-import { TextInput } from "@iammrduncan/magnesium/parts";
+import { Callout, TextInput } from "@iammrduncan/magnesium/parts";
 import {
   Button,
   Sheet,
@@ -402,27 +402,26 @@ export function DocsView({
     );
   } else if (currentDoc.slug === "api-mcp-cli") {
     afterTitleSlot = (
-      <div className="my-5 flex flex-col gap-3 rounded-md border border-border bg-sidebar p-3.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
-          <div className="text-xs font-semibold text-foreground">
-            Run requests live against this Control server
-          </div>
-          <p className="mt-0.5 text-xs leading-relaxed text-quiet">
-            Switch to the interactive REST explorer or JSON-RPC MCP tester to inspect live schemas
-            and policy grants.
-          </p>
-        </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={onOpenApi}>
-            <TerminalIcon className="size-3.5" aria-hidden="true" />
-            <span>API Reference</span>
-          </Button>
-          <Button type="button" variant="outline" size="sm" onClick={onOpenMcp}>
-            <WrenchIcon className="size-3.5" aria-hidden="true" />
-            <span>MCP Tools &amp; Coverage</span>
-          </Button>
-        </div>
-      </div>
+      <Callout
+        tone="info"
+        title="Run requests live against this Control server"
+        className="my-5"
+        action={
+          <>
+            <Button type="button" variant="outline" size="sm" onClick={onOpenApi}>
+              <TerminalIcon className="size-3.5" aria-hidden="true" />
+              <span>API Reference</span>
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={onOpenMcp}>
+              <WrenchIcon className="size-3.5" aria-hidden="true" />
+              <span>MCP Tools &amp; Coverage</span>
+            </Button>
+          </>
+        }
+      >
+        Switch to the interactive REST explorer or JSON-RPC MCP tester to inspect live schemas and
+        policy grants.
+      </Callout>
     );
   }
 

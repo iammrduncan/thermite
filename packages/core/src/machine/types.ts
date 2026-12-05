@@ -12,8 +12,21 @@ export type BootstrapStatus = "running" | "proposed" | "confirmed" | "failed";
 export type MetricDirection = "min" | "max";
 export type GuardOp = "<" | "<=" | ">" | ">=" | "==";
 export type MachineStatus = "online" | "draining" | "offline" | "retired";
-export type JobKind = "build" | "measure" | "experiment" | "self_test";
+export type JobKind = "build" | "measure" | "experiment" | "self_test" | "prune_cache";
 export type JobOutcome = "ok" | "invalid" | "crash_infra" | "timeout" | "cancelled";
+export type JobStepKind = "build" | "check" | "goal";
+export type JobStepOutcome = JobOutcome | "skipped";
+export type RuntimeImagePolicyMode = "any" | "allowlist";
+export type RuntimePrepareStatus = "preparing" | "ready" | "failed";
+export type RuntimePrepareStage = "prepare_image" | "allocate_device" | "verify_wall" | "ready";
+export type ModeRuntimePolicy = "none" | "optional" | "required";
+export type ModeRuntimeRequirements = Readonly<{
+  devicePolicy: ModeRuntimePolicy;
+  wallPolicy: ModeRuntimePolicy;
+  supportsRuntimeConfig: boolean;
+  supportsBootstrapRuntime?: boolean;
+  description?: string;
+}>;
 export type ResearchDecision = "support" | "refute" | "inconclusive" | "pivot" | "continue";
 export type Certainty = "low" | "medium" | "high" | "verified";
 export type AdvisorRole = "auditor" | "teacher" | "strategist" | "reviewer";
@@ -109,6 +122,79 @@ export type GuardMetric = R<{
 }>;
 type Tel = { id: string; utilizationPct?: number; memoryUsedBytes?: number; temperatureC?: number };
 export type DeviceTelemetry = R<Tel & { drained: boolean }>;
+export type MachineDeviceProbe = R<{
+  ok: boolean;
+  devicePluginId: string;
+  probes: Readonly<Record<string, string>>;
+  detail?: string;
+}>;
+export type MachineRuntimeCapabilities = R<{
+  containerEngine?: "podman" | "docker" | "none";
+  cdiReady?: boolean;
+  allowDockerfileBuild?: boolean;
+  imagePolicyMode?: RuntimeImagePolicyMode;
+  requireDigestPin?: boolean;
+  cacheUsedBytes?: number;
+  cacheLimitBytes?: number;
+  defaultImage?: string;
+}>;
+export type MachineArtifactInfo = R<{
+  name: string;
+  kind: "file" | "dir";
+  sizeBytes?: number;
+  available: boolean;
+}>;
+export type JobStepSpec = R<{
+  id: string;
+  kind: JobStepKind;
+  command: Strs;
+  timeoutMs?: number;
+  metric?: string;
+}>;
+export type JobStepResult = R<{
+  id: string;
+  kind: JobStepKind;
+  outcome: JobStepOutcome;
+  exitCode?: number | null;
+  durationMs?: number;
+  metrics?: MetricSamples;
+  errorHash?: string;
+  error?: string;
+  detail?: string;
+}>;
+export type RunRuntimePrepareState = R<{
+  status: RuntimePrepareStatus;
+  stage?: RuntimePrepareStage;
+  machineId?: string;
+  image?: string;
+  imageDigest?: string;
+  cacheHit?: boolean;
+  detail?: string;
+  startedAt: number;
+  updatedAt: number;
+}>;
+export type CampaignRuntimeMount = R<{
+  artifact: string;
+  target: string;
+  env?: string;
+  optional?: boolean;
+}>;
+export type CampaignRuntimeSpec = R<{
+  image?: string;
+  dockerfile?: string;
+  dockerfileInline?: string;
+  context?: string;
+  buildArgs?: Readonly<Record<string, string>>;
+  bootstrap?: boolean;
+  guidance?: string;
+  tmpfsMb: number;
+  tmpfsExec: boolean;
+  maxProcs: number;
+  prepareTimeoutMs: number;
+  mounts?: readonly CampaignRuntimeMount[];
+  env?: Readonly<Record<string, string>>;
+  hostEnvAllowlist?: Strs;
+}>;
 type Round = { decision: ResearchDecision; certainty: Certainty; summary: string };
 export type ResearchRoundEntry = R<Round & { recordedAt: number }>;
 type Sync = { attemptId: string; ok: boolean; ref?: string; prUrl?: string; error?: string };
@@ -122,6 +208,8 @@ export type JudgedVerdictRecord = R<
     campaignRevision?: number;
     judgeEpoch?: number;
     judgeDigest?: string;
+    runtimeImageDigest?: string;
+    runtimeCacheHit?: boolean;
   }
 >;
 export type EpochBaselineState = R<{
@@ -222,6 +310,8 @@ type BProp2 = {
   tertiaryMetrics?: readonly MetricSpec[];
   guards?: readonly GuardMetric[];
   editablePaths?: Strs;
+  device?: string;
+  runtime?: CampaignRuntimeSpec;
 };
 export type BootstrapProposal = R<BProp1 & BProp2>;
 type BState1 = {

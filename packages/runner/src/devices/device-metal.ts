@@ -1,6 +1,13 @@
+import type { DeviceRuntimeHints, DeviceSelfTestContext } from "@thermite/core/plugin";
 import type { DevicePluginWithTelemetry, ExecProbe } from "./device-cpu.ts";
 import { defaultExecProbe, singleDev } from "./device-cpu.ts";
+
 export type MetalDeviceOptions = Readonly<{ platform?: string; execProbe?: ExecProbe }>;
+const METAL_RUNTIME_HINTS: DeviceRuntimeHints = {
+  defaultTmpfsMb: 512,
+  defaultMaxProcs: 1024,
+  notes: "Apple Metal / MLX requires macOS native host execution (--wall host).",
+};
 const parseDisplays = (stdout: string) => {
   try {
     const p: unknown = stdout.trim() ? JSON.parse(stdout) : null;
@@ -46,6 +53,7 @@ export function createMetalDevicePlugin(opts?: MetalDeviceOptions): DevicePlugin
   return {
     id: "device-metal",
     version: "1.0.0",
+    runtimeHints: METAL_RUNTIME_HINTS,
     probe,
     async allocate(ids, jobId) {
       if (plat !== "darwin") throw new Error("Metal devices require darwin");
@@ -57,6 +65,40 @@ export function createMetalDevicePlugin(opts?: MetalDeviceOptions): DevicePlugin
       return busy ? { drained: false, detail: "device allocated" } : { drained: true };
     },
     measure,
+    async selfTest(ctx: DeviceSelfTestContext) {
+      if (ctx.wallBoundary === "container") {
+        return {
+          ok: false,
+          devicePluginId: "device-metal",
+          probes: { metal: "unsupported_in_container" },
+          detail:
+            "Metal GPU unavailable inside Linux container walls; join macOS runners with --wall host.",
+        };
+      }
+      if (plat !== "darwin") {
+        return {
+          ok: false,
+          devicePluginId: "device-metal",
+          probes: { metal: "requires_darwin" },
+          detail: "Metal devices require macOS (darwin).",
+        };
+      }
+      const devs = await probe();
+      if (!devs.length) {
+        return {
+          ok: false,
+          devicePluginId: "device-metal",
+          probes: { metal: "not_detected" },
+          detail: "No Apple Metal GPU detected.",
+        };
+      }
+      return {
+        ok: true,
+        devicePluginId: "device-metal",
+        probes: { metal: "ok" },
+        detail: devs[0]?.name ?? "Apple Metal ready",
+      };
+    },
     telemetry: async () => (await probe()).map((d) => ({ id: d.id, drained: !tr.busy([d.id]) })),
   };
 }

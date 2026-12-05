@@ -8,6 +8,7 @@ export * from "./join.ts";
 export * from "./nats.ts";
 export * from "./pgid.ts";
 export * from "./runtime.ts";
+export * from "./runtime-provisioner.ts";
 export * from "./service.ts";
 export * from "./wall/index.ts";
 export * from "./worker.ts";

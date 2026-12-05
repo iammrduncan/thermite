@@ -84,7 +84,10 @@ export function buildBwrapArgs(spec: P.ZoneSpec, argv: readonly string[], o?: Bu
   for (const d of [...BWRAP_RO, ...BWRAP_TLS]) a.push("--ro-bind-try", d, d);
   a.push("--dev", "/dev", "--proc", "/proc", "--chdir", "/workspace");
   a.push("--bind", spec.workspaceDir, "/workspace", "--bind", spec.scratchDir, "/tmp");
-  for (const ro of spec.readOnlyMounts ?? []) a.push("--ro-bind", ro, ro);
+  for (const ro of spec.readOnlyMounts ?? []) {
+    const [src, tgt] = typeof ro === "string" ? [ro, ro] : [ro.source, ro.target];
+    a.push("--ro-bind", src, tgt);
+  }
   a.push("--unshare-user-try", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts");
   a.push("--die-with-parent", "--new-session", "--clearenv");
   const p = spec.proxySocketOrUrl;
@@ -99,8 +102,10 @@ export function buildSeatbeltProfile(spec: P.ZoneSpec, o?: BuildSeatbeltOptions)
     '(allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/bin") (subpath "/bin") (subpath "/Library/Frameworks") (literal "/dev/null") (literal "/dev/urandom"))';
   const rw = `(allow file-read* file-write* (subpath "${escSbpl(spec.workspaceDir)}") (subpath "${escSbpl(spec.scratchDir)}"))`;
   const ls = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)", sys, rw];
-  for (const ro of spec.readOnlyMounts ?? [])
-    ls.push(`(allow file-read* (subpath "${escSbpl(ro)}"))`);
+  for (const ro of spec.readOnlyMounts ?? []) {
+    const src = typeof ro === "string" ? ro : ro.source;
+    ls.push(`(allow file-read* (subpath "${escSbpl(src)}"))`);
+  }
   ls.push("(deny network*)");
   const port = o?.proxyPort ?? proxyPortOf(spec.proxySocketOrUrl);
   if (port !== undefined) ls.push(`(allow network-outbound (remote ip "localhost:${port}"))`);

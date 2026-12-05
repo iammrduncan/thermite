@@ -273,6 +273,11 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       busCaPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
     }),
     "machines.reverify": (i) => ({ queued: true, machineId: i.machineId }),
+    "machines.prune_runtime_cache": (i) => ({
+      queued: true,
+      machineId: i.machineId,
+      jobId: "prune-1",
+    }),
     "machines.drain": (i) => ({ machineId: i.machineId, status: "draining" }),
     "machines.retire": (i) => ({ machineId: i.machineId, status: "retired" }),
     "kb.collections_list": () => ({ collections: [sampleCollection] }),
@@ -470,6 +475,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
     devices: [{ id: "gpu-0", kind: "cuda", name: "GPU 0", capabilities: ["fp16"] }],
   },
   "machines.reverify": { machineId: "m-1" },
+  "machines.prune_runtime_cache": { machineId: "m-1", maxCacheGb: 20 },
   "machines.drain": { machineId: "m-1", reason: "reboot" },
   "machines.retire": { machineId: "m-1", reason: "retired" },
   "kb.collections_list": { kind: "shared" },
@@ -508,7 +514,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 57);
+    assert.equal(CORE_ACTIONS.length, 58);
 
     const names = new Set<string>();
     const routes = new Set<string>();

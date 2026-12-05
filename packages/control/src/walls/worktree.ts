@@ -4,7 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { isPathBlockedByRuntime } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
+import type { CampaignRuntimeSpec } from "@thermite/core/machine";
 import { isInsideRoot } from "./jail.ts";
 
 const execFileP = promisify(execFile);
@@ -14,7 +16,24 @@ type C1 = { editablePaths: readonly string[]; message: string };
 export type WorktreeManagerOptions = R<{ mirrorsDir: string; worktreesDir: string }>;
 export type TrialWorktreeRequest = R<{ repoId: string; trialId: string; ref?: string }>;
 export type WorktreeDiffResult = R<{ changedFiles: string[]; patch: string; commitRef?: string }>;
-export type CommitTrialOptions = R<C1 & { author?: R<{ name: string; email: string }> }>;
+export type WorktreeValidateOptions = R<{
+  manifest?: R<{ runtime?: CampaignRuntimeSpec }> | null;
+}>;
+const toRuntimeBlockArg = (m?: R<{ runtime?: CampaignRuntimeSpec }> | null) =>
+  m?.runtime?.dockerfile
+    ? {
+        runtime: {
+          dockerfile: m.runtime.dockerfile,
+          tmpfsMb: m.runtime.tmpfsMb,
+          tmpfsExec: m.runtime.tmpfsExec,
+          maxProcs: m.runtime.maxProcs,
+          prepareTimeoutMs: m.runtime.prepareTimeoutMs,
+        },
+      }
+    : undefined;
+export type CommitTrialOptions = R<
+  C1 & WorktreeValidateOptions & { author?: R<{ name: string; email: string }> }
+>;
 export type WorktreeManager = ReturnType<typeof createWorktreeManager>;
 export type TrialWorktree = Awaited<ReturnType<WorktreeManager["createTrialWorktree"]>>;
 const valE = (m: string, d?: unknown) => new ThermiteError("VALIDATION_ERROR", m, d);
@@ -54,7 +73,11 @@ export function matchesEditablePaths(relPath: string, editablePaths: readonly st
     return new RegExp(/[*?]/.test(eff) ? `^${rx}$` : `^${rx}(?:/.*)?$`).test(n);
   });
 }
-export async function validateAndDiffWorktree(wtDir: string, editable: readonly string[]) {
+export async function validateAndDiffWorktree(
+  wtDir: string,
+  editable: readonly string[],
+  opts?: WorktreeValidateOptions,
+) {
   const root = await fs.realpath(wtDir);
   const gp = path.join(root, ".git");
   const gst = await fs.lstat(gp).catch(() => null);
@@ -72,7 +95,11 @@ export async function validateAndDiffWorktree(wtDir: string, editable: readonly 
     if (/[RC]/.test(e.slice(0, 2))) files.add((es[++i] ?? "").replace(/\/+$/, ""));
   }
   const changedFiles = [...files].filter(Boolean).sort();
-  const bad = changedFiles.filter((rel) => !matchesEditablePaths(rel, editable));
+  const rtArg = toRuntimeBlockArg(opts?.manifest);
+  const runtimeBlocked = changedFiles.filter((rel) => isPathBlockedByRuntime(rel, rtArg));
+  const bad = changedFiles.filter(
+    (rel) => !matchesEditablePaths(rel, editable) || isPathBlockedByRuntime(rel, rtArg),
+  );
   for (const rel of changedFiles) {
     let cur = root;
     for (const seg of rel.split("/").filter(Boolean)) {
@@ -84,9 +111,19 @@ export async function validateAndDiffWorktree(wtDir: string, editable: readonly 
       cur = await fs.realpath(cur).catch(() => path.resolve(path.dirname(cur), raw));
       if (!isInsideRoot(root, cur)) throw valE(`Symlink escapes worktree: ${rel}`);
       const tRel = path.relative(root, cur).replaceAll(path.sep, "/");
-      if (tRel && !matchesEditablePaths(tRel, editable))
+      if (tRel && (!matchesEditablePaths(tRel, editable) || isPathBlockedByRuntime(tRel, rtArg)))
         throw valE(`Symlink targets disallowed path: ${rel}`);
     }
+  }
+  if (runtimeBlocked.length) {
+    throw valE(
+      `Disallowed runtime.dockerfile edit(s): ${runtimeBlocked.join(", ")} (runtime.dockerfile is Judge-snapshotted and read-only to workers).`,
+      {
+        violations: bad,
+        runtimeBlocked,
+        editablePaths: [...editable],
+      },
+    );
   }
   if (bad.length) {
     const allowedDesc = editable.length ? editable.join(", ") : "(none)";
@@ -108,7 +145,11 @@ export async function validateAndDiffWorktree(wtDir: string, editable: readonly 
   }
 }
 export async function commitTrialChanges(wtDir: string, opts: CommitTrialOptions) {
-  const diff = await validateAndDiffWorktree(wtDir, opts.editablePaths);
+  const diff = await validateAndDiffWorktree(
+    wtDir,
+    opts.editablePaths,
+    opts.manifest ? { manifest: opts.manifest } : undefined,
+  );
   if (!diff.changedFiles.length) throw valE("No changes to commit");
   const root = await fs.realpath(wtDir);
   await git(["add", "-A", "--", ...diff.changedFiles], root);

@@ -1,6 +1,6 @@
 # Thermite v1 — UI/UX Design Plan & Magnesium Direction
 
-**Status:** Gate 5 baseline approved by owner (2026-11-28) to start `v1` implementation, paired with the interactive prototype at [`mockups/index.html`](mockups/index.html) and the component sync audit at [`goal-0/design-system-sync.md`](goal-0/design-system-sync.md). Screen 7 (Observability Explorer) is approved as a starting point and flagged for iterative revisions once live run data flows.  
+**Status:** Gate 5 baseline approved by owner (2026-11-28) to start `v1` implementation, paired with the interactive prototype at [`mockups/_completed/v1-baseline-7-screens.html`](mockups/_completed/v1-baseline-7-screens.html) and the component sync audit at [`goal-0/design-system-sync.md`](goal-0/design-system-sync.md). Screen 7 (Observability Explorer) is approved as a starting point and flagged for iterative revisions once live run data flows.  
 **Package:** `@iammrduncan/magnesium` (`packages/design-system/`, shared with `fxbot`).
 
 ---
@@ -109,7 +109,7 @@ Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client b
 | `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl` |
 | `compute.add_machine` | `Compute › Add machine` dialog | Enrollment transport option inside existing dialog; never adds a separate machine screen | `p2p-webrtc`, `net-wireguard` |
 
-### Seven-Screen Interaction Grammar (`mockups/index.html`)
+### Seven-Screen Interaction Grammar (`mockups/_completed/v1-baseline-7-screens.html`)
 
 Every screen in the v1 prototype has one named operator decision, zero dead controls, and clear progressive disclosure from glance to evidence:
 
@@ -156,7 +156,7 @@ To build the 6 screens in Goal 7 without reinventing primitives, Goal 1 complete
 
 ## 4. Two Layout Directions for the Run Workspace (A/B in Mockup)
 
-Because the **Run Workspace** is where operators spend 80% of their daily loop—watching progress, inspecting candidate diffs, judging anomalies, and steering workers—the interactive prototype at [`mockups/index.html`](mockups/index.html) lets the owner toggle live between **two genuinely distinct layout directions** using identical data and actions before Goal 7 locks the implementation.
+Because the **Run Workspace** is where operators spend 80% of their daily loop—watching progress, inspecting candidate diffs, judging anomalies, and steering workers—the interactive prototype at [`mockups/_completed/v1-baseline-7-screens.html`](mockups/_completed/v1-baseline-7-screens.html) lets the owner toggle live between **two genuinely distinct layout directions** using identical data and actions before Goal 7 locks the implementation.
 
 ### Direction A — Split Workbench (`fxbot`-Inspired)
 
@@ -187,12 +187,12 @@ Because the **Run Workspace** is where operators spend 80% of their daily loop�
 
 ## 5. Owner Design Review Checklist (Sign-Off Gate Before Goal 1 / Goal 7 UI)
 
-**Owner Sign-Off (2026-11-28):** Baseline mockups in [`mockups/index.html`](mockups/index.html) approved to start `v1` implementation (Goal 1). Two items stay explicitly open for Goal 7 UI implementation:
+**Owner Sign-Off (2026-11-28):** Baseline mockups in [`mockups/_completed/v1-baseline-7-screens.html`](mockups/_completed/v1-baseline-7-screens.html) approved to start `v1` implementation (Goal 1). Two items stay explicitly open for Goal 7 UI implementation:
 
 - **Observability Explorer (Screen 7):** Approved as the starting direction; expected to go through multiple revisions once live NATS/PostgreSQL run data is flowing.
 - **Run Workspace Direction (A vs. B):** Final pick between Direction A (Split Workbench), Direction B (Focused Stream), or collapsible hybrid will be locked before Goal 7 builds the Run Workspace screen.
 
-Open [`mockups/index.html`](mockups/index.html) (works directly via `file://` or local HTTP) to re-verify these checks during Goal 7 UI reviews:
+Open [`mockups/_completed/v1-baseline-7-screens.html`](mockups/_completed/v1-baseline-7-screens.html) (works directly via `file://` or local HTTP) to re-verify these checks during Goal 7 UI reviews:
 
 - [ ] **Run Workspace Direction:** Lock **Direction A (Split Workbench)** vs. **Direction B (Focused Stream)** (or collapsible A hybrid) before Goal 7 builds the Run Workspace.
 - [x] **Magnesium Palette, Tight `4px / 6px / 8px` Geometry & Contrast:** Locked (2026-11-28) — clean white & black `fxbot.sh` OKLCH neutral surfaces (`#ffffff`/`#fafafa` light, `#0a0a0a`/`#171717` dark; warm-paper/warm-stone explicitly retired), tight refined `4px / 6px / 8px` radii (zero `16px` bubble cards, zero `999px` pill/badge soup), restrained Thermite flame accents (`#c2410c` / `#fb923c`), and semantic state readability across Light / Dark.

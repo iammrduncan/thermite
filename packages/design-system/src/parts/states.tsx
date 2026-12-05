@@ -1,6 +1,115 @@
 import { CircleAlertIcon, LoaderCircleIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { cn } from "../lib/utils.ts";
 import { Act } from "./act.tsx";
+import { Dot } from "./chip.tsx";
+import { type Tone, toneText } from "./tone.ts";
+
+/** Semantic tone for an inline `Callout`: neutral note, calm blue info, positive confirmation, amber caution, or red error. */
+export type CalloutTone = "neutral" | "info" | "good" | "needs" | "wrong";
+
+const CALLOUT_SURFACE: Record<CalloutTone, string> = {
+  neutral: "border-border bg-sidebar",
+  info: "border-working-edge bg-working-tint",
+  good: "border-good-edge bg-good-tint",
+  needs: "border-needs-edge bg-needs-card",
+  wrong: "border-wrong-edge bg-wrong-tint",
+};
+
+const CALLOUT_DOT_TONE: Record<CalloutTone, Tone> = {
+  neutral: "none",
+  info: "working",
+  good: "good",
+  needs: "needs",
+  wrong: "wrong",
+};
+
+export interface CalloutProps {
+  /** Semantic tone (`neutral` default; `info` for calm blue notices; `needs` for caution; `wrong` for errors). */
+  tone?: CalloutTone;
+  /** Optional monospace eyebrow label paired with a circular 6 px status dot. */
+  eyebrow?: ReactNode;
+  /** Optional primary headline inside the callout. */
+  title?: ReactNode;
+  /** Body copy or consequence details. */
+  children?: ReactNode;
+  /** Optional right-aligned action control. */
+  action?: ReactNode;
+  className?: string;
+  "data-testid"?: string;
+}
+
+/**
+ * Inline semantic callout rendered with a uniform 1 px semantic hairline, circular 6 px status
+ * dot, and zero coloured left stripe. Uses `role="alert"` strictly on `wrong`, `role="status"`
+ * on `info` / `good` / `needs`, and a plain neutral container on `neutral`.
+ */
+export function Callout({
+  tone = "neutral",
+  eyebrow,
+  title,
+  children,
+  action,
+  className,
+  "data-testid": dataTestId,
+}: CalloutProps) {
+  const dotTone = CALLOUT_DOT_TONE[tone];
+  const role = tone === "wrong" ? "alert" : tone === "neutral" ? undefined : "status";
+  const bodySize = title ? "text-xs" : "text-sm";
+
+  return (
+    <div
+      role={role}
+      data-slot="callout"
+      data-tone={tone}
+      data-testid={dataTestId}
+      className={cn(
+        "flex min-w-0 max-w-full flex-wrap items-start justify-between gap-x-3.5 gap-y-2.5 rounded-md border px-3.5 py-3",
+        CALLOUT_SURFACE[tone],
+        className,
+      )}
+    >
+      <div className="flex min-w-0 flex-[1_1_220px] flex-col gap-1">
+        {eyebrow ? (
+          <>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Dot tone={dotTone} className="size-1.5" />
+              <span className={cn("min-w-0 break-words font-mono text-xs", toneText[dotTone])}>
+                {eyebrow}
+              </span>
+            </div>
+            {title && (
+              <div className="break-words text-sm font-semibold text-foreground">{title}</div>
+            )}
+            {children && <div className={cn("break-words text-soft", bodySize)}>{children}</div>}
+          </>
+        ) : title ? (
+          <>
+            <div className="flex min-w-0 items-start gap-2">
+              <Dot tone={dotTone} className="mt-1.5 size-1.5" />
+              <div className="min-w-0 flex-1 break-words text-sm font-semibold text-foreground">
+                {title}
+              </div>
+            </div>
+            {children && <div className="pl-3.5 break-words text-xs text-soft">{children}</div>}
+          </>
+        ) : (
+          children && (
+            <div className="flex min-w-0 items-start gap-2">
+              <Dot tone={dotTone} className="mt-1.5 size-1.5" />
+              <div className="min-w-0 flex-1 break-words text-sm text-soft">{children}</div>
+            </div>
+          )
+        )}
+      </div>
+      {action && (
+        <div className="flex min-w-0 max-w-full flex-none flex-wrap items-center gap-1.5 self-center">
+          {action}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Single-line loading indicator that prevents layout shift. */
 export function Loading({ what }: { what: string }) {

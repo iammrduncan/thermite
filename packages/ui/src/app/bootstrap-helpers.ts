@@ -1,8 +1,15 @@
-import type * as Api from "./api.ts";
+import { normalizeCampaignRuntime, parseSimpleYaml } from "@thermite/core/campaign";
+import * as Api from "./api.ts";
 import {
   isAllEditablePaths,
   parseEditablePathsFromYaml,
   parseEditablePathsInput,
+  type RuntimeDraft,
+  type RuntimeMode,
+  renderRuntimeYamlLines,
+  runtimeDraftToInput,
+  runtimeModeFromSpec,
+  runtimeSpecToDraft,
   yamlScalar,
 } from "./campaign-draft.ts";
 
@@ -46,6 +53,8 @@ export type ProposalEditDraft = {
   tertiaryMetrics: BootstrapMetricDraft[];
   guards: BootstrapGuardDraft[];
   editablePaths: string;
+  runtime: RuntimeDraft;
+  chosenRuntimeMode: RuntimeMode;
 };
 
 export function extractProposalEditablePaths(proposal?: Api.BootstrapProposal): string[] {
@@ -56,11 +65,41 @@ export function extractProposalEditablePaths(proposal?: Api.BootstrapProposal): 
   return [];
 }
 
+export function extractProposalRuntime(
+  proposal?: Api.BootstrapProposal,
+): Partial<Api.CampaignRuntimeSpec> | null {
+  if (!proposal) return null;
+  if (proposal.runtime && typeof proposal.runtime === "object") {
+    return normalizeCampaignRuntime(proposal.runtime) as Partial<Api.CampaignRuntimeSpec>;
+  }
+  if (proposal.yaml) {
+    try {
+      const parsed = parseSimpleYaml(proposal.yaml);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        parsed.runtime &&
+        typeof parsed.runtime === "object" &&
+        !Array.isArray(parsed.runtime)
+      ) {
+        return normalizeCampaignRuntime(parsed.runtime) as Partial<Api.CampaignRuntimeSpec>;
+      }
+    } catch {
+      // Ignore malformed YAML during fallback extraction.
+    }
+  }
+  return null;
+}
+
 export function proposalToDraft(
   p?: Api.BootstrapProposal,
   mode?: Api.RunDetail["mode"],
 ): ProposalEditDraft {
   const proposedPaths = extractProposalEditablePaths(p);
+  const proposedRuntime = extractProposalRuntime(p);
+  const runtimeDraft = runtimeSpecToDraft(proposedRuntime, { defaultBootstrap: false });
+  runtimeDraft.bootstrap = false;
   return {
     build: p?.build ?? "",
     run: p?.run ?? "",
@@ -98,10 +137,13 @@ export function proposalToDraft(
       label: g.label ?? "",
     })),
     editablePaths: isAllEditablePaths(proposedPaths) ? "" : proposedPaths.join(", "),
+    runtime: runtimeDraft,
+    chosenRuntimeMode: runtimeModeFromSpec(proposedRuntime),
   };
 }
 
 const MANAGED_TOP_KEYS = new Set([
+  "runtime",
   "build",
   "run",
   "check",
@@ -152,6 +194,10 @@ export function applyProposalEditsToYaml(
   while (kept.length > 0 && !kept[kept.length - 1]?.trim()) kept.pop();
 
   const out = [...kept];
+  const modeReqs = Api.resolveModeRuntimeRequirements(mode);
+  if (modeReqs.supportsRuntimeConfig) {
+    out.push(...renderRuntimeYamlLines(edits.runtime, { allowBootstrap: false }));
+  }
   if (edits.build.trim()) out.push(`build: ${yamlScalar(edits.build.trim())}`);
   if (edits.run.trim()) out.push(`run: ${yamlScalar(edits.run.trim())}`);
   if (edits.check.trim()) out.push(`check: ${yamlScalar(edits.check.trim())}`);
@@ -215,4 +261,91 @@ export function applyProposalEditsToYaml(
 
   if (liveLine) out.push(liveLine);
   return out.join("\n");
+}
+
+export function buildConfirmBootstrapPayload(
+  opts: Readonly<{
+    activeYaml: string;
+    rawYamlMode: boolean;
+    edits: ProposalEditDraft;
+    mode: Api.RunDetail["mode"];
+  }>,
+): Omit<Api.ConfirmBootstrapInput, "runId"> {
+  const modeReqs = Api.resolveModeRuntimeRequirements(opts.mode);
+  const body: Omit<Api.ConfirmBootstrapInput, "runId"> = {
+    ...(opts.activeYaml.trim() ? { yaml: opts.activeYaml } : {}),
+  };
+  if (!opts.rawYamlMode && modeReqs.supportsRuntimeConfig) {
+    return {
+      ...body,
+      runtime: runtimeDraftToInput(opts.edits.runtime, { allowBootstrap: false }),
+    };
+  }
+  return body;
+}
+
+export function isActiveRuntimePrepareStatus(status?: string | null): boolean {
+  return status === "preparing" || status === "pulling" || status === "building";
+}
+
+export function shouldShowRuntimePrepareScreen(
+  run: Pick<Api.RunDetail, "status" | "runtimePrepare" | "judgeEpoch"> | null | undefined,
+  attemptsCount: number,
+  opts?: Readonly<{ latestAttemptEpoch?: number }>,
+): boolean {
+  if (run?.status !== "running") return false;
+  if (!isActiveRuntimePrepareStatus(run.runtimePrepare?.status)) return false;
+  if (attemptsCount === 0) return true;
+  const curEpoch = run.judgeEpoch ?? 1;
+  return opts?.latestAttemptEpoch !== undefined && opts.latestAttemptEpoch < curEpoch;
+}
+
+export function extractAttemptStepResults(
+  events: readonly Api.EventListItem[],
+  attemptId: string,
+): readonly Api.JobStepResult[] {
+  const jobAttempt = new Map<string, string>();
+  for (const ev of events) {
+    if (ev?.type !== "job.dispatched") continue;
+    const jid = ev.payload.jobId;
+    const aid = ev.payload.attemptId;
+    if (typeof jid === "string" && jid && typeof aid === "string" && aid) {
+      jobAttempt.set(jid, aid);
+    }
+  }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev?.type !== "job.finished") continue;
+    const matched =
+      ev.payload.attemptId === attemptId ||
+      (typeof ev.payload.jobId === "string" && jobAttempt.get(ev.payload.jobId) === attemptId);
+    if (!matched) continue;
+    const rawSteps = ev.payload.stepResults;
+    if (!Array.isArray(rawSteps) || rawSteps.length === 0) continue;
+    const out: Api.JobStepResult[] = [];
+    for (const item of rawSteps) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (
+        typeof rec.id !== "string" ||
+        typeof rec.kind !== "string" ||
+        typeof rec.outcome !== "string"
+      ) {
+        continue;
+      }
+      out.push({
+        id: rec.id,
+        kind: rec.kind as Api.JobStepKind,
+        outcome: rec.outcome as Api.JobStepOutcome,
+        ...(typeof rec.exitCode === "number" || rec.exitCode === null
+          ? { exitCode: rec.exitCode }
+          : {}),
+        ...(typeof rec.durationMs === "number" ? { durationMs: rec.durationMs } : {}),
+        ...(typeof rec.error === "string" ? { error: rec.error } : {}),
+        ...(typeof rec.errorHash === "string" ? { errorHash: rec.errorHash } : {}),
+      });
+    }
+    if (out.length > 0) return out;
+  }
+  return [];
 }

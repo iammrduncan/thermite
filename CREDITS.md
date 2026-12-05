@@ -82,6 +82,21 @@ Mode-native Run Home progress projection (`hill_climb`, `goal`, `research`), `Pl
 
 Existing credited works above and below also informed Campaign-Customizable Run Home (zero code copied beyond `@iammrduncan/magnesium` and `Streamdown` already credited above): **`fxbot` & `@iammrduncan/magnesium`** (plugin manifest, `PluginApi`, `plugin-breaks.json`, and shared UI runtime bridge), **`Streamdown`** (`@iammrduncan/magnesium/chat` `<Markdown>` rendering of Research reports), **`MLflow` / `Optuna` / `Ax` / `Weights & Biases`** (structured trial and objective data models), and **`STORM` / `GRADE`** (evidence-grounded outlines and 4-step certainty ratings).
 
+### Thermite v1 Campaign Runtime Environments & Device-Plugin Walls (Prior Art Studied)
+
+Declarative per-campaign `runtime:` specs, two-phase online `prepare_runtime` vs. offline `--network=none` execution, vendor-neutral `DevicePlugin` → `WallPlugin` passthrough, named read-only runner artifact mounts, and single-build shared-workspace Goal runs in `packages/{core,runner,control,cli,ui}` and `plugins/device-{rocm,vulkan}` drew on the following public specifications and systems (studied from public docs only; zero code copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [Container Device Interface (CDI)](https://github.com/cncf-tags/container-device-interface) & [NVIDIA Container Toolkit](https://github.com/NVIDIA/nvidia-container-toolkit) | CNCF TAG Runtime; NVIDIA | Apache-2.0 each | Vendor-neutral `vendor.com/class=device` injection (`nvidia.com/gpu=0`) decoupling container engines from driver libraries; informs `DeviceAllocation.containerDevices` and `device-cuda`'s CDI spec probe (`/etc/cdi/nvidia.yaml` / `/var/run/cdi/nvidia.yaml`). |
+| [Kubernetes Device Plugins & Dynamic Resource Allocation (DRA)](https://github.com/kubernetes/kubernetes) | Kubernetes authors (CNCF) | Apache-2.0 | Device plugin `AllocateResponse` returning `{ envs, devices, mounts }` to the container runtime; directly shapes Thermite's `DeviceAllocation` returning `{ deviceIds, env, containerDevices, containerGroups, readOnlyMounts, release }` to `WallPlugin`. |
+| [Podman](https://github.com/containers/podman) (CDI & rootless isolation) | Podman / Containers contributors | Apache-2.0 | `--device nvidia.com/gpu=<idx>`, `--group-add`, `--network=none`, `--read-only`, `--tmpfs`, `podman build` layer caching, and `podman image prune` GC without a privileged root daemon. |
+| [GitLab Runner Docker Executor](https://gitlab.com/gitlab-org/gitlab-runner) & [Buildkite Docker Plugin](https://github.com/buildkite-plugins/docker-buildkite-plugin) | GitLab; Buildkite | MIT each | Declarative per-job `image:` + read-only mounts + runner-local `allowedImages` policy + explicit pull/prepare phase separated from offline/isolated job execution. |
+| [Development Containers Specification](https://github.com/devcontainers/spec) & [Nix](https://github.com/NixOS/nix) | Dev Containers / Microsoft; NixOS Foundation | CC BY 4.0 (`devcontainers/spec`); LGPL-2.1 (`Nix`) | Content-addressed digest-cached runtime assembly (`image`, repo `Dockerfile`, or `dockerfile_inline` keyed by `sha256(dockerfile + contextDigest + buildArgs + hostArch)`) separating environment build from reproducible offline execution. |
+| [Espressif ESP-IDF](https://github.com/espressif/esp-idf) & [PlatformIO Core](https://github.com/platformio/platformio-core) | Espressif Systems; PlatformIO Labs | Apache-2.0 each | Containerized embedded firmware toolchains + USB-UART serial passthrough (`--device /dev/ttyUSB0 --group-add dialout`), validating that `DevicePlugin` → `WallPlugin` generalizes beyond GPUs to hardware-in-the-loop benches. |
+
+Existing credited work above also informed this phase (zero code copied): **`Modal`** (content-addressed image assembly and environment separation alongside validate-before-cutover semantics already credited in In-Place Run Editing above).
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

@@ -2,8 +2,15 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import type { DoorExecutor } from "@thermite/core/api";
+import { runLiveSubject } from "@thermite/core/bus";
 import { isThermiteError } from "@thermite/core/errors";
-import type { Effect, ModelApplyMode } from "@thermite/core/machine";
+import {
+  type Effect,
+  type ModelApplyMode,
+  type RuntimePrepareStage,
+  type RuntimePrepareStatus,
+  sanitizeJobError,
+} from "@thermite/core/machine";
 import type { PluginHost, PluginSql } from "@thermite/core/plugin";
 import { WebSocketServer } from "ws";
 import { assertNotInternalCaller } from "./auth/index.ts";
@@ -18,6 +25,7 @@ import {
   type OnPluginInstall,
   type OnPluginSetEnabled,
   type OnPluginUninstall,
+  type OnPruneMachineCache,
   type OnReverifyMachine,
   type OnRunCampaignUpdated,
   type OnTerminalInput,
@@ -62,6 +70,7 @@ type O5 = {
   onPluginUninstall?: OnPluginUninstall;
   onPluginSetEnabled?: OnPluginSetEnabled;
   onReverifyMachine?: OnReverifyMachine;
+  onPruneMachineCache?: OnPruneMachineCache;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   liveBuffer?: RunLiveBuffer;
@@ -82,6 +91,87 @@ type S3 = {
   liveBuffer: RunLiveBuffer;
 };
 export type ControlServer = Readonly<S1 & S2 & S3 & { close(): Promise<void> }>;
+
+const PREPARE_RUNTIME_RE = /^\[prepare_runtime\]\s+stage=([a-z_]+)(?:\s+(.*))?$/i;
+
+export type ParsedPrepareRuntimeUpdate = Readonly<{
+  status: RuntimePrepareStatus;
+  stage: RuntimePrepareStage;
+  image?: string;
+  imageDigest?: string;
+  cacheHit?: boolean;
+  detail?: string;
+}>;
+
+export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUpdate | null {
+  const m = PREPARE_RUNTIME_RE.exec(rawLine.trim());
+  if (!m) return null;
+  const rawStage = (m[1] ?? "").toLowerCase();
+  let status: RuntimePrepareStatus;
+  let stage: RuntimePrepareStage;
+  let cacheHit: boolean | undefined;
+  if (rawStage === "preparing" || rawStage === "building" || rawStage === "pulling") {
+    status = "preparing";
+    stage = "prepare_image";
+  } else if (rawStage === "allocate_device") {
+    status = "preparing";
+    stage = "allocate_device";
+  } else if (rawStage === "verify_wall") {
+    status = "preparing";
+    stage = "verify_wall";
+  } else if (rawStage === "cached") {
+    status = "ready";
+    stage = "ready";
+    cacheHit = true;
+  } else if (rawStage === "ready") {
+    status = "ready";
+    stage = "ready";
+  } else if (rawStage === "failed") {
+    status = "failed";
+    stage = "prepare_image";
+  } else {
+    return null;
+  }
+  const rest = (m[2] ?? "").trim();
+  let image: string | undefined;
+  let imageDigest: string | undefined;
+  const detailParts: string[] = [];
+  if (rest) {
+    const tokens = rest.split(/\s+/);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i] ?? "";
+      if (tok.startsWith("image=")) {
+        const v = tok.slice(6).trim();
+        if (v) image = v;
+      } else if (tok.startsWith("digest=") || tok.startsWith("imageDigest=")) {
+        const v = tok.slice(tok.indexOf("=") + 1).trim();
+        if (v) imageDigest = v;
+      } else if (tok.startsWith("cached=") || tok.startsWith("cacheHit=")) {
+        const v = tok
+          .slice(tok.indexOf("=") + 1)
+          .trim()
+          .toLowerCase();
+        if (v === "true" || v === "1") cacheHit = true;
+        else if (v === "false" || v === "0") cacheHit = false;
+      } else if (tok.startsWith("detail=")) {
+        const tail = [tok.slice(7), ...tokens.slice(i + 1)].join(" ").trim();
+        if (tail) detailParts.push(tail);
+        break;
+      } else {
+        detailParts.push(tok);
+      }
+    }
+  }
+  const detail = sanitizeJobError(detailParts.join(" "), 240);
+  return {
+    status,
+    stage,
+    ...(image ? { image } : {}),
+    ...(imageDigest ? { imageDigest } : {}),
+    ...(cacheHit !== undefined ? { cacheHit } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
 
 const writeErr = (res: ServerResponse, status: number, code: S, message: S) => {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
@@ -218,32 +308,6 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     noAuthLoopback,
     now,
   });
-  const subs: B.SubscriptionHandle[] = [];
-  if (bus) {
-    const onJob = async ({ exitCode: _e, ...m }: B.JobResultMessage) => {
-      await record.dispatch({ type: "job.finished", ...m });
-    };
-    const onHb = async ({ at: _a, transport, ...m }: B.MachineHeartbeatMessage) => {
-      const t = typeof transport === "string" ? transport.trim() : "";
-      if (t && t.length <= 64) mt.set(m.machineId, t);
-      else mt.delete(m.machineId);
-      await record.dispatch({ type: "machine.heartbeat", ...m });
-    };
-    subs.push(await bus.subscribeJobResults(onJob), await bus.subscribeHeartbeats(onHb));
-  }
-  await new Promise<void>((res, rej) => {
-    server.once("error", rej);
-    server.listen(opts.port ?? 8800, host, () => {
-      server.off("error", rej);
-      res();
-    });
-  });
-  const port = (server.address() as AddressInfo).port;
-  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  const url = `http://${urlHost}:${port}`;
-  const wsHost =
-    host === "0.0.0.0" ? "127.0.0.1" : host === "::" || host === "[::]" ? "[::1]" : urlHost;
-  const wsFallbackUrl = opts.wsFallbackUrl?.trim() || `ws://${wsHost}:${port}${wsPath}`;
   const liveBuffer = opts.liveBuffer ?? new RunLiveBuffer();
   const doorBus: B.ControlBus | undefined =
     bus && !opts.liveBuffer
@@ -259,6 +323,82 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
           },
         }
       : bus;
+  const subs: B.SubscriptionHandle[] = [];
+  if (bus) {
+    const onJob = async ({
+      exitCode: _e,
+      cacheReclaimedBytes: _cr,
+      deviceProbes: _dp,
+      runtimeCapabilities: _rc,
+      artifacts: _art,
+      error: rawError,
+      ...m
+    }: B.JobResultMessage) => {
+      const error = sanitizeJobError(rawError);
+      await record.dispatch({
+        type: "job.finished",
+        ...m,
+        ...(error !== undefined ? { error } : {}),
+      });
+    };
+    const onHb = async ({ at: _a, transport, ...m }: B.MachineHeartbeatMessage) => {
+      const t = typeof transport === "string" ? transport.trim() : "";
+      if (t && t.length <= 64) mt.set(m.machineId, t);
+      else mt.delete(m.machineId);
+      await record.dispatch({ type: "machine.heartbeat", ...m });
+    };
+    const onJobLive = async (liveMsg: B.LiveMessage) => {
+      const d = liveMsg.data;
+      if (!d || typeof d !== "object" || Array.isArray(d)) return;
+      const recObj = d as Record<string, unknown>;
+      const jobId = typeof recObj.jobId === "string" ? recObj.jobId : "";
+      const text = typeof recObj.data === "string" ? recObj.data : "";
+      if (!jobId || !text) return;
+      const job = record.getState().jobs[jobId];
+      if (!job?.runId) return;
+      const machineId =
+        typeof recObj.machineId === "string" && recObj.machineId ? recObj.machineId : job.machineId;
+      void doorBus
+        ?.publishLive(runLiveSubject(job.runId, "job"), {
+          jobId,
+          machineId,
+          ...(typeof recObj.stream === "string" ? { stream: recObj.stream } : {}),
+          data: text,
+          at: liveMsg.at,
+        })
+        .catch(() => {});
+      for (const line of text.split(/\r?\n/)) {
+        const parsed = parsePrepareRuntimeLine(line);
+        if (!parsed) continue;
+        await record
+          .dispatch({
+            type: "run.runtime_prepare_updated",
+            runId: job.runId,
+            machineId,
+            ...parsed,
+          })
+          .catch(() => {});
+      }
+    };
+    subs.push(
+      await bus.subscribeJobResults(onJob),
+      await bus.subscribeHeartbeats(onHb),
+      await bus.subscribeLive("t.machine.*.job.*.live", onJobLive),
+    );
+  }
+  await new Promise<void>((res, rej) => {
+    server.once("error", rej);
+    server.listen(opts.port ?? 8800, host, () => {
+      server.off("error", rej);
+      res();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const url = `http://${urlHost}:${port}`;
+  const wsHost =
+    host === "0.0.0.0" ? "127.0.0.1" : host === "::" || host === "[::]" ? "[::1]" : urlHost;
+  const wsFallbackUrl = opts.wsFallbackUrl?.trim() || `ws://${wsHost}:${port}${wsPath}`;
   const d1 = { record, sql, bus: doorBus, kb, pluginHost, natsUrl, machineTransports: mt };
   const door = createControlDoor({
     ...d1,
@@ -278,6 +418,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onPluginUninstall: opts.onPluginUninstall,
     onPluginSetEnabled: opts.onPluginSetEnabled,
     onReverifyMachine: opts.onReverifyMachine,
+    onPruneMachineCache: opts.onPruneMachineCache,
     onTerminalInput: opts.onTerminalInput,
     getBootstrapLog: opts.getBootstrapLog,
     now,

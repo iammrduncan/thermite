@@ -7,8 +7,13 @@ import type { DeviceInfo } from "@thermite/core/machine";
 import type { DevicePlugin, WallPlugin, WallSelfTestTargets } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import { createWallHostPlugin } from "./runtime.ts";
+import type { RunnerRuntimePolicy } from "./runtime-provisioner.ts";
 import { type ServiceFileResult, writeServiceFile } from "./service.ts";
-import { createWallContainerPlugin } from "./wall/index.ts";
+import {
+  type ContainerWallPlugin,
+  createWallContainerPlugin,
+  type GitProbeFn,
+} from "./wall/index.ts";
 import { runActiveWallSelfTest, type WallCheckProof } from "./worker.ts";
 
 type R<T> = Readonly<T>;
@@ -20,12 +25,16 @@ type C2 = {
   wallVersion: string;
   transport?: RunnerTransportConfig;
   allowedDevices?: readonly string[];
+  devicePlugins?: readonly string[];
+  runtimePolicy?: RunnerRuntimePolicy;
 };
 export type RunnerConfigFile = R<C1 & C2>;
 type J1 = { controlUrl: string; token: string; configDir: string; name?: string };
 type J2 = {
   devicePlugins?: readonly DevicePlugin[];
+  devicePluginSlugs?: readonly string[];
   allowedDevices?: readonly string[];
+  runtimePolicy?: RunnerRuntimePolicy;
   wall?: WallPlugin;
   wallMode?: "container" | "host";
   fetchImpl?: typeof fetch;
@@ -35,6 +44,7 @@ type J3 = {
   platform?: NodeJS.Platform;
   serviceDir?: string;
   transport?: RunnerTransportConfig;
+  gitProbe?: GitProbeFn;
 };
 type J4 = { execStart?: string; programArguments?: readonly string[]; logDir?: string };
 export type JoinOptions = R<J1 & J2 & J3 & J4 & { user?: string; skipService?: boolean }>;
@@ -136,7 +146,15 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
   const devices = (await Promise.all(plugins.map((p) => p.probe()))).flat();
   const avail = await wall.probeAvailable();
   if (!avail.ok) throw new Error(`Wall ${wall.id} unavailable: ${avail.reason ?? "failed"}`);
-  const wallProof = await runActiveWallSelfTest(wall, opts.selfTestTargets);
+  const wallWithMeta = wall as ContainerWallPlugin;
+  const containerEngine =
+    wall.capabilities.boundary === "container" && wallWithMeta.detectEngine
+      ? ((await wallWithMeta.detectEngine().catch(() => null)) ?? undefined)
+      : undefined;
+  const wallProof = await runActiveWallSelfTest(wall, opts.selfTestTargets, opts.gitProbe, {
+    devicePlugins: plugins,
+    ...(containerEngine ? { containerEngine } : {}),
+  });
   if (!wallProof.passed) throw new Error(`Wall ${wall.id} self-test failed: ${wallProof.detail}`);
 
   // Step 2: Local Ed25519 NKey generation (private seed never sent over network).
@@ -180,6 +198,8 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     wallPlugin,
     wallVersion,
     ...(allowedDevices.length ? { allowedDevices } : {}),
+    ...(opts.devicePluginSlugs?.length ? { devicePlugins: [...opts.devicePluginSlugs] } : {}),
+    ...(opts.runtimePolicy ? { runtimePolicy: opts.runtimePolicy } : {}),
   };
   const configPath = join(opts.configDir, "runner.json");
   await writeSecret(configPath, `${JSON.stringify(cfg, null, 2)}\n`);

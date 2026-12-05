@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { ThermiteError } from "@thermite/core/errors";
 import type { DeviceInfo, DeviceTelemetry } from "@thermite/core/machine";
 import {
   type DevicePlugin,
+  type DeviceRuntimeHints,
+  type DeviceSelfTestContext,
   type PluginApi,
   type PluginManifest,
   type PluginSetup,
@@ -15,7 +17,13 @@ type MSpec = Parameters<DevicePlugin["measure"]>[0];
 type ExecRes = { ok: boolean; stdout: string; stderr: string; exitCode: number | null };
 type G1 = { index: string; id: string; name: string; memoryBytes?: number };
 type G2 = { memoryUsedBytes?: number; utilizationPct?: number; temperatureC?: number };
-type O1 = { exec?: RocmExec; exists?: (p: string) => boolean; kfdPath?: string };
+type O1 = {
+  exec?: RocmExec;
+  exists?: (p: string) => boolean;
+  canRead?: (p: string) => boolean;
+  kfdPath?: string;
+  driPath?: string;
+};
 type PgO = R<{
   cwd?: string;
   env?: R<Record<string, string | undefined>>;
@@ -399,9 +407,29 @@ const buildEnv = (ids: readonly string[]) => {
   };
 };
 
+const ROCM_RUNTIME_HINTS: DeviceRuntimeHints = {
+  baseImages: ["docker.io/rocm/pytorch:latest"],
+  defaultTmpfsMb: 1024,
+  defaultMaxProcs: 1024,
+  notes: "AMD ROCm GPUs pass /dev/kfd and /dev/dri with video and render groups.",
+};
+const defaultCanRead = (p: string) => {
+  try {
+    accessSync(p, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export function createRocmDevicePlugin(opts?: RocmDeviceOptions): RocmDevicePlugin {
   const [exec, exists] = [opts?.exec ?? defaultExec, opts?.exists ?? existsSync];
-  const [kfdPath, maxUtil] = [opts?.kfdPath ?? "/dev/kfd", opts?.drainMaxUtilPct ?? 15];
+  const canRead = opts?.canRead ?? defaultCanRead;
+  const [kfdPath, driPath, maxUtil] = [
+    opts?.kfdPath ?? "/dev/kfd",
+    opts?.driPath ?? "/dev/dri",
+    opts?.drainMaxUtilPct ?? 15,
+  ];
   if (!Number.isFinite(maxUtil) || maxUtil < 0 || maxUtil > 100) {
     throw valErr(`Invalid drainMaxUtilPct: ${String(opts?.drainMaxUtilPct)}`);
   }
@@ -445,6 +473,7 @@ export function createRocmDevicePlugin(opts?: RocmDeviceOptions): RocmDevicePlug
   return {
     id: "device-rocm",
     version: ROCM_DEVICE_MANIFEST.version,
+    runtimeHints: ROCM_RUNTIME_HINTS,
     async probe(): Promise<readonly DeviceInfo[]> {
       return (await probeGpus()).map((g) => ({
         id: g.id,
@@ -484,7 +513,42 @@ export function createRocmDevicePlugin(opts?: RocmDeviceOptions): RocmDevicePlug
           if (allocations.get(id)?.token === token) allocations.delete(id);
         }
       };
-      return { deviceIds: target, env: buildEnv(target), release };
+      return {
+        deviceIds: target,
+        env: buildEnv(target),
+        containerDevices: ["/dev/kfd", "/dev/dri"],
+        containerGroups: ["video", "render"],
+        release,
+      };
+    },
+    async selfTest(_ctx: DeviceSelfTestContext) {
+      const checkNode = (p: string) => {
+        try {
+          return exists(p) && canRead(p);
+        } catch {
+          return false;
+        }
+      };
+      const kfdOk = checkNode(kfdPath);
+      const driOk = checkNode(driPath);
+      const probes = {
+        kfd: kfdOk ? "ok" : `missing or unreadable: ${kfdPath}`,
+        dri: driOk ? "ok" : `missing or unreadable: ${driPath}`,
+      };
+      return kfdOk && driOk
+        ? {
+            ok: true,
+            devicePluginId: "device-rocm",
+            probes,
+            detail: "/dev/kfd + /dev/dri ready (video/render)",
+          }
+        : {
+            ok: false,
+            devicePluginId: "device-rocm",
+            probes,
+            detail:
+              "ROCm device nodes unavailable or unreadable (/dev/kfd, /dev/dri). Ensure runner user is in video and render groups.",
+          };
     },
     async checkDrained(ids) {
       let req: string[];

@@ -1,4 +1,5 @@
 import { type CampaignEditTier, patchRunModelConfig, type RunMode } from "../machine/index.ts";
+import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/types.ts";
 import { type CampaignManifest, normalizeEditablePaths } from "./yaml.ts";
 
 type R<T> = Readonly<T>;
@@ -12,6 +13,7 @@ export type ClassifyCampaignDiffOptions = R<{
   hasChampion?: boolean;
   prevRaw?: Obj;
   nextRaw?: Obj;
+  modePlugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null;
 }>;
 export type CampaignDiffClassification = R<{
   tier: CampaignEditTier;
@@ -51,9 +53,14 @@ const normPaths = (m: CampaignManifest) => {
 const rawField = (m: CampaignManifest, raw: Obj | undefined, k: string) =>
   raw && Object.hasOwn(raw, k) ? (raw[k] ?? null) : ((m as unknown as Obj)[k] ?? null);
 
-export function canonicalizeJudgeContract(manifest: CampaignManifest, rawExtra?: Obj): string {
+export function canonicalizeJudgeContract(
+  manifest: CampaignManifest,
+  rawExtra?: Obj,
+  modePlugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
+): string {
   const judgeFiles = rawField(manifest, rawExtra, "judge_files");
   const envVal = rawField(manifest, rawExtra, "env");
+  const modeReqs = resolveModeRuntimeRequirements(manifest.mode, modePlugin);
   return stableJson({
     mode: manifest.mode,
     build: manifest.build ?? null,
@@ -67,15 +74,17 @@ export function canonicalizeJudgeContract(manifest: CampaignManifest, rawExtra?:
     topic: manifest.topic ?? null,
     questions: optList(manifest.questions),
     seeds: optList(manifest.seeds),
-    ...(manifest.mode !== "research" ? { device: manifest.device } : {}),
+    ...(modeReqs.devicePolicy !== "none" ? { device: manifest.device } : {}),
+    ...(manifest.runtime !== undefined ? { runtime: manifest.runtime } : {}),
     ...(judgeFiles !== null ? { judge_files: judgeFiles } : {}),
     ...(envVal !== null ? { env: envVal } : {}),
   });
 }
 
+type ModePluginRef = Pick<CampaignPlugin, "runtimeRequirements"> | null | undefined;
 type FieldRule = readonly [
   field: string,
-  tier: Tier | ((mode: RunMode, anyAtt: boolean) => Tier),
+  tier: Tier | ((mode: RunMode, anyAtt: boolean, modePlugin?: ModePluginRef) => Tier),
   get: (m: CampaignManifest, raw?: Obj) => unknown,
   reason: string,
 ];
@@ -116,9 +125,16 @@ const RULES: readonly FieldRule[] = [
   ["reviewPanel", "judge", (m) => m.reviewPanel ?? null, "Changes goal review panel policy."],
   [
     "device",
-    (mode) => (mode === "research" ? "scope" : "judge"),
+    (mode, _anyAtt, modePlugin) =>
+      resolveModeRuntimeRequirements(mode, modePlugin).devicePolicy === "none" ? "scope" : "judge",
     (m) => m.device,
     "Changes target hardware pool.",
+  ],
+  [
+    "runtime",
+    "judge",
+    (m) => m.runtime ?? null,
+    "Changes execution runtime image, mounts, or limits.",
   ],
   ["topic", "judge", (m) => m.topic ?? null, "Changes research topic."],
   ["questions", "judge", (m) => optList(m.questions), "Changes research questions."],
@@ -188,12 +204,21 @@ const RULES: readonly FieldRule[] = [
   ["git.base", "runtime", (m) => m.git.base ?? null, "Updates champion git PR base branch."],
 ];
 
-const resolveTier = (t: FieldRule[1], mode: RunMode, anyAtt: boolean): Tier =>
-  typeof t === "function" ? t(mode, anyAtt) : t;
+const resolveTier = (
+  t: FieldRule[1],
+  mode: RunMode,
+  anyAtt: boolean,
+  modePlugin?: ModePluginRef,
+): Tier => (typeof t === "function" ? t(mode, anyAtt, modePlugin) : t);
 
-export function getCampaignFieldTiers(mode: RunMode, attemptsCount = 0) {
+export function getCampaignFieldTiers(
+  mode: RunMode,
+  attemptsCount = 0,
+  modePlugin?: ModePluginRef,
+) {
   const by: Record<Tier, string[]> = { runtime: [], scope: [], judge: [], immutable: [] };
-  for (const [field, t] of RULES) by[resolveTier(t, mode, attemptsCount > 0)].push(field);
+  for (const [field, t] of RULES)
+    by[resolveTier(t, mode, attemptsCount > 0, modePlugin)].push(field);
   return {
     runtimeFields: by.runtime,
     scopeFields: by.scope,
@@ -214,7 +239,7 @@ export function classifyCampaignDiff(
     const a = get(prev, opts?.prevRaw);
     const b = get(next, opts?.nextRaw);
     if (stableJson(a) !== stableJson(b)) {
-      diff.push({ field, tier: resolveTier(t, prev.mode, anyAtt), reason });
+      diff.push({ field, tier: resolveTier(t, prev.mode, anyAtt, opts?.modePlugin), reason });
     }
   }
   const by: Record<Tier, string[]> = { runtime: [], scope: [], judge: [], immutable: [] };

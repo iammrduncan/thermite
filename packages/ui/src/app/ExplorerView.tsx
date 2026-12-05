@@ -15,7 +15,6 @@ import {
   PlayIcon,
   RefreshCwIcon,
   SearchIcon,
-  ShieldCheckIcon,
   XIcon,
 } from "lucide-react";
 import {
@@ -1662,13 +1661,11 @@ function ExportJsonlDialog({
       description={`NDJSON export over ${events.length} currently matched ledger ${events.length === 1 ? "event" : "events"}.`}
     >
       <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-2 rounded-md border border-good/30 bg-good-tint/50 px-3 py-2 text-xs text-good">
-          <ShieldCheckIcon className="size-4 flex-none" aria-hidden="true" />
-          <span>
-            Redaction active: token, secret, password, key, cookie, and credential fields are
-            scrubbed before export.
+        <M.Callout tone="good" eyebrow="Redaction active" className="px-3 py-2.5">
+          <span className="text-xs">
+            Token, secret, password, key, cookie, and credential fields are scrubbed before export.
           </span>
-        </div>
+        </M.Callout>
 
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2 text-xs text-quiet">

@@ -3,7 +3,7 @@
 **Track:** `Feature / Plugin` | `Phase / Architecture`  
 **Status:** `Draft` | `In Review (Gate 5)` | `Approved` | `Building` | `Built (YYYY-MM-DD)`  
 **Intake (Gate 1):** Issue `#NNN` · Requirements `REQ-NNN` ([`requirements.md`](../requirements.md)) · Wave / Goal `v1.x / Goal N`  
-**UX Mockup (Gate 4):** [`mockups/index.html`](../mockups/index.html) *(or `N/A — non-visual`)* · **LOC bound:** `<= NNN`
+**UX Mockup (Gate 4):** `docs/plan/v1/mockups/<slug>.html` *(or `N/A — non-visual`)* · **LOC bound:** `<= NNN`
 
 - **<Headline outcome 1>:** one concrete sentence on what the user can do.
 - **<Headline outcome 2>:** one concrete sentence on behavior or safety boundary.

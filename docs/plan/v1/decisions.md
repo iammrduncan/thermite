@@ -126,7 +126,7 @@ All 27 open questions across the 6 spikes were deduplicated into **16 decisions*
 
 ## 4. Post-Goal-0 Owner Decisions: P2P Runners (2026-12-01)
 
-Owner Gate 5 `/grill-me` sign-off on `2026-12-01` locked all 8 architectural, UX, and sequencing calls for **P2P Runners** under Goal 11 (`REQ-047`–`REQ-050`, captured in [`goal-0/p2p-runners-research.md`](goal-0/p2p-runners-research.md), [`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md), and [`mockups/p2p-runners.html`](mockups/p2p-runners.html)):
+Owner Gate 5 `/grill-me` sign-off on `2026-12-01` locked all 8 architectural, UX, and sequencing calls for **P2P Runners** under Goal 11 (`REQ-047`–`REQ-050`, captured in [`goal-0/p2p-runners-research.md`](goal-0/p2p-runners-research.md), [`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md), and [`mockups/_completed/p2p-runners.html`](mockups/_completed/p2p-runners.html)):
 
 - **Zero user data through Thermite's servers (hard boundary):** The signaling relay exchanges only ephemeral `<= 4 KiB` ICE/SDP handshake offers (`60s` in-memory TTL, zero disk persistence) and drops out of the path as soon as direct P2P ICE connects. **Zero TURN or media/data relay** is ever hosted on Thermite infrastructure. On strict symmetric NATs where direct UDP hole-punching fails, runners fail loudly and fall back strictly to user-controlled paths (Direct Network / WSS, Tailscale / WireGuard, or an optional user-owned `TURN_URL`).
 - **Two distinct transport orderings (never conflated):**

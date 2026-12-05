@@ -27,6 +27,7 @@
   --r-md: 6px;
   --r-lg: 6px;
   --r-xl: 8px;
+  --r-4xl: 4px;
 
   /* Mockup preview chrome strip */
   --chrome-bg: oklch(0.145 0 0);
@@ -45,7 +46,7 @@
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.145 0 0);
   --primary: #b83c0a;
-  --primary-hover: #9d3208;
+  --primary-hover: color-mix(in oklch, var(--primary), black 10%);
   --primary-foreground: #ffffff;
   --secondary: oklch(0.948 0 0);
   --secondary-foreground: oklch(0.205 0 0);
@@ -68,8 +69,10 @@
 
   --good: #147538;
   --good-tint: #e8f7ee;
+  --good-edge: #9ed7b4;
   --working: #1d4ed8;
   --working-tint: #e8effe;
+  --working-edge: #adc7f7;
   --needs: #a64b08;
   --needs-tint: #fdf1dc;
   --needs-card: #fff8eb;
@@ -79,6 +82,7 @@
   --wrong-edge: #ebb2b2;
   --idle: #525252;
   --idle-tint: #f5f5f5;
+  --idle-dot: #525252;
   --idle-mark: #737373;
   --grid: #e5e5e5;
   --diff-add-bg: #e8f7ee;
@@ -104,7 +108,7 @@ html[data-theme="dark"], html.dark {
   --popover: oklch(0.205 0 0);
   --popover-foreground: oklch(0.985 0 0);
   --primary: #f0712a;
-  --primary-hover: #ff823d;
+  --primary-hover: color-mix(in oklch, var(--primary), white 10%);
   --primary-foreground: #0a0a0a;
   --secondary: oklch(0.28 0 0);
   --secondary-foreground: oklch(0.985 0 0);
@@ -127,8 +131,10 @@ html[data-theme="dark"], html.dark {
 
   --good: #4ade80;
   --good-tint: #132e1d;
+  --good-edge: #245c39;
   --working: #60a5fa;
   --working-tint: #172744;
+  --working-edge: #2d4c82;
   --needs: #fbbf24;
   --needs-tint: #332410;
   --needs-card: #2c200e;
@@ -138,6 +144,7 @@ html[data-theme="dark"], html.dark {
   --wrong-edge: #6e2d2d;
   --idle: #a3a3a3;
   --idle-tint: #262626;
+  --idle-dot: #a3a3a3;
   --idle-mark: #737373;
   --grid: #2e2e2e;
   --diff-add-bg: #132e1d;
@@ -459,7 +466,7 @@ a { color: inherit; text-decoration: none; }
 .avatar-sq {
   width: 20px;
   height: 20px;
-  border-radius: var(--r-sm);
+  border-radius: 9999px;
   background: var(--foreground);
   color: var(--background);
   display: inline-flex;
@@ -558,7 +565,7 @@ a { color: inherit; text-decoration: none; }
   position: relative;
 }
 
-/* Pending Revision Banner inside WorkbenchBar.children */
+/* Pending Revision Banner inside WorkbenchBar.children (zero colored left border — Left-border = selected only) */
 .pending-banner {
   flex: 0 0 auto;
   display: flex;
@@ -569,7 +576,6 @@ a { color: inherit; text-decoration: none; }
   padding: 7px 16px;
   background: var(--sidebar);
   border-bottom: 1px solid var(--border);
-  border-left: 2px solid var(--working);
   font-size: 12.5px;
 }
 .pending-banner-main {
@@ -1042,26 +1048,43 @@ a { color: inherit; text-decoration: none; }
   flex-shrink: 0;
 }
 
-/* Needs Alert Box (--needs-card / --needs-edge) */
-.needs-card {
-  border: 1px solid var(--needs-edge);
-  border-left: 3px solid var(--needs);
+/* M.Callout (5 semantic tones: neutral | info | good | needs | wrong — uniform 1px hairline, circular 6px dot, zero left stripe) */
+.callout {
+  border: 1px solid var(--border);
   border-radius: var(--r-md);
-  background: var(--needs-card);
-  padding: 12px 14px;
+  background: var(--sidebar);
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.needs-card-title {
+.callout.neutral { border-color: var(--border); background: var(--sidebar); }
+.callout.info { border-color: var(--working-edge); background: var(--working-tint); }
+.callout.good { border-color: var(--good-edge); background: var(--good-tint); }
+.callout.needs { border-color: var(--needs-edge); background: var(--needs-card); }
+.callout.wrong { border-color: var(--wrong-edge); background: var(--wrong-tint); }
+.callout-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--quiet);
+}
+.callout.info .callout-eyebrow { color: var(--working); }
+.callout.good .callout-eyebrow { color: var(--good); }
+.callout.needs .callout-eyebrow { color: var(--needs); }
+.callout.wrong .callout-eyebrow { color: var(--wrong); }
+.callout-title {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
-  color: var(--needs);
+  color: var(--foreground);
 }
-.needs-card ul {
+.callout ul {
   margin: 2px 0 0;
   padding-left: 18px;
   display: flex;
@@ -1148,27 +1171,28 @@ a { color: inherit; text-decoration: none; }
   text-align: center;
 }
 .attempt-divider.epoch-bump {
-  background: var(--needs-card);
-  color: var(--needs);
-  border-bottom-color: var(--needs-edge);
+  background: var(--working-tint);
+  color: var(--working);
+  border-bottom-color: var(--working-edge);
   font-weight: 600;
 }
 .epoch-tag {
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  padding: 0 5px;
+  height: 19px;
+  padding: 0 6px;
   border-radius: var(--r-sm);
   border: 1px solid var(--border);
-  background: var(--sidebar);
+  background: transparent;
   font-family: var(--mono-font);
   font-size: 10.5px;
+  font-weight: 600;
   color: var(--quiet);
   flex-shrink: 0;
 }
 .epoch-tag.tone-needs {
   border-color: var(--needs-edge);
-  background: var(--needs-card);
+  background: transparent;
   color: var(--needs);
 }
 
@@ -1241,10 +1265,9 @@ a { color: inherit; text-decoration: none; }
   flex-wrap: wrap;
 }
 
-/* Pinned Context / Error / Conflict / Read-Only Strip (never scrolls away) */
+/* Pinned Context / Error / Conflict / Read-Only Strip (never scrolls away; zero colored left stripe) */
 .sheet-pinned {
   flex: 0 0 auto;
-  border-bottom: 1px solid var(--border);
 }
 .pinned-error {
   display: flex;
@@ -1252,7 +1275,7 @@ a { color: inherit; text-decoration: none; }
   gap: 9px;
   padding: 9px 16px;
   background: var(--wrong-tint);
-  border-left: 3px solid var(--wrong);
+  border-bottom: 1px solid var(--wrong-edge);
   color: var(--wrong);
   font-size: 12px;
   line-height: 1.45;
@@ -1266,7 +1289,7 @@ a { color: inherit; text-decoration: none; }
   gap: 10px;
   padding: 10px 16px;
   background: var(--wrong-tint);
-  border-left: 3px solid var(--wrong);
+  border-bottom: 1px solid var(--wrong-edge);
   color: var(--wrong);
   font-size: 12px;
 }
@@ -1278,6 +1301,7 @@ a { color: inherit; text-decoration: none; }
   gap: 8px;
   padding: 8px 16px;
   background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
   color: var(--soft);
   font-size: 12px;
 }
@@ -1440,8 +1464,8 @@ a { color: inherit; text-decoration: none; }
   color: var(--foreground);
 }
 .pattern-chip.is-new {
-  border-color: var(--good);
-  background: var(--good-tint);
+  border-color: var(--border);
+  background: transparent;
   color: var(--good);
 }
 .pattern-chip button {
@@ -1742,7 +1766,7 @@ a { color: inherit; text-decoration: none; }
   cursor: pointer;
   user-select: none;
 }
-.mg-check-row.is-required { border-color: var(--needs-edge); background: var(--needs-card); }
+.mg-check-row.is-required { border-color: var(--working-edge); background: var(--sidebar); }
 .mg-checkbox {
   width: 16px;
   height: 16px;
@@ -1797,11 +1821,11 @@ a { color: inherit; text-decoration: none; }
 .tier-tag {
   display: inline-flex;
   align-items: center;
-  height: 19px;
+  height: 20px;
   padding: 0 6px;
   border-radius: var(--r-sm);
   border: 1px solid var(--border);
-  background: var(--sidebar);
+  background: transparent;
   font-family: var(--mono-font);
   font-size: 10.5px;
   font-weight: 600;
@@ -1810,12 +1834,12 @@ a { color: inherit; text-decoration: none; }
 }
 .tier-tag.t3 {
   border-color: var(--needs-edge);
-  background: var(--needs-card);
+  background: transparent;
   color: var(--needs);
 }
 .tier-tag.t2 {
   border-color: var(--border);
-  background: var(--working-tint);
+  background: transparent;
   color: var(--working);
 }
 
@@ -2138,11 +2162,9 @@ a { color: inherit; text-decoration: none; }
     <div class="sidebar-foot">
       <div style="display:flex;align-items:center;gap:8px;min-width:0;">
         <span class="avatar-sq" id="sidebarAvatar">O</span>
-        <span class="truncate" style="font-size:12.5px;font-weight:500;" id="sidebarRole">Owner</span>
+        <span class="truncate" style="font-size:12.5px;font-weight:600;" id="sidebarRole">Owner</span>
       </div>
-      <button type="button" class="btn btn-ghost btn-icon" id="btnSidebarTheme" title="Toggle light or dark mode" aria-label="Toggle theme">
-        <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-      </button>
+      <span class="mono tabular" style="font-size:11px;color:var(--quiet);">v1.0</span>
     </div>
   </aside>
 
@@ -2791,10 +2813,13 @@ a { color: inherit; text-decoration: none; }
         <!-- VIEW 5: IN-SHEET REVIEW & CONFIRM (Tier 3 Judge Contract / Optional Diff Review) -->
         <div id="viewReview" hidden style="display:flex;flex-direction:column;gap:14px;">
 
-          <!-- Explicit --needs-card Warning Banner (Tier 3 only) -->
-          <div class="needs-card" id="reviewTier3Banner">
-            <div class="needs-card-title">
-              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <!-- Calm M.Callout tone="info" Consequence Panel (Tier 3 only — uniform 1px --working-edge hairline, circular 6px dot, zero left stripe) -->
+          <div class="callout info" id="reviewTier3Banner" role="status">
+            <div class="callout-eyebrow">
+              <span class="dot dot-working"></span>
+              <span>tier 3 · judge epoch</span>
+            </div>
+            <div class="callout-title">
               <span id="reviewEpochHeading">Judge contract change — Epoch 1 → Epoch 2</span>
             </div>
             <ul>
@@ -3820,7 +3845,7 @@ a { color: inherit; text-decoration: none; }
             <div class="rev-left">
               <div class="rev-top-line">
                 <span class="rev-num">rev ${item.rev}</span>
-                ${item.rev === state.configRevision ? `<span class="epoch-tag" style="color:var(--good);border-color:var(--good);">active</span>` : ""}
+                ${item.rev === state.configRevision ? `<span class="epoch-tag" style="color:var(--good);border-color:var(--border);">active</span>` : ""}
                 <span class="epoch-tag ${item.epoch > 1 ? "tone-needs" : ""}">Epoch ${item.epoch}</span>
                 <span class="rev-summary">${escHtml(item.summary)}</span>
               </div>
@@ -4250,7 +4275,6 @@ a { color: inherit; text-decoration: none; }
   }
   $("btnThemeLight").addEventListener("click", () => setTheme("light"));
   $("btnThemeDark").addEventListener("click", () => setTheme("dark"));
-  $("btnSidebarTheme").addEventListener("click", () => setTheme(state.theme === "light" ? "dark" : "light"));
 
   // Scenario buttons
   document.querySelectorAll("[data-scenario]").forEach((btn) => {

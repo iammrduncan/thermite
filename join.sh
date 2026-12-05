@@ -255,6 +255,43 @@ detect_container_engine() {
   fi
 }
 
+has_nvidia_gpu() {
+  command -v nvidia-smi >/dev/null 2>&1 || [ -e /dev/nvidia0 ]
+}
+
+has_group_name() {
+  if command -v getent >/dev/null 2>&1; then
+    getent group "$1" >/dev/null 2>&1
+  elif [ -r /etc/group ]; then
+    awk -F: -v g="$1" '$1 == g { found = 1 } END { exit !found }' /etc/group
+  else
+    return 1
+  fi
+}
+
+detect_device_summary() {
+  _ds=""
+  if [ "$OS_NAME" = "Darwin" ] && [ "$ARCH_NAME" = "arm64" ]; then
+    _ds="Apple Metal (host wall)"
+  fi
+  if has_nvidia_gpu; then
+    if [ -f "$THERMITE_CDI_OUTPUT" ] || [ -f /var/run/cdi/nvidia.yaml ]; then
+      _cdi_st="CDI ready"
+    elif [ "$WALL_MODE" = "container" ]; then
+      _cdi_st="CDI missing (run: sudo nvidia-ctk cdi generate --output=${THERMITE_CDI_OUTPUT})"
+    else
+      _cdi_st="host wall"
+    fi
+    _ds="${_ds:+${_ds}, }NVIDIA CUDA (${_cdi_st})"
+  fi
+  if [ -e /dev/kfd ]; then
+    _ds="${_ds:+${_ds}, }AMD ROCm (/dev/kfd)"
+  elif [ -d /dev/dri ]; then
+    _ds="${_ds:+${_ds}, }DRI/Vulkan (/dev/dri)"
+  fi
+  printf '%s' "${_ds:-CPU only (device-cpu)}"
+}
+
 print_join_plan() {
   _plan_node_ver="${THERMITE_NODE_VERSION#v}"
   _plan_dist_url="${THERMITE_NODE_DIST_URL%/}"
@@ -300,6 +337,23 @@ print_join_plan() {
     _plan_target="${CONTROL_URL}"
   fi
 
+  if command -v git >/dev/null 2>&1; then
+    _plan_git="already installed ($(git --version 2>/dev/null || printf 'git'))"
+  elif [ "$OS_NAME" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    _plan_git="install git via Homebrew"
+  elif [ "$OS_NAME" = "Linux" ] && [ "$(id -u)" -eq 0 ]; then
+    _plan_git_pm="$(detect_pkg_mgr)"
+    if [ -n "$_plan_git_pm" ]; then
+      _plan_git="install git via ${_plan_git_pm}"
+    else
+      _plan_git="missing (install git manually)"
+    fi
+  elif [ "$OS_NAME" = "Linux" ]; then
+    _plan_git="missing (re-run with sudo so join.sh can install git, or install git manually)"
+  else
+    _plan_git="missing (install git manually)"
+  fi
+
   _plan_engine_line=""
   if [ "$OS_NAME" = "Linux" ] && [ "$WALL_MODE" = "container" ]; then
     _plan_eng="$(detect_container_engine)"
@@ -323,10 +377,14 @@ print_join_plan() {
   Container engine: ${_plan_engine}"
   fi
 
+  _plan_devices="$(detect_device_summary)"
+
   cat <<EOF
 
 Join plan (changes to be made on this machine):
-  Node.js: ${_plan_node}${_plan_engine_line}
+  Node.js: ${_plan_node}
+  Git: ${_plan_git}${_plan_engine_line}
+  Devices / CDI: ${_plan_devices}
   Thermite runner CLI: ${_plan_cli}
   Enrollment target: ${CONFIG_DIR} (wall: ${WALL_MODE}, service: ${SERVICE_KIND}, control: ${_plan_target})
 EOF
@@ -603,11 +661,19 @@ ensure_container_engine() {
     [ -n "$_eng" ] || die "podman installation completed, but neither podman nor docker was found on PATH."
   fi
 
-  if command -v nvidia-ctk >/dev/null 2>&1 && [ ! -f "$THERMITE_CDI_OUTPUT" ] && [ "$(id -u)" -eq 0 ]; then
-    info "generating NVIDIA CDI spec at ${THERMITE_CDI_OUTPUT}"
-    mkdir -p -- "$(dirname -- "$THERMITE_CDI_OUTPUT")"
-    if ! nvidia-ctk cdi generate --output="$THERMITE_CDI_OUTPUT" >/dev/null 2>&1; then
-      info "warning: nvidia-ctk cdi generate failed (continuing; run manually if GPU container passthrough is needed)"
+  if [ ! -f "$THERMITE_CDI_OUTPUT" ] && [ ! -f /var/run/cdi/nvidia.yaml ]; then
+    if command -v nvidia-ctk >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+      info "generating NVIDIA CDI spec at ${THERMITE_CDI_OUTPUT}"
+      mkdir -p -- "$(dirname -- "$THERMITE_CDI_OUTPUT")"
+      if ! nvidia-ctk cdi generate --output="$THERMITE_CDI_OUTPUT" >/dev/null 2>&1; then
+        info "warning: nvidia-ctk cdi generate failed (continuing; run manually if GPU container passthrough is needed)"
+      fi
+    elif has_nvidia_gpu; then
+      if command -v nvidia-ctk >/dev/null 2>&1; then
+        info "warning: NVIDIA GPU detected but ${THERMITE_CDI_OUTPUT} is missing; run 'sudo nvidia-ctk cdi generate --output=${THERMITE_CDI_OUTPUT}'"
+      else
+        info "warning: NVIDIA GPU detected but nvidia-ctk was not found; install nvidia-container-toolkit and run 'sudo nvidia-ctk cdi generate --output=${THERMITE_CDI_OUTPUT}'"
+      fi
     fi
   fi
 
@@ -619,7 +685,86 @@ ensure_container_engine() {
   fi
 }
 
+ensure_git() {
+  if command -v git >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$OS_NAME" = "Darwin" ]; then
+    if command -v brew >/dev/null 2>&1; then
+      info "installing git via Homebrew"
+      brew install git \
+        || die "Failed to install git via Homebrew. Install Xcode Command Line Tools (xcode-select --install) or git manually and re-run join.sh."
+    else
+      die "git is required on runner hosts to fetch candidate commits (not found on PATH). Install Xcode Command Line Tools (xcode-select --install) or Homebrew git and re-run join.sh."
+    fi
+  else
+    if [ "$(id -u)" -ne 0 ]; then
+      die "git is required on runner hosts to fetch candidate commits (not found on PATH). Re-run with sudo so join.sh can install git, or install git manually and re-run join.sh."
+    fi
+    _pm="$(detect_pkg_mgr)"
+    case "$_pm" in
+      apt-get)
+        info "installing git via apt-get"
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+          && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git \
+          || die "Failed to install git via apt-get. Install git manually and re-run join.sh."
+        ;;
+      dnf)
+        info "installing git via dnf"
+        dnf install -y -q git \
+          || die "Failed to install git via dnf. Install git manually and re-run join.sh."
+        ;;
+      zypper)
+        info "installing git via zypper"
+        zypper --non-interactive install -y git \
+          || die "Failed to install git via zypper. Install git manually and re-run join.sh."
+        ;;
+      pacman)
+        info "installing git via pacman"
+        pacman -Sy --noconfirm --needed git \
+          || die "Failed to install git via pacman. Install git manually and re-run join.sh."
+        ;;
+      *)
+        die "git is required on runner hosts to fetch candidate commits (not found and no supported package manager detected). Install git manually and re-run join.sh."
+        ;;
+    esac
+  fi
+  hash -r 2>/dev/null || true
+  command -v git >/dev/null 2>&1 || die "git installation completed, but git was not found on PATH."
+}
+
+ensure_device_groups() {
+  [ "$OS_NAME" = "Linux" ] || return 0
+  _grp_user="${THERMITE_RUNNER_USER:-${SUDO_USER:-}}"
+  if [ -z "$_grp_user" ] && [ "$(id -u)" -ne 0 ]; then
+    _grp_user="$(id -un 2>/dev/null || printf '')"
+  fi
+  if [ "$(id -u)" -eq 0 ] && [ -n "$_grp_user" ] && [ "$_grp_user" != "root" ] && command -v usermod >/dev/null 2>&1; then
+    _cur_grps=" $(id -nG "$_grp_user" 2>/dev/null || printf '') "
+    for _g in video render dialout; do
+      if has_group_name "$_g"; then
+        case "$_cur_grps" in
+          *" ${_g} "*) ;;
+          *)
+            info "adding ${_grp_user} to ${_g} group for device access"
+            usermod -aG "$_g" "$_grp_user" >/dev/null 2>&1 || true
+            ;;
+        esac
+      fi
+    done
+  elif [ "$(id -u)" -ne 0 ] && { [ -e /dev/kfd ] || [ -d /dev/dri ]; }; then
+    _cur_grps=" $(id -nG 2>/dev/null || printf '') "
+    case "$_cur_grps" in
+      *" video "*" render "*|*" render "*" video "*) ;;
+      *) info "note: for GPU device nodes (/dev/kfd, /dev/dri), ensure user '${_grp_user:-runner}' is in video and render groups" ;;
+    esac
+  fi
+}
+
 ensure_container_engine
+ensure_git
+ensure_device_groups
+info "device preflight: $(detect_device_summary)"
 
 # Verify Node.js >= 22.19 and ensure thin runner CLI bundle is available.
 if ! check_node_version; then
@@ -656,7 +801,7 @@ install_thin_runner_bundle() {
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/core" "${_stage}/packages/core"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/runner" "${_stage}/packages/runner"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/cli" "${_stage}/packages/cli"
-    for _plugin in p2p-webrtc net-wireguard; do
+    for _plugin in p2p-webrtc net-wireguard device-rocm device-vulkan; do
       if [ -d "${THERMITE_SOURCE_DIR}/plugins/${_plugin}" ]; then
         mkdir -p -- "${_stage}/plugins"
         cp -R -- "${THERMITE_SOURCE_DIR}/plugins/${_plugin}" "${_stage}/plugins/${_plugin}"

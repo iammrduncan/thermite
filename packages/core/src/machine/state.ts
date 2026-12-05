@@ -50,6 +50,8 @@ export type RunState = R<
       epochChampions?: MapOf<string>;
       epochBaseline?: T.EpochBaselineState;
       campaignRevisions?: readonly T.CampaignRevisionEntry[];
+      runtimePrepare?: T.RunRuntimePrepareState;
+      latestRuntimeImageDigest?: string;
     }
 >;
 type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };
@@ -60,9 +62,32 @@ type M2 = {
   wallDetail?: string;
 };
 type M3 = { devices: Devs; telemetry: Tels; activeJobs: Strs; infraCrashStreak: number };
-export type MachineState = R<M1 & M2 & M3 & { enrolledAt: number; lastHeartbeatAt?: number }>;
-type JE1 = { machineId: string; status: JobStatus; outcome?: T.JobOutcome; errorHash?: string };
-type JE2 = { metrics?: T.MetricSamples; artifactsDigest?: string; cancelEmittedAt?: number };
+export type MachineState = R<
+  M1 &
+    M2 &
+    M3 & {
+      enrolledAt: number;
+      lastHeartbeatAt?: number;
+      deviceProbes?: readonly T.MachineDeviceProbe[];
+      runtimeCapabilities?: T.MachineRuntimeCapabilities;
+      artifacts?: readonly T.MachineArtifactInfo[];
+    }
+>;
+type JE1 = {
+  machineId: string;
+  status: JobStatus;
+  outcome?: T.JobOutcome;
+  errorHash?: string;
+  error?: string;
+};
+type JE2 = {
+  metrics?: T.MetricSamples;
+  artifactsDigest?: string;
+  cancelEmittedAt?: number;
+  runtimeImageDigest?: string;
+  runtimeCacheHit?: boolean;
+  stepResults?: readonly T.JobStepResult[];
+};
 export type JobState = Omit<T.JobSpec, "commitRef" | "reason"> & R<JE1 & JE2>;
 type A1 = { attemptId: string; runId: string; laneId: string; parentId?: string };
 type A2 = { commitRef: string; summary: string; status: AttemptStatus; verdict?: T.Verdict };
@@ -77,6 +102,8 @@ export type AttemptState = R<
       usage?: T.UsageTotals;
       campaignRevision?: number;
       judgeEpoch?: number;
+      runtimeImageDigest?: string;
+      runtimeCacheHit?: boolean;
     }
 >;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
@@ -129,6 +156,27 @@ export const resolveBreakerConfig = (c: T.RunConfig) => ({ ...DEFAULT_BREAKER_CO
 export const isPublicLiveRun = (run: RunState | undefined): boolean => run?.config.live === true;
 export const isMachineEligible = (m: MachineState | undefined): m is MachineState =>
   m !== undefined && m.status === "online" && m.wallPassed && !m.degraded;
+
+export function sanitizeJobError(raw: string | undefined, maxLen = 160): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|x-api-key|token|secret|password)\s*[:=]\s*["']?[^\s"',;]+/gi,
+      "$1=[redacted]",
+    )
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?/g, "[redacted]")
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[bp]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16})\b/g,
+      "[redacted]",
+    )
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1[redacted]@")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  const lim = Math.max(16, Math.trunc(maxLen));
+  return cleaned.length > lim ? `${cleaned.slice(0, lim - 1)}…` : cleaned;
+}
 const cmpM = (a: MachineState, b: MachineState) =>
   a.activeJobs.length - b.activeJobs.length || a.machineId.localeCompare(b.machineId);
 export const selectEligibleMachine = (s: ControlState) =>
@@ -381,6 +429,8 @@ export type ComputePoolValidationInput = R<{
   runs?: readonly ComputeRunRef[];
   excludeRunId?: string;
   requireAttachedMachine?: boolean;
+  modeRequirements?: T.ModeRuntimeRequirements;
+  modePlugin?: Readonly<{ runtimeRequirements?: T.ModeRuntimeRequirements }> | null;
 }>;
 export type ComputePoolValidationResult = R<{
   ok: boolean;
@@ -388,6 +438,36 @@ export type ComputePoolValidationResult = R<{
   warnings: Strs;
   matchedMachineIds: Strs;
 }>;
+
+const RESEARCH_RUNTIME_REQS: T.ModeRuntimeRequirements = Object.freeze({
+  devicePolicy: "none",
+  wallPolicy: "none",
+  supportsRuntimeConfig: false,
+  supportsBootstrapRuntime: false,
+  description:
+    "Research mode runs on Control with archived web sources and requires no attached devices or container runtime.",
+});
+const COMPUTE_RUNTIME_REQS: T.ModeRuntimeRequirements = Object.freeze({
+  devicePolicy: "optional",
+  wallPolicy: "required",
+  supportsRuntimeConfig: true,
+  supportsBootstrapRuntime: true,
+});
+const CUSTOM_MODE_DEFAULT_REQS: T.ModeRuntimeRequirements = Object.freeze({
+  devicePolicy: "optional",
+  wallPolicy: "required",
+  supportsRuntimeConfig: true,
+});
+
+export function resolveModeRuntimeRequirements(
+  mode: string,
+  plugin?: Readonly<{ runtimeRequirements?: T.ModeRuntimeRequirements }> | null,
+): T.ModeRuntimeRequirements {
+  if (plugin?.runtimeRequirements) return plugin.runtimeRequirements;
+  if (mode === "research") return RESEARCH_RUNTIME_REQS;
+  if (mode === "hill_climb" || mode === "goal") return COMPUTE_RUNTIME_REQS;
+  return CUSTOM_MODE_DEFAULT_REQS;
+}
 
 function deviceCpuCores(d: T.DeviceInfo): number {
   if (typeof d.cpuCores === "number" && Number.isFinite(d.cpuCores) && d.cpuCores > 0) {
@@ -551,7 +631,9 @@ function checkSliceAgainstMachine(
 export function validateComputePoolMatch(
   input: ComputePoolValidationInput,
 ): ComputePoolValidationResult {
-  if (input.mode === "research") {
+  const modeReqs =
+    input.modeRequirements ?? resolveModeRuntimeRequirements(input.mode, input.modePlugin);
+  if (modeReqs.devicePolicy === "none") {
     return { ok: true, errors: [], warnings: [], matchedMachineIds: [] };
   }
   const pool = (input.device || "cpu").trim() || "cpu";

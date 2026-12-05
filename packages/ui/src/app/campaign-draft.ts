@@ -1,4 +1,5 @@
-import type * as Api from "./api.ts";
+import { normalizeCampaignRuntime, parseSimpleYaml } from "@thermite/core/campaign";
+import * as Api from "./api.ts";
 import {
   countRoleOverrides,
   defaultModelFor,
@@ -9,6 +10,35 @@ import {
 export type CampaignMode = "hill_climb" | "goal" | "research";
 export type GitSyncMode = "push" | "pr" | "tag" | "none";
 export type GoalDirection = Api.MetricDirection;
+export type RuntimeMode = "default" | "oci" | "dockerfile" | "inline";
+
+export type RuntimeMountDraft = {
+  key: string;
+  artifact: string;
+  target: string;
+  env: string;
+};
+
+export type RuntimeEnvDraft = {
+  key: string;
+  name: string;
+  value: string;
+};
+
+export type RuntimeDraft = {
+  bootstrap: boolean;
+  guidance: string;
+  mode: RuntimeMode;
+  image: string;
+  dockerfile: string;
+  context: string;
+  dockerfileInline: string;
+  tmpfsMb: string;
+  tmpfsExec: boolean;
+  maxProcs: string;
+  mounts: RuntimeMountDraft[];
+  env: RuntimeEnvDraft[];
+};
 
 export type MetricDraft = {
   key: string;
@@ -52,6 +82,7 @@ export type StructuredDraft = {
   seeds: string;
   casesBlock: string;
   live: boolean;
+  runtime: RuntimeDraft;
 };
 
 export type KnowledgeDraft = {
@@ -83,6 +114,30 @@ export const STANDARD_DEVICE_POOLS: readonly { id: string; label: string }[] = [
   { id: "vulkan-gpu", label: "Vulkan GPU" },
 ];
 
+export const INITIAL_RUNTIME_DRAFT: RuntimeDraft = {
+  bootstrap: true,
+  guidance: "",
+  mode: "default",
+  image: "",
+  dockerfile: ".thermite/Dockerfile",
+  context: ".",
+  dockerfileInline: "",
+  tmpfsMb: String(Api.DEFAULT_RUNTIME_TMPFS_MB),
+  tmpfsExec: Api.DEFAULT_RUNTIME_TMPFS_EXEC,
+  maxProcs: String(Api.DEFAULT_RUNTIME_MAX_PROCS),
+  mounts: [],
+  env: [],
+};
+
+export function createRuntimeDraft(overrides?: Partial<RuntimeDraft>): RuntimeDraft {
+  return {
+    ...INITIAL_RUNTIME_DRAFT,
+    mounts: [],
+    env: [],
+    ...overrides,
+  };
+}
+
 export const INITIAL_DRAFT: StructuredDraft = {
   mode: "hill_climb",
   name: "",
@@ -106,6 +161,7 @@ export const INITIAL_DRAFT: StructuredDraft = {
   seeds: "",
   casesBlock: "",
   live: true,
+  runtime: INITIAL_RUNTIME_DRAFT,
 };
 
 export const EMPTY_KNOWLEDGE: KnowledgeDraft = {
@@ -277,6 +333,240 @@ export function parseEditablePathsFromYaml(yaml: string): string[] {
   return out;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
+export function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).length;
+}
+
+export function runtimeModeFromSpec(rt?: Partial<Api.CampaignRuntimeSpec> | null): RuntimeMode {
+  if (!rt) return "default";
+  if (rt.image?.trim()) return "oci";
+  if (rt.dockerfile?.trim()) return "dockerfile";
+  if (rt.dockerfileInline?.trim()) return "inline";
+  return "default";
+}
+
+export function runtimeModeLabel(mode: RuntimeMode): string {
+  switch (mode) {
+    case "oci":
+      return "OCI image";
+    case "dockerfile":
+      return "Repo Dockerfile";
+    case "inline":
+      return "Inline Dockerfile";
+    default:
+      return "Default";
+  }
+}
+
+export function runtimeSpecToDraft(
+  rawSpec?: Partial<Api.CampaignRuntimeSpec> | Record<string, unknown> | null,
+  opts?: Readonly<{ defaultBootstrap?: boolean }>,
+): RuntimeDraft {
+  if (!rawSpec || typeof rawSpec !== "object") {
+    return createRuntimeDraft({ bootstrap: opts?.defaultBootstrap ?? false });
+  }
+  const rt = normalizeCampaignRuntime(rawSpec) as Partial<Api.CampaignRuntimeSpec>;
+  const mode = runtimeModeFromSpec(rt);
+  const mounts: RuntimeMountDraft[] = Array.isArray(rt.mounts)
+    ? rt.mounts
+        .filter((m): m is Api.CampaignRuntimeMount => Boolean(m && typeof m === "object"))
+        .map((m) => ({
+          key: nextRowKey("rtm"),
+          artifact: typeof m.artifact === "string" ? m.artifact : "",
+          target: typeof m.target === "string" ? m.target : "",
+          env: typeof m.env === "string" ? m.env : "",
+        }))
+    : [];
+  const env: RuntimeEnvDraft[] =
+    rt.env && typeof rt.env === "object"
+      ? Object.entries(rt.env).map(([name, value]) => ({
+          key: nextRowKey("rtenv"),
+          name,
+          value: String(value ?? ""),
+        }))
+      : [];
+  return {
+    bootstrap:
+      rt.bootstrap !== undefined
+        ? Boolean(rt.bootstrap)
+        : mode === "default"
+          ? Boolean(opts?.defaultBootstrap)
+          : false,
+    guidance: typeof rt.guidance === "string" ? rt.guidance : "",
+    mode,
+    image: typeof rt.image === "string" ? rt.image : "",
+    dockerfile: typeof rt.dockerfile === "string" ? rt.dockerfile : ".thermite/Dockerfile",
+    context: typeof rt.context === "string" ? rt.context : ".",
+    dockerfileInline: typeof rt.dockerfileInline === "string" ? rt.dockerfileInline : "",
+    tmpfsMb:
+      typeof rt.tmpfsMb === "number" && Number.isFinite(rt.tmpfsMb)
+        ? String(Math.round(rt.tmpfsMb))
+        : String(Api.DEFAULT_RUNTIME_TMPFS_MB),
+    tmpfsExec: Boolean(rt.tmpfsExec),
+    maxProcs:
+      typeof rt.maxProcs === "number" && Number.isFinite(rt.maxProcs)
+        ? String(Math.round(rt.maxProcs))
+        : String(Api.DEFAULT_RUNTIME_MAX_PROCS),
+    mounts,
+    env,
+  };
+}
+
+function parseBoundedInt(raw: string, min: number, max: number): number | undefined {
+  const t = raw.trim();
+  if (!t) return undefined;
+  const n = Number.parseInt(t, 10);
+  if (!Number.isInteger(n) || n < min || n > max) return undefined;
+  return n;
+}
+
+export function runtimeDraftToInput(
+  rt: RuntimeDraft,
+  opts?: Readonly<{ allowBootstrap?: boolean }>,
+): Api.CampaignRuntimeInput | null {
+  if (opts?.allowBootstrap && rt.bootstrap) {
+    const guidance = rt.guidance.trim();
+    return {
+      bootstrap: true,
+      ...(guidance ? { guidance } : {}),
+    };
+  }
+  const out: Record<string, unknown> = {};
+  if (rt.mode === "oci" && rt.image.trim()) {
+    out.image = rt.image.trim();
+  } else if (rt.mode === "dockerfile" && rt.dockerfile.trim()) {
+    out.dockerfile = rt.dockerfile.trim();
+    const ctx = rt.context.trim();
+    if (ctx && ctx !== ".") out.context = ctx;
+  } else if (rt.mode === "inline" && rt.dockerfileInline.trim()) {
+    out.dockerfileInline = rt.dockerfileInline;
+    const ctx = rt.context.trim();
+    if (ctx && ctx !== ".") out.context = ctx;
+  }
+
+  const tmpfsMb = parseBoundedInt(rt.tmpfsMb, 64, 16_384);
+  if (tmpfsMb !== undefined && tmpfsMb !== Api.DEFAULT_RUNTIME_TMPFS_MB) {
+    out.tmpfsMb = tmpfsMb;
+  }
+  if (rt.tmpfsExec) {
+    out.tmpfsExec = true;
+  }
+  const maxProcs = parseBoundedInt(rt.maxProcs, 64, 8_192);
+  if (maxProcs !== undefined && maxProcs !== Api.DEFAULT_RUNTIME_MAX_PROCS) {
+    out.maxProcs = maxProcs;
+  }
+
+  const mounts = rt.mounts
+    .filter((m) => m.artifact.trim() && m.target.trim())
+    .map((m) => ({
+      artifact: m.artifact.trim(),
+      target: m.target.trim(),
+      ...(m.env.trim() ? { env: m.env.trim() } : {}),
+    }));
+  if (mounts.length > 0) out.mounts = mounts;
+
+  const envEntries = rt.env
+    .filter((e) => e.name.trim())
+    .map((e) => [e.name.trim(), e.value] as const);
+  if (envEntries.length > 0) out.env = Object.fromEntries(envEntries);
+
+  return Object.keys(out).length > 0 ? (out as Api.CampaignRuntimeInput) : null;
+}
+
+export function renderRuntimeYamlLines(
+  rt: RuntimeDraft,
+  opts?: Readonly<{ allowBootstrap?: boolean }>,
+): string[] {
+  if (opts?.allowBootstrap && rt.bootstrap) {
+    const out = ["runtime:", "  bootstrap: true"];
+    if (rt.guidance.trim()) out.push(`  guidance: ${yamlScalar(rt.guidance.trim())}`);
+    return out;
+  }
+
+  const body: string[] = [];
+  if (rt.mode === "oci" && rt.image.trim()) {
+    body.push(`  image: ${yamlScalar(rt.image.trim())}`);
+  } else if (rt.mode === "dockerfile" && rt.dockerfile.trim()) {
+    body.push(`  dockerfile: ${yamlScalar(rt.dockerfile.trim())}`);
+    const ctx = rt.context.trim();
+    if (ctx && ctx !== ".") body.push(`  context: ${yamlScalar(ctx)}`);
+  } else if (rt.mode === "inline") {
+    if (rt.dockerfileInline.trim()) {
+      const norm = rt.dockerfileInline.replace(/\r\n/g, "\n");
+      const header = norm.endsWith("\n") ? "  dockerfile_inline: |" : "  dockerfile_inline: |-";
+      const content = norm.endsWith("\n") ? norm.slice(0, -1) : norm;
+      body.push(header);
+      for (const ln of content.split("\n")) {
+        body.push(ln ? `    ${ln}` : "");
+      }
+      const ctx = rt.context.trim();
+      if (ctx && ctx !== ".") body.push(`  context: ${yamlScalar(ctx)}`);
+    }
+  }
+
+  const tmpfsMb = parseBoundedInt(rt.tmpfsMb, 64, 16_384);
+  if (tmpfsMb !== undefined && tmpfsMb !== Api.DEFAULT_RUNTIME_TMPFS_MB) {
+    body.push(`  tmpfs_mb: ${tmpfsMb}`);
+  }
+  if (rt.tmpfsExec) body.push("  tmpfs_exec: true");
+  const maxProcs = parseBoundedInt(rt.maxProcs, 64, 8_192);
+  if (maxProcs !== undefined && maxProcs !== Api.DEFAULT_RUNTIME_MAX_PROCS) {
+    body.push(`  max_procs: ${maxProcs}`);
+  }
+
+  const mounts = rt.mounts.filter((m) => m.artifact.trim() && m.target.trim());
+  if (mounts.length > 0) {
+    body.push("  mounts:");
+    for (const m of mounts) {
+      const parts = [
+        `artifact: ${yamlScalar(m.artifact.trim(), true)}`,
+        `target: ${yamlScalar(m.target.trim(), true)}`,
+      ];
+      if (m.env.trim()) parts.push(`env: ${yamlScalar(m.env.trim(), true)}`);
+      body.push(`    - { ${parts.join(", ")} }`);
+    }
+  }
+
+  const envEntries = rt.env.filter((e) => e.name.trim());
+  if (envEntries.length > 0) {
+    body.push("  env:");
+    for (const e of envEntries) {
+      body.push(`    ${e.name.trim()}: ${yamlScalar(e.value)}`);
+    }
+  }
+
+  return body.length > 0 ? ["runtime:", ...body] : [];
+}
+
+export function summarizeRuntimeDraft(rt: RuntimeDraft): string {
+  if (rt.bootstrap) {
+    return `Runtime: Auto (Bootstrap)${rt.guidance.trim() ? " · guided" : ""}`;
+  }
+  if (rt.mode === "oci") {
+    const img = rt.image.trim();
+    const short = img.split("/").pop() || img;
+    return short ? `Runtime: OCI (${short})` : "Runtime: OCI image";
+  }
+  if (rt.mode === "dockerfile") {
+    return `Runtime: Repo Dockerfile (${rt.dockerfile.trim() || ".thermite/Dockerfile"})`;
+  }
+  if (rt.mode === "inline") {
+    const lines = rt.dockerfileInline.trim() ? rt.dockerfileInline.split(/\r?\n/).length : 0;
+    return lines > 0
+      ? `Runtime: Inline Dockerfile (${lines} ${lines === 1 ? "line" : "lines"})`
+      : "Runtime: Inline Dockerfile (empty)";
+  }
+  const hasCustomLimits =
+    rt.tmpfsExec ||
+    (rt.tmpfsMb.trim() !== "" && rt.tmpfsMb.trim() !== String(Api.DEFAULT_RUNTIME_TMPFS_MB)) ||
+    (rt.maxProcs.trim() !== "" && rt.maxProcs.trim() !== String(Api.DEFAULT_RUNTIME_MAX_PROCS)) ||
+    rt.mounts.some((m) => m.artifact.trim() && m.target.trim()) ||
+    rt.env.some((e) => e.name.trim());
+  return hasCustomLimits ? "Runtime: Default (customized)" : "Runtime: Default";
+}
+
 export function parseYamlToStructured(
   yaml: string,
   fallback: StructuredDraft,
@@ -297,6 +587,7 @@ export function parseYamlToStructured(
     questions: "",
     seeds: "",
     goalTarget: "",
+    runtime: createRuntimeDraft({ bootstrap: false }),
   };
   const lines = yaml.split(/\r?\n/);
   const questions: string[] = [];
@@ -469,6 +760,18 @@ export function parseYamlToStructured(
   if (questions.length > 0) next.questions = questions.join("\n");
   if (seeds.length > 0) next.seeds = seeds.join("\n");
   if (!isAllEditablePaths(editable)) next.editablePaths = editable.join(", ");
+
+  try {
+    const raw = parseSimpleYaml(yaml);
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.runtime) {
+      next.runtime = runtimeSpecToDraft(raw.runtime as Record<string, unknown>, {
+        defaultBootstrap: false,
+      });
+    }
+  } catch {
+    // Keep default runtime draft if raw YAML is temporarily incomplete during editing.
+  }
+
   return next;
 }
 
@@ -516,11 +819,17 @@ function formatGuardFlow(g: GuardDraft): string | null {
   return `{ ${parts.join(", ")} }`;
 }
 
-export function willDraftBootstrap(d: StructuredDraft): boolean {
+export function willDraftCommandBootstrap(d: StructuredDraft): boolean {
   if (!d.objective.trim()) return false;
   if (d.mode === "hill_climb") return !d.run.trim();
   if (d.mode === "goal") return !d.run.trim() && !d.goalTarget.trim();
   return false;
+}
+
+export function willDraftBootstrap(d: StructuredDraft): boolean {
+  const modeReqs = Api.resolveModeRuntimeRequirements(d.mode);
+  if (modeReqs.supportsBootstrapRuntime && d.runtime.bootstrap) return true;
+  return willDraftCommandBootstrap(d);
 }
 
 export function buildStructuredYaml(
@@ -531,14 +840,27 @@ export function buildStructuredYaml(
   cat?: readonly Api.ProviderCatalogItem[],
   knowledge: KnowledgeDraft = EMPTY_KNOWLEDGE,
 ): string {
+  const modeReqs = Api.resolveModeRuntimeRequirements(d.mode);
+  const needsDevice = modeReqs.devicePolicy !== "none";
+  const needsWall = modeReqs.wallPolicy !== "none";
   const lines: string[] = [];
   lines.push(`name: ${yamlScalar(d.name.trim() || "my-campaign")}`);
   lines.push(`mode: ${d.mode}`);
-  lines.push(`device: ${yamlScalar(d.device.trim() || "cpu")}`);
+  if (needsDevice) {
+    lines.push(`device: ${yamlScalar(d.device.trim() || "cpu")}`);
+  }
   if (d.repoUrl.trim()) lines.push(`repo: ${yamlScalar(d.repoUrl.trim())}`);
 
-  if (d.mode !== "research") {
-    const willBootstrap = willDraftBootstrap(d);
+  if (modeReqs.supportsRuntimeConfig) {
+    lines.push(
+      ...renderRuntimeYamlLines(d.runtime, {
+        allowBootstrap: Boolean(modeReqs.supportsBootstrapRuntime),
+      }),
+    );
+  }
+
+  if (needsWall) {
+    const omitCommandsForBootstrap = willDraftCommandBootstrap(d);
     if (d.objective.trim()) {
       lines.push(`objective: ${yamlScalar(d.objective.trim())}`);
     }
@@ -550,7 +872,7 @@ export function buildStructuredYaml(
       for (const l of d.casesBlock.split(/\r?\n/)) lines.push(l);
     }
     const metric = d.metric.trim() || "time_ms";
-    if (!willBootstrap) {
+    if (!omitCommandsForBootstrap) {
       lines.push(`score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction} }`);
     }
     const secFlows = d.secondaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
@@ -568,7 +890,7 @@ export function buildStructuredYaml(
       lines.push("guards:");
       for (const f of guardFlows) lines.push(`  - ${f}`);
     }
-    if (d.mode === "goal" && !willBootstrap) {
+    if (d.mode === "goal" && !omitCommandsForBootstrap) {
       const op = d.direction === "min" ? "<=" : ">=";
       const goalRun = d.run.trim() || "npm test";
       const parsedVal = d.goalTarget.trim() !== "" ? Number(d.goalTarget.trim()) : Number.NaN;
@@ -665,7 +987,7 @@ export function buildStructuredYaml(
     }
   }
 
-  if (d.mode !== "research") {
+  if (needsDevice) {
     if (allocation.machines && allocation.machines.length > 0) {
       lines.push("resources:");
       lines.push("  machines:");

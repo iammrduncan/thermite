@@ -223,31 +223,40 @@ export function HomeView({
           {!view.loading && !view.error && d && (
             <>
               {!readinessDismissed && missing.length > 0 && (
-                <section
-                  aria-label="Finish setup"
-                  className="flex flex-wrap items-center gap-2.5 border-y bg-sidebar px-3 py-2 text-[13px]"
-                >
-                  <strong className="text-[12.5px] font-semibold text-soft">Finish setup</strong>
-                  {missing.map(([label, href]) => (
-                    <Fragment key={href}>
-                      <span aria-hidden="true" className="text-quiet">
-                        ·
-                      </span>
-                      <a
-                        href={href}
-                        className="font-medium text-foreground underline decoration-input underline-offset-[3px] outline-none transition-colors hover:text-brand-accent hover:decoration-brand-accent focus-visible:ring-2 focus-visible:ring-ring"
+                <section aria-label="Finish setup">
+                  <M.Callout
+                    tone="neutral"
+                    className="px-3.5 py-2"
+                    action={
+                      <M.Act
+                        type="button"
+                        look="text"
+                        onClick={() => setReadinessDismissed(true)}
+                        className="h-auto text-xs"
                       >
-                        {label}
-                      </a>
-                    </Fragment>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => setReadinessDismissed(true)}
-                    className="ml-auto cursor-pointer rounded-sm px-1 text-xs font-medium text-quiet outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                        Dismiss
+                      </M.Act>
+                    }
                   >
-                    Dismiss
-                  </button>
+                    <span className="inline-flex flex-wrap items-center gap-2 text-[13px]">
+                      <strong className="text-[12.5px] font-semibold text-soft">
+                        Finish setup
+                      </strong>
+                      {missing.map(([label, href]) => (
+                        <Fragment key={href}>
+                          <span aria-hidden="true" className="text-quiet">
+                            ·
+                          </span>
+                          <a
+                            href={href}
+                            className="font-medium text-foreground underline decoration-input underline-offset-[3px] outline-none transition-colors hover:text-brand-accent hover:decoration-brand-accent focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            {label}
+                          </a>
+                        </Fragment>
+                      ))}
+                    </span>
+                  </M.Callout>
                 </section>
               )}
 

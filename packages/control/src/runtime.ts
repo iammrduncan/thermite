@@ -27,6 +27,7 @@ import {
   isGpuDevicePool,
   isMachineEligible,
   type JobSpec,
+  type JobStepSpec,
   type MachineResourceAllocation,
   type MachineState,
   type MetricSamples,
@@ -36,7 +37,9 @@ import {
   machineMatchesDevicePool,
   type ResourceAllocation,
   type RunState,
+  resolveModeRuntimeRequirements,
   resolveRunModelSpec,
+  sanitizeJobError,
 } from "@thermite/core/machine";
 import {
   createPluginHost,
@@ -54,6 +57,7 @@ import {
   createNatsControlBus,
   type JobDispatchLimits,
   type JobDispatchPayload,
+  type JobDispatchRuntime,
   type JobResultMessage,
   type MachineHeartbeatMessage,
   type NatsRunnerEntry,
@@ -65,6 +69,7 @@ import {
   computeHostProportionalLimits,
   createJudgeSnapshot,
   createMatmulSampleBareRepo,
+  type JudgeSnapshot,
   MATMUL_CPU_JUDGE_FILES,
   parseCampaignYaml,
 } from "./campaigns/index.ts";
@@ -578,6 +583,30 @@ function expandTemplate(tpl: string, vars: Readonly<Record<string, unknown>>): s
     return vars[k] === undefined || vars[k] === null ? m : shQuote(String(vars[k]));
   });
 }
+function buildJobDispatchRuntime(
+  manifest: CampaignManifest,
+  snapshot: JudgeSnapshot,
+): JobDispatchRuntime | undefined {
+  const rt = manifest.runtime;
+  if (!rt && snapshot.dockerfileBytes === undefined) return undefined;
+  return {
+    ...(rt?.image ? { image: rt.image } : {}),
+    ...(rt?.dockerfile ? { dockerfile: rt.dockerfile } : {}),
+    ...(snapshot.dockerfileBytes !== undefined
+      ? { dockerfileBytes: snapshot.dockerfileBytes }
+      : {}),
+    ...(rt?.context ? { context: rt.context } : {}),
+    ...(rt?.buildArgs ? { buildArgs: { ...rt.buildArgs } } : {}),
+    ...(rt?.tmpfsMb !== undefined ? { tmpfsMb: rt.tmpfsMb } : {}),
+    ...(rt?.tmpfsExec !== undefined ? { tmpfsExec: rt.tmpfsExec } : {}),
+    ...(rt?.maxProcs !== undefined ? { maxProcs: rt.maxProcs } : {}),
+    ...(rt?.prepareTimeoutMs !== undefined ? { prepareTimeoutMs: rt.prepareTimeoutMs } : {}),
+    ...(rt?.mounts?.length ? { mounts: rt.mounts.map((m) => ({ ...m })) } : {}),
+    ...(rt?.env ? { env: { ...rt.env } } : {}),
+    ...(rt?.hostEnvAllowlist?.length ? { hostEnvAllowlist: [...rt.hostEnvAllowlist] } : {}),
+  };
+}
+
 function buildJobCommand(manifest: CampaignManifest, ctx: JobRunContext, matmulJudge: boolean) {
   const env: Record<string, string> = {
     THERMITE_JOB_ROLE: ctx.role ?? "measure",
@@ -1149,6 +1178,48 @@ export async function bootControlRuntime(
       return { queued: true, machineId };
     };
 
+    const pruneMachineRuntimeCache = async (
+      machineId: string,
+      pruneOpts?: Readonly<{ maxCacheGb?: number; all?: boolean }>,
+    ): Promise<{ queued: true; machineId: string; jobId: string }> => {
+      if (closed) {
+        throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
+      }
+      const live = recordRef?.getState().machines[machineId];
+      let status: string | undefined = live?.status;
+      if (!status) {
+        const [row] = await sql<{ status: string }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        if (!row) {
+          throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
+        }
+        status = String(row.status);
+      }
+      if (status === "retired" || status === "offline") {
+        throw new ThermiteError(
+          "CONFLICT",
+          `Machine "${machineId}" is ${status} and cannot prune runtime cache.`,
+        );
+      }
+      const jobId = `prune_cache:${machineId}:${randomBytes(4).toString("hex")}`;
+      const env: Record<string, string> = {
+        ...(pruneOpts?.all ? { THERMITE_PRUNE_ALL: "1" } : {}),
+        ...(pruneOpts?.maxCacheGb !== undefined
+          ? { THERMITE_PRUNE_MAX_CACHE_GB: String(pruneOpts.maxCacheGb) }
+          : {}),
+      };
+      await rawBus.dispatchJob(machineId, {
+        jobId,
+        runId: "system",
+        kind: "prune_cache",
+        deviceIds: [],
+        deadlineAt: Date.now() + 60_000,
+        ...(Object.keys(env).length ? { env } : {}),
+      });
+      return { queued: true, machineId, jobId };
+    };
+
     const handleJobResult = async (msg: JobResultMessage) => {
       const pending = pendingJobs.get(msg.jobId);
       if (pending) {
@@ -1166,13 +1237,17 @@ export async function bootControlRuntime(
         const passed = msg.outcome === "ok" && validDigest;
         if (!passed) probedMachines.delete(msg.machineId);
         const proofDigest = validDigest ? digest : `invalid:${msg.jobId}`;
+        const errText = sanitizeJobError(msg.error);
         const detail = passed
           ? "runner active wall selfTest verified"
           : validDigest
-            ? `self_test outcome=${msg.outcome}`
-            : "self_test missing valid 64-hex wall proof digest";
+            ? `self_test outcome=${msg.outcome}${errText ? `: ${errText}` : ""}`
+            : `self_test missing valid 64-hex wall proof digest${errText ? `: ${errText}` : ""}`;
         await sql`
-          UPDATE thermite_machines SET wall_passed = ${passed}, updated_at = NOW()
+          UPDATE thermite_machines
+          SET wall_passed = ${passed},
+              status = CASE WHEN ${passed} AND status NOT IN ('draining', 'retired') THEN 'online' ELSE status END,
+              updated_at = NOW()
           WHERE machine_id = ${msg.machineId}
         `.catch(() => {});
         await recordRef
@@ -1182,6 +1257,11 @@ export async function bootControlRuntime(
             passed,
             proofDigest,
             detail,
+            ...(msg.deviceProbes !== undefined ? { deviceProbes: msg.deviceProbes } : {}),
+            ...(msg.runtimeCapabilities !== undefined
+              ? { runtimeCapabilities: msg.runtimeCapabilities }
+              : {}),
+            ...(msg.artifacts !== undefined ? { artifacts: msg.artifacts } : {}),
           })
           .catch(() => {});
       }
@@ -1422,6 +1502,7 @@ export async function bootControlRuntime(
       await runTeacherBootstrap(
         {
           record: rec,
+          pluginHost: realPluginHost ?? pluginHostProxy,
           harness,
           wall,
           worktrees,
@@ -1704,7 +1785,11 @@ export async function bootControlRuntime(
         steering: steeringRegistry,
       };
 
-      if (epochManifest.mode === "research") {
+      const epochModeReqs = resolveModeRuntimeRequirements(
+        epochManifest.mode,
+        realPluginHost?.campaigns.get(epochManifest.mode),
+      );
+      if (epochModeReqs.devicePolicy === "none") {
         const engine = createCampaignEngine({
           record: rec,
           pluginHost: pluginHostProxy,
@@ -1841,9 +1926,12 @@ export async function bootControlRuntime(
         (!initialRun.repoId && epochManifest.name === "matmul-cpu");
       const snapshot = await createJudgeSnapshot(epochManifest, {
         snapshotRoot: snapshotsDir,
+        repoBarePath: repo.bareRepoPath,
+        repoRef: initialRun.epochBaseCommitRef ?? "HEAD",
         ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
         forbiddenRoots: [worktreesDir],
       });
+      const dispatchRuntime = buildJobDispatchRuntime(epochManifest, snapshot);
       let needsCoordinatorRestart = false;
 
       try {
@@ -1869,6 +1957,16 @@ export async function bootControlRuntime(
           const curState = rec.getState();
           const targetMid = curState.jobs[jobId]?.machineId ?? machine.machineId;
           const targetMachine = curState.machines[targetMid] ?? machine;
+          const { status: mStatus, wallPassed: mWallPassed, degraded: mDegraded } = targetMachine;
+          if (!isMachineEligible(targetMachine)) {
+            return {
+              outcome: "crash_infra",
+              passed: false,
+              error: mDegraded
+                ? `Machine "${targetMid}" is degraded`
+                : `Machine "${targetMid}" is ineligible (status=${mStatus}, wallPassed=${mWallPassed})`,
+            };
+          }
           const curRun = curState.runs[runId];
           const resources = curRun?.config.resources;
           const machineSlice =
@@ -1891,6 +1989,9 @@ export async function bootControlRuntime(
             ...(machineSlice?.gpuCount !== undefined ? { gpuCount: machineSlice.gpuCount } : {}),
             ...(machineSlice?.gpuMemoryMb !== undefined
               ? { gpuMemoryMb: machineSlice.gpuMemoryMb }
+              : {}),
+            ...(epochManifest.runtime?.maxProcs !== undefined
+              ? { maxProcs: epochManifest.runtime.maxProcs }
               : {}),
           };
           let deviceIds = job.deviceIds;
@@ -1927,7 +2028,16 @@ export async function bootControlRuntime(
               ttlMs: Math.max(30_000, timeoutMs + 15_000),
             });
             const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
-            const { command, env } = buildJobCommand(epochManifest, ctx, matmulJudge);
+            const hasMultiSteps = Boolean(ctx.steps?.length);
+            const builtCmd = hasMultiSteps
+              ? null
+              : buildJobCommand(epochManifest, ctx, matmulJudge);
+            const env: Record<string, string> = builtCmd
+              ? builtCmd.env
+              : {
+                  THERMITE_JOB_ROLE: ctx.role ?? "goal_check",
+                  ...(ctx.caseName ? { THERMITE_CASE: ctx.caseName } : {}),
+                };
             const payload: JobDispatchPayload = {
               ...job,
               jobId,
@@ -1935,7 +2045,9 @@ export async function bootControlRuntime(
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
               jobToken,
-              command,
+              ...(builtCmd ? { command: builtCmd.command } : {}),
+              ...(hasMultiSteps ? { steps: ctx.steps } : {}),
+              ...(dispatchRuntime ? { runtime: dispatchRuntime } : {}),
               env,
               limits,
             };
@@ -1956,11 +2068,43 @@ export async function bootControlRuntime(
             const r = await waiter;
             await waitForDevicesDrained(targetMid, deviceIds, signal);
             const metrics = normalizeMetrics(r.metrics, epochManifest.score?.metric ?? "time_s");
+            const error = sanitizeJobError(r.error);
+            const prepNow = rec.getState().runs[runId]?.runtimePrepare;
+            if (prepNow?.status === "preparing") {
+              if (r.runtimeImageDigest || r.outcome === "ok") {
+                await rec
+                  .dispatch({
+                    type: "run.runtime_prepare_updated",
+                    runId,
+                    status: "ready",
+                    stage: "ready",
+                    machineId: targetMid,
+                    ...(r.runtimeImageDigest ? { imageDigest: r.runtimeImageDigest } : {}),
+                    ...(r.runtimeCacheHit !== undefined ? { cacheHit: r.runtimeCacheHit } : {}),
+                  })
+                  .catch(() => {});
+              } else if (r.outcome === "crash_infra") {
+                await rec
+                  .dispatch({
+                    type: "run.runtime_prepare_updated",
+                    runId,
+                    status: "failed",
+                    stage: "prepare_image",
+                    machineId: targetMid,
+                    ...(error ? { detail: error } : {}),
+                  })
+                  .catch(() => {});
+              }
+            }
             return {
               outcome: r.outcome,
               ...(r.errorHash ? { errorHash: r.errorHash } : {}),
+              ...(error ? { error } : {}),
               ...(metrics ? { metrics } : {}),
               ...(r.artifactsDigest ? { artifactsDigest: r.artifactsDigest } : {}),
+              ...(r.runtimeImageDigest ? { runtimeImageDigest: r.runtimeImageDigest } : {}),
+              ...(r.runtimeCacheHit !== undefined ? { runtimeCacheHit: r.runtimeCacheHit } : {}),
+              ...(r.stepResults ? { stepResults: r.stepResults } : {}),
               passed: r.outcome === "ok",
             };
           } catch (err) {
@@ -2026,32 +2170,68 @@ export async function bootControlRuntime(
               let tOk = 1;
               let passedCount = 0;
               let primary: number | undefined;
-              for (let gi = 0; gi < goals.length; gi += 1) {
-                const g = goals[gi];
-                if (!g) continue;
-                const jSpec: JobSpec = {
-                  jobId: `job:${runId}:eb_${coordinatorEpoch}_g${gi}`,
-                  runId,
-                  laneId: "epoch-baseline",
-                  deviceIds: baseDeviceIds,
-                  kind: "experiment",
-                  commitRef: baseCommitRef,
-                  deadlineAt: Date.now() + baseTimeoutMs,
-                };
-                const res = await runJob(jSpec, {
-                  snapshotDir: snapshot.dir,
-                  commitRef: baseCommitRef,
-                  role: "goal_check",
-                  goalId: g.id,
-                  command: g.run,
-                });
+              const baseBuild = epochManifest.build?.trim() || "";
+              const baseCheck = epochManifest.check?.trim() || "";
+              const baseSteps: JobStepSpec[] = [
+                ...(baseBuild
+                  ? [{ id: "build", kind: "build" as const, command: ["sh", "-c", baseBuild] }]
+                  : []),
+                ...(baseCheck
+                  ? [{ id: "check", kind: "check" as const, command: ["sh", "-c", baseCheck] }]
+                  : []),
+                ...goals.map((g) => ({
+                  id: g.id,
+                  kind: "goal" as const,
+                  command: ["sh", "-c", g.run],
+                  ...(g.metric ? { metric: g.metric } : {}),
+                })),
+              ];
+              const jSpec: JobSpec = {
+                jobId: `job:${runId}:eb_${coordinatorEpoch}`,
+                runId,
+                laneId: "epoch-baseline",
+                deviceIds: baseDeviceIds,
+                kind: "experiment",
+                commitRef: baseCommitRef,
+                deadlineAt: Date.now() + baseTimeoutMs,
+              };
+              const res = await runJob(jSpec, {
+                snapshotDir: snapshot.dir,
+                commitRef: baseCommitRef,
+                role: "goal_check",
+                steps: baseSteps,
+                ...(epochManifest.runtime ? { runtime: epochManifest.runtime } : {}),
+                ...(goals.length === 1 && !baseBuild && !baseCheck && goals[0]
+                  ? { goalId: goals[0].id, command: goals[0].run }
+                  : {}),
+              });
+              if (res.stepResults?.length) {
+                const byId = new Map(
+                  res.stepResults.filter((s) => s.kind === "goal").map((s) => [s.id, s]),
+                );
+                for (const g of goals) {
+                  const sr = byId.get(g.id);
+                  const ok = sr?.outcome === "ok";
+                  if (ok) passedCount += 1;
+                  else vOk = 0;
+                  if (g.metric && g.op && g.value !== undefined) {
+                    const val =
+                      sr?.metrics?.extra?.[g.metric] ?? sr?.metrics?.primary ?? Number.NaN;
+                    if (Number.isFinite(val)) primary = val;
+                    if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+                  }
+                }
+              } else {
                 const ok = res.outcome === "ok" && res.passed !== false;
-                if (ok) passedCount += 1;
+                if (ok) passedCount = goals.length;
                 else vOk = 0;
-                if (g.metric && g.op && g.value !== undefined) {
-                  const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
-                  if (Number.isFinite(val)) primary = val;
-                  if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+                for (const g of goals) {
+                  if (g.metric && g.op && g.value !== undefined) {
+                    const val =
+                      res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
+                    if (Number.isFinite(val)) primary = val;
+                    if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+                  }
                 }
               }
               await rec.dispatch({
@@ -2446,6 +2626,7 @@ export async function bootControlRuntime(
               campaignRevision: attemptRevision,
               judgeEpoch: coordinatorEpoch,
               judgeDigest: snapshot.digest,
+              ...(epochManifest.runtime ? { runtime: epochManifest.runtime } : {}),
               ...(specOverride ? { specOverride } : {}),
             };
 
@@ -2456,6 +2637,8 @@ export async function bootControlRuntime(
                       ...baseReq,
                       goals: epochManifest.goals ?? [],
                       reviewPanel: epochManifest.reviewPanel,
+                      ...(epochManifest.build ? { build: epochManifest.build } : {}),
+                      ...(epochManifest.check ? { check: epochManifest.check } : {}),
                     })
                   : await engine.runHillClimbAttempt({
                       ...baseReq,
@@ -2862,6 +3045,7 @@ export async function bootControlRuntime(
       onPluginUninstall,
       onPluginSetEnabled,
       onReverifyMachine: reverifyMachineWall,
+      onPruneMachineCache: pruneMachineRuntimeCache,
       onTerminalInput: (input) => steeringRegistry.steer(input),
       getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
       liveBuffer: runLiveBuffer,

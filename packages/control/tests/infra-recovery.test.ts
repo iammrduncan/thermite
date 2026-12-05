@@ -1,0 +1,749 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import { createUser } from "@nats-io/nkeys";
+import {
+  createPluginHost,
+  type HarnessEvent,
+  type HarnessPlugin,
+  type HarnessSessionSpec,
+} from "@thermite/core/plugin";
+import { createGrantFromProfile } from "@thermite/core/policy";
+import {
+  createJudgeSnapshot,
+  createMatmulSampleBareRepo,
+  MATMUL_CPU_SAMPLE_YAML,
+  parseCampaignYaml,
+} from "../src/campaigns/index.ts";
+import {
+  createCampaignEngine,
+  type JobRunResult,
+  registerDefaultJudge,
+} from "../src/engine/index.ts";
+import { bootControlRuntime } from "../src/index.ts";
+import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
+import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
+import { createTestPgSql } from "./helpers/pg-test.ts";
+
+async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+function ownerAuth() {
+  return {
+    principalId: "owner:test",
+    grant: createGrantFromProfile({
+      id: "grant-owner-infra",
+      label: "infra-test-owner",
+      profile: "owner",
+      grantedBy: "test",
+    }),
+    nowMs: Date.now(),
+  };
+}
+
+function createScriptedGoalWorkerHarness(): HarnessPlugin {
+  return {
+    id: "scripted-goal-worker",
+    name: "Scripted Goal Worker",
+    version: "1.0.0",
+    capabilities: {
+      tools: "host_fn",
+      steering: "none",
+      durableResume: false,
+      interactiveTerminal: false,
+      compactionControl: "native_only",
+      supportsResearch: false,
+    },
+    supportsAuth: () => true,
+    async openSession(spec: HarnessSessionSpec) {
+      return {
+        sessionId: spec.sessionId,
+        async *runTurn(): AsyncIterable<HarnessEvent> {
+          const writeTool = spec.tools.find((t) => t.name === "write_file");
+          if (writeTool) {
+            await writeTool.execute(
+              {
+                path: "src/candidate.txt",
+                content: "candidate change\n",
+              },
+              { signal: new AbortController().signal, callId: "call-1" },
+            );
+          }
+          yield { type: "text_delta", delta: "Submitted candidate patch for verification." };
+          yield { type: "turn_end", stopReason: "end_turn" };
+        },
+        async steer() {
+          return { id: "steer-1", mode: "queued" as const };
+        },
+        async cancel() {},
+        async close() {},
+      };
+    },
+  };
+}
+
+const TEST_MODEL_CFG = {
+  model: { id: "test-model", contextWindow: 8192 },
+  provider: {
+    id: "test-provider",
+    kind: "openai_compatible" as const,
+    authKind: "api_key" as const,
+    apiShape: "openai_chat" as const,
+  },
+  credentials: async () => ({ apiKey: "test-key" }),
+};
+
+const TEST_PLUGIN_HOST_OPTS = {
+  thermiteVersion: "1.0.0",
+  callAction: async () => {
+    throw new Error("Unexpected callAction in unit test");
+  },
+};
+
+describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
+  test("runGoalAttempt short-circuits on crash_infra, dispatches zero phantom jobs, skips reviewer & judgeAndPromote, and surfaces redacted error", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-p0-goal-"));
+    const sql = await createTestPgSql();
+    let snap: Awaited<ReturnType<typeof createJudgeSnapshot>> | undefined;
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createPluginHost(TEST_PLUGIN_HOST_OPTS);
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1], a2: [10.05, 9.95] },
+          { a1: [10.02, 9.98], a2: [10.01, 9.99] },
+          { a1: [9.97, 10.03], a2: [10.0, 10.02] },
+        ],
+      });
+      const mirrorsDir = join(dir, "mirrors");
+      const worktreesDir = join(dir, "worktrees");
+      const scratchRoot = join(dir, "scratch");
+      const snapshotsDir = join(dir, "snapshots");
+      const worktrees = createWorktreeManager({ mirrorsDir, worktreesDir });
+      const origin = await createMatmulSampleBareRepo(join(dir, "origin"), "goal-repo");
+      await worktrees.ensureBareMirror("goal-repo", origin.bareRepoPath);
+      const parsed = parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML);
+      assert.ok(parsed.manifest);
+      snap = await createJudgeSnapshot(parsed.manifest, {
+        snapshotRoot: snapshotsDir,
+        forbiddenRoots: [worktreesDir],
+      });
+      const wall = createWallToolsPlugin();
+      const harness = createScriptedGoalWorkerHarness();
+
+      let runJobCalls = 0;
+      let advisorCalls = 0;
+      const errHash = "3e60642cca6ca46aea6fad085661295ce45119e8b665b4918e705841a7497d53";
+      const rawError =
+        "git failed: spawn git ENOENT (http://x-access-token:demo_tok_99@127.0.0.1:8800/git/repo.git)";
+
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness,
+        wall,
+        worktrees,
+        scratchRoot,
+        modelConfig: TEST_MODEL_CFG,
+        runJob: async (): Promise<JobRunResult> => {
+          runJobCalls += 1;
+          return {
+            outcome: "crash_infra",
+            errorHash: errHash,
+            error: rawError,
+            passed: false,
+          };
+        },
+        onAdvisor: async () => {
+          advisorCalls += 1;
+          return {
+            finding: { kind: "defect", summary: "Spurious review after infra crash" },
+          };
+        },
+      });
+
+      await engine.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-v100",
+        devices: [{ id: "cuda-0", kind: "cuda", name: "V100" }],
+        wallPlugin: "wall-container",
+        wallVersion: "1.0.0",
+      });
+      await engine.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-v100",
+        passed: true,
+        proofDigest: "a".repeat(64),
+      });
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-goal-infra",
+        campaignId: "cmp-goal-infra",
+        mode: "goal",
+        config: {
+          mode: "goal",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          infraCrashLimit: 3,
+        },
+      });
+
+      // Seed 2 prior infra crashes so goal #1 of this attempt trips infra_paused + degrades m-v100.
+      for (let i = 1; i <= 2; i += 1) {
+        const jid = `seed-infra-${i}`;
+        await engine.dispatch({
+          type: "job.dispatched",
+          jobId: jid,
+          runId: "run-goal-infra",
+          laneId: "lane-1",
+          machineId: "m-v100",
+          deviceIds: ["cuda-0"],
+          kind: "experiment",
+          deadlineAt: Date.now() + 30_000,
+        });
+        await engine.dispatch({
+          type: "job.finished",
+          jobId: jid,
+          machineId: "m-v100",
+          runId: "run-goal-infra",
+          outcome: "crash_infra",
+          errorHash: errHash,
+        });
+      }
+
+      const res = await engine.runGoalAttempt({
+        runId: "run-goal-infra",
+        laneId: "lane-1",
+        attemptId: "att-goal-infra-1",
+        repoId: "goal-repo",
+        machineId: "m-v100",
+        deviceIds: ["cuda-0"],
+        snapshotDir: snap.dir,
+        editablePaths: ["**"],
+        instructions: "Edit candidate.",
+        prompt: "Create candidate file.",
+        reviewPanel: true,
+        goals: [
+          { id: "g1", run: "echo g1" },
+          { id: "g2", run: "echo g2" },
+          { id: "g3", run: "echo g3" },
+          { id: "g4", run: "echo g4", review: true },
+        ],
+      });
+
+      // Must stop after goal #1 (0 phantom jobs for g2..g4).
+      assert.equal(runJobCalls, 1, "must break immediately on crash_infra with 0 phantom jobs");
+      // Must NOT invoke reviewer advisor or open audit_hold.
+      assert.equal(advisorCalls, 0, "must not invoke reviewer after crash_infra / infra_paused");
+      assert.equal(res.verdict, undefined, "must not call judgeAndPromote on crash_infra");
+      assert.equal(res.promoted, false);
+      assert.equal(res.held, false);
+
+      const st = record.getState();
+      assert.equal(st.runs["run-goal-infra"]?.status, "paused");
+      assert.equal(st.runs["run-goal-infra"]?.advisorsPaused, true);
+      assert.equal(st.machines["m-v100"]?.degraded, true);
+
+      // No spurious audit_hold need, and attempt stays unjudged ("submitted").
+      const auditNeeds = Object.values(st.needs).filter((n) => n.kind === "audit_hold");
+      assert.equal(auditNeeds.length, 0, "must not open spurious audit_hold need");
+      const att = st.attempts["att-goal-infra-1"];
+      assert.equal(att?.status, "submitted");
+      assert.equal(att?.verdicts.length, 0);
+
+      // infra_paused need summary surfaces human-readable error and redacts credentials.
+      const infraNeed = Object.values(st.needs).find((n) => n.kind === "infra_paused");
+      assert.ok(infraNeed);
+      assert.match(infraNeed.summary, /git failed: spawn git ENOENT/);
+      assert.ok(!infraNeed.summary.includes("demo_tok_99"), "need summary must redact credentials");
+
+      // Goal check detail surfaces human-readable error + hash prefix and redacts credentials.
+      assert.ok("goalChecks" in res && res.goalChecks && res.goalChecks.length === 1);
+      assert.match(res.goalChecks[0]?.detail ?? "", /git failed: spawn git ENOENT/);
+      assert.ok(
+        !(res.goalChecks[0]?.detail ?? "").includes("demo_tok_99"),
+        "goalChecks detail must redact credentials",
+      );
+    } finally {
+      await snap?.cleanup();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("execJob aborts cleanly without invoking runJob when job.dispatched is nooped for a degraded machine", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-p0-noop-"));
+    const sql = await createTestPgSql();
+    let snap: Awaited<ReturnType<typeof createJudgeSnapshot>> | undefined;
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createPluginHost(TEST_PLUGIN_HOST_OPTS);
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1], a2: [10.05, 9.95] },
+          { a1: [10.02, 9.98], a2: [10.01, 9.99] },
+          { a1: [9.97, 10.03], a2: [10.0, 10.02] },
+        ],
+      });
+      const mirrorsDir = join(dir, "mirrors");
+      const worktreesDir = join(dir, "worktrees");
+      const scratchRoot = join(dir, "scratch");
+      const snapshotsDir = join(dir, "snapshots");
+      const worktrees = createWorktreeManager({ mirrorsDir, worktreesDir });
+      const origin = await createMatmulSampleBareRepo(join(dir, "origin"), "noop-repo");
+      await worktrees.ensureBareMirror("noop-repo", origin.bareRepoPath);
+      const parsed = parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML);
+      assert.ok(parsed.manifest);
+      snap = await createJudgeSnapshot(parsed.manifest, {
+        snapshotRoot: snapshotsDir,
+        forbiddenRoots: [worktreesDir],
+      });
+      const wall = createWallToolsPlugin();
+
+      let runJobCalls = 0;
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness: {
+          ...createScriptedGoalWorkerHarness(),
+          async openSession(spec: HarnessSessionSpec) {
+            return {
+              sessionId: spec.sessionId,
+              async *runTurn(): AsyncIterable<HarnessEvent> {
+                const writeTool = spec.tools.find((t) => t.name === "write_file");
+                if (writeTool) {
+                  await writeTool.execute(
+                    { path: "src/noop.txt", content: "hi\n" },
+                    { signal: new AbortController().signal, callId: "call-1" },
+                  );
+                }
+                // Simulate machine degrading concurrently during the worker turn before goal jobs run.
+                for (let i = 1; i <= 3; i += 1) {
+                  const jid = `other-run-crash-${i}`;
+                  await record.dispatch({
+                    type: "job.dispatched",
+                    jobId: jid,
+                    runId: "run-other",
+                    machineId: "m-deg",
+                    deviceIds: ["cpu-0"],
+                    kind: "experiment",
+                    deadlineAt: Date.now() + 10_000,
+                  });
+                  await record.dispatch({
+                    type: "job.finished",
+                    jobId: jid,
+                    machineId: "m-deg",
+                    runId: "run-other",
+                    outcome: "crash_infra",
+                  });
+                }
+                yield { type: "text_delta", delta: "Done." };
+                yield { type: "turn_end", stopReason: "end_turn" };
+              },
+              async steer() {
+                return { id: "steer-1", mode: "queued" as const };
+              },
+              async cancel() {},
+              async close() {},
+            };
+          },
+        },
+        wall,
+        worktrees,
+        scratchRoot,
+        modelConfig: TEST_MODEL_CFG,
+        runJob: async () => {
+          runJobCalls += 1;
+          return { outcome: "ok", metrics: { primary: 1.0 }, passed: true };
+        },
+      });
+
+      await engine.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-deg",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+      });
+      await engine.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-deg",
+        passed: true,
+        proofDigest: "a".repeat(64),
+      });
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-other",
+        campaignId: "cmp-other",
+        mode: "hill_climb",
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          infraCrashLimit: 3,
+        },
+      });
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-hc-noop",
+        campaignId: "cmp-hc-noop",
+        mode: "goal",
+        config: {
+          mode: "goal",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          infraCrashLimit: 3,
+        },
+      });
+
+      // Worker turn degrades m-deg mid-attempt -> runGoalAttempt / execJob must NOT invoke runJob!
+      const gl = await engine.runGoalAttempt({
+        runId: "run-hc-noop",
+        laneId: "lane-1",
+        attemptId: "att-hc-noop",
+        repoId: "noop-repo",
+        machineId: "m-deg",
+        deviceIds: ["cpu-0"],
+        snapshotDir: snap.dir,
+        editablePaths: ["**"],
+        instructions: "Edit.",
+        prompt: "Go.",
+        goals: [
+          { id: "g1", run: "echo g1" },
+          { id: "g2", run: "echo g2" },
+        ],
+      });
+
+      assert.equal(record.getState().machines["m-deg"]?.degraded, true);
+      assert.equal(runJobCalls, 0, "execJob must never call runJob when job.dispatched was nooped");
+      assert.equal(gl.verdict, undefined);
+      assert.equal("jobOutcome" in gl ? gl.jobOutcome : undefined, "crash_infra");
+    } finally {
+      await snap?.cleanup();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("bootControlRuntime: machines.reverify recovers degraded machine and surfaces self_test error detail on failure", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-p0-reverify-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const rt = await bootControlRuntime({
+      sql,
+      bus,
+      dataDir: join(dir, "data"),
+      port: 0,
+      host: "127.0.0.1",
+      natsUrl: "nats://127.0.0.1:4222",
+      autoResumeRuns: false,
+    });
+    try {
+      const auth = ownerAuth();
+      const tok = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "recover-node", ttlSeconds: 300 },
+        auth,
+      );
+      const runnerKey = createUser();
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          name: "recover-node",
+          publicKey: runnerKey.getPublicKey(),
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cuda-0", kind: "cuda", name: "V100" }],
+        },
+        auth,
+      );
+      const machineId = enrolled.machineId;
+      const runnerPort = bus.createRunnerPort(machineId);
+
+      try {
+        // Initial wall pass + run creation + 3 infra crashes -> machine degraded.
+        await rt.server.record.dispatch({
+          type: "machine.wall_checked",
+          machineId,
+          passed: true,
+          proofDigest: "1".repeat(64),
+        });
+        await rt.server.record.dispatch({
+          type: "run.created",
+          runId: "run-rt-rec",
+          campaignId: "cmp-rt-rec",
+          mode: "goal",
+          config: {
+            mode: "goal",
+            live: false,
+            gitPolicy: { onChampion: "none" },
+            infraCrashLimit: 3,
+          },
+        });
+        for (let i = 1; i <= 3; i += 1) {
+          const jobId = `exp-rt-crash-${i}`;
+          await rt.server.record.dispatch({
+            type: "job.dispatched",
+            jobId,
+            runId: "run-rt-rec",
+            laneId: "lane-1",
+            machineId,
+            deviceIds: ["cuda-0"],
+            kind: "experiment",
+            deadlineAt: Date.now() + 30_000,
+          });
+          const pulled = await runnerPort.pullJob(1_000);
+          assert.ok(pulled && pulled.job.jobId === jobId);
+          await runnerPort.publishJobResult({
+            jobId,
+            runId: "run-rt-rec",
+            machineId,
+            outcome: "crash_infra",
+            errorHash: "3e60642cca6ca46aea6fad085661295ce45119e8b665b4918e705841a7497d53",
+            error: "git failed: spawn git ENOENT",
+          });
+          await pulled.ack();
+        }
+        await waitFor(() => rt.server.record.getState().machines[machineId]?.degraded === true);
+        const infraNeed = Object.values(rt.server.record.getState().needs).find(
+          (n) => n.kind === "infra_paused" && n.runId === "run-rt-rec",
+        );
+        assert.ok(infraNeed, "expected infra_paused need from NATS job result");
+        assert.match(infraNeed.summary, /git failed: spawn git ENOENT/);
+
+        // Trigger reverify -> failing self_test surfaces error detail and keeps degraded=true.
+        await rt.server.door.execute("machines.reverify", { machineId }, auth);
+        const pFail = await runnerPort.pullJob(1_000);
+        assert.ok(pFail && pFail.job.kind === "self_test");
+        const failDigest = createHash("sha256")
+          .update(`wall-fail:${pFail.job.env?.THERMITE_SELF_TEST_NONCE}`)
+          .digest("hex");
+        await runnerPort.publishJobResult({
+          jobId: pFail.job.jobId,
+          runId: pFail.job.runId,
+          machineId,
+          outcome: "invalid",
+          artifactsDigest: failDigest,
+          error: "git binary not found on runner host; install git and reverify",
+        });
+        await pFail.ack();
+        await waitFor(() => rt.server.record.getState().machines[machineId]?.wallPassed === false);
+        assert.equal(rt.server.record.getState().machines[machineId]?.degraded, true);
+        assert.match(
+          rt.server.record.getState().machines[machineId]?.wallDetail ?? "",
+          /git binary not found/,
+        );
+
+        // Trigger reverify again after operator installs git -> passing self_test un-degrades machine!
+        await rt.server.door.execute("machines.reverify", { machineId }, auth);
+        const pPass = await runnerPort.pullJob(1_000);
+        assert.ok(pPass && pPass.job.kind === "self_test");
+        const passDigest = createHash("sha256")
+          .update(`wall-ok:${pPass.job.env?.THERMITE_SELF_TEST_NONCE}`)
+          .digest("hex");
+        await runnerPort.publishJobResult({
+          jobId: pPass.job.jobId,
+          runId: pPass.job.runId,
+          machineId,
+          outcome: "ok",
+          artifactsDigest: passDigest,
+        });
+        await pPass.ack();
+        await waitFor(
+          () =>
+            rt.server.record.getState().machines[machineId]?.wallPassed === true &&
+            rt.server.record.getState().machines[machineId]?.degraded === false,
+        );
+        const recovered = rt.server.record.getState().machines[machineId];
+        assert.equal(recovered?.degraded, false);
+        assert.equal(recovered?.infraCrashStreak, 0);
+        assert.equal(recovered?.status, "online");
+      } finally {
+        await runnerPort.close();
+      }
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("runGoalAttempt stops cleanly when run pauses mid-loop and execJob never calls runJob when job.dispatched returns noop", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-p0-pause-"));
+    const sql = await createTestPgSql();
+    let snap: Awaited<ReturnType<typeof createJudgeSnapshot>> | undefined;
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const pluginHost = createPluginHost(TEST_PLUGIN_HOST_OPTS);
+      await registerDefaultJudge(pluginHost, {
+        aaBlocks: [
+          { a1: [10, 10.1], a2: [10.05, 9.95] },
+          { a1: [10.02, 9.98], a2: [10.01, 9.99] },
+          { a1: [9.97, 10.03], a2: [10.0, 10.02] },
+        ],
+      });
+      const mirrorsDir = join(dir, "mirrors");
+      const worktreesDir = join(dir, "worktrees");
+      const scratchRoot = join(dir, "scratch");
+      const snapshotsDir = join(dir, "snapshots");
+      const worktrees = createWorktreeManager({ mirrorsDir, worktreesDir });
+      const origin = await createMatmulSampleBareRepo(join(dir, "origin"), "pause-repo");
+      await worktrees.ensureBareMirror("pause-repo", origin.bareRepoPath);
+      const parsed = parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML);
+      assert.ok(parsed.manifest);
+      snap = await createJudgeSnapshot(parsed.manifest, {
+        snapshotRoot: snapshotsDir,
+        forbiddenRoots: [worktreesDir],
+      });
+      const wall = createWallToolsPlugin();
+      const harness = createScriptedGoalWorkerHarness();
+
+      let runJobCalls = 0;
+      let advisorCalls = 0;
+
+      // Case A: Run pauses while goal #1 is executing -> goal #2, reviewer, and judge are skipped.
+      const engine = createCampaignEngine({
+        record,
+        pluginHost,
+        harness,
+        wall,
+        worktrees,
+        scratchRoot,
+        modelConfig: TEST_MODEL_CFG,
+        runJob: async (): Promise<JobRunResult> => {
+          runJobCalls += 1;
+          await record.dispatch({
+            type: "run.status_changed",
+            runId: "run-pause-mid",
+            status: "paused",
+            reason: "operator_pause",
+            actor: { principalId: "owner-1", principalKind: "owner_session" },
+          });
+          return { outcome: "ok", passed: true };
+        },
+        onAdvisor: async () => {
+          advisorCalls += 1;
+          return { finding: { kind: "defect", summary: "should not run when paused" } };
+        },
+      });
+
+      await engine.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-pause",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+      });
+      await engine.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-pause",
+        passed: true,
+        proofDigest: "2".repeat(64),
+      });
+      await engine.dispatch({
+        type: "run.created",
+        runId: "run-pause-mid",
+        campaignId: "cmp-pause-mid",
+        mode: "goal",
+        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+
+      const pauseRes = await engine.runGoalAttempt({
+        runId: "run-pause-mid",
+        laneId: "lane-1",
+        attemptId: "att-pause-1",
+        repoId: "pause-repo",
+        machineId: "m-pause",
+        deviceIds: ["cpu-0"],
+        snapshotDir: snap.dir,
+        editablePaths: ["**"],
+        instructions: "Edit.",
+        prompt: "Go.",
+        reviewPanel: true,
+        goals: [
+          { id: "g1", run: "echo g1" },
+          { id: "g2", run: "echo g2", review: true },
+        ],
+      });
+      assert.equal(runJobCalls, 1, "must not run goal #2 after run paused during goal #1");
+      assert.equal(advisorCalls, 0, "must not invoke reviewer after run paused");
+      assert.equal(pauseRes.verdict, undefined);
+      assert.equal(record.getState().attempts["att-pause-1"]?.verdicts.length, 0);
+
+      // Case B: Direct execJob noop guard when dispatch("job.dispatched") returns noop (race).
+      let noopRunJobCalls = 0;
+      const racingRecord = {
+        sql: record.sql,
+        getState: () => record.getState(),
+        listEvents: (s?: number) => record.listEvents(s),
+        async dispatch(ev: Parameters<typeof record.dispatch>[0]) {
+          if (ev.type === "job.dispatched") {
+            // Simulate concurrent machine drain/degrade right as job.dispatched arrives -> reducer noop!
+            await record.dispatch({
+              type: "machine.status_changed",
+              machineId: ev.machineId,
+              status: "offline",
+            });
+          }
+          return record.dispatch(ev);
+        },
+      };
+      await record.dispatch({
+        type: "run.created",
+        runId: "run-race-noop",
+        campaignId: "cmp-race-noop",
+        mode: "goal",
+        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      const raceEngine = createCampaignEngine({
+        record: racingRecord,
+        pluginHost,
+        harness,
+        wall,
+        worktrees,
+        scratchRoot,
+        modelConfig: TEST_MODEL_CFG,
+        runJob: async () => {
+          noopRunJobCalls += 1;
+          return { outcome: "ok", passed: true };
+        },
+      });
+
+      const raceRes = await raceEngine.runGoalAttempt({
+        runId: "run-race-noop",
+        laneId: "lane-1",
+        attemptId: "att-race-1",
+        repoId: "pause-repo",
+        machineId: "m-pause",
+        deviceIds: ["cpu-0"],
+        snapshotDir: snap.dir,
+        editablePaths: ["**"],
+        instructions: "Edit.",
+        prompt: "Go.",
+        goals: [{ id: "g1", run: "echo g1" }],
+      });
+      assert.equal(noopRunJobCalls, 0, "execJob must not call runJob if job.dispatched was nooped");
+      assert.equal(raceRes.verdict, undefined);
+      assert.ok("goalChecks" in raceRes && raceRes.goalChecks?.[0]?.detail?.includes("offline"));
+    } finally {
+      await snap?.cleanup();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

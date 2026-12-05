@@ -811,7 +811,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         instructions: "Implement fp16 goal.",
         prompt: "Lane 1 work.",
       });
-      assert.equal(l1.verdict.outcome, "pass");
+      assert.equal(l1.verdict?.outcome, "pass");
       assert.equal(l1.held, true);
       assert.equal(l1.promoted, false);
       const holdNeeds = Object.values(record.getState().needs).filter(
@@ -832,7 +832,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         instructions: "Implement fp16 goal.",
         prompt: "Lane 2 work.",
       });
-      assert.equal(l2.verdict.outcome, "pass");
+      assert.equal(l2.verdict?.outcome, "pass");
       assert.equal(l2.held, false);
       assert.equal(l2.promoted, true);
       assert.equal(record.getState().runs["run-goal"]?.championAttemptId, "att-goal-l2");
@@ -851,7 +851,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         instructions: "Try slow variant.",
         prompt: "Slow candidate.",
       });
-      assert.equal(slow.verdict.outcome, "fail");
+      assert.equal(slow.verdict?.outcome, "fail");
       assert.equal(slow.promoted, false);
     } finally {
       await sql.end();
@@ -1548,7 +1548,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         instructions: "Work.",
         prompt: "Work.",
       });
-      assert.equal(gOk.verdict.outcome, "pass");
+      assert.equal(gOk.verdict?.outcome, "pass");
       assert.deepEqual(observedDeadlines, [42_000]);
 
       // #4b(i): rejudgeAttempt refuses undrained device BEFORE creating any job (zero leaked jobs!)

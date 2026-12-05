@@ -18,12 +18,14 @@ import {
   canonicalizeJudgeContract,
   classifyCampaignDiff,
   getCampaignFieldTiers,
+  isUnpinnedRuntimeImage,
   manifestToRunConfig,
   needsTeacherBootstrap,
   parseCampaignYaml,
   parseSimpleYaml,
   patchCampaignYamlTopLevel,
   validateEditablePaths,
+  validateManifestRuntimeWarnings,
 } from "@thermite/core/campaign";
 import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
@@ -74,6 +76,10 @@ import * as RD from "./run-data.ts";
 type S = string;
 type Row = Record<S, unknown>;
 export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
+export type OnPruneMachineCache = (
+  machineId: S,
+  opts?: Readonly<{ maxCacheGb?: number; all?: boolean }>,
+) => Promise<{ queued: true; machineId: S; jobId?: S }>;
 export type OnRunCampaignUpdated = (info: {
   runId: S;
   tier: M.CampaignEditTier;
@@ -122,6 +128,7 @@ type D3 = {
   onPluginUninstall?: OnPluginUninstall;
   onPluginSetEnabled?: OnPluginSetEnabled;
   onReverifyMachine?: OnReverifyMachine;
+  onPruneMachineCache?: OnPruneMachineCache;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   now?: () => number;
@@ -784,6 +791,60 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             })),
           }
         : {}),
+      ...(l?.deviceProbes
+        ? {
+            deviceProbes: l.deviceProbes.map((dp) => ({
+              ok: Boolean(dp.ok),
+              devicePluginId: dp.devicePluginId,
+              probes: { ...dp.probes },
+              ...(dp.detail !== undefined ? { detail: dp.detail } : {}),
+            })),
+          }
+        : {}),
+      ...(l?.runtimeCapabilities
+        ? {
+            runtimeCapabilities: {
+              ...(l.runtimeCapabilities.containerEngine !== undefined
+                ? { containerEngine: l.runtimeCapabilities.containerEngine }
+                : {}),
+              ...(l.runtimeCapabilities.cdiReady !== undefined
+                ? { cdiReady: l.runtimeCapabilities.cdiReady }
+                : {}),
+              ...(l.runtimeCapabilities.allowDockerfileBuild !== undefined
+                ? { allowDockerfileBuild: l.runtimeCapabilities.allowDockerfileBuild }
+                : {}),
+              ...(l.runtimeCapabilities.imagePolicyMode !== undefined
+                ? { imagePolicyMode: l.runtimeCapabilities.imagePolicyMode }
+                : {}),
+              ...(l.runtimeCapabilities.requireDigestPin !== undefined
+                ? { requireDigestPin: l.runtimeCapabilities.requireDigestPin }
+                : {}),
+              ...(l.runtimeCapabilities.cacheUsedBytes !== undefined
+                ? { cacheUsedBytes: Math.max(0, Math.trunc(l.runtimeCapabilities.cacheUsedBytes)) }
+                : {}),
+              ...(l.runtimeCapabilities.cacheLimitBytes !== undefined
+                ? {
+                    cacheLimitBytes: Math.max(0, Math.trunc(l.runtimeCapabilities.cacheLimitBytes)),
+                  }
+                : {}),
+              ...(l.runtimeCapabilities.defaultImage !== undefined
+                ? { defaultImage: l.runtimeCapabilities.defaultImage }
+                : {}),
+            },
+          }
+        : {}),
+      ...(l?.artifacts
+        ? {
+            artifacts: l.artifacts.map((a) => ({
+              name: a.name,
+              kind: a.kind,
+              ...(a.sizeBytes !== undefined
+                ? { sizeBytes: Math.max(0, Math.trunc(a.sizeBytes)) }
+                : {}),
+              available: Boolean(a.available),
+            })),
+          }
+        : {}),
     };
   };
   const loadCampaignMeta = async (campaignId?: S): Promise<Map<S, CampaignMeta>> => {
@@ -990,10 +1051,41 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(r.config.models ? { models: r.config.models } : {}),
       ...(activeModel ? { activeModel } : {}),
       ...(r.usage ? { usage: r.usage } : {}),
-      ...(r.bootstrap ? { bootstrap: r.bootstrap } : {}),
+      ...(r.bootstrap
+        ? (() => {
+            const { proposal, ...bRest } = r.bootstrap;
+            if (!proposal) return { bootstrap: bRest };
+            const { runtime, ...pRest } = proposal;
+            return {
+              bootstrap: {
+                ...bRest,
+                proposal: {
+                  ...pRest,
+                  ...(runtime
+                    ? {
+                        runtime: {
+                          ...runtime,
+                          ...(runtime.buildArgs ? { buildArgs: { ...runtime.buildArgs } } : {}),
+                          ...(runtime.mounts
+                            ? { mounts: runtime.mounts.map((mt) => ({ ...mt })) }
+                            : {}),
+                          ...(runtime.env ? { env: { ...runtime.env } } : {}),
+                          ...(runtime.hostEnvAllowlist
+                            ? { hostEnvAllowlist: [...runtime.hostEnvAllowlist] }
+                            : {}),
+                        },
+                      }
+                    : {}),
+                },
+              },
+            };
+          })()
+        : {}),
       campaignRevision: r.campaignRevision ?? 0,
       judgeEpoch: currentEpoch,
       ...(r.judgeContractDigest ? { judgeContractDigest: r.judgeContractDigest } : {}),
+      ...(r.runtimePrepare ? { runtimePrepare: r.runtimePrepare } : {}),
+      ...(r.latestRuntimeImageDigest ? { runtimeImageDigest: r.latestRuntimeImageDigest } : {}),
       ...listProg,
     };
   };
@@ -1033,6 +1125,89 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       description: `Knowledge collection for campaign "${campaignName.trim() || campaignId}".`,
     });
   };
+  const modeReqsFor = (mode: M.RunMode): M.ModeRuntimeRequirements =>
+    M.resolveModeRuntimeRequirements(mode, pluginHost?.campaigns.get(mode));
+  const evaluateRuntimeReadiness = (
+    manifest: CampaignManifest,
+    matched: readonly M.MachineState[],
+    machineNames: ReadonlyMap<S, S>,
+    modeReqs: M.ModeRuntimeRequirements,
+  ) => {
+    if (modeReqs.devicePolicy === "none") return undefined;
+    const rt = manifest.runtime;
+    const requiredArtifacts = (rt?.mounts ?? []).filter((m) => !m.optional).map((m) => m.artifact);
+    const gpuPool = M.isGpuDevicePool(manifest.device);
+    const devNorm = manifest.device.trim().toLowerCase();
+    const wantsDockerfileBuild = Boolean(rt?.dockerfile || rt?.dockerfileInline);
+    const hasUnpinnedImage = Boolean(rt?.image && isUnpinnedRuntimeImage(rt.image));
+    const machineChecks = matched.map((m) => {
+      const mName = machineNames.get(m.machineId);
+      const label = mName ?? m.machineId;
+      const issues: S[] = [];
+      let deviceReady = true;
+      for (const dp of m.deviceProbes ?? []) {
+        if (dp.ok) continue;
+        const pid = dp.devicePluginId.toLowerCase();
+        const relevant =
+          pid === `device-${devNorm}` ||
+          pid.endsWith(`-${devNorm}`) ||
+          (gpuPool && pid !== "device-cpu");
+        if (relevant) {
+          deviceReady = false;
+          issues.push(
+            dp.detail
+              ? `${label}: ${dp.detail}`
+              : `Machine ${label} failed device readiness probe (${dp.devicePluginId}).`,
+          );
+        }
+      }
+      if (gpuPool && m.runtimeCapabilities?.cdiReady === false && deviceReady) {
+        deviceReady = false;
+        issues.push(
+          `Machine ${label} container device passthrough (CDI) is not ready for "${manifest.device}".`,
+        );
+      }
+      if (wantsDockerfileBuild && m.runtimeCapabilities?.allowDockerfileBuild === false) {
+        issues.push(`Machine ${label} disables Dockerfile builds (allowDockerfileBuild: false).`);
+      }
+      if (hasUnpinnedImage && m.runtimeCapabilities?.requireDigestPin === true) {
+        issues.push(
+          `Machine ${label} requires @sha256 digest-pinned runtime images (requireDigestPin: true).`,
+        );
+      }
+      const missingArtifacts: S[] = [];
+      if (requiredArtifacts.length > 0) {
+        const avail = new Set((m.artifacts ?? []).filter((a) => a.available).map((a) => a.name));
+        for (const art of requiredArtifacts) {
+          if (!avail.has(art)) {
+            missingArtifacts.push(art);
+            issues.push(
+              `Machine ${label} is missing required read-only artifact '${art}'. Register it in runner.json or select another machine.`,
+            );
+          }
+        }
+      }
+      const artifactsReady = missingArtifacts.length === 0;
+      const ready = deviceReady && artifactsReady && issues.length === 0;
+      return {
+        machineId: m.machineId,
+        ...(mName ? { name: mName } : {}),
+        ready,
+        deviceReady,
+        artifactsReady,
+        ...(missingArtifacts.length ? { missingArtifacts } : {}),
+        ...(issues.length ? { issues } : {}),
+      };
+    });
+    const anyReady = machineChecks.some((x) => x.ready);
+    const aggIssues = anyReady ? [] : [...new Set(machineChecks.flatMap((x) => x.issues ?? []))];
+    return {
+      ready: matched.length > 0 && anyReady,
+      ...(requiredArtifacts.length ? { requiredArtifacts } : {}),
+      machines: machineChecks,
+      ...(aggIssues.length ? { issues: aggIssues } : {}),
+    };
+  };
   const assertComputePool = (
     curState: M.ControlState,
     mode: M.RunMode,
@@ -1040,7 +1215,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     resources: M.ResourceAllocation | undefined,
     opts?: { excludeRunId?: S; checkHeadroomOnAttached?: boolean },
   ) => {
-    if (mode === "research") return;
+    const modeReqs = modeReqsFor(mode);
+    if (modeReqs.devicePolicy === "none") return;
     const allocs = M.getMachineAllocations(resources);
     if (allocs.length > 0) {
       const v = validateRunComputeAllocation(
@@ -1051,6 +1227,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         opts?.excludeRunId,
         {
           checkHeadroom: opts?.checkHeadroomOnAttached ?? false,
+          modeRequirements: modeReqs,
         },
       );
       check(v.ok, "VALIDATION_ERROR", v.errors.join(" "));
@@ -1060,6 +1237,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       mode,
       device,
       machines: Object.values(curState.machines),
+      modeRequirements: modeReqs,
       resources:
         M.isGpuDevicePool(device) && resources?.gpuCount === 0 ? { gpuCount: 0 } : undefined,
     });
@@ -1172,16 +1350,35 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const handlers: CoreActionHandlers = {
     "campaigns.list": (_i, { grant }) => RD.listCampaigns(q, grant.scope?.campaignIds),
     "campaigns.validate": ({ yaml }) => {
-      const { valid, errors, warnings } = parseCampaignYaml(yaml);
-      return { valid, errors, warnings };
+      const parsed = parseCampaignYaml(yaml);
+      const modeRequirements = modeReqsFor(parsed.mode);
+      const errors = [...parsed.errors];
+      if (parsed.manifest?.runtime !== undefined && !modeRequirements.supportsRuntimeConfig) {
+        errors.push(
+          `Mode "${parsed.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
+        );
+      }
+      const runtimeWarnings = parsed.manifest
+        ? validateManifestRuntimeWarnings(parsed.manifest)
+        : [];
+      return {
+        valid: parsed.valid && errors.length === 0,
+        errors,
+        warnings: parsed.warnings,
+        modeRequirements,
+        ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
+      };
     },
     "campaigns.dry_run": async ({ yaml, machineIds: ids }) => {
       const p = parseCampaignYaml(yaml);
+      const modePlugin = pluginHost?.campaigns.get(p.mode);
+      const modeRequirements = modeReqsFor(p.mode);
       const dev = p.manifest?.device ?? "cpu";
       const curState = st();
       const on = filt(curState.machines, (m) => m.status === "online");
       const scoped = ids ? on.filter((m) => ids.includes(m.machineId)) : on;
-      const matched = scoped.filter((m) => devMatches(m, dev));
+      const matched =
+        modeRequirements.devicePolicy === "none" ? [] : scoped.filter((m) => devMatches(m, dev));
       const matchedMachines = matched.map((m) => m.machineId);
       const ram = matched
         .flatMap((m) => m.devices)
@@ -1191,19 +1388,28 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         overrides: p.manifest?.limits,
       });
       const errors: S[] = [...p.errors];
+      if (p.manifest?.runtime !== undefined && !modeRequirements.supportsRuntimeConfig) {
+        errors.push(
+          `Mode "${p.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
+        );
+      }
+      const runtimeWarnings = p.manifest ? validateManifestRuntimeWarnings(p.manifest) : [];
       const warnings = [
         ...p.warnings,
         ...p.errors,
-        ...(p.valid && !matched.length ? [`No online machines match device "${dev}".`] : []),
+        ...(p.valid && modeRequirements.devicePolicy !== "none" && !matched.length
+          ? [`No online machines match device "${dev}".`]
+          : []),
       ];
       const hwSummary = formatMachineResourcesSummary(matched);
       const reqRes = p.manifest?.resources;
       const allocs = M.getMachineAllocations(reqRes);
       const effectiveMemMb = allocs[0]?.memoryMb ?? reqRes?.memoryMb ?? lim.memoryMb;
-      if (p.valid && p.mode !== "research") {
+      if (p.valid && modeRequirements.devicePolicy !== "none") {
         if (allocs.length > 0) {
           const pv = validateRunComputeAllocation(curState, p.mode, dev, reqRes, undefined, {
             checkHeadroom: false,
+            modeRequirements,
           });
           for (const e of pv.errors) if (!errors.includes(e)) errors.push(e);
         } else if (ids?.length) {
@@ -1218,6 +1424,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           };
           const pv = validateRunComputeAllocation(curState, p.mode, dev, synRes, undefined, {
             checkHeadroom: false,
+            modeRequirements,
           });
           for (const e of pv.errors) if (!errors.includes(e)) errors.push(e);
         } else {
@@ -1225,6 +1432,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             mode: p.mode,
             device: dev,
             machines: Object.values(curState.machines),
+            modeRequirements,
             resources:
               M.isGpuDevicePool(dev) && reqRes?.gpuCount === 0 ? { gpuCount: 0 } : undefined,
           });
@@ -1316,10 +1524,21 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           }
         }
       }
+      const machineNames =
+        p.valid && p.manifest && modeRequirements.devicePolicy !== "none" && matched.length > 0
+          ? await loadMachineNames()
+          : new Map<S, S>();
+      const readiness =
+        p.valid && p.manifest
+          ? evaluateRuntimeReadiness(p.manifest, matched, machineNames, modeRequirements)
+          : undefined;
+      for (const issue of readiness?.issues ?? []) {
+        if (!warnings.includes(issue)) warnings.push(issue);
+      }
       const modelCheck = p.valid ? await buildDryRunModelCheck(p.manifest, warnings) : undefined;
       const hwPart = hwSummary ? `; ${hwSummary}` : "";
       const bootPart =
-        p.valid && p.manifest && needsTeacherBootstrap(p.manifest)
+        p.valid && p.manifest && needsTeacherBootstrap(p.manifest, modePlugin)
           ? " — Teacher bootstrap from objective"
           : "";
       const planSummary = `${p.mode} on ${dev}${bootPart} (${matchedMachines.length} machines${hwPart}; limits: ${effectiveMemMb} MiB / ${Math.round(lim.timeoutMs / 1000)}s)`;
@@ -1332,6 +1551,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         warnings,
         ...(errors.length > 0 ? { errors } : {}),
         ...(modelCheck ? { modelCheck } : {}),
+        modeRequirements,
+        ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
+        ...(readiness ? { readiness } : {}),
       };
     },
     "campaigns.create": async (
@@ -1414,10 +1636,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         if (j.runId === runId && j.laneId && (j.status === "running" || j.status === "cancelling"))
           activeJobByLane.set(j.laneId, j.jobId);
       }
+      const effMf = effManifest(r, campaigns);
       const detailProg = await Prog.buildRunDetailProgress({
         run: r,
         state: curState,
-        manifest: effManifest(r, campaigns),
+        manifest: effMf,
         kbRows,
         pluginHost,
       });
@@ -1457,6 +1680,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         directives,
         ...(gitSync ? { gitSync } : {}),
         ...detailProg,
+        ...(effMf?.runtime ? { runtime: effMf.runtime } : {}),
+        modeRequirements: modeReqsFor(r.mode),
       };
     },
     "runs.start": async (
@@ -1625,7 +1850,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         kb: kbCfg,
       };
       const objective = mf?.objective?.trim() ?? "";
-      const needsBootstrap = Boolean(mf && needsTeacherBootstrap(mf));
+      const needsBootstrap = Boolean(
+        mf && needsTeacherBootstrap(mf, pluginHost?.campaigns.get(mode)),
+      );
       const initialStatus: "running" | "bootstrapping" = needsBootstrap
         ? "bootstrapping"
         : "running";
@@ -1744,7 +1971,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           : !hasWrite
             ? "Grant lacks runs:write permission for this run."
             : undefined;
-      const tiers = getCampaignFieldTiers(run.mode, runAttempts.length);
+      const tiers = getCampaignFieldTiers(
+        run.mode,
+        runAttempts.length,
+        pluginHost?.campaigns.get(run.mode),
+      );
       const manifestObj: Record<S, unknown> = cur.parsed.manifest
         ? ({ ...cur.parsed.manifest } as Record<S, unknown>)
         : { ...cur.rawObj };
@@ -1811,6 +2042,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         },
         ...(epochBaseline ? { epochBaseline } : {}),
         ...(revisions !== undefined ? { revisions } : {}),
+        ...(cur.parsed.manifest?.runtime ? { runtime: cur.parsed.manifest.runtime } : {}),
+        ...(run.latestRuntimeImageDigest
+          ? { runtimeImageDigest: run.latestRuntimeImageDigest }
+          : {}),
+        ...(run.runtimePrepare ? { runtimePrepare: run.runtimePrepare } : {}),
+        modeRequirements: modeReqsFor(run.mode),
       };
     },
     "runs.update_campaign": async (
@@ -1901,6 +2138,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const patchedManifest = applyCampaignManifestPatch(cur.parsed.manifest, patch ?? {});
         const preDiff = classifyCampaignDiff(cur.parsed.manifest, patchedManifest, {
           prevRaw: cur.rawObj,
+          modePlugin: pluginHost?.campaigns.get(run.mode),
         });
         const topKeys = [...new Set([...preDiff.changedFields, ...Object.keys(patch ?? {})])];
         nextYaml = patchCampaignYamlTopLevel(cur.yaml, topKeys, patchedManifest);
@@ -1943,6 +2181,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           : {}),
       };
 
+      if (nextManifest.runtime?.bootstrap === true) {
+        return fail(
+          "VALIDATION_ERROR",
+          "Active run campaign cannot leave runtime.bootstrap: true unresolved.",
+        );
+      }
+      if (nextManifest.runtime !== undefined && !modeReqsFor(run.mode).supportsRuntimeConfig) {
+        return fail(
+          "VALIDATION_ERROR",
+          `Mode "${run.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
+        );
+      }
       const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
       const hasCurrentEpochAttempts = runAttempts.some(
         (a) => (a.judgeEpoch ?? 1) === prevEpoch || a.verdicts.at(-1)?.judgeEpoch === prevEpoch,
@@ -1954,6 +2204,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         hasChampion,
         prevRaw: cur.rawObj,
         nextRaw,
+        modePlugin: pluginHost?.campaigns.get(run.mode),
       });
 
       const immutableList = [...classification.immutableFields];
@@ -2315,22 +2566,59 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         warnings,
       };
     },
-    "runs.confirm_bootstrap": async ({ runId, yaml, patch }, { actor }) => {
+    "runs.confirm_bootstrap": async ({ runId, yaml, runtime, patch }, { actor }) => {
       const run = reqRun(runId);
       check(
         run.status === "awaiting_confirmation",
         "CONFLICT",
         `Run "${runId}" is not awaiting bootstrap confirmation.`,
       );
-      const finalYaml = (yaml?.trim() ? yaml : run.bootstrap?.proposal?.yaml) ?? "";
+      const baseYaml = (yaml?.trim() ? yaml : run.bootstrap?.proposal?.yaml) ?? "";
       check(
-        finalYaml.trim().length > 0,
+        baseYaml.trim().length > 0,
         "VALIDATION_ERROR",
         "Campaign YAML is required to confirm.",
       );
+      const p0 = parseCampaignYaml(baseYaml, { strict: true });
+      if (!p0.valid || !p0.manifest) {
+        return fail("VALIDATION_ERROR", p0.errors.join(" ") || "Invalid campaign YAML.");
+      }
+      const runtimeOverride = runtime !== undefined ? runtime : patch?.runtime;
+      let finalYaml = baseYaml;
+      if (runtimeOverride !== undefined) {
+        const modeReqs = modeReqsFor(p0.mode);
+        if (runtimeOverride !== null) {
+          check(
+            modeReqs.supportsRuntimeConfig,
+            "VALIDATION_ERROR",
+            `Mode "${p0.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
+          );
+          check(
+            runtimeOverride.bootstrap !== true,
+            "VALIDATION_ERROR",
+            "Confirmed runtime cannot leave bootstrap: true unresolved.",
+          );
+        }
+        const patchedManifest = applyCampaignManifestPatch(p0.manifest, {
+          runtime: runtimeOverride,
+        });
+        finalYaml = patchCampaignYamlTopLevel(baseYaml, ["runtime"], patchedManifest);
+      }
       const p = parseCampaignYaml(finalYaml, { strict: true });
       if (!p.valid || !p.manifest) {
         return fail("VALIDATION_ERROR", p.errors.join(" ") || "Invalid campaign YAML.");
+      }
+      if (p.manifest.runtime?.bootstrap === true) {
+        return fail(
+          "VALIDATION_ERROR",
+          "Confirmed runtime cannot leave bootstrap: true unresolved.",
+        );
+      }
+      if (p.manifest.runtime !== undefined && !modeReqsFor(p.mode).supportsRuntimeConfig) {
+        return fail(
+          "VALIDATION_ERROR",
+          `Mode "${p.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
+        );
       }
       if (p.manifest.mode === "hill_climb" && !p.manifest.run?.trim()) {
         return fail(
@@ -2348,17 +2636,19 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           if (SECRET_PATCH_KEYS.has(k))
             fail("VALIDATION_ERROR", `Field "${k}" is not allowed in run config patch.`);
         }
-        const rawPatch = { ...patch } as Record<S, unknown>;
+        const { runtime: _dropRt, ...rawPatch } = patch as Record<S, unknown>;
         if (rawPatch.resources !== undefined) {
           rawPatch.resources = sanitizeResources(rawPatch.resources);
         }
-        nextPatch = rawPatch as M.RunConfigPatch;
-        if (patch.models && deps.providerStore) {
-          const byId = await loadProvidersById();
-          nextPatch = {
-            ...nextPatch,
-            models: validateModelsPatch(patch.models, byId),
-          };
+        if (Object.keys(rawPatch).length > 0) {
+          nextPatch = rawPatch as M.RunConfigPatch;
+          if (patch.models && deps.providerStore) {
+            const byId = await loadProvidersById();
+            nextPatch = {
+              ...nextPatch,
+              models: validateModelsPatch(patch.models, byId),
+            };
+          }
         }
       }
       const effectiveRes =
@@ -2479,6 +2769,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             judgeEpoch: lastVerdict?.judgeEpoch ?? a.judgeEpoch ?? 1,
             ...(lastVerdict?.judgeDigest !== undefined
               ? { judgeDigest: lastVerdict.judgeDigest }
+              : {}),
+            ...(lastVerdict?.runtimeImageDigest !== undefined || a.runtimeImageDigest !== undefined
+              ? { runtimeImageDigest: lastVerdict?.runtimeImageDigest ?? a.runtimeImageDigest }
               : {}),
             ...(extraMetrics ? { extraMetrics } : {}),
             ...(goalChecks ? { goalChecks } : {}),
@@ -2653,6 +2946,43 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         `Machine "${machineId}" is retired and cannot be reverified.`,
       );
       return { queued: true, machineId };
+    },
+    "machines.prune_runtime_cache": async ({ machineId, maxCacheGb, all }, { nowMs }) => {
+      const pruneOpts = {
+        ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
+        ...(all !== undefined ? { all } : {}),
+      };
+      if (deps.onPruneMachineCache) return deps.onPruneMachineCache(machineId, pruneOpts);
+      const live = st().machines[machineId];
+      let status: S | undefined = live?.status;
+      if (!status) {
+        const [row] = await q<{ status: S }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        status = str(must(row, `Machine "${machineId}" not found.`).status);
+      }
+      check(
+        status !== "retired" && status !== "offline",
+        "CONFLICT",
+        `Machine "${machineId}" is ${status} and cannot prune runtime cache.`,
+      );
+      if (bus) {
+        const jobId = `prune_cache:${machineId}:${randomBytes(4).toString("hex")}`;
+        const env: Record<S, S> = {
+          ...(all ? { THERMITE_PRUNE_ALL: "1" } : {}),
+          ...(maxCacheGb !== undefined ? { THERMITE_PRUNE_MAX_CACHE_GB: String(maxCacheGb) } : {}),
+        };
+        await bus.dispatchJob(machineId, {
+          jobId,
+          runId: "system",
+          kind: "prune_cache",
+          deviceIds: [],
+          deadlineAt: nowMs + 60_000,
+          ...(Object.keys(env).length ? { env } : {}),
+        });
+        return { queued: true as const, machineId, jobId };
+      }
+      return { queued: true as const, machineId };
     },
     "machines.drain": (i) => setMach(i.machineId, "draining"),
     "machines.retire": (i) => setMach(i.machineId, "retired"),
@@ -3120,8 +3450,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       );
       const cleanLane = trimOpt(laneId);
       const laneSet = new Set<S>(Object.keys(run.lanes));
-      if (run.mode === "research") {
-        laneSet.add("research");
+      if (modeReqsFor(run.mode).devicePolicy === "none") {
+        laneSet.add(run.mode);
       } else {
         const allocCount = run.config.resources?.machines?.length ?? 0;
         const count = Math.max(1, allocCount);

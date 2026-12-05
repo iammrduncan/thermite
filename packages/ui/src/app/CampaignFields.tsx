@@ -1,7 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import { PlusIcon, XIcon } from "lucide-react";
-import type * as Api from "./api.ts";
+import * as Api from "./api.ts";
 import {
   GIT_SYNC_OPTIONS,
   type GitSyncMode,
@@ -12,6 +12,12 @@ import {
   type MetricDraft,
   nextRowKey,
   parseEditablePathsInput,
+  type RuntimeDraft,
+  type RuntimeEnvDraft,
+  type RuntimeMode,
+  type RuntimeMountDraft,
+  runtimeModeLabel,
+  utf8ByteLength,
 } from "./campaign-draft.ts";
 import { applyPathChipToInput, type PathChipSuggestion } from "./run-config-errors.ts";
 
@@ -641,6 +647,562 @@ export function CommandsAndScoreFields({
             </M.Select>
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+const RUNTIME_MODE_OPTIONS: readonly { value: RuntimeMode; label: string }[] = [
+  { value: "default", label: "Default" },
+  { value: "oci", label: "OCI image" },
+  { value: "dockerfile", label: "Repo Dockerfile" },
+  { value: "inline", label: "Inline Dockerfile" },
+];
+
+export function RuntimeFields({
+  idPrefix,
+  value,
+  onChange,
+  disabled,
+  allowBootstrapToggle = false,
+  chosenByBootstrapMode,
+  showJudgeSnapshotNotice = false,
+  availableArtifacts = [],
+  testIdPrefix = "rt",
+}: {
+  idPrefix: string;
+  value: RuntimeDraft;
+  onChange: (next: RuntimeDraft) => void;
+  disabled?: boolean;
+  allowBootstrapToggle?: boolean;
+  chosenByBootstrapMode?: RuntimeMode;
+  showJudgeSnapshotNotice?: boolean;
+  availableArtifacts?: readonly Api.MachineArtifactInfo[];
+  testIdPrefix?: string;
+}) {
+  const patch = (partial: Partial<RuntimeDraft>) => onChange({ ...value, ...partial });
+
+  const updateMount = (idx: number, partial: Partial<RuntimeMountDraft>) =>
+    patch({
+      mounts: value.mounts.map((m, i) => (i === idx ? { ...m, ...partial } : m)),
+    });
+  const removeMount = (idx: number) => patch({ mounts: value.mounts.filter((_, i) => i !== idx) });
+  const addMount = (artifactName?: string) => {
+    const clean = artifactName?.trim() ?? "";
+    const defaultTarget = clean
+      ? clean.startsWith("models/")
+        ? `/${clean}`
+        : clean.startsWith("datasets/")
+          ? `/data/${clean.slice("datasets/".length)}`
+          : `/artifacts/${clean}`
+      : "";
+    patch({
+      mounts: [
+        ...value.mounts,
+        { key: nextRowKey("rtm"), artifact: clean, target: defaultTarget, env: "" },
+      ],
+    });
+  };
+
+  const updateEnv = (idx: number, partial: Partial<RuntimeEnvDraft>) =>
+    patch({
+      env: value.env.map((item, i) => (i === idx ? { ...item, ...partial } : item)),
+    });
+  const removeEnv = (idx: number) => patch({ env: value.env.filter((_, i) => i !== idx) });
+  const addEnv = () =>
+    patch({ env: [...value.env, { key: nextRowKey("rtenv"), name: "", value: "" }] });
+
+  const inlineBytes = utf8ByteLength(value.dockerfileInline);
+  const inlineTooLarge = inlineBytes > Api.MAX_DOCKERFILE_INLINE_BYTES;
+  const unpinnedOci =
+    !value.bootstrap &&
+    value.mode === "oci" &&
+    value.image.trim().length > 0 &&
+    Api.isUnpinnedRuntimeImage(value.image.trim());
+  const dedupedArtifacts = [
+    ...new Map(availableArtifacts.filter((a) => a.available).map((a) => [a.name, a])).values(),
+  ];
+  const datalistId = `${idPrefix}-artifacts-list`;
+
+  return (
+    <div className="flex flex-col gap-3" data-testid={`${testIdPrefix}-runtime-section`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-foreground">Runtime Environment</span>
+        {chosenByBootstrapMode ? (
+          <span
+            data-testid="boot-chosen-badge"
+            className="inline-flex items-center rounded-sm border border-border px-2 py-0.5 font-mono text-[11px] font-semibold text-brand-accent"
+          >
+            Chosen by bootstrap: {runtimeModeLabel(chosenByBootstrapMode)}
+          </span>
+        ) : (
+          <span className="text-[11.5px] text-quiet">
+            Prepared online (zero secrets), executed offline (
+            <span className="font-mono">--network=none</span>).
+          </span>
+        )}
+      </div>
+
+      {allowBootstrapToggle && (
+        <div className="flex items-start gap-2.5 rounded-md border border-border bg-background px-3 py-2.5">
+          <P.Checkbox
+            id={`${idPrefix}-rt-bootstrap`}
+            data-testid="check-runtime-bootstrap"
+            checked={value.bootstrap}
+            disabled={disabled}
+            onCheckedChange={(checked) => patch({ bootstrap: checked === true })}
+            className="mt-0.5"
+          />
+          <label
+            htmlFor={`${idPrefix}-rt-bootstrap`}
+            className="min-w-0 flex-1 cursor-pointer text-xs select-none"
+          >
+            <span className="font-semibold text-foreground">
+              Let bootstrap choose runtime{" "}
+              <span className="font-mono text-[11px] font-normal text-quiet">(default)</span>
+            </span>
+            <span className="mt-0.5 block text-[11.5px] leading-relaxed text-quiet">
+              Bootstrap Teacher inspects the repo and matched machines, chooses freely among
+              Default, OCI image, Repo Dockerfile, or Inline Dockerfile (plus limits &amp; mounts),
+              and lets you edit or switch before launch.
+            </span>
+          </label>
+        </div>
+      )}
+
+      {allowBootstrapToggle && value.bootstrap ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor={`${idPrefix}-rt-guidance`}
+              className="text-xs font-semibold text-foreground"
+            >
+              Runtime guidance (optional)
+            </label>
+            <span className="font-mono text-[11px] text-quiet">runtime.guidance</span>
+          </div>
+          <M.TextInput
+            id={`${idPrefix}-rt-guidance`}
+            data-testid="input-bootstrap-guidance"
+            placeholder="e.g. CUDA 12.9 sm_70, Zig 0.17.0, Python 3.11"
+            value={value.guidance}
+            disabled={disabled}
+            onChange={(e) => patch({ guidance: e.target.value })}
+            className="max-w-none text-base sm:text-xs"
+          />
+          <p className="text-[11.5px] text-quiet">
+            Optional toolchain or base-image hints for Teacher. Uncheck above to configure runtime
+            manually right now.
+          </p>
+        </div>
+      ) : (
+        <>
+          <div
+            role="radiogroup"
+            aria-label="Runtime source"
+            className="grid w-full grid-cols-2 gap-1 rounded-md border border-border bg-muted p-0.5 sm:inline-flex sm:w-auto sm:self-start"
+          >
+            {RUNTIME_MODE_OPTIONS.map((opt) => {
+              const selected = value.mode === opt.value;
+              return (
+                // biome-ignore lint/a11y/useSemanticElements: segmented mode switcher
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={disabled}
+                  data-testid={`${testIdPrefix}-mode-${opt.value}`}
+                  onClick={() => patch({ mode: opt.value })}
+                  className={`inline-flex h-7 cursor-pointer items-center justify-center rounded-sm px-2.5 text-xs whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+                    selected
+                      ? "bg-background font-semibold text-foreground shadow-xs"
+                      : "text-soft hover:text-foreground"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {showJudgeSnapshotNotice && (
+            <M.Callout
+              tone="info"
+              eyebrow="proposed runtime · judge-snapshotted · not built yet"
+              className="px-3 py-2"
+            >
+              <span className="text-xs">
+                Review, switch modes, or edit the runtime below. Nothing is built or pulled on
+                runners until you click <strong>Confirm &amp; start run</strong>.
+              </span>
+            </M.Callout>
+          )}
+
+          {value.mode === "default" && (
+            <M.Callout
+              tone="neutral"
+              className="px-3 py-2"
+              action={
+                allowBootstrapToggle ? (
+                  <P.Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() => patch({ mode: "oci" })}
+                  >
+                    Configure OCI image
+                  </P.Button>
+                ) : undefined
+              }
+            >
+              <span className="text-xs">
+                Uses the runner default container (
+                <span className="font-mono">{Api.DEFAULT_RUNTIME_TMPFS_MB} MiB /tmp</span> ·{" "}
+                <span className="font-mono">{Api.DEFAULT_RUNTIME_MAX_PROCS} pids</span> ·{" "}
+                <span className="font-mono">--network=none</span>).
+              </span>
+            </M.Callout>
+          )}
+
+          {value.mode === "oci" && (
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor={`${idPrefix}-rt-image`}
+                className="text-xs font-semibold text-foreground"
+              >
+                OCI image reference (
+                <span className="font-mono font-normal text-quiet">runtime.image</span>)
+              </label>
+              <M.TextInput
+                id={`${idPrefix}-rt-image`}
+                data-testid={`${testIdPrefix}-oci-image`}
+                placeholder="ghcr.io/org/cuda12.9-zig0.17@sha256:..."
+                value={value.image}
+                disabled={disabled}
+                onChange={(e) => patch({ image: e.target.value })}
+                className="max-w-none font-mono text-base sm:text-xs"
+              />
+              {unpinnedOci && (
+                <p className="text-[11.5px] text-needs">
+                  Image tag omits <span className="font-mono">@sha256:…</span> — runner will pin its
+                  digest per Judge epoch on first prepare.
+                </p>
+              )}
+            </div>
+          )}
+
+          {value.mode === "dockerfile" && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor={`${idPrefix}-rt-df`}
+                  className="text-xs font-semibold text-foreground"
+                >
+                  Dockerfile path (Judge-snapshotted)
+                </label>
+                <M.TextInput
+                  id={`${idPrefix}-rt-df`}
+                  data-testid={`${testIdPrefix}-repo-dockerfile`}
+                  placeholder=".thermite/Dockerfile"
+                  value={value.dockerfile}
+                  disabled={disabled}
+                  onChange={(e) => patch({ dockerfile: e.target.value })}
+                  className="max-w-none font-mono text-base sm:text-xs"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor={`${idPrefix}-rt-ctx`}
+                  className="text-xs font-semibold text-foreground"
+                >
+                  Build context
+                </label>
+                <M.TextInput
+                  id={`${idPrefix}-rt-ctx`}
+                  placeholder="."
+                  value={value.context}
+                  disabled={disabled}
+                  onChange={(e) => patch({ context: e.target.value })}
+                  className="max-w-none font-mono text-base sm:text-xs"
+                />
+              </div>
+            </div>
+          )}
+
+          {value.mode === "inline" && (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor={`${idPrefix}-rt-inline`}
+                  className="text-xs font-semibold text-foreground"
+                >
+                  Inline Dockerfile (
+                  <span className="font-mono font-normal text-quiet">
+                    runtime.dockerfile_inline
+                  </span>
+                  )
+                </label>
+                <span
+                  data-testid={`${testIdPrefix}-inline-bytes`}
+                  className={`font-mono text-[11px] tabular-nums ${
+                    inlineTooLarge ? "font-semibold text-wrong" : "text-quiet"
+                  }`}
+                >
+                  {inlineBytes} / {Api.MAX_DOCKERFILE_INLINE_BYTES} B
+                </span>
+              </div>
+              <M.TextArea
+                id={`${idPrefix}-rt-inline`}
+                data-testid={`${testIdPrefix}-inline-dockerfile`}
+                rows={7}
+                spellCheck={false}
+                placeholder={
+                  "# Author your Dockerfile here (<= 16 KiB)\nFROM nvidia/cuda:12.9.0-devel-ubuntu24.04\nRUN apt-get update && apt-get install -y --no-install-recommends python3\nWORKDIR /workspace"
+                }
+                value={value.dockerfileInline}
+                disabled={disabled}
+                onChange={(e) => patch({ dockerfileInline: e.target.value })}
+                className="max-w-none font-mono text-base leading-relaxed sm:text-xs"
+              />
+              <p className="text-[11.5px] text-quiet">
+                Stored immutably in <span className="font-mono">thermite.yaml</span> and
+                materialized read-only in the Judge Snapshot (workers cannot edit it; later edits
+                require Tier 3 <span className="font-mono">runs:edit_judge</span>).
+              </p>
+            </div>
+          )}
+
+          {value.mode !== "default" && (
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor={`${idPrefix}-rt-tmpfs`}
+                      className="text-xs font-semibold text-foreground"
+                    >
+                      tmpfs_mb (MiB)
+                    </label>
+                    <span className="font-mono text-[11px] text-quiet">
+                      default {Api.DEFAULT_RUNTIME_TMPFS_MB}
+                    </span>
+                  </div>
+                  <M.TextInput
+                    id={`${idPrefix}-rt-tmpfs`}
+                    type="number"
+                    min={64}
+                    max={16384}
+                    value={value.tmpfsMb}
+                    disabled={disabled}
+                    onChange={(e) => patch({ tmpfsMb: e.target.value })}
+                    className="max-w-none font-mono text-base sm:text-xs"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor={`${idPrefix}-rt-pids`}
+                      className="text-xs font-semibold text-foreground"
+                    >
+                      max_procs (pids)
+                    </label>
+                    <span className="font-mono text-[11px] text-quiet">
+                      default {Api.DEFAULT_RUNTIME_MAX_PROCS}
+                    </span>
+                  </div>
+                  <M.TextInput
+                    id={`${idPrefix}-rt-pids`}
+                    type="number"
+                    min={64}
+                    max={8192}
+                    value={value.maxProcs}
+                    disabled={disabled}
+                    onChange={(e) => patch({ maxProcs: e.target.value })}
+                    className="max-w-none font-mono text-base sm:text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 text-xs text-soft">
+                <P.Checkbox
+                  id={`${idPrefix}-rt-tmpfs-exec`}
+                  checked={value.tmpfsExec}
+                  disabled={disabled}
+                  onCheckedChange={(checked) => patch({ tmpfsExec: checked === true })}
+                />
+                <label htmlFor={`${idPrefix}-rt-tmpfs-exec`} className="cursor-pointer select-none">
+                  Allow execution from <span className="font-mono">/tmp</span> (
+                  <span className="font-mono">tmpfs_exec</span>, opt-in for JITs / compilers)
+                </label>
+              </div>
+
+              {/* Named read-only Artifact mounts */}
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    Artifact mounts (<span className="font-mono font-normal text-quiet">:ro</span>)
+                  </span>
+                  <P.Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={disabled}
+                    onClick={() => addMount()}
+                    className="h-6 gap-1 px-2 text-xs text-brand-accent"
+                  >
+                    <PlusIcon className="size-3" aria-hidden="true" />
+                    Add mount
+                  </P.Button>
+                </div>
+
+                {dedupedArtifacts.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-quiet">
+                    <span>Registered on matched machines:</span>
+                    {dedupedArtifacts.map((art) => (
+                      <button
+                        key={art.name}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => addMount(art.name)}
+                        className="inline-flex h-5 cursor-pointer items-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                      >
+                        + {art.name}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11.5px] text-quiet">
+                    No named artifacts registered on matched machines — configure logical aliases in{" "}
+                    <span className="font-mono">runner.json</span> (mounted{" "}
+                    <span className="font-mono">:ro</span> under{" "}
+                    <span className="font-mono">/models/</span>,{" "}
+                    <span className="font-mono">/data/</span>, or{" "}
+                    <span className="font-mono">/artifacts/</span>).
+                  </p>
+                )}
+
+                {dedupedArtifacts.length > 0 && (
+                  <datalist id={datalistId}>
+                    {dedupedArtifacts.map((art) => (
+                      <option key={art.name} value={art.name} />
+                    ))}
+                  </datalist>
+                )}
+
+                {value.mounts.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {value.mounts.map((m, idx) => (
+                      <div
+                        key={m.key}
+                        className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.85fr)_auto_28px]"
+                      >
+                        <M.TextInput
+                          aria-label={`Artifact name ${idx + 1}`}
+                          list={dedupedArtifacts.length > 0 ? datalistId : undefined}
+                          placeholder="models/llama-3"
+                          value={m.artifact}
+                          disabled={disabled}
+                          onChange={(e) => updateMount(idx, { artifact: e.target.value })}
+                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                        />
+                        <M.TextInput
+                          aria-label={`Mount target ${idx + 1}`}
+                          placeholder="/models/llama-3"
+                          value={m.target}
+                          disabled={disabled}
+                          onChange={(e) => updateMount(idx, { target: e.target.value })}
+                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                        />
+                        <M.TextInput
+                          aria-label={`Mount env var ${idx + 1}`}
+                          placeholder="MODEL_PATH (opt)"
+                          value={m.env}
+                          disabled={disabled}
+                          onChange={(e) => updateMount(idx, { env: e.target.value })}
+                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                        />
+                        <span
+                          title="Read-only bind mount"
+                          className="inline-flex h-5 items-center justify-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10.5px] font-semibold text-soft"
+                        >
+                          ro
+                        </span>
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => removeMount(idx)}
+                          aria-label={`Remove artifact mount ${idx + 1}`}
+                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
+                        >
+                          <XIcon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Non-secret campaign env vars */}
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    Non-secret env (
+                    <span className="font-mono font-normal text-quiet">runtime.env</span>)
+                  </span>
+                  <P.Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={disabled}
+                    onClick={addEnv}
+                    className="h-6 gap-1 px-2 text-xs text-brand-accent"
+                  >
+                    <PlusIcon className="size-3" aria-hidden="true" />
+                    Add env
+                  </P.Button>
+                </div>
+                {value.env.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {value.env.map((item, idx) => (
+                      <div
+                        key={item.key}
+                        className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,0.85fr)_minmax(0,1.2fr)_28px]"
+                      >
+                        <M.TextInput
+                          aria-label={`Runtime env key ${idx + 1}`}
+                          placeholder="OPTIMIZE_ARCH"
+                          value={item.name}
+                          disabled={disabled}
+                          onChange={(e) => updateEnv(idx, { name: e.target.value })}
+                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                        />
+                        <M.TextInput
+                          aria-label={`Runtime env value ${idx + 1}`}
+                          placeholder="sm_70"
+                          value={item.value}
+                          disabled={disabled}
+                          onChange={(e) => updateEnv(idx, { value: e.target.value })}
+                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => removeEnv(idx)}
+                          aria-label={`Remove runtime env ${idx + 1}`}
+                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
+                        >
+                          <XIcon className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

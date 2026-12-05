@@ -86,12 +86,12 @@ On every confirmed promotion, the bundled `git-sync` plugin applies `git.onChamp
 
 ## Unified API, MCP & CLI parity
 
-Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `57` actions):
+Every Core capability is declared once in [`packages/core/src/api/actions.ts`](packages/core/src/api/actions.ts) (`CORE_ACTIONS`, `58` actions):
 
 - **REST (`/v1/*`) & Live Portal (`/docs`):** Auto-generated OpenAPI 3.1 (`/v1/openapi.json`), machine-readable catalog (`/v1/catalog.json`), and interactive Magnesium portal at `/docs`.
-- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`57 / 57`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
+- **Policy-filtered MCP (`POST /mcp`):** `100%` of Core actions (`58 / 58`) are exposed as JSON-RPC 2.0 MCP tools, filtered live against the caller's `PolicyGrant`.
 - **Composable delegation (`@thermite/core/policy`):** Built-in profiles (`viewer`, `operator`, `autonomous_delegate`, `owner`) allow full autonomous campaign delegation without hardcoded owner-only walls, while internal `run_worker` and `run_advisor` principals are structurally denied the Control Door regardless of grant.
-- **Unified CLI (`packages/cli`):** Auto-registers all `57` Core actions alongside dynamic `/v1/catalog.json` plugin action discovery (`thermite plugin`) and `19` ergonomic workflows (`init`, `run`, `edit`, `status`, `pull`, `machine token`, `join`, `pair`, `detect-devices`, `plugin`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
+- **Unified CLI (`packages/cli`):** Auto-registers all `58` Core actions alongside dynamic `/v1/catalog.json` plugin action discovery (`thermite plugin`) and `19` ergonomic workflows (`init`, `run`, `edit`, `status`, `pull`, `machine token`, `join`, `pair`, `detect-devices`, `plugin`, `leave`, `runner`, `up`, `down`, `logs`, `update`, `backup`, `restore`, `apply`) with pure `--json` output.
 
 See the auto-generated [API, MCP & CLI Reference](docs/reference/api-mcp-cli.md) for every route, MCP tool, CLI command, schema field, and policy matrix.
 
@@ -130,7 +130,7 @@ flowchart TB
 
 | Package | Role |
 | --- | --- |
-| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 57-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure campaign YAML/diff/patch primitives (`@thermite/core/campaign`), pure KB query/chunker/RRF, Git remote parser, and `PluginHost`. |
+| [`packages/core`](packages/core) | Pure Sans-I/O state machine & 7 reliability breakers (zero `node:*`/DB/NATS/clock imports), NATS JetStream subject & NKey principal contract, 58-action `core/api` registry, browser-safe `ThermiteClient`, `PolicyGrant` evaluator, pure campaign YAML/diff/patch primitives (`@thermite/core/campaign`), pure KB query/chunker/RRF, Git remote parser, and `PluginHost`. |
 | [`packages/control`](packages/control) | Production `thermite-control` daemon: single-writer `EVENTS` -> PostgreSQL 18 (`postgres.js` + `plugin_<name>` schemas), NATS provisioning & WSS `/nats` proxy, read-only Git Smart HTTP mirror, AES-256-GCM sealed secrets, 3-tier control walls (`wall-tools` with virtual bash, `wall-os`, `wall-microsandbox`), campaign modes + statistical judge, PG 18 FTS KB, and bundled `git-sync`. |
 | [`packages/runner`](packages/runner) | Hardware-only `thermite-runner` daemon (zero Postgres, zero UI, zero model keys): `thermite join`, Ed25519 NKey auth, `device-cpu` / `device-cuda` / `device-metal`, hardened `wall-container` + fail-closed `selfTest()`, `-pgid` process-group timeout kills, and `systemd` / `launchd` units. |
 | [`packages/harness-libfx`](packages/harness-libfx) | Built-in agent execution loop on `libfx` (`createFxEngine`) behind `HarnessPlugin`: fenced PostgreSQL checkpoints, LAN HTTP loopback routing, Anthropic Messages caching translator, SSE usage telemetry, stall/retry guards, and 60 KiB UTF-8 tool caps. |

@@ -19,19 +19,64 @@ type Limits = R<{
 export type RunnerTransport = "tls" | "wss" | "memory";
 type Unsub = (() => void | Promise<void>) | { unsubscribe(): void | Promise<void> };
 export type RunnerUnsubscribe = Unsub;
+export type RunnerJobRuntimeMount = R<{
+  artifact: string;
+  target: string;
+  env?: string;
+  optional?: boolean;
+}>;
+export type RunnerJobRuntimeSpec = R<{
+  image?: string;
+  dockerfile?: string;
+  dockerfileBytes?: string;
+  context?: string;
+  buildArgs?: R<Record<string, string>>;
+  tmpfsMb?: number;
+  tmpfsExec?: boolean;
+  maxProcs?: number;
+  prepareTimeoutMs?: number;
+  mounts?: readonly RunnerJobRuntimeMount[];
+  env?: R<Record<string, string>>;
+  hostEnvAllowlist?: readonly string[];
+}>;
 type J1 = { machineId?: string; repoUrl?: string; jobToken?: string; limits?: Limits };
-type J2 = { command?: readonly string[]; env?: R<Record<string, string>> };
+type J2 = {
+  command?: readonly string[];
+  env?: R<Record<string, string>>;
+  runtime?: RunnerJobRuntimeSpec;
+  steps?: readonly M.JobStepSpec[];
+  maxCacheGb?: number;
+  pruneAll?: boolean;
+};
 export type RunnerJobDispatch = M.JobSpec & R<J1 & J2>;
 type PJ = { readonly job: RunnerJobDispatch; readonly msgId?: string };
 export type PulledJob = PJ & { ack(): Promise<void>; nak?(delayMs?: number): Promise<void> };
 type R1 = { jobId: string; runId?: string; machineId: string; outcome: M.JobOutcome };
 type R2 = { exitCode?: number | null; signal?: string | null; errorHash?: string; error?: string };
-type R3 = { metrics?: M.MetricSamples; artifactsDigest?: string; finishedAt?: number };
+type R3 = {
+  metrics?: M.MetricSamples;
+  artifactsDigest?: string;
+  finishedAt?: number;
+  runtimeImageDigest?: string;
+  runtimeCacheHit?: boolean;
+  stepResults?: readonly M.JobStepResult[];
+  cacheReclaimedBytes?: number;
+  deviceProbes?: readonly M.MachineDeviceProbe[];
+  runtimeCapabilities?: M.MachineRuntimeCapabilities;
+  artifacts?: readonly M.MachineArtifactInfo[];
+};
 export type RunnerJobResult = R<R1 & R2 & R3>;
 type C1 = { jobId: string; machineId: string; stream: "stdout" | "stderr"; data: string };
 export type RunnerLiveChunk = R<C1 & { atMs: number; seq: number }>;
 type H1 = { machineId: string; devices: readonly M.DeviceTelemetry[]; at: number };
-export type RunnerHeartbeat = R<H1 & { activeJobs: readonly string[]; transport?: string }>;
+type H2 = {
+  activeJobs: readonly string[];
+  transport?: string;
+  deviceProbes?: readonly M.MachineDeviceProbe[];
+  runtimeCapabilities?: M.MachineRuntimeCapabilities;
+  artifacts?: readonly M.MachineArtifactInfo[];
+};
+export type RunnerHeartbeat = R<H1 & H2>;
 export type RunnerCancelMessage = R<{ jobId: string; reason?: string }>;
 type CancelFn = (msg: RunnerCancelMessage) => void | Promise<void>;
 type T1 = { transportLabel: string; wsFactory?: NC.WsSocketFactory; natsUrlOverride?: string };

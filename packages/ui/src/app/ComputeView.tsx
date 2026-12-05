@@ -284,6 +284,78 @@ function formatDeviceCapabilities(device: Api.DeviceInfo): string {
   return filtered.join(" · ");
 }
 
+function matchDeviceProbe(
+  device: Api.DeviceInfo,
+  probes?: readonly Api.MachineDeviceProbe[],
+): Api.MachineDeviceProbe | undefined {
+  if (!probes?.length) return undefined;
+  const kind = device.kind.toLowerCase();
+  const normalized = kind === "mps" || kind === "mlx" ? "metal" : kind;
+  return probes.find((p) => {
+    const pid = p.devicePluginId.toLowerCase();
+    return pid === normalized || pid === `device-${normalized}` || pid.endsWith(`-${normalized}`);
+  });
+}
+
+function formatDeviceProbeSummary(probe: Api.MachineDeviceProbe): string {
+  const entries = Object.entries(probe.probes ?? {});
+  if (probe.ok) {
+    if (entries.length > 0) {
+      return entries
+        .slice(0, 3)
+        .map(([k, v]) => (v === "ok" || v === "ready" ? `${k} ready` : `${k}: ${v}`))
+        .join(" · ");
+    }
+    return probe.detail?.trim() || "Ready";
+  }
+  return (
+    probe.detail?.trim() ||
+    entries
+      .filter(([, v]) => v !== "ok" && v !== "ready")
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(" · ") ||
+    "Probe failed"
+  );
+}
+
+const FIX_CMD_RE =
+  /['`]((?:sudo\s+)?(?:nvidia-ctk|apt-get|dnf|pacman|usermod|systemctl|podman|thermite)\s+[^'`\n]+)['`]/;
+
+function extractRemediationCommand(
+  machine: Api.MachineSummary,
+  failingProbes: readonly Api.MachineDeviceProbe[],
+): string | null {
+  const candidates = [
+    machine.wallDetail,
+    ...failingProbes.map((p) => p.detail),
+    ...failingProbes.flatMap((p) => Object.values(p.probes ?? {})),
+  ];
+  for (const text of candidates) {
+    if (!text) continue;
+    const m = FIX_CMD_RE.exec(text);
+    if (m?.[1]) return m[1].trim();
+  }
+  return null;
+}
+
+function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): string {
+  if (!caps) return "";
+  const used =
+    typeof caps.cacheUsedBytes === "number" && Number.isFinite(caps.cacheUsedBytes)
+      ? formatBytesOrZero(caps.cacheUsedBytes)
+      : "";
+  const limit =
+    typeof caps.cacheLimitBytes === "number" &&
+    Number.isFinite(caps.cacheLimitBytes) &&
+    caps.cacheLimitBytes > 0
+      ? Api.formatBytes(caps.cacheLimitBytes)
+      : "";
+  if (used && limit) return `${used} / ${limit}`;
+  if (used) return used;
+  if (limit) return `0 MiB / ${limit}`;
+  return "";
+}
+
 function MachineIdCopy({ id }: { id: string }) {
   const [copied, setCopied] = useState(false);
   const textRef = useRef<HTMLSpanElement>(null);
@@ -441,34 +513,34 @@ function WallStatusPopover({
         </P.PopoverHeader>
 
         {machine.wallPassed ? (
-          <div className="flex flex-col gap-1 rounded-md border border-border bg-good-tint px-2.5 py-2">
-            <div className="flex items-center gap-1.5 font-medium text-good">
-              <M.Dot tone="good" className="size-1.5 shrink-0" />
-              <span>Wall self-test passed</span>
+          <M.Callout tone="good" eyebrow="Wall self-test passed" className="px-2.5 py-2">
+            <div className="flex flex-col gap-1 text-xs">
+              {machine.wallProofDigest && (
+                <p className="text-soft">
+                  Proof:{" "}
+                  <span className="font-mono" title={machine.wallProofDigest}>
+                    {proofDigestPrefix(machine.wallProofDigest)}
+                  </span>
+                </p>
+              )}
+              {heartbeatAge && <p className="text-quiet">Last heartbeat: {heartbeatAge}</p>}
             </div>
-            {machine.wallProofDigest && (
-              <p className="text-soft">
-                Proof:{" "}
-                <span className="font-mono" title={machine.wallProofDigest}>
-                  {proofDigestPrefix(machine.wallProofDigest)}
-                </span>
-              </p>
-            )}
-            {heartbeatAge && <p className="text-quiet">Last heartbeat: {heartbeatAge}</p>}
-          </div>
+          </M.Callout>
         ) : (
-          <div className="flex flex-col gap-1 rounded-md border border-needs-edge bg-needs-card px-2.5 py-2 text-needs">
-            <p className="leading-relaxed">
-              {machine.wallDetail
-                ? machine.wallDetail
-                : heartbeatAge
-                  ? `Runner connected (last heartbeat ${heartbeatAge}), waiting for wall self-test result.`
-                  : "Waiting for the runner service to connect and send its first heartbeat."}
-            </p>
-            {machine.wallDetail && heartbeatAge && (
-              <p className="text-quiet">Last heartbeat: {heartbeatAge}</p>
-            )}
-          </div>
+          <M.Callout tone="needs" eyebrow="Wall unverified" className="px-2.5 py-2">
+            <div className="flex flex-col gap-1 text-xs">
+              <p className="leading-relaxed text-needs">
+                {machine.wallDetail
+                  ? machine.wallDetail
+                  : heartbeatAge
+                    ? `Runner connected (last heartbeat ${heartbeatAge}), waiting for wall self-test result.`
+                    : "Waiting for the runner service to connect and send its first heartbeat."}
+              </p>
+              {machine.wallDetail && heartbeatAge && (
+                <p className="text-quiet">Last heartbeat: {heartbeatAge}</p>
+              )}
+            </div>
+          </M.Callout>
         )}
 
         <div className="flex flex-wrap items-center gap-2">
@@ -533,6 +605,10 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
   const id = useId();
   const [actErr, setActErr] = useState("");
   const [busyId, setBusyId] = useState("");
+  const [reverifyBusyId, setReverifyBusyId] = useState("");
+  const [pruneBusyId, setPruneBusyId] = useState("");
+  const [machineNotice, setMachineNotice] = useState<Record<string, string>>({});
+  const [copiedFixId, setCopiedFixId] = useState("");
   const [pendingAction, setPendingAction] = useState<{
     machine: Api.MachineSummary;
     action: "machines.drain" | "machines.retire";
@@ -635,6 +711,51 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
         (e) => setActErr(Api.errMsg(e)),
       )
       .finally(() => setBusyId(""));
+  };
+
+  const handleReverifyRecover = (machineId: string) => {
+    if (reverifyBusyId === machineId) return;
+    setReverifyBusyId(machineId);
+    setActErr("");
+    void Api.reverifyMachine(machineId)
+      .then(
+        () => {
+          setMachineNotice((prev) => ({
+            ...prev,
+            [machineId]: "Reverification queued — refreshing machine probes…",
+          }));
+          return view.reload();
+        },
+        (e) => setActErr(Api.errMsg(e)),
+      )
+      .finally(() => setReverifyBusyId(""));
+  };
+
+  const handlePruneCache = (machineId: string) => {
+    if (pruneBusyId === machineId) return;
+    setPruneBusyId(machineId);
+    setActErr("");
+    void Api.pruneMachineRuntimeCache(machineId)
+      .then(
+        () => {
+          setMachineNotice((prev) => ({
+            ...prev,
+            [machineId]: "Runtime cache prune queued — active images are preserved.",
+          }));
+          return view.reload();
+        },
+        (e) => setActErr(Api.errMsg(e)),
+      )
+      .finally(() => setPruneBusyId(""));
+  };
+
+  const handleCopyFixCmd = (machineId: string, cmd: string) => {
+    void M.copyText(cmd).then((ok) => {
+      if (!ok) return;
+      setCopiedFixId(machineId);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedFixId(""), 2000);
+    });
   };
 
   const installOpts = {
@@ -884,12 +1005,30 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                     const cpuDeviceCount = m.devices.filter(
                       (d) => d.kind.toLowerCase() === "cpu",
                     ).length;
+                    const deviceProbes = m.deviceProbes ?? [];
+                    const failingProbes = deviceProbes.filter((p) => !p.ok);
+                    const hasDegradedIssue =
+                      m.status !== "retired" &&
+                      (failingProbes.length > 0 ||
+                        (!m.wallPassed && Boolean(m.wallDetail || m.lastHeartbeatAt)));
+                    const fixCmd = hasDegradedIssue
+                      ? extractRemediationCommand(m, failingProbes)
+                      : null;
+                    const artifacts = m.artifacts ?? [];
+                    const availableArtifacts = artifacts.filter((a) => a.available);
+                    const cacheSummary = formatCacheSummary(m.runtimeCapabilities);
+                    const showRuntimeFoot = Boolean(
+                      m.runtimeCapabilities || artifacts.length > 0 || machineNotice[m.machineId],
+                    );
 
                     return (
                       <section
                         key={m.machineId}
                         aria-label={m.name}
-                        className="overflow-hidden rounded-md border bg-card"
+                        data-testid={`machine-card-${m.machineId}`}
+                        className={`overflow-hidden rounded-md border bg-card ${
+                          hasDegradedIssue ? "border-wrong-edge" : "border-border"
+                        }`}
                       >
                         <div className="flex flex-col gap-2 border-b bg-surface-header px-4 py-3">
                           {/* Tier 1: Primary header row */}
@@ -907,7 +1046,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                               <span
                                 className={`inline-flex h-6 flex-none items-center gap-0.5 rounded-sm border pr-0.5 pl-2 text-xs font-medium whitespace-nowrap ${
                                   m.wallPassed
-                                    ? "border-border bg-good-tint/50 text-good"
+                                    ? "border-good-edge bg-good-tint/50 text-good"
                                     : "border-needs-edge bg-needs-tint/60 text-needs"
                                 }`}
                               >
@@ -983,6 +1122,105 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                           </div>
                         </div>
 
+                        {/* Inline per-device-plugin readiness strip */}
+                        {deviceProbes.length > 0 && (
+                          <div
+                            data-testid={`machine-probes-${m.machineId}`}
+                            className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b bg-sidebar/40 px-4 py-2 text-[11.5px]"
+                          >
+                            <span className="font-semibold text-quiet">Device probes:</span>
+                            {deviceProbes.map((probe) => (
+                              <span
+                                key={probe.devicePluginId}
+                                className={`inline-flex items-center gap-1.5 font-mono ${
+                                  probe.ok ? "text-good" : "text-wrong"
+                                }`}
+                                title={probe.detail || formatDeviceProbeSummary(probe)}
+                              >
+                                <M.Dot tone={probe.ok ? "good" : "wrong"} className="size-1.5" />
+                                <span className="font-semibold">{probe.devicePluginId}</span>
+                                <span className="text-soft">{formatDeviceProbeSummary(probe)}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Single inline Callout inside degraded card (zero redundant top-level banner) */}
+                        {hasDegradedIssue && (
+                          <div className="border-b px-4 py-3">
+                            <M.Callout
+                              tone="wrong"
+                              data-testid={`machine-degraded-alert-${m.machineId}`}
+                              eyebrow={
+                                failingProbes.length > 0
+                                  ? `${failingProbes.length} device ${failingProbes.length === 1 ? "probe" : "probes"} failed`
+                                  : "Wall verification failed"
+                              }
+                              action={
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {fixCmd && (
+                                    <P.Button
+                                      type="button"
+                                      size="xs"
+                                      variant="ghost"
+                                      onClick={() => handleCopyFixCmd(m.machineId, fixCmd)}
+                                      className="h-7 gap-1 px-2 text-xs"
+                                    >
+                                      {copiedFixId === m.machineId ? (
+                                        <>
+                                          <CheckIcon
+                                            className="size-3 text-good"
+                                            aria-hidden="true"
+                                          />
+                                          Copied
+                                        </>
+                                      ) : (
+                                        <>
+                                          <CopyIcon className="size-3" aria-hidden="true" />
+                                          Copy fix cmd
+                                        </>
+                                      )}
+                                    </P.Button>
+                                  )}
+                                  <P.Button
+                                    type="button"
+                                    size="xs"
+                                    variant="outline"
+                                    data-testid={`reverify-recover-${m.machineId}`}
+                                    disabled={reverifyBusyId === m.machineId}
+                                    onClick={() => handleReverifyRecover(m.machineId)}
+                                    className="h-7 gap-1 px-2.5 text-xs"
+                                  >
+                                    <RefreshCwIcon
+                                      className={
+                                        reverifyBusyId === m.machineId
+                                          ? "size-3 animate-spin"
+                                          : "size-3"
+                                      }
+                                      aria-hidden="true"
+                                    />
+                                    {reverifyBusyId === m.machineId
+                                      ? "Reverifying…"
+                                      : "Reverify & recover"}
+                                  </P.Button>
+                                </div>
+                              }
+                            >
+                              <div className="flex flex-col gap-1 text-xs text-wrong">
+                                {!m.wallPassed && m.wallDetail && <div>{m.wallDetail}</div>}
+                                {failingProbes.map((p) => (
+                                  <div key={p.devicePluginId}>
+                                    <strong className="font-mono font-semibold">
+                                      {p.devicePluginId}:
+                                    </strong>{" "}
+                                    {formatDeviceProbeSummary(p)}
+                                  </div>
+                                ))}
+                              </div>
+                            </M.Callout>
+                          </div>
+                        )}
+
                         {/* Tier 3: Clean device rows */}
                         {m.devices.length > 0 ? (
                           <div className="divide-y">
@@ -1008,6 +1246,8 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                                   ? `${d.cpuCores} ${d.cpuCores === 1 ? "core" : "cores"}`
                                   : "";
                               const capsSpec = formatDeviceCapabilities(d);
+                              const probe = matchDeviceProbe(d, deviceProbes);
+                              const probeSummary = probe ? formatDeviceProbeSummary(probe) : "";
                               const specParts = [memSpec, extraCoresSpec, capsSpec].filter(Boolean);
                               const deviceBusy = tel?.drained === false || activeCount > 0;
 
@@ -1028,6 +1268,19 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                                     {specParts.length > 0 && (
                                       <div className="truncate font-mono text-xs text-quiet tabular-nums">
                                         {specParts.join(" · ")}
+                                      </div>
+                                    )}
+                                    {probe && probeSummary && (
+                                      <div
+                                        className={`inline-flex items-center gap-1.5 truncate font-mono text-[11px] ${
+                                          probe.ok ? "text-good" : "text-wrong"
+                                        }`}
+                                      >
+                                        <M.Dot
+                                          tone={probe.ok ? "good" : "wrong"}
+                                          className="size-1.5"
+                                        />
+                                        <span className="truncate">{probeSummary}</span>
                                       </div>
                                     )}
                                   </div>
@@ -1071,6 +1324,85 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                         ) : (
                           <div className="px-4 py-3 text-xs text-quiet">
                             No hardware devices reported yet.
+                          </div>
+                        )}
+
+                        {/* Compact Artifacts & Runtime Cache footer line */}
+                        {showRuntimeFoot && (
+                          <div
+                            data-testid={`machine-runtime-foot-${m.machineId}`}
+                            className="flex flex-wrap items-center justify-between gap-2 border-t bg-sidebar/50 px-4 py-2 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11.5px] text-soft tabular-nums">
+                              <span
+                                title={
+                                  availableArtifacts.length > 0
+                                    ? availableArtifacts.map((a) => a.name).join(", ")
+                                    : "No logical artifacts registered in runner.json"
+                                }
+                              >
+                                Artifacts ({availableArtifacts.length})
+                                {availableArtifacts.length > 0 && (
+                                  <span className="ml-1.5 text-quiet">
+                                    {availableArtifacts
+                                      .slice(0, 2)
+                                      .map((a) => a.name)
+                                      .join(", ")}
+                                    {availableArtifacts.length > 2
+                                      ? ` +${availableArtifacts.length - 2}`
+                                      : ""}
+                                  </span>
+                                )}
+                              </span>
+                              {cacheSummary && (
+                                <>
+                                  <span aria-hidden="true" className="text-quiet">
+                                    ·
+                                  </span>
+                                  <span>Cache ({cacheSummary})</span>
+                                </>
+                              )}
+                              {m.runtimeCapabilities?.containerEngine &&
+                                m.runtimeCapabilities.containerEngine !== "none" && (
+                                  <>
+                                    <span aria-hidden="true" className="text-quiet">
+                                      ·
+                                    </span>
+                                    <span className="text-quiet">
+                                      {m.runtimeCapabilities.containerEngine}
+                                    </span>
+                                  </>
+                                )}
+                              {machineNotice[m.machineId] && (
+                                <>
+                                  <span aria-hidden="true" className="text-quiet">
+                                    ·
+                                  </span>
+                                  <span className="font-sans text-good">
+                                    {machineNotice[m.machineId]}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            {m.runtimeCapabilities?.containerEngine &&
+                              m.runtimeCapabilities.containerEngine !== "none" && (
+                                <P.Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  data-testid={`prune-cache-${m.machineId}`}
+                                  disabled={
+                                    pruneBusyId === m.machineId ||
+                                    m.status === "offline" ||
+                                    m.status === "retired"
+                                  }
+                                  onClick={() => handlePruneCache(m.machineId)}
+                                  className="h-6.5 px-2 text-[11.5px]"
+                                >
+                                  {pruneBusyId === m.machineId ? "Pruning…" : "Prune cache"}
+                                </P.Button>
+                              )}
                           </div>
                         )}
                       </section>

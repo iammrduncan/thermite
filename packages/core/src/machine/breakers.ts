@@ -74,7 +74,13 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
         putL({ ...S.ensureLane(run, lid), status: "paused", pauseReason: "infra_crash_loop" });
       run = { ...run, status: "paused", advisorsPaused: true };
       const host = deg ? ` (machine ${m.machineId} degraded)` : "";
-      const summary = `Paused after ${rs} infra crashes${host}`;
+      const errDetail = S.sanitizeJobError(ev.error, 160);
+      const errSuffix = errDetail
+        ? `: ${errDetail}`
+        : ev.errorHash
+          ? ` (${ev.errorHash.slice(0, 12)})`
+          : "";
+      const summary = `Paused after ${rs} infra crashes${host}${errSuffix}`;
       const scope = lid ? { laneId: lid } : {};
       addNeed(ctx, needs, { runId, kind: "infra_paused", scope, summary });
     }

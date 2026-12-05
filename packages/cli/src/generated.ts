@@ -8,7 +8,14 @@ import { type CliContext, isObj, toKebab, toSnake, usageErr } from "./format.ts"
 
 type S = string;
 type R<T> = Readonly<T>;
-type SP1 = { type?: S; enum?: readonly unknown[]; default?: unknown; items?: SchemaProp };
+type SP1 = {
+  type?: S;
+  enum?: readonly unknown[];
+  default?: unknown;
+  items?: SchemaProp;
+  anyOf?: readonly SchemaProp[];
+  oneOf?: readonly SchemaProp[];
+};
 export type SchemaProp = R<SP1>;
 type Props = R<Record<S, SchemaProp>>;
 type ParseOut = Promise<R<{ values: Record<S, unknown>; positionals: readonly S[] }>>;
@@ -74,7 +81,17 @@ export function buildGeneratedCommands(): readonly GeneratedCommand[] {
     return { ...base, schema: Api.actionToJsonSchema(def), pathParams };
   });
 }
-async function coerce(raw: S, flag: S, key: S, p: SchemaProp, cwd: S, allow: boolean) {
+function resolveProp(p: SchemaProp): R<{ prop: SchemaProp; nullable: boolean }> {
+  if (p.type) return { prop: p, nullable: false };
+  const branches = p.anyOf ?? p.oneOf;
+  if (!Array.isArray(branches) || !branches.length) return { prop: p, nullable: false };
+  const nullable = branches.some((b) => b?.type === "null");
+  const primary = branches.find((b) => b?.type && b.type !== "null") ?? p;
+  return { prop: primary, nullable };
+}
+async function coerce(raw: S, flag: S, key: S, rawProp: SchemaProp, cwd: S, allow: boolean) {
+  const { prop: p, nullable } = resolveProp(rawProp);
+  if (nullable && raw.trim() === "null") return null;
   const t = p.type;
   if (t === "integer" || t === "number") return parseNum(raw, flag, t === "integer");
   if (t === "boolean") return parseBool(raw, flag);
@@ -193,7 +210,8 @@ export function renderFlagsHelp(props: Props, req = new Set<S>(), pos: readonly 
     const b = p.default !== undefined ? [`default: ${p.default}`] : [];
     const c = Array.isArray(p.enum) ? [`values: ${p.enum.join("|")}`] : [];
     const m = [...a, ...b, ...c].join(", ");
-    return `  ${`--${toKebab(k)}`.padEnd(22)} <${p.type === "object" ? "json" : (p.type ?? "string")}>${m ? ` (${m})` : ""}`;
+    const { prop } = resolveProp(p);
+    return `  ${`--${toKebab(k)}`.padEnd(22)} <${prop.type === "object" ? "json" : (prop.type ?? "string")}>${m ? ` (${m})` : ""}`;
   });
 }
 export function renderGeneratedHelp(cmd: GeneratedCommand): S {

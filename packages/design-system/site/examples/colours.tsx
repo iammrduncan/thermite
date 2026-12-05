@@ -32,10 +32,26 @@ const USES: { name: string; use: string; swatch: string }[] = [
     use: "Folder and emblem accent (never text)",
     swatch: "bg-brand-mark",
   },
-  { name: "text-good on bg-good-tint", use: "Kept, complete, improvement", swatch: "bg-good" },
-  { name: "text-working on bg-working-tint", use: "In progress, judging", swatch: "bg-working" },
-  { name: "text-needs on bg-needs-tint", use: "Waiting for owner decision", swatch: "bg-needs" },
-  { name: "text-wrong on bg-wrong-tint", use: "Failed, invalid, regression", swatch: "bg-wrong" },
+  {
+    name: "text-good / bg-good-tint / border-good-edge",
+    use: "Kept, complete, improvement, verified callout",
+    swatch: "bg-good",
+  },
+  {
+    name: "text-working / bg-working-tint / border-working-edge",
+    use: "In progress, judging, calm info callout",
+    swatch: "bg-working",
+  },
+  {
+    name: "text-needs / bg-needs-card / border-needs-edge",
+    use: "Caution, waiting for owner decision",
+    swatch: "bg-needs",
+  },
+  {
+    name: "text-wrong / bg-wrong-tint / border-wrong-edge",
+    use: "Failed, invalid, regression, error callout",
+    swatch: "bg-wrong",
+  },
   { name: "text-idle on bg-idle-tint", use: "Paused, stopped, neutral", swatch: "bg-idle" },
   {
     name: "text-diff-add-ink on bg-diff-add-bg",

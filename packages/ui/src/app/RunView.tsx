@@ -12,6 +12,7 @@ import {
   GitBranchIcon,
   GitForkIcon,
   HistoryIcon,
+  LoaderCircleIcon,
   MoreHorizontalIcon,
   PanelRightIcon,
   PauseIcon,
@@ -35,6 +36,7 @@ import {
 } from "react";
 import * as Api from "./api.ts";
 import { BootstrapView } from "./BootstrapView.tsx";
+import { extractAttemptStepResults, shouldShowRuntimePrepareScreen } from "./bootstrap-helpers.ts";
 import { LiveTracePanel, type SteeringDraftProps } from "./LiveTracePanel.tsx";
 import * as MP from "./ModelPicker.tsx";
 import {
@@ -520,7 +522,7 @@ function AttemptsGridCard({
                   {showEpochDivider && (
                     <div
                       data-testid={`epoch-divider-${curEpoch}`}
-                      className="flex h-6 items-center justify-center bg-needs-card px-3 font-mono text-[11px] font-medium text-needs"
+                      className="flex h-6 items-center justify-center border-y border-working-edge bg-working-tint px-3 font-mono text-[11px] font-medium text-working"
                     >
                       — Config rev {a.campaignRevision ?? "?"} · Judge Epoch {curEpoch}{" "}
                       (re-baselined) —
@@ -541,9 +543,242 @@ function AttemptsGridCard({
   );
 }
 
+function shortDigest(digest?: string): string {
+  if (!digest) return "";
+  if (digest.length <= 18) return digest;
+  return `${digest.slice(0, 12)}…${digest.slice(-4)}`;
+}
+
+const RUNTIME_PREPARE_STAGES = [
+  { id: "prepare_image", label: "1. Prepare image online (zero secrets)" },
+  { id: "allocate_device", label: "2. Allocate device" },
+  { id: "verify_wall", label: "3. Offline wall ready" },
+] as const;
+
+function formatElapsedMmSs(startedAtMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefresh: () => void }) {
+  const prep = run.runtimePrepare;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
+  const [logLines, setLogLines] = useState<string[]>([]);
+  const logRef = useRef<HTMLPreElement>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const appendChunk = (data: unknown) => {
+      if (!data || typeof data !== "object") return;
+      const rec = data as Record<string, unknown>;
+      const rawText =
+        typeof rec.data === "string"
+          ? rec.data
+          : typeof rec.detail === "string"
+            ? rec.detail
+            : typeof rec.message === "string"
+              ? rec.message
+              : "";
+      if (!rawText) return;
+      const parts = rawText
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter(Boolean);
+      if (!parts.length) return;
+      setLogLines((prev) => [...prev, ...parts].slice(-200));
+    };
+
+    const unsub = Api.subscribeRunLive(
+      run.runId,
+      (m) => {
+        if (!active) return;
+        const obj =
+          m.data && typeof m.data === "object" ? (m.data as Record<string, unknown>) : null;
+        const t = typeof obj?.type === "string" ? obj.type : "";
+        if (m.subject.includes(".job") || t.includes("prepare_runtime")) {
+          appendChunk(m.data);
+        }
+        if (
+          t === "run.runtime_prepare_updated" ||
+          (typeof obj?.data === "string" && obj.data.includes("[prepare_runtime]"))
+        ) {
+          onRefresh();
+        }
+      },
+      setLiveStatus,
+      (snap) => {
+        if (!active) return;
+        for (const entry of snap.entries) {
+          if (entry.subject.includes(".job")) appendChunk(entry.data);
+        }
+      },
+    );
+
+    const poll = window.setInterval(() => onRefresh(), 4000);
+    return () => {
+      active = false;
+      unsub();
+      window.clearInterval(poll);
+    };
+  }, [run.runId, onRefresh]);
+
+  const logCount = logLines.length;
+  useEffect(() => {
+    if (logCount > 0 && logRef.current) {
+      logRef.current.scrollTop = logRef.current.scrollHeight;
+    }
+  }, [logCount]);
+
+  const startedAtMs = prep?.startedAt ?? (Date.parse(run.createdAt) || nowMs);
+  const stage = prep?.stage ?? "prepare_image";
+  const stageIdx =
+    stage === "ready" || stage === "verify_wall" ? 2 : stage === "allocate_device" ? 1 : 0;
+  const rt = run.runtime;
+  const runtimeSource = rt?.image
+    ? rt.image
+    : rt?.dockerfile
+      ? `Dockerfile (${rt.dockerfile})`
+      : rt?.dockerfileInline
+        ? "runtime.dockerfile_inline (Judge Snapshot)"
+        : prep?.image || "Runner default container";
+  const mounts = rt?.mounts ?? [];
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        data-testid="runtime-preparing-screen"
+        className="mx-auto flex max-w-[960px] flex-col gap-5 px-5 py-6"
+      >
+        <section className="flex flex-col gap-4 rounded-md border bg-card p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 flex-col gap-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <LoaderCircleIcon className="size-4 animate-spin text-brand-accent" />
+                <h2 className="text-base font-semibold text-foreground">
+                  Preparing runtime image
+                  {prep?.machineId ? (
+                    <>
+                      {" "}
+                      on <span className="font-mono">{prep.machineId}</span>
+                    </>
+                  ) : null}
+                </h2>
+                <P.Badge variant="outline" className="font-mono text-xs tabular-nums">
+                  {formatElapsedMmSs(startedAtMs, nowMs)}
+                </P.Badge>
+              </div>
+              <p className="text-xs text-quiet">
+                Runs once per OCI digest before Attempt 1 (or after a Tier 3 runtime edit), then
+                caches locally on the runner. Attempts stay blocked until the digest is pinned and
+                the offline wall is verified.
+              </p>
+            </div>
+          </div>
+
+          {/* 3-step stage progress strip */}
+          <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+            {RUNTIME_PREPARE_STAGES.map((st, idx) => {
+              const isCurrent = idx === stageIdx;
+              const isDone = idx < stageIdx;
+              const tone: M.Tone = isCurrent ? "working" : isDone ? "good" : "none";
+              return (
+                <span
+                  key={st.id}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs ${
+                    isCurrent
+                      ? "border-brand-accent bg-brand-accent-tint font-semibold text-foreground"
+                      : isDone
+                        ? "border-border bg-sidebar text-foreground"
+                        : "border-border bg-background text-quiet"
+                  }`}
+                >
+                  <M.Dot tone={tone} className="size-1.5" />
+                  {st.label}
+                </span>
+              );
+            })}
+            <span className="ml-auto inline-flex items-center gap-1.5 font-mono text-[11px] text-quiet">
+              <M.Dot
+                tone={liveStatus === "open" ? "good" : liveStatus === "error" ? "wrong" : "needs"}
+                className="size-1.5"
+              />
+              {liveStatus === "open"
+                ? "LIVE"
+                : liveStatus === "error"
+                  ? "RECONNECTING"
+                  : "CONNECTING"}
+            </span>
+          </div>
+
+          {/* Compact runtime summary */}
+          <div className="flex flex-col gap-1 rounded-md border bg-sidebar px-3.5 py-2.5 text-xs text-soft">
+            <div>
+              <strong className="font-semibold text-foreground">Runtime:</strong>{" "}
+              <span className="font-mono text-foreground">{runtimeSource}</span>
+              {prep?.imageDigest && (
+                <span className="ml-1.5 font-mono text-quiet" title={prep.imageDigest}>
+                  ({shortDigest(prep.imageDigest)})
+                </span>
+              )}
+            </div>
+            {mounts.length > 0 && (
+              <div>
+                <strong className="font-semibold text-foreground">Read-only mounts:</strong>{" "}
+                <span className="font-mono">
+                  {mounts
+                    .map((m) => `${m.artifact} → ${m.target}:ro${m.env ? ` (${m.env})` : ""}`)
+                    .join(" · ")}
+                </span>
+              </div>
+            )}
+            <div>
+              <strong className="font-semibold text-foreground">Wall limits:</strong>{" "}
+              <span className="font-mono">
+                tmpfs {rt?.tmpfsMb ?? Api.DEFAULT_RUNTIME_TMPFS_MB} MiB (
+                {rt?.tmpfsExec ? "exec" : "noexec"}) ·{" "}
+                {rt?.maxProcs ?? Api.DEFAULT_RUNTIME_MAX_PROCS} pids · --network=none
+              </span>
+            </div>
+            {prep?.detail && <div className="text-quiet">{prep.detail}</div>}
+          </div>
+        </section>
+
+        {/* Live prepare_runtime log tail */}
+        <section className="overflow-hidden rounded-md border bg-card">
+          <div className="flex items-center justify-between gap-2 border-b bg-surface-header px-3.5 py-2">
+            <span className="text-xs font-semibold text-foreground">
+              Runner <span className="font-mono">prepare_runtime</span> log
+            </span>
+            <span className="font-mono text-[11px] text-quiet">online · zero secrets</span>
+          </div>
+          <pre
+            ref={logRef}
+            data-testid="runtime-prepare-log"
+            className="m-0 max-h-[300px] overflow-auto bg-background px-3.5 py-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-soft"
+          >
+            {logLines.length > 0
+              ? logLines.join("\n")
+              : prep?.detail ||
+                "Waiting for runner prepare_runtime output (pulling or building image digest)…"}
+          </pre>
+        </section>
+      </div>
+    </div>
+  );
+}
+
 function AttemptDiffPanel({
   attempt,
   run,
+  events,
   diffEntry,
   busy,
   onRejudge,
@@ -553,6 +788,7 @@ function AttemptDiffPanel({
 }: {
   attempt: IndexedAttempt | undefined;
   run: Api.RunDetail;
+  events?: readonly Api.EventListItem[];
   diffEntry: DiffCacheEntry | undefined;
   busy: boolean;
   onRejudge: (a: IndexedAttempt) => void;
@@ -576,6 +812,7 @@ function AttemptDiffPanel({
     !["held", "invalidated", "declined"].includes(attempt.status);
   const diff = diffEntry?.data;
   const usageCompact = formatUsageCompact(attempt.usage);
+  const stepResults = events ? extractAttemptStepResults(events, attempt.attemptId) : [];
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -630,16 +867,80 @@ function AttemptDiffPanel({
               </span>
             </>
           )}
+          {attempt.runtimeImageDigest && (
+            <>
+              <span>·</span>
+              <span className="tabular-nums" title={attempt.runtimeImageDigest}>
+                {shortDigest(attempt.runtimeImageDigest)}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
       {(attempt.verdictSummary || attempt.verdictOutcome || attempt.judgePlugin) && (
-        <div className="rounded-md border bg-sidebar px-3 py-2 text-xs text-soft">
-          <strong className="text-foreground">Judge verdict:</strong>{" "}
-          {attempt.verdictSummary || capitalizeStatus(attempt.verdictOutcome ?? "")}
-          {attempt.judgePlugin ? (
-            <span className="ml-1 font-mono text-[11px] text-quiet">({attempt.judgePlugin})</span>
-          ) : null}
+        <M.Callout tone="neutral" className="px-3 py-2">
+          <span className="text-xs">
+            <strong className="text-foreground">Judge verdict:</strong>{" "}
+            {attempt.verdictSummary || capitalizeStatus(attempt.verdictOutcome ?? "")}
+            {attempt.judgePlugin ? (
+              <span className="ml-1 font-mono text-[11px] text-quiet">({attempt.judgePlugin})</span>
+            ) : null}
+          </span>
+        </M.Callout>
+      )}
+
+      {stepResults.length > 0 && (
+        <div
+          data-testid="attempt-step-results"
+          className="divide-y overflow-hidden rounded-md border bg-card"
+        >
+          <div className="flex items-center justify-between gap-2 bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-quiet">
+            <span>Shared-workspace steps ({stepResults.length})</span>
+            <span className="font-mono font-normal">1× build → check → goals</span>
+          </div>
+          {stepResults.map((step) => {
+            const stepTone: M.Tone =
+              step.outcome === "ok"
+                ? "good"
+                : step.outcome === "skipped"
+                  ? "none"
+                  : step.outcome === "timeout"
+                    ? "needs"
+                    : "wrong";
+            const stepLabel =
+              step.outcome === "ok"
+                ? "Pass"
+                : step.outcome === "skipped"
+                  ? "Skipped"
+                  : step.outcome === "crash_infra"
+                    ? "Infra"
+                    : capitalizeStatus(step.outcome);
+            return (
+              <div
+                key={`${step.kind}:${step.id}`}
+                className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="inline-flex h-4.5 flex-none items-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10px] font-semibold text-soft">
+                    {step.kind}
+                  </span>
+                  <span
+                    className="truncate font-mono text-foreground"
+                    title={step.error || step.id}
+                  >
+                    {step.id}
+                  </span>
+                </span>
+                <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+                  {typeof step.durationMs === "number" && (
+                    <span className="text-quiet">{(step.durationMs / 1000).toFixed(1)}s</span>
+                  )}
+                  <M.Status tone={stepTone}>{stepLabel}</M.Status>
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -765,9 +1066,9 @@ function SteerPanel({
   return (
     <div className="flex flex-col gap-5">
       {isTerminal ? (
-        <div className="rounded-md border bg-sidebar px-3 py-2 text-xs text-quiet">
-          Run is {run.status} — steering is unavailable.
-        </div>
+        <M.Callout tone="neutral" className="px-3 py-2">
+          <span className="text-xs text-quiet">Run is {run.status} — steering is unavailable.</span>
+        </M.Callout>
       ) : (
         <form onSubmit={onSubmit} className="flex flex-col gap-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -840,9 +1141,9 @@ function SteerPanel({
             </M.Act>
           </div>
           {error && (
-            <p role="alert" className="text-xs font-medium text-wrong">
-              {error}
-            </p>
+            <M.Callout tone="wrong" className="px-2.5 py-2">
+              <span className="text-xs font-medium text-wrong">{error}</span>
+            </M.Callout>
           )}
         </form>
       )}
@@ -1811,6 +2112,7 @@ export function RunView({
                 <AttemptDiffPanel
                   attempt={selectedAttempt}
                   run={run}
+                  events={persistedEvents}
                   diffEntry={selectedDiffEntry}
                   busy={Boolean(busy)}
                   onRejudge={(a) =>
@@ -2070,9 +2372,9 @@ export function RunView({
   ) : (
     <div className="flex flex-col gap-3">
       {modelError && (
-        <p className="rounded-md border border-wrong-edge bg-wrong-tint px-2.5 py-2 text-xs text-wrong">
-          {modelError.summary}
-        </p>
+        <M.Callout tone="wrong" className="px-2.5 py-2">
+          <span className="text-xs text-wrong">{modelError.summary}</span>
+        </M.Callout>
       )}
       <MP.ModelPicker
         compact
@@ -2503,6 +2805,19 @@ export function RunView({
     : breakerStatus.deltaTone !== "none"
       ? breakerStatus.deltaTone
       : "good";
+  const latestAttemptEpoch = chronologicalAttempts.reduce(
+    (m, a) => Math.max(m, a.judgeEpoch ?? 1),
+    0,
+  );
+  const isRuntimePreparing =
+    !isBootstrapMode &&
+    shouldShowRuntimePrepareScreen(run, chronologicalAttempts.length, {
+      ...(chronologicalAttempts.length > 0 ? { latestAttemptEpoch } : {}),
+    });
+  const isFocusedSetupScreen = isBootstrapMode || isRuntimePreparing;
+  const activeRuntimeDigest =
+    run?.runtimeImageDigest ?? run?.runtimePrepare?.imageDigest ?? undefined;
+  const activeRuntimeCacheHit = run?.runtimePrepare?.cacheHit;
 
   return (
     <M.Workbench>
@@ -2522,9 +2837,13 @@ export function RunView({
               <span className="hidden font-mono text-xs text-quiet 2xl:inline" title={runId}>
                 {shortId(runId, 14)}
               </span>
-              <M.Status tone={isBlocked ? "needs" : Api.runTone(run.status)}>
-                {isBlocked ? "Blocked" : capitalizeStatus(run.status)}
-              </M.Status>
+              {isRuntimePreparing ? (
+                <M.Status tone="working">Preparing runtime</M.Status>
+              ) : (
+                <M.Status tone={isBlocked ? "needs" : Api.runTone(run.status)}>
+                  {isBlocked ? "Blocked" : capitalizeStatus(run.status)}
+                </M.Status>
+              )}
               <span
                 className="hidden max-w-[210px] truncate font-mono text-xs text-quiet 2xl:inline"
                 title={`${run.assignedMachineName ?? "auto"}${run.assignedDeviceLabel ? ` > ${run.assignedDeviceLabel}` : ""}`}
@@ -2537,7 +2856,30 @@ export function RunView({
         }
         actions={
           run ? (
-            isMobile && tab === "live" ? (
+            isRuntimePreparing ? (
+              <>
+                {run.status === "running" && canWriteRun && (
+                  <M.Act
+                    icon={PauseIcon}
+                    disabled={Boolean(busy)}
+                    onClick={life("runs.pause")}
+                    className="h-7.5 px-2.5 text-xs"
+                  >
+                    Pause
+                  </M.Act>
+                )}
+                {canWriteRun && (
+                  <M.Act
+                    look="red"
+                    disabled={Boolean(busy)}
+                    onClick={() => setConfirmClose(true)}
+                    className="h-7.5 px-2.5 text-xs"
+                  >
+                    Cancel
+                  </M.Act>
+                )}
+              </>
+            ) : isMobile && tab === "live" ? (
               <>
                 {rulesPopover}
                 {mobileLiveOverflowMenu}
@@ -2708,99 +3050,101 @@ export function RunView({
         }
       >
         {pendingConfigRev && (
-          <div
+          <M.Callout
+            tone="neutral"
             data-testid="pending-config-banner"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-1.5 text-xs"
+            className="px-3 py-1.5"
+            action={
+              <M.Act
+                look="text"
+                onClick={() => openConfigSheet("history")}
+                className="h-auto text-xs"
+              >
+                View config
+              </M.Act>
+            }
           >
-            <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-foreground">
-              <M.Dot tone="working" className="size-1.5 shrink-0" />
-              <span>
-                Next attempt →{" "}
-                <strong className="font-mono">
-                  Config rev {pendingConfigRev.revision}
-                  {pendingConfigRev.judgeEpoch > 1 ? ` · Epoch ${pendingConfigRev.judgeEpoch}` : ""}
-                </strong>
-                {pendingConfigRev.changedFields.length > 0 && (
-                  <span className="font-mono text-quiet">
-                    {" "}
-                    ({pendingConfigRev.changedFields.slice(0, 3).join(", ")}
-                    {pendingConfigRev.changedFields.length > 3
-                      ? ` +${pendingConfigRev.changedFields.length - 3}`
-                      : ""}
-                    )
-                  </span>
-                )}{" "}
-                <span className="text-quiet">
-                  · finishing current attempt on rev {pendingConfigRev.activeRevision}
+            <span className="text-xs text-foreground">
+              Next attempt →{" "}
+              <strong className="font-mono">
+                Config rev {pendingConfigRev.revision}
+                {pendingConfigRev.judgeEpoch > 1 ? ` · Epoch ${pendingConfigRev.judgeEpoch}` : ""}
+              </strong>
+              {pendingConfigRev.changedFields.length > 0 && (
+                <span className="font-mono text-quiet">
+                  {" "}
+                  ({pendingConfigRev.changedFields.slice(0, 3).join(", ")}
+                  {pendingConfigRev.changedFields.length > 3
+                    ? ` +${pendingConfigRev.changedFields.length - 3}`
+                    : ""}
+                  )
                 </span>
+              )}{" "}
+              <span className="text-quiet">
+                · finishing current attempt on rev {pendingConfigRev.activeRevision}
               </span>
             </span>
-            <M.Act
-              look="text"
-              onClick={() => openConfigSheet("history")}
-              className="h-auto text-xs"
-            >
-              View config
-            </M.Act>
-          </div>
+          </M.Callout>
         )}
         {pendingSwitch && workerTarget?.modelId && activeMod?.modelId && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-1.5 text-xs">
-            <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-foreground">
-              <M.Dot tone="working" className="size-1.5 shrink-0" />
-              <span>
-                Next attempt →{" "}
-                <strong className="font-mono">
-                  {enabledProviders.find((p) => p.id === workerTarget.providerId)?.name ??
-                    topProv?.name ??
-                    workerTarget.providerKind ??
-                    "Provider"}{" "}
-                  / {MP.formatModelShort(workerTarget.modelId, workerTarget.effort)}
-                </strong>{" "}
-                <span className="text-quiet">
-                  · finishing current attempt on{" "}
-                  <span className="font-mono">{activeMod.modelId}</span>
-                </span>
+          <M.Callout
+            tone="neutral"
+            className="px-3 py-1.5"
+            action={
+              <M.Act
+                look="text"
+                disabled={busy === "model"}
+                onClick={undoPendingSwitch}
+                className="h-auto text-xs"
+              >
+                Undo
+              </M.Act>
+            }
+          >
+            <span className="text-xs text-foreground">
+              Next attempt →{" "}
+              <strong className="font-mono">
+                {enabledProviders.find((p) => p.id === workerTarget.providerId)?.name ??
+                  topProv?.name ??
+                  workerTarget.providerKind ??
+                  "Provider"}{" "}
+                / {MP.formatModelShort(workerTarget.modelId, workerTarget.effort)}
+              </strong>{" "}
+              <span className="text-quiet">
+                · finishing current attempt on{" "}
+                <span className="font-mono">{activeMod.modelId}</span>
               </span>
             </span>
-            <M.Act
-              look="text"
-              disabled={busy === "model"}
-              onClick={undoPendingSwitch}
-              className="h-auto text-xs"
-            >
-              Undo
-            </M.Act>
-          </div>
+          </M.Callout>
         )}
         {run?.live && (
-          <div
-            className={`${tab === "live" ? "hidden md:flex" : "flex"} flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-1.5 text-xs`}
+          <M.Callout
+            tone="good"
+            className={`${tab === "live" ? "hidden md:flex" : "flex"} px-3 py-1.5`}
+            action={
+              <M.Act
+                icon={copiedKey === "live-url" ? CheckIcon : CopyIcon}
+                onClick={() =>
+                  copyWithFeedback(
+                    "live-url",
+                    `${window.location.origin}/v1/runs/${encodeURIComponent(runId)}/live`,
+                  )
+                }
+                className="h-6.5 px-2 text-[11.5px]"
+              >
+                {copiedKey === "live-url" ? "Copied live URL" : "Copy live URL"}
+              </M.Act>
+            }
           >
-            <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 font-semibold text-good">
-              <RadioIcon className="size-3.5 flex-none" aria-hidden="true" />
-              <span>
-                Broadcasting sanitized stream on{" "}
-                <span className="font-mono text-foreground">t.live.{runId}.&gt;</span>
-              </span>
+            <span className="text-xs font-semibold text-good">
+              Broadcasting sanitized stream on{" "}
+              <span className="font-mono text-foreground">t.live.{runId}.&gt;</span>
             </span>
-            <M.Act
-              icon={copiedKey === "live-url" ? CheckIcon : CopyIcon}
-              onClick={() =>
-                copyWithFeedback(
-                  "live-url",
-                  `${window.location.origin}/v1/runs/${encodeURIComponent(runId)}/live`,
-                )
-              }
-              className="h-6.5 px-2 text-[11.5px]"
-            >
-              {copiedKey === "live-url" ? "Copied live URL" : "Copy live URL"}
-            </M.Act>
-          </div>
+          </M.Callout>
         )}
       </M.WorkbenchBar>
 
-      {!isBootstrapMode && (
+      {!isFocusedSetupScreen && (
         <M.WorkbenchSubbar
           tabs={
             <M.Tabs
@@ -2843,7 +3187,7 @@ export function RunView({
         />
       )}
 
-      {run && !isBootstrapMode && effectiveTab !== "live" && (
+      {run && !isFocusedSetupScreen && effectiveTab !== "live" && (
         <section
           aria-label="Run summary metrics"
           data-testid="run-ops-rail"
@@ -2924,7 +3268,21 @@ export function RunView({
         </>
       )}
 
-      {!view.loading && !view.error && run && !isBootstrapMode && (
+      {!view.loading && !view.error && run && isRuntimePreparing && (
+        <>
+          {alertBanners && <div className="shrink-0 px-5 pt-3">{alertBanners}</div>}
+          <RuntimePreparingView
+            run={run}
+            onRefresh={() => {
+              notifyRunsChanged();
+              onRunsChanged?.();
+              void view.refresh();
+            }}
+          />
+        </>
+      )}
+
+      {!view.loading && !view.error && run && !isFocusedSetupScreen && (
         <M.BesideHost panel={inspectorPanel}>
           {effectiveTab !== "summary" && alertBanners && (
             <div className="shrink-0 px-4 pt-3 md:px-5">{alertBanners}</div>
@@ -2934,6 +3292,51 @@ export function RunView({
             <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5">
               <div className="flex flex-col gap-4">
                 {alertBanners}
+                {(activeRuntimeDigest || run.runtime) && (
+                  <div
+                    data-testid="runtime-provenance-strip"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-sidebar px-3.5 py-2 text-xs text-soft"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <M.Dot tone="good" className="size-1.5" />
+                      <span className="font-semibold text-foreground">
+                        {activeRuntimeCacheHit ? "Runtime cached" : "Runtime"}
+                      </span>
+                      {activeRuntimeDigest ? (
+                        <span className="font-mono text-soft" title={activeRuntimeDigest}>
+                          {shortDigest(activeRuntimeDigest)}
+                          {activeRuntimeCacheHit ? " (cached)" : ""}
+                        </span>
+                      ) : run.runtime?.image ? (
+                        <span className="truncate font-mono text-soft">{run.runtime.image}</span>
+                      ) : run.runtime?.dockerfile ? (
+                        <span className="font-mono text-soft">{run.runtime.dockerfile}</span>
+                      ) : run.runtime?.dockerfileInline ? (
+                        <span className="font-mono text-soft">inline Dockerfile</span>
+                      ) : null}
+                      {(run.assignedMachineName || run.assignedDeviceLabel) && (
+                        <>
+                          <span aria-hidden="true" className="text-quiet">
+                            ·
+                          </span>
+                          <span className="font-mono text-soft">
+                            {run.assignedMachineName ?? "auto"}
+                            {run.assignedDeviceLabel ? ` › ${run.assignedDeviceLabel}` : ""}
+                          </span>
+                        </>
+                      )}
+                      <span aria-hidden="true" className="text-quiet">
+                        ·
+                      </span>
+                      <span className="font-mono text-quiet">
+                        --network=none
+                        {run.runtime?.mounts?.length
+                          ? ` · ${run.runtime.mounts.length} :ro mount${run.runtime.mounts.length === 1 ? "" : "s"}`
+                          : ""}
+                      </span>
+                    </div>
+                  </div>
+                )}
                 {visibleNeeds.length > 0 && (
                   <section aria-label="Needs you" className="flex flex-col gap-2.5">
                     {visibleNeeds.map((need) => (
@@ -3142,7 +3545,10 @@ export function RunView({
                       {
                         label: "Allocated compute",
                         value:
-                          !hasRepository && run.mode === "research" ? (
+                          !hasRepository &&
+                          (run.modeRequirements?.devicePolicy ??
+                            Api.resolveModeRuntimeRequirements(run.mode).devicePolicy) ===
+                            "none" ? (
                             "Control-hosted"
                           ) : allocated ? (
                             <span className="font-mono text-xs tabular-nums">{allocated}</span>
@@ -3150,6 +3556,16 @@ export function RunView({
                             "Auto (host proportional)"
                           ),
                       },
+                      ...(activeRuntimeDigest
+                        ? [
+                            {
+                              label: "Runtime digest",
+                              value: (
+                                <M.CopyId id={activeRuntimeDigest} label="runtime image digest" />
+                              ),
+                            },
+                          ]
+                        : []),
                       {
                         label: "Input tokens",
                         value:

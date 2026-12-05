@@ -487,3 +487,56 @@ GPU1:
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("device-vulkan allocate emits DRI render node containerDevices, video/render groups, runtimeHints, and honest selfTest", async () => {
+  let renderReadable = true;
+  let icdReadable = true;
+  const vk = createVulkanDevicePlugin({
+    platform: "linux",
+    exists: (p) =>
+      p === "/dev/dri" ? true : p === "/usr/share/vulkan/icd.d" ? icdReadable : false,
+    canRead: (p) =>
+      p.includes("renderD")
+        ? renderReadable
+        : p === "/usr/share/vulkan/icd.d"
+          ? icdReadable
+          : false,
+    readdir: async () => ["renderD128", "renderD129"],
+    exec: async () => ({ ok: true, stdout: MESA_SUMMARY, stderr: "", exitCode: 0 }),
+  });
+
+  assert.ok(vk.runtimeHints?.baseImages?.length);
+  const alloc = await vk.allocate(["vulkan-0"], "job-vk-container");
+  assert.deepEqual(alloc.containerDevices, ["/dev/dri/renderD128"]);
+  assert.deepEqual(alloc.containerGroups, ["video", "render"]);
+  await alloc.release();
+
+  // Fallback to /dev/dri when GPU has no specific renderNode (e.g. MoltenVK)
+  const vkFallback = createVulkanDevicePlugin({
+    platform: "darwin",
+    exists: () => false,
+    readdir: async () => [],
+    exec: async () => ({ ok: true, stdout: MOLTENVK_SUMMARY, stderr: "", exitCode: 0 }),
+  });
+  const fbAlloc = await vkFallback.allocate(["vulkan-0"], "job-vk-fb");
+  assert.deepEqual(fbAlloc.containerDevices, ["/dev/dri"]);
+  assert.deepEqual(fbAlloc.containerGroups, ["video", "render"]);
+  await fbAlloc.release();
+
+  assert.ok(vk.selfTest);
+  const pass = await vk.selfTest({ wallId: "wall-container", wallBoundary: "container" });
+  assert.equal(pass.ok, true);
+  assert.match(pass.probes.dri ?? "", /^ok/);
+  assert.match(pass.probes.icd ?? "", /^ok/);
+
+  renderReadable = false;
+  const failDri = await vk.selfTest({ wallId: "wall-container", wallBoundary: "container" });
+  assert.equal(failDri.ok, false);
+  assert.match(failDri.detail ?? "", /video and render/i);
+
+  renderReadable = true;
+  icdReadable = false;
+  const failIcd = await vk.selfTest({ wallId: "wall-container", wallBoundary: "container" });
+  assert.equal(failIcd.ok, false);
+  assert.match(failIcd.detail ?? "", /ICD/i);
+});

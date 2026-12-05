@@ -1,0 +1,358 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { parseCampaignYaml } from "@thermite/core/campaign";
+import { resolveModeRuntimeRequirements } from "@thermite/core/machine";
+import type * as Api from "../src/app/api.ts";
+import {
+  applyProposalEditsToYaml,
+  buildConfirmBootstrapPayload,
+  extractAttemptStepResults,
+  extractProposalRuntime,
+  proposalToDraft,
+  shouldShowRuntimePrepareScreen,
+} from "../src/app/bootstrap-helpers.ts";
+import {
+  buildStructuredYaml,
+  createRuntimeDraft,
+  INITIAL_DRAFT,
+  INITIAL_RUNTIME_DRAFT,
+  parseYamlToStructured,
+  runtimeDraftToInput,
+  summarizeRuntimeDraft,
+  willDraftBootstrap,
+} from "../src/app/campaign-draft.ts";
+
+describe("Campaign runtime draft & YAML round-trip", () => {
+  it("defaults runtime.bootstrap to true inside Advanced with empty manual dockerfile_inline", () => {
+    assert.equal(INITIAL_RUNTIME_DRAFT.bootstrap, true);
+    assert.equal(INITIAL_RUNTIME_DRAFT.dockerfileInline, "");
+    assert.equal(INITIAL_RUNTIME_DRAFT.tmpfsMb, "512");
+    assert.equal(INITIAL_RUNTIME_DRAFT.maxProcs, "1024");
+    assert.equal(INITIAL_RUNTIME_DRAFT.tmpfsExec, false);
+    assert.equal(summarizeRuntimeDraft(INITIAL_DRAFT.runtime), "Runtime: Auto (Bootstrap)");
+
+    const guidedDraft = {
+      ...INITIAL_DRAFT,
+      mode: "goal" as const,
+      name: "acme-cuda-gemm",
+      device: "cuda",
+      objective: "Optimize GEMM kernels",
+      runtime: createRuntimeDraft({
+        bootstrap: true,
+        guidance: "CUDA 12.9 sm_70, Zig 0.17.0, Python 3.11",
+      }),
+    };
+    assert.equal(summarizeRuntimeDraft(guidedDraft.runtime), "Runtime: Auto (Bootstrap) · guided");
+    assert.equal(willDraftBootstrap(guidedDraft), true);
+
+    const yaml = buildStructuredYaml(guidedDraft);
+    assert.match(yaml, /^runtime:\n {2}bootstrap: true\n {2}guidance: /m);
+
+    const parsedCore = parseCampaignYaml(yaml);
+    assert.equal(parsedCore.valid, true, parsedCore.errors.join("; "));
+    assert.equal(parsedCore.manifest?.runtime?.bootstrap, true);
+    assert.equal(
+      parsedCore.manifest?.runtime?.guidance,
+      "CUDA 12.9 sm_70, Zig 0.17.0, Python 3.11",
+    );
+
+    const reparsed = parseYamlToStructured(yaml, INITIAL_DRAFT);
+    assert.equal(reparsed.runtime.bootstrap, true);
+    assert.equal(reparsed.runtime.guidance, "CUDA 12.9 sm_70, Zig 0.17.0, Python 3.11");
+  });
+
+  it("keeps manual Inline Dockerfile empty by default and round-trips authored runtime specs", () => {
+    const emptyManual = createRuntimeDraft({ bootstrap: false, mode: "inline" });
+    assert.equal(emptyManual.dockerfileInline, "");
+    assert.equal(summarizeRuntimeDraft(emptyManual), "Runtime: Inline Dockerfile (empty)");
+    assert.equal(runtimeDraftToInput(emptyManual, { allowBootstrap: false }), null);
+
+    const inlineDf = [
+      "FROM nvidia/cuda:12.9.0-devel-ubuntu24.04",
+      "RUN apt-get update && apt-get install -y --no-install-recommends python3",
+      "WORKDIR /workspace",
+    ].join("\n");
+
+    const manualDraft = {
+      ...INITIAL_DRAFT,
+      mode: "goal" as const,
+      name: "cuda-inline",
+      device: "cuda",
+      run: "python3 bench.py",
+      runtime: createRuntimeDraft({
+        bootstrap: false,
+        mode: "inline",
+        dockerfileInline: inlineDf,
+        tmpfsMb: "2048",
+        tmpfsExec: true,
+        maxProcs: "2048",
+        mounts: [
+          {
+            key: "m1",
+            artifact: "models/llama-3",
+            target: "/models/llama-3",
+            env: "MODEL_PATH",
+          },
+        ],
+        env: [{ key: "e1", name: "OPTIMIZE_ARCH", value: "sm_70" }],
+      }),
+    };
+    assert.equal(willDraftBootstrap(manualDraft), false);
+    assert.equal(
+      summarizeRuntimeDraft(manualDraft.runtime),
+      "Runtime: Inline Dockerfile (3 lines)",
+    );
+
+    const yaml = buildStructuredYaml(manualDraft);
+    const parsedCore = parseCampaignYaml(yaml);
+    assert.equal(parsedCore.valid, true, parsedCore.errors.join("; "));
+    assert.equal(parsedCore.manifest?.runtime?.dockerfileInline, inlineDf);
+    assert.equal(parsedCore.manifest?.runtime?.tmpfsMb, 2048);
+    assert.equal(parsedCore.manifest?.runtime?.tmpfsExec, true);
+    assert.equal(parsedCore.manifest?.runtime?.maxProcs, 2048);
+    assert.deepEqual(parsedCore.manifest?.runtime?.mounts, [
+      { artifact: "models/llama-3", target: "/models/llama-3", env: "MODEL_PATH" },
+    ]);
+    assert.deepEqual(parsedCore.manifest?.runtime?.env, { OPTIMIZE_ARCH: "sm_70" });
+
+    const roundTripped = parseYamlToStructured(yaml, INITIAL_DRAFT);
+    assert.equal(roundTripped.runtime.bootstrap, false);
+    assert.equal(roundTripped.runtime.mode, "inline");
+    assert.equal(roundTripped.runtime.dockerfileInline, inlineDf);
+    assert.equal(roundTripped.runtime.tmpfsMb, "2048");
+    assert.equal(roundTripped.runtime.tmpfsExec, true);
+    assert.equal(roundTripped.runtime.maxProcs, "2048");
+    assert.equal(roundTripped.runtime.mounts.length, 1);
+    assert.equal(roundTripped.runtime.mounts[0]?.artifact, "models/llama-3");
+    assert.equal(roundTripped.runtime.env.length, 1);
+    assert.equal(roundTripped.runtime.env[0]?.name, "OPTIMIZE_ARCH");
+  });
+
+  it("omits runtime and device sections when modeRequirements.supportsRuntimeConfig is false (research)", () => {
+    const reqs = resolveModeRuntimeRequirements("research");
+    assert.equal(reqs.supportsRuntimeConfig, false);
+    assert.equal(reqs.devicePolicy, "none");
+    assert.equal(reqs.wallPolicy, "none");
+
+    const researchDraft = {
+      ...INITIAL_DRAFT,
+      mode: "research" as const,
+      name: "tensor-core-lit",
+      topic: "Warp scheduling strategies for FP16 GEMM",
+      runtime: createRuntimeDraft({ bootstrap: true, guidance: "should be ignored" }),
+    };
+    assert.equal(willDraftBootstrap(researchDraft), false);
+
+    const yaml = buildStructuredYaml(researchDraft, { cpuCores: 4, machineId: "m1" });
+    assert.doesNotMatch(yaml, /^runtime:/m);
+    assert.doesNotMatch(yaml, /^device:/m);
+    assert.doesNotMatch(yaml, /^resources:/m);
+
+    const parsedCore = parseCampaignYaml(yaml);
+    assert.equal(parsedCore.valid, true, parsedCore.errors.join("; "));
+    assert.equal(parsedCore.manifest?.runtime, undefined);
+  });
+});
+
+describe("Bootstrap helpers runtime extraction & confirm payload", () => {
+  const proposedInline = "FROM nvidia/cuda:12.9.0-devel-ubuntu24.04\nWORKDIR /workspace";
+  const proposal: Api.BootstrapProposal = {
+    yaml: [
+      "name: acme-cuda-gemm",
+      "mode: goal",
+      "device: cuda",
+      "runtime:",
+      "  dockerfile_inline: |-",
+      "    FROM nvidia/cuda:12.9.0-devel-ubuntu24.04",
+      "    WORKDIR /workspace",
+      "  tmpfs_mb: 1024",
+      "build: zig build -Doptimize=ReleaseFast",
+      "goals:",
+      '  - { id: smoke, run: "./zig-out/bin/bench" }',
+      "live: true",
+    ].join("\n"),
+    summary: "Proposed inline CUDA + Zig runtime",
+    build: "zig build -Doptimize=ReleaseFast",
+    goals: [{ id: "smoke", run: "./zig-out/bin/bench" }],
+    runtime: {
+      dockerfileInline: proposedInline,
+      tmpfsMb: 1024,
+      tmpfsExec: false,
+      maxProcs: 1024,
+      prepareTimeoutMs: 600_000,
+    },
+  };
+
+  it("extracts proposed runtime, syncs edits to YAML, and builds structured confirm_bootstrap payloads", () => {
+    const extracted = extractProposalRuntime(proposal);
+    assert.equal(extracted?.dockerfileInline, proposedInline);
+
+    const draft = proposalToDraft(proposal, "goal");
+    assert.equal(draft.chosenRuntimeMode, "inline");
+    assert.equal(draft.runtime.mode, "inline");
+    assert.equal(draft.runtime.bootstrap, false);
+    assert.equal(draft.runtime.dockerfileInline, proposedInline);
+    assert.equal(draft.runtime.tmpfsMb, "1024");
+
+    // Owner edits the proposed inline Dockerfile
+    const editedDf = `${proposedInline}\nENV OPTIMIZE_ARCH=sm_70`;
+    const editedDraft = {
+      ...draft,
+      runtime: { ...draft.runtime, dockerfileInline: editedDf },
+    };
+    const syncedYaml = applyProposalEditsToYaml(proposal.yaml, editedDraft, "goal");
+    assert.match(syncedYaml, /ENV OPTIMIZE_ARCH=sm_70/);
+    const parsedSynced = parseCampaignYaml(syncedYaml, { strict: true });
+    assert.equal(parsedSynced.valid, true, parsedSynced.errors.join("; "));
+    assert.equal(parsedSynced.manifest?.runtime?.dockerfileInline, editedDf);
+
+    const confirmBody = buildConfirmBootstrapPayload({
+      activeYaml: syncedYaml,
+      rawYamlMode: false,
+      edits: editedDraft,
+      mode: "goal",
+    });
+    assert.equal(confirmBody.runtime?.dockerfileInline, editedDf);
+    assert.equal(confirmBody.runtime?.tmpfsMb, 1024);
+    assert.equal(confirmBody.runtime?.bootstrap, undefined);
+
+    // Switching back to runner Default sends runtime: null and strips runtime: from YAML
+    const defaultDraft = {
+      ...draft,
+      runtime: createRuntimeDraft({ bootstrap: false, mode: "default" }),
+    };
+    const defaultYaml = applyProposalEditsToYaml(proposal.yaml, defaultDraft, "goal");
+    assert.doesNotMatch(defaultYaml, /^runtime:/m);
+    const defaultConfirm = buildConfirmBootstrapPayload({
+      activeYaml: defaultYaml,
+      rawYamlMode: false,
+      edits: defaultDraft,
+      mode: "goal",
+    });
+    assert.equal(defaultConfirm.runtime, null);
+  });
+});
+
+describe("RunView Preparing runtime predicate & shared-workspace step extraction", () => {
+  it("shows focused Preparing runtime screen on cold start or post-epoch-bump prepare, and hides once active", () => {
+    const basePrep: Api.RunRuntimePrepareState = {
+      status: "preparing",
+      stage: "prepare_image",
+      machineId: "gpu-node-01",
+      image: "ghcr.io/acme/cuda12.9-zig0.17:latest",
+      startedAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_001_000,
+    };
+
+    // Cold prepare before Attempt 1 -> focused blocking screen
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        { status: "running", judgeEpoch: 1, runtimePrepare: basePrep },
+        0,
+      ),
+      true,
+    );
+
+    // Defensive support for pulling/building status strings
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        {
+          status: "running",
+          judgeEpoch: 1,
+          runtimePrepare: { ...basePrep, status: "pulling" as Api.RuntimePrepareStatus },
+        },
+        0,
+      ),
+      true,
+    );
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        {
+          status: "running",
+          judgeEpoch: 1,
+          runtimePrepare: { ...basePrep, status: "building" as Api.RuntimePrepareStatus },
+        },
+        0,
+      ),
+      true,
+    );
+
+    // Warm cache / active attempts in same epoch -> normal RunView
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        { status: "running", judgeEpoch: 1, runtimePrepare: basePrep },
+        3,
+        { latestAttemptEpoch: 1 },
+      ),
+      false,
+    );
+
+    // Tier 3 runtime edit bumped judgeEpoch to 2 before any Epoch 2 attempt -> focused re-prepare
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        { status: "running", judgeEpoch: 2, runtimePrepare: basePrep },
+        3,
+        { latestAttemptEpoch: 1 },
+      ),
+      true,
+    );
+
+    // Ready or non-running -> normal RunView
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        { status: "running", judgeEpoch: 1, runtimePrepare: { ...basePrep, status: "ready" } },
+        0,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldShowRuntimePrepareScreen(
+        { status: "paused", judgeEpoch: 1, runtimePrepare: basePrep },
+        0,
+      ),
+      false,
+    );
+  });
+
+  it("extracts ordered shared-workspace stepResults by correlating job.dispatched and job.finished events", () => {
+    const events: Api.EventListItem[] = [
+      {
+        seq: 9,
+        at: 1_700_000_005_000,
+        type: "job.dispatched",
+        runId: "run_1",
+        machineId: "gpu-node-01",
+        payload: {
+          jobId: "job_42",
+          attemptId: "att_42",
+          kind: "experiment",
+        },
+      },
+      {
+        seq: 10,
+        at: 1_700_000_010_000,
+        type: "job.finished",
+        runId: "run_1",
+        machineId: "gpu-node-01",
+        payload: {
+          jobId: "job_42",
+          outcome: "ok",
+          stepResults: [
+            { id: "build", kind: "build", outcome: "ok", exitCode: 0, durationMs: 6900 },
+            { id: "check", kind: "check", outcome: "ok", exitCode: 0, durationMs: 1300 },
+            { id: "fp16-gemm-4096", kind: "goal", outcome: "ok", exitCode: 0, durationMs: 3200 },
+            { id: "verify-receipts", kind: "goal", outcome: "ok", exitCode: 0, durationMs: 800 },
+          ],
+        },
+      },
+    ];
+
+    const steps = extractAttemptStepResults(events, "att_42");
+    assert.equal(steps.length, 4);
+    assert.deepEqual(
+      steps.map((s) => `${s.kind}:${s.id}:${s.outcome}`),
+      ["build:build:ok", "check:check:ok", "goal:fp16-gemm-4096:ok", "goal:verify-receipts:ok"],
+    );
+    assert.deepEqual(extractAttemptStepResults(events, "att_missing"), []);
+  });
+});

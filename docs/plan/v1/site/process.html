@@ -1597,7 +1597,7 @@
       <nav class="nav-links" aria-label="Site navigation">
         <a href="./index.html">Overview</a>
         <a href="./process.html" class="active" aria-current="page">Process</a>
-        <a href="../mockups/index.html">UI Mockups</a>
+        <a href="../mockups/_completed/v1-baseline-7-screens.html">UI Mockups</a>
         <a href="../requirements.md">Requirements</a>
         <a href="../phases/_template.md">Phase Template</a>
       </nav>
@@ -1615,7 +1615,7 @@
       <div class="mobile-drawer-grid">
         <a href="./index.html">Overview</a>
         <a href="./process.html" class="active" aria-current="page">Process</a>
-        <a href="../mockups/index.html">UI Mockups</a>
+        <a href="../mockups/_completed/v1-baseline-7-screens.html">UI Mockups</a>
         <a href="../requirements.md">Requirements</a>
         <a href="../phases/_template.md">Phase Template</a>
         <a href="../process.md">Canonical process.md</a>
@@ -2384,7 +2384,9 @@
 ├── roadmap.md            # Waves &amp; Goals 1–14
 ├── process.md            # Anti-slop governance doc
 ├── design-plan.md        # IA rules &amp; Magnesium look
-├── mockups/index.html    # Offline HTML mockups
+├── mockups/
+│   ├── &lt;slug&gt;.html       # Active offline HTML mockups
+│   └── _completed/       # Archived completed mockups
 ├── site/
 │   ├── index.html        # Architecture explainer
 │   └── process.html      # This process explainer
@@ -2395,7 +2397,7 @@
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
               <a class="btn btn-sm" href="../requirements.md">Open requirements.md</a>
               <a class="btn btn-sm" href="../decisions.md">Open decisions.md</a>
-              <a class="btn btn-sm" href="../mockups/index.html">Open UI Mockups</a>
+              <a class="btn btn-sm" href="../mockups/_completed/v1-baseline-7-screens.html">Open UI Mockups</a>
             </div>
           </div>
         </div>
@@ -2436,7 +2438,7 @@
         </div>
         <div class="footer-links" aria-label="Plan documents">
           <a href="./index.html">Architecture Overview</a>
-          <a href="../mockups/index.html">Interactive UI Mockups</a>
+          <a href="../mockups/_completed/v1-baseline-7-screens.html">Interactive UI Mockups</a>
           <a href="../process.md">process.md</a>
           <a href="../phases/_template.md">Phase Template</a>
           <a href="../requirements.md">Requirements (46 REQs)</a>
@@ -3326,7 +3328,7 @@
 **Track:** \`Feature / Plugin\` | \`Phase / Architecture\`  
 **Status:** \`Draft\` | \`In Review (Gate 5)\` | \`Approved\` | \`Building\` | \`Built (YYYY-MM-DD)\`  
 **Intake (Gate 1):** Issue \`#NNN\` · Requirements \`REQ-NNN\` ([\`requirements.md\`](../requirements.md)) · Wave / Goal \`v1.x / Goal N\`  
-**UX Mockup (Gate 4):** [\`mockups/index.html\`](../mockups/index.html) *(or \`N/A — non-visual\`)* · **LOC bound:** \`<= NNN\`
+**UX Mockup (Gate 4):** \`docs/plan/v1/mockups/<slug>.html\` *(or \`N/A — non-visual\`)* · **LOC bound:** \`<= NNN\`
 
 - **<Headline outcome 1>:** one concrete sentence on what the user can do.
 - **<Headline outcome 2>:** one concrete sentence on behavior or safety boundary.

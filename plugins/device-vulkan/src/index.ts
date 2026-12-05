@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { readdir as fsReaddir, readFile as fsReadFile } from "node:fs/promises";
 import { ThermiteError } from "@thermite/core/errors";
 import type { DeviceInfo, DeviceTelemetry } from "@thermite/core/machine";
 import {
   type DevicePlugin,
+  type DeviceRuntimeHints,
+  type DeviceSelfTestContext,
   type PluginApi,
   type PluginManifest,
   type PluginSetup,
@@ -19,8 +21,17 @@ type B1 = { busy: boolean; utilizationPct?: number; memoryUsedBytes?: number };
 type G1 = { index: string; id: string; name: string; deviceType?: string; driverVersion?: string };
 type G2 = { driverName?: string; driverInfo?: string; driverId?: string; apiVersion?: string };
 type G3 = { vendorHex?: string; deviceHex?: string; memoryBytes?: number; renderNode?: string };
-type O1 = { exec?: VulkanExec; exists?: (p: string) => boolean; probeBusy?: VulkanBusyProbe };
-type O2 = { readdir?: (p: string) => Promise<readonly string[]>; driDir?: string };
+type O1 = {
+  exec?: VulkanExec;
+  exists?: (p: string) => boolean;
+  canRead?: (p: string) => boolean;
+  probeBusy?: VulkanBusyProbe;
+};
+type O2 = {
+  readdir?: (p: string) => Promise<readonly string[]>;
+  driDir?: string;
+  icdPaths?: readonly string[];
+};
 type O3 = { icdFilenames?: string; platform?: string; drainMaxUtilPct?: number };
 type PgO = R<{
   cwd?: string;
@@ -305,10 +316,28 @@ function buildCaps(g: VulkanParsedGpu): readonly string[] {
   return caps;
 }
 
+const VULKAN_RUNTIME_HINTS: DeviceRuntimeHints = {
+  baseImages: ["docker.io/library/ubuntu:24.04"],
+  defaultTmpfsMb: 512,
+  defaultMaxProcs: 1024,
+  notes: "Vulkan GPUs pass DRI render nodes (/dev/dri/renderD*) with video and render groups.",
+};
+const DEFAULT_ICD_DIRS = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"] as const;
+const defaultCanRead = (p: string) => {
+  try {
+    accessSync(p, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export function createVulkanDevicePlugin(opts?: VulkanDeviceOptions): VulkanDevicePlugin {
   const [exec, exists] = [opts?.exec ?? defaultExec, opts?.exists ?? existsSync];
+  const canRead = opts?.canRead ?? defaultCanRead;
   const readdir = opts?.readdir ?? ((d: string) => fsReaddir(d));
   const [driDir, plat] = [opts?.driDir ?? "/dev/dri", opts?.platform ?? process.platform];
+  const icdPaths = opts?.icdPaths ?? DEFAULT_ICD_DIRS;
   const [maxUtil, icd] = [opts?.drainMaxUtilPct ?? 15, opts?.icdFilenames?.trim() || undefined];
   if (!Number.isFinite(maxUtil) || maxUtil < 0 || maxUtil > 100) {
     throw valErr(`Invalid drainMaxUtilPct: ${String(opts?.drainMaxUtilPct)}`);
@@ -377,6 +406,7 @@ export function createVulkanDevicePlugin(opts?: VulkanDeviceOptions): VulkanDevi
   return {
     id: "device-vulkan",
     version: VULKAN_DEVICE_MANIFEST.version,
+    runtimeHints: VULKAN_RUNTIME_HINTS,
     async probe(): Promise<readonly DeviceInfo[]> {
       return (await probeGpus()).map((g) => ({
         id: g.id,
@@ -414,7 +444,75 @@ export function createVulkanDevicePlugin(opts?: VulkanDeviceOptions): VulkanDevi
           if (allocations.get(id)?.token === token) allocations.delete(id);
         }
       };
-      return { deviceIds: target, env: buildEnv(target, gpus), release };
+      const renderNodes = [
+        ...new Set(
+          target
+            .map((id) => gpus.find((g) => g.id === id)?.renderNode)
+            .filter((n): n is string => Boolean(n)),
+        ),
+      ];
+      const containerDevices = renderNodes.length
+        ? renderNodes.map((n) => `/dev/dri/${n}`)
+        : ["/dev/dri"];
+      return {
+        deviceIds: target,
+        env: buildEnv(target, gpus),
+        containerDevices,
+        containerGroups: ["video", "render"],
+        release,
+      };
+    },
+    async selfTest(_ctx: DeviceSelfTestContext) {
+      const checkReadable = (p: string) => {
+        try {
+          return exists(p) && canRead(p);
+        } catch {
+          return false;
+        }
+      };
+      const nodes = await readNodes();
+      const readableNodes = nodes.filter((n) => {
+        try {
+          return canRead(`${driDir}/${n}`);
+        } catch {
+          return false;
+        }
+      });
+      const driOk = readableNodes.length > 0;
+      let icdOk = false;
+      let icdStatus = "missing: Vulkan ICD";
+      if (icd) {
+        const files = icd.split(":").filter(Boolean);
+        icdOk = files.length > 0 && files.every(checkReadable);
+        icdStatus = icdOk ? "ok" : `missing or unreadable: ${icd}`;
+      } else {
+        const found = icdPaths.find(checkReadable);
+        if (found) {
+          icdOk = true;
+          icdStatus = `ok (${found})`;
+        }
+      }
+      const probes = {
+        dri: driOk
+          ? `ok (${readableNodes.join(",")})`
+          : `missing or unreadable render node in ${driDir}`,
+        icd: icdStatus,
+      };
+      return driOk && icdOk
+        ? {
+            ok: true,
+            devicePluginId: "device-vulkan",
+            probes,
+            detail: `/dev/dri/${readableNodes[0]} + ICD ready (video/render)`,
+          }
+        : {
+            ok: false,
+            devicePluginId: "device-vulkan",
+            probes,
+            detail: !driOk
+              ? "Vulkan DRI render node unavailable or unreadable under /dev/dri. Ensure runner user is in video and render groups."
+              : "Vulkan ICD manifest directory unavailable or unreadable.",
+          };
     },
     async checkDrained(ids) {
       let req: string[];

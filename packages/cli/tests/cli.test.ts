@@ -2054,3 +2054,149 @@ writeFileSync(p, readFileSync(p, "utf8").replace("./bench --out", "./bench-v2 --
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("CLI runtime parity: machines prune-cache, campaigns dry-run, runs confirm-bootstrap (--runtime JSON/null), and edit --image", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-runtime-"));
+  const sql = await createTestPgSql();
+  const bus = createTestBus();
+  const ctl = await createControlServer({ sql, bus, port: 0, noAuthLoopback: true });
+  try {
+    await sql`
+      INSERT INTO thermite_machines (machine_id, name, public_key, status, wall_plugin, wall_version, wall_passed, devices)
+      VALUES ('m_cli_rt', 'cli-node', 'UKEY_CLI_RT', 'online', 'wall-container', '1.0.0', TRUE, '[{"id":"cpu-0","kind":"cpu","name":"CPU (8 cores)"}]'::jsonb)
+    `;
+    await ctl.record.dispatch({
+      type: "machine.enrolled",
+      machineId: "m_cli_rt",
+      devices: [{ id: "cpu-0", kind: "cpu", name: "CPU (8 cores)" }],
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+      runtimeCapabilities: { containerEngine: "podman", allowDockerfileBuild: true },
+    });
+    await ctl.record.dispatch({
+      type: "machine.wall_checked",
+      machineId: "m_cli_rt",
+      passed: true,
+      proofDigest: "a".repeat(64),
+    });
+
+    const io: CliIo = { cwd: dir, env: { THERMITE_URL: ctl.url } };
+
+    // 1. `thermite machines prune-cache <machineId>` (generated alias from CORE_ACTIONS)
+    const pruneRes = await invokeCli(
+      ["machines", "prune-cache", "m_cli_rt", "--all", "--max-cache-gb", "15", "--json"],
+      io,
+    );
+    assert.equal(pruneRes.code, 0, pruneRes.stderr);
+    const pruneJson = pruneRes.json as { queued: boolean; machineId: string; jobId?: string };
+    assert.equal(pruneJson.queued, true);
+    assert.equal(pruneJson.machineId, "m_cli_rt");
+    assert.ok(pruneJson.jobId?.startsWith("prune_cache:m_cli_rt:"));
+
+    // 2. `thermite campaigns dry-run --yaml @file --json` surfaces modeRequirements & runtimeWarnings
+    const yamlFile = join(dir, "camp.yaml");
+    await writeFile(
+      yamlFile,
+      [
+        "name: cli-rt-camp",
+        "mode: goal",
+        "device: cpu",
+        "runtime:",
+        "  image: docker.io/library/python:3.12-slim",
+        "goals:",
+        '  - { id: test, run: "python3 -V" }',
+      ].join("\n"),
+      "utf8",
+    );
+    const dryRes = await invokeCli(
+      ["campaigns", "dry-run", "--yaml", `@${yamlFile}`, "--json"],
+      io,
+    );
+    assert.equal(dryRes.code, 0, dryRes.stderr);
+    const dryJson = dryRes.json as {
+      valid: boolean;
+      modeRequirements?: { supportsRuntimeConfig: boolean };
+      runtimeWarnings?: string[];
+    };
+    assert.equal(dryJson.valid, true);
+    assert.equal(dryJson.modeRequirements?.supportsRuntimeConfig, true);
+    assert.ok(dryJson.runtimeWarnings?.some((w) => /not pinned by @sha256/i.test(w)));
+
+    // 3. `thermite runs confirm-bootstrap <runId> --runtime '{"dockerfile_inline":"..."}' --json`
+    const client = createThermiteClient({ baseUrl: ctl.url });
+    const bootYaml = [
+      "name: cli-boot",
+      "mode: goal",
+      "device: cpu",
+      "objective: Verify python script",
+      "runtime:",
+      "  bootstrap: true",
+    ].join("\n");
+    const cmp = await client.call("campaigns.create", { name: "cli-boot", yaml: bootYaml });
+    const r1 = await client.call("runs.start", { campaignId: cmp.campaignId });
+    await ctl.record.dispatch({
+      type: "run.bootstrap_proposed",
+      runId: r1.runId,
+      proposal: {
+        yaml: 'name: cli-boot\nmode: goal\ndevice: cpu\ngoals:\n  - { id: ok, run: "true" }\n',
+        summary: "ok",
+        goals: [{ id: "ok", run: "true" }],
+      },
+    });
+    const confirmRes = await invokeCli(
+      [
+        "runs",
+        "confirm-bootstrap",
+        r1.runId,
+        "--runtime",
+        JSON.stringify({ dockerfile_inline: "FROM alpine:3.20\nRUN echo cli\n" }),
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(confirmRes.code, 0, confirmRes.stderr);
+    const confirmJson = confirmRes.json as { status: string; yaml?: string };
+    assert.equal(confirmJson.status, "running");
+    assert.match(confirmJson.yaml ?? "", /RUN echo cli/);
+
+    // 3b. `thermite runs confirm-bootstrap <runId> --runtime null --json` clears runtime to Default
+    const r2 = await client.call("runs.start", { campaignId: cmp.campaignId });
+    await ctl.record.dispatch({
+      type: "run.bootstrap_proposed",
+      runId: r2.runId,
+      proposal: {
+        yaml: 'name: cli-boot\nmode: goal\ndevice: cpu\nruntime:\n  image: alpine:3.20\ngoals:\n  - { id: ok, run: "true" }\n',
+        summary: "ok",
+        goals: [{ id: "ok", run: "true" }],
+      },
+    });
+    const clearRes = await invokeCli(
+      ["runs", "confirm-bootstrap", r2.runId, "--runtime", "null", "--json"],
+      io,
+    );
+    assert.equal(clearRes.code, 0, clearRes.stderr);
+    const r2Camp = await client.call("runs.get_campaign", { runId: r2.runId });
+    assert.equal(r2Camp.runtime, undefined);
+
+    // 4. `thermite edit <runId> --image <ref> --dry-run --json` -> Tier 3 judge diff
+    const editRes = await invokeCli(
+      [
+        "edit",
+        r1.runId,
+        "--image",
+        `docker.io/library/python@sha256:${"a".repeat(64)}`,
+        "--dry-run",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(editRes.code, 0, editRes.stderr);
+    const editJson = editRes.json as { appliedTier: string; changedFields: string[] };
+    assert.equal(editJson.appliedTier, "judge");
+    assert.ok(editJson.changedFields.includes("runtime"));
+  } finally {
+    await ctl.close();
+    await sql.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

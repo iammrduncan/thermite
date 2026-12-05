@@ -9,12 +9,33 @@ import type * as P from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, parseLastLineMetrics } from "./devices/index.ts";
 import { fetchCommitFromControl } from "./git-fetch.ts";
 import type * as N from "./nats.ts";
-import { type ContainerExecOptions, createWallContainerPlugin } from "./wall/index.ts";
+import {
+  createRuntimeProvisioner,
+  type PreparedRuntime,
+  type RunnerRuntimePolicy,
+  type RuntimeProvisioner,
+} from "./runtime-provisioner.ts";
+import {
+  type ContainerEngine,
+  type ContainerExecOptions,
+  type ContainerWallPlugin,
+  createWallContainerPlugin,
+  DEFAULT_MAX_PROCS,
+  formatGitProbeResult,
+  type GitProbeFn,
+  probeGitBinary,
+} from "./wall/index.ts";
 
 type R<T> = Readonly<T>;
 type TelFn = () => Promise<readonly M.DeviceTelemetry[]>;
 export type RunnerDevicePlugin = P.DevicePlugin & { telemetry?: TelFn };
-type WP = { passed: boolean; proofDigest: string; detail: string; report: P.WallSelfTestReport };
+type WP = {
+  passed: boolean;
+  proofDigest: string;
+  detail: string;
+  report: P.WallSelfTestReport;
+  deviceProbes?: readonly M.MachineDeviceProbe[];
+};
 export type WallCheckProof = R<WP>;
 type W1 = {
   machineId: string;
@@ -24,8 +45,18 @@ type W1 = {
   wall?: P.WallPlugin;
   workRoot: string;
 };
-type W2 = { devicePlugins?: readonly RunnerDevicePlugin[]; dedupStatePath?: string };
-type W3 = { selfTestTargets?: P.WallSelfTestTargets; heartbeatIntervalMs?: number };
+type W2 = {
+  devicePlugins?: readonly RunnerDevicePlugin[];
+  dedupStatePath?: string;
+  runtimePolicy?: RunnerRuntimePolicy;
+  runtimeProvisioner?: RuntimeProvisioner;
+  artifactProviders?: readonly P.RuntimeArtifactProvider[];
+};
+type W3 = {
+  selfTestTargets?: P.WallSelfTestTargets;
+  heartbeatIntervalMs?: number;
+  gitProbe?: GitProbeFn;
+};
 type W4 = { pollTimeoutMs?: number; now?: () => number; onError?: (e: unknown, c: string) => void };
 type W5 = { onWallChecked?: (p: WallCheckProof) => void | Promise<void> };
 export type RunnerWorkerOptions = R<W1 & W2 & W3 & W4 & W5>;
@@ -83,6 +114,11 @@ export function resolveJobRepoUrl(repoUrl: string, controlUrl?: string, force = 
 export async function runActiveWallSelfTest(
   wall: P.WallPlugin,
   override?: P.WallSelfTestTargets,
+  gitProbe?: GitProbeFn,
+  extra?: R<{
+    devicePlugins?: readonly RunnerDevicePlugin[];
+    containerEngine?: ContainerEngine;
+  }>,
 ): Promise<WallCheckProof> {
   let report: P.WallSelfTestReport;
   if (override) report = await wall.selfTest(override);
@@ -105,12 +141,56 @@ export async function runActiveWallSelfTest(
       await rm(dir, { recursive: true, force: true });
     }
   }
+  if (gitProbe || report.probes.git === undefined) {
+    const gitRes = await (gitProbe ?? probeGitBinary)();
+    report = {
+      ...report,
+      ok: report.ok && gitRes.ok,
+      probes: { ...report.probes, git: formatGitProbeResult(gitRes) },
+    };
+  }
+  const deviceProbes: M.MachineDeviceProbe[] = [];
+  if (extra?.devicePlugins?.length) {
+    const ctx: P.DeviceSelfTestContext = {
+      wallId: wall.id,
+      wallBoundary: wall.capabilities.boundary,
+      ...(extra.containerEngine ? { containerEngine: extra.containerEngine } : {}),
+    };
+    for (const p of extra.devicePlugins) {
+      if (typeof p.selfTest !== "function") continue;
+      const detected = await p.probe().catch(() => []);
+      if (!detected.length) continue;
+      const rep = await p.selfTest(ctx);
+      deviceProbes.push({
+        ok: rep.ok,
+        devicePluginId: rep.devicePluginId,
+        probes: rep.probes,
+        ...(rep.detail ? { detail: rep.detail } : {}),
+      });
+    }
+  }
+  const devicesOk = deviceProbes.every((d) => d.ok);
+  const ok = report.ok && devicesOk;
+  if (!devicesOk) report = { ...report, ok };
   const pairs = Object.entries(report.probes).sort(([a], [b]) => a.localeCompare(b));
-  const { wallId, boundary, ok } = report;
+  const { wallId, boundary } = report;
   const probes = Object.fromEntries(pairs);
   const skipped = [...report.skipped].sort();
-  const proofDigest = sha256(JSON.stringify({ wallId, boundary, ok, probes, skipped }));
-  return { passed: ok, proofDigest, detail: pairs.map(([k, v]) => `${k}=${v}`).join(", "), report };
+  const digestBody = deviceProbes.length
+    ? { wallId, boundary, ok, probes, skipped, deviceProbes }
+    : { wallId, boundary, ok, probes, skipped };
+  const proofDigest = sha256(JSON.stringify(digestBody));
+  const detailParts = pairs.map(([k, v]) => `${k}=${v}`);
+  for (const d of deviceProbes) {
+    if (!d.ok) detailParts.push(`device:${d.devicePluginId}=${d.detail ?? "failed"}`);
+  }
+  return {
+    passed: ok,
+    proofDigest,
+    detail: detailParts.join(", "),
+    report,
+    ...(deviceProbes.length ? { deviceProbes } : {}),
+  };
 }
 
 const toMetrics = (stdout: string): M.MetricSamples | undefined => {
@@ -147,6 +227,13 @@ function buildResourceEnv(
   }
   return env;
 }
+const tailLine = (text: string): string => {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return (lines[lines.length - 1] ?? text.trim()).slice(0, 240);
+};
 function outcomeOf(ex: P.ZoneExecResult, aborted: boolean): M.JobOutcome {
   if (ex.killedFor === "timeout") return "timeout";
   if (ex.killedFor === "cancelled" || aborted) return "cancelled";
@@ -173,10 +260,22 @@ async function saveDedup(path: string | undefined, map: Map<string, N.RunnerJobR
 export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
   const now = opts.now ?? Date.now;
   const wall = opts.wall ?? createWallContainerPlugin();
+  const wallWithMeta = wall as ContainerWallPlugin;
   const plugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  const provisioner =
+    opts.runtimeProvisioner ??
+    createRuntimeProvisioner({
+      workRoot: opts.workRoot,
+      policy: opts.runtimePolicy,
+      ...(wallWithMeta.defaultImage ? { defaultImage: wallWithMeta.defaultImage } : {}),
+      ...(opts.artifactProviders ? { artifactProviders: opts.artifactProviders } : {}),
+      machineId: opts.machineId,
+      now,
+    });
   const completed = new Map<string, N.RunnerJobResult>();
   const active = new Map<string, AbortController>();
   const onErr = (ctx: string) => (e: unknown) => opts.onError?.(e, ctx);
+  let lastDeviceProbes: readonly M.MachineDeviceProbe[] = [];
   let running = false;
   let hbTimer: NodeJS.Timeout | null = null;
   let unsub: N.RunnerUnsubscribe | null = null;
@@ -184,23 +283,61 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
   let hbBusy: Promise<unknown> | null = null;
   let cancelBackoff: (() => void) | null = null;
 
-  async function emitHeartbeat(): Promise<N.RunnerHeartbeat> {
-    const lists = await Promise.all(
-      plugins.map(async (p) => {
-        if (p.telemetry) return [...(await p.telemetry())];
-        const infos = await p.probe();
-        const dr = infos.length ? await p.checkDrained(infos.map((d) => d.id)) : { drained: true };
-        return infos.map((d): M.DeviceTelemetry => ({ id: d.id, drained: dr.drained }));
+  async function detectWallEngine(): Promise<ContainerEngine | undefined> {
+    if (wall.capabilities.boundary !== "container") return undefined;
+    const eng = wallWithMeta.detectEngine
+      ? await wallWithMeta.detectEngine().catch(() => null)
+      : await provisioner.detectEngine().catch(() => null);
+    return eng ?? undefined;
+  }
+
+  async function collectRuntimeMeta(deviceProbes: readonly M.MachineDeviceProbe[]) {
+    const cudaProbe = deviceProbes.find((d) => d.devicePluginId === "device-cuda");
+    const cdiReady =
+      cudaProbe !== undefined ? cudaProbe.ok && cudaProbe.probes.cdi_list === "ok" : undefined;
+    const [runtimeCapabilities, artifacts] = await Promise.all([
+      provisioner.getCapabilities({
+        ...(cdiReady !== undefined ? { cdiReady } : {}),
+        wallBoundary: wall.capabilities.boundary,
       }),
-    );
+      provisioner.listArtifacts(),
+    ]);
+    return { runtimeCapabilities, artifacts };
+  }
+
+  async function emitHeartbeat(): Promise<N.RunnerHeartbeat> {
+    const [lists, meta] = await Promise.all([
+      Promise.all(
+        plugins.map(async (p) => {
+          if (p.telemetry) return [...(await p.telemetry())];
+          const infos = await p.probe();
+          const dr = infos.length
+            ? await p.checkDrained(infos.map((d) => d.id))
+            : { drained: true };
+          return infos.map((d): M.DeviceTelemetry => ({ id: d.id, drained: dr.drained }));
+        }),
+      ),
+      collectRuntimeMeta(lastDeviceProbes),
+    ]);
     const devices = lists.flat();
-    const hb = { machineId: opts.machineId, devices, activeJobs: [...active.keys()], at: now() };
+    const hb: N.RunnerHeartbeat = {
+      machineId: opts.machineId,
+      devices,
+      activeJobs: [...active.keys()],
+      at: now(),
+      ...(lastDeviceProbes.length ? { deviceProbes: lastDeviceProbes } : {}),
+      runtimeCapabilities: meta.runtimeCapabilities,
+      ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),
+    };
     await opts.bus.publishHeartbeat(hb);
     return hb;
   }
 
   async function allocDevices(ids: readonly string[], jobId: string) {
     const env: Record<string, string> = {};
+    const containerDevices: string[] = [];
+    const containerGroups: string[] = [];
+    const readOnlyMounts: P.ReadOnlyMount[] = [];
     const rels: Array<() => Promise<void>> = [];
     const release = () => Promise.all([...rels].reverse().map((fn) => fn())).then(() => {});
     try {
@@ -210,34 +347,98 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         if (!hit.length) continue;
         const a = await p.allocate(hit, jobId);
         Object.assign(env, a.env);
+        for (const d of a.containerDevices ?? []) {
+          if (!containerDevices.includes(d)) containerDevices.push(d);
+        }
+        for (const g of a.containerGroups ?? []) {
+          if (!containerGroups.includes(g)) containerGroups.push(g);
+        }
+        for (const m of a.readOnlyMounts ?? []) readOnlyMounts.push(m);
         rels.push(() => a.release());
       }
     } catch (err) {
       await release().catch(onErr("device_release"));
       throw err;
     }
-    return { env, release };
+    return { env, containerDevices, containerGroups, readOnlyMounts, release };
   }
 
-  async function executeJob(job: N.RunnerJobDispatch, ac: AbortController) {
+  async function executeJob(
+    job: N.RunnerJobDispatch,
+    ac: AbortController,
+  ): Promise<N.RunnerJobResult> {
     const { jobId, runId, deadlineAt, repoUrl, commitRef, jobToken } = job;
     const machineId = opts.machineId;
     const slug = `${jobId.replace(/[^a-zA-Z0-9._-]/g, "_")}-${randomBytes(3).toString("hex")}`;
     const jobDir = join(opts.workRoot, slug);
     const [workspaceDir, scratchDir] = [join(jobDir, "workspace"), join(jobDir, "scratch")];
     let alloc: Awaited<ReturnType<typeof allocDevices>> | null = null;
+    let prepared: PreparedRuntime | null = null;
     let zone: P.Zone | null = null;
+    let seq = 0;
+    let live: Promise<void> = Promise.resolve();
+    const emit = (stream: "stdout" | "stderr", data: string, atMs: number) => {
+      if (!data) return;
+      const c = { jobId, machineId, stream, data, atMs, seq: ++seq };
+      live = live.then(() => opts.bus.publishLive(jobId, c)).catch(onErr("live"));
+    };
     try {
       if (job.kind === "self_test") {
-        const proof = await runActiveWallSelfTest(wall, opts.selfTestTargets);
+        const containerEngine = await detectWallEngine();
+        const proof = await runActiveWallSelfTest(wall, opts.selfTestTargets, opts.gitProbe, {
+          devicePlugins: plugins,
+          ...(containerEngine ? { containerEngine } : {}),
+        });
+        lastDeviceProbes = proof.deviceProbes ?? [];
+        const meta = await collectRuntimeMeta(lastDeviceProbes);
         await opts.onWallChecked?.(proof);
         const nonce = job.env?.THERMITE_SELF_TEST_NONCE?.trim() ?? "";
         const artifactsDigest = nonce ? sha256(`${proof.proofDigest}:${nonce}`) : proof.proofDigest;
         const outcome: M.JobOutcome = proof.passed ? "ok" : "invalid";
         const err = proof.passed ? {} : { errorHash: sha256(proof.detail), error: proof.detail };
-        return { jobId, runId, machineId, outcome, ...err, artifactsDigest, finishedAt: now() };
+        return {
+          jobId,
+          runId,
+          machineId,
+          outcome,
+          ...err,
+          artifactsDigest,
+          ...(lastDeviceProbes.length ? { deviceProbes: lastDeviceProbes } : {}),
+          runtimeCapabilities: meta.runtimeCapabilities,
+          ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),
+          finishedAt: now(),
+        };
       }
-      await mkdir(workspaceDir, { recursive: true });
+      if (job.kind === "prune_cache") {
+        const rawGb =
+          job.maxCacheGb ??
+          (job.env?.THERMITE_PRUNE_MAX_CACHE_GB !== undefined
+            ? Number(job.env.THERMITE_PRUNE_MAX_CACHE_GB)
+            : undefined);
+        const maxCacheGb =
+          typeof rawGb === "number" && Number.isFinite(rawGb) && rawGb >= 0 ? rawGb : undefined;
+        const all =
+          job.pruneAll === true ||
+          job.env?.THERMITE_PRUNE_ALL === "1" ||
+          job.env?.THERMITE_PRUNE_ALL === "true";
+        const pruned = await provisioner.pruneCache({
+          ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
+          ...(all ? { all: true } : {}),
+        });
+        const meta = await collectRuntimeMeta(lastDeviceProbes);
+        return {
+          jobId,
+          runId,
+          machineId,
+          outcome: "ok",
+          cacheReclaimedBytes: pruned.reclaimedBytes,
+          runtimeCapabilities: meta.runtimeCapabilities,
+          ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),
+          finishedAt: now(),
+        };
+      }
+      const attemptArtifactsDir = join(workspaceDir, ".thermite-artifacts");
+      await mkdir(attemptArtifactsDir, { recursive: true });
       await mkdir(scratchDir, { recursive: true });
       let sha = commitRef;
       if (repoUrl && commitRef && jobToken) {
@@ -251,6 +452,16 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         };
         sha = (await fetchCommitFromControl(f)).commitSha;
       }
+      if (job.runtime) {
+        prepared = await provisioner.prepare({
+          jobId,
+          runtime: job.runtime,
+          workspaceDir,
+          skipImage: wall.capabilities.boundary !== "container",
+          signal: ac.signal,
+          onLine: (stream, line) => emit(stream, line.endsWith("\n") ? line : `${line}\n`, now()),
+        });
+      }
       alloc = await allocDevices(job.deviceIds, jobId);
       const timeoutMs = Math.max(1, deadlineAt - now());
       const l = job.limits;
@@ -260,23 +471,150 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         diskMb: l?.diskMb ?? 1024,
         ...(cpuCores !== undefined ? { cpuCores } : {}),
       };
-      const limits = { ...lim, maxProcs: l?.maxProcs ?? 64, timeoutMs };
+      const maxProcs = job.runtime?.maxProcs ?? l?.maxProcs ?? DEFAULT_MAX_PROCS;
+      const limits = { ...lim, maxProcs, timeoutMs };
       const laneId = job.laneId ?? "default";
-      zone = await wall.createZone({ runId, laneId, workspaceDir, scratchDir, limits });
+      const readOnlyMounts = [...alloc.readOnlyMounts, ...(prepared?.mounts ?? [])];
+      const envAllowlist = prepared?.hostEnvAllowlist ?? job.runtime?.hostEnvAllowlist;
+      zone = await wall.createZone({
+        runId,
+        laneId,
+        workspaceDir,
+        scratchDir,
+        ...(prepared?.image ? { image: prepared.image } : {}),
+        ...(alloc.containerDevices.length ? { devices: alloc.containerDevices } : {}),
+        ...(alloc.containerGroups.length ? { groups: alloc.containerGroups } : {}),
+        ...(job.runtime?.tmpfsMb !== undefined
+          ? { tmpfsMb: prepared?.tmpfsMb ?? job.runtime.tmpfsMb }
+          : {}),
+        ...(job.runtime?.tmpfsExec !== undefined
+          ? { tmpfsExec: prepared?.tmpfsExec ?? job.runtime.tmpfsExec }
+          : {}),
+        ...(readOnlyMounts.length ? { readOnlyMounts } : {}),
+        ...(envAllowlist?.length ? { envAllowlist } : {}),
+        limits,
+      });
       if (!zone.exec) throw new Error(`Wall ${wall.id} does not support exec`);
-      let seq = 0;
-      let live: Promise<void> = Promise.resolve();
-      const emit = (stream: "stdout" | "stderr", data: string, atMs: number) => {
-        if (!data) return;
-        const c = { jobId, machineId, stream, data, atMs, seq: ++seq };
-        live = live.then(() => opts.bus.publishLive(jobId, c)).catch(onErr("live"));
-      };
       const resourceEnv = buildResourceEnv(limits, l);
-      const env = { ...resourceEnv, ...alloc.env, ...job.env };
+      const artifactsEnvPath =
+        wall.capabilities.boundary === "container"
+          ? "/workspace/.thermite-artifacts"
+          : attemptArtifactsDir;
+      const env = {
+        ...resourceEnv,
+        THERMITE_ATTEMPT_ARTIFACTS: artifactsEnvPath,
+        ...alloc.env,
+        ...(prepared?.env ?? {}),
+        ...job.env,
+      };
+      const runtimeMeta = {
+        ...(prepared?.imageDigest ? { runtimeImageDigest: prepared.imageDigest } : {}),
+        ...(prepared ? { runtimeCacheHit: prepared.cacheHit } : {}),
+      };
+
+      if (job.steps && job.steps.length > 0) {
+        const stepResults: M.JobStepResult[] = [];
+        let abortedOutcome: M.JobOutcome | null = null;
+        let lastMetrics: M.MetricSamples | undefined;
+        let lastExitCode: number | null = 0;
+        let firstErrTxt: string | undefined;
+        let combinedStdout = "";
+
+        for (let i = 0; i < job.steps.length; i += 1) {
+          const step = job.steps[i];
+          if (!step) continue;
+          if (ac.signal.aborted) {
+            abortedOutcome = "cancelled";
+            break;
+          }
+          const remMs = Math.max(1, deadlineAt - now());
+          const stepTimeoutMs =
+            step.timeoutMs !== undefined ? Math.max(1, Math.min(step.timeoutMs, remMs)) : remMs;
+          const stepStart = now();
+          emit("stdout", `[step:${step.id}] kind=${step.kind} started\n`, stepStart);
+          const seqBefore = seq;
+          const onChunk: ContainerExecOptions["onChunk"] = (c) =>
+            emit(c.stream, `[step:${step.id}] ${c.data}`, c.atMs);
+          const ex = await (zone.exec as StreamExec)([...step.command], {
+            timeoutMs: stepTimeoutMs,
+            env,
+            signal: ac.signal,
+            onChunk,
+          });
+          if (seq === seqBefore) {
+            if (ex.stdout) emit("stdout", `[step:${step.id}] ${ex.stdout}`, now());
+            if (ex.stderr) emit("stderr", `[step:${step.id}] ${ex.stderr}`, now());
+          }
+          const stepEnd = now();
+          const stepOutcome = outcomeOf(ex, ac.signal.aborted);
+          const stepMetrics = stepOutcome === "ok" ? toMetrics(ex.stdout) : undefined;
+          const errTxt = ex.stderr || ex.stdout || `exit:${ex.exitCode ?? ex.signal}`;
+          combinedStdout += ex.stdout;
+          if (stepMetrics) lastMetrics = stepMetrics;
+          stepResults.push({
+            id: step.id,
+            kind: step.kind,
+            outcome: stepOutcome,
+            exitCode: ex.exitCode,
+            durationMs: Math.max(0, stepEnd - stepStart),
+            ...(stepMetrics ? { metrics: stepMetrics } : {}),
+            ...(stepOutcome !== "ok" ? { errorHash: sha256(errTxt), error: tailLine(errTxt) } : {}),
+          });
+          if (
+            stepOutcome === "timeout" ||
+            stepOutcome === "cancelled" ||
+            stepOutcome === "crash_infra"
+          ) {
+            abortedOutcome = stepOutcome;
+            lastExitCode = ex.exitCode;
+            firstErrTxt ??= errTxt;
+            break;
+          }
+          if (stepOutcome === "invalid") {
+            lastExitCode = ex.exitCode;
+            firstErrTxt ??= errTxt;
+            if (step.kind === "build" || step.kind === "check") {
+              for (let j = i + 1; j < job.steps.length; j += 1) {
+                const rem = job.steps[j];
+                if (!rem) continue;
+                stepResults.push({
+                  id: rem.id,
+                  kind: rem.kind,
+                  outcome: "skipped",
+                  detail: "Skipped: build/check failed",
+                });
+              }
+              break;
+            }
+          }
+        }
+
+        await live;
+        const outcome: M.JobOutcome =
+          abortedOutcome ?? (stepResults.some((s) => s.outcome === "invalid") ? "invalid" : "ok");
+        const artifactsDigest = sha256(`${sha ?? ""}:${combinedStdout}`);
+        return {
+          jobId,
+          runId,
+          machineId,
+          outcome,
+          exitCode: lastExitCode,
+          ...(outcome !== "ok" && firstErrTxt
+            ? { errorHash: sha256(firstErrTxt), error: tailLine(firstErrTxt) }
+            : {}),
+          ...(lastMetrics ? { metrics: lastMetrics } : {}),
+          ...runtimeMeta,
+          stepResults,
+          artifactsDigest,
+          finishedAt: now(),
+        };
+      }
+
+      const seqBefore = seq;
       const onChunk: ContainerExecOptions["onChunk"] = (c) => emit(c.stream, c.data, c.atMs);
       const exOpts = { timeoutMs, env, signal: ac.signal, onChunk };
       const ex = await (zone.exec as StreamExec)([...(job.command ?? ["true"])], exOpts);
-      if (seq === 0) {
+      if (seq === seqBefore) {
         if (ex.stdout) emit("stdout", ex.stdout, now());
         if (ex.stderr) emit("stderr", ex.stderr, now());
       }
@@ -288,8 +626,9 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       const artifactsDigest = sha256(`${sha ?? ""}:${ex.stdout}`);
       const err = outcome === "invalid" ? { errorHash: sha256(errTxt) } : {};
       const m = metrics ? { metrics } : {};
-      return { ...base, ...err, ...m, artifactsDigest, finishedAt: now() };
+      return { ...base, ...err, ...m, ...runtimeMeta, artifactsDigest, finishedAt: now() };
     } catch (err) {
+      await live;
       const error = err instanceof Error ? err.message : String(err);
       const outcome: M.JobOutcome = ac.signal.aborted ? "cancelled" : "crash_infra";
       const [errorHash, finishedAt] = [sha256(error), now()];
@@ -297,6 +636,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     } finally {
       if (zone) await zone.destroy().catch(onErr("zone_destroy"));
       if (alloc) await alloc.release().catch(onErr("device_release"));
+      if (prepared) await prepared.release().catch(onErr("runtime_release"));
       await rm(jobDir, { recursive: true, force: true }).catch(onErr("cleanup"));
     }
   }
@@ -360,7 +700,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     async start() {
       await mkdir(opts.workRoot, { recursive: true });
       for (const [id, res] of await loadDedup(opts.dedupStatePath)) completed.set(id, res);
-      const proof = await runActiveWallSelfTest(wall, opts.selfTestTargets);
+      const containerEngine = await detectWallEngine();
+      const proof = await runActiveWallSelfTest(wall, opts.selfTestTargets, opts.gitProbe, {
+        devicePlugins: plugins,
+        ...(containerEngine ? { containerEngine } : {}),
+      });
+      lastDeviceProbes = proof.deviceProbes ?? [];
       await opts.onWallChecked?.(proof);
       if (!proof.passed) throw new Error(`Wall ${wall.id} self-test failed: ${proof.detail}`);
       running = true;

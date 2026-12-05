@@ -250,19 +250,25 @@ describe("Campaign Run Home (Control + CLI)", () => {
         ...e1,
         ...e2,
         scratchRoot: path.join(env.tmp, "s"),
-        async runJob(job, ctx) {
-          if (ctx.goalId === "speed" && !sawMeas) {
+        async runJob(_job, ctx) {
+          assert.equal(ctx.steps?.length, 3);
+          if (!sawMeas) {
             sawMeas = true;
-            assert.equal(job.goalId, "speed");
             const live = await env.client.call("runs.get", { runId });
             assert.equal(live.goals?.find((g) => g.id === "speed")?.status, "measuring");
-            assert.equal(live.goalSummary?.measuring, 1);
-            assert.match(live.progressSummary ?? "", /1 measuring/);
+            assert.equal(live.goalSummary?.measuring, 3);
+            assert.match(live.progressSummary ?? "", /3 measuring/);
           }
           const m = { primary: tokVal, extra: { tok_s: tokVal } };
-          return ctx.goalId === "speed"
-            ? { outcome: "ok", passed: true, metrics: m }
-            : { outcome: "ok", passed: true };
+          return {
+            outcome: "ok",
+            passed: true,
+            stepResults: [
+              { id: "tests", kind: "goal", outcome: "ok", exitCode: 0 },
+              { id: "speed", kind: "goal", outcome: "ok", exitCode: 0, metrics: m },
+              { id: "review_doc", kind: "goal", outcome: "ok", exitCode: 0 },
+            ],
+          };
         },
         async onAdvisor(ef) {
           if (ef.role === "reviewer")
@@ -286,6 +292,7 @@ describe("Campaign Run Home (Control + CLI)", () => {
 
       const a1 = await engine.runGoalAttempt({ ...req0, laneId: "lane-1", attemptId: "g-att-1" });
       assert.equal(sawMeas, true);
+      assert.ok(a1.verdict);
       assert.equal("metricDelta" in a1.verdict ? a1.verdict.metricDelta : undefined, undefined);
       const after1 = await env.client.call("runs.get", { runId });
       assertNoScalars(after1, "goal-after1");

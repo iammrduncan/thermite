@@ -44,14 +44,16 @@
 
   --good: #14710a;
   --good-tint: #e6f6e4;
+  --good-edge: #9ad694;
   --working: #036a96;
   --working-tint: #e3f3fa;
+  --working-edge: #92cde6;
   --needs: #a34d14;
   --needs-tint: #fceddc;
   --needs-card: #fff6eb;
   --needs-edge: #e2b684;
   --wrong: #cb3a2a;
-  --wrong-tint: #fdeae8;
+  --wrong-tint: #fff0ee;
   --wrong-edge: #e9a8a0;
   --idle: #595575;
   --idle-tint: #ede9da;
@@ -61,7 +63,7 @@
   --grid: #dcd7c4;
   --diff-add-bg: #e6f6e4;
   --diff-add-ink: #14710a;
-  --diff-del-bg: #fdeae8;
+  --diff-del-bg: #fff0ee;
   --diff-del-ink: #cb3a2a;
   --toast: #1f1f1f;
   --toast-foreground: #fffbeb;
@@ -109,15 +111,17 @@
 
     --good: #50fa7b;
     --good-tint: #1e3a2b;
+    --good-edge: #31704d;
     --working: #8be9fd;
     --working-tint: #1d3544;
+    --working-edge: #356a85;
     --needs: #ffb86c;
     --needs-tint: #3d3022;
     --needs-card: #362a1f;
     --needs-edge: #7c5c33;
     --wrong: #ff5555;
     --wrong-tint: #402229;
-    --wrong-edge: #7d3842;
+    --wrong-edge: #8a3e49;
     --idle: #9aa7d8;
     --idle-tint: #343746;
     --idle-dot: #9aa7d8;
@@ -174,15 +178,17 @@
 
   --good: #50fa7b;
   --good-tint: #1e3a2b;
+  --good-edge: #31704d;
   --working: #8be9fd;
   --working-tint: #1d3544;
+  --working-edge: #356a85;
   --needs: #ffb86c;
   --needs-tint: #3d3022;
   --needs-card: #362a1f;
   --needs-edge: #7c5c33;
   --wrong: #ff5555;
   --wrong-tint: #402229;
-  --wrong-edge: #7d3842;
+  --wrong-edge: #8a3e49;
   --idle: #9aa7d8;
   --idle-tint: #343746;
   --idle-dot: #9aa7d8;

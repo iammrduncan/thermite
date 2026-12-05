@@ -3058,7 +3058,7 @@ test("join.sh Linux --wall container auto-installs podman, generates NVIDIA CDI 
   );
   await writeFile(
     join(fakeBin, "apt-get"),
-    `#!/bin/sh\nprintf 'apt-get %s\\n' "$*" >> "${actionLog}"\nfor a in "$@"; do\n  if [ "$a" = "podman" ]; then\n    cat > "${fakeBin}/podman" <<'P'\n#!/bin/sh\nprintf 'podman %s\\n' "$*" >> "${actionLog}"\nif [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 1; fi\nexit 0\nP\n    chmod 0755 "${fakeBin}/podman"\n  fi\ndone\nexit 0\n`,
+    `#!/bin/sh\nprintf 'apt-get %s\\n' "$*" >> "${actionLog}"\nfor a in "$@"; do\n  if [ "$a" = "podman" ]; then\n    cat > "${fakeBin}/podman" <<'P'\n#!/bin/sh\nprintf 'podman %s\\n' "$*" >> "${actionLog}"\nif [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 1; fi\nexit 0\nP\n    chmod 0755 "${fakeBin}/podman"\n  elif [ "$a" = "git" ]; then\n    cat > "${fakeBin}/git" <<'G'\n#!/bin/sh\nprintf 'git version 2.47.0\\n'\nexit 0\nG\n    chmod 0755 "${fakeBin}/git"\n  fi\ndone\nexit 0\n`,
     "utf8",
   );
   await writeFile(
@@ -3116,6 +3116,7 @@ test("join.sh Linux --wall container auto-installs podman, generates NVIDIA CDI 
       { env: baseEnv },
     );
     assert.equal(dryRoot.status, 0, dryRoot.stderr);
+    assert.ok(dryRoot.stdout.includes("Git: install git via apt-get"));
     assert.ok(dryRoot.stdout.includes("Container engine: install podman via apt-get"));
     assert.ok(dryRoot.stdout.includes("nvidia-ctk"));
     assert.ok(dryRoot.stdout.includes("docker.io/library/alpine:3.20"));
@@ -3157,6 +3158,7 @@ test("join.sh Linux --wall container auto-installs podman, generates NVIDIA CDI 
     assert.equal(rootOk.status, 0, rootOk.stderr);
     const log = await readFile(actionLog, "utf8");
     assert.ok(log.includes("apt-get install -y -qq podman"), log);
+    assert.ok(log.includes("apt-get install -y -qq git"), log);
     assert.ok(log.includes(`nvidia-ctk cdi generate --output=${cdiPath}`), log);
     assert.ok(log.includes("podman pull docker.io/library/alpine:3.20"), log);
     assert.ok(log.includes("thermite join --pair thm_pair_v1_podman_ok --wall container"), log);

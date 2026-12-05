@@ -64,10 +64,30 @@ describe("Pluggable CSS themes (bundled themes, CSS-only loader, settings valida
       assert.match(sanitized.hash, /^[0-9a-f]{12}$/);
       assert.ok(sanitized.css.includes(":root.light"), `${item.slug} must style :root.light`);
       assert.ok(sanitized.css.includes(":root.dark"), `${item.slug} must style :root.dark`);
-      assert.ok(
-        sanitized.css.includes("--surface-header:"),
-        `${item.slug} must define --surface-header`,
-      );
+      for (const token of [
+        "--surface-header",
+        "--sidebar",
+        "--border",
+        "--good",
+        "--good-tint",
+        "--good-edge",
+        "--working",
+        "--working-tint",
+        "--working-edge",
+        "--needs",
+        "--needs-tint",
+        "--needs-card",
+        "--needs-edge",
+        "--wrong",
+        "--wrong-tint",
+        "--wrong-edge",
+      ]) {
+        const occurrences = sanitized.css.match(new RegExp(`${token}:`, "g"))?.length ?? 0;
+        assert.ok(
+          occurrences >= 3,
+          `${item.slug} must define ${token} in light, @media dark, and :root.dark (found ${occurrences})`,
+        );
+      }
       assert.ok(
         sanitized.css.includes(item.tokenSnippet),
         `${item.slug} must preserve expected palette token ${item.tokenSnippet}`,

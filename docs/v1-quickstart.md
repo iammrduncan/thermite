@@ -104,8 +104,8 @@ curl -fsSL https://usethermite.com/join.sh | sh -s -- \
 What happens automatically during join:
 1. **Non-destructive preflight & confirmation:** Calls `GET <control>/v1/health` and `POST <control>/v1/machines/preflight` before installing anything or burning the token, then lists missing downloads (Node.js `>= 22.19`, thin runner bundle) and the enrollment target and prompts `[y/N]` before making changes. Pass `-y` / `--yes` (or `THERMITE_YES=1`) for unattended/non-interactive joins, or `--dry-run` to inspect without prompting.
 2. **Thin runner bootstrap:** When `thermite` is not yet installed on the machine, `join.sh` verifies Node.js `>= 22.19` and installs only the thin runner bundle (`core`, `runner`, `cli`) to `THERMITE_RUNNER_APP_DIR` (defaults to `/var/lib/thermite/runner` config dir on macOS to match `deploy/launchd/com.usethermite.runner.plist`).
-3. **Hardware device probe:**
-   - **Linux:** `device-cpu` (cores/RAM/arch) and `device-cuda` (`nvidia-smi` GPUs, VRAM, driver, CDI readiness); defaults to `--wall container`.
+3. **Generic baseline prerequisites & hardware device probe (zero per-campaign host toolchains):**
+   - **Linux:** Ensures baseline `git` + `podman` (defaults to `--wall container`), runs `nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` when NVIDIA drivers are detected, checks Linux non-root `video`/`render`/`dialout` group membership for AMD ROCm / Vulkan / serial device passthrough, bundles optional `device-rocm`/`device-vulkan` runner plugins alongside built-in `device-cpu` and `device-cuda`, and prints an honest `Devices / CDI` readiness summary before enrollment. Per-campaign compilers and SDKs (CUDA/Zig, ROCm/PyTorch, Rust, embedded toolchains) live declaratively in `thermite.yaml` `runtime:` rather than snowflake host installs.
    - **macOS Apple Silicon:** `device-cpu` and native **`device-metal`** (Apple Silicon GPU, unified memory, and MLX availability) running natively via `launchd` (`--wall host` default) without container GPU limitations.
 4. **Wall self-test:** Runs the fail-closed wall isolation `selfTest()` before registering.
 5. **Zero-YAML Ed25519 NKey enrollment:** Invokes `thermite join --wall <mode> --config-dir <dir>`, minting a local Ed25519 NKey (`runner.nk`, `0600`) whose private seed stays on disk, registering only its public key via `POST /v1/machines/enroll`, receiving a scoped `runner:<machineId>` NATS credential, and connecting over direct NATS TLS (`:4222`) or WebSocket fallback (`wss://<control>/nats`).
@@ -259,6 +259,51 @@ resources:
     - { machine_id: mach_gpu_b, cpu_cores: 8, memory_mb: 16384, gpu_count: 1 }
 ```
 
+### Declarative Campaign Runtime Environments, Named Artifacts & Shared-Workspace Goals
+
+After a one-command `join.sh` baseline join (`git`, `podman`, CDI/device groups, `thermite-runner`), a single machine can run heterogeneous campaigns dynamically via an optional `runtime:` block in `thermite.yaml`:
+
+- **Simple default (`runtime.bootstrap: true`):** In **Campaigns › New campaign**, **Runtime Environment** stays tucked inside the collapsed **Advanced (build, metrics, runtime & guards)** fold (`Runtime: Auto (Bootstrap)`). By default, **Let bootstrap choose runtime** is ON alongside an optional **Runtime guidance** hint (for example `"CUDA 12.9 sm_70, Zig 0.17.0, Python 3.11"`). Teacher inspects the repository and matched runner capabilities, chooses among the runner default, an OCI image, a repo `Dockerfile`, or an inline `dockerfile_inline` (`<= 16 KiB`), and presents it in **Bootstrap Confirmation** (`BootstrapView` / `runs.get` / `runs.confirm_bootstrap`) where you can switch modes or edit the Dockerfile before any container build runs.
+- **Manual override & two-phase security wall:** Uncheck **Let bootstrap choose runtime** (or declare `runtime:` directly in YAML) to pin an OCI `image`, a repo `dockerfile`, or an inline `dockerfile_inline` (mutually exclusive). Runners execute a **two-phase** boundary:
+  1. **Online `prepare_runtime` (zero secrets, zero devices):** Pulls/inspects `runtime.image` or builds the epoch's immutable Judge-snapshotted `Dockerfile` / `dockerfile_inline` (`runtime.dockerfile` is auto-excluded from worker `editable_paths`) into a content-addressed local digest (`localhost/thermite-rt:<hash16>`), streaming live progress to the focused **Preparing runtime** screen.
+  2. **Offline execution (`--network=none`):** Runs candidate builds, checks, and Judge evaluations strictly offline (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`, `512m` `/tmp` and `1024` pids defaults) against the pinned `@sha256:...` digest, with device plugins (`device-cuda`, `device-rocm`, `device-vulkan`) supplying vendor-neutral `--device` / `--group-add` passthrough.
+- **Named read-only host artifacts (never raw host paths):** Runners register local aliases in `runner.json` (`"artifacts": { "models/llama-3": "/srv/artifacts/llama-3" }`) and advertise only logical metadata (`name`, `kind`, `sizeBytes`, `available`). Campaigns mount them `:ro` under `/artifacts/`, `/models/`, or `/data/` with optional env-var binding (`campaigns.dry_run` checks readiness before launch). Under `--wall host`, `runtime.host_env_allowlist` forwards non-secret host variables only when also allowed by runner-local `allowedHostEnv`.
+- **Single-build shared-workspace Goal mode:** Multi-goal attempts run `build` (1×), `check` (1×), and `goals 1..N` sequentially inside one shared `/workspace` + `$THERMITE_ATTEMPT_ARTIFACTS` directory under one device lease so downstream verification goals can inspect receipts written by earlier goals without rebuilding N times.
+
+```yaml
+name: kernel-bench-v1
+mode: goal
+repo: https://github.com/org/kernel-bench.git
+device: cuda
+runtime:
+  # Pick at most one: image, dockerfile, or dockerfile_inline (<= 16 KiB)
+  dockerfile_inline: |
+    FROM nvidia/cuda:12.9.0-devel-ubuntu24.04
+    RUN apt-get update && apt-get install -y --no-install-recommends python3
+  tmpfs_mb: 1024          # default 512 (64..16384); set tmpfs_exec: true only if needed
+  max_procs: 1024         # default 1024 (64..8192)
+  mounts:
+    - { artifact: models/llama-3, target: /models/llama-3, env: MODEL_PATH }
+  env:
+    OPTIMIZE_ARCH: sm_70
+build: zig build -Doptimize=fast
+check: zig build test
+goals:
+  - { id: smoke, run: "python3 bench.py smoke --out $THERMITE_ATTEMPT_ARTIFACTS/smoke.json" }
+  - { id: verify, run: "python3 bench.py verify --dir $THERMITE_ATTEMPT_ARTIFACTS", review: true }
+```
+
+```sh
+# Confirm a Teacher-proposed runtime (or override with an inline Dockerfile / reset with null)
+thermite runs confirm-bootstrap <runId> --runtime '{"dockerfile_inline":"FROM python:3.12-slim\nRUN pip install numpy\n"}'
+
+# Edit runtime.image mid-run as a Tier 3 Judge-epoch edit (re-baselines cleanly)
+thermite edit <runId> --image ghcr.io/org/cuda-env@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --confirm-comparability-break
+
+# Reclaim unused runtime container images on a runner without disturbing active jobs (also in Compute UI)
+thermite machines prune-cache <machineId>
+```
+
 ### Knowledge Base Auto-Collections, Briefings & Run Journal
 
 - **Campaign collection & grants:** `campaigns.create` automatically creates a campaign KB collection and applies any `readableCollectionIds` (or YAML `knowledge.readable_collections`) grants. Use **Knowledge** to browse collection item counts and recent items immediately without typing a query, inspect full item bodies and version history (`kb.item_get`), and manage **Reads** / **Read by** grants (`kb.grants_list`, `kb.grant_create`, `kb.grant_revoke`).
@@ -392,7 +437,7 @@ thermite runs directives-mutate --run-id <runId> --action add --kind focus --ins
 Every run snapshots its own authoritative campaign manifest (`campaignYaml`, `campaignRevision`, `judgeEpoch`, `judgeContractDigest`, and pinned `repoId`) inside `thermite_events` so editing a run never mutates `thermite_campaigns.yaml` or sibling runs. All edits follow a 4-tier mutability contract (`@thermite/core/campaign`):
 
 - **Tier 1 (`runtime`) & Tier 2 (`scope`):** Live runtime knobs (`models`, `resources`, `limits`, `git`, `live`) and execution scope (`editable_paths`, `objective`, `limits.{timeoutMs,memoryMb}`, `score.{minEffect,equivalenceBand}`, observational metrics, `knowledge` scope) preserve numerical comparability and save in one step (`next_attempt` by default, or opt-in `apply_now` which aborts only in-flight worker turns and never interrupts Judge jobs).
-- **Tier 3 (`judge`):** Evaluation contract edits (`build`, `run`, `check`, `score.{metric,direction}`, `goals`, `guards`, `cases`, `reviewPanel`, `device`, research `topic`/`questions`/`seeds`) require the `runs:edit_judge` capability (matched automatically by `autonomous_delegate`'s `runs:*` and `owner`'s `*`; denied to default `operator` unless granted) and `confirmComparabilityBreak: true` when the current epoch has attempts. Control bumps `judgeEpoch`, re-materializes the read-only Judge snapshot outside worker worktrees, carries forward champion code while scoping KPI rollups to the active epoch, and runs a Judge-only Epoch Baseline (1 paired block by default, or 3-block `runAACalibration` with `--calibrate-aa`) before spending Epoch `E+1` worker tokens.
+- **Tier 3 (`judge`):** Evaluation contract edits (`build`, `run`, `check`, `score.{metric,direction}`, `goals`, `guards`, `cases`, `reviewPanel`, `device`, `runtime.*`, research `topic`/`questions`/`seeds`) require the `runs:edit_judge` capability (matched automatically by `autonomous_delegate`'s `runs:*` and `owner`'s `*`; denied to default `operator` unless granted) and `confirmComparabilityBreak: true` when the current epoch has attempts. Control bumps `judgeEpoch`, re-materializes the read-only Judge snapshot outside worker worktrees, carries forward champion code while scoping KPI rollups to the active epoch, and runs a Judge-only Epoch Baseline (1 paired block by default, or 3-block `runAACalibration` with `--calibrate-aa`) before spending Epoch `E+1` worker tokens.
 - **Tier 4 (`immutable`):** Identity fields (`mode`, `repo`, `campaignId`, `knowledge.collectionId`) stay immutable — use **Clone as new run** to launch a fresh run pre-hydrated with the modified YAML.
 
 In the Web UI, open **`⋯ → Config`** in the Run Workspace topbar (or follow deep link `#/runs/<runId>?config=paths|commands|limits|yaml|history`) for the lossless **Structured ↔ Raw YAML ↔ History (N)** slide-over drawer. When a run pauses on `Disallowed editable path(s)`, `build_loop`, or `invalid_yaml`, a top recovery banner offers a 2-click **`Edit editable paths` → `+ Add <path>` → `Save & resume`** flow that resolves eligible non-audit blocker needs cleanly without touching `audit_hold` or `approval` holds. Read-only `viewer` grants and `completed`/`closed` runs open a clean **`Overview | YAML | History (N)`** inspection drawer.

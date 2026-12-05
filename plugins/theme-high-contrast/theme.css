@@ -44,14 +44,16 @@
 
   --good: #005c22;
   --good-tint: #ddf7e5;
+  --good-edge: #006626;
   --working: #003cb3;
   --working-tint: #ddeaff;
+  --working-edge: #0047cc;
   --needs: #753900;
   --needs-tint: #ffefc7;
   --needs-card: #fff7e0;
-  --needs-edge: #8c5a00;
+  --needs-edge: #7c4d00;
   --wrong: #a30000;
-  --wrong-tint: #ffe0e0;
+  --wrong-tint: #ffebeb;
   --wrong-edge: #b30000;
   --idle: #333333;
   --idle-tint: #ebebeb;
@@ -61,7 +63,7 @@
   --grid: #999999;
   --diff-add-bg: #ddf7e5;
   --diff-add-ink: #005c22;
-  --diff-del-bg: #ffe0e0;
+  --diff-del-bg: #ffebeb;
   --diff-del-ink: #a30000;
   --toast: #000000;
   --toast-foreground: #ffffff;
@@ -109,15 +111,17 @@
 
     --good: #63ff95;
     --good-tint: #0a381b;
+    --good-edge: #38d970;
     --working: #7cc4ff;
     --working-tint: #0b2c52;
+    --working-edge: #4da6ff;
     --needs: #ffd84d;
     --needs-tint: #3d2e00;
     --needs-card: #332600;
     --needs-edge: #cca300;
-    --wrong: #ff7a7a;
-    --wrong-tint: #470f0f;
-    --wrong-edge: #cc3333;
+    --wrong: #ff8a8a;
+    --wrong-tint: #3d0c0c;
+    --wrong-edge: #f05656;
     --idle: #d4d4d4;
     --idle-tint: #1f1f1f;
     --idle-dot: #e0e0e0;
@@ -126,8 +130,8 @@
     --grid: #595959;
     --diff-add-bg: #0a381b;
     --diff-add-ink: #63ff95;
-    --diff-del-bg: #470f0f;
-    --diff-del-ink: #ff7a7a;
+    --diff-del-bg: #3d0c0c;
+    --diff-del-ink: #ff8a8a;
     --toast: #ffffff;
     --toast-foreground: #000000;
   }
@@ -174,15 +178,17 @@
 
   --good: #63ff95;
   --good-tint: #0a381b;
+  --good-edge: #38d970;
   --working: #7cc4ff;
   --working-tint: #0b2c52;
+  --working-edge: #4da6ff;
   --needs: #ffd84d;
   --needs-tint: #3d2e00;
   --needs-card: #332600;
   --needs-edge: #cca300;
-  --wrong: #ff7a7a;
-  --wrong-tint: #470f0f;
-  --wrong-edge: #cc3333;
+  --wrong: #ff8a8a;
+  --wrong-tint: #3d0c0c;
+  --wrong-edge: #f05656;
   --idle: #d4d4d4;
   --idle-tint: #1f1f1f;
   --idle-dot: #e0e0e0;
@@ -191,8 +197,8 @@
   --grid: #595959;
   --diff-add-bg: #0a381b;
   --diff-add-ink: #63ff95;
-  --diff-del-bg: #470f0f;
-  --diff-del-ink: #ff7a7a;
+  --diff-del-bg: #3d0c0c;
+  --diff-del-ink: #ff8a8a;
   --toast: #ffffff;
   --toast-foreground: #000000;
 }

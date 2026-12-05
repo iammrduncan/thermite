@@ -1,8 +1,30 @@
+import { existsSync } from "node:fs";
+import type {
+  DeviceRuntimeHints,
+  DeviceSelfTestContext,
+  DeviceSelfTestReport,
+} from "@thermite/core/plugin";
 import type { DevicePluginWithTelemetry, ExecProbe } from "./device-cpu.ts";
 import { createAllocationTracker, defaultExecProbe, runDeviceMeasure } from "./device-cpu.ts";
-export type CudaDeviceOptions = Readonly<{ execProbe?: ExecProbe; drainMaxUtilPct?: number }>;
+
+export type CudaDeviceOptions = Readonly<{
+  execProbe?: ExecProbe;
+  drainMaxUtilPct?: number;
+  exists?: (p: string) => boolean;
+  cdiPaths?: readonly string[];
+}>;
 type R1 = { index: string; id: string; name: string; mem?: number; used?: number };
 type Row = Readonly<R1 & { util?: number; temp?: number; driver?: string }>;
+const DEFAULT_CDI_PATHS = ["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvidia.yaml"] as const;
+const CUDA_RUNTIME_HINTS: DeviceRuntimeHints = {
+  baseImages: [
+    "nvcr.io/nvidia/cuda:12.8.0-devel-ubuntu24.04",
+    "docker.io/nvidia/cuda:12.6.3-devel-ubuntu24.04",
+  ],
+  defaultTmpfsMb: 1024,
+  defaultMaxProcs: 1024,
+  notes: "CUDA GPUs are passed into containers via NVIDIA CDI (nvidia.com/gpu=<idx>).",
+};
 const GPU_Q =
   "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,driver_version";
 const [APPS_Q, FMT] = ["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"];
@@ -25,6 +47,8 @@ const parseCsv = (stdout: string): Row[] =>
   });
 export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWithTelemetry {
   const [exec, maxUtil] = [opts?.execProbe ?? defaultExecProbe, opts?.drainMaxUtilPct ?? 15];
+  const exists = opts?.exists ?? existsSync;
+  const cdiPaths = opts?.cdiPaths ?? DEFAULT_CDI_PATHS;
   const tr = createAllocationTracker(1);
   const gpus = () => exec(["nvidia-smi", GPU_Q, FMT]).then((r) => (r.ok ? parseCsv(r.stdout) : []));
   const apps = async (idx: readonly string[]) => {
@@ -35,6 +59,7 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
   return {
     id: "device-cuda",
     version: "1.0.0",
+    runtimeHints: CUDA_RUNTIME_HINTS,
     async probe() {
       return (await gpus()).map((r) => {
         const capabilities = r.driver ? ["cuda", "gpu", `driver:${r.driver}`] : ["cuda", "gpu"];
@@ -49,7 +74,12 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
       if (rows.length && target.some((id) => !rows.some((r) => r.id === id)))
         throw new Error("Unknown CUDA device");
       const [v, t] = [target.map(cudaIdx).join(","), target.join(",")];
-      return tr.acquire(target, jobId, { CUDA_VISIBLE_DEVICES: v, THERMITE_DEVICE_IDS: t });
+      const base = tr.acquire(target, jobId, { CUDA_VISIBLE_DEVICES: v, THERMITE_DEVICE_IDS: t });
+      return {
+        ...base,
+        containerDevices: target.map((id) => `nvidia.com/gpu=${cudaIdx(id)}`),
+        containerGroups: [],
+      };
     },
     async checkDrained(ids) {
       const target = ids.map(toId);
@@ -67,6 +97,60 @@ export function createCudaDevicePlugin(opts?: CudaDeviceOptions): DevicePluginWi
       const env: Record<string, string> = { THERMITE_DEVICE_IDS: s.deviceIds.join(",") };
       if (s.deviceIds.length) env.CUDA_VISIBLE_DEVICES = s.deviceIds.map(cudaIdx).join(",");
       return runDeviceMeasure(s, sig, env);
+    },
+    async selfTest(ctx: DeviceSelfTestContext): Promise<DeviceSelfTestReport> {
+      const rows = await gpus();
+      if (!rows.length) {
+        return {
+          ok: false,
+          devicePluginId: "device-cuda",
+          probes: { nvidia_smi: "unavailable" },
+          detail: "nvidia-smi unavailable or no CUDA GPUs detected.",
+        };
+      }
+      const driver = rows[0]?.driver;
+      const smiVal = driver ? `ok (driver ${driver})` : "ok";
+      if (ctx.wallBoundary !== "container") {
+        return {
+          ok: true,
+          devicePluginId: "device-cuda",
+          probes: { nvidia_smi: smiVal },
+          detail: driver ? `Host CUDA ready · driver ${driver}` : "Host CUDA ready",
+        };
+      }
+      const foundCdi = cdiPaths.find((p) => {
+        try {
+          return exists(p);
+        } catch {
+          return false;
+        }
+      });
+      if (!foundCdi) {
+        return {
+          ok: false,
+          devicePluginId: "device-cuda",
+          probes: { nvidia_smi: smiVal, cdi_spec: "missing: /etc/cdi/nvidia.yaml" },
+          detail:
+            "CUDA container passthrough unavailable: /etc/cdi/nvidia.yaml not found. Run 'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml' and reverify.",
+        };
+      }
+      const listed = await exec(["nvidia-ctk", "cdi", "list"]);
+      if (!listed.ok || !listed.stdout.includes("nvidia.com/gpu=")) {
+        const why = listed.stderr.trim() || "no nvidia.com/gpu= entries listed";
+        return {
+          ok: false,
+          devicePluginId: "device-cuda",
+          probes: { nvidia_smi: smiVal, cdi_spec: foundCdi, cdi_list: `failed: ${why}` },
+          detail:
+            "CUDA CDI spec invalid or incomplete. Run 'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml' and reverify.",
+        };
+      }
+      return {
+        ok: true,
+        devicePluginId: "device-cuda",
+        probes: { nvidia_smi: smiVal, cdi_spec: foundCdi, cdi_list: "ok" },
+        detail: driver ? `CDI ready · driver ${driver}` : "CDI ready",
+      };
     },
     telemetry: async () =>
       Promise.all(

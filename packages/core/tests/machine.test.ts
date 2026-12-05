@@ -154,8 +154,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 28 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 28);
+test("all 29 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 29);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 8);
 
@@ -207,6 +207,17 @@ test("all 28 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         runId: "r-priv",
         yaml: "name: c1\nmode: hill_climb\n",
         actor: OWNER,
+      },
+    },
+    {
+      now: 1009,
+      event: {
+        type: "run.runtime_prepare_updated",
+        runId: "r-priv",
+        status: "preparing",
+        stage: "prepare_image",
+        machineId: "m1",
+        image: "ghcr.io/acme/cuda:12.9",
       },
     },
     {

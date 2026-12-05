@@ -101,6 +101,9 @@ export function createCpuDevicePlugin(opts?: CpuDeviceOptions): DevicePluginWith
     allocate,
     checkDrained: async (ids) => drain(ids),
     measure,
+    async selfTest() {
+      return { ok: true, devicePluginId: "device-cpu", probes: { cpu: "ok" } };
+    },
     async telemetry() {
       const load = (loadAvg()[0] ?? 0) / Math.max(1, os.cpus().length);
       const utilizationPct = Math.min(100, Math.max(0, Math.round(load * 100)));

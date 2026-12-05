@@ -1,7 +1,7 @@
 # Thermite v1 — Gate 2 Research Directive: P2P Runners (WebRTC DataChannel + WireGuard / Tailscale)
 
 **Status:** Gate 2 research deliverable (`2026-11-30`) on branch `v1` (`HEAD 9af4ab7a`, Node `v22.23.4`) — **Gate 5 decisions locked `2026-12-01`** ([`decisions.md` §4](../decisions.md#4-post-goal-0-owner-decisions-p2p-runners-2026-12-01), [`phases/_completed/p2p-runners.md` §5](../phases/_completed/p2p-runners.md#5-open-questions--owner-sign-off-gate-5--locked-2026-12-01)). Zero production code changes.  
-**Companion docs:** [Decisions](../decisions.md) · [Process](../process.md) · [NATS + Sans-I/O Contract](./sansio-nats-contract.md) · [Onboarding & MVP](./onboarding-and-mvp.md) · [Phase Doc (`p2p-runners.md`)](../phases/_completed/p2p-runners.md) · [Interactive Mockup](../mockups/p2p-runners.html)
+**Companion docs:** [Decisions](../decisions.md) · [Process](../process.md) · [NATS + Sans-I/O Contract](./sansio-nats-contract.md) · [Onboarding & MVP](./onboarding-and-mvp.md) · [Phase Doc (`p2p-runners.md`)](../phases/_completed/p2p-runners.md) · [Interactive Mockup](../mockups/_completed/p2p-runners.html)
 
 ---
 

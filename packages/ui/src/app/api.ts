@@ -1,6 +1,6 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
-import type { InputOf, OutputOf, ThemeMeta } from "@thermite/core/api";
+import type { CampaignRuntimeInput, InputOf, OutputOf, ThemeMeta } from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
 import type {
   GitCheckMatchedCredential,
@@ -17,6 +17,15 @@ import type { DeviceInfo, ResourceAllocation } from "@thermite/core/machine";
 import type { PolicyGrant as CorePolicyGrant } from "@thermite/core/policy";
 
 export {
+  DEFAULT_RUNTIME_MAX_PROCS,
+  DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
+  DEFAULT_RUNTIME_TMPFS_EXEC,
+  DEFAULT_RUNTIME_TMPFS_MB,
+  isUnpinnedRuntimeImage,
+  MAX_DOCKERFILE_INLINE_BYTES,
+  MAX_RUNTIME_GUIDANCE_CHARS,
+} from "@thermite/core/campaign";
+export {
   hostsMatchWithAliases,
   matchGitCredential,
   normalizeGitHost,
@@ -32,25 +41,39 @@ export type {
   BootstrapGoalSpec,
   BootstrapProposal,
   BootstrapStatus,
+  CampaignRuntimeMount,
+  CampaignRuntimeSpec,
   ComputeMachineRef,
   ComputePoolValidationInput,
   ComputePoolValidationResult,
   ComputeRunRef,
   GuardMetric,
   GuardOp,
+  JobStepKind,
+  JobStepOutcome,
+  JobStepResult,
+  MachineArtifactInfo,
+  MachineDeviceProbe,
   MachineResourceAllocation,
+  MachineRuntimeCapabilities,
   MetricDirection,
   MetricSpec,
   ModelApplyMode,
   ModelRole,
   ModelSpec,
+  ModeRuntimePolicy,
+  ModeRuntimeRequirements,
   ReasoningEffort,
   RunBootstrapState,
   RunBriefingEntry,
   RunKbConfig,
   RunModelConfig,
   RunModelConfigPatch,
+  RunRuntimePrepareState,
   RunStatus,
+  RuntimeImagePolicyMode,
+  RuntimePrepareStage,
+  RuntimePrepareStatus,
 } from "@thermite/core/machine";
 export {
   deviceMatchesPool,
@@ -60,11 +83,13 @@ export {
   machineMatchesDevicePool,
   resolveAdvisorModelSpec,
   resolveCombinerModelSpec,
+  resolveModeRuntimeRequirements,
   resolveRunModelSpec,
   resolveTeacherModelSpecs,
   validateComputePoolMatch,
 } from "@thermite/core/machine";
 export type {
+  CampaignRuntimeInput,
   DeviceInfo,
   GitCheckMatchedCredential,
   GitCheckResult,
@@ -102,6 +127,8 @@ export type RetryBootstrapResult = OutputOf<"runs.retry_bootstrap">;
 export type BootstrapLogResult = Readonly<{ runId: S; entries: readonly LiveMessage[] }>;
 export type NeedSummary = OutputOf<"needs.list">["needs"][number];
 export type MachineSummary = OutputOf<"machines.list">["machines"][number];
+export type PruneRuntimeCacheInput = InputOf<"machines.prune_runtime_cache">;
+export type PruneRuntimeCacheResult = OutputOf<"machines.prune_runtime_cache">;
 export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
 export type KbHit = OutputOf<"kb.search">["hits"][number];
 export type KbItemDetail = OutputOf<"kb.item_get">["item"];
@@ -110,7 +137,9 @@ export type PolicyGrant = OutputOf<"tokens.list">["grants"][number];
 export type PluginSummary = OutputOf<"plugins.list">["plugins"][number];
 export type PluginCatalogItem = NonNullable<OutputOf<"plugins.list">["available"]>[number];
 export type PluginsListResult = OutputOf<"plugins.list">;
+export type ValidateCampaignOut = OutputOf<"campaigns.validate">;
 export type DryRunOut = OutputOf<"campaigns.dry_run">;
+export type RuntimeReadinessSummary = NonNullable<DryRunOut["readiness"]>;
 export type HealthInfo = { ok: B; version: S; natsUrl: S; wsFallbackUrl: S };
 export type AuthStatus = {
   hasOwner: B;
@@ -439,6 +468,15 @@ export const configureLocalHost = (
   });
 export const reverifyMachine = (machineId: S) =>
   createAppClient().call("machines.reverify", { machineId });
+export const pruneMachineRuntimeCache = (
+  machineId: S,
+  opts?: Readonly<{ maxCacheGb?: number; all?: B }>,
+): Promise<PruneRuntimeCacheResult> =>
+  createAppClient().call("machines.prune_runtime_cache", {
+    machineId,
+    ...(opts?.maxCacheGb !== undefined ? { maxCacheGb: opts.maxCacheGb } : {}),
+    ...(opts?.all !== undefined ? { all: opts.all } : {}),
+  });
 export const listCampaigns = (): Promise<{ campaigns: CampaignListItem[] }> =>
   createAppClient().call("campaigns.list", {});
 export const listEvents = (params?: {

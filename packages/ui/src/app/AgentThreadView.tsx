@@ -66,7 +66,7 @@ function deliveryVisual(delivery: ThreadTurn["delivery"]): {
     return {
       label: "Live",
       tone: "good",
-      cls: "border-good/35 text-good",
+      cls: "border-good-edge text-good",
     };
   }
   if (delivery === "queued") {
@@ -80,7 +80,7 @@ function deliveryVisual(delivery: ThreadTurn["delivery"]): {
     return {
       label: "Saved rule",
       tone: "working",
-      cls: "border-working/35 text-working",
+      cls: "border-working-edge text-working",
     };
   }
   return null;
@@ -109,6 +109,7 @@ function NoticeRow({
 
   return (
     <div
+      role={isError ? "alert" : isWait ? "status" : undefined}
       data-notice-kind={notice.kind}
       className={`flex flex-wrap items-center justify-between gap-2 rounded-sm border px-2.5 py-1.5 text-xs ${cls}`}
     >
@@ -305,12 +306,9 @@ function AgentTurnBlock({
       )}
 
       {turn.error && (
-        <div
-          role="alert"
-          className="rounded-sm border border-wrong-edge bg-wrong-tint px-2.5 py-1.5 text-xs text-wrong"
-        >
-          {turn.error}
-        </div>
+        <M.Callout tone="wrong" className="px-2.5 py-1.5">
+          <span className="text-xs text-wrong">{turn.error}</span>
+        </M.Callout>
       )}
     </article>
   );

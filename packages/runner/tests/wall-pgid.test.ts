@@ -135,7 +135,7 @@ test("buildContainerArgs emits rootless hardened container flags, mounts, and en
   assert.ok(args.includes("--memory"));
   assert.ok(args.includes("1024m"));
   assert.equal(args.includes("--cpus"), false, "--cpus must be omitted when cpuCores is unset");
-  assert.ok(args.includes("--tmpfs=/tmp:rw,noexec,nosuid,size=64m"));
+  assert.ok(args.includes("--tmpfs=/tmp:rw,noexec,nosuid,size=512m"));
   assert.ok(args.includes("/var/tmp/ws:/workspace:rw"));
   assert.ok(args.includes("/workspace"));
   assert.ok(args.includes("/opt/datasets:/opt/datasets:ro"));

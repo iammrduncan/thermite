@@ -46,9 +46,11 @@ export function filterDevicePlugins<T extends FilterableDevicePlugin>(
     const tel = plugin.telemetry;
     const allowedProbedIds = async () =>
       (await plugin.probe()).filter((d) => allow.has(d.id)).map((d) => d.id);
+    const st = plugin.selfTest;
     const wrapped: FilterableDevicePlugin = {
       id: plugin.id,
       version: plugin.version,
+      ...(plugin.runtimeHints ? { runtimeHints: plugin.runtimeHints } : {}),
       async probe() {
         return (await plugin.probe()).filter((d) => allow.has(d.id));
       },
@@ -75,6 +77,7 @@ export function filterDevicePlugins<T extends FilterableDevicePlugin>(
         return plugin.checkDrained(allowed);
       },
       measure: (spec, signal) => plugin.measure(spec, signal),
+      ...(st ? { selfTest: (ctx) => st(ctx) } : {}),
       ...(tel
         ? {
             async telemetry() {

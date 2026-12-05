@@ -17,7 +17,17 @@ import {
 import { connect, type NodeConnectionOptions } from "@nats-io/transport-node";
 import * as B from "@thermite/core/bus";
 import { ThermiteError } from "@thermite/core/errors";
-import type { DeviceTelemetry, JobOutcome, JobSpec, MetricSamples } from "@thermite/core/machine";
+import type {
+  DeviceTelemetry,
+  JobOutcome,
+  JobSpec,
+  JobStepResult,
+  JobStepSpec,
+  MachineArtifactInfo,
+  MachineDeviceProbe,
+  MachineRuntimeCapabilities,
+  MetricSamples,
+} from "@thermite/core/machine";
 import { type NatsUsersConfigOptions, renderNatsUsersConfig } from "./nats-config.ts";
 
 type R<T> = Readonly<T>;
@@ -30,11 +40,33 @@ export type JobDispatchLimits = R<{
   gpuCount?: number;
   gpuMemoryMb?: number;
 }>;
+export type JobDispatchRuntimeMount = R<{
+  artifact: string;
+  target: string;
+  env?: string;
+  optional?: boolean;
+}>;
+export type JobDispatchRuntime = R<{
+  image?: string;
+  dockerfile?: string;
+  dockerfileBytes?: string;
+  context?: string;
+  buildArgs?: R<Record<string, string>>;
+  tmpfsMb?: number;
+  tmpfsExec?: boolean;
+  maxProcs?: number;
+  prepareTimeoutMs?: number;
+  mounts?: readonly JobDispatchRuntimeMount[];
+  env?: R<Record<string, string>>;
+  hostEnvAllowlist?: readonly string[];
+}>;
 export type JobDispatchPayload = JobSpec &
   R<{
     repoUrl?: string;
     jobToken?: string;
     command?: readonly string[];
+    steps?: readonly JobStepSpec[];
+    runtime?: JobDispatchRuntime;
     env?: R<Record<string, string>>;
     limits?: JobDispatchLimits;
   }>;
@@ -44,9 +76,17 @@ export type JobResultMessage = R<{
   machineId: string;
   outcome: JobOutcome;
   errorHash?: string;
+  error?: string;
   metrics?: MetricSamples;
   artifactsDigest?: string;
   exitCode?: number | null;
+  runtimeImageDigest?: string;
+  runtimeCacheHit?: boolean;
+  stepResults?: readonly JobStepResult[];
+  cacheReclaimedBytes?: number;
+  deviceProbes?: readonly MachineDeviceProbe[];
+  runtimeCapabilities?: MachineRuntimeCapabilities;
+  artifacts?: readonly MachineArtifactInfo[];
 }>;
 export type MachineHeartbeatMessage = R<{
   machineId: string;
@@ -54,6 +94,8 @@ export type MachineHeartbeatMessage = R<{
   activeJobs: readonly string[];
   at: number;
   transport?: string;
+  runtimeCapabilities?: MachineRuntimeCapabilities;
+  artifacts?: readonly MachineArtifactInfo[];
 }>;
 export type LiveMessage = R<{ subject: string; data: unknown; at: number }>;
 export type PublishEventOptions = R<{ msgId?: string; headers?: R<Record<string, string>> }>;

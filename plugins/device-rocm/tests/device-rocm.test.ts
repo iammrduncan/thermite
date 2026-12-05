@@ -508,3 +508,31 @@ test("device-rocm regressions: rolling tail metrics (>256KiB), safe parseBytes, 
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("device-rocm allocate emits /dev/kfd + /dev/dri containerDevices, video/render groups, runtimeHints, and honest selfTest", async () => {
+  let kfdOk = true;
+  const driOk = true;
+  const rocm = createRocmDevicePlugin({
+    exists: (p) => (p === "/dev/kfd" ? kfdOk : p === "/dev/dri" ? driOk : false),
+    canRead: (p) => (p === "/dev/kfd" ? kfdOk : p === "/dev/dri" ? driOk : false),
+    exec: async () => ({ ok: true, stdout: ROCM_JSON, stderr: "", exitCode: 0 }),
+  });
+
+  assert.ok(rocm.runtimeHints?.baseImages?.length);
+  const alloc = await rocm.allocate(["rocm-0"], "job-rocm-container");
+  assert.deepEqual(alloc.containerDevices, ["/dev/kfd", "/dev/dri"]);
+  assert.deepEqual(alloc.containerGroups, ["video", "render"]);
+  await alloc.release();
+
+  assert.ok(rocm.selfTest);
+  const pass = await rocm.selfTest({ wallId: "wall-container", wallBoundary: "container" });
+  assert.equal(pass.ok, true);
+  assert.equal(pass.probes.kfd, "ok");
+  assert.equal(pass.probes.dri, "ok");
+
+  kfdOk = false;
+  const fail = await rocm.selfTest({ wallId: "wall-container", wallBoundary: "container" });
+  assert.equal(fail.ok, false);
+  assert.match(fail.probes.kfd ?? "", /missing or unreadable/);
+  assert.match(fail.detail ?? "", /video and render/i);
+});

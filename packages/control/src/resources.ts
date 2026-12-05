@@ -8,10 +8,13 @@ import {
   isGpuDevicePool,
   type MachineResourceAllocation,
   type MachineState,
+  type ModeRuntimeRequirements,
   type ResourceAllocation,
   type RunMode,
+  resolveModeRuntimeRequirements,
   validateComputePoolMatch,
 } from "@thermite/core/machine";
+import type { CampaignPlugin } from "@thermite/core/plugin";
 
 const CPU_CORES_RE = /\((\d+)\s+cores?\)/i;
 const MIB = 1024 * 1024;
@@ -397,6 +400,8 @@ export function formatRequestedResources(resources: ResourceAllocation): string 
 export type ValidateRunComputeOptions = Readonly<{
   checkHeadroom?: boolean;
   requireAttachedMachine?: boolean;
+  modeRequirements?: ModeRuntimeRequirements;
+  modePlugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null;
 }>;
 
 export function validateRunComputeAllocation(
@@ -407,6 +412,7 @@ export function validateRunComputeAllocation(
   excludeRunId?: string,
   opts?: ValidateRunComputeOptions,
 ): ComputePoolValidationResult {
+  const modeReqs = opts?.modeRequirements ?? resolveModeRuntimeRequirements(mode, opts?.modePlugin);
   const checkHeadroom = opts?.checkHeadroom !== false;
   const runs = checkHeadroom
     ? Object.values(state.runs).map((r) => ({
@@ -423,8 +429,9 @@ export function validateRunComputeAllocation(
     runs,
     excludeRunId,
     requireAttachedMachine: opts?.requireAttachedMachine,
+    modeRequirements: modeReqs,
   });
-  if (!checkHeadroom || !base.ok || mode === "research") return base;
+  if (!checkHeadroom || !base.ok || modeReqs.devicePolicy === "none") return base;
 
   const allocs = getMachineAllocations(resources);
   if (allocs.length === 0) return base;

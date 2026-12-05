@@ -400,13 +400,18 @@ const EXAMPLES: Readonly<Record<S, Obj>> = {
     kind: "focus",
     instruction: "Unroll inner loop for cache locality",
   },
-  "runs.confirm_bootstrap": { runId: "run_demo", yaml: YAML },
+  "runs.confirm_bootstrap": {
+    runId: "run_demo",
+    yaml: YAML,
+    runtime: { image: "docker.io/library/python:3.12-slim" },
+  },
   "runs.retry_bootstrap": {
     runId: "run_demo",
     feedback: "Use make bench instead of python3 bench.py",
   },
   "needs.resolve": { needId: "need_demo", resolution: "approve", note: "Verified in portal" },
   "machines.local_host_configure": { devices: null, wall: "host" },
+  "machines.prune_runtime_cache": { machineId: "m_demo" },
   "machines.token_create": { label: "workstation-runner", ttlSeconds: 900 },
   "machines.enroll": {
     token: "thm_join_example",

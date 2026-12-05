@@ -1,11 +1,26 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { CampaignCase, CampaignManifest } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 
 export * from "@thermite/core/campaign";
+
+const execFileP = promisify(execFile);
+export const MAX_SNAPSHOT_DOCKERFILE_BYTES = 64 * 1024;
+const GIT_SAFE_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.sshCommand=false",
+  "-c",
+  "protocol.ext.allow=never",
+] as const;
 
 type R<T> = Readonly<T>;
 type S = string;
@@ -17,9 +32,23 @@ type H1 = {
 };
 export type HostProportionalLimitsInput = R<H1>;
 export type HostProportionalLimits = R<{ memoryMb: number; timeoutMs: number }>;
-type Opt1 = { snapshotRoot: S; judgeFiles?: R<Record<S, S>>; forbiddenRoots?: readonly S[] };
+type Opt1 = {
+  snapshotRoot: S;
+  judgeFiles?: R<Record<S, S>>;
+  forbiddenRoots?: readonly S[];
+  dockerfileBytes?: S;
+  repoBarePath?: S;
+  repoRef?: S;
+  readRepoFile?: (relPath: S) => Promise<S | null>;
+};
 export type CreateJudgeSnapshotOptions = R<Opt1>;
-type J1 = { snapshotId: S; digest: S; dir: S; manifest: CampaignManifest };
+type J1 = {
+  snapshotId: S;
+  digest: S;
+  dir: S;
+  manifest: CampaignManifest;
+  dockerfileBytes?: S;
+};
 type J2 = { hiddenCases: R<Record<S, CampaignCase>>; visibleCases: R<Record<S, CampaignCase>> };
 export type JudgeSnapshot = R<J1 & J2 & { cleanup: () => Promise<void> }>;
 
@@ -53,6 +82,90 @@ async function unlock(dir: S): Promise<void> {
       ? unlock(path.join(dir, e.name))
       : fs.chmod(path.join(dir, e.name), 0o600).catch(() => undefined));
 }
+async function readFileFromBareRepo(barePath: S, ref: S, relPath: S): Promise<S | null> {
+  const cleanRef = ref.trim() || "HEAD";
+  const cleanRel = relPath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  if (
+    !cleanRef ||
+    cleanRef.startsWith("-") ||
+    cleanRef.includes("\0") ||
+    !cleanRel ||
+    cleanRel.startsWith("/") ||
+    cleanRel.includes("\0") ||
+    cleanRel.split("/").includes("..")
+  ) {
+    throw new ThermiteError(
+      "VALIDATION_ERROR",
+      `Invalid repo ref or Dockerfile path: "${cleanRef}:${relPath}".`,
+    );
+  }
+  try {
+    const res = await execFileP(
+      "git",
+      [...GIT_SAFE_ARGS, "--git-dir", barePath, "show", `${cleanRef}:${cleanRel}`],
+      {
+        timeout: 15_000,
+        maxBuffer: MAX_SNAPSHOT_DOCKERFILE_BYTES + 4096,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      },
+    );
+    return res.stdout;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveSnapshotDockerfileBytes(
+  manifest: CampaignManifest,
+  opts: CreateJudgeSnapshotOptions,
+): Promise<S | undefined> {
+  const rt = manifest.runtime;
+  if (!rt) return undefined;
+  let bytes: S | undefined;
+  if (rt.dockerfileInline !== undefined) {
+    bytes = rt.dockerfileInline;
+  } else if (rt.dockerfile) {
+    if (opts.dockerfileBytes !== undefined) {
+      bytes = opts.dockerfileBytes;
+    } else if (opts.readRepoFile) {
+      const loaded = await opts.readRepoFile(rt.dockerfile);
+      if (loaded === null) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `runtime.dockerfile "${rt.dockerfile}" was not found in the repository.`,
+        );
+      }
+      bytes = loaded;
+    } else if (opts.repoBarePath) {
+      const loaded = await readFileFromBareRepo(
+        opts.repoBarePath,
+        opts.repoRef ?? "HEAD",
+        rt.dockerfile,
+      );
+      if (loaded === null) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `runtime.dockerfile "${rt.dockerfile}" was not found in repository commit "${opts.repoRef ?? "HEAD"}".`,
+        );
+      }
+      bytes = loaded;
+    }
+  }
+  if (bytes !== undefined) {
+    const byteLen = Buffer.byteLength(bytes, "utf8");
+    if (byteLen === 0) {
+      throw new ThermiteError("VALIDATION_ERROR", "Snapshotted runtime Dockerfile is empty.");
+    }
+    if (byteLen >= MAX_SNAPSHOT_DOCKERFILE_BYTES) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        `Snapshotted runtime Dockerfile (${byteLen} bytes) must be smaller than ${MAX_SNAPSHOT_DOCKERFILE_BYTES} bytes.`,
+      );
+    }
+  }
+  return bytes;
+}
+
 export async function createJudgeSnapshot(
   manifest: CampaignManifest,
   opts: CreateJudgeSnapshotOptions,
@@ -66,9 +179,13 @@ export async function createJudgeSnapshot(
   const [hiddenCases, visibleCases]: [Record<S, CampaignCase>, Record<S, CampaignCase>] = [{}, {}];
   for (const [k, c] of Object.entries(manifest.cases ?? {}))
     (c.hidden ? hiddenCases : visibleCases)[k] = c;
+  const dockerfileBytes = await resolveSnapshotDockerfileBytes(manifest, opts);
   const j2 = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
   const casesObj = { all: manifest.cases ?? {}, visible: visibleCases, hidden: hiddenCases };
   const files: Record<S, S> = { "manifest.json": j2(manifest), "cases.json": j2(casesObj) };
+  if (dockerfileBytes !== undefined) {
+    files["runtime.Dockerfile"] = dockerfileBytes;
+  }
   for (const [rel, body] of Object.entries(opts.judgeFiles ?? {})) {
     const k = rel.replaceAll("\\", "/").replace(/^\.\//, "");
     if (!k || k.includes("\0") || path.isAbsolute(k) || k.split("/").includes(".."))
@@ -93,5 +210,14 @@ export async function createJudgeSnapshot(
   for (const d of [...subs].sort((a, b) => b.length - a.length)) await fs.chmod(d, 0o555);
   await fs.chmod(dir, 0o555);
   const cleanup = () => unlock(dir).then(() => fs.rm(dir, { recursive: true, force: true }));
-  return { snapshotId, digest, dir, manifest, hiddenCases, visibleCases, cleanup };
+  return {
+    snapshotId,
+    digest,
+    dir,
+    manifest,
+    ...(dockerfileBytes !== undefined ? { dockerfileBytes } : {}),
+    hiddenCases,
+    visibleCases,
+    cleanup,
+  };
 }

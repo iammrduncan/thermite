@@ -229,6 +229,11 @@ export const PAGES: Page[] = [
       "Owner decisions surface in a uniform 1 px amber hairline panel with a circular status dot so the eye finds them first.",
     examples: [
       {
+        file: "callout",
+        title: "Callout",
+        rule: "Uniform 1 px semantic hairline callout across five tones (neutral, info, good, needs, wrong) with a circular 6 px status dot and zero coloured left stripe. Use neutral or calm blue info for explanations and expected consequences; reserve amber needs for caution and red wrong (role='alert') for errors.",
+      },
+      {
         file: "need-card",
         title: "NeedCard",
         rule: "Uniform 1 px amber hairline panel (border-needs-edge bg-needs-card, zero left stripe) with a circular 6 px status dot, who is asking, the question, optional note and footer slot, and actions with the primary choice last.",

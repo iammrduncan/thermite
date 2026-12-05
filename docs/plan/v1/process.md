@@ -96,7 +96,7 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 4. **Empty, dense, and error states:** Define what a first-time user sees, what hides when empty, and the exact actionable error sentence when a check fails.
 
 **Interactive HTML mockup required BEFORE code:**
-- Update [`mockups/index.html`](mockups/index.html) (or add a self-contained offline HTML mockup under `docs/plan/v1/mockups/`, zero external CDNs) populated with realistic open-source sample data (including long names, empty state, active state, and error state).
+- Add a self-contained offline HTML mockup at `docs/plan/v1/mockups/<slug>.html` (zero external CDNs; keep `mockups/` free of `index.html` so directory listings remain directly browsable) populated with realistic open-source sample data (including long names, empty state, active state, and error state).
 - Verify all four combinations interactively: **Light & Dark** using `@iammrduncan/magnesium` (`thermite.css` warm-grey + flame tokens) at **Desktop (`1440px`)** and **Mobile (`390px`)**.
 - When layout trade-offs are non-obvious, mock up two concrete directions side-by-side so the owner chooses from pixels rather than prose.
 
@@ -123,7 +123,7 @@ Skip Gate 4 *only* for purely non-visual backend or protocol changes. Every visi
 - **Honest close-out:**
   - Fill in **`## What the build changed`** honestly (plan-vs-built deltas, actual LOC vs. bound, what remains for owner **Human checks**).
   - Update the linked `REQ-NNN` status in [`requirements.md`](requirements.md).
-  - Once the owner verifies the **Human checks**, move the phase doc in the same commit: `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md` and update any links.
+  - Once the owner verifies the **Human checks**, move the phase doc (and its Gate 4 mockup, if any) in the same commit: `git mv docs/plan/v1/phases/<slug>.md docs/plan/v1/phases/_completed/<slug>.md` and `git mv docs/plan/v1/mockups/<slug>.html docs/plan/v1/mockups/_completed/<slug>.html`, updating any links.
   - Later bug fixes to a completed phase append a dated note under `## What the build changed` rather than spawning a new phase file.
 
 #### End-of-Goal Owner Handoff Contract
@@ -168,7 +168,9 @@ docs/plan/v1/
 ├── roadmap.md               # Waves & Goals 1–14
 ├── process.md               # This workflow & anti-slop governance
 ├── design-plan.md           # IA rules & Magnesium visual direction
-├── mockups/index.html       # Interactive offline HTML mockups (1440px/390px, light/dark)
+├── mockups/
+│   ├── <slug>.html          # Active Gate 4 offline HTML mockups (1440px/390px, light/dark)
+│   └── _completed/          # Archived mockups from completed phases
 └── phases/
     ├── _template.md         # Copy for every new Feature / Plugin or Phase
     ├── <slug>.md            # Active phase (Draft → In Review → Approved → Building)
@@ -187,4 +189,4 @@ docs/plan/v1/
    ```text
    /goal Complete docs/plan/v1/phases/<slug>.md, reread the doc before wrapping up
    ```
-5. Complete owner **Human checks**, record **What the build changed**, update `requirements.md`, and `git mv` the phase doc to `phases/_completed/<slug>.md`.
+5. Complete owner **Human checks**, record **What the build changed**, update `requirements.md`, and `git mv` the phase doc to `phases/_completed/<slug>.md` (and its Gate 4 mockup to `mockups/_completed/<slug>.html`).

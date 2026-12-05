@@ -1,7 +1,7 @@
 # Thermite v1 — Gate 2 Research Directive: Run Model Selection & Live Mid-Run Model Switching
 
 **Status:** Gate 2 research deliverable (`2026-12-02`) on branch `v1` (`HEAD 492dbc54`, Node `v22.23.4`, `libfx@0.0.18`) — awaiting **Gate 5 owner sign-off** (`Zero production code changes`).  
-**Companion docs:** [Decisions](../decisions.md) · [Process](../process.md) · [Requirements (`REQ-051`–`REQ-054`)](../requirements.md) · [Sans-I/O & API Contract](./sansio-nats-contract.md) · [`libfx` Audit](./libfx-audit.md) · [Phase Doc (`run-model-selection.md`)](../phases/_completed/run-model-selection.md) · [Interactive Mockup](../mockups/model-selection.html)
+**Companion docs:** [Decisions](../decisions.md) · [Process](../process.md) · [Requirements (`REQ-051`–`REQ-054`)](../requirements.md) · [Sans-I/O & API Contract](./sansio-nats-contract.md) · [`libfx` Audit](./libfx-audit.md) · [Phase Doc (`run-model-selection.md`)](../phases/_completed/run-model-selection.md) · [Interactive Mockup](../mockups/_completed/model-selection.html)
 
 ---
 
@@ -321,7 +321,7 @@ To separate verified evidence from unverified assumptions (`process.md` §3 Gate
 2. **Real multi-provider mid-run switching under HTTP 429 rate limits and OAuth token refresh races:** Switching providers live while an upstream is rate-limiting or refreshing an expiring OAuth token has not been run end-to-end.
 3. **`apply_now` SSE stream cancellation on slow/stalled real upstreams:** Verifying clean TCP socket teardown, zero leaked `libfx` engine timers, and immediate worktree/zone cleanup under `AbortSignal` requires live Gate 6 integration tests.
 4. **Live provider error-body variance for `model_not_found` / unsupported effort:** Different OpenAI-compatible gateways return varying HTTP codes (`400`, `404`, `422`) and error bodies; error classification for actionable pause banners must be tested against real providers in Gate 6.
-5. **Real browser visual and interaction checks (`1440px` & `390px`, Light & Dark):** Pixel layout of the Run topbar (`1119px <= 1164px`), 250-model OpenRouter filtering performance, and `390px` mobile `ResponsiveDialog` + virtual keyboard behavior await Gate 6 Playwright and human review (previewed first in [`mockups/model-selection.html`](../mockups/model-selection.html)).
+5. **Real browser visual and interaction checks (`1440px` & `390px`, Light & Dark):** Pixel layout of the Run topbar (`1119px <= 1164px`), 250-model OpenRouter filtering performance, and `390px` mobile `ResponsiveDialog` + virtual keyboard behavior await Gate 6 Playwright and human review (previewed first in [`mockups/_completed/model-selection.html`](../mockups/_completed/model-selection.html)).
 
 ---
 
@@ -337,7 +337,7 @@ To separate verified evidence from unverified assumptions (`process.md` §3 Gate
 
 ### 6.2 Gate 5 Open Questions (Hard Stop — Zero Production Code Before Owner Sign-Off)
 
-The phase doc ([`phases/_completed/run-model-selection.md`](../phases/_completed/run-model-selection.md)) carries these open calls into Gate 5 review alongside the interactive mockup ([`mockups/model-selection.html`](../mockups/model-selection.html)):
+The phase doc ([`phases/_completed/run-model-selection.md`](../phases/_completed/run-model-selection.md)) carries these open calls into Gate 5 review alongside the interactive mockup ([`mockups/_completed/model-selection.html`](../mockups/_completed/model-selection.html)):
 
 | # | Open Question | Recommended Default | Rationale |
 | --- | --- | --- | --- |

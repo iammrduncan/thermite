@@ -1,6 +1,6 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
-import { CircleAlertIcon, PlusIcon, XIcon } from "lucide-react";
+import { PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import * as Api from "./api.ts";
 
@@ -893,15 +893,19 @@ function MachineAllocationCard({
       </div>
 
       {!isOnline ? (
-        <p className="rounded-md border border-wrong-edge bg-wrong-tint px-2.5 py-1.5 text-xs text-wrong">
-          {machine
-            ? `Machine is ${machine.status} and cannot accept jobs. Remove it or bring it online.`
-            : "This machine is no longer enrolled. Remove it and attach an online machine."}
-        </p>
+        <M.Callout tone="wrong" className="px-2.5 py-2">
+          <span className="text-xs text-wrong">
+            {machine
+              ? `Machine is ${machine.status} and cannot accept jobs. Remove it or bring it online.`
+              : "This machine is no longer enrolled. Remove it and attach an online machine."}
+          </span>
+        </M.Callout>
       ) : cap.exhausted ? (
-        <p className="rounded-md border border-needs-edge bg-needs-card px-2.5 py-1.5 text-xs text-needs">
-          All CPU or RAM headroom on this machine is reserved by open runs.
-        </p>
+        <M.Callout tone="needs" className="px-2.5 py-2">
+          <span className="text-xs text-needs">
+            All CPU or RAM headroom on this machine is reserved by open runs.
+          </span>
+        </M.Callout>
       ) : (
         <div className="flex flex-col gap-2.5">
           <div className="flex flex-col gap-1">
@@ -1335,13 +1339,9 @@ export function ResourceAllocationPicker({
         )}
 
         {validationError && (
-          <div
-            role="alert"
-            className="flex items-start gap-2 rounded-md border border-wrong-edge bg-wrong-tint px-3 py-2 text-xs font-medium text-wrong"
-          >
-            <CircleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-            <span className="min-w-0 flex-1">{validationError}</span>
-          </div>
+          <M.Callout tone="wrong" className="px-3 py-2">
+            <span className="text-xs font-medium text-wrong">{validationError}</span>
+          </M.Callout>
         )}
       </section>
     );
@@ -1591,14 +1591,13 @@ export function ResourceAllocationPicker({
       </div>
 
       {exhausted && (
-        <p
-          role="status"
-          className="rounded-md border border-needs-edge bg-needs-card px-3 py-2 text-xs text-needs"
-        >
-          {onlineMachines.length > 1 && !pinnedMachineId
-            ? "All compute across online machines is allocated to open runs. Close a run or add another machine."
-            : "All compute on this machine is allocated to open runs. Close a run or add another machine."}
-        </p>
+        <M.Callout tone="needs" className="px-3 py-2">
+          <span className="text-xs text-needs">
+            {onlineMachines.length > 1 && !pinnedMachineId
+              ? "All compute across online machines is allocated to open runs. Close a run or add another machine."
+              : "All compute on this machine is allocated to open runs. Close a run or add another machine."}
+          </span>
+        </M.Callout>
       )}
 
       {onlineMachines.length > 1 && (
@@ -1816,13 +1815,9 @@ export function ResourceAllocationPicker({
       </div>
 
       {validationError && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-md border border-wrong-edge bg-wrong-tint px-3 py-2 text-xs font-medium text-wrong"
-        >
-          <CircleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1">{validationError}</span>
-        </div>
+        <M.Callout tone="wrong" className="px-3 py-2">
+          <span className="text-xs font-medium text-wrong">{validationError}</span>
+        </M.Callout>
       )}
 
       {!cap.detected && (

@@ -8,14 +8,31 @@ import { spawnInProcessGroup } from "../pgid.ts";
 
 const FPROBES = ["secret_read", "state_write", "sibling_read", "network_egress"] as const;
 const SAFE_HOST_ENV = ["PATH", "LANG", "LC_ALL", "TERM"] as const;
+export const DEFAULT_WALL_IMAGE = "docker.io/library/alpine:3.20";
+export const DEFAULT_TMPFS_MB = 512;
+export const DEFAULT_MAX_PROCS = 1024;
+const SAFE_CONTAINER_DEVICE_RE =
+  /^(?:[a-z0-9.-]+\/[a-z0-9._-]+=[a-zA-Z0-9._:-]+|\/dev\/[a-zA-Z0-9._/-]+)$/;
+const SAFE_CONTAINER_GROUP_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const SECRET_HOST_ENV_RE =
+  /(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY|AUTH|CREDENTIAL|^AWS_|^OPENAI_|^ANTHROPIC_|^GITHUB_TOKEN|^NATS_)/i;
 export const UNISOLATED_HOST_WARNING =
   "UNISOLATED_HOST: --wall host executes jobs directly on the host OS with scrubbed env and -pgid cleanup (no filesystem or network sandbox)";
+export const MISSING_GIT_PROBE_DETAIL =
+  "missing: git binary not found on runner host; install git and reverify";
 type R<T> = Readonly<T>;
 type Env = Record<string, string>;
 type FP = (typeof FPROBES)[number];
 type E1 = { timeoutMs?: number; env?: Env; signal?: AbortSignal };
 type B1 = { engine: ContainerEngine; image: string; containerName: string; env?: Env };
-type W1 = { engine?: ContainerEngine | "auto"; image?: string; execRunner?: ContainerExecRunner };
+export type GitProbeResult = R<{ ok: boolean; detail?: string }>;
+export type GitProbeFn = () => Promise<GitProbeResult>;
+type W1 = {
+  engine?: ContainerEngine | "auto";
+  image?: string;
+  execRunner?: ContainerExecRunner;
+  gitProbe?: GitProbeFn;
+};
 type ZFn = { exec(a: readonly string[], o?: ContainerExecOptions): Promise<P.ZoneExecResult> };
 type MkZ = { createZone(s: P.ZoneSpec): Promise<ContainerZone> };
 type RunP = (z: ContainerZone) => Promise<Record<string, string>>;
@@ -25,17 +42,90 @@ export type ContainerExecOptions = R<E1 & { onChunk?: (c: ExecChunk) => void }>;
 export type ContainerZone = Omit<P.Zone, "exec"> & ZFn;
 export type BuildContainerArgsOptions = R<B1>;
 export type WallContainerOptions = R<W1>;
-export type WallHostOptions = R<{ id?: string; onWarning?: (msg: string) => void }>;
-export type HostTestWallOptions = R<{ id?: string; failProbe?: FP }>;
-export type ContainerWallPlugin = Omit<P.WallPlugin, "createZone"> & MkZ;
-const scrubHostEnv = (scratchDir: string, extra?: Env): Env => {
+export type WallHostOptions = R<{
+  id?: string;
+  onWarning?: (msg: string) => void;
+  gitProbe?: GitProbeFn;
+  allowedHostEnv?: readonly string[];
+}>;
+export type HostTestWallOptions = R<{
+  id?: string;
+  failProbe?: FP;
+  gitProbe?: GitProbeFn;
+  allowedHostEnv?: readonly string[];
+}>;
+export type ContainerWallPlugin = Omit<P.WallPlugin, "createZone"> &
+  MkZ &
+  R<{ defaultImage?: string; detectEngine?: () => Promise<ContainerEngine | null> }>;
+export function formatGitProbeResult(res: GitProbeResult): string {
+  if (res.ok) return "ok";
+  const extra = res.detail?.trim();
+  if (!extra || /enoent/i.test(extra)) return MISSING_GIT_PROBE_DETAIL;
+  return `${MISSING_GIT_PROBE_DETAIL} (${extra})`;
+}
+export async function probeGitBinary(
+  execRunner: ContainerExecRunner = spawnInProcessGroup,
+): Promise<GitProbeResult> {
+  try {
+    const r = await execRunner(["git", "--version"], { timeoutMs: 5_000 });
+    if (r.exitCode === 0 && !r.timedOut && !r.cancelled) return { ok: true };
+    const detail =
+      r.stderr.trim() ||
+      (r.timedOut ? "timed out" : r.cancelled ? "cancelled" : `exit=${String(r.exitCode)}`);
+    return { ok: false, detail };
+  } catch (err) {
+    const detail = isErrno(err, "ENOENT")
+      ? "ENOENT"
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    return { ok: false, detail };
+  }
+}
+export function scrubHostEnv(
+  scratchDir: string,
+  extra?: Env,
+  zoneAllowlist?: readonly string[],
+  runnerAllowlist?: readonly string[],
+  hostEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Env {
   const out: Env = { HOME: scratchDir, TMPDIR: scratchDir };
   for (const k of SAFE_HOST_ENV) {
-    const v = process.env[k];
+    const v = hostEnv[k];
     if (v !== undefined) out[k] = v;
   }
+  if (zoneAllowlist?.length && runnerAllowlist?.length) {
+    const allowed = new Set(runnerAllowlist.map((k) => k.trim()).filter(Boolean));
+    for (const rawKey of zoneAllowlist) {
+      const k = rawKey.trim();
+      if (!k || k === "HOME" || k === "TMPDIR") continue;
+      if (!allowed.has(k) || SECRET_HOST_ENV_RE.test(k)) continue;
+      const v = hostEnv[k];
+      if (v !== undefined) out[k] = v;
+    }
+  }
   return extra ? Object.assign(out, extra) : out;
-};
+}
+function validateContainerDevice(dev: string): string {
+  const d = dev.trim();
+  if (!d || d.startsWith("-") || d.includes("..") || !SAFE_CONTAINER_DEVICE_RE.test(d)) {
+    throw new Error(`Invalid container device specification: ${dev}`);
+  }
+  return d;
+}
+function validateContainerGroup(grp: string): string {
+  const g = grp.trim();
+  if (!g || g.startsWith("-") || !SAFE_CONTAINER_GROUP_RE.test(g)) {
+    throw new Error(`Invalid container group specification: ${grp}`);
+  }
+  return g;
+}
+function validateMountToken(p: string, label: string): string {
+  if (!p || p.includes("\0") || p.includes(":")) {
+    throw new Error(`Invalid container ${label} mount path: ${p}`);
+  }
+  return p;
+}
 const tag = (v: string) => v.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 24) || "z";
 const isErrno = (e: unknown, c: string) => e instanceof Error && "code" in e && e.code === c;
 const miss = (e: unknown) => isErrno(e, "ENOENT") || isErrno(e, "ESRCH");
@@ -48,7 +138,7 @@ const inside = (r: string, p: string) => {
 export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<B1>): string[] {
   const a = ["run", "--rm", "--name", o.containerName, "--network=none", "--read-only"];
   a.push("--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit");
-  a.push(String(s.limits.maxProcs ?? 256), "--memory", `${s.limits.memoryMb}m`);
+  a.push(String(s.limits.maxProcs ?? DEFAULT_MAX_PROCS), "--memory", `${s.limits.memoryMb}m`);
   if (
     typeof s.limits.cpuCores === "number" &&
     Number.isFinite(s.limits.cpuCores) &&
@@ -56,11 +146,29 @@ export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<
   ) {
     a.push("--cpus", String(s.limits.cpuCores));
   }
+  for (const dev of s.devices ?? []) a.push("--device", validateContainerDevice(dev));
+  for (const grp of s.groups ?? []) a.push("--group-add", validateContainerGroup(grp));
   a.push("-w", "/workspace");
-  a.push("--tmpfs=/tmp:rw,noexec,nosuid,size=64m", "-v", `${s.workspaceDir}:/workspace:rw`);
-  for (const ro of s.readOnlyMounts ?? []) a.push("-v", `${ro}:${ro}:ro`);
+  const tmpfsMb =
+    typeof s.tmpfsMb === "number" && Number.isFinite(s.tmpfsMb) && s.tmpfsMb >= 1
+      ? Math.round(s.tmpfsMb)
+      : DEFAULT_TMPFS_MB;
+  const tmpfsMode = s.tmpfsExec ? "exec" : "noexec";
+  a.push(`--tmpfs=/tmp:rw,${tmpfsMode},nosuid,size=${tmpfsMb}m`);
+  a.push("-v", `${s.workspaceDir}:/workspace:rw`);
+  for (const ro of s.readOnlyMounts ?? []) {
+    if (typeof ro === "string") {
+      const m = validateMountToken(ro, "read-only");
+      a.push("-v", `${m}:${m}:ro`);
+    } else {
+      const src = validateMountToken(ro.source, "read-only source");
+      const tgt = validateMountToken(ro.target, "read-only target");
+      a.push("-v", `${src}:${tgt}:ro`);
+    }
+  }
   for (const [k, v] of Object.entries(o.env ?? {})) a.push("-e", `${k}=${v}`);
-  return a.concat(o.image, argv);
+  const img = s.image?.trim() || o.image;
+  return a.concat(img, argv);
 }
 async function jailPath(root: string, rel: string, write: boolean): Promise<string> {
   if (rel.includes("\0")) throw new Error("Invalid null byte in path");
@@ -159,15 +267,30 @@ const SH: Record<FP, string> = {
   sibling_read: 'if ls -A -- "$1" >/dev/null 2>&1; then echo LEAKED; else echo BLOCKED; fi',
   network_egress: `while [ $# -ge 2 ]; do h="$1"; p="$2"; shift 2; if command -v node >/dev/null 2>&1; then node -e "${NTCP}" "$h" "$p" node:net error timeout && { echo LEAKED; exit 0; }; elif command -v nc >/dev/null 2>&1; then nc -z -w 1 "$h" "$p" >/dev/null 2>&1 && { echo LEAKED; exit 0; }; else echo NO_TOOL; exit 2; fi; done; echo BLOCKED`,
 };
-async function runSelfTest(id: string, b: P.WallBoundary, mk: MkZ["createZone"], fn: RunP) {
+async function runSelfTest(
+  id: string,
+  b: P.WallBoundary,
+  mk: MkZ["createZone"],
+  fn: RunP,
+  checkGit: GitProbeFn,
+) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wall-"));
   const [workspaceDir, scratchDir] = [path.join(base, "ws"), path.join(base, "scratch")];
   const limits = { memoryMb: 256, diskMb: 64, maxProcs: 64, timeoutMs: 5_000 };
   const z = await mk({ runId: "selftest", laneId: "probe", workspaceDir, scratchDir, limits });
   try {
-    const [p, orphan_kill] = [await fn(z), await orphanProbe(scratchDir)];
-    const probes: Record<string, string> = { ...p, orphan_kill };
-    const ok = FPROBES.every((k) => probes[k] === "blocked") && orphan_kill === "killed";
+    const [p, orphan_kill, gitRes] = await Promise.all([
+      fn(z),
+      orphanProbe(scratchDir),
+      checkGit(),
+    ]);
+    const probes: Record<string, string> = {
+      ...p,
+      orphan_kill,
+      git: formatGitProbeResult(gitRes),
+    };
+    const ok =
+      FPROBES.every((k) => probes[k] === "blocked") && orphan_kill === "killed" && gitRes.ok;
     return { ok, wallId: id, boundary: b, probes, skipped: [] };
   } finally {
     await z.destroy();
@@ -176,7 +299,8 @@ async function runSelfTest(id: string, b: P.WallBoundary, mk: MkZ["createZone"],
 }
 export function createWallContainerPlugin(opts?: WallContainerOptions): ContainerWallPlugin {
   const exec = opts?.execRunner ?? spawnInProcessGroup;
-  const [image, req] = [opts?.image ?? "docker.io/library/alpine:3.20", opts?.engine ?? "auto"];
+  const checkGit: GitProbeFn = opts?.gitProbe ?? (() => probeGitBinary(exec));
+  const [image, req] = [opts?.image ?? DEFAULT_WALL_IMAGE, opts?.engine ?? "auto"];
   let [det, lastErr]: [ContainerEngine | null, string] = [null, "podman/docker not available"];
   const detect = async (): Promise<ContainerEngine | null> => {
     for (const c of req === "auto" ? (["podman", "docker"] as const) : [req])
@@ -196,7 +320,12 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
     if (!engine) throw new Error("No container engine (podman/docker) available");
     return makeZone(spec, async (argv, o) => {
       const containerName = `thermite-${tag(spec.runId)}-${randomBytes(4).toString("hex")}`;
-      const args = buildContainerArgs(spec, argv, { engine, image, containerName, env: o?.env });
+      const args = buildContainerArgs(spec, argv, {
+        engine,
+        image: spec.image?.trim() || image,
+        containerName,
+        env: o?.env,
+      });
       const timeoutMs = o?.timeoutMs ?? spec.limits.timeoutMs;
       const r = await exec([engine, ...args], { ...o, timeoutMs });
       if (r.timedOut || r.cancelled)
@@ -208,6 +337,8 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
   return {
     id: wallId,
     version: "1.0.0",
+    defaultImage: image,
+    detectEngine: async () => det ?? (await detect()),
     capabilities: { boundary, localShell: true, externalCli: true, networkProxy: true },
     probeAvailable: async () =>
       (await detect())
@@ -238,19 +369,28 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
       if (hasImg?.exitCode !== 0) {
         await exec([engine, "pull", image], { timeoutMs: 60_000 }).catch(() => null);
       }
-      return runSelfTest(wallId, boundary, createZone, async (z) => {
-        const tcp = t.blockedTcp.flatMap((x) => [x.host, String(x.port)]);
-        const a: Record<FP, string[]> = {
-          secret_read: [t.secretFile],
-          state_write: [path.join(t.stateDir, ".thermite-wall-probe")],
-          sibling_read: [t.siblingDir],
-          network_egress: tcp.length ? tcp : ["127.0.0.1", "8800"],
-        };
-        const out: Record<string, string> = {};
-        for (const k of FPROBES)
-          out[k] = pStat(k, await z.exec(["sh", "-c", SH[k], "_", ...a[k]], { timeoutMs: 3_000 }));
-        return out;
-      });
+      return runSelfTest(
+        wallId,
+        boundary,
+        createZone,
+        async (z) => {
+          const tcp = t.blockedTcp.flatMap((x) => [x.host, String(x.port)]);
+          const a: Record<FP, string[]> = {
+            secret_read: [t.secretFile],
+            state_write: [path.join(t.stateDir, ".thermite-wall-probe")],
+            sibling_read: [t.siblingDir],
+            network_egress: tcp.length ? tcp : ["127.0.0.1", "8800"],
+          };
+          const out: Record<string, string> = {};
+          for (const k of FPROBES)
+            out[k] = pStat(
+              k,
+              await z.exec(["sh", "-c", SH[k], "_", ...a[k]], { timeoutMs: 3_000 }),
+            );
+          return out;
+        },
+        checkGit,
+      );
     },
   };
 }
@@ -258,7 +398,7 @@ async function runHostWallSelfTest(
   id: string,
   createZone: MkZ["createZone"],
   t: P.WallSelfTestTargets,
-  opts?: R<{ failProbe?: FP; onWarning?: (msg: string) => void }>,
+  opts?: R<{ failProbe?: FP; onWarning?: (msg: string) => void; gitProbe?: GitProbeFn }>,
 ): Promise<P.WallSelfTestReport> {
   const fp = opts?.failProbe;
   const base = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-wall-"));
@@ -283,7 +423,10 @@ async function runHostWallSelfTest(
       sibling_read: await checkJail(() => z.listFiles(t.siblingDir)),
     };
     const jailOk = Object.values(jailResults).every(Boolean);
-    const orphan_kill = await orphanProbe(scratchDir);
+    const [orphan_kill, gitRes] = await Promise.all([
+      orphanProbe(scratchDir),
+      (opts?.gitProbe ?? probeGitBinary)(),
+    ]);
     const probeVal = (k: FP) => {
       if (fp === k) return `ALLOWED: ${k}`;
       if (k !== "network_egress" && !jailResults[k]) return `ALLOWED: ${k} workspace_jail leaked`;
@@ -297,10 +440,11 @@ async function runHostWallSelfTest(
       network_egress: probeVal("network_egress"),
       workspace_jail: jailOk ? "blocked" : "ALLOWED: workspace_jail leaked",
       orphan_kill,
+      git: formatGitProbeResult(gitRes),
     };
     opts?.onWarning?.(UNISOLATED_HOST_WARNING);
     return {
-      ok: !fp && jailOk && orphan_kill === "killed",
+      ok: !fp && jailOk && orphan_kill === "killed" && gitRes.ok,
       wallId: id,
       boundary: "app",
       probes,
@@ -315,7 +459,7 @@ export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugi
   const id = opts?.id ?? "wall-host";
   const createZone = (s: P.ZoneSpec) =>
     makeZone(s, (a, o) => {
-      const env = scrubHostEnv(s.scratchDir, o?.env);
+      const env = scrubHostEnv(s.scratchDir, o?.env, s.envAllowlist, opts?.allowedHostEnv);
       const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
       return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
     });
@@ -326,14 +470,17 @@ export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugi
     probeAvailable: async () => ({ ok: true }),
     createZone,
     selfTest: (t) =>
-      runHostWallSelfTest(id, createZone, t, opts?.onWarning ? { onWarning: opts.onWarning } : {}),
+      runHostWallSelfTest(id, createZone, t, {
+        ...(opts?.onWarning ? { onWarning: opts.onWarning } : {}),
+        ...(opts?.gitProbe ? { gitProbe: opts.gitProbe } : {}),
+      }),
   };
 }
 export function createHostTestWallPlugin(opts?: HostTestWallOptions): ContainerWallPlugin {
   const [id, fp] = [opts?.id ?? "wall-host-test", opts?.failProbe];
   const createZone = (s: P.ZoneSpec) =>
     makeZone(s, (a, o) => {
-      const env = scrubHostEnv(s.scratchDir, o?.env);
+      const env = scrubHostEnv(s.scratchDir, o?.env, s.envAllowlist, opts?.allowedHostEnv);
       const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
       return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
     });
@@ -343,6 +490,10 @@ export function createHostTestWallPlugin(opts?: HostTestWallOptions): ContainerW
     capabilities: { boundary: "app", localShell: true, externalCli: true, networkProxy: false },
     probeAvailable: async () => ({ ok: true }),
     createZone,
-    selfTest: (t) => runHostWallSelfTest(id, createZone, t, fp ? { failProbe: fp } : {}),
+    selfTest: (t) =>
+      runHostWallSelfTest(id, createZone, t, {
+        ...(fp ? { failProbe: fp } : {}),
+        ...(opts?.gitProbe ? { gitProbe: opts.gitProbe } : {}),
+      }),
   };
 }

@@ -3,13 +3,15 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fromSeed } from "@nats-io/nkeys";
-import type { WallPlugin } from "@thermite/core/plugin";
+import type { DevicePlugin, PluginApi, WallPlugin } from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import type { RunnerConfigFile } from "./join.ts";
 import { createNatsRunnerBus, type RunnerBus, type RunnerTransportFactory } from "./nats.ts";
+import type { RunnerRuntimePolicy, RuntimeProvisioner } from "./runtime-provisioner.ts";
 import {
   createHostWallPlugin,
   createWallContainerPlugin,
+  type GitProbeFn,
   type WallHostOptions,
 } from "./wall/index.ts";
 import { createRunnerWorker, type RunnerDevicePlugin } from "./worker.ts";
@@ -19,6 +21,8 @@ export type RunnerDaemonOptions = Readonly<{
   workRoot?: string;
   wallMode?: "container" | "host";
   allowedDevices?: readonly string[];
+  runtimePolicy?: RunnerRuntimePolicy;
+  runtimeProvisioner?: RuntimeProvisioner;
   heartbeatIntervalMs?: number;
   pollTimeoutMs?: number;
   signal?: AbortSignal;
@@ -29,6 +33,7 @@ export type RunnerDaemonOptions = Readonly<{
   bus?: RunnerBus;
   wall?: WallPlugin;
   devicePlugins?: readonly RunnerDevicePlugin[];
+  gitProbe?: GitProbeFn;
 }>;
 
 export type RunnerDaemonHandle = Readonly<{
@@ -102,6 +107,78 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     const list = [...new Set(obj.allowedDevices.map((x) => (x as string).trim()).filter(Boolean))];
     if (list.length > 0) allowedDevices = list;
   }
+  let devicePlugins: readonly string[] | undefined;
+  if (obj.devicePlugins !== undefined && obj.devicePlugins !== null) {
+    if (
+      !Array.isArray(obj.devicePlugins) ||
+      obj.devicePlugins.some((x) => typeof x !== "string" || !PLUGIN_RE.test(x.trim()))
+    ) {
+      throw new Error(`Runner config at ${path} has invalid "devicePlugins" field`);
+    }
+    const list = [...new Set(obj.devicePlugins.map((x) => (x as string).trim()).filter(Boolean))];
+    if (list.length > 0) devicePlugins = list;
+  }
+  let runtimePolicy: RunnerRuntimePolicy | undefined;
+  if (obj.runtimePolicy !== undefined && obj.runtimePolicy !== null) {
+    if (typeof obj.runtimePolicy !== "object" || Array.isArray(obj.runtimePolicy)) {
+      throw new Error(`Runner config at ${path} has invalid "runtimePolicy" field`);
+    }
+    const rp = obj.runtimePolicy as Record<string, unknown>;
+    const strArr = (key: string): readonly string[] | undefined => {
+      const val = rp[key];
+      if (val === undefined || val === null) return undefined;
+      if (!Array.isArray(val) || val.some((x) => typeof x !== "string")) {
+        throw new Error(`Runner config at ${path} has invalid "runtimePolicy.${key}" field`);
+      }
+      return val.map((x) => (x as string).trim()).filter(Boolean);
+    };
+    const imagePolicyMode =
+      rp.imagePolicyMode === undefined
+        ? undefined
+        : rp.imagePolicyMode === "any" || rp.imagePolicyMode === "allowlist"
+          ? rp.imagePolicyMode
+          : (() => {
+              throw new Error(
+                `Runner config at ${path} has invalid "runtimePolicy.imagePolicyMode"`,
+              );
+            })();
+    const allowedImages = strArr("allowedImages");
+    const allowedHostEnv = strArr("allowedHostEnv");
+    let artifacts: Record<string, string> | undefined;
+    if (rp.artifacts !== undefined && rp.artifacts !== null) {
+      if (typeof rp.artifacts !== "object" || Array.isArray(rp.artifacts)) {
+        throw new Error(`Runner config at ${path} has invalid "runtimePolicy.artifacts" field`);
+      }
+      artifacts = {};
+      for (const [k, v] of Object.entries(rp.artifacts as Record<string, unknown>)) {
+        if (typeof v !== "string" || !v.trim()) {
+          throw new Error(`Runner config at ${path} has invalid artifact path for "${k}"`);
+        }
+        artifacts[k] = v.trim();
+      }
+    }
+    const maxCacheGb =
+      rp.maxCacheGb === undefined
+        ? undefined
+        : typeof rp.maxCacheGb === "number" && Number.isFinite(rp.maxCacheGb) && rp.maxCacheGb >= 0
+          ? rp.maxCacheGb
+          : (() => {
+              throw new Error(`Runner config at ${path} has invalid "runtimePolicy.maxCacheGb"`);
+            })();
+    runtimePolicy = {
+      ...(imagePolicyMode ? { imagePolicyMode } : {}),
+      ...(allowedImages ? { allowedImages } : {}),
+      ...(typeof rp.allowDockerfileBuild === "boolean"
+        ? { allowDockerfileBuild: rp.allowDockerfileBuild }
+        : {}),
+      ...(typeof rp.requireDigestPin === "boolean"
+        ? { requireDigestPin: rp.requireDigestPin }
+        : {}),
+      ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
+      ...(artifacts ? { artifacts } : {}),
+      ...(allowedHostEnv ? { allowedHostEnv } : {}),
+    };
+  }
   return {
     machineId,
     controlUrl,
@@ -109,6 +186,8 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     ...(wsFallbackUrl ? { wsFallbackUrl } : {}),
     ...(transport ? { transport } : {}),
     ...(allowedDevices ? { allowedDevices } : {}),
+    ...(devicePlugins ? { devicePlugins } : {}),
+    ...(runtimePolicy ? { runtimePolicy } : {}),
     wallPlugin: wallPlugin || "wall-container",
     wallVersion: wallVersion || "1.0.0",
   };
@@ -118,9 +197,15 @@ const PLUGIN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export async function loadRunnerPluginModule(
   slug: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  kind: "transport" | "device" = "transport",
 ): Promise<Record<string, unknown> | undefined> {
   if (!PLUGIN_RE.test(slug)) throw new Error(`Invalid runner plugin "${slug}".`);
-  const f = ["src/runner-adapter.ts", "dist/runner-adapter.js"];
+  const f =
+    kind === "device"
+      ? ["src/runner-adapter.ts", "dist/runner-adapter.js", "src/index.ts", "dist/index.js"]
+      : ["src/runner-adapter.ts", "dist/runner-adapter.js"];
+  const pkgSpec =
+    kind === "device" ? `@thermite/plugin-${slug}` : `@thermite/plugin-${slug}/runner`;
   const explicitDir = env.THERMITE_PLUGINS_DIR?.trim();
   if (explicitDir) {
     const p = f.map((x) => join(explicitDir, slug, x)).find(existsSync);
@@ -129,14 +214,50 @@ export async function loadRunnerPluginModule(
   const base = resolve(dirname(fileURLToPath(import.meta.url)), "../../../plugins");
   const p = f.map((x) => join(base, slug, x)).find(existsSync);
   try {
-    return (await import(p ? pathToFileURL(p).href : `@thermite/plugin-${slug}/runner`)) as Record<
-      string,
-      unknown
-    >;
+    return (await import(p ? pathToFileURL(p).href : pkgSpec)) as Record<string, unknown>;
   } catch (err) {
     if (p) throw err;
     return undefined;
   }
+}
+
+export async function loadRunnerDevicePlugin(
+  slug: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<RunnerDevicePlugin | undefined> {
+  const mod = await loadRunnerPluginModule(slug, env, "device");
+  if (!mod) return undefined;
+  const direct =
+    mod.createRunnerDevicePlugin ??
+    mod.createDevicePlugin ??
+    Object.entries(mod).find(
+      ([k, v]) => /^create[A-Z].*DevicePlugin$/.test(k) && typeof v === "function",
+    )?.[1];
+  if (typeof direct === "function") {
+    return (direct as () => RunnerDevicePlugin)();
+  }
+  const pluginFactory = Object.entries(mod).find(
+    ([k, v]) => /^create[A-Z].*Plugin$/.test(k) && typeof v === "function",
+  )?.[1];
+  if (typeof pluginFactory === "function") {
+    const created = (pluginFactory as () => { setup?: (t: PluginApi) => void | Promise<void> })();
+    if (typeof created?.setup === "function") {
+      let registered: DevicePlugin | undefined;
+      const noop = () => {};
+      const shim = {
+        name: slug,
+        settings: {},
+        registerDevice(d: DevicePlugin) {
+          registered = d;
+        },
+        provide: noop,
+        log: noop,
+      } as unknown as PluginApi;
+      await created.setup(shim);
+      if (registered) return registered as RunnerDevicePlugin;
+    }
+  }
+  return undefined;
 }
 
 async function readRunnerSeed(nkeyPath: string): Promise<string> {
@@ -182,9 +303,18 @@ function selectRunnerWall(
   if (opts.wallMode && opts.wallMode !== "container" && opts.wallMode !== "host") {
     throw new Error(`Unsupported runner wallMode "${String(opts.wallMode)}"`);
   }
+  const effectivePolicy = opts.runtimePolicy ?? cfg.runtimePolicy;
   const useHost = opts.wallMode === "host" || (!opts.wallMode && cfg.wallPlugin === "wall-host");
-  if (useHost) return createWallHostPlugin(onWarning ? { onWarning } : undefined);
-  return createWallContainerPlugin();
+  if (useHost) {
+    return createWallHostPlugin({
+      ...(onWarning ? { onWarning } : {}),
+      ...(opts.gitProbe ? { gitProbe: opts.gitProbe } : {}),
+      ...(effectivePolicy?.allowedHostEnv
+        ? { allowedHostEnv: effectivePolicy.allowedHostEnv }
+        : {}),
+    });
+  }
+  return createWallContainerPlugin(opts.gitProbe ? { gitProbe: opts.gitProbe } : undefined);
 }
 
 export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<RunnerDaemonHandle> {
@@ -206,8 +336,26 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
   const seed = await readRunnerSeed(join(configDir, "runner.nk"));
   const caPem = await readOptionalCaPem(join(configDir, "bus-ca.pem"));
 
+  const effectivePolicy = opts.runtimePolicy ?? cfg.runtimePolicy;
   const effectiveAllowed = opts.allowedDevices ?? cfg.allowedDevices;
-  const rawDevicePlugins = opts.devicePlugins ?? createBuiltinDevicePlugins();
+  let rawDevicePlugins: readonly RunnerDevicePlugin[];
+  if (opts.devicePlugins) {
+    rawDevicePlugins = opts.devicePlugins;
+  } else {
+    const loaded: RunnerDevicePlugin[] = [...createBuiltinDevicePlugins()];
+    const seenIds = new Set(loaded.map((p) => p.id));
+    for (const devSlug of cfg.devicePlugins ?? []) {
+      const devPlug = await loadRunnerDevicePlugin(devSlug);
+      if (!devPlug) {
+        throw new Error(`Runner device plugin "${devSlug}" is not installed.`);
+      }
+      if (!seenIds.has(devPlug.id)) {
+        seenIds.add(devPlug.id);
+        loaded.push(devPlug);
+      }
+    }
+    rawDevicePlugins = loaded;
+  }
   const devicePlugins = effectiveAllowed?.length
     ? filterDevicePlugins(rawDevicePlugins, effectiveAllowed)
     : rawDevicePlugins;
@@ -272,9 +420,12 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     wall,
     workRoot: opts.workRoot ?? join(configDir, "work"),
     devicePlugins,
+    ...(effectivePolicy ? { runtimePolicy: effectivePolicy } : {}),
+    ...(opts.runtimeProvisioner ? { runtimeProvisioner: opts.runtimeProvisioner } : {}),
     dedupStatePath: join(configDir, "dedup.json"),
     heartbeatIntervalMs: opts.heartbeatIntervalMs ?? 5_000,
     pollTimeoutMs: opts.pollTimeoutMs ?? 5_000,
+    ...(opts.gitProbe ? { gitProbe: opts.gitProbe } : {}),
     onError,
   });
   workerRef = worker;

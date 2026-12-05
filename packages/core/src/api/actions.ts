@@ -176,6 +176,389 @@ const GuardMetricS = o({
   value: z.number().finite(),
   label: opt,
 });
+export const DEFAULT_RUNTIME_TMPFS_MB = 512;
+export const DEFAULT_RUNTIME_TMPFS_EXEC = false;
+export const DEFAULT_RUNTIME_MAX_PROCS = 1024;
+export const DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS = 600_000;
+export const MAX_DOCKERFILE_INLINE_BYTES = 16_384;
+export const MAX_RUNTIME_GUIDANCE_CHARS = 2_000;
+export const RUNTIME_MOUNT_PREFIXES = ["/artifacts/", "/models/", "/data/"] as const;
+export const OCI_IMAGE_REF_RE =
+  /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:[0-9]{1,5}\/)?[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_.-]+)?(?:@sha256:[a-f0-9]{64})?$/;
+export const RUNTIME_ARTIFACT_NAME_RE = /^[a-z0-9][a-z0-9._/-]{0,127}$/;
+export const RUNTIME_ENV_KEY_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+export const RUNTIME_BUILD_ARG_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+export const RUNTIME_SECRET_KEY_RE =
+  /(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIAL|AUTH_KEY|^AWS_)/i;
+const BLOCKED_RUNTIME_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "LD_DEBUG",
+  "NODE_OPTIONS",
+  "NODE_EXTRA_CA_CERTS",
+  "PERL5OPT",
+  "RUBYOPT",
+  "BASH_ENV",
+  "ENV",
+]);
+const SAFE_THERMITE_DF_RE = /^(?:Dockerfile|Containerfile)(?:\.[A-Za-z0-9._-]+)?$/i;
+const DOCKERFILE_FROM_RE = /^\s*FROM\s+\S+/im;
+
+const hasCtrl = (v: string) => [...v].some((c) => c.charCodeAt(0) < 32 || c === "\x7f");
+export const isSecretRuntimeKey = (k: string): boolean => RUNTIME_SECRET_KEY_RE.test(k);
+export const isBlockedRuntimeEnvKey = (k: string): boolean =>
+  BLOCKED_RUNTIME_ENV_KEYS.has(k) || k.startsWith("DYLD_");
+export const isValidOciImageRef = (v: string): boolean =>
+  v.length > 0 &&
+  v.length <= 256 &&
+  OCI_IMAGE_REF_RE.test(v) &&
+  !v.includes("..") &&
+  !v.includes("//");
+export const isValidRuntimeArtifactName = (v: string): boolean =>
+  RUNTIME_ARTIFACT_NAME_RE.test(v) &&
+  !v.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
+export function isValidRuntimeMountTarget(v: string): boolean {
+  if (!v || v.length > 256 || v.includes("\\") || hasCtrl(v) || /\s/.test(v)) return false;
+  const pfx = RUNTIME_MOUNT_PREFIXES.find((p) => v.startsWith(p));
+  if (!pfx) return false;
+  const tail = v.slice(pfx.length);
+  if (!tail) return false;
+  return !tail.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
+}
+export function isValidRuntimeDockerfilePath(v: string): boolean {
+  if (!v || v.length > 256 || v.startsWith("/") || v.startsWith("-") || v.includes("\\"))
+    return false;
+  if (hasCtrl(v) || v === ".") return false;
+  const segs = v.split("/");
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i] ?? "";
+    const low = seg.toLowerCase();
+    if (!seg || seg === "." || seg === ".." || low === ".git") return false;
+    if (low === ".thermite") {
+      if (i !== 0 || segs.length !== 2 || !SAFE_THERMITE_DF_RE.test(segs[1] ?? "")) return false;
+    }
+  }
+  return true;
+}
+export function isValidRuntimeContextPath(v: string): boolean {
+  if (v === ".") return true;
+  if (!v || v.length > 256 || v.startsWith("/") || v.startsWith("-") || v.includes("\\"))
+    return false;
+  if (hasCtrl(v)) return false;
+  return !v.split("/").some((seg) => {
+    const low = seg.toLowerCase();
+    return !seg || seg === "." || seg === ".." || low === ".git" || low === ".thermite";
+  });
+}
+
+const rtImageS = s.max(256).refine(isValidOciImageRef, "Invalid OCI image reference.");
+const rtDfS = s
+  .max(256)
+  .refine(isValidRuntimeDockerfilePath, "Invalid repo-relative runtime.dockerfile path.");
+const rtCtxS = s
+  .max(256)
+  .refine(isValidRuntimeContextPath, "Invalid repo-relative runtime.context path.");
+const rtDfInlineS = s
+  .refine((v) => v.trim().length > 0, "runtime.dockerfile_inline cannot be empty.")
+  .refine(
+    (v) => utf8.encode(v).length <= MAX_DOCKERFILE_INLINE_BYTES,
+    `runtime.dockerfile_inline exceeds ${MAX_DOCKERFILE_INLINE_BYTES} UTF-8 bytes.`,
+  )
+  .refine(
+    (v) => DOCKERFILE_FROM_RE.test(v),
+    "runtime.dockerfile_inline must contain at least one FROM instruction.",
+  );
+const rtEnvKeyS = s
+  .regex(RUNTIME_ENV_KEY_RE, "Env var name must be uppercase ASCII identifier.")
+  .refine((k) => !isBlockedRuntimeEnvKey(k), "Blocked loader/runtime injection env var.")
+  .refine((k) => !isSecretRuntimeKey(k), "Secret-shaped env var names are forbidden in runtime.");
+const rtBuildArgsS = z.record(s, s.max(256)).superRefine((m, ctx) => {
+  const entries = Object.entries(m);
+  if (entries.length > 32) {
+    ctx.addIssue({ code: "custom", message: "At most 32 runtime.build_args entries." });
+    return;
+  }
+  for (const [k, v] of entries) {
+    if (!RUNTIME_BUILD_ARG_KEY_RE.test(k)) {
+      ctx.addIssue({ code: "custom", path: [k], message: `Invalid build arg name "${k}".` });
+    } else if (isSecretRuntimeKey(k)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [k],
+        message: `Secret-shaped build arg "${k}" is forbidden.`,
+      });
+    }
+    if (hasCtrl(v)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [k],
+        message: `Control characters are forbidden in build arg "${k}".`,
+      });
+    }
+  }
+});
+const rtEnvS = z.record(s, s.max(1024)).superRefine((m, ctx) => {
+  const entries = Object.entries(m);
+  if (entries.length > 32) {
+    ctx.addIssue({ code: "custom", message: "At most 32 runtime.env entries." });
+    return;
+  }
+  for (const [k, v] of entries) {
+    if (!RUNTIME_ENV_KEY_RE.test(k)) {
+      ctx.addIssue({ code: "custom", path: [k], message: `Invalid runtime.env key "${k}".` });
+    } else if (isBlockedRuntimeEnvKey(k)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [k],
+        message: `Loader/runtime injection key "${k}" is forbidden in runtime.env.`,
+      });
+    } else if (isSecretRuntimeKey(k)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [k],
+        message: `Secret-shaped key "${k}" is forbidden in runtime.env.`,
+      });
+    }
+    if (v.includes("\0")) {
+      ctx.addIssue({
+        code: "custom",
+        path: [k],
+        message: `NUL byte is forbidden in runtime.env["${k}"].`,
+      });
+    }
+  }
+});
+export const CampaignRuntimeMountSchema = o({
+  artifact: s.refine(isValidRuntimeArtifactName, "Invalid logical runtime artifact name."),
+  target: s.refine(
+    isValidRuntimeMountTarget,
+    "Mount target must stay under /artifacts/, /models/, or /data/ without traversal.",
+  ),
+  env: rtEnvKeyS.optional(),
+  optional: ob,
+}).strict();
+const rtMountsS = arr(CampaignRuntimeMountSchema)
+  .max(16)
+  .superRefine((ms, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < ms.length; i += 1) {
+      const tgt = ms[i]?.target ?? "";
+      if (seen.has(tgt)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [i, "target"],
+          message: `Duplicate runtime mount target "${tgt}".`,
+        });
+      }
+      seen.add(tgt);
+    }
+  });
+const rtTmpfsMbS = z.number().int().min(64).max(16_384);
+const rtMaxProcsS = z.number().int().min(64).max(8_192);
+const rtPrepToS = z.number().int().min(10_000).max(1_800_000);
+const rtHostAllowS = arr(rtEnvKeyS).max(16);
+const rtGuidanceS = s.max(MAX_RUNTIME_GUIDANCE_CHARS);
+
+type RuntimeLike = Readonly<{
+  image?: string;
+  dockerfile?: string;
+  dockerfileInline?: string;
+  dockerfile_inline?: string;
+  context?: string;
+  buildArgs?: Readonly<Record<string, string>>;
+  build_args?: Readonly<Record<string, string>>;
+  bootstrap?: boolean;
+  guidance?: string;
+  tmpfsMb?: number;
+  tmpfs_mb?: number;
+  tmpfsExec?: boolean;
+  tmpfs_exec?: boolean;
+  maxProcs?: number;
+  max_procs?: number;
+  prepareTimeoutMs?: number;
+  prepare_timeout_ms?: number;
+  hostEnvAllowlist?: readonly string[];
+  host_env_allowlist?: readonly string[];
+}>;
+
+function refineRuntimeSpec(v: RuntimeLike, ctx: z.RefinementCtx) {
+  const pairs: readonly (readonly [keyof RuntimeLike, keyof RuntimeLike])[] = [
+    ["dockerfileInline", "dockerfile_inline"],
+    ["buildArgs", "build_args"],
+    ["tmpfsMb", "tmpfs_mb"],
+    ["tmpfsExec", "tmpfs_exec"],
+    ["maxProcs", "max_procs"],
+    ["prepareTimeoutMs", "prepare_timeout_ms"],
+    ["hostEnvAllowlist", "host_env_allowlist"],
+  ];
+  for (const [camel, snake] of pairs) {
+    if (v[camel] !== undefined && v[snake] !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: [String(snake)],
+        message: `Provide either "${String(camel)}" or "${String(snake)}", not both.`,
+      });
+    }
+  }
+  const dfInline = v.dockerfileInline ?? v.dockerfile_inline;
+  const sources = [v.image, v.dockerfile, dfInline].filter((x) => x !== undefined);
+  if (sources.length > 1) {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        "runtime.image, runtime.dockerfile, and runtime.dockerfile_inline are mutually exclusive.",
+    });
+  }
+  if (v.guidance !== undefined && v.guidance.trim().length > 0 && v.bootstrap !== true) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["guidance"],
+      message: "runtime.guidance requires runtime.bootstrap: true.",
+    });
+  }
+  if (v.context !== undefined && !v.dockerfile && !dfInline) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["context"],
+      message:
+        "runtime.context is only allowed when runtime.dockerfile or runtime.dockerfile_inline is set.",
+    });
+  }
+}
+
+export const CampaignRuntimeSchema = o({
+  image: rtImageS.optional(),
+  dockerfile: rtDfS.optional(),
+  dockerfileInline: rtDfInlineS.optional(),
+  context: rtCtxS.optional(),
+  buildArgs: rtBuildArgsS.optional(),
+  bootstrap: ob,
+  guidance: rtGuidanceS.optional(),
+  tmpfsMb: rtTmpfsMbS.default(DEFAULT_RUNTIME_TMPFS_MB),
+  tmpfsExec: b.default(DEFAULT_RUNTIME_TMPFS_EXEC),
+  maxProcs: rtMaxProcsS.default(DEFAULT_RUNTIME_MAX_PROCS),
+  prepareTimeoutMs: rtPrepToS.default(DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS),
+  mounts: rtMountsS.optional(),
+  env: rtEnvS.optional(),
+  hostEnvAllowlist: rtHostAllowS.optional(),
+})
+  .strict()
+  .superRefine(refineRuntimeSpec);
+
+export const CampaignRuntimeInputSchema = o({
+  image: rtImageS.optional(),
+  dockerfile: rtDfS.optional(),
+  dockerfileInline: rtDfInlineS.optional(),
+  dockerfile_inline: rtDfInlineS.optional(),
+  context: rtCtxS.optional(),
+  buildArgs: rtBuildArgsS.optional(),
+  build_args: rtBuildArgsS.optional(),
+  bootstrap: ob,
+  guidance: rtGuidanceS.optional(),
+  tmpfsMb: rtTmpfsMbS.optional(),
+  tmpfs_mb: rtTmpfsMbS.optional(),
+  tmpfsExec: ob,
+  tmpfs_exec: ob,
+  maxProcs: rtMaxProcsS.optional(),
+  max_procs: rtMaxProcsS.optional(),
+  prepareTimeoutMs: rtPrepToS.optional(),
+  prepare_timeout_ms: rtPrepToS.optional(),
+  mounts: rtMountsS.optional(),
+  env: rtEnvS.optional(),
+  hostEnvAllowlist: rtHostAllowS.optional(),
+  host_env_allowlist: rtHostAllowS.optional(),
+})
+  .strict()
+  .superRefine(refineRuntimeSpec);
+
+export type CampaignRuntimeInput = z.input<typeof CampaignRuntimeInputSchema>;
+
+const RUNTIME_ALIAS_MAP: readonly (readonly [string, string])[] = [
+  ["dockerfileInline", "dockerfile_inline"],
+  ["buildArgs", "build_args"],
+  ["tmpfsMb", "tmpfs_mb"],
+  ["tmpfsExec", "tmpfs_exec"],
+  ["maxProcs", "max_procs"],
+  ["prepareTimeoutMs", "prepare_timeout_ms"],
+  ["hostEnvAllowlist", "host_env_allowlist"],
+];
+
+export function normalizeCampaignRuntime(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const out: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  for (const [camel, snake] of RUNTIME_ALIAS_MAP) {
+    if (out[camel] === undefined && out[snake] !== undefined) out[camel] = out[snake];
+    delete out[snake];
+  }
+  return out;
+}
+
+export const ModeRuntimePolicySchema = e(["none", "optional", "required"]);
+export const ModeRuntimeRequirementsSchema = o({
+  devicePolicy: ModeRuntimePolicySchema,
+  wallPolicy: ModeRuntimePolicySchema,
+  supportsRuntimeConfig: b,
+  supportsBootstrapRuntime: ob,
+  description: opt,
+});
+export const MachineDeviceProbeSchema = o({
+  ok: b,
+  devicePluginId: s,
+  probes: z.record(s, s),
+  detail: opt,
+});
+export const RuntimeImagePolicyModeSchema = e(["any", "allowlist"]);
+export const MachineRuntimeCapabilitiesSchema = o({
+  containerEngine: e(["podman", "docker", "none"]).optional(),
+  cdiReady: ob,
+  allowDockerfileBuild: ob,
+  imagePolicyMode: RuntimeImagePolicyModeSchema.optional(),
+  requireDigestPin: ob,
+  cacheUsedBytes: uInt,
+  cacheLimitBytes: uInt,
+  defaultImage: opt,
+});
+export const MachineArtifactInfoSchema = o({
+  name: s,
+  kind: e(["file", "dir"]),
+  sizeBytes: uInt,
+  available: b,
+});
+export const RuntimePrepareStatusSchema = e(["preparing", "ready", "failed"]);
+export const RuntimePrepareStageSchema = e([
+  "prepare_image",
+  "allocate_device",
+  "verify_wall",
+  "ready",
+]);
+export const RunRuntimePrepareStateSchema = o({
+  status: RuntimePrepareStatusSchema,
+  stage: RuntimePrepareStageSchema.optional(),
+  machineId: opt,
+  image: opt,
+  imageDigest: opt,
+  cacheHit: ob,
+  detail: opt,
+  startedAt: nnInt,
+  updatedAt: nnInt,
+});
+export const RuntimeReadinessMachineSchema = o({
+  machineId: s,
+  name: opt,
+  ready: b,
+  deviceReady: b,
+  artifactsReady: b,
+  missingArtifacts: oss,
+  issues: oss,
+});
+export const RuntimeReadinessSummarySchema = o({
+  ready: b,
+  requiredArtifacts: oss,
+  machines: arr(RuntimeReadinessMachineSchema).optional(),
+  issues: oss,
+});
+
 const BootstrapGoalSpecS = o({
   id,
   run: id,
@@ -200,6 +583,8 @@ const BootstrapProposalS = o({
   tertiaryMetrics: arr(MetricSpecS).readonly().optional(),
   guards: arr(GuardMetricS).readonly().optional(),
   editablePaths: arr(s).readonly().optional(),
+  device: opt,
+  runtime: CampaignRuntimeSchema.optional(),
 });
 const RunBootstrapStateS = o({
   status: BootstrapStatusS,
@@ -329,6 +714,8 @@ const Run = o({
   progressSummary: s.max(160).optional(),
   hasRepository: ob,
   goalSummary: GoalSummarySchema.optional(),
+  runtimePrepare: RunRuntimePrepareStateSchema.optional(),
+  runtimeImageDigest: opt,
 });
 const RunLane = o({
   laneId: s,
@@ -365,6 +752,7 @@ const Att = o({
   campaignRevision: uInt,
   judgeEpoch: pInt,
   judgeDigest: opt,
+  runtimeImageDigest: opt,
   extraMetrics: capRec(z.number().finite(), 32, "extra metrics").optional(),
   goalChecks: arr(GoalCheckSummarySchema).max(50).optional(),
 });
@@ -394,6 +782,9 @@ const Mach = o({
   lastHeartbeatAt: opt,
   activeJobs: oss,
   telemetry: arr(DevTelemetry).optional(),
+  deviceProbes: arr(MachineDeviceProbeSchema).optional(),
+  runtimeCapabilities: MachineRuntimeCapabilitiesSchema.optional(),
+  artifacts: arr(MachineArtifactInfoSchema).optional(),
 });
 const KbCol = o({
   collectionId: s,
@@ -471,7 +862,13 @@ const PluginCatalogItem = o({
   seededByDefault: ob,
 });
 const vI = o({ yaml: id, repoUrl: opt });
-const vO = o({ valid: b, errors: ss, warnings: ss });
+const vO = o({
+  valid: b,
+  errors: ss,
+  warnings: ss,
+  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
+  runtimeWarnings: oss,
+});
 const dI = o({ yaml: id, machineIds: oss, repoUrl: opt, gitCredentialId: opt });
 const d1 = { valid: b, mode: Mode, planSummary: s, matchedMachines: ss, warnings: ss };
 const dO = o({
@@ -479,6 +876,9 @@ const dO = o({
   errors: oss,
   modelCheck: ModelCheck.optional(),
   gitCheck: GitCheckSchema.optional(),
+  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
+  runtimeWarnings: oss,
+  readiness: RuntimeReadinessSummarySchema.optional(),
 });
 const cI = o({
   name: id,
@@ -510,6 +910,8 @@ const rO = Run.extend({
   goals: arr(GoalProgressSchema).max(50).optional(),
   research: ResearchProgressSchema.optional(),
   campaignProgress: CampaignProgressOutSchema.optional(),
+  runtime: CampaignRuntimeSchema.optional(),
+  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
 });
 const stI = o({
   campaignId: id,
@@ -526,7 +928,28 @@ const stO = o({ runId: s, campaignId: s, status: RunSt });
 const cbI = o({
   runId: id,
   yaml: opt,
-  patch: z.looseObject({ models: RunModelConfigPatchSchema.nullable().optional() }).optional(),
+  runtime: CampaignRuntimeInputSchema.nullable().optional(),
+  patch: z
+    .looseObject({
+      models: RunModelConfigPatchSchema.nullable().optional(),
+      runtime: CampaignRuntimeInputSchema.nullable().optional(),
+    })
+    .optional(),
+}).superRefine((v, ctx) => {
+  if (v.runtime?.bootstrap === true) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["runtime", "bootstrap"],
+      message: "Confirmed runtime cannot leave bootstrap: true unresolved.",
+    });
+  }
+  if (v.patch?.runtime?.bootstrap === true) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["patch", "runtime", "bootstrap"],
+      message: "Confirmed runtime cannot leave bootstrap: true unresolved.",
+    });
+  }
 });
 const cbO = o({ runId: s, status: RunSt, yaml: opt });
 const rbI = o({
@@ -583,6 +1006,7 @@ export const CampaignMutabilityInfoSchema = o({
 export const CampaignManifestPatchSchema = o({
   name: s.trim().min(1).max(200).optional(),
   device: s.trim().min(1).max(64).optional(),
+  runtime: CampaignRuntimeInputSchema.nullable().optional(),
   objective: s.max(16_000).nullable().optional(),
   editable_paths: arr(id).max(200).nullable().optional(),
   build: s.max(8_000).nullable().optional(),
@@ -663,6 +1087,10 @@ const rgcO = o({
   mutability: CampaignMutabilityInfoSchema,
   epochBaseline: EpochBaselineSummarySchema.optional(),
   revisions: arr(CampaignRevisionSummarySchema).optional(),
+  runtime: CampaignRuntimeSchema.optional(),
+  runtimeImageDigest: opt,
+  runtimePrepare: RunRuntimePrepareStateSchema.optional(),
+  modeRequirements: ModeRuntimeRequirementsSchema.optional(),
 });
 const rucI = o({
   runId: id,
@@ -903,6 +1331,12 @@ const dmI = o({
 const dmO = o({ runId: s, directives: arr(RunDirective) });
 const blO = o({ runId: s, entries: arr(rec) });
 const rvO = o({ queued: lit(true), machineId: s });
+const prcI = o({
+  machineId: id,
+  maxCacheGb: z.number().nonnegative().max(10_000).optional(),
+  all: ob,
+});
+const prcO = o({ queued: lit(true), machineId: s, jobId: opt });
 const ProvCatEntry = z.looseObject({
   id: s,
   name: s,
@@ -1088,6 +1522,16 @@ export const CORE_ACTIONS = [
     `POST ${MP}/reverify|compute:manage|Queue immediate wall self-test reverification on a runner.`,
     mId,
     rvO,
+  ),
+  mk({
+    idempotent: true,
+    http: { status: 202, cacheControl: "no-store" },
+    cli: { path: "thermite machines prune-cache" },
+  })(
+    "machines.prune_runtime_cache",
+    `POST ${MP}/runtime-cache/prune|compute:manage|Queue runtime OCI image cache prune on a compute runner.`,
+    prcI,
+    prcO,
   ),
   idem("machines.drain", `POST ${MP}/drain|compute:manage|Drain compute machine.`, mWhy, drO),
   ds("machines.retire", `DELETE ${MP}|compute:manage|Retire compute machine.`, mWhy, rtO),

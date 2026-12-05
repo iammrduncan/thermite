@@ -15,6 +15,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
 import {
   applyProposalEditsToYaml,
+  buildConfirmBootstrapPayload,
   type ProposalEditDraft,
   proposalToDraft,
 } from "./bootstrap-helpers.ts";
@@ -24,6 +25,7 @@ import {
   GoalListEditor,
   GuardMetricListEditor,
   MetricSpecListEditor,
+  RuntimeFields,
 } from "./CampaignFields.tsx";
 import {
   isAllEditablePaths,
@@ -351,6 +353,7 @@ export function BootstrapView({
   const bootstrap = run.bootstrap;
   const proposal = bootstrap?.proposal;
   const isGoalMode = run.mode === "goal" || Boolean(proposal?.goals?.length);
+  const modeReqs = run.modeRequirements ?? Api.resolveModeRuntimeRequirements(run.mode);
 
   const [entries, setEntries] = useState<Api.LiveMessage[]>([]);
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
@@ -506,7 +509,15 @@ export function BootstrapView({
   const handleConfirm = () => {
     setSubmitting("confirm");
     setErr("");
-    void Api.confirmBootstrap(run.runId, { ...(activeYaml.trim() ? { yaml: activeYaml } : {}) })
+    void Api.confirmBootstrap(
+      run.runId,
+      buildConfirmBootstrapPayload({
+        activeYaml,
+        rawYamlMode,
+        edits,
+        mode: run.mode,
+      }),
+    )
       .then(
         () => {
           notifyRunsChanged();
@@ -639,16 +650,17 @@ export function BootstrapView({
             </div>
 
             {(bootstrap?.objective || bootstrap?.repoUrl) && (
-              <div className="flex flex-col gap-1 rounded-md border bg-sidebar px-3 py-2.5 text-xs">
-                {bootstrap.repoUrl && (
-                  <div className="font-mono text-[11.5px] text-quiet">{bootstrap.repoUrl}</div>
-                )}
+              <M.Callout
+                tone="neutral"
+                eyebrow={bootstrap.repoUrl || "Bootstrap objective"}
+                className="px-3 py-2.5"
+              >
                 {bootstrap.objective && (
-                  <div className="text-foreground">
+                  <span className="text-xs text-foreground">
                     <strong className="font-semibold">Objective:</strong> {bootstrap.objective}
-                  </div>
+                  </span>
                 )}
-              </div>
+              </M.Callout>
             )}
 
             {teacherError && (
@@ -681,19 +693,11 @@ export function BootstrapView({
         {/* Proposal summary & rationale banner */}
         <section className="flex flex-col gap-3 rounded-md border bg-card p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex min-w-0 flex-col gap-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-semibold text-foreground">
-                  Review Teacher&apos;s proposed setup
-                </h2>
-                <M.Status tone="needs">Awaiting confirmation</M.Status>
-              </div>
-              {proposal?.summary && (
-                <p className="text-sm font-medium text-foreground">{proposal.summary}</p>
-              )}
-              {proposal?.rationale && (
-                <p className="text-xs leading-relaxed text-soft">{proposal.rationale}</p>
-              )}
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-foreground">
+                Review Teacher&apos;s proposed setup
+              </h2>
+              <M.Status tone="needs">Awaiting confirmation</M.Status>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-quiet">
@@ -720,6 +724,12 @@ export function BootstrapView({
               )}
             </div>
           </div>
+
+          {(proposal?.summary || proposal?.rationale) && (
+            <M.Callout tone="info" eyebrow="Teacher proposal" title={proposal.summary || undefined}>
+              {proposal.rationale}
+            </M.Callout>
+          )}
 
           <div className="flex flex-wrap items-center gap-1.5 border-t pt-2.5">
             <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-quiet">
@@ -766,9 +776,13 @@ export function BootstrapView({
           <div className="flex min-w-0 flex-col gap-5 rounded-md border bg-card p-5">
             <div className="flex items-center justify-between gap-2">
               <strong className="text-sm font-semibold text-foreground">
-                {isGoalMode
-                  ? "Proposed goals & verifier configuration"
-                  : "Proposed benchmark & verifier configuration"}
+                {modeReqs.supportsRuntimeConfig
+                  ? isGoalMode
+                    ? "Proposed runtime, goals & verifier configuration"
+                    : "Proposed runtime, benchmark & verifier configuration"
+                  : isGoalMode
+                    ? "Proposed goals & verifier configuration"
+                    : "Proposed benchmark & verifier configuration"}
               </strong>
               <M.Act
                 type="button"
@@ -794,6 +808,21 @@ export function BootstrapView({
               />
             ) : (
               <>
+                {modeReqs.supportsRuntimeConfig && (
+                  <div className="border-b pb-4">
+                    <RuntimeFields
+                      idPrefix={`${id}-boot-rt`}
+                      value={edits.runtime}
+                      onChange={(runtime) => setEdits((p) => ({ ...p, runtime }))}
+                      disabled={Boolean(submitting)}
+                      allowBootstrapToggle={false}
+                      chosenByBootstrapMode={edits.chosenRuntimeMode}
+                      showJudgeSnapshotNotice
+                      testIdPrefix="boot-rt"
+                    />
+                  </div>
+                )}
+
                 {isGoalMode && (
                   <GoalListEditor
                     idPrefix={id}
@@ -896,11 +925,12 @@ export function BootstrapView({
                 type="button"
                 look="main"
                 icon={PlayIcon}
+                data-testid="btn-confirm-bootstrap"
                 disabled={Boolean(submitting || busyAction) || !activeYaml.trim()}
                 onClick={handleConfirm}
                 className="w-full justify-center"
               >
-                {submitting === "confirm" ? "Starting run…" : "Approve & Start Run"}
+                {submitting === "confirm" ? "Starting run…" : "Confirm & start run"}
               </M.Act>
 
               {!showRevise ? (

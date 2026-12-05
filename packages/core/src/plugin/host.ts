@@ -146,6 +146,7 @@ export function createPluginHost(opts: PluginHostOptions) {
     walls: new Map<string, Proof<W.WallPlugin, W.WallSelfTestReport>>(),
     judges: new Map<string, Proof<T.JudgePlugin, T.JudgeCalibrationReport>>(),
     campaigns: new Map<string, T.CampaignPlugin>(),
+    runtimeArtifactProviders: new Map<string, T.RuntimeArtifactProvider>(),
   };
   const drop = (name: string, undo: (() => void)[]) => {
     for (const fn of undo.reverse()) fn();
@@ -248,6 +249,8 @@ export function createPluginHost(opts: PluginHostOptions) {
           throw err("VALIDATION_ERROR", `Invalid campaign mode "${c.mode}"`);
         put(reg.campaigns, c.mode, c, "Campaign");
       },
+      registerRuntimeArtifactProvider: (p) =>
+        put(reg.runtimeArtifactProviders, p.id, p, "RuntimeArtifactProvider"),
     };
 
     loaded.set(name, rec);
@@ -290,5 +293,9 @@ export function createPluginHost(opts: PluginHostOptions) {
     getVerifiedJudge: (id: string) => okOf(reg.judges, id),
     ...reg,
     campaigns: reg.campaigns as ReadonlyMap<string, T.CampaignPlugin>,
+    runtimeArtifactProviders: reg.runtimeArtifactProviders as ReadonlyMap<
+      string,
+      T.RuntimeArtifactProvider
+    >,
   };
 }

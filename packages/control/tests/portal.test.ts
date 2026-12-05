@@ -106,7 +106,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     const catRes = await fetch(`${ctl.url}/v1/catalog.json`);
     assert.equal(catRes.status, 200);
     const cat = (await catRes.json()) as ApiCatalog;
-    assert.equal(cat.actions.length, 57);
+    assert.equal(cat.actions.length, 58);
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
@@ -660,6 +660,7 @@ test("control spa API: GET /v1/runs/:runId/live enforces auth/scope, streams bus
     },
   };
   const ctl = await createControlServer({ sql, bus, port: 0, noAuthLoopback: false });
+  const baselineLiveSubs = activeLiveSubs;
   try {
     const bootRes = await fetch(`${ctl.url}/v1/auth/bootstrap`, {
       method: "POST",
@@ -725,7 +726,7 @@ test("control spa API: GET /v1/runs/:runId/live enforces auth/scope, streams bus
     assert.equal(sseRes.headers.get("content-type"), "text/event-stream; charset=utf-8");
     assert.equal(sseRes.headers.get("cache-control"), "no-cache");
     assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
-    assert.equal(activeLiveSubs, 1);
+    assert.equal(activeLiveSubs, baselineLiveSubs + 1);
 
     const reader = sseRes.body?.getReader();
     assert.ok(reader);
@@ -749,12 +750,17 @@ test("control spa API: GET /v1/runs/:runId/live enforces auth/scope, streams bus
 
     ac.abort();
     await reader.cancel().catch(() => undefined);
-    for (let i = 0; i < 40 && activeLiveSubs > 0; i++) {
+    for (let i = 0; i < 40 && activeLiveSubs > baselineLiveSubs; i++) {
       await new Promise((r) => setTimeout(r, 10));
     }
-    assert.equal(activeLiveSubs, 0, "SSE disconnect must unsubscribe from ControlBus");
+    assert.equal(
+      activeLiveSubs,
+      baselineLiveSubs,
+      "SSE disconnect must unsubscribe from ControlBus",
+    );
   } finally {
     await ctl.close();
+    assert.equal(activeLiveSubs, 0, "ControlServer close must release all bus live subscriptions");
     await sql.end();
   }
 });

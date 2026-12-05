@@ -538,7 +538,7 @@ const detectDevicesCmd: Fn = async (_v, _p, ctx) => {
 const M_HDR = "machine token|--label <l>|Mint runner join token.";
 const R_FLG = "configDir workDir wall:container|host heartbeatMs:i";
 const EDIT_FLG =
-  "yaml editablePaths:a applyMode:next_attempt|apply_now confirmComparabilityBreak:b calibrateAA:b resume:b resolveBlockingNeeds:b dryRun:b reason";
+  "yaml editablePaths:a image applyMode:next_attempt|apply_now confirmComparabilityBreak:b calibrateAA:b resume:b resolveBlockingNeeds:b dryRun:b reason";
 type EditIn = Api.InputOf<"runs.update_campaign">;
 type EditOut = Api.OutputOf<"runs.update_campaign">;
 async function launchEditor(raw: S, filePath: S, ctx: CliContext): Promise<void> {
@@ -591,15 +591,25 @@ async function submitEdit(c: ReturnType<typeof clientFor>, inp: EditIn): Promise
 }
 const editCmd: Fn = async (v, pos, ctx) => {
   const runId = pos[0]?.trim() || usageErr("Missing required <runId>.");
-  const [hasYaml, hasPaths] = [v.yaml !== undefined, v.editablePaths !== undefined];
-  if (hasYaml && hasPaths) usageErr('Specify either "--yaml" or "--editable-paths", not both.');
+  const [hasYaml, hasPaths, hasImage] = [
+    v.yaml !== undefined,
+    v.editablePaths !== undefined,
+    v.image !== undefined,
+  ];
+  if (hasYaml && (hasPaths || hasImage))
+    usageErr('Specify "--yaml" OR patch flags ("--editable-paths" / "--image"), not both.');
   const rawYaml = hasYaml ? String(v.yaml).trim() : "";
   const paths = hasPaths ? (v.editablePaths as S[]).map((x) => x.trim()).filter(Boolean) : [];
-  if ((hasYaml && !rawYaml) || (hasPaths && !paths.length))
-    usageErr(`Flag "--${hasYaml ? "yaml" : "editable-paths"}" must not be empty.`);
+  const rawImage = hasImage ? String(v.image).trim() : "";
+  if ((hasYaml && !rawYaml) || (hasPaths && !paths.length) || (hasImage && !rawImage))
+    usageErr(
+      `Flag "--${hasYaml ? "yaml" : hasPaths ? "editable-paths" : "image"}" must not be empty.`,
+    );
   const tty = ctx.io.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  if (!hasYaml && !hasPaths && !tty)
-    usageErr('Interactive mode requires a TTY; pass "--yaml <file|->" or "--editable-paths".');
+  if (!hasYaml && !hasPaths && !hasImage && !tty)
+    usageErr(
+      'Interactive mode requires a TTY; pass "--yaml <file|->", "--editable-paths", or "--image".',
+    );
   const c = clientFor(ctx);
   const cur = await c.call("runs.get_campaign", { runId, includeHistory: false });
   const opts: V = { expectedRevision: cur.revision };
@@ -608,7 +618,7 @@ const editCmd: Fn = async (v, pos, ctx) => {
   ))
     if (v[k] !== undefined) opts[k] = v[k];
   if (typeof v.reason === "string" && v.reason.trim()) opts.reason = v.reason.trim();
-  if (hasYaml || hasPaths) {
+  if (hasYaml || hasPaths || hasImage) {
     let yaml = "";
     if (hasYaml) {
       if (rawYaml !== "-") yaml = await readFile(resolve(ctx.io.cwd, rawYaml), "utf8");
@@ -616,7 +626,11 @@ const editCmd: Fn = async (v, pos, ctx) => {
       else for await (const ch of process.stdin) yaml += Buffer.from(ch as Buffer).toString("utf8");
       if (!yaml.trim()) usageErr("Campaign YAML must not be empty.");
     }
-    const src = hasYaml ? { yaml } : { patch: { editable_paths: paths } };
+    const patch: V = {
+      ...(hasPaths ? { editable_paths: paths } : {}),
+      ...(hasImage ? { runtime: rawImage === "none" ? null : { image: rawImage } } : {}),
+    };
+    const src = hasYaml ? { yaml } : { patch };
     const dry = opt("dryRun", v.dryRun === true ? true : undefined);
     const res = await submitEdit(c, { runId, ...src, ...opts, ...dry } as EditIn);
     return { data: res, text: formatEditResult(res) };

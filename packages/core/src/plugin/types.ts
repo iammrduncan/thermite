@@ -1,19 +1,23 @@
 import type { CoreActionName, InputOf, OutputOf, PluginActionBinding } from "../api/index.ts";
-import type {
-  AttemptState,
-  DeviceInfo,
-  DomainEvent,
-  JobState,
-  RunMode,
-  RunState,
-  Verdict,
+import {
+  type AttemptState,
+  type DeviceInfo,
+  type DomainEvent,
+  type JobState,
+  type ModeRuntimePolicy,
+  type ModeRuntimeRequirements,
+  type RunMode,
+  type RunState,
+  resolveModeRuntimeRequirements,
+  type Verdict,
 } from "../machine/index.ts";
 import type { Capability, PolicyGrant } from "../policy/index.ts";
 import type { HarnessPlugin } from "./harness.ts";
 import type { KbPluginHooks } from "./kb.ts";
-import type { WallPlugin } from "./wall.ts";
+import type { ReadOnlyMount, WallBoundary, WallPlugin } from "./wall.ts";
 
-export type { DeviceInfo };
+export type { DeviceInfo, ModeRuntimePolicy, ModeRuntimeRequirements };
+export { resolveModeRuntimeRequirements };
 
 type P<X> = Promise<X>;
 type R<X> = Readonly<X>;
@@ -33,7 +37,42 @@ type SockReq = { path: string; headers: StrMap; signal: AbortSignal };
 type Ms1 = { jobId: string; deviceIds: Strs; workDir: string };
 type MeasSpec = Ms1 & { command: Strs; timeoutMs?: number };
 type MeasRes = { ok: boolean; metrics?: NumMap; exitCode?: number | null };
-type Alloc = { deviceIds: Strs; env: StrMap; release(): P<void> };
+export type DeviceRuntimeHints = R<{
+  baseImages?: Strs;
+  defaultTmpfsMb?: number;
+  defaultMaxProcs?: number;
+  notes?: string;
+}>;
+export type DeviceAllocation = R<{
+  deviceIds: Strs;
+  env: StrMap;
+  containerDevices?: Strs;
+  containerGroups?: Strs;
+  readOnlyMounts?: readonly ReadOnlyMount[];
+  release(): P<void>;
+}>;
+export type DeviceSelfTestContext = R<{
+  wallId: string;
+  wallBoundary: WallBoundary;
+  containerEngine?: "podman" | "docker";
+}>;
+export type DeviceSelfTestReport = R<{
+  ok: boolean;
+  devicePluginId: string;
+  probes: StrMap;
+  detail?: string;
+}>;
+export type RuntimeArtifactInfo = R<{
+  name: string;
+  kind: "file" | "dir";
+  sizeBytes?: number;
+  available: boolean;
+}>;
+export type RuntimeArtifactProvider = IdVer &
+  R<{
+    listArtifacts(): P<readonly RuntimeArtifactInfo[]>;
+    resolveArtifact(name: string): P<R<{ hostPath: string; kind: "file" | "dir" }> | null>;
+  }>;
 type Drain = { drained: boolean; detail?: string };
 type Target = { id: string; label: string; kind: string; available: boolean };
 type Prov = { targetId: string; label?: string; image?: string };
@@ -47,8 +86,16 @@ export type PluginSql = {
   begin?<T>(fn: (tx: PluginSql) => P<T>): P<T>;
   unsafe?<T extends Row = Row>(query: string, params?: readonly unknown[]): P<T[]>;
 };
-type Dev1 = { probe(): P<readonly DeviceInfo[]>; allocate(ids: Strs, jobId: string): P<Alloc> };
-type Dev2 = { checkDrained(ids: Strs): P<Drain>; measure(s: MeasSpec, g: AbortSignal): P<MeasRes> };
+type Dev1 = {
+  probe(): P<readonly DeviceInfo[]>;
+  allocate(ids: Strs, jobId: string): P<DeviceAllocation>;
+};
+type Dev2 = {
+  checkDrained(ids: Strs): P<Drain>;
+  measure(s: MeasSpec, g: AbortSignal): P<MeasRes>;
+  selfTest?(ctx: DeviceSelfTestContext): P<DeviceSelfTestReport>;
+  readonly runtimeHints?: DeviceRuntimeHints;
+};
 export type DevicePlugin = IdVer & Dev1 & Dev2;
 type Comp1 = { discover(): P<readonly Target[]>; provision(spec: Prov): P<Inst> };
 type Comp2 = { enroll(id: string, tok: string, u: string): P<{ machineId: string }> };
@@ -70,7 +117,12 @@ type CProg = { summary: string; metrics?: R<Record<string, number | string | boo
 export type CampaignProgress = R<CProg & { items?: readonly CampaignProgressItem[] }>;
 type CSum = { run: RunState; attempts: readonly AttemptState[]; activeJobs: readonly JobState[] };
 export type CampaignSummaryContext = R<CSum & { manifest?: R<Row> }>;
-type Camp1 = { mode: string; label: string; hasRepository?: boolean };
+type Camp1 = {
+  mode: string;
+  label: string;
+  hasRepository?: boolean;
+  runtimeRequirements?: ModeRuntimeRequirements;
+};
 export type CampaignPlugin = IdVer &
   R<Camp1 & { summarizeRun(ctx: CampaignSummaryContext): CampaignProgress | P<CampaignProgress> }>;
 export type PluginEndpointAuth =
@@ -100,6 +152,7 @@ type A10 = {
   registerCompute(c: ComputePlugin): void;
   registerWall(w: WallPlugin): void;
   registerCampaign(c: CampaignPlugin): void;
+  registerRuntimeArtifactProvider(p: RuntimeArtifactProvider): void;
 };
 type ApiCore = A1 & A2 & A3 & A4 & A5;
 export type PluginApi = ApiCore & A6 & A7 & A8 & A9 & A10;

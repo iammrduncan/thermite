@@ -14,7 +14,6 @@ import {
 import type { ThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
 import {
-  AlertTriangleIcon,
   ArrowLeftIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -35,14 +34,19 @@ import {
   type GoalRowDraft,
   GuardMetricListEditor,
   MetricSpecListEditor,
+  RuntimeFields,
 } from "./CampaignFields.tsx";
 import {
+  createRuntimeDraft,
   type GitSyncMode,
   type GuardDraft,
   isAllEditablePaths,
   type MetricDraft,
   nextRowKey,
   parseEditablePathsInput,
+  type RuntimeDraft,
+  runtimeDraftToInput,
+  runtimeSpecToDraft,
   STANDARD_DEVICE_POOLS,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
@@ -265,6 +269,9 @@ export function RunConfigSheet({
   const [terDrafts, setTerDrafts] = useState<MetricDraft[]>([]);
   const [guardDrafts, setGuardDrafts] = useState<GuardDraft[]>([]);
   const [goalDrafts, setGoalDrafts] = useState<GoalRowDraft[]>([]);
+  const [runtimeDraft, setRuntimeDraft] = useState<RuntimeDraft>(() =>
+    createRuntimeDraft({ bootstrap: false }),
+  );
   const [questionsText, setQuestionsText] = useState("");
   const [seedsText, setSeedsText] = useState("");
   const [minEffectText, setMinEffectText] = useState("");
@@ -306,6 +313,9 @@ export function RunConfigSheet({
     setTerDrafts(manifestToMetricDrafts(m.tertiaryMetrics, "ter"));
     setGuardDrafts(manifestToGuardDrafts(m.guards));
     setGoalDrafts(manifestToGoalDrafts(m.goals));
+    const rtDraft = runtimeSpecToDraft(m.runtime ?? null, { defaultBootstrap: false });
+    rtDraft.bootstrap = false;
+    setRuntimeDraft(rtDraft);
     setQuestionsText((m.questions ?? []).join("\n"));
     setSeedsText((m.seeds ?? []).join("\n"));
     setMinEffectText(m.score.minEffect !== undefined ? String(m.score.minEffect) : "");
@@ -563,6 +573,16 @@ export function RunConfigSheet({
     [applyStructuredPatch],
   );
 
+  const handleRuntimeChange = useCallback(
+    (next: RuntimeDraft) => {
+      const normalized = { ...next, bootstrap: false };
+      setRuntimeDraft(normalized);
+      const rtInput = runtimeDraftToInput(normalized, { allowBootstrap: false });
+      applyStructuredPatch({ runtime: rtInput }, ["runtime"]);
+    },
+    [applyStructuredPatch],
+  );
+
   const handleRevertImmutable = useCallback(() => {
     if (!baseManifest || !diffInfo?.immutableFields.length) return;
     const reverted = patchCampaignYamlTopLevel(workingYaml, diffInfo.immutableFields, baseManifest);
@@ -716,6 +736,16 @@ export function RunConfigSheet({
 
   const activeManifest = liveParsed?.manifest ?? workingManifest ?? baseManifest;
   const activeMode = activeManifest?.mode ?? campaign?.mode ?? run.mode;
+  const modeReqs =
+    campaign?.modeRequirements ??
+    run.modeRequirements ??
+    Api.resolveModeRuntimeRequirements(activeMode);
+  const matchedArtifacts = useMemo(() => {
+    if (!activeManifest || modeReqs.devicePolicy === "none") return [];
+    const online = machines.filter((m) => m.status === "online");
+    const matched = online.filter((m) => Api.machineMatchesDevicePool(m, activeManifest.device));
+    return (matched.length > 0 ? matched : online).flatMap((m) => m.artifacts ?? []);
+  }, [activeManifest, machines, modeReqs.devicePolicy]);
   const activeEpoch = campaign?.judgeEpoch ?? run.judgeEpoch ?? 1;
   const activeRev = campaign?.revision ?? run.campaignRevision ?? 0;
   const hasAnyLimits = Boolean(
@@ -877,10 +907,15 @@ export function RunConfigSheet({
 
           {/* Pinned Recovery Error Context */}
           {configError && !reviewStep && (
-            <div className="flex-none border-b border-wrong-edge bg-wrong-tint px-4 py-2.5 text-xs text-wrong sm:px-5">
-              <strong className="font-semibold">Paused ({configError.code}):</strong>{" "}
-              {configError.summary}
-            </div>
+            <M.Callout
+              tone="wrong"
+              className="flex-none rounded-none border-x-0 border-t-0 px-4 py-2.5 sm:px-5"
+            >
+              <span className="text-xs text-wrong">
+                <strong className="font-semibold">Paused ({configError.code}):</strong>{" "}
+                {configError.summary}
+              </span>
+            </M.Callout>
           )}
 
           {/* Stale Revision 409 Banner */}
@@ -957,9 +992,9 @@ export function RunConfigSheet({
             {!loading && !loadErr && campaign && isReadOnly && (
               <div className="flex flex-col gap-4">
                 {campaign.mutability.blockedReason && (
-                  <div className="rounded-md border bg-sidebar px-3.5 py-2.5 text-xs text-soft">
-                    {campaign.mutability.blockedReason}
-                  </div>
+                  <M.Callout tone="neutral" className="px-3.5 py-2.5">
+                    <span className="text-xs">{campaign.mutability.blockedReason}</span>
+                  </M.Callout>
                 )}
 
                 {readOnlyTab === "overview" && (
@@ -998,6 +1033,28 @@ export function RunConfigSheet({
                                   label: "Device pool",
                                   value: <M.Mono>{activeManifest.device}</M.Mono>,
                                 },
+                                ...(activeManifest.runtime?.image ||
+                                activeManifest.runtime?.dockerfile ||
+                                activeManifest.runtime?.dockerfileInline ||
+                                campaign.runtimeImageDigest
+                                  ? [
+                                      {
+                                        label: "Runtime",
+                                        value: (
+                                          <M.Mono>
+                                            {activeManifest.runtime?.image ??
+                                              activeManifest.runtime?.dockerfile ??
+                                              (activeManifest.runtime?.dockerfileInline
+                                                ? "inline Dockerfile"
+                                                : "default")}
+                                            {campaign.runtimeImageDigest
+                                              ? ` (${campaign.runtimeImageDigest.slice(0, 16)}…)`
+                                              : ""}
+                                          </M.Mono>
+                                        ),
+                                      },
+                                    ]
+                                  : []),
                                 {
                                   label: "Editable paths",
                                   value: (
@@ -1155,29 +1212,22 @@ export function RunConfigSheet({
                   >
                     Back to editing
                   </M.Act>
-                  <M.Status tone="needs">
+                  <M.Status tone="working">
                     Epoch {activeEpoch} → Epoch {activeEpoch + 1}
                   </M.Status>
                 </div>
 
-                <div className="flex items-start gap-2.5 rounded-md border border-needs-edge bg-needs-card p-3.5 text-xs text-foreground">
-                  <AlertTriangleIcon
-                    className="mt-0.5 size-4 shrink-0 text-needs"
-                    aria-hidden="true"
-                  />
-                  <div className="flex flex-col gap-1">
-                    <strong className="font-semibold">
-                      Starts Judge Epoch {activeEpoch + 1} and re-baselines the current champion
-                    </strong>
-                    <p className="text-soft">
-                      Editing evaluation contract fields breaks numerical comparability with Epoch{" "}
-                      {activeEpoch}. Control will re-materialize a read-only judge snapshot outside
-                      worker worktrees, carry forward the current champion commit for re-baselining
-                      before any worker turns run, and keep all Epoch {activeEpoch} attempts
-                      immutably preserved.
-                    </p>
-                  </div>
-                </div>
+                <M.Callout
+                  tone="info"
+                  eyebrow={`Judge contract change · Epoch ${activeEpoch} → ${activeEpoch + 1}`}
+                  title={`Starts Judge Epoch ${activeEpoch + 1} and re-baselines the current champion`}
+                >
+                  Editing evaluation contract fields breaks numerical comparability with Epoch{" "}
+                  {activeEpoch}. Control will re-materialize a read-only judge snapshot outside
+                  worker worktrees, carry forward the current champion commit for re-baselining
+                  before any worker turns run, and keep all Epoch {activeEpoch} attempts immutably
+                  preserved.
+                </M.Callout>
 
                 {(dryRunPreview?.diff ?? diffInfo?.diff ?? []).length > 0 && (
                   <div className="flex flex-col gap-1.5">
@@ -1202,11 +1252,13 @@ export function RunConfigSheet({
                 )}
 
                 {(dryRunPreview?.warnings ?? []).length > 0 && (
-                  <div className="rounded-md border border-needs-edge bg-needs-card px-3 py-2 text-xs text-needs">
-                    {(dryRunPreview?.warnings ?? []).map((w) => (
-                      <div key={w}>{w}</div>
-                    ))}
-                  </div>
+                  <M.Callout tone="needs" eyebrow="Warnings" className="px-3 py-2.5">
+                    <div className="flex flex-col gap-1 text-xs text-needs">
+                      {(dryRunPreview?.warnings ?? []).map((w) => (
+                        <div key={w}>{w}</div>
+                      ))}
+                    </div>
+                  </M.Callout>
                 )}
 
                 <M.DiffView
@@ -1525,14 +1577,16 @@ export function RunConfigSheet({
                       </div>
 
                       {!canEditJudge && (
-                        <div className="rounded-md border bg-sidebar px-3 py-2 text-xs text-soft">
-                          Judge contract fields require{" "}
-                          <span className="font-mono text-foreground">runs:edit_judge</span>{" "}
-                          capability and are read-only for your current grant.
-                        </div>
+                        <M.Callout tone="neutral" className="px-3 py-2">
+                          <span className="text-xs">
+                            Judge contract fields require{" "}
+                            <span className="font-mono text-foreground">runs:edit_judge</span>{" "}
+                            capability and are read-only for your current grant.
+                          </span>
+                        </M.Callout>
                       )}
 
-                      {activeMode === "research" ? (
+                      {modeReqs.wallPolicy === "none" ? (
                         <div className="flex flex-col gap-3">
                           <div className="flex flex-col gap-1.5">
                             <label
@@ -1732,23 +1786,42 @@ export function RunConfigSheet({
                             </M.Select>
                           </div>
 
+                          {modeReqs.supportsRuntimeConfig && (
+                            <div className="border-t pt-3.5">
+                              <RuntimeFields
+                                idPrefix={`${id}-cfg-rt`}
+                                value={runtimeDraft}
+                                onChange={handleRuntimeChange}
+                                disabled={saving || !canEditJudge}
+                                allowBootstrapToggle={false}
+                                availableArtifacts={matchedArtifacts}
+                                testIdPrefix="cfg-rt"
+                              />
+                            </div>
+                          )}
+
                           {casesCount > 0 && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3 py-2 text-xs text-soft">
-                              <span>
+                            <M.Callout
+                              tone="neutral"
+                              className="px-3 py-2"
+                              action={
+                                <M.Act
+                                  type="button"
+                                  look="text"
+                                  onClick={() => setEditTab("yaml")}
+                                  className="h-auto text-xs"
+                                >
+                                  Edit cases in Raw YAML
+                                </M.Act>
+                              }
+                            >
+                              <span className="text-xs">
                                 Preserving{" "}
                                 <strong className="font-mono text-foreground">{casesCount}</strong>{" "}
                                 evaluation {casesCount === 1 ? "case" : "cases"} (including hidden
                                 cases).
                               </span>
-                              <M.Act
-                                type="button"
-                                look="text"
-                                onClick={() => setEditTab("yaml")}
-                                className="h-auto text-xs"
-                              >
-                                Edit cases in Raw YAML →
-                              </M.Act>
-                            </div>
+                            </M.Callout>
                           )}
                         </>
                       )}
@@ -1966,7 +2039,7 @@ export function RunConfigSheet({
                             )
                           }
                         />
-                        {activeMode !== "research" && (
+                        {modeReqs.devicePolicy !== "none" && (
                           <ResourceAllocationPicker
                             multiMachine
                             compact

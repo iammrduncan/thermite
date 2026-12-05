@@ -2,7 +2,14 @@ import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import {
   type CampaignManifest,
+  CampaignRuntimeSchema,
+  DEFAULT_RUNTIME_MAX_PROCS,
+  DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
+  DEFAULT_RUNTIME_TMPFS_EXEC,
+  DEFAULT_RUNTIME_TMPFS_MB,
   isDefaultEditablePaths,
+  isPathBlockedByRuntime,
+  normalizeCampaignRuntime,
   normalizeEditablePath,
   normalizeEditablePaths,
   parseCampaignYaml,
@@ -111,6 +118,7 @@ export type BootstrapRepoSource = R<{
 
 export type TeacherBootstrapDeps = R<{
   record: ControlRecord;
+  pluginHost?: P.PluginHost;
   harness: P.HarnessPlugin;
   wall: P.WallPlugin;
   worktrees: WorktreeManager;
@@ -160,6 +168,8 @@ type ProposedRaw = R<{
   tertiaryMetrics?: readonly M.MetricSpec[];
   guards?: readonly M.GuardMetric[];
   editablePaths?: readonly string[];
+  device?: string;
+  runtime?: M.CampaignRuntimeSpec;
   summary: string;
   rationale: string;
 }>;
@@ -178,6 +188,66 @@ function appendModelSpecBlock(lines: string[], indent: string, key: string, spec
   lines.push(`${indent}${key}: ${yamlFlowObj(spec)}`);
 }
 
+function stripBootstrapRuntimeFlags(
+  rt: M.CampaignRuntimeSpec | undefined,
+): M.CampaignRuntimeSpec | undefined {
+  if (!rt) return undefined;
+  const { bootstrap: _b, guidance: _g, ...rest } = rt;
+  const hasExplicit =
+    rest.image !== undefined ||
+    rest.dockerfile !== undefined ||
+    rest.dockerfileInline !== undefined ||
+    rest.context !== undefined ||
+    Boolean(rest.buildArgs && Object.keys(rest.buildArgs).length) ||
+    rest.tmpfsMb !== DEFAULT_RUNTIME_TMPFS_MB ||
+    rest.tmpfsExec !== DEFAULT_RUNTIME_TMPFS_EXEC ||
+    rest.maxProcs !== DEFAULT_RUNTIME_MAX_PROCS ||
+    rest.prepareTimeoutMs !== DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS ||
+    Boolean(rest.mounts?.length) ||
+    Boolean(rest.env && Object.keys(rest.env).length) ||
+    Boolean(rest.hostEnvAllowlist?.length);
+  return hasExplicit ? rest : undefined;
+}
+
+function renderRuntimeYamlLines(rt: M.CampaignRuntimeSpec): string[] {
+  const out: string[] = [];
+  if (rt.image) out.push(`  image: ${yamlScalar(rt.image)}`);
+  if (rt.dockerfile) out.push(`  dockerfile: ${yamlScalar(rt.dockerfile)}`);
+  if (rt.dockerfileInline) {
+    const norm = rt.dockerfileInline.replace(/\r\n/g, "\n");
+    const header = norm.endsWith("\n\n")
+      ? "  dockerfile_inline: |+"
+      : norm.endsWith("\n")
+        ? "  dockerfile_inline: |"
+        : "  dockerfile_inline: |-";
+    const body = norm.endsWith("\n") ? norm.slice(0, -1) : norm;
+    out.push(header, ...body.split("\n").map((ln) => (ln ? `    ${ln}` : "")));
+  }
+  if (rt.context) out.push(`  context: ${yamlScalar(rt.context)}`);
+  if (rt.buildArgs && Object.keys(rt.buildArgs).length) {
+    out.push(
+      "  build_args:",
+      ...Object.entries(rt.buildArgs).map(([k, v]) => `    ${k}: ${yamlScalar(v)}`),
+    );
+  }
+  if (rt.tmpfsMb !== DEFAULT_RUNTIME_TMPFS_MB) out.push(`  tmpfs_mb: ${rt.tmpfsMb}`);
+  if (rt.tmpfsExec !== DEFAULT_RUNTIME_TMPFS_EXEC)
+    out.push(`  tmpfs_exec: ${rt.tmpfsExec ? "true" : "false"}`);
+  if (rt.maxProcs !== DEFAULT_RUNTIME_MAX_PROCS) out.push(`  max_procs: ${rt.maxProcs}`);
+  if (rt.prepareTimeoutMs !== DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS)
+    out.push(`  prepare_timeout_ms: ${rt.prepareTimeoutMs}`);
+  if (rt.mounts?.length) {
+    out.push("  mounts:", ...rt.mounts.map((mt) => `    - ${yamlFlowObj(mt)}`));
+  }
+  if (rt.env && Object.keys(rt.env).length) {
+    out.push("  env:", ...Object.entries(rt.env).map(([k, v]) => `    ${k}: ${yamlScalar(v)}`));
+  }
+  if (rt.hostEnvAllowlist?.length) {
+    out.push(`  host_env_allowlist: [${rt.hostEnvAllowlist.map((v) => yamlScalar(v)).join(", ")}]`);
+  }
+  return out.length ? ["runtime:", ...out] : [];
+}
+
 export function renderBootstrappedCampaignYaml(
   orig: CampaignManifest,
   proposed: ProposedRaw,
@@ -187,7 +257,19 @@ export function renderBootstrappedCampaignYaml(
   lines.push(`mode: ${yamlScalar(orig.mode)}`);
   if (orig.repo) lines.push(`repo: ${yamlScalar(orig.repo)}`);
   if (orig.kit) lines.push(`kit: ${yamlScalar(orig.kit)}`);
-  lines.push(`device: ${yamlScalar(orig.device)}`);
+  const effectiveDevice =
+    orig.device && orig.device !== "cpu" ? orig.device : (proposed.device ?? orig.device);
+  lines.push(`device: ${yamlScalar(effectiveDevice)}`);
+  const hasManualRuntime = Boolean(
+    orig.runtime?.image || orig.runtime?.dockerfile || orig.runtime?.dockerfileInline,
+  );
+  const effectiveRuntime =
+    orig.runtime?.bootstrap === false || hasManualRuntime
+      ? stripBootstrapRuntimeFlags(orig.runtime)
+      : stripBootstrapRuntimeFlags(proposed.runtime ?? orig.runtime);
+  if (effectiveRuntime) {
+    lines.push(...renderRuntimeYamlLines(effectiveRuntime));
+  }
   if (orig.objective) lines.push(`objective: ${yamlScalar(orig.objective)}`);
 
   const buildCmd = orig.build ?? proposed.build;
@@ -197,7 +279,20 @@ export function renderBootstrappedCampaignYaml(
   if (runCmd) lines.push(`run: ${yamlScalar(runCmd)}`);
   if (checkCmd) lines.push(`check: ${yamlScalar(checkCmd)}`);
 
-  const proposedEditable = normalizeEditablePaths(proposed.editablePaths ?? []);
+  const runtimeManifest = effectiveRuntime?.dockerfile
+    ? {
+        runtime: {
+          dockerfile: effectiveRuntime.dockerfile,
+          tmpfsMb: effectiveRuntime.tmpfsMb,
+          tmpfsExec: effectiveRuntime.tmpfsExec,
+          maxProcs: effectiveRuntime.maxProcs,
+          prepareTimeoutMs: effectiveRuntime.prepareTimeoutMs,
+        },
+      }
+    : undefined;
+  const proposedEditable = normalizeEditablePaths(proposed.editablePaths ?? []).filter(
+    (ep) => !isPathBlockedByRuntime(ep, runtimeManifest),
+  );
   const editablePaths = !isDefaultEditablePaths(orig.editable_paths)
     ? orig.editable_paths
     : proposedEditable.length
@@ -444,7 +539,32 @@ function parseOptionalScore(rawScore: unknown): ProposedRaw["score"] {
   };
 }
 
-function validateProposalInput(raw: unknown, mode: M.RunMode = "hill_climb"): ProposedRaw {
+function parseProposedRuntime(raw: unknown): M.CampaignRuntimeSpec | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObj(raw)) {
+    throw new ThermiteError("VALIDATION_ERROR", 'Proposal "runtime" must be a JSON object.');
+  }
+  const cleaned: Obj = { ...raw };
+  delete cleaned.bootstrap;
+  delete cleaned.guidance;
+  if (Object.keys(cleaned).length === 0) return undefined;
+  const normalized = normalizeCampaignRuntime(cleaned);
+  const parsed = CampaignRuntimeSchema.safeParse(normalized);
+  if (!parsed.success) {
+    const msg = parsed.error.issues
+      .map((i) => `${i.path.join(".")}${i.path.length ? ": " : ""}${i.message}`)
+      .join("; ");
+    throw new ThermiteError("VALIDATION_ERROR", `Invalid proposed runtime: ${msg}`);
+  }
+  return stripBootstrapRuntimeFlags(parsed.data);
+}
+
+function validateProposalInput(
+  raw: unknown,
+  mode: M.RunMode = "hill_climb",
+  orig?: Pick<CampaignManifest, "run" | "goals" | "score" | "scoreExplicit">,
+  allowBootstrapRuntime = false,
+): ProposedRaw {
   if (!isObj(raw)) {
     throw new ThermiteError("VALIDATION_ERROR", "Proposal must be a JSON object.");
   }
@@ -457,20 +577,20 @@ function validateProposalInput(raw: unknown, mode: M.RunMode = "hill_climb"): Pr
   const score = parseOptionalScore(raw.score);
 
   if (mode === "goal") {
-    if (!goals?.length) {
+    if (!goals?.length && !orig?.goals?.length) {
       throw new ThermiteError(
         "VALIDATION_ERROR",
         'Goal proposal requires a non-empty "goals" array (each with "id" and "run").',
       );
     }
   } else {
-    if (!runCmd) {
+    if (!runCmd && !orig?.run?.trim()) {
       throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a non-empty "run" command.');
     }
-    if (!isObj(raw.score)) {
-      throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a "score" object.');
-    }
-    if (!score) {
+    if (!score && !orig?.run?.trim()) {
+      if (!isObj(raw.score)) {
+        throw new ThermiteError("VALIDATION_ERROR", 'Proposal requires a "score" object.');
+      }
       throw new ThermiteError(
         "VALIDATION_ERROR",
         'Proposal "score" must include non-empty "metric" and "direction" ("min" or "max").',
@@ -487,13 +607,18 @@ function validateProposalInput(raw: unknown, mode: M.RunMode = "hill_climb"): Pr
   const editablePaths = Array.isArray(rawEditable)
     ? normalizeEditablePaths(rawEditable.map(str).filter(Boolean))
     : undefined;
+  const device = str(raw.device) || undefined;
+  const runtime = allowBootstrapRuntime ? parseProposedRuntime(raw.runtime) : undefined;
+  const effGoals = goals?.length ? goals : orig?.goals;
+  const effRun = runCmd ?? orig?.run ?? "";
+  const effScore = score ?? orig?.score;
   const defaultSummary =
-    mode === "goal" && goals?.length
-      ? `Verify ${goals.length} goal${goals.length === 1 ? "" : "s"} (${goals
+    mode === "goal" && effGoals?.length
+      ? `Verify ${effGoals.length} goal${effGoals.length === 1 ? "" : "s"} (${effGoals
           .map((g) => g.id)
           .slice(0, 3)
           .join(", ")})`
-      : `Optimize ${score?.metric ?? "metric"} (${score?.direction ?? "min"}) via \`${(runCmd ?? "").slice(0, 80)}\``;
+      : `Optimize ${effScore?.metric ?? "metric"} (${effScore?.direction ?? "min"}) via \`${effRun.slice(0, 80)}\``;
   const summary = str(raw.summary) || defaultSummary;
   return {
     ...(build ? { build } : {}),
@@ -505,16 +630,102 @@ function validateProposalInput(raw: unknown, mode: M.RunMode = "hill_climb"): Pr
     ...(tertiaryMetrics ? { tertiaryMetrics } : {}),
     ...(guards ? { guards } : {}),
     ...(editablePaths?.length ? { editablePaths } : {}),
+    ...(device ? { device } : {}),
+    ...(runtime ? { runtime } : {}),
     summary,
     rationale,
   };
 }
 
-function buildProposeSchema(mode: M.RunMode): Obj {
+function buildProposeSchema(
+  mode: M.RunMode,
+  allowBootstrapRuntime = false,
+  orig?: Pick<CampaignManifest, "run" | "goals">,
+): Obj {
   const isGoal = mode === "goal";
+  const runtimeSchema: Obj = {
+    type: "object",
+    description:
+      "Optional container execution runtime. Omit for runner default image, or specify exactly ONE of image, dockerfile (repo-relative path), or dockerfile_inline (<= 16 KiB Dockerfile text), plus optional tmpfs_mb, max_procs, mounts (logical artifact names only), and env.",
+    properties: {
+      image: {
+        type: "string",
+        description: "OCI image reference (prefer pinned @sha256:... digest when known).",
+      },
+      dockerfile: {
+        type: "string",
+        description:
+          "Repo-relative Dockerfile path (e.g. Dockerfile or .thermite/Dockerfile). Auto-excluded from editable_paths.",
+      },
+      dockerfile_inline: {
+        type: "string",
+        description:
+          "Inline Dockerfile text (<= 16 KiB, must contain FROM ...) for custom combo toolchains lacking a repo Dockerfile. Reviewed and confirmed by owner before build.",
+      },
+      context: {
+        type: "string",
+        description: "Repo-relative build context directory (default '.').",
+      },
+      build_args: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description: "Non-secret Docker build args.",
+      },
+      tmpfs_mb: {
+        type: "integer",
+        description: "/tmp tmpfs size in MiB (64..16384, default 512).",
+      },
+      tmpfs_exec: {
+        type: "boolean",
+        description: "Allow executing binaries from /tmp (default false).",
+      },
+      max_procs: { type: "integer", description: "Container PID limit (64..8192, default 1024)." },
+      mounts: {
+        type: "array",
+        description:
+          "Named read-only artifact mounts matching runner-advertised logical artifact names.",
+        items: {
+          type: "object",
+          properties: {
+            artifact: {
+              type: "string",
+              description: "Logical runner artifact name (never a host path).",
+            },
+            target: {
+              type: "string",
+              description: "Container mount target under /artifacts/, /models/, or /data/.",
+            },
+            env: {
+              type: "string",
+              description: "Optional uppercase env var bound to target path.",
+            },
+            optional: { type: "boolean" },
+          },
+          required: ["artifact", "target"],
+        },
+      },
+      env: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description: "Non-secret campaign environment variables.",
+      },
+    },
+  };
+  const required = isGoal
+    ? orig?.goals?.length
+      ? ["rationale"]
+      : ["goals", "rationale"]
+    : orig?.run?.trim()
+      ? ["rationale"]
+      : ["run", "score", "rationale"];
   return {
     type: "object",
     properties: {
+      device: {
+        type: "string",
+        description: "Optional target device pool (e.g. cpu, cuda, rocm, metal, vulkan).",
+      },
+      ...(allowBootstrapRuntime ? { runtime: runtimeSchema } : {}),
       build: { type: "string", description: "Optional build command." },
       run: {
         type: "string",
@@ -601,18 +812,34 @@ function buildProposeSchema(mode: M.RunMode): Obj {
       summary: { type: "string" },
       rationale: { type: "string" },
     },
-    required: isGoal ? ["goals", "rationale"] : ["run", "score", "rationale"],
+    required,
   };
 }
 
-function buildBootstrapPrompt(manifest: CampaignManifest, run: M.RunState): string {
+type BootstrapPromptContext = R<{
+  modeRequirements: M.ModeRuntimeRequirements;
+  allowBootstrapRuntime: boolean;
+  matchedMachines: readonly M.MachineState[];
+  deviceHints: readonly R<{ pluginId: string; hints: P.DeviceRuntimeHints }>[];
+}>;
+
+function buildBootstrapPrompt(
+  manifest: CampaignManifest,
+  run: M.RunState,
+  ctx: BootstrapPromptContext,
+): string {
   const lines = [
     `Campaign: "${manifest.name}" (mode=${manifest.mode}, device=${manifest.device})`,
+    `Mode runtime contract: devicePolicy=${ctx.modeRequirements.devicePolicy}, wallPolicy=${ctx.modeRequirements.wallPolicy}, supportsRuntimeConfig=${ctx.modeRequirements.supportsRuntimeConfig}, supportsBootstrapRuntime=${Boolean(ctx.modeRequirements.supportsBootstrapRuntime)}`,
     `Objective: ${manifest.objective ?? run.bootstrap?.objective ?? "(none specified)"}`,
   ];
   if (manifest.repo) lines.push(`Repository: ${manifest.repo}`);
   if (manifest.build) lines.push(`User-supplied build command: ${manifest.build}`);
+  if (manifest.run) lines.push(`User-supplied run command: ${manifest.run}`);
   if (manifest.check) lines.push(`User-supplied check command: ${manifest.check}`);
+  if (manifest.goals?.length) {
+    lines.push(`User-supplied goals: ${manifest.goals.map((g) => g.id).join(", ")}`);
+  }
   if (manifest.scoreExplicit) {
     lines.push(
       `User-supplied primary metric: ${manifest.score.metric} (${manifest.score.direction})`,
@@ -621,14 +848,58 @@ function buildBootstrapPrompt(manifest: CampaignManifest, run: M.RunState): stri
   if (!isDefaultEditablePaths(manifest.editable_paths)) {
     lines.push(`User-supplied editable_paths: [${manifest.editable_paths.join(", ")}]`);
   }
+  if (manifest.runtime?.guidance) {
+    lines.push(`User runtime guidance: ${manifest.runtime.guidance}`);
+  }
+  if (ctx.matchedMachines.length > 0) {
+    const machineSummaries = ctx.matchedMachines.slice(0, 6).map((m) => {
+      const devs = m.devices.map((d) => `${d.kind}:${d.name}`).join(", ");
+      const cap = m.runtimeCapabilities;
+      const capParts = [
+        cap?.containerEngine ? `engine=${cap.containerEngine}` : "",
+        cap?.cdiReady !== undefined ? `cdiReady=${cap.cdiReady}` : "",
+        cap?.allowDockerfileBuild !== undefined
+          ? `allowDockerfileBuild=${cap.allowDockerfileBuild}`
+          : "",
+        cap?.imagePolicyMode ? `imagePolicy=${cap.imagePolicyMode}` : "",
+        cap?.defaultImage ? `defaultImage=${cap.defaultImage}` : "",
+      ].filter(Boolean);
+      const arts = (m.artifacts ?? [])
+        .filter((a) => a.available)
+        .map((a) => `${a.name} (${a.kind})`);
+      return `- ${m.machineId}: wall=${m.wallPlugin}, devices=[${devs}]${capParts.length ? `, runtime=[${capParts.join(", ")}]` : ""}${arts.length ? `, artifacts=[${arts.join(", ")}]` : ""}`;
+    });
+    lines.push(
+      `\nAvailable compute runners & logical artifacts (never use host paths):\n${machineSummaries.join("\n")}`,
+    );
+  }
+  if (ctx.deviceHints.length > 0) {
+    const hintLines = ctx.deviceHints.map(({ pluginId, hints }) => {
+      const imgs = hints.baseImages?.length ? `baseImages=[${hints.baseImages.join(", ")}]` : "";
+      const lims = [
+        hints.defaultTmpfsMb ? `tmpfsMb=${hints.defaultTmpfsMb}` : "",
+        hints.defaultMaxProcs ? `maxProcs=${hints.defaultMaxProcs}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      return `- ${pluginId}: ${[imgs, lims, hints.notes].filter(Boolean).join("; ")}`;
+    });
+    lines.push(`\nDevice plugin runtime hints:\n${hintLines.join("\n")}`);
+  }
   if (run.bootstrap?.feedback) {
     lines.push(
       `\nOwner revision feedback (attempt #${run.bootstrap.attempt}): ${run.bootstrap.feedback}`,
     );
   }
+  if (ctx.allowBootstrapRuntime) {
+    lines.push(
+      "\nRuntime selection: Inspect repository toolchain files (Dockerfile, .thermite/Dockerfile, Containerfile, build.zig, .zig-version, Cargo.toml, pyproject.toml, CMakeLists.txt, CUDA/ROCm/ESP-IDF manifests). " +
+        "You may choose ANY runtime mode in propose_campaign_config: omit `runtime` for the runner default container if standard tools suffice; set `runtime.dockerfile` if a suitable repo Dockerfile exists; set `runtime.image` for a standard OCI image; or propose `runtime.dockerfile_inline` (<= 16 KiB, starting with FROM) for multi-toolchain setups lacking a repo Dockerfile, plus appropriate `tmpfs_mb`, `max_procs`, and logical `mounts` from the listed artifacts. The owner will review and confirm your proposed runtime before any image build runs.",
+    );
+  }
   lines.push(
     manifest.mode === "goal"
-      ? "\nInspect the repository using list_files and read_file, then call propose_campaign_config with concrete, verifiable goals[] (each with id, run, and optional metric/op/value/review) plus optional build, check, guards, editable_paths, and rationale matching this objective."
+      ? "\nInspect the repository using list_files and read_file, then call propose_campaign_config with concrete, verifiable goals[] (each with id, run, and optional metric/op/value/review) plus optional build, check, guards, editable_paths, runtime, and rationale matching this objective."
       : "\nInspect the repository using list_files and read_file, then call propose_campaign_config with a concrete, runnable benchmark setup matching this objective.",
   );
   return lines.join("\n");
@@ -684,6 +955,29 @@ export async function runTeacherBootstrap(
       );
     }
     const manifest = parsedOrig.manifest;
+    const modeRequirements = M.resolveModeRuntimeRequirements(
+      manifest.mode,
+      deps.pluginHost?.campaigns.get(manifest.mode),
+    );
+    const hasManualRuntime = Boolean(
+      manifest.runtime?.image || manifest.runtime?.dockerfile || manifest.runtime?.dockerfileInline,
+    );
+    const allowBootstrapRuntime = Boolean(
+      modeRequirements.supportsBootstrapRuntime &&
+        manifest.runtime?.bootstrap !== false &&
+        !hasManualRuntime,
+    );
+    const allOnlineMachines = Object.values(deps.record.getState().machines).filter(
+      (m) => m.status === "online" && !m.degraded,
+    );
+    const deviceMatched = allOnlineMachines.filter((m) =>
+      M.machineMatchesDevicePool(m, manifest.device),
+    );
+    const matchedMachines = deviceMatched.length > 0 ? deviceMatched : allOnlineMachines;
+    const deviceHints: Array<R<{ pluginId: string; hints: P.DeviceRuntimeHints }>> = [];
+    for (const dp of deps.pluginHost?.devices.values() ?? []) {
+      if (dp.runtimeHints) deviceHints.push({ pluginId: dp.id, hints: dp.runtimeHints });
+    }
     const attempt = run.bootstrap?.attempt ?? 1;
 
     emit({ type: "bootstrap.stage", stage: "mirroring", message: "Mirroring repository..." });
@@ -784,13 +1078,13 @@ export async function runTeacherBootstrap(
         name: "propose_campaign_config",
         description:
           manifest.mode === "goal"
-            ? "Submit the proposed Thermite goal campaign configuration (with concrete verifiable goals) after inspecting the repository."
-            : "Submit the proposed Thermite hill-climb configuration after inspecting the repository.",
-        inputSchema: buildProposeSchema(manifest.mode),
+            ? "Submit the proposed Thermite goal campaign configuration (with concrete verifiable goals and optional runtime) after inspecting the repository."
+            : "Submit the proposed Thermite hill-climb configuration (with optional runtime) after inspecting the repository.",
+        inputSchema: buildProposeSchema(manifest.mode, allowBootstrapRuntime, manifest),
         idempotent: true,
         writes: false,
         execute: async (input) => {
-          proposed = validateProposalInput(input, manifest.mode);
+          proposed = validateProposalInput(input, manifest.mode, manifest, allowBootstrapRuntime);
           return { ok: true, summary: proposed.summary };
         },
       },
@@ -802,11 +1096,16 @@ export async function runTeacherBootstrap(
     const baseInstructions =
       manifest.mode === "goal"
         ? "You are Thermite's Teacher setting up a goal campaign from a plain-English objective. " +
-          "Inspect the repository read-only with list_files and read_file, determine concrete verifiable goals[] (each with a short unique id, runnable command, and optional metric/op/value threshold or review flag), plus optional build command, correctness check, safety guards, and editable paths, then call propose_campaign_config."
+          "Inspect the repository read-only with list_files and read_file, determine concrete verifiable goals[] (each with a short unique id, runnable command, and optional metric/op/value threshold or review flag), plus optional build command, correctness check, safety guards, editable paths, and container runtime environment when needed, then call propose_campaign_config."
         : "You are Thermite's Teacher setting up a hill-climb optimization campaign from a plain-English objective. " +
-          "Inspect the repository read-only with list_files and read_file, determine the exact build, benchmark run, correctness check, primary score metric/direction, optional secondary/tertiary metrics, safety guards, and editable paths, then call propose_campaign_config.";
+          "Inspect the repository read-only with list_files and read_file, determine the exact build, benchmark run, correctness check, primary score metric/direction, optional secondary/tertiary metrics, safety guards, editable paths, and container runtime environment when needed, then call propose_campaign_config.";
     const instructions = kbBrief ? `${baseInstructions}\n\n${kbBrief}` : baseInstructions;
-    const prompt = buildBootstrapPrompt(manifest, run);
+    const prompt = buildBootstrapPrompt(manifest, run, {
+      modeRequirements,
+      allowBootstrapRuntime,
+      matchedMachines,
+      deviceHints,
+    });
 
     const events: P.HarnessEvent[] = [];
     let turnEnd: Extract<P.HarnessEvent, { type: "turn_end" }> | undefined;
@@ -934,6 +1233,8 @@ export async function runTeacherBootstrap(
         : {}),
       ...(validatedManifest.guards?.length ? { guards: validatedManifest.guards } : {}),
       editablePaths: validatedManifest.editable_paths,
+      device: validatedManifest.device,
+      ...(validatedManifest.runtime ? { runtime: validatedManifest.runtime } : {}),
     };
 
     await deps.record.dispatch({

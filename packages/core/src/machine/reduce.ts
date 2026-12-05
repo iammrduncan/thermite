@@ -29,7 +29,17 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
   if (!m) return noop(s);
   const status = m.status === "offline" ? "online" : m.status;
   const { devices: telemetry, activeJobs } = ev;
-  const upd = { ...m, status, telemetry, activeJobs, lastHeartbeatAt: now };
+  const upd: S.MachineState = {
+    ...m,
+    status,
+    telemetry,
+    activeJobs,
+    lastHeartbeatAt: now,
+    ...(ev.runtimeCapabilities !== undefined
+      ? { runtimeCapabilities: ev.runtimeCapabilities }
+      : {}),
+    ...(ev.artifacts !== undefined ? { artifacts: ev.artifacts } : {}),
+  };
   const next = { ...S.mergeState(s, { m: upd }), lastNow: Math.max(s.lastNow, now) };
   return { state: next, effects: [liveEffect(`machine.${m.machineId}`, { ...ev, status })] };
 }
@@ -477,22 +487,70 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
         p: { r: { ...run, status: "bootstrapping", bootstrap } },
       });
     }
+    case "run.runtime_prepare_updated": {
+      if (!run) return noop(s);
+      const prevPrep = run.runtimePrepare;
+      const startedAt =
+        prevPrep && prevPrep.status === "preparing" && e.status === "preparing"
+          ? prevPrep.startedAt
+          : prevPrep?.startedAt !== undefined && e.status !== "preparing"
+            ? prevPrep.startedAt
+            : now;
+      const runtimePrepare: T.RunRuntimePrepareState = {
+        status: e.status,
+        ...(e.stage !== undefined ? { stage: e.stage } : {}),
+        ...(e.machineId !== undefined ? { machineId: e.machineId } : {}),
+        ...(e.image !== undefined ? { image: e.image } : {}),
+        ...(e.imageDigest !== undefined ? { imageDigest: e.imageDigest } : {}),
+        ...(e.cacheHit !== undefined ? { cacheHit: e.cacheHit } : {}),
+        ...(e.detail !== undefined ? { detail: e.detail } : {}),
+        startedAt,
+        updatedAt: now,
+      };
+      const nextRun: S.RunState = {
+        ...run,
+        runtimePrepare,
+        ...(e.imageDigest !== undefined ? { latestRuntimeImageDigest: e.imageDigest } : {}),
+      };
+      return fin("runtime", { p: { r: nextRun } });
+    }
     case "machine.enrolled": {
       const { machineId, wallPlugin, wallVersion, devices } = e;
       const m1 = { machineId, status: "online" as const, degraded: false, wallPlugin, wallVersion };
       const m2 = { wallPassed: false, devices, telemetry: [], activeJobs: [], infraCrashStreak: 0 };
-      return fin(machineId, { p: { m: { ...m1, ...m2, enrolledAt: now } } });
+      const mOpt = {
+        ...(e.deviceProbes !== undefined ? { deviceProbes: e.deviceProbes } : {}),
+        ...(e.runtimeCapabilities !== undefined
+          ? { runtimeCapabilities: e.runtimeCapabilities }
+          : {}),
+        ...(e.artifacts !== undefined ? { artifacts: e.artifacts } : {}),
+      };
+      return fin(machineId, { p: { m: { ...m1, ...m2, ...mOpt, enrolledAt: now } } });
     }
     case "machine.wall_checked": {
       const m = s.machines[e.machineId];
-      return m
-        ? finM({
-            ...m,
-            wallPassed: e.passed,
-            wallProofDigest: e.proofDigest,
-            ...(e.detail !== undefined ? { wallDetail: e.detail } : {}),
-          })
-        : noop(s);
+      if (!m) return noop(s);
+      const recovered = e.passed
+        ? {
+            degraded: false,
+            infraCrashStreak: 0,
+            ...(m.status !== "draining" && m.status !== "retired"
+              ? { status: "online" as const }
+              : {}),
+          }
+        : {};
+      return finM({
+        ...m,
+        ...recovered,
+        wallPassed: e.passed,
+        wallProofDigest: e.proofDigest,
+        ...(e.detail !== undefined ? { wallDetail: e.detail } : {}),
+        ...(e.deviceProbes !== undefined ? { deviceProbes: e.deviceProbes } : {}),
+        ...(e.runtimeCapabilities !== undefined
+          ? { runtimeCapabilities: e.runtimeCapabilities }
+          : {}),
+        ...(e.artifacts !== undefined ? { artifacts: e.artifacts } : {}),
+      });
     }
     case "machine.status_changed": {
       const m = s.machines[e.machineId];
@@ -522,11 +580,34 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const m = s.machines[j.machineId];
       if (!jr || !m) return noop(s);
       const { outcome, errorHash, metrics, artifactsDigest } = e;
-      const f1 = { ...j, status: "finished" as const, outcome, errorHash };
+      const error = S.sanitizeJobError(e.error);
+      const f1 = {
+        ...j,
+        status: "finished" as const,
+        outcome,
+        errorHash,
+        ...(error !== undefined ? { error } : {}),
+        ...(e.runtimeImageDigest !== undefined ? { runtimeImageDigest: e.runtimeImageDigest } : {}),
+        ...(e.runtimeCacheHit !== undefined ? { runtimeCacheHit: e.runtimeCacheHit } : {}),
+        ...(e.stepResults !== undefined ? { stepResults: e.stepResults } : {}),
+      };
       const done: S.JobState = { ...f1, metrics, artifactsDigest };
       const cleaned = { ...m, activeJobs: m.activeJobs.filter((id) => id !== e.jobId) };
       const b = B.evaluateJobOutcomeBreakers(ctx, { run: jr, m: cleaned, job: done, ev: e });
-      const p = { r: b.run, m: b.machine, j: done };
+      const nextRun =
+        e.runtimeImageDigest !== undefined
+          ? { ...b.run, latestRuntimeImageDigest: e.runtimeImageDigest }
+          : b.run;
+      const att = j.attemptId ? s.attempts[j.attemptId] : undefined;
+      const nextAtt =
+        att && att.runId === jr.runId && e.runtimeImageDigest !== undefined
+          ? {
+              ...att,
+              runtimeImageDigest: e.runtimeImageDigest,
+              ...(e.runtimeCacheHit !== undefined ? { runtimeCacheHit: e.runtimeCacheHit } : {}),
+            }
+          : undefined;
+      const p = { r: nextRun, m: b.machine, j: done, ...(nextAtt ? { a: nextAtt } : {}) };
       return fin("job", { p, rid: jr.runId, extra: b.effects, syn: b.syntheticNeeds });
     }
     case "attempt.submitted": {
@@ -562,7 +643,15 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const tid = e.rejudgeOf && s.attempts[e.rejudgeOf] ? e.rejudgeOf : e.attemptId;
       const target = s.attempts[tid];
       if (!target || target.runId !== e.runId) return noop(s);
-      const { verdict, judgePlugin, judgeVersion, rejudgeOf, judgeDigest } = e;
+      const {
+        verdict,
+        judgePlugin,
+        judgeVersion,
+        rejudgeOf,
+        judgeDigest,
+        runtimeImageDigest,
+        runtimeCacheHit,
+      } = e;
       const campaignRevision =
         e.campaignRevision ?? target.campaignRevision ?? run.campaignRevision;
       const judgeEpoch =
@@ -577,9 +666,25 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
         ...(campaignRevision !== undefined ? { campaignRevision } : {}),
         ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
         ...(judgeDigest !== undefined ? { judgeDigest } : {}),
+        ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+        ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
       };
-      const a = B.applyJudgedVerdict(target, rec, rejudgeOf !== undefined);
-      let r: S.RunState = { ...run, pendingRejudges: run.pendingRejudges.filter((x) => x !== tid) };
+      const judgedAtt = B.applyJudgedVerdict(target, rec, rejudgeOf !== undefined);
+      const a: S.AttemptState =
+        runtimeImageDigest !== undefined
+          ? {
+              ...judgedAtt,
+              runtimeImageDigest,
+              ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+            }
+          : judgedAtt;
+      let r: S.RunState = {
+        ...run,
+        pendingRejudges: run.pendingRejudges.filter((x) => x !== tid),
+        ...(runtimeImageDigest !== undefined
+          ? { latestRuntimeImageDigest: runtimeImageDigest }
+          : {}),
+      };
       const o = verdict.outcome;
       const cand = o === "improve" || (run.mode === "goal" && o === "pass");
       const role = cand ? "auditor" : o === "regress" ? "strategist" : null;

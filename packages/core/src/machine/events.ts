@@ -11,6 +11,7 @@ export const DOMAIN_EVENT_TYPES = [
   "run.bootstrap_failed",
   "run.bootstrap_confirmed",
   "run.bootstrap_retry",
+  "run.runtime_prepare_updated",
   "machine.enrolled",
   "machine.heartbeat",
   "machine.wall_checked",
@@ -40,8 +41,20 @@ type R<X> = Readonly<X>;
 type REv<K, P> = R<{ type: K; runId: string } & P>;
 type MEv<K, P> = R<{ type: K; machineId: string } & P>;
 type AEv<K, P> = R<{ type: K; runId: string; attemptId: string } & P>;
-type JF1 = { jobId: string; runId?: string; outcome: T.JobOutcome; errorHash?: string };
-type JF2 = { metrics?: T.MetricSamples; artifactsDigest?: string };
+type JF1 = {
+  jobId: string;
+  runId?: string;
+  outcome: T.JobOutcome;
+  errorHash?: string;
+  error?: string;
+};
+type JF2 = {
+  metrics?: T.MetricSamples;
+  artifactsDigest?: string;
+  runtimeImageDigest?: string;
+  runtimeCacheHit?: boolean;
+  stepResults?: readonly T.JobStepResult[];
+};
 type NeedOp = { needId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type NeedRes = { type: "need.resolved"; needId: string; runId?: string };
 type NeedRes2 = { resolution: T.NeedResolution; note?: string; actor: ActorRef };
@@ -134,9 +147,49 @@ export type DomainEvent =
       }
     >
   | REv<"run.bootstrap_retry", { feedback?: string; actor: ActorRef }>
-  | MEv<"machine.enrolled", { devices: Devs; wallPlugin: string; wallVersion: string }>
-  | MEv<"machine.heartbeat", { devices: Tels; activeJobs: readonly string[] }>
-  | MEv<"machine.wall_checked", { passed: boolean; proofDigest: string; detail?: string }>
+  | REv<
+      "run.runtime_prepare_updated",
+      {
+        status: T.RuntimePrepareStatus;
+        stage?: T.RuntimePrepareStage;
+        machineId?: string;
+        image?: string;
+        imageDigest?: string;
+        cacheHit?: boolean;
+        detail?: string;
+      }
+    >
+  | MEv<
+      "machine.enrolled",
+      {
+        devices: Devs;
+        wallPlugin: string;
+        wallVersion: string;
+        deviceProbes?: readonly T.MachineDeviceProbe[];
+        runtimeCapabilities?: T.MachineRuntimeCapabilities;
+        artifacts?: readonly T.MachineArtifactInfo[];
+      }
+    >
+  | MEv<
+      "machine.heartbeat",
+      {
+        devices: Tels;
+        activeJobs: readonly string[];
+        runtimeCapabilities?: T.MachineRuntimeCapabilities;
+        artifacts?: readonly T.MachineArtifactInfo[];
+      }
+    >
+  | MEv<
+      "machine.wall_checked",
+      {
+        passed: boolean;
+        proofDigest: string;
+        detail?: string;
+        deviceProbes?: readonly T.MachineDeviceProbe[];
+        runtimeCapabilities?: T.MachineRuntimeCapabilities;
+        artifacts?: readonly T.MachineArtifactInfo[];
+      }
+    >
   | MEv<"machine.status_changed", { status: T.MachineStatus }>
   | R<{ type: "job.dispatched"; machineId: string } & Omit<T.JobSpec, "commitRef" | "reason">>
   | MEv<"job.finished", JF1 & JF2>

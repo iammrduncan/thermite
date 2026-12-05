@@ -3,7 +3,7 @@ import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
   CheckIcon,
-  CircleAlertIcon,
+  ChevronDownIcon,
   CopyIcon,
   PlayIcon,
   SearchIcon,
@@ -17,6 +17,7 @@ import {
   GitSyncFields,
   GuardMetricListEditor,
   MetricSpecListEditor,
+  RuntimeFields,
 } from "./CampaignFields.tsx";
 import {
   buildStructuredYaml,
@@ -29,6 +30,7 @@ import {
   parseYamlToStructured,
   STANDARD_DEVICE_POOLS,
   type StructuredDraft,
+  summarizeRuntimeDraft,
   willDraftBootstrap,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
@@ -167,16 +169,37 @@ export function CampaignsView({
 
   const patchDraft = (patch: Partial<StructuredDraft>) => {
     setDraft((p) => ({ ...p, ...patch }));
-    if (patch.device !== undefined) {
+    if (patch.device !== undefined || patch.runtime !== undefined) {
       setDryRun(null);
     }
   };
+
+  const modeReqs = useMemo(
+    () =>
+      dryRun?.mode === draft.mode && dryRun.modeRequirements
+        ? dryRun.modeRequirements
+        : Api.resolveModeRuntimeRequirements(draft.mode),
+    [dryRun, draft.mode],
+  );
+  const needsDevice = modeReqs.devicePolicy !== "none";
+  const needsWall = modeReqs.wallPolicy !== "none";
+  const supportsRuntime = modeReqs.supportsRuntimeConfig;
 
   const [providers, catalog, kbCollections] = [
     compute.data?.providers ?? [],
     compute.data?.catalog,
     compute.data?.collections ?? [],
   ];
+
+  const matchedMachineArtifacts = useMemo(() => {
+    if (!needsDevice) return [];
+    const list = compute.data?.machines ?? [];
+    const matched = list.filter(
+      (m) => m.status === "online" && Api.machineMatchesDevicePool(m, draft.device),
+    );
+    const source = matched.length > 0 ? matched : list.filter((m) => m.status === "online");
+    return source.flatMap((m) => m.artifacts ?? []);
+  }, [compute.data?.machines, draft.device, needsDevice]);
 
   const generatedYaml = useMemo(
     () => buildStructuredYaml(draft, allocation, modelConfig, providers, catalog, knowledge),
@@ -213,13 +236,22 @@ export function CampaignsView({
           status: r.status,
           resources: r.resources,
         })),
-        requireAttachedMachine: draft.mode !== "research",
+        requireAttachedMachine: needsDevice,
+        modeRequirements: modeReqs,
       }),
-    [draft.mode, draft.device, allocation, compute.data?.machines, runs.data],
+    [
+      draft.mode,
+      draft.device,
+      allocation,
+      compute.data?.machines,
+      runs.data,
+      needsDevice,
+      modeReqs,
+    ],
   );
 
   const poolValidationError =
-    draft.mode !== "research" && !poolValidation.ok && !compute.loading
+    needsDevice && !poolValidation.ok && !compute.loading
       ? (poolValidation.errors[0] ?? `Selected compute does not satisfy "${draft.device}" pool.`)
       : null;
 
@@ -328,7 +360,7 @@ export function CampaignsView({
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (draft.mode !== "research" && !poolValidation.ok) {
+    if (needsDevice && !poolValidation.ok) {
       setFormErr(poolValidation.errors[0] ?? "Attach matching compute before launching.");
       return;
     }
@@ -342,16 +374,15 @@ export function CampaignsView({
         ...(repo ? { repoUrl: repo } : {}),
         ...(readableIds.length > 0 ? { readableCollectionIds: readableIds } : {}),
       });
-      const resources =
-        draft.mode === "research"
-          ? {}
-          : Api.getMachineAllocations(allocation).length > 0
-            ? allocation
-            : defaultMultiMachineAllocation(
-                compute.data?.machines ?? [],
-                draft.device,
-                runs.data ?? [],
-              );
+      const resources = !needsDevice
+        ? {}
+        : Api.getMachineAllocations(allocation).length > 0
+          ? allocation
+          : defaultMultiMachineAllocation(
+              compute.data?.machines ?? [],
+              draft.device,
+              runs.data ?? [],
+            );
       const hasModels = hasAnyModelConfig(modelConfig);
       if (modelConfig.default?.providerId && modelConfig.default?.modelId) {
         MP.recordRecentModel(modelConfig.default.providerId, modelConfig.default.modelId);
@@ -373,10 +404,23 @@ export function CampaignsView({
     });
   };
 
-  const computeReady = draft.mode === "research" || (!compute.loading && poolValidation.ok);
+  const computeReady = !needsDevice || (!compute.loading && poolValidation.ok);
   const canCreate =
     busy === null && Boolean(draft.name.trim() && activeYaml.trim()) && computeReady;
   const dryErrors = dryRun?.errors ?? [];
+  const dryWarnings = useMemo(() => {
+    if (!dryRun) return [];
+    const seen = new Set(dryRun.warnings);
+    const merged = [...dryRun.warnings];
+    for (const w of dryRun.runtimeWarnings ?? []) {
+      if (!seen.has(w)) {
+        seen.add(w);
+        merged.push(w);
+      }
+    }
+    return merged;
+  }, [dryRun]);
+  const dryReadinessIssues = dryRun?.readiness?.issues ?? [];
   const dryStatus: { tone: M.StatusTone; label: string } =
     busy === "dry"
       ? { tone: "working", label: "Checking..." }
@@ -386,12 +430,17 @@ export function CampaignsView({
           ? { tone: "wrong", label: "Invalid" }
           : dryRun.modelCheck && !dryRun.modelCheck.ok
             ? { tone: "wrong", label: "Model error" }
-            : dryRun.warnings.length === 0
-              ? { tone: "good", label: "Verified" }
-              : {
+            : dryReadinessIssues.length > 0
+              ? {
                   tone: "needs",
-                  label: `${dryRun.warnings.length} warning${dryRun.warnings.length === 1 ? "" : "s"}`,
-                };
+                  label: `${dryReadinessIssues.length} readiness ${dryReadinessIssues.length === 1 ? "issue" : "issues"}`,
+                }
+              : dryWarnings.length === 0
+                ? { tone: "good", label: "Verified" }
+                : {
+                    tone: "needs",
+                    label: `${dryWarnings.length} warning${dryWarnings.length === 1 ? "" : "s"}`,
+                  };
 
   const kbSelectedCount =
     knowledge.readableCollectionIds.length +
@@ -418,21 +467,26 @@ export function CampaignsView({
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-[1160px] flex-col gap-7 px-5 py-6">
           {clonedFromRunId && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-sidebar px-3.5 py-2 text-xs text-foreground">
-              <span>
+            <M.Callout
+              tone="info"
+              className="px-3.5 py-2"
+              action={
+                <M.Act
+                  type="button"
+                  look="text"
+                  onClick={() => setClonedFromRunId("")}
+                  className="h-auto text-xs"
+                >
+                  Dismiss
+                </M.Act>
+              }
+            >
+              <span className="text-xs text-foreground">
                 Cloned configuration from run{" "}
                 <strong className="font-mono">{clonedFromRunId}</strong>. Review fields and launch
                 as a new run.
               </span>
-              <M.Act
-                type="button"
-                look="text"
-                onClick={() => setClonedFromRunId("")}
-                className="h-auto text-xs"
-              >
-                Dismiss
-              </M.Act>
-            </div>
+            </M.Callout>
           )}
           <form
             onSubmit={onSubmit}
@@ -455,7 +509,7 @@ export function CampaignsView({
 
               {!rawYamlMode ? (
                 <>
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className={needsDevice ? "grid grid-cols-1 gap-4 sm:grid-cols-2" : ""}>
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={`${id}-name`}
@@ -472,47 +526,55 @@ export function CampaignsView({
                         className="max-w-none"
                       />
                     </div>
+                    {needsDevice && (
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor={`${id}-device`}
+                          className="text-xs font-semibold text-foreground"
+                        >
+                          Target device pool
+                        </label>
+                        <M.Select
+                          id={`${id}-device`}
+                          data-testid="select-device-pool"
+                          value={draft.device}
+                          onChange={(e) => patchDraft({ device: e.target.value })}
+                          className="max-w-none"
+                        >
+                          {deviceOptions.map((o) => (
+                            <P.NativeSelectOption key={o.value} value={o.value}>
+                              {o.label}
+                            </P.NativeSelectOption>
+                          ))}
+                        </M.Select>
+                      </div>
+                    )}
+                  </div>
+
+                  {needsDevice && (
                     <div className="flex flex-col gap-1.5">
                       <label
-                        htmlFor={`${id}-device`}
+                        htmlFor={`${id}-repo`}
                         className="text-xs font-semibold text-foreground"
                       >
-                        Target device pool
+                        Repository URL (optional)
                       </label>
-                      <M.Select
-                        id={`${id}-device`}
-                        value={draft.device}
-                        onChange={(e) => patchDraft({ device: e.target.value })}
-                        className="max-w-none"
-                      >
-                        {deviceOptions.map((o) => (
-                          <P.NativeSelectOption key={o.value} value={o.value}>
-                            {o.label}
-                          </P.NativeSelectOption>
-                        ))}
-                      </M.Select>
+                      <M.TextInput
+                        id={`${id}-repo`}
+                        placeholder="https://github.com/org/repo"
+                        value={draft.repoUrl}
+                        onChange={(e) => patchDraft({ repoUrl: e.target.value })}
+                        className="max-w-none font-mono text-xs"
+                      />
+                      <p className="text-xs text-quiet">
+                        Leave empty to run against the bundled{" "}
+                        <span className="font-mono">matmul-cpu</span> repository. Control snapshots
+                        judge scripts outside worker workspaces.
+                      </p>
                     </div>
-                  </div>
+                  )}
 
-                  <div className="flex flex-col gap-1.5">
-                    <label htmlFor={`${id}-repo`} className="text-xs font-semibold text-foreground">
-                      Repository URL (optional)
-                    </label>
-                    <M.TextInput
-                      id={`${id}-repo`}
-                      placeholder="https://github.com/org/repo"
-                      value={draft.repoUrl}
-                      onChange={(e) => patchDraft({ repoUrl: e.target.value })}
-                      className="max-w-none font-mono text-xs"
-                    />
-                    <p className="text-xs text-quiet">
-                      Leave empty to run against the bundled{" "}
-                      <span className="font-mono">matmul-cpu</span> repository. Control snapshots
-                      judge scripts outside worker workspaces.
-                    </p>
-                  </div>
-
-                  {draft.mode === "hill_climb" || draft.mode === "goal" ? (
+                  {needsWall ? (
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={`${id}-objective`}
@@ -659,11 +721,27 @@ export function CampaignsView({
                 }
               />
 
-              {draft.mode === "research" ? (
-                <div className="rounded-lg border border-border bg-sidebar px-4 py-3 text-xs text-soft">
-                  Research campaigns execute directly on Control and do not require an attached
-                  compute machine.
-                </div>
+              {!needsDevice ? (
+                <M.Callout
+                  tone="neutral"
+                  data-testid="mode-contract-note"
+                  className="px-3.5 py-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span>
+                      {modeReqs.description ||
+                        "This mode runs directly on Control with no attached compute devices or container runtime."}
+                    </span>
+                    <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-quiet">
+                      <span className="rounded-sm border border-border px-1.5 py-0.5">
+                        devicePolicy: {modeReqs.devicePolicy}
+                      </span>
+                      <span className="rounded-sm border border-border px-1.5 py-0.5">
+                        wallPolicy: {modeReqs.wallPolicy}
+                      </span>
+                    </span>
+                  </div>
+                </M.Callout>
               ) : (
                 <ResourceAllocationPicker
                   multiMachine
@@ -859,9 +937,47 @@ export function CampaignsView({
                 </div>
               </div>
 
-              {!rawYamlMode && (draft.mode === "hill_climb" || draft.mode === "goal") && (
-                <M.Fold title="Advanced (build, metrics & guards)">
-                  <div className="flex flex-col gap-4">
+              {!rawYamlMode && needsWall && (
+                <details data-testid="fold-advanced" className="group border-y border-border">
+                  <summary className="flex min-h-13 cursor-pointer list-none items-center justify-between gap-2 py-2.5 text-sm font-semibold text-foreground outline-none select-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      <span>Advanced (build, metrics, runtime &amp; guards)</span>
+                      {supportsRuntime && (
+                        <span
+                          data-testid="advanced-runtime-summary"
+                          className="font-mono text-[11.5px] font-normal text-quiet"
+                        >
+                          {summarizeRuntimeDraft(draft.runtime)}
+                        </span>
+                      )}
+                    </span>
+                    <ChevronDownIcon
+                      className="size-4 shrink-0 text-quiet transition-transform group-open:rotate-180"
+                      aria-hidden="true"
+                    />
+                  </summary>
+                  <div className="flex flex-col gap-4 pb-5 text-soft">
+                    {supportsRuntime ? (
+                      <>
+                        <RuntimeFields
+                          idPrefix={`${id}-rt`}
+                          value={draft.runtime}
+                          onChange={(runtime) => patchDraft({ runtime })}
+                          disabled={busy !== null}
+                          allowBootstrapToggle={Boolean(modeReqs.supportsBootstrapRuntime)}
+                          availableArtifacts={matchedMachineArtifacts}
+                          testIdPrefix="rt"
+                        />
+                        <P.Separator />
+                      </>
+                    ) : (
+                      <M.Callout tone="neutral" className="px-3 py-2">
+                        <span className="text-xs">
+                          {modeReqs.description ||
+                            "This campaign mode does not use container runtime configuration."}
+                        </span>
+                      </M.Callout>
+                    )}
                     <CommandsAndScoreFields
                       idPrefix={id}
                       mode={draft.mode}
@@ -937,12 +1053,18 @@ export function CampaignsView({
                       with zero default spend or turn caps.
                     </p>
                   </div>
-                </M.Fold>
+                </details>
               )}
 
-              {!rawYamlMode && draft.mode === "research" && (
+              {!rawYamlMode && !needsWall && (
                 <M.Fold title="Advanced defaults">
                   <div className="flex flex-col gap-4">
+                    <M.Callout tone="neutral" className="px-3 py-2">
+                      <span className="text-xs">
+                        Runtime configuration is disabled for this mode (
+                        <span className="font-mono">supportsRuntimeConfig: false</span>).
+                      </span>
+                    </M.Callout>
                     <EditablePathsField
                       id={`${id}-editable`}
                       label="Editable paths (optional)"
@@ -1043,11 +1165,21 @@ export function CampaignsView({
                     )}
                     <li className="flex items-start gap-2">
                       <M.Dot
-                        tone={dryRun.matchedMachines.length > 0 ? "good" : "needs"}
+                        tone={
+                          (dryRun.modeRequirements?.devicePolicy ?? modeReqs.devicePolicy) ===
+                          "none"
+                            ? "good"
+                            : dryRun.matchedMachines.length > 0
+                              ? "good"
+                              : "needs"
+                        }
                         className="mt-1 size-1.5 shrink-0"
                       />
                       <span className="min-w-0 text-soft">
-                        {dryRun.matchedMachines.length > 0 ? (
+                        {(dryRun.modeRequirements?.devicePolicy ?? modeReqs.devicePolicy) ===
+                        "none" ? (
+                          "No runner required — executes on Control (wallPolicy: none)"
+                        ) : dryRun.matchedMachines.length > 0 ? (
                           <>
                             Matched{" "}
                             <span className="font-mono text-foreground">
@@ -1061,6 +1193,31 @@ export function CampaignsView({
                         )}
                       </span>
                     </li>
+                    {dryRun.readiness && (
+                      <li className="flex items-start gap-2">
+                        <M.Dot
+                          tone={dryRun.readiness.ready ? "good" : "needs"}
+                          className="mt-1 size-1.5 shrink-0"
+                        />
+                        <span className="min-w-0 text-soft">
+                          {dryRun.readiness.ready
+                            ? `Runtime & device readiness verified${
+                                dryRun.readiness.requiredArtifacts?.length
+                                  ? ` (${dryRun.readiness.requiredArtifacts.length} artifact${
+                                      dryRun.readiness.requiredArtifacts.length === 1 ? "" : "s"
+                                    })`
+                                  : ""
+                              }`
+                            : "Runtime readiness needs attention"}
+                        </span>
+                      </li>
+                    )}
+                    {dryReadinessIssues.map((issue) => (
+                      <li key={issue} className="flex items-start gap-2">
+                        <M.Dot tone="needs" className="mt-1 size-1.5 shrink-0" />
+                        <span className="min-w-0 text-needs">{issue}</span>
+                      </li>
+                    ))}
                     {dryRun.modelCheck && (
                       <li className="flex items-start gap-2">
                         <M.Dot
@@ -1082,7 +1239,7 @@ export function CampaignsView({
                         <span className="min-w-0 text-wrong">{err}</span>
                       </li>
                     ))}
-                    {dryRun.warnings.map((w) => (
+                    {dryWarnings.map((w) => (
                       <li key={w} className="flex items-start gap-2">
                         <M.Dot tone="needs" className="mt-1 size-1.5 shrink-0" />
                         <span className="min-w-0 text-needs">{w}</span>
@@ -1092,13 +1249,9 @@ export function CampaignsView({
                 )}
 
                 {poolValidationError && (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2 rounded-md border border-wrong-edge bg-wrong-tint px-3 py-2 text-xs text-wrong"
-                  >
-                    <CircleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                    <span className="min-w-0 flex-1">{poolValidationError}</span>
-                  </div>
+                  <M.Callout tone="wrong" className="px-3 py-2">
+                    <span className="text-xs text-wrong">{poolValidationError}</span>
+                  </M.Callout>
                 )}
 
                 {formErr && <M.Wrong said={formErr} />}

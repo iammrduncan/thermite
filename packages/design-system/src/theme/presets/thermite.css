@@ -49,8 +49,10 @@
 
   --good: #147538;
   --good-tint: #e8f7ee;
+  --good-edge: #9ed7b4;
   --working: #1d4ed8;
   --working-tint: #e8effe;
+  --working-edge: #adc7f7;
   --needs: #a64b08;
   --needs-tint: #fdf1dc;
   --needs-card: #fff8eb;
@@ -131,8 +133,10 @@
 
     --good: #4ade80;
     --good-tint: #132e1d;
+    --good-edge: #245c39;
     --working: #60a5fa;
     --working-tint: #172744;
+    --working-edge: #2d4c82;
     --needs: #fbbf24;
     --needs-tint: #332410;
     --needs-card: #2c200e;

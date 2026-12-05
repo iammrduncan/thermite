@@ -43,8 +43,10 @@
 
   --good: #047857;
   --good-tint: #e6f7f0;
+  --good-edge: #8fd5bd;
   --working: #1d4ed8;
   --working-tint: #e8f0fe;
+  --working-edge: #a3c0f7;
   --needs: #b45309;
   --needs-tint: #fef3c7;
   --needs-card: #fffbeb;
@@ -108,8 +110,10 @@
 
     --good: #34d399;
     --good-tint: #10332b;
+    --good-edge: #1e6150;
     --working: #60a5fa;
     --working-tint: #162b4d;
+    --working-edge: #2e548f;
     --needs: #fbbf24;
     --needs-tint: #362712;
     --needs-card: #2e2210;
@@ -173,8 +177,10 @@
 
   --good: #34d399;
   --good-tint: #10332b;
+  --good-edge: #1e6150;
   --working: #60a5fa;
   --working-tint: #162b4d;
+  --working-edge: #2e548f;
   --needs: #fbbf24;
   --needs-tint: #362712;
   --needs-card: #2e2210;
