@@ -1293,4 +1293,60 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
       ],
     );
   });
+
+  it("formats live runner .job stdout/stderr and [prepare_runtime] chunks cleanly instead of notify_live (job)", () => {
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          {
+            jobId: "job:run_1:eb_2_abc123",
+            stream: "stdout",
+            data: "[step:build] Compiling CUDA sm_70 kernels\nLinking tensorfold-native\n",
+          },
+          5000,
+          "job",
+        ),
+        msg(
+          {
+            jobId: "job:run_1:eb_2_abc123",
+            stream: "stderr",
+            data: "warning: unused variable\n",
+          },
+          5010,
+          "job",
+        ),
+        msg(
+          {
+            jobId: "job:run_1:eb_2_abc123",
+            stream: "stdout",
+            data: "   \n",
+          },
+          5020,
+          "job",
+        ),
+        msg(
+          {
+            jobId: "job:run_1:eb_2_abc123",
+            stream: "stdout",
+            data: "[prepare_runtime] stage=ready tag=localhost/thermite-rt:1234",
+          },
+          5030,
+          "job",
+        ),
+      ],
+      5000,
+    );
+    const rows = selectEventRows(s).rows;
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0]?.summary, "[step:build] Compiling CUDA sm_70 kernels (+1 lines)");
+    assert.equal(rows[0]?.kind, "job.output");
+    assert.equal(rows[1]?.summary, "warning: unused variable");
+    assert.equal(rows[1]?.tone, "needs");
+    assert.equal(rows[2]?.kind, "prepare_runtime");
+    assert.equal(
+      rows.some((r) => r.summary.includes("notify_live")),
+      false,
+    );
+  });
 });

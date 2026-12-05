@@ -1424,6 +1424,48 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
     return;
   }
 
+  if (
+    (channel === "job" || channel.endsWith(".job")) &&
+    obj &&
+    typeof obj.data === "string" &&
+    !evType
+  ) {
+    const raw = obj.data.trim();
+    if (!raw) return;
+    const stream = obj.stream === "stderr" ? "stderr" : "stdout";
+    const jobId = str(obj.jobId);
+    const rl = str(obj.laneId) ?? laneFromSubject;
+    const attemptId = str(obj.attemptId);
+    recordAttemptLane(d, attemptId, rl);
+    const mapped = rl ?? (attemptId ? d.attemptLane[attemptId] : undefined);
+    const laneKey = mapped && mapped !== "all" && mapped !== "*" ? mapped : "*";
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const firstLine = lines[0] ?? raw;
+    const isPrep = firstLine.startsWith("[prepare_runtime]");
+    const cleanLine = firstLine.length > 140 ? `${firstLine.slice(0, 137)}…` : firstLine;
+    const extraCount = lines.length > 1 ? ` (+${lines.length - 1} lines)` : "";
+    emitMilestone(d, {
+      subject: msg.subject,
+      evType: isPrep ? "prepare_runtime" : "job.output",
+      noticeKind: "live",
+      actor: str(obj.machineId) ?? (jobId ? `job:${jobId.slice(-8)}` : "runner"),
+      role: "runner",
+      laneKey,
+      laneId: mapped,
+      attemptId,
+      source: "live",
+      atMs,
+      text: `${cleanLine}${extraCount}`,
+      badge: isPrep ? "Runtime" : stream === "stderr" ? "Job stderr" : "Job",
+      tone: isPrep ? "working" : stream === "stderr" ? "needs" : "none",
+      body: capPreview(raw, d.s.maxToolPreviewBytes),
+    });
+    return;
+  }
+
   const rl = str(obj?.laneId) ?? laneFromSubject;
   const attemptId = str(obj?.attemptId);
   recordAttemptLane(d, attemptId, rl);
