@@ -1347,18 +1347,9 @@ function AppearanceTab({
   );
 }
 
-function SystemTab({ onRestart, setErr }: { onRestart: () => Promise<void> } & Feedback) {
-  const [busy, setBusy] = useState(false);
+function SystemTab() {
   const view = useAsync(Api.getHealth);
   const h = view.data;
-  const restart = () => {
-    setBusy(true);
-    setErr("");
-    void onRestart().catch((e) => {
-      setErr(Api.errMsg(e));
-      setBusy(false);
-    });
-  };
   return (
     <>
       <M.Group title="Control health" about="Live server status and version.">
@@ -1392,11 +1383,6 @@ function SystemTab({ onRestart, setErr }: { onRestart: () => Promise<void> } & F
             ]}
           />
         )}
-        <M.Acts>
-          <M.Act disabled={busy} onClick={restart}>
-            {busy ? "Opening onboarding..." : "Restart onboarding"}
-          </M.Act>
-        </M.Acts>
       </M.Group>
       <P.Separator />
       <M.Group title="CLI maintenance" about="Host lifecycle commands for updates and backups.">
@@ -1417,12 +1403,10 @@ export function SetupView({
   client,
   colorMode,
   onColorModeChange,
-  onRestartOnboarding,
 }: {
   client: ThermiteClient;
   colorMode: ColorMode;
   onColorModeChange: (mode: ColorMode) => void;
-  onRestartOnboarding: () => Promise<void>;
 }) {
   const extra = Bridge.usePluginSlots("setup.section").filter(
     (s) => !TABS.some((t) => t.id === s.id),
@@ -1479,7 +1463,7 @@ export function SetupView({
           {...fb}
         />
       )}
-      {tab === "system" && <SystemTab onRestart={onRestartOnboarding} {...fb} />}
+      {tab === "system" && <SystemTab />}
       {activeSlot?.render({
         client,
         pluginId: activeSlot.id,

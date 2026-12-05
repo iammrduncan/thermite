@@ -601,12 +601,6 @@ export function App() {
       };
     });
   }, []);
-  const restartOnboarding = async () => {
-    const next: Api.OnboardingState = { step: 2, completed: false };
-    await client.call("settings.update", { patch: { onboarding: next } });
-    setOnboarding(next);
-    navigate("#/onboarding");
-  };
 
   if (bootErr)
     return (
@@ -761,7 +755,6 @@ export function App() {
           client={client}
           colorMode={theme.mode}
           onColorModeChange={setColorMode}
-          onRestartOnboarding={restartOnboarding}
         />
       )}
       {route.kind === "plugin" && (
