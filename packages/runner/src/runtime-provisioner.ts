@@ -499,7 +499,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
 
   async function stageIntoVolume(
     spec: P.RuntimeArtifactVolumeStageSpec,
-    stageOpts?: R<{ signal?: AbortSignal; onLine?: (line: string) => void }>,
+    stageOpts?: R<{ signal?: AbortSignal; timeoutMs?: number; onLine?: (line: string) => void }>,
   ): Promise<void> {
     const volumeName = validateVolumeName(spec.volumeName);
     const helperImage = spec.helperImage.trim();
@@ -546,12 +546,27 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       runArgs.push("-e", `${k}=${v}`);
     }
     runArgs.push(helperImage, ...spec.argv);
+    let lineBuf = "";
+    const flushLines = (chunk: string, final = false) => {
+      if (!stageOpts?.onLine) return;
+      lineBuf += chunk;
+      const parts = lineBuf.split(/\r?\n/);
+      lineBuf = final ? "" : (parts.pop() ?? "");
+      for (const line of parts) {
+        if (line.length > 0) stageOpts.onLine(line);
+      }
+      if (final && lineBuf.length > 0) {
+        stageOpts.onLine(lineBuf);
+        lineBuf = "";
+      }
+    };
     const runRes = await exec(runArgs, {
-      timeoutMs: DEFAULT_PREPARE_TIMEOUT_MS,
+      timeoutMs: stageOpts?.timeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS,
       signal: stageOpts?.signal,
       ...(spec.stdinJson !== undefined ? { stdin: spec.stdinJson } : {}),
-      ...(stageOpts?.onLine ? { onChunk: (c) => stageOpts.onLine?.(c.data) } : {}),
+      ...(stageOpts?.onLine ? { onChunk: (c) => flushLines(c.data) } : {}),
     });
+    flushLines("", true);
     if (runRes.timedOut || runRes.cancelled) {
       await exec([engine, "kill", containerName], { timeoutMs: 5_000 }).catch(() => {});
     }
@@ -874,6 +889,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     storageTarget: M.ArtifactStorageTarget,
     signal: AbortSignal,
     emit: (stream: "stdout" | "stderr", line: string) => void,
+    timeoutMs?: number,
   ): P.RuntimeArtifactPrepareContext {
     return {
       signal,
@@ -895,7 +911,11 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         );
       },
       stageIntoVolume: (spec) =>
-        stageIntoVolume(spec, { signal, onLine: (line) => emit("stdout", line) }),
+        stageIntoVolume(spec, {
+          signal,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          onLine: (line) => emit("stdout", line),
+        }),
       removeVolume: (volumeName) => removeVolume(volumeName),
     };
   }
@@ -1103,7 +1123,17 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       }
       const storageTarget = await resolveArtifactStorage();
       const engine = opts.wallBoundary === "app" ? null : await detectEngine();
-      const ctx = buildPrepareArtifactContext(provider.id, storageTarget, signal, emit);
+      const opTimeoutMs =
+        typeof input.params?.timeoutMs === "number" && input.params.timeoutMs > 0
+          ? input.params.timeoutMs
+          : Math.max(DEFAULT_PREPARE_TIMEOUT_MS, 3_600_000);
+      const ctx = buildPrepareArtifactContext(
+        provider.id,
+        storageTarget,
+        signal,
+        emit,
+        opTimeoutMs,
+      );
 
       if (input.op === "prewarm") {
         if (typeof provider.prepareArtifact !== "function") {
@@ -1302,8 +1332,9 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
           input.skipImage ? "app" : opts.wallBoundary,
         );
         const engine = input.skipImage ? null : await detectEngine();
-        const controlUrl = rt?.controlUrl ?? opts.controlUrl;
+        const controlUrl = opts.controlUrl?.trim() || rt?.controlUrl?.trim() || undefined;
         const prepToken = rt?.artifactPrepToken;
+        const stageTimeoutMs = rt?.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS;
 
         for (const m of requestedMounts) {
           const target = validateMountTarget(m.target, extraMountPrefixes);
@@ -1335,6 +1366,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
                 storageTarget,
                 signal,
                 emit,
+                stageTimeoutMs,
               );
               try {
                 preparedArt = await matchedProvider.prepareArtifact(
@@ -1383,7 +1415,13 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
                       storageTarget,
                     }),
                   );
-                  const ctx = buildPrepareArtifactContext(p.id, storageTarget, signal, emit);
+                  const ctx = buildPrepareArtifactContext(
+                    p.id,
+                    storageTarget,
+                    signal,
+                    emit,
+                    stageTimeoutMs,
+                  );
                   const candidate = await p.prepareArtifact(
                     {
                       mount: m,

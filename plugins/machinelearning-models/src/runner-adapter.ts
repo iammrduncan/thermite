@@ -107,6 +107,37 @@ function parseNumSetting(raw: unknown, fallback: number): number {
   return fallback;
 }
 
+function pickControlUrl(runnerUrl?: string, reqUrl?: string): string | undefined {
+  const own = runnerUrl?.trim();
+  if (own) return own;
+  const fallback = reqUrl?.trim();
+  return fallback || undefined;
+}
+
+function encodeRelPath(relPath: string): string {
+  return relPath
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+function formatFetchError(prefix: string, err: unknown): string {
+  const base = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+  let extra = "";
+  if (cause instanceof Error) {
+    const code = (cause as { code?: unknown }).code;
+    extra =
+      typeof code === "string" && !cause.message.includes(code)
+        ? `${code}: ${cause.message}`
+        : cause.message;
+  } else if (cause !== undefined && cause !== null) {
+    extra = String(cause);
+  }
+  const detail = extra && extra !== base ? `${base} (${extra})` : base;
+  return redactSecrets(`${prefix}: ${detail}`);
+}
+
 export function createRunnerArtifactProvider(
   ctx: RunnerArtifactProviderContext = {},
 ): RuntimeArtifactProvider {
@@ -195,17 +226,25 @@ export function createRunnerArtifactProvider(
       revision?: string;
       files?: readonly string[];
     },
-  ): Promise<ResolvedModelMetadata> {
+  ): Promise<ResolvedModelMetadata & { gatedKnown: boolean }> {
     const baseFetch = ctx.fetch ?? fetch;
     const url = `${controlUrl.replace(/\/+$/, "")}/v1/plugins/machinelearning-models/broker/manifest`;
-    const res = await baseFetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${prepToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
+    let res: Response;
+    try {
+      res = await baseFetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${prepToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      throw new ThermiteError(
+        "INTERNAL",
+        formatFetchError("Control broker manifest fetch failed", err),
+      );
+    }
     if (!res.ok) {
       throw new ThermiteError(
         res.status === 401 || res.status === 403 ? "UNAUTHORIZED" : "INTERNAL",
@@ -216,6 +255,7 @@ export function createRunnerArtifactProvider(
       repoId?: string;
       revision?: string;
       commitSha?: string;
+      gated?: boolean;
       format?: ResolvedModelMetadata["format"];
       hasPickleWeights?: boolean;
       totalBytes?: number;
@@ -225,12 +265,14 @@ export function createRunnerArtifactProvider(
     const files = Array.isArray(body.files) ? body.files : [];
     const commitSha = body.commitSha ?? body.revision;
     const manifestDigest = body.manifestDigest ?? computeManifestDigest(files, commitSha);
+    const gatedKnown = typeof body.gated === "boolean";
     return {
       sourceKind: "huggingface",
       repoId: body.repoId ?? payload.repoId,
       revision: body.revision ?? payload.revision ?? "main",
       ...(commitSha ? { commitSha } : {}),
-      gated: true,
+      gated: gatedKnown ? Boolean(body.gated) : true,
+      gatedKnown,
       tokenConfigured: true,
       format: body.format ?? "unknown",
       hasPickleWeights: Boolean(body.hasPickleWeights),
@@ -256,14 +298,22 @@ export function createRunnerArtifactProvider(
   ): Promise<ResolvedDownloadSource> {
     const baseFetch = ctx.fetch ?? fetch;
     const url = `${controlUrl.replace(/\/+$/, "")}/v1/plugins/machinelearning-models/broker/resolve`;
-    const res = await baseFetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${prepToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
+    let res: Response;
+    try {
+      res = await baseFetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${prepToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      throw new ThermiteError(
+        "INTERNAL",
+        formatFetchError("Control broker resolve fetch failed", err),
+      );
+    }
     if (!res.ok) {
       throw new ThermiteError(
         res.status === 401 || res.status === 403 ? "UNAUTHORIZED" : "INTERNAL",
@@ -287,6 +337,21 @@ export function createRunnerArtifactProvider(
       };
     }
     throw new ThermiteError("INTERNAL", "Control broker returned unrecognized resolve payload.");
+  }
+
+  async function probePublicHfFile(url: string, signal?: AbortSignal): Promise<boolean> {
+    const baseFetch = ctx.fetch ?? fetch;
+    try {
+      const res = await baseFetch(url, {
+        method: "HEAD",
+        redirect: "manual",
+        signal,
+      });
+      void res.body?.cancel().catch(() => undefined);
+      return res.status >= 200 && res.status < 400;
+    } catch {
+      return false;
+    }
   }
 
   const provider: RuntimeArtifactProvider = {
@@ -429,17 +494,24 @@ export function createRunnerArtifactProvider(
           : undefined;
 
       const hfBase = (ctx.hfApiBase ?? HF_API_BASE).replace(/\/+$/, "");
-      const controlUrlForManifest = req.controlUrl ?? ctx.controlUrl;
+      const controlUrlForManifest = pickControlUrl(ctx.controlUrl, req.controlUrl);
       let resolved: ResolvedModelMetadata;
+      let manifestGatedKnown = true;
       if (hfParsed && req.prepToken && controlUrlForManifest) {
-        resolved = await resolveManifestViaBroker(controlUrlForManifest, req.prepToken, {
-          jobId: req.jobId,
-          machineId: ctx.machineId ?? "",
-          slug,
-          repoId: hfParsed.repoId,
-          revision: req.mount.revision ?? hfParsed.revision ?? "main",
-          ...(req.mount.files && req.mount.files.length > 0 ? { files: req.mount.files } : {}),
-        });
+        const brokerResolved = await resolveManifestViaBroker(
+          controlUrlForManifest,
+          req.prepToken,
+          {
+            jobId: req.jobId,
+            machineId: ctx.machineId ?? "",
+            slug,
+            repoId: hfParsed.repoId,
+            revision: req.mount.revision ?? hfParsed.revision ?? "main",
+            ...(req.mount.files && req.mount.files.length > 0 ? { files: req.mount.files } : {}),
+          },
+        );
+        resolved = brokerResolved;
+        manifestGatedKnown = brokerResolved.gatedKnown;
       } else if (hfParsed) {
         resolved = await resolveHfModel(
           {
@@ -480,18 +552,89 @@ export function createRunnerArtifactProvider(
           throw new ThermiteError("VALIDATION_ERROR", `Unsafe volume name "${volumeName}".`);
         }
 
-        const stageFiles = resolved.files.map((f) => ({
-          path: assertSafeRelPath(f.path),
-          sizeBytes: f.sizeBytes,
-          sha256: f.sha256,
-          ...(resolved.sourceKind === "url" && resolved.sourceUrl
-            ? { directUrl: resolved.sourceUrl }
-            : resolved.repoId && resolved.commitSha
-              ? {
-                  directUrl: `${hfBase}/${resolved.repoId}/resolve/${resolved.commitSha}/${f.path}`,
-                }
-              : {}),
-        }));
+        let stageFiles: Array<{
+          path: string;
+          sizeBytes: number;
+          sha256: string | null;
+          directUrl?: string;
+          inlineBase64?: string;
+        }> = resolved.files.map((f) => {
+          const safePath = assertSafeRelPath(f.path);
+          return {
+            path: safePath,
+            sizeBytes: f.sizeBytes,
+            sha256: f.sha256,
+            ...(resolved.sourceKind === "url" && resolved.sourceUrl
+              ? { directUrl: resolved.sourceUrl }
+              : resolved.repoId && resolved.commitSha
+                ? {
+                    directUrl: `${hfBase}/${resolved.repoId}/resolve/${resolved.commitSha}/${encodeRelPath(safePath)}`,
+                  }
+                : {}),
+          };
+        });
+
+        let useBrokerResolve = false;
+        const canUseBroker = Boolean(
+          resolved.sourceKind === "huggingface" &&
+            req.prepToken &&
+            controlUrlForManifest &&
+            resolved.repoId &&
+            resolved.commitSha,
+        );
+        if (canUseBroker) {
+          let isGated = resolved.gated;
+          if (!manifestGatedKnown && stageFiles[0]?.directUrl) {
+            const isPublic = await probePublicHfFile(stageFiles[0].directUrl, prepCtx.signal);
+            if (isPublic) isGated = false;
+          }
+          if (isGated) {
+            if (manifestGatedKnown) {
+              // Pre-resolve gated files on the runner host so the ephemeral helper container
+              // never needs Tailscale MagicDNS / P2P loopback access to Control.
+              const resolvedStageFiles = [...stageFiles];
+              const concurrency = 4;
+              let cursor = 0;
+              const workers = Array.from(
+                { length: Math.min(concurrency, resolvedStageFiles.length) },
+                async () => {
+                  while (cursor < resolvedStageFiles.length) {
+                    const idx = cursor++;
+                    const entry = resolvedStageFiles[idx];
+                    if (!entry) continue;
+                    const src = await resolveViaBroker(
+                      controlUrlForManifest as string,
+                      req.prepToken as string,
+                      {
+                        jobId: req.jobId,
+                        machineId: ctx.machineId ?? "",
+                        slug,
+                        repoId: resolved.repoId as string,
+                        commitSha: resolved.commitSha as string,
+                        path: entry.path,
+                      },
+                    );
+                    if (src.mode === "redirect") {
+                      resolvedStageFiles[idx] = { ...entry, directUrl: src.url };
+                    } else {
+                      resolvedStageFiles[idx] = {
+                        ...entry,
+                        directUrl: undefined,
+                        inlineBase64: Buffer.from(src.content).toString("base64"),
+                        ...(src.sha256 && !entry.sha256 ? { sha256: src.sha256 } : {}),
+                      };
+                    }
+                  }
+                },
+              );
+              await Promise.all(workers);
+              stageFiles = resolvedStageFiles;
+            } else {
+              // Legacy fallback when broker/manifest omitted gated flag and unauthenticated probe failed
+              useBrokerResolve = true;
+            }
+          }
+        }
 
         emitProgress("downloading", 0, totalBytes, { digest: targetDigest });
         await stageArtifactIntoVolume(
@@ -509,6 +652,8 @@ export function createRunnerArtifactProvider(
             hasPickleWeights: resolved.hasPickleWeights,
             requireSha256,
             helperImage: ctx.helperImage,
+            useBrokerResolve,
+            ...(controlUrlForManifest ? { controlUrl: controlUrlForManifest } : {}),
             files: stageFiles,
           },
           ctx.machineId,
@@ -557,7 +702,7 @@ export function createRunnerArtifactProvider(
           continue;
         }
         const partPath = cas.makeStagingPartPath(req.jobId, safeRel);
-        const controlUrl = req.controlUrl ?? ctx.controlUrl;
+        const controlUrl = pickControlUrl(ctx.controlUrl, req.controlUrl);
         const useBroker = Boolean(
           req.prepToken &&
             controlUrl &&

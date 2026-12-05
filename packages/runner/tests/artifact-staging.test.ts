@@ -1091,3 +1091,83 @@ test("loadRunnerArtifactPlugin & bootRunnerDaemon load artifactPlugins, persist 
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("runtime provisioner prefers runner opts.controlUrl over loopback rt.controlUrl and passes rt.prepareTimeoutMs to stageIntoVolume", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-art-ctrl-url-"));
+  const workRoot = path.join(dir, "work");
+  try {
+    const seenControlUrls: Array<string | undefined> = [];
+    const seenRunTimeouts: Array<number | undefined> = [];
+
+    const mockExec: ContainerExecRunner = async (argv, execOpts) => {
+      if (argv[1] === "run") {
+        seenRunTimeouts.push(execOpts?.timeoutMs);
+      }
+      return {
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        cancelled: false,
+      };
+    };
+
+    const provider: RuntimeArtifactProvider = {
+      id: "machinelearning-models",
+      version: "1.0.0",
+      mountPrefixes: ["/models/"],
+      storageTargets: ["container_volume", "runner_host"],
+      listArtifacts: async () => [],
+      resolveArtifact: async () => null,
+      prepareArtifact: async (req, ctx) => {
+        seenControlUrls.push(req.controlUrl);
+        await ctx.stageIntoVolume?.({
+          volumeName: VOL_ML,
+          labels: { "com.usethermite.artifact.provider": "machinelearning-models" },
+          helperImage: "docker.io/library/node:22-alpine",
+          argv: ["node", "-e", "process.exit(0)"],
+          stdinJson: "{}",
+        });
+        return {
+          kind: "volume",
+          volumeName: VOL_ML,
+          digest: DIGEST_ML,
+          cacheHit: false,
+          release: async () => {},
+        };
+      },
+    };
+
+    const prov = createRuntimeProvisioner({
+      workRoot,
+      machineId: "gpu-remote-01",
+      engine: "podman",
+      controlUrl: "https://control.example.org",
+      execRunner: mockExec,
+      artifactProviders: [provider],
+    });
+
+    const prep = await prov.prepare({
+      jobId: "job-remote-url",
+      runtime: {
+        controlUrl: "http://127.0.0.1:8800",
+        prepareTimeoutMs: 1_800_000,
+        mounts: [
+          {
+            artifact: "ml/remote-test",
+            provider: "machinelearning-models",
+            target: "/models/remote-test",
+            source: "hf:Org/Remote",
+          },
+        ],
+      },
+    });
+    await prep.release();
+
+    assert.deepEqual(seenControlUrls, ["https://control.example.org"]);
+    assert.deepEqual(seenRunTimeouts, [1_800_000]);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

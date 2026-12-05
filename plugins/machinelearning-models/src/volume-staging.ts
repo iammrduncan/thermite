@@ -12,7 +12,7 @@ import type { ArtifactManifestV1 } from "./cas-cache.ts";
 import type { ModelFormat, ResolvedModelFile } from "./hf-client.ts";
 import { assertSafeRelPath, assertValidSlug, TRUSTED_HF_CDN_HOSTS } from "./ssrf.ts";
 
-export const DEFAULT_VOLUME_HELPER_IMAGE = "node:22-alpine";
+export const DEFAULT_VOLUME_HELPER_IMAGE = "docker.io/library/node:22-alpine";
 
 export type TrackedVolumeRecord = Readonly<{
   slug: string;
@@ -32,6 +32,7 @@ export type VolumeStageFileSpec = Readonly<{
   sizeBytes: number;
   sha256: string | null;
   directUrl?: string;
+  inlineBase64?: string;
 }>;
 
 export type VolumeStageSpec = Readonly<{
@@ -46,6 +47,8 @@ export type VolumeStageSpec = Readonly<{
   hasPickleWeights: boolean;
   requireSha256: boolean;
   helperImage?: string;
+  useBrokerResolve?: boolean;
+  controlUrl?: string;
   files: readonly VolumeStageFileSpec[];
 }>;
 
@@ -101,12 +104,25 @@ const crypto = require("node:crypto");
 const STAGE = "/stage";
 const STAGING = path.join(STAGE, ".staging");
 const ALLOWED = ${JSON.stringify(TRUSTED_HF_CDN_HOSTS)};
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 function redact(s) {
   return String(s)
     .replace(/\\bhf_[A-Za-z0-9_-]{4,}\\b/g, "hf_[REDACTED]")
     .replace(/\\bthm_ml_[A-Za-z0-9._-]{4,}\\b/g, "thm_ml_[REDACTED]")
     .replace(/\\bBearer\\s+[A-Za-z0-9._~+/-]{8,}=*/gi, "Bearer [REDACTED]");
+}
+function formatErr(e) {
+  if (!e) return "unknown error";
+  const msg = e.message ? String(e.message) : String(e);
+  const c = e.cause;
+  if (c) {
+    const code = c.code ? String(c.code) : "";
+    const cmsg = c.message ? String(c.message) : String(c);
+    const detail = code && !cmsg.includes(code) ? code + ": " + cmsg : cmsg;
+    if (detail && detail !== msg) return redact(msg + " (" + detail + ")");
+  }
+  return redact(msg);
 }
 function safeRel(p) {
   if (!p || p.startsWith("/") || p.includes("\\\\") || p.includes("\\0")) throw new Error("Unsafe path");
@@ -123,10 +139,85 @@ async function readStdin() {
   for await (const c of process.stdin) chunks.push(c);
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
+async function hashExistingFile(filePath) {
+  const hash = crypto.createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of fs.createReadStream(filePath)) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  return { sha: hash.digest("hex"), bytes };
+}
+async function fetchWithValidatedRedirects(startUrl, enforceHfHosts) {
+  let current = startUrl;
+  for (let hop = 0; hop <= 6; hop++) {
+    const u = new URL(current);
+    if (u.protocol !== "https:") throw new Error("Only https downloads allowed");
+    if (enforceHfHosts && !hostAllowed(u.hostname)) throw new Error("Untrusted host: " + u.hostname);
+    const res = await fetch(current, { redirect: "manual" });
+    const loc = res.headers.get("location");
+    if (REDIRECTS.has(res.status) && loc) {
+      if (res.body) res.body.cancel().catch(() => {});
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error("Too many redirects");
+}
+async function checkAlreadyVerified(cfg) {
+  try {
+    const mPath = path.join(STAGE, "manifest.json");
+    const raw = JSON.parse(await fsp.readFile(mPath, "utf8"));
+    if (!raw || raw.schemaVersion !== 1 || raw.artifact !== cfg.slug) return false;
+    if (!Array.isArray(raw.files) || raw.files.length !== cfg.files.length) return false;
+    const byPath = new Map(raw.files.map((x) => [x.path, x]));
+    for (const f of cfg.files) {
+      const rel = safeRel(f.path);
+      const entry = byPath.get(rel);
+      if (!entry) return false;
+      if (f.sha256 && String(entry.sha256 || "").toLowerCase() !== f.sha256.toLowerCase()) return false;
+      const st = await fsp.stat(path.join(STAGE, rel));
+      if (!st.isFile()) return false;
+      if (f.sizeBytes && st.size !== f.sizeBytes) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 async function main() {
   const cfg = await readStdin();
+  const totalBytes = Number(cfg.totalBytes || cfg.files.reduce((s, x) => s + Number(x.sizeBytes || 0), 0));
+  const emitProgress = (stage, done, rateBps) => {
+    const parts = [
+      "[prepare_runtime]",
+      "stage=prepare_artifacts",
+      "artifact=" + cfg.slug,
+      "provider=machinelearning-models",
+      "artifactStage=" + stage,
+      "storageTarget=container_volume",
+      "bytesDone=" + Math.max(0, Math.floor(done)),
+      "bytesTotal=" + Math.max(0, Math.floor(totalBytes)),
+    ];
+    if (rateBps !== undefined && Number.isFinite(rateBps)) {
+      parts.push("rateBps=" + Math.max(0, Math.floor(rateBps)));
+    }
+    if (cfg.digest) parts.push("digest=" + cfg.digest);
+    process.stdout.write(parts.join(" ") + "\\n");
+  };
+
+  if (await checkAlreadyVerified(cfg)) {
+    emitProgress("cached", totalBytes, 0);
+    return;
+  }
+
   await fsp.mkdir(STAGING, { recursive: true, mode: 0o700 });
   const verifiedFiles = [];
+  let completedBytes = 0;
+  let lastReportAt = Date.now();
+  let lastReportBytes = 0;
+
   for (let i = 0; i < cfg.files.length; i++) {
     const f = cfg.files[i];
     const rel = safeRel(f.path);
@@ -134,9 +225,27 @@ async function main() {
     const finalPath = path.join(STAGE, rel);
     await fsp.mkdir(path.dirname(finalPath), { recursive: true, mode: 0o755 });
 
+    // Resume-friendly per-file skip if already downloaded & verified on this volume.
+    let reused = false;
+    try {
+      const existingStat = await fsp.stat(finalPath);
+      if (existingStat.isFile() && (!f.sizeBytes || existingStat.size === f.sizeBytes)) {
+        const existingHash = await hashExistingFile(finalPath);
+        if (!f.sha256 || existingHash.sha === f.sha256.toLowerCase()) {
+          completedBytes += existingHash.bytes;
+          verifiedFiles.push({ path: rel, sizeBytes: existingHash.bytes, sha256: existingHash.sha });
+          reused = true;
+        }
+      }
+    } catch {}
+    if (reused) {
+      emitProgress("downloading", completedBytes, 0);
+      continue;
+    }
+
     let downloadUrl = f.directUrl;
-    let inlineBuf = null;
-    if (cfg.prepToken && cfg.controlUrl && cfg.repoId && cfg.commitSha) {
+    let inlineBuf = f.inlineBase64 ? Buffer.from(f.inlineBase64, "base64") : null;
+    if (!inlineBuf && cfg.useBrokerResolve && cfg.prepToken && cfg.controlUrl && cfg.repoId && cfg.commitSha) {
       const brokerRes = await fetch(cfg.controlUrl.replace(/\\/+$/, "") + "/v1/plugins/machinelearning-models/broker/resolve", {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer " + cfg.prepToken },
@@ -167,8 +276,8 @@ async function main() {
       await fsp.writeFile(part, inlineBuf, { mode: 0o600 });
     } else {
       if (!downloadUrl) throw new Error("Missing download URL for " + rel);
-      const res = await fetch(downloadUrl, { redirect: "follow" });
-      if (!res.ok) throw new Error("Download failed HTTP " + res.status);
+      const res = await fetchWithValidatedRedirects(downloadUrl, cfg.sourceKind === "huggingface");
+      if (!res.ok) throw new Error("Download failed HTTP " + res.status + " for " + rel);
       const fh = await fsp.open(part, "w", 0o600);
       try {
         for await (const chunk of res.body) {
@@ -176,6 +285,15 @@ async function main() {
           hash.update(buf);
           await fh.write(buf, 0, buf.length);
           bytes += buf.length;
+          const nowMs = Date.now();
+          if (nowMs - lastReportAt >= 1500) {
+            const totalDone = completedBytes + bytes;
+            const dtSec = Math.max(0.001, (nowMs - lastReportAt) / 1000);
+            const rateBps = (totalDone - lastReportBytes) / dtSec;
+            emitProgress("downloading", totalDone, rateBps);
+            lastReportAt = nowMs;
+            lastReportBytes = totalDone;
+          }
         }
         await fh.sync();
       } finally {
@@ -185,7 +303,7 @@ async function main() {
     const sha = hash.digest("hex");
     if (f.sizeBytes && bytes !== f.sizeBytes) {
       await fsp.rm(part, { force: true });
-      throw new Error("Size mismatch on " + rel);
+      throw new Error("Size mismatch on " + rel + " (expected " + f.sizeBytes + ", got " + bytes + ")");
     }
     if (f.sha256 && sha !== f.sha256.toLowerCase()) {
       await fsp.rm(part, { force: true });
@@ -197,7 +315,16 @@ async function main() {
     }
     await fsp.chmod(part, 0o444);
     await fsp.rename(part, finalPath);
+    completedBytes += bytes;
     verifiedFiles.push({ path: rel, sizeBytes: bytes, sha256: sha });
+    const nowMs = Date.now();
+    if (nowMs - lastReportAt >= 500 || i === cfg.files.length - 1) {
+      const dtSec = Math.max(0.001, (nowMs - lastReportAt) / 1000);
+      const rateBps = (completedBytes - lastReportBytes) / dtSec;
+      emitProgress("downloading", completedBytes, rateBps);
+      lastReportAt = nowMs;
+      lastReportBytes = completedBytes;
+    }
   }
   await fsp.rm(STAGING, { recursive: true, force: true });
   const manifest = { ...cfg.manifestBase, verifiedAt: new Date().toISOString(), totalBytes: verifiedFiles.reduce((s, x) => s + x.sizeBytes, 0), files: verifiedFiles };
@@ -206,7 +333,7 @@ async function main() {
   await fsp.chmod(mPath, 0o444);
 }
 main().catch((e) => {
-  process.stderr.write(redact(e && e.message ? e.message : String(e)) + "\\n");
+  process.stderr.write(formatErr(e) + "\\n");
   process.exit(1);
 });
 `.trim();
@@ -240,15 +367,21 @@ export async function stageArtifactIntoVolume(
     "com.usethermite.artifact.sizeBytes": String(totalBytes),
   };
 
-  // Security invariant: prepToken is ONLY in stdinJson, NEVER in argv or env!
+  // Security invariant: prepToken is ONLY in stdinJson (and ONLY when useBrokerResolve is enabled), NEVER in argv or env!
+  const useBrokerResolve = spec.useBrokerResolve === true;
+  const effectiveControlUrl = spec.controlUrl ?? req.controlUrl;
   const stdinPayload = {
     jobId: req.jobId,
     machineId: machineId ?? "",
     slug: validSlug,
+    digest: spec.digest,
+    totalBytes,
+    sourceKind: spec.sourceKind,
     repoId: spec.repoId,
     commitSha: spec.commitSha ?? spec.revision,
-    controlUrl: req.controlUrl,
-    prepToken: req.prepToken,
+    useBrokerResolve,
+    ...(useBrokerResolve && effectiveControlUrl ? { controlUrl: effectiveControlUrl } : {}),
+    ...(useBrokerResolve && req.prepToken ? { prepToken: req.prepToken } : {}),
     requireSha256: spec.requireSha256,
     files: safeFiles,
     manifestBase: {

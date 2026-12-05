@@ -480,4 +480,221 @@ describe("machinelearning-models runner fetcher, CAS cache, volume staging & loc
       await rm(outside, { recursive: true, force: true });
     }
   });
+
+  test("runner-adapter prefers runner ctx.controlUrl over loopback req.controlUrl, stages public HF repos without container broker DNS, pre-resolves gated repos on runner host, and reports fetch cause", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "th-ml-remote-"));
+    try {
+      const fakePrepToken = `thm_ml_${"d".repeat(48)}`;
+      const modelBytes = Buffer.from("public-hf-weights-payload");
+      const modelSha = sha256(modelBytes);
+      const seenBrokerUrls: string[] = [];
+      const stagedSpecs: RuntimeArtifactVolumeStageSpec[] = [];
+
+      // 1. Public HF repo: ctx.controlUrl MUST beat loopback req.controlUrl,
+      //    helper image MUST be fully qualified docker.io/library/node:22-alpine,
+      //    and public repo staging MUST NOT require container-to-Control broker DNS.
+      const publicProvider = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-remote-1",
+        controlUrl: "https://control.example.org",
+        storageTarget: "container_volume",
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: (async (input: string | URL | Request) => {
+          const u = String(input);
+          if (u.endsWith("/v1/plugins/machinelearning-models/broker/manifest")) {
+            seenBrokerUrls.push(u);
+            return new Response(
+              JSON.stringify({
+                sourceKind: "huggingface",
+                repoId: "Org/PublicRepo",
+                revision: COMMIT_A,
+                commitSha: COMMIT_A,
+                gated: false,
+                format: "gguf",
+                hasPickleWeights: false,
+                totalBytes: modelBytes.byteLength,
+                manifestDigest: `sha256:${modelSha}`,
+                files: [
+                  {
+                    path: "weights/my model.gguf",
+                    sizeBytes: modelBytes.byteLength,
+                    sha256: modelSha,
+                    isLfs: true,
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          throw new Error(`Unexpected fetch URL: ${u}`);
+        }) as typeof fetch,
+        stageIntoVolume: async (spec) => {
+          stagedSpecs.push(spec);
+        },
+      });
+
+      const pubPrep = await publicProvider.prepareArtifact?.(
+        {
+          jobId: "job-pub-1",
+          storageTarget: "container_volume",
+          controlUrl: "http://127.0.0.1:8800",
+          prepToken: fakePrepToken,
+          mount: {
+            artifact: "ml/public-demo",
+            target: "/models/public-demo",
+            provider: "machinelearning-models",
+            source: "hf:Org/PublicRepo",
+            revision: COMMIT_A,
+          },
+        },
+        { signal: new AbortController().signal },
+      );
+      assert.ok(pubPrep);
+      await pubPrep.release();
+
+      assert.deepEqual(seenBrokerUrls, [
+        "https://control.example.org/v1/plugins/machinelearning-models/broker/manifest",
+      ]);
+      assert.equal(stagedSpecs.length, 1);
+      assert.equal(stagedSpecs[0]?.helperImage, "docker.io/library/node:22-alpine");
+      const pubStdin = JSON.parse(stagedSpecs[0]?.stdinJson ?? "{}") as {
+        useBrokerResolve?: boolean;
+        controlUrl?: string;
+        prepToken?: string;
+        files?: Array<{ path: string; directUrl?: string }>;
+      };
+      assert.equal(pubStdin.useBrokerResolve, false);
+      assert.equal(pubStdin.controlUrl, undefined);
+      assert.equal(pubStdin.prepToken, undefined);
+      assert.equal(
+        pubStdin.files?.[0]?.directUrl,
+        `https://huggingface.co/Org/PublicRepo/resolve/${COMMIT_A}/weights/my%20model.gguf`,
+      );
+
+      // 2. Gated HF repo: runner host pre-resolves CDN redirect / inline via Control broker
+      //    so helper container still never needs Tailscale/P2P DNS to reach Control!
+      const gatedStages: RuntimeArtifactVolumeStageSpec[] = [];
+      let brokerResolveCalls = 0;
+      const gatedProvider = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-remote-2",
+        controlUrl: "https://control.example.org",
+        storageTarget: "container_volume",
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: (async (input: string | URL | Request) => {
+          const u = String(input);
+          if (
+            u === "https://control.example.org/v1/plugins/machinelearning-models/broker/manifest"
+          ) {
+            return new Response(
+              JSON.stringify({
+                sourceKind: "huggingface",
+                repoId: "Org/GatedRepo",
+                revision: COMMIT_A,
+                commitSha: COMMIT_A,
+                gated: true,
+                format: "gguf",
+                hasPickleWeights: false,
+                totalBytes: modelBytes.byteLength,
+                manifestDigest: `sha256:${modelSha}`,
+                files: [
+                  {
+                    path: "gated.gguf",
+                    sizeBytes: modelBytes.byteLength,
+                    sha256: modelSha,
+                    isLfs: true,
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (
+            u === "https://control.example.org/v1/plugins/machinelearning-models/broker/resolve"
+          ) {
+            brokerResolveCalls += 1;
+            return new Response(
+              JSON.stringify({
+                mode: "redirect",
+                url: "https://us.aws.cdn.hf.co/xet-bridge-us/signed-gated-file",
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          throw new Error(`Unexpected fetch URL: ${u}`);
+        }) as typeof fetch,
+        stageIntoVolume: async (spec) => {
+          gatedStages.push(spec);
+        },
+      });
+
+      const gatedPrep = await gatedProvider.prepareArtifact?.(
+        {
+          jobId: "job-gated-1",
+          storageTarget: "container_volume",
+          controlUrl: "http://127.0.0.1:8800",
+          prepToken: fakePrepToken,
+          mount: {
+            artifact: "ml/gated-demo",
+            target: "/models/gated-demo",
+            provider: "machinelearning-models",
+            source: "hf:Org/GatedRepo",
+            revision: COMMIT_A,
+          },
+        },
+        { signal: new AbortController().signal },
+      );
+      assert.ok(gatedPrep);
+      await gatedPrep.release();
+      assert.equal(brokerResolveCalls, 1);
+      const gatedStdin = JSON.parse(gatedStages[0]?.stdinJson ?? "{}") as {
+        useBrokerResolve?: boolean;
+        prepToken?: string;
+        files?: Array<{ directUrl?: string }>;
+      };
+      assert.equal(gatedStdin.useBrokerResolve, false);
+      assert.equal(gatedStdin.prepToken, undefined);
+      assert.equal(
+        gatedStdin.files?.[0]?.directUrl,
+        "https://us.aws.cdn.hf.co/xet-bridge-us/signed-gated-file",
+      );
+
+      // 3. Network failure includes underlying cause instead of bare "fetch failed"
+      const failingProvider = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-remote-3",
+        controlUrl: "https://control.example.org",
+        storageTarget: "container_volume",
+        fetch: (async () => {
+          const cause = Object.assign(new Error("connect ECONNREFUSED 203.0.113.10:443"), {
+            code: "ECONNREFUSED",
+          });
+          throw new TypeError("fetch failed", { cause });
+        }) as typeof fetch,
+        stageIntoVolume: async () => {},
+      });
+      assert.ok(failingProvider.prepareArtifact);
+      await assert.rejects(
+        () =>
+          failingProvider.prepareArtifact?.(
+            {
+              jobId: "job-fail-cause",
+              storageTarget: "container_volume",
+              prepToken: fakePrepToken,
+              mount: {
+                artifact: "ml/fail-demo",
+                target: "/models/fail-demo",
+                provider: "machinelearning-models",
+                source: "hf:Org/FailRepo",
+                revision: COMMIT_A,
+              },
+            },
+            { signal: new AbortController().signal },
+          ),
+        /ECONNREFUSED/,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
