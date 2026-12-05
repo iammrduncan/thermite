@@ -1392,7 +1392,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             } else if (sr.outcome === "skipped") {
               vOk = 0;
               jobOutcome = "invalid";
-              detail = (sr.detail ?? "Skipped: build/check failed").slice(0, 200);
+              const preErr = failedPre
+                ? M.sanitizeJobError(failedPre.error, 140)
+                : M.sanitizeJobError(res.error, 140);
+              detail = failedPre
+                ? `Skipped: ${failedPre.kind} failed${preErr ? ` (${preErr})` : ""}`.slice(0, 220)
+                : (sr.detail ?? `Skipped: build/check failed${preErr ? ` (${preErr})` : ""}`).slice(
+                    0,
+                    220,
+                  );
             } else {
               jobOutcome = sr.outcome;
               const vPass = sr.outcome === "ok";
@@ -1521,7 +1529,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const reviewReq = Boolean(req.reviewPanel || req.goals.some((g) => g.review));
       const cm: Record<string, number> = { verifiersPassed: vOk, thresholdsPassed: tOk };
       let reviewStatus: "passed" | "failed" | "pending" | undefined;
-      if (reviewReq) {
+      if (reviewReq && vOk === 1 && tOk === 1) {
         const revRun = st().runs[runId];
         if (revRun?.status !== "running" || revRun.advisorsPaused) {
           return {
@@ -1558,6 +1566,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
         reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
+      } else if (reviewReq) {
+        // Deterministic verifiers or thresholds already failed; skip the LLM review panel.
+        reviewStatus = "pending";
+        Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
       }
       if (primary !== undefined) cm.primary = primary;
       const jCtx: JCtx & JudgeEvalExtras = {

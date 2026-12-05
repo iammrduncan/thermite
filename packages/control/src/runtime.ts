@@ -750,10 +750,87 @@ export async function resolveAttemptModel(
   return { config, provenance: { ...p1, ...(effort && { effort }), harness: opts.harnessId } };
 }
 
-function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNum: number) {
+function formatRecentRunnerFeedback(run: RunState, state?: ControlState): string[] {
+  if (!state) return [];
+  const curEpoch = run.judgeEpoch ?? 1;
+  const jobsByAttempt = new Map<string, ControlState["jobs"][string][]>();
+  for (const j of Object.values(state.jobs)) {
+    if (j.runId !== run.runId || !j.attemptId) continue;
+    const arr = jobsByAttempt.get(j.attemptId);
+    if (arr) arr.push(j);
+    else jobsByAttempt.set(j.attemptId, [j]);
+  }
+  const recent = Object.values(state.attempts)
+    .filter((a) => a.runId === run.runId && (a.judgeEpoch ?? 1) === curEpoch)
+    .filter((a) => a.verdict !== undefined || (jobsByAttempt.get(a.attemptId)?.length ?? 0) > 0)
+    .slice(-3);
+  if (!recent.length) return [];
+
+  const lines = [`Recent runner feedback (Epoch ${curEpoch}):`];
+  for (const a of recent) {
+    const verdictTag = a.verdict ? a.verdict.outcome : a.status;
+    const issues: string[] = [];
+    for (const j of jobsByAttempt.get(a.attemptId) ?? []) {
+      const failedSteps = (j.stepResults ?? []).filter(
+        (sr) => sr.outcome !== "ok" && sr.outcome !== "skipped",
+      );
+      for (const sr of failedSteps.slice(0, 2)) {
+        const msg = sanitizeJobError(sr.error ?? sr.detail, 260);
+        if (msg) issues.push(`${sr.kind}:${sr.id} (${sr.outcome}): ${msg}`);
+      }
+      if (!failedSteps.length && j.outcome && j.outcome !== "ok") {
+        const msg = sanitizeJobError(j.error, 260);
+        if (msg) issues.push(`job (${j.outcome}): ${msg}`);
+      }
+    }
+    if (!issues.length && a.verdict?.details && typeof a.verdict.details === "object") {
+      const checks = (
+        a.verdict.details as {
+          goalChecks?: readonly { goalId: string; passed: boolean; detail?: string }[];
+        }
+      ).goalChecks;
+      for (const c of (checks ?? []).filter((g) => !g.passed && g.detail).slice(0, 2)) {
+        issues.push(`${c.goalId}: ${c.detail}`);
+      }
+    }
+    const detail = issues.length
+      ? issues.join(" | ")
+      : (a.verdict?.summary ?? a.summary.slice(0, 160));
+    lines.push(`- ${a.attemptId} [${verdictTag}]: ${detail}`);
+  }
+  return lines;
+}
+
+export function buildWorkerPrompts(
+  manifest: CampaignManifest,
+  run: RunState,
+  attemptNum: number,
+  state?: ControlState,
+) {
   const editable = manifest.editable_paths.join(", ");
   const toolGuide =
     "Inspect the workspace with list_files and read_file, then apply concrete changes to the editable paths using edit_file or write_file before ending your turn. Do not finish without modifying files.";
+  const remoteExecNote =
+    "Your editing workspace contains only the git repository (no target GPUs, compiler toolchains, or mounted datasets/checkpoints). After you finish editing files, Thermite automatically commits your patch and runs build, check, and evaluation commands remotely inside the provisioned runner container. Never stop or submit blocker documents because tools, GPUs, or mounted paths are absent locally — diagnose the code and runner feedback and apply concrete code fixes.";
+
+  const envParts: string[] = [];
+  for (const m of manifest.runtime?.mounts ?? []) {
+    if (m.env) envParts.push(`${m.env}=${m.target}`);
+    else envParts.push(`${m.artifact} -> ${m.target}`);
+  }
+  for (const [k, v] of Object.entries(manifest.runtime?.env ?? {})) {
+    envParts.push(`${k}=${v}`);
+  }
+
+  const contextLines: string[] = [];
+  if (manifest.objective) contextLines.push(`Objective: ${manifest.objective}`);
+  if (manifest.build) contextLines.push(`Runner build command: \`${manifest.build}\``);
+  if (manifest.check) contextLines.push(`Runner check command: \`${manifest.check}\``);
+  if (envParts.length) contextLines.push(`Runner mounts & env: ${envParts.join(", ")}`);
+  const feedbackLines = formatRecentRunnerFeedback(run, state);
+  if (feedbackLines.length) contextLines.push(feedbackLines.join("\n"));
+  const contextBlock = contextLines.length ? `\n\n${contextLines.join("\n")}` : "";
+
   if (manifest.mode === "goal") {
     const lines = (manifest.goals ?? []).map((g) => {
       const th =
@@ -761,8 +838,8 @@ function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNu
       return `- ${g.id}: \`${g.run}\`${th}`;
     });
     return {
-      instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. ${toolGuide} Satisfy all goal checks.`,
-      prompt: `Attempt #${attemptNum} for run ${run.runId}. Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to satisfy every goal:\n${lines.join("\n")}`,
+      instructions: `Thermite worker on goal campaign "${manifest.name}". Editable paths: ${editable}. ${toolGuide} ${remoteExecNote} Satisfy all goal checks.`,
+      prompt: `Attempt #${attemptNum} for run ${run.runId}. Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to satisfy every goal:\n${lines.join("\n")}${contextBlock}`,
     };
   }
   const dir = (manifest.score?.direction ?? "min") === "min" ? "minimize" : "maximize";
@@ -771,8 +848,8 @@ function buildWorkerPrompts(manifest: CampaignManifest, run: RunState, attemptNu
     ? `Current champion: ${run.championAttemptId}. Build on it to further improve.`
     : "No champion yet; establish the first statistically verified improvement over baseline.";
   return {
-    instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${metricName}". Editable paths: ${editable}. ${toolGuide}`,
-    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to ${dir} "${metricName}".`,
+    instructions: `Thermite worker on hill-climb campaign "${manifest.name}". Objective: ${dir} "${metricName}". Editable paths: ${editable}. ${toolGuide} ${remoteExecNote}`,
+    prompt: `Attempt #${attemptNum} for run ${run.runId}. ${champ} Inspect the repository with list_files and read_file, then apply concrete edits to ${editable} using edit_file or write_file to ${dir} "${metricName}".${contextBlock}`,
   };
 }
 
@@ -3062,6 +3139,7 @@ export async function bootControlRuntime(
               curManifest,
               postDrainRun,
               thisAttemptSeq,
+              rec.getState(),
             );
             const specOverride = recovery.activeSpecOverride(postDrainRun.config, laneId);
             const baseReq = {

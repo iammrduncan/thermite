@@ -236,6 +236,9 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
 
 export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv) {
   let run = r0;
+  // Only the Auditor role may clear pendingAudits or open audit_hold Needs on promotion candidates.
+  // Goal review panels ("reviewer"), teachers, and strategists feed verdicts/directives without holding.
+  if (ev.role !== "auditor") return { run };
   const { targetId: tid, finding: f } = ev;
   if (tid && run.pendingAudits[tid]) {
     const { [tid]: _drop, ...pendingAudits } = run.pendingAudits;

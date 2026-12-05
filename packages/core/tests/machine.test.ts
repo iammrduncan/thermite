@@ -1327,6 +1327,27 @@ test("Breaker 6: narrowed non-blocking audit holds + auditor timeout (proceed an
     2010,
   ).state;
 
+  // Reviewer (goal review panel) returning a defect finding must NOT open an audit_hold
+  // or mark the attempt held — only role="auditor" creates audit_hold holds.
+  s = step(
+    s,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "reviewer",
+      targetId: "b-clean",
+      finding: { kind: "defect", summary: "acceptance checks not yet met" },
+    },
+    2015,
+  ).state;
+  assert.equal(s.attempts["b-clean"]?.status, "submitted");
+  assert.equal(s.attempts["b-clean"]?.pendingNeedId, undefined);
+  assert.equal(
+    Object.values(s.needs).filter((n) => n.kind === "audit_hold").length,
+    0,
+    "reviewer defect finding must not open an audit_hold need",
+  );
+
   s = step(
     s,
     {

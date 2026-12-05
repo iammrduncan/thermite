@@ -26,6 +26,7 @@ import {
   runTeacherBootstrap,
   validateAndDiffWorktree,
 } from "../src/index.ts";
+import { buildWorkerPrompts } from "../src/runtime.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
@@ -940,18 +941,33 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       assert.equal(stAfterPass.runs["run-steps"]?.runtimePrepare?.status, "ready");
       assert.equal(stAfterPass.runs["run-steps"]?.runtimePrepare?.imageDigest, digest);
 
-      // B. Build failure marks all downstream goals skipped cleanly
+      // B. Build failure marks all downstream goals skipped cleanly, preserves the build error,
+      // and must NOT invoke the LLM reviewer panel or open spurious audit_hold needs.
+      const revBeforeBuildFail = reviewerCalls;
       modeScenario = "build_fail";
       const failRes = await engine.runGoalAttempt({ ...baseGoalReq, attemptId: "att-step-bfail" });
       assert.equal(seenSteps.length, 2);
       assert.equal(failRes.abortedBySwitch, false);
       assert.equal(failRes.verdict?.outcome, "fail");
       assert.equal(failRes.promoted, false);
+      assert.equal(reviewerCalls, revBeforeBuildFail, "build_fail must not invoke reviewer panel");
+      assert.equal(
+        Object.values(env.ctl.record.getState().needs).filter((n) => n.kind === "audit_hold")
+          .length,
+        0,
+        "build_fail must not open audit_hold needs",
+      );
       assert.equal("goalChecks" in failRes && failRes.goalChecks?.length, 3);
       assert.equal(
         "goalChecks" in failRes &&
-          failRes.goalChecks?.every((g) => !g.passed && /Skipped/i.test(g.detail ?? "")),
+          failRes.goalChecks?.every(
+            (g) =>
+              !g.passed &&
+              /Skipped/i.test(g.detail ?? "") &&
+              /gcc compile error/i.test(g.detail ?? ""),
+          ),
         true,
+        "skipped goals must preserve the failing build/check error detail",
       );
 
       // C. crash_infra short-circuits with zero reviewer invocation and zero audit_hold
@@ -1127,5 +1143,113 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
       await env.close();
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+
+  test("buildWorkerPrompts explains remote runner execution and feeds recent runner step errors back to the worker", () => {
+    const parsed = parseCampaignYaml(
+      [
+        "name: sm70-cuda",
+        "mode: goal",
+        "device: cuda",
+        "objective: Port SM80 kernels to V100 SM70",
+        "build: zig build native -Dsm=70",
+        "check: zig build test-host",
+        "goals:",
+        "  - { id: build-ok, run: ./zig-out/bin/app --version }",
+        "runtime:",
+        "  image: docker.io/nvidia/cuda:12.9.2-devel-ubuntu24.04",
+        "  mounts:",
+        "    - { artifact: ml/demo, target: /models/demo, env: DEMO_MODEL_DIR }",
+        "  env:",
+        "    DEMO_MANIFEST: /models/demo/manifest.json",
+      ].join("\n"),
+      { strict: true },
+    );
+    assert.ok(parsed.manifest);
+    const run: ControlState["runs"][string] = {
+      runId: "run_sm70",
+      campaignId: "cmp_sm70",
+      mode: "goal",
+      status: "running",
+      config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      infraCrashStreak: 0,
+      advisorsPaused: false,
+      advisorLastAt: {},
+      activeDirectives: [],
+      pendingAudits: {},
+      pendingRejudges: [],
+      planner: { lastEpoch: 0, invalidEpochStreak: 0, paused: false, usedFallback: false },
+      lanes: {},
+      hypotheses: {},
+      judgeEpoch: 2,
+    };
+    const state: ControlState = {
+      seq: 10,
+      lastNow: 1000,
+      runs: { run_sm70: run },
+      machines: {},
+      needs: {},
+      attempts: {
+        att_old: {
+          attemptId: "att_old",
+          runId: "run_sm70",
+          laneId: "lane-1",
+          commitRef: "aaa",
+          summary: "old epoch attempt",
+          status: "declined",
+          judgeEpoch: 1,
+          verdicts: [],
+          rejudges: [],
+          verdict: { outcome: "fail", summary: "old epoch failure" },
+        },
+        att_e2: {
+          attemptId: "att_e2",
+          runId: "run_sm70",
+          laneId: "lane-1",
+          commitRef: "bbb",
+          summary: "tried edit",
+          status: "declined",
+          judgeEpoch: 2,
+          verdicts: [],
+          rejudges: [],
+          verdict: { outcome: "fail", summary: "Goal checks failed: verifiers" },
+        },
+      },
+      jobs: {
+        job_e2: {
+          jobId: "job_e2",
+          runId: "run_sm70",
+          attemptId: "att_e2",
+          laneId: "lane-1",
+          machineId: "m-1",
+          deviceIds: ["cuda-0"],
+          kind: "experiment",
+          deadlineAt: 2000,
+          status: "finished",
+          outcome: "invalid",
+          error: "ptxas fp8_experts.ptx: Feature '.bf16' requires .target sm_80 or higher",
+          stepResults: [
+            {
+              id: "build",
+              kind: "build",
+              outcome: "invalid",
+              exitCode: 1,
+              error: "ptxas fp8_experts.ptx: Feature '.bf16' requires .target sm_80 or higher",
+            },
+            { id: "build-ok", kind: "goal", outcome: "skipped", detail: "Skipped" },
+          ],
+        },
+      },
+    };
+    const { instructions, prompt } = buildWorkerPrompts(parsed.manifest, run, 3, state);
+    assert.match(instructions, /remotely inside the provisioned runner container/i);
+    assert.match(instructions, /Never stop or submit blocker documents/i);
+    assert.match(prompt, /Runner build command: `zig build native -Dsm=70`/);
+    assert.match(prompt, /Runner check command: `zig build test-host`/);
+    assert.match(prompt, /DEMO_MODEL_DIR=\/models\/demo/);
+    assert.match(prompt, /DEMO_MANIFEST=\/models\/demo\/manifest\.json/);
+    assert.match(prompt, /Recent runner feedback \(Epoch 2\):/);
+    assert.match(prompt, /Feature '\.bf16' requires \.target sm_80 or higher/);
+    assert.doesNotMatch(prompt, /old epoch failure/);
   });
 });
