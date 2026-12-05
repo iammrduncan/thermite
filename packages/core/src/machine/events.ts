@@ -110,6 +110,7 @@ export type DomainEvent =
         epochBumped?: boolean;
         judgeContractDigest: string;
         requiresRebaseline?: boolean;
+        pendingArtifactSync?: T.PendingArtifactSyncState;
         configPatch?: T.RunConfigPatch;
         applyMode?: T.ModelApplyMode;
         reason?: string;
@@ -157,6 +158,8 @@ export type DomainEvent =
         imageDigest?: string;
         cacheHit?: boolean;
         detail?: string;
+        artifacts?: readonly T.RuntimePrepareArtifactProgress[];
+        storageTarget?: T.ArtifactStorageTarget;
       }
     >
   | MEv<

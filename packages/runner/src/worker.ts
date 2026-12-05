@@ -51,6 +51,7 @@ type W2 = {
   runtimePolicy?: RunnerRuntimePolicy;
   runtimeProvisioner?: RuntimeProvisioner;
   artifactProviders?: readonly P.RuntimeArtifactProvider[];
+  persistRuntimePolicy?: (nextPolicy: RunnerRuntimePolicy) => Promise<void>;
 };
 type W3 = {
   selfTestTargets?: P.WallSelfTestTargets;
@@ -269,6 +270,9 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       policy: opts.runtimePolicy,
       ...(wallWithMeta.defaultImage ? { defaultImage: wallWithMeta.defaultImage } : {}),
       ...(opts.artifactProviders ? { artifactProviders: opts.artifactProviders } : {}),
+      wallBoundary: wall.capabilities.boundary,
+      ...(opts.controlUrl ? { controlUrl: opts.controlUrl } : {}),
+      ...(opts.persistRuntimePolicy ? { persistPolicy: opts.persistRuntimePolicy } : {}),
       machineId: opts.machineId,
       now,
     });
@@ -421,9 +425,15 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           job.pruneAll === true ||
           job.env?.THERMITE_PRUNE_ALL === "1" ||
           job.env?.THERMITE_PRUNE_ALL === "true";
+        const rawScope = job.pruneScope ?? job.env?.THERMITE_PRUNE_SCOPE;
+        const scope =
+          rawScope === "images" || rawScope === "artifacts" || rawScope === "all"
+            ? rawScope
+            : undefined;
         const pruned = await provisioner.pruneCache({
           ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
           ...(all ? { all: true } : {}),
+          ...(scope ? { scope } : {}),
         });
         const meta = await collectRuntimeMeta(lastDeviceProbes);
         return {
@@ -432,6 +442,62 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           machineId,
           outcome: "ok",
           cacheReclaimedBytes: pruned.reclaimedBytes,
+          runtimeCapabilities: meta.runtimeCapabilities,
+          ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),
+          finishedAt: now(),
+        };
+      }
+      if (job.kind === "artifact_op") {
+        const opSpec = job.artifactOp;
+        if (!opSpec) {
+          const detail = "artifact_op job missing artifactOp payload";
+          return {
+            jobId,
+            runId,
+            machineId,
+            outcome: "invalid",
+            errorCode: "INVALID_INPUT",
+            errorHash: sha256(detail),
+            error: detail,
+            finishedAt: now(),
+          };
+        }
+        const opRes = await provisioner.runArtifactOp({
+          jobId,
+          providerId: opSpec.providerId,
+          op: opSpec.op,
+          params: opSpec.params,
+          prepToken: opSpec.prepToken,
+          signal: ac.signal,
+          onLine: (stream, line) => emit(stream, line.endsWith("\n") ? line : `${line}\n`, now()),
+        });
+        await live;
+        const meta = await collectRuntimeMeta(lastDeviceProbes);
+        if (!opRes.ok) {
+          const detail = opRes.detail ?? `artifact_op ${opSpec.op} failed`;
+          return {
+            jobId,
+            runId,
+            machineId,
+            outcome: "invalid",
+            ...(opRes.code ? { errorCode: opRes.code } : {}),
+            errorHash: sha256(detail),
+            error: detail,
+            ...(opRes.data ? { artifactOpData: opRes.data } : {}),
+            runtimeCapabilities: meta.runtimeCapabilities,
+            ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),
+            finishedAt: now(),
+          };
+        }
+        return {
+          jobId,
+          runId,
+          machineId,
+          outcome: "ok",
+          ...(opRes.reclaimedBytes !== undefined
+            ? { cacheReclaimedBytes: opRes.reclaimedBytes }
+            : {}),
+          ...(opRes.data ? { artifactOpData: opRes.data } : {}),
           runtimeCapabilities: meta.runtimeCapabilities,
           ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),
           finishedAt: now(),

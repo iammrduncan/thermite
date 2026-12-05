@@ -70,7 +70,7 @@ Thermite v1 pairs **clean white & black `fxbot.sh` OKLCH neutral surfaces** (`#f
 Honoring the owner's standing layout order—static operational views at top, ever-expanding campaigns below, setup at the foot—and **deleting the `rig` concept completely**:
 
 1. **Home** *(with live `Needs You` count badge)* — Command center: auto-clearing Readiness Strip (only when incomplete), non-blocking `Needs You` queue with inline Resolve + `BesidePanel` inspection (other lanes never freeze), Active Runs with inline sparklines and concise `{workers, judge}` status, and recent promotions.
-2. **Compute** — Shared `machine › device` pool (Linux CUDA, macOS Apple Silicon MLX native via `launchd`, local CPU). Displays active wall proofs (`wall-microsandbox`, `wall-os`, `wall-tools`, `wall-container`), device allocation, and a 1-command **`+ Add Machine`** (`thermite join`) modal with preflight-before-token-burn.
+2. **Compute** — Shared `machine › device` pool (Linux CUDA, macOS Apple Silicon MLX native via `launchd`, local CPU) with a clean Machine List (`#/compute`, at most a 1-line `compute.machine.summary` per plugin) routing to a dedicated **Machine Detail** page (`#/compute/:machineId`, hosting full wall self-test proofs, device allocations, OCI image cache, per-machine `artifactStorage` mode, and the `compute.machine.detail` plugin slot), plus a 1-command **`+ Add Machine`** (`thermite join`) modal with preflight-before-token-burn.
 3. **Knowledge** — Hierarchical Collection → Run → Slot → Item tree (supporting both `campaign` and `shared` collections) beside instant PG 18 FTS + `pg_trgm` search (`< 20 ms`, `< 1 ms` empty-scope, compaction transcripts excluded by default) and a 1-click `knowledge-semantic` (`pgvector`) hybrid toggle.
 4. **Campaigns** *(with `+` shortcut beside label)* — Flat campaign list (no nested campaign folders; optional group tag filter) showing live status dot, mode, and latest gain. Clicking a campaign opens its active **Run Workspace** directly; `+` opens the 1-page **New Campaign** sticky wizard with live `thermite.yaml` preview and `Dry Run` preflight.
 5. **Setup** *(pinned to sidebar footer above Owner account)* — `SettingsShell` housing **Providers** (catalogue + LAN HTTP + live test), **Git** (mirror & forge credentials), **Delegation & Policy** (`PolicyGrant` profiles including 100% `autonomous_delegate` vs. structurally walled `run_worker`), **Plugins** (enable/disable & slot map), and **System** (health, backups, atomic UI updates).
@@ -96,18 +96,21 @@ Honoring the owner's standing layout order—static operational views at top, ev
 
 ### Bounded Plugin UI Slot Contract
 
-Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into eight explicit slots so extensions never shove clutter into arbitrary screens:
+Core renders zero chrome for uninstalled plugins (`0` DOM nodes, `0 KB` client bundle). Installed plugins share the host's single `React` + `@iammrduncan/magnesium` runtime bridge and mount **only** into eleven explicit domain-agnostic slots so extensions never shove clutter into arbitrary screens:
 
 | Slot ID | Location | Cap / Layout Rule | Reference Plugins |
 | --- | --- | --- | --- |
-| `nav.item` | Main sidebar above Campaigns | At most 1 `NavLine` per plugin, icon + label only | `thermy` (threads), `sql-explorer` |
+| `nav.item` | Main sidebar above Campaigns | At most 1 `NavLine` per plugin, icon + label only (supports `layout?: "screen" \| "workbench"` and dynamic `showInNav`/`visible` toggling without unloading the plugin) | `thermy` (threads), `sql-explorer`, `machinelearning-models` (`Models`, hideable via `showNavItem`) |
 | `shell.corner` | Bottom-right floating launcher | Single compact button opening contextual popover | `thermy` (copilot over current page) |
 | `run.header.action` | Run header right cluster (left of primary CTA) | Compact switch or single plain action button | `live-publish` (`Live` toggle), `distill-jsonl` (`Export JSONL`) |
 | `run.inspector.tab` | Run `BesidePanel` tab bar | One tab inside existing inspector; never adds a second side panel | `sql-explorer` (scoped SQL), `distill-jsonl` (trajectory preview) |
 | `run.summary.main` | Run Workspace › `Summary` main area | 1-of-1 exclusive per `campaignMode`, replacing `<M.StepChart>` inside shared `PluginErrorBoundary`; never stacks or adds a second side panel | Built-in `hill_climb` / `goal` / `research` (`order: 1000`), external `CampaignPlugin` overrides (`order: 100`) |
+| `runtime.artifacts` | Campaign creation (`M.Fold` collapsed by default), Bootstrap Confirm (`Proposed runtime`), and Run Config Sheet (Tier 3 Section 2) | Domain-agnostic artifact mount editor bound to `runtime.mounts[]`; `0` DOM nodes when no artifact plugin is enabled | `machinelearning-models`, future `artifact-s3` / `artifact-gcs` / `artifact-oci` / `artifact-wasm` |
 | `knowledge.toolbar` | Knowledge search bar trailing edge | Compact toggle or filter chip | `knowledge-semantic` (`Semantic HNSW` toggle), `knowledge-ingest-pdf` |
-| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl` |
+| `setup.section` | `SettingsShell` navigation rail | One tab + dedicated pane inside Setup | `p2p-webrtc`, `net-wireguard`, `web-pairing` (QR + 6-digit SAS), `live-publish`, `distill-jsonl`, `machinelearning-models` |
 | `compute.add_machine` | `Compute › Add machine` dialog | Enrollment transport option inside existing dialog; never adds a separate machine screen | `p2p-webrtc`, `net-wireguard` |
+| `compute.machine.summary` | `Compute` Machine List (`#/compute`) cards | Compact 1-line summary readout per active plugin (zero multi-row tables on list cards) | `machinelearning-models`, future `artifact-s3` / `artifact-oci` |
+| `compute.machine.detail` | `Compute` Machine Detail (`#/compute/:machineId`) | Full per-machine plugin inventory table, scan status, and verify/prune/rescan controls inside the dedicated detail page | `machinelearning-models`, future `artifact-s3` / `artifact-oci` / `device-*` |
 
 ### Seven-Screen Interaction Grammar (`mockups/_completed/v1-baseline-7-screens.html`)
 

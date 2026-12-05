@@ -20,5 +20,5 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src", "site", "build", "vite.config.ts"]
+  "include": ["src", "site", "build", "tests", "vite.config.ts"]
 }

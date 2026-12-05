@@ -27,13 +27,16 @@ import {
   isDefaultModel,
   type KnowledgeDraft,
   MODE_OPTIONS,
+  mergeRuntimeSlotIntoDraft,
   parseYamlToStructured,
+  runtimeDraftToSlotSpec,
   STANDARD_DEVICE_POOLS,
   type StructuredDraft,
   summarizeRuntimeDraft,
   willDraftBootstrap,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
+import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import {
   clampResourceAllocation,
   defaultMultiMachineAllocation,
@@ -77,6 +80,7 @@ export function CampaignsView({
   isNew?: boolean;
 }) {
   const id = useId();
+  const artifactSlots = usePluginSlots("runtime.artifacts");
   const [draft, setDraft] = useState<StructuredDraft>(INITIAL_DRAFT);
   const [rawYamlMode, setRawYamlMode] = useState(false);
   const [rawYaml, setRawYaml] = useState("");
@@ -910,6 +914,41 @@ export function CampaignsView({
                   </div>
                 </div>
               </M.Fold>
+
+              {!rawYamlMode && supportsRuntime && artifactSlots.length > 0 && (
+                <M.Fold
+                  title={
+                    draft.runtime.mounts.length > 0
+                      ? `${artifactSlots[0]?.label || "Artifact mounts"} (${draft.runtime.mounts.length})`
+                      : `${artifactSlots[0]?.label || "Artifact mounts"} (optional)`
+                  }
+                >
+                  <div
+                    className="flex flex-col gap-3"
+                    data-testid="campaign-runtime-artifacts-slot"
+                  >
+                    {artifactSlots.map((slot) => (
+                      <PluginErrorBoundary key={slot.id} pluginName={slot.pluginName}>
+                        {slot.render({
+                          client,
+                          pluginId: slot.id,
+                          surface: "create",
+                          mode: draft.mode,
+                          device: draft.device,
+                          machines: compute.data?.machines ?? [],
+                          runtime: runtimeDraftToSlotSpec(draft.runtime),
+                          onRuntimeChange: (next) =>
+                            patchDraft({
+                              runtime: mergeRuntimeSlotIntoDraft(draft.runtime, next),
+                            }),
+                          disabled: busy !== null,
+                          navigate: onNavigate,
+                        })}
+                      </PluginErrorBoundary>
+                    ))}
+                  </div>
+                </M.Fold>
+              )}
 
               <div className="flex items-center justify-between gap-4 border-t pt-4">
                 <div className="min-w-0">

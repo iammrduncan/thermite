@@ -17,6 +17,12 @@ export type RuntimeMountDraft = {
   artifact: string;
   target: string;
   env: string;
+  optional?: boolean;
+  provider?: string;
+  source?: string;
+  revision?: string;
+  files?: string[];
+  digest?: string;
 };
 
 export type RuntimeEnvDraft = {
@@ -377,6 +383,14 @@ export function runtimeSpecToDraft(
           artifact: typeof m.artifact === "string" ? m.artifact : "",
           target: typeof m.target === "string" ? m.target : "",
           env: typeof m.env === "string" ? m.env : "",
+          ...(m.optional !== undefined ? { optional: Boolean(m.optional) } : {}),
+          ...(typeof m.provider === "string" && m.provider ? { provider: m.provider } : {}),
+          ...(typeof m.source === "string" && m.source ? { source: m.source } : {}),
+          ...(typeof m.revision === "string" && m.revision ? { revision: m.revision } : {}),
+          ...(Array.isArray(m.files) && m.files.length > 0
+            ? { files: m.files.filter((f): f is string => typeof f === "string" && f.length > 0) }
+            : {}),
+          ...(typeof m.digest === "string" && m.digest ? { digest: m.digest } : {}),
         }))
     : [];
   const env: RuntimeEnvDraft[] =
@@ -422,15 +436,103 @@ function parseBoundedInt(raw: string, min: number, max: number): number | undefi
   return n;
 }
 
+function mountDraftToSpec(m: RuntimeMountDraft) {
+  const files = (m.files ?? []).map((f) => f.trim()).filter(Boolean);
+  return {
+    artifact: m.artifact.trim(),
+    target: m.target.trim(),
+    ...(m.env.trim() ? { env: m.env.trim() } : {}),
+    ...(m.optional !== undefined ? { optional: m.optional } : {}),
+    ...(m.provider?.trim() ? { provider: m.provider.trim() } : {}),
+    ...(m.source?.trim() ? { source: m.source.trim() } : {}),
+    ...(m.revision?.trim() ? { revision: m.revision.trim() } : {}),
+    ...(files.length > 0 ? { files } : {}),
+    ...(m.digest?.trim() ? { digest: m.digest.trim() } : {}),
+  };
+}
+
+export function runtimeDraftToSlotSpec(rt: RuntimeDraft): Partial<Api.CampaignRuntimeSpec> {
+  const mounts = rt.mounts
+    .filter((m) => m.artifact.trim() && m.target.trim())
+    .map(mountDraftToSpec);
+  const envEntries = rt.env
+    .filter((e) => e.name.trim())
+    .map((e) => [e.name.trim(), e.value] as const);
+  return {
+    ...(rt.bootstrap ? { bootstrap: true } : {}),
+    ...(rt.guidance.trim() ? { guidance: rt.guidance.trim() } : {}),
+    ...(rt.mode === "oci" && rt.image.trim() ? { image: rt.image.trim() } : {}),
+    ...(rt.mode === "dockerfile" && rt.dockerfile.trim()
+      ? { dockerfile: rt.dockerfile.trim(), context: rt.context.trim() || "." }
+      : {}),
+    ...(rt.mode === "inline" && rt.dockerfileInline.trim()
+      ? { dockerfileInline: rt.dockerfileInline, context: rt.context.trim() || "." }
+      : {}),
+    mounts,
+    ...(envEntries.length > 0 ? { env: Object.fromEntries(envEntries) } : {}),
+  };
+}
+
+export function mergeRuntimeSlotIntoDraft(
+  prev: RuntimeDraft,
+  nextSpec: Partial<Api.CampaignRuntimeSpec>,
+): RuntimeDraft {
+  const rawMounts = Array.isArray(nextSpec.mounts) ? nextSpec.mounts : [];
+  const nextMounts: RuntimeMountDraft[] = rawMounts.map((m, idx) => {
+    const existing =
+      prev.mounts[idx]?.artifact === m.artifact
+        ? prev.mounts[idx]
+        : prev.mounts.find((item) => item.artifact === m.artifact && item.target === m.target);
+    const files = Array.isArray(m.files)
+      ? m.files.filter((f: unknown): f is string => typeof f === "string" && f.trim().length > 0)
+      : [];
+    return {
+      key: existing?.key ?? nextRowKey("rtm"),
+      artifact: typeof m.artifact === "string" ? m.artifact : "",
+      target: typeof m.target === "string" ? m.target : "",
+      env: typeof m.env === "string" ? m.env : "",
+      ...(m.optional !== undefined ? { optional: Boolean(m.optional) } : {}),
+      ...(typeof m.provider === "string" && m.provider ? { provider: m.provider } : {}),
+      ...(typeof m.source === "string" && m.source ? { source: m.source } : {}),
+      ...(typeof m.revision === "string" && m.revision ? { revision: m.revision } : {}),
+      ...(files.length > 0 ? { files } : {}),
+      ...(typeof m.digest === "string" && m.digest ? { digest: m.digest } : {}),
+    };
+  });
+  return { ...prev, mounts: nextMounts };
+}
+
+function renderMountYamlFlow(m: RuntimeMountDraft): string {
+  const parts = [
+    `artifact: ${yamlScalar(m.artifact.trim(), true)}`,
+    `target: ${yamlScalar(m.target.trim(), true)}`,
+  ];
+  if (m.env.trim()) parts.push(`env: ${yamlScalar(m.env.trim(), true)}`);
+  if (m.optional) parts.push("optional: true");
+  if (m.provider?.trim()) parts.push(`provider: ${yamlScalar(m.provider.trim(), true)}`);
+  if (m.source?.trim()) parts.push(`source: ${yamlScalar(m.source.trim(), true)}`);
+  if (m.revision?.trim()) parts.push(`revision: ${yamlScalar(m.revision.trim(), true)}`);
+  const files = (m.files ?? []).map((f) => f.trim()).filter(Boolean);
+  if (files.length > 0) {
+    parts.push(`files: [${files.map((f) => yamlScalar(f, true)).join(", ")}]`);
+  }
+  if (m.digest?.trim()) parts.push(`digest: ${yamlScalar(m.digest.trim(), true)}`);
+  return `    - { ${parts.join(", ")} }`;
+}
+
 export function runtimeDraftToInput(
   rt: RuntimeDraft,
   opts?: Readonly<{ allowBootstrap?: boolean }>,
 ): Api.CampaignRuntimeInput | null {
+  const mounts = rt.mounts
+    .filter((m) => m.artifact.trim() && m.target.trim())
+    .map(mountDraftToSpec);
   if (opts?.allowBootstrap && rt.bootstrap) {
     const guidance = rt.guidance.trim();
     return {
       bootstrap: true,
       ...(guidance ? { guidance } : {}),
+      ...(mounts.length > 0 ? { mounts } : {}),
     };
   }
   const out: Record<string, unknown> = {};
@@ -458,13 +560,6 @@ export function runtimeDraftToInput(
     out.maxProcs = maxProcs;
   }
 
-  const mounts = rt.mounts
-    .filter((m) => m.artifact.trim() && m.target.trim())
-    .map((m) => ({
-      artifact: m.artifact.trim(),
-      target: m.target.trim(),
-      ...(m.env.trim() ? { env: m.env.trim() } : {}),
-    }));
   if (mounts.length > 0) out.mounts = mounts;
 
   const envEntries = rt.env
@@ -479,9 +574,14 @@ export function renderRuntimeYamlLines(
   rt: RuntimeDraft,
   opts?: Readonly<{ allowBootstrap?: boolean }>,
 ): string[] {
+  const validMounts = rt.mounts.filter((m) => m.artifact.trim() && m.target.trim());
   if (opts?.allowBootstrap && rt.bootstrap) {
     const out = ["runtime:", "  bootstrap: true"];
     if (rt.guidance.trim()) out.push(`  guidance: ${yamlScalar(rt.guidance.trim())}`);
+    if (validMounts.length > 0) {
+      out.push("  mounts:");
+      for (const m of validMounts) out.push(renderMountYamlFlow(m));
+    }
     return out;
   }
 
@@ -516,16 +616,10 @@ export function renderRuntimeYamlLines(
     body.push(`  max_procs: ${maxProcs}`);
   }
 
-  const mounts = rt.mounts.filter((m) => m.artifact.trim() && m.target.trim());
-  if (mounts.length > 0) {
+  if (validMounts.length > 0) {
     body.push("  mounts:");
-    for (const m of mounts) {
-      const parts = [
-        `artifact: ${yamlScalar(m.artifact.trim(), true)}`,
-        `target: ${yamlScalar(m.target.trim(), true)}`,
-      ];
-      if (m.env.trim()) parts.push(`env: ${yamlScalar(m.env.trim(), true)}`);
-      body.push(`    - { ${parts.join(", ")} }`);
+    for (const m of validMounts) {
+      body.push(renderMountYamlFlow(m));
     }
   }
 

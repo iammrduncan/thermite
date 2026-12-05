@@ -94,7 +94,7 @@ test("registerCampaign validates mode slugs, enforces CONFLICT, and cleans up on
 
 test("PLUGIN_UI_SLOTS includes run.summary.main and manifest accepts it", () => {
   assert.equal(PLUGIN_UI_SLOTS.includes("run.summary.main"), true);
-  assert.equal(PLUGIN_UI_SLOTS.length, 8);
+  assert.equal(PLUGIN_UI_SLOTS.length, 11);
   const parsed = parsePluginManifest(mf("custom-home", ["run.summary.main"]));
   assert.deepEqual(parsed.extensions["com.usethermite"].uiSlots, ["run.summary.main"]);
 });

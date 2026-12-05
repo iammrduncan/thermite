@@ -12,13 +12,33 @@ export type BootstrapStatus = "running" | "proposed" | "confirmed" | "failed";
 export type MetricDirection = "min" | "max";
 export type GuardOp = "<" | "<=" | ">" | ">=" | "==";
 export type MachineStatus = "online" | "draining" | "offline" | "retired";
-export type JobKind = "build" | "measure" | "experiment" | "self_test" | "prune_cache";
+export type JobKind =
+  | "build"
+  | "measure"
+  | "experiment"
+  | "self_test"
+  | "prune_cache"
+  | "artifact_op";
 export type JobOutcome = "ok" | "invalid" | "crash_infra" | "timeout" | "cancelled";
 export type JobStepKind = "build" | "check" | "goal";
 export type JobStepOutcome = JobOutcome | "skipped";
 export type RuntimeImagePolicyMode = "any" | "allowlist";
 export type RuntimePrepareStatus = "preparing" | "ready" | "failed";
-export type RuntimePrepareStage = "prepare_image" | "allocate_device" | "verify_wall" | "ready";
+export type RuntimePrepareStage =
+  | "prepare_artifacts"
+  | "prepare_image"
+  | "allocate_device"
+  | "verify_wall"
+  | "ready";
+export type ArtifactStorageTarget = "container_volume" | "runner_host";
+export type MachineArtifactSource = "static" | "local" | "cached";
+export type RuntimePrepareArtifactStage =
+  | "pending"
+  | "downloading"
+  | "verifying"
+  | "cached"
+  | "failed";
+export type RuntimeMountDeltaKind = "added" | "modified" | "removed";
 export type ModeRuntimePolicy = "none" | "optional" | "required";
 export type ModeRuntimeRequirements = Readonly<{
   devicePolicy: ModeRuntimePolicy;
@@ -137,12 +157,30 @@ export type MachineRuntimeCapabilities = R<{
   cacheUsedBytes?: number;
   cacheLimitBytes?: number;
   defaultImage?: string;
+  artifactStorage?: ArtifactStorageTarget;
+  artifactStorageLocked?: boolean;
+  artifactCacheUsedBytes?: number;
+  artifactCacheLimitBytes?: number;
+  artifactProviders?: Strs;
 }>;
 export type MachineArtifactInfo = R<{
   name: string;
-  kind: "file" | "dir";
+  kind: "file" | "dir" | "volume";
   sizeBytes?: number;
   available: boolean;
+  provider?: string;
+  source?: MachineArtifactSource;
+  revision?: string;
+  digest?: string;
+  format?: string;
+  storageTarget?: ArtifactStorageTarget;
+  storage?: ArtifactStorageTarget;
+  managed?: boolean;
+  hasPickleWeights?: boolean;
+  activeRuns?: number;
+  verifiedAt?: string;
+  tags?: Strs;
+  lastUsedAt?: number;
 }>;
 export type JobStepSpec = R<{
   id: string;
@@ -162,6 +200,16 @@ export type JobStepResult = R<{
   error?: string;
   detail?: string;
 }>;
+export type RuntimePrepareArtifactProgress = R<{
+  artifact: string;
+  provider?: string;
+  stage: RuntimePrepareArtifactStage;
+  bytesDone?: number;
+  bytesTotal?: number;
+  rateBps?: number;
+  digest?: string;
+  detail?: string;
+}>;
 export type RunRuntimePrepareState = R<{
   status: RuntimePrepareStatus;
   stage?: RuntimePrepareStage;
@@ -170,6 +218,8 @@ export type RunRuntimePrepareState = R<{
   imageDigest?: string;
   cacheHit?: boolean;
   detail?: string;
+  artifacts?: readonly RuntimePrepareArtifactProgress[];
+  storageTarget?: ArtifactStorageTarget;
   startedAt: number;
   updatedAt: number;
 }>;
@@ -178,6 +228,26 @@ export type CampaignRuntimeMount = R<{
   target: string;
   env?: string;
   optional?: boolean;
+  provider?: string;
+  source?: string;
+  revision?: string;
+  files?: Strs;
+  digest?: string;
+}>;
+export type RuntimeMountDeltaEntry = R<{
+  artifact: string;
+  kind: RuntimeMountDeltaKind;
+  provider?: string;
+  prevDigest?: string;
+  nextDigest?: string;
+  prevRevision?: string;
+  nextRevision?: string;
+  filesChanged?: boolean;
+}>;
+export type PendingArtifactSyncState = R<{
+  judgeEpoch: number;
+  mountsDigest: string;
+  delta: readonly RuntimeMountDeltaEntry[];
 }>;
 export type CampaignRuntimeSpec = R<{
   image?: string;
@@ -234,6 +304,7 @@ export type CampaignRevisionEntry = R<{
   actor: ActorRef;
   at: number;
   yamlSha256: string;
+  pendingArtifactSync?: PendingArtifactSyncState;
 }>;
 type Task = { laneId: string; harness?: string; goal: string; parentAttemptId?: string };
 export type LaneTask = R<Task & { editablePaths?: Strs; metadata?: Meta }>;

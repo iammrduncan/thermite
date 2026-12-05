@@ -81,9 +81,12 @@ test("manifest validates com.usethermite, preserves sibling sh.fxbot, and enforc
     minFxbot: "0.12.0",
     server: "./fxbot/server.ts",
   });
-  assert.equal(PLUGIN_UI_SLOTS.length, 8);
+  assert.equal(PLUGIN_UI_SLOTS.length, 11);
   assert.equal(PLUGIN_UI_SLOTS.includes("compute.add_machine"), true);
   assert.equal(PLUGIN_UI_SLOTS.includes("run.summary.main"), true);
+  assert.equal(PLUGIN_UI_SLOTS.includes("runtime.artifacts"), true);
+  assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.summary"), true);
+  assert.equal(PLUGIN_UI_SLOTS.includes("compute.machine.detail"), true);
   assert.equal(pluginSchemaName("web-pairing"), "plugin_web_pairing");
   assert.equal(pluginSchemaName("knowledge-semantic"), "plugin_knowledge_semantic");
 
@@ -863,6 +866,138 @@ test("createPluginHost records endpoint auth metadata and rejects invalid route/
         },
       }),
     /Invalid capability/,
+  );
+});
+
+test("createPluginHost registers, issues, revokes, and unloads ArtifactPrepTokenProvider + v2 runner hooks", async () => {
+  const revokedJobs: string[] = [];
+  const issued: string[] = [];
+  const storageUpdates: string[] = [];
+  const removedVolumes: string[] = [];
+
+  const dispatchedJobIds: string[] = [];
+
+  const host = createPluginHost({
+    thermiteVersion: "1.0.0",
+    callAction: async () => ({}) as never,
+    dispatchMachineArtifactOp: async (_plugin, req) => {
+      const jobId = req.jobId ?? "auto-job";
+      dispatchedJobIds.push(jobId);
+      return {
+        jobId,
+        machineId: req.machineId,
+        queued: true,
+      };
+    },
+  });
+
+  let capturedApi: Parameters<Parameters<typeof host.load>[0]["setup"]>[0] | null = null;
+  await host.load({
+    manifest: makeManifest({ name: "artifact-demo" }),
+    setup(t) {
+      capturedApi = t;
+      t.registerArtifactPrepTokenProvider("artifact-demo", {
+        issue: async (req) => {
+          issued.push(`${req.jobId}:${req.machineId}:${req.mounts.length}`);
+          return `tok_${req.jobId}`;
+        },
+        revokeByJob: async (jobId) => {
+          revokedJobs.push(jobId);
+        },
+      });
+      t.registerRuntimeArtifactProvider({
+        id: "artifact-demo",
+        version: "2.0.0",
+        listArtifacts: async () => [],
+        resolveArtifact: async () => null,
+        pruneCache: async (opts) => {
+          if (opts?.removeVolume) await opts.removeVolume("thermite-art-demo-1234");
+          return { reclaimedBytes: 0, cacheUsedBytes: 0, prunedRefs: [] };
+        },
+        setStorageTarget: async (target) => {
+          storageUpdates.push(target);
+        },
+      });
+    },
+  });
+
+  // Issuing for registered vs unknown provider
+  const tok = await host.issueArtifactPrepToken("artifact-demo", {
+    jobId: "job-99",
+    machineId: "m-1",
+    mounts: [{ artifact: "demo/a", target: "/artifacts/a", provider: "artifact-demo" }],
+    ttlMs: 900_000,
+  });
+  assert.equal(tok, "tok_job-99");
+  assert.deepEqual(issued, ["job-99:m-1:1"]);
+  assert.equal(
+    await host.issueArtifactPrepToken("missing-provider", {
+      jobId: "job-99",
+      machineId: "m-1",
+      mounts: [],
+    }),
+    null,
+  );
+
+  // Revoke by job
+  await host.revokeArtifactPrepTokensForJob("job-99");
+  assert.deepEqual(revokedJobs, ["job-99"]);
+
+  // Verify v2 pruneCache(removeVolume) and setStorageTarget hooks
+  const provider = host.runtimeArtifactProviders.get("artifact-demo");
+  await provider?.pruneCache?.({
+    removeVolume: async (name) => {
+      removedVolumes.push(name);
+    },
+  });
+  await provider?.setStorageTarget?.("runner_host");
+  assert.deepEqual(removedVolumes, ["thermite-art-demo-1234"]);
+  assert.deepEqual(storageUpdates, ["runner_host"]);
+
+  // Verify optional jobId passthrough on dispatchMachineArtifactOp
+  if (!capturedApi) throw new Error("Expected capturedApi");
+  const opApi: Parameters<Parameters<typeof host.load>[0]["setup"]>[0] = capturedApi;
+  const opRes = await opApi.dispatchMachineArtifactOp({
+    jobId: "art_explicit_1",
+    machineId: "m-1",
+    op: "prewarm",
+    prepToken: tok ?? undefined,
+  });
+  assert.equal(opRes.jobId, "art_explicit_1");
+  assert.deepEqual(dispatchedJobIds, ["art_explicit_1"]);
+
+  // Reject duplicate or empty provider id
+  await assert.rejects(
+    () =>
+      host.load({
+        manifest: makeManifest({ name: "artifact-dup" }),
+        setup(t) {
+          t.registerArtifactPrepTokenProvider("artifact-demo", { issue: async () => null });
+        },
+      }),
+    (err) => isThermiteError(err) && err.code === "CONFLICT",
+  );
+  await assert.rejects(
+    () =>
+      host.load({
+        manifest: makeManifest({ name: "artifact-empty" }),
+        setup(t) {
+          t.registerArtifactPrepTokenProvider("   ", { issue: async () => null });
+        },
+      }),
+    (err) => isThermiteError(err) && err.code === "VALIDATION_ERROR",
+  );
+
+  // Unload cleans up artifactPrepTokenProviders
+  await host.unload("artifact-demo");
+  assert.equal(host.artifactPrepTokenProviders.size, 0);
+  assert.equal(
+    await host.issueArtifactPrepToken("artifact-demo", {
+      jobId: "job-100",
+      machineId: "m-1",
+      mounts: [],
+    }),
+    null,
   );
 });
 

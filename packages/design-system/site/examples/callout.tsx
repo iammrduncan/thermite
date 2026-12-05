@@ -1,6 +1,14 @@
-import { Act, Callout } from "@iammrduncan/magnesium/parts";
+import { Act, Callout, useDismissedCallouts } from "@iammrduncan/magnesium/parts";
+import { Button } from "@iammrduncan/magnesium/primitives";
+
+const GALLERY_SHARED_NOTE_KEYS = [
+  "gallery-callout-public-note",
+  "gallery-callout-scan-note",
+] as const;
 
 export default function Callouts() {
+  const { dismissedCount, reset } = useDismissedCallouts(GALLERY_SHARED_NOTE_KEYS);
+
   return (
     <div className="flex flex-col gap-3">
       <Callout
@@ -49,6 +57,53 @@ export default function Callouts() {
         Reserve red wrong (<code>border-wrong-edge bg-wrong-tint</code>, <code>role="alert"</code>)
         strictly for hard errors and blocking failures.
       </Callout>
+
+      <Callout
+        tone="info"
+        eyebrow="dismissible · inline restore"
+        title="Read-once explanatory note with inline restore trigger"
+        dismissible
+        dismissKey="gallery-callout-inline-restore"
+        restoreLabel="Show storage note"
+      >
+        Pass <code>dismissible</code> + <code>dismissKey</code> on read-once explanations so
+        operators can hide them persistently in <code>localStorage</code>. Provide{" "}
+        <code>restoreLabel</code> for a quiet inline ghost button, or omit it to return{" "}
+        <code>null</code> and restore from a shared toolbar button.
+      </Callout>
+
+      <div className="flex flex-col gap-2">
+        {dismissedCount > 0 && (
+          <div className="flex items-center justify-end">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={reset}
+              className="rounded-sm px-1.5 text-xs font-normal text-quiet hover:bg-accent hover:text-foreground"
+            >
+              Show hidden notes ({dismissedCount})
+            </Button>
+          </div>
+        )}
+        <Callout
+          tone="neutral"
+          eyebrow="dismissible · shared restore"
+          dismissible
+          dismissKey={GALLERY_SHARED_NOTE_KEYS[0]}
+        >
+          Public repositories download with zero credentials. Hide either note to preview a shared{" "}
+          <code>useDismissedCallouts</code> restore trigger.
+        </Callout>
+        <Callout
+          tone="neutral"
+          eyebrow="dismissible · shared restore"
+          dismissible
+          dismissKey={GALLERY_SHARED_NOTE_KEYS[1]}
+        >
+          Local host discovery applies only to runners opted into runner-host cache mode.
+        </Callout>
+      </div>
     </div>
   );
 }

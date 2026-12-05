@@ -16,8 +16,10 @@ import {
   createRuntimeDraft,
   INITIAL_DRAFT,
   INITIAL_RUNTIME_DRAFT,
+  mergeRuntimeSlotIntoDraft,
   parseYamlToStructured,
   runtimeDraftToInput,
+  runtimeDraftToSlotSpec,
   summarizeRuntimeDraft,
   willDraftBootstrap,
 } from "../src/app/campaign-draft.ts";
@@ -151,6 +153,69 @@ describe("Campaign runtime draft & YAML round-trip", () => {
     const parsedCore = parseCampaignYaml(yaml);
     assert.equal(parsedCore.valid, true, parsedCore.errors.join("; "));
     assert.equal(parsedCore.manifest?.runtime, undefined);
+  });
+
+  it("round-trips v2 generic artifact mounts through YAML, bootstrap mode, and runtime.artifacts slot helpers", () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const baseDraft = createRuntimeDraft({
+      bootstrap: true,
+      guidance: "CUDA 12.9",
+    });
+
+    const merged = mergeRuntimeSlotIntoDraft(baseDraft, {
+      ...runtimeDraftToSlotSpec(baseDraft),
+      mounts: [
+        {
+          artifact: "s3/bench-corpus",
+          target: "/data/bench-corpus",
+          env: "DATASET_DIR",
+          provider: "artifact-s3",
+          source: "s3://example-bucket/bench/v2",
+          revision: "v2026-12-05",
+          files: ["*.parquet", "manifest.json"],
+          digest,
+        },
+      ],
+    });
+    assert.equal(merged.mounts.length, 1);
+    assert.equal(merged.mounts[0]?.provider, "artifact-s3");
+    assert.deepEqual(merged.mounts[0]?.files, ["*.parquet", "manifest.json"]);
+
+    const yaml = buildStructuredYaml({
+      ...INITIAL_DRAFT,
+      mode: "goal",
+      name: "s3-corpus-bench",
+      device: "cuda",
+      objective: "Optimize parser throughput",
+      runtime: merged,
+    });
+    const parsedCore = parseCampaignYaml(yaml);
+    assert.equal(parsedCore.valid, true, parsedCore.errors.join("; "));
+    assert.equal(parsedCore.manifest?.runtime?.bootstrap, true);
+    assert.equal(parsedCore.manifest?.runtime?.mounts?.length, 1);
+    assert.deepEqual(parsedCore.manifest?.runtime?.mounts?.[0], {
+      artifact: "s3/bench-corpus",
+      target: "/data/bench-corpus",
+      env: "DATASET_DIR",
+      provider: "artifact-s3",
+      source: "s3://example-bucket/bench/v2",
+      revision: "v2026-12-05",
+      files: ["*.parquet", "manifest.json"],
+      digest,
+    });
+
+    const reparsed = parseYamlToStructured(yaml, INITIAL_DRAFT);
+    assert.equal(reparsed.runtime.mounts.length, 1);
+    assert.equal(reparsed.runtime.mounts[0]?.provider, "artifact-s3");
+    assert.equal(reparsed.runtime.mounts[0]?.source, "s3://example-bucket/bench/v2");
+    assert.equal(reparsed.runtime.mounts[0]?.revision, "v2026-12-05");
+    assert.equal(reparsed.runtime.mounts[0]?.digest, digest);
+    assert.deepEqual(reparsed.runtime.mounts[0]?.files, ["*.parquet", "manifest.json"]);
+
+    const rtInput = runtimeDraftToInput(reparsed.runtime, { allowBootstrap: true });
+    assert.equal(rtInput?.bootstrap, true);
+    assert.equal(rtInput?.mounts?.length, 1);
+    assert.equal(rtInput?.mounts?.[0]?.provider, "artifact-s3");
   });
 });
 

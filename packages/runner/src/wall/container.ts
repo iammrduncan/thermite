@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isValidSafeVolumeName } from "@thermite/core/api";
 import type * as P from "@thermite/core/plugin";
 import type { ExecChunk, PgidExecOptions as Opt, PgidExecResult } from "../pgid.ts";
 import { spawnInProcessGroup } from "../pgid.ts";
@@ -160,6 +161,12 @@ export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<
     if (typeof ro === "string") {
       const m = validateMountToken(ro, "read-only");
       a.push("-v", `${m}:${m}:ro`);
+    } else if (ro.kind === "volume") {
+      if (!isValidSafeVolumeName(ro.source) || ro.source.includes("..")) {
+        throw new Error(`Invalid container read-only volume name: ${ro.source}`);
+      }
+      const tgt = validateMountToken(ro.target, "read-only target");
+      a.push("-v", `${ro.source}:${tgt}:ro`);
     } else {
       const src = validateMountToken(ro.source, "read-only source");
       const tgt = validateMountToken(ro.target, "read-only target");

@@ -2,6 +2,7 @@ import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
+  ArrowRightIcon,
   CheckIcon,
   CopyIcon,
   HelpCircleIcon,
@@ -13,7 +14,7 @@ import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "rea
 import { Thermy } from "../brand/index.ts";
 import * as Api from "./api.ts";
 import { LocalRunnerCard } from "./LocalRunnerCard.tsx";
-import { goPluginHash, usePluginSlots } from "./plugin-bridge.ts";
+import { goPluginHash, PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import { FieldInput, useAsync, useForm } from "./ui.tsx";
 
 const REVERIFY_POLL_MS = 1500;
@@ -202,24 +203,24 @@ function summarizePoolAllocation(
   return { reserved, available: availParts.join(" · "), runCount };
 }
 
-function proofDigestPrefix(digest: string): string {
+export function proofDigestPrefix(digest: string): string {
   const limit = digest.startsWith("sha256:") ? 19 : 12;
   return digest.length > limit ? `${digest.slice(0, limit)}…` : digest;
 }
 
 const TRAILING_CORES_RE = /\s*\(\d+\s+cores?\)\s*$/i;
 
-function formatMachineStatusLabel(status: string): string {
+export function formatMachineStatusLabel(status: string): string {
   if (!status) return "Unknown";
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
-function formatBytesOrZero(bytes: number): string {
+export function formatBytesOrZero(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MiB";
   return Api.formatBytes(bytes) || "0 MiB";
 }
 
-function formatCardCapacityParts(
+export function formatCardCapacityParts(
   summary: Api.MachineResourceSummary,
   heartbeatAge: string,
 ): string[] {
@@ -244,14 +245,14 @@ function formatCardCapacityParts(
   return parts;
 }
 
-function formatDeviceModelName(device: Api.DeviceInfo, stripTrailingCores: boolean): string {
+export function formatDeviceModelName(device: Api.DeviceInfo, stripTrailingCores: boolean): string {
   const raw = device.name.trim();
   if (!stripTrailingCores) return raw;
   const cleaned = raw.replace(TRAILING_CORES_RE, "").trim();
   return cleaned || raw;
 }
 
-function formatDeviceMemorySpec(
+export function formatDeviceMemorySpec(
   usedBytes: number | undefined,
   totalBytes: number | undefined,
   isGpu: boolean,
@@ -274,7 +275,7 @@ function formatDeviceMemorySpec(
   return "";
 }
 
-function formatDeviceCapabilities(device: Api.DeviceInfo): string {
+export function formatDeviceCapabilities(device: Api.DeviceInfo): string {
   if (!device.capabilities?.length) return "";
   const kindLower = device.kind.toLowerCase();
   const filtered = device.capabilities.filter((cap) => {
@@ -284,7 +285,7 @@ function formatDeviceCapabilities(device: Api.DeviceInfo): string {
   return filtered.join(" · ");
 }
 
-function matchDeviceProbe(
+export function matchDeviceProbe(
   device: Api.DeviceInfo,
   probes?: readonly Api.MachineDeviceProbe[],
 ): Api.MachineDeviceProbe | undefined {
@@ -297,7 +298,7 @@ function matchDeviceProbe(
   });
 }
 
-function formatDeviceProbeSummary(probe: Api.MachineDeviceProbe): string {
+export function formatDeviceProbeSummary(probe: Api.MachineDeviceProbe): string {
   const entries = Object.entries(probe.probes ?? {});
   if (probe.ok) {
     if (entries.length > 0) {
@@ -321,7 +322,7 @@ function formatDeviceProbeSummary(probe: Api.MachineDeviceProbe): string {
 const FIX_CMD_RE =
   /['`]((?:sudo\s+)?(?:nvidia-ctk|apt-get|dnf|pacman|usermod|systemctl|podman|thermite)\s+[^'`\n]+)['`]/;
 
-function extractRemediationCommand(
+export function extractRemediationCommand(
   machine: Api.MachineSummary,
   failingProbes: readonly Api.MachineDeviceProbe[],
 ): string | null {
@@ -338,7 +339,7 @@ function extractRemediationCommand(
   return null;
 }
 
-function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): string {
+export function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): string {
   if (!caps) return "";
   const used =
     typeof caps.cacheUsedBytes === "number" && Number.isFinite(caps.cacheUsedBytes)
@@ -356,7 +357,7 @@ function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): string {
   return "";
 }
 
-function MachineIdCopy({ id }: { id: string }) {
+export function MachineIdCopy({ id }: { id: string }) {
   const [copied, setCopied] = useState(false);
   const textRef = useRef<HTMLSpanElement>(null);
   const timerRef = useRef<number | null>(null);
@@ -399,7 +400,7 @@ function MachineIdCopy({ id }: { id: string }) {
   );
 }
 
-function WallStatusPopover({
+export function WallStatusPopover({
   machine,
   onRefresh,
 }: {
@@ -601,7 +602,13 @@ function WallStatusPopover({
   );
 }
 
-export function ComputeView({ client }: { client: ThermiteClient }) {
+export function ComputeView({
+  client,
+  onNavigate,
+}: {
+  client: ThermiteClient;
+  onNavigate?: (hash: string) => void;
+}) {
   const id = useId();
   const [actErr, setActErr] = useState("");
   const [busyId, setBusyId] = useState("");
@@ -632,6 +639,7 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
   const [localSlotLock, setLocalSlotLock] = useState<"top" | "fold" | null>(null);
   const form = useForm({ label: "", ttl: "900" });
   const addSlots = usePluginSlots("compute.add_machine");
+  const summarySlots = usePluginSlots("compute.machine.summary");
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(
@@ -799,7 +807,8 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
   const [onClose, onRefresh] = [() => setOpen(false), () => void view.reload()];
   const navigate = (h: string) => {
     setOpen(false);
-    goPluginHash(h);
+    if (onNavigate) onNavigate(h);
+    else goPluginHash(h);
   };
   const slotCtx = (pluginId: string) => ({ client, pluginId, navigate, onClose, onRefresh });
   const onlineMachines = machines.filter((m) => m.status === "online");
@@ -1021,6 +1030,8 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                       m.runtimeCapabilities || artifacts.length > 0 || machineNotice[m.machineId],
                     );
 
+                    const detailHash = `#/compute/${encodeURIComponent(m.machineId)}`;
+
                     return (
                       <section
                         key={m.machineId}
@@ -1034,8 +1045,14 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                           {/* Tier 1: Primary header row */}
                           <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 sm:items-center">
                             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
-                              <h2 className="truncate text-[15px] font-semibold tracking-tight text-foreground">
-                                {m.name}
+                              <h2 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-foreground">
+                                <a
+                                  href={detailHash}
+                                  data-testid={`machine-link-${m.machineId}`}
+                                  className="rounded-xs outline-none hover:text-brand-accent hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                                >
+                                  {m.name}
+                                </a>
                               </h2>
                               <span
                                 className={`inline-flex h-6 flex-none items-center gap-1.5 rounded-sm border px-2 text-xs font-semibold whitespace-nowrap ${M.toneChip[machineTone]}`}
@@ -1061,6 +1078,17 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                             </div>
 
                             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              <P.Button
+                                asChild
+                                size="xs"
+                                variant="outline"
+                                data-testid={`machine-details-btn-${m.machineId}`}
+                              >
+                                <a href={detailHash} className="gap-1">
+                                  <span>Details</span>
+                                  <ArrowRightIcon className="size-3" aria-hidden="true" />
+                                </a>
+                              </P.Button>
                               <P.Button
                                 type="button"
                                 size="xs"
@@ -1403,6 +1431,27 @@ export function ComputeView({ client }: { client: ThermiteClient }) {
                                   {pruneBusyId === m.machineId ? "Pruning…" : "Prune cache"}
                                 </P.Button>
                               )}
+                          </div>
+                        )}
+                        {/* Compact 1-line plugin summary slot (0 DOM nodes when no plugins registered) */}
+                        {summarySlots.length > 0 && (
+                          <div
+                            data-testid={`machine-plugin-summary-${m.machineId}`}
+                            className="flex flex-col divide-y border-t bg-sidebar/30 px-4 text-xs"
+                          >
+                            {summarySlots.map((slot) => (
+                              <div key={slot.id} className="py-1.5">
+                                <PluginErrorBoundary pluginName={slot.pluginName}>
+                                  {slot.render({
+                                    client,
+                                    pluginId: slot.id,
+                                    machine: m,
+                                    navigate,
+                                    onRefresh,
+                                  })}
+                                </PluginErrorBoundary>
+                              </div>
+                            ))}
                           </div>
                         )}
                       </section>

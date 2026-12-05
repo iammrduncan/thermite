@@ -1,0 +1,62 @@
+{
+  "name": "machinelearning-models",
+  "version": "1.0.0",
+  "description": "Pinned Hugging Face & URL ML model provisioning, local on-disk model discovery, and content-addressed read-only weight caching for offline containers.",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.usethermite": {
+      "minThermite": "1.0.0",
+      "defaultEnabled": false,
+      "control": "./src/index.ts",
+      "runner": "./src/runner-adapter.ts",
+      "page": "./ui/client.mjs",
+      "ui": "./ui/index.ts",
+      "uiEntry": "/v1/plugins/machinelearning-models/ui.js",
+      "migrations": "./migrations",
+      "uiSlots": [
+        "nav.item",
+        "runtime.artifacts",
+        "compute.machine.summary",
+        "compute.machine.detail",
+        "setup.section"
+      ],
+      "settings": [
+        {
+          "name": "showNavItem",
+          "description": "Show 'Models' in the left navigation sidebar (plugin stays active and reachable via Setup > ML Models even when hidden)",
+          "default": "true"
+        },
+        {
+          "name": "defaultStorageTarget",
+          "description": "Default artifact storage target for runners ('container_volume' for --wall container, 'runner_host' for --wall host or local scanRoots)",
+          "default": "container_volume"
+        },
+        {
+          "name": "maxArtifactCacheGb",
+          "description": "Per-runner ML model cache budget in GiB (separate from 40 GiB OCI image cache)",
+          "default": "200"
+        },
+        {
+          "name": "minFreeDiskGb",
+          "description": "Minimum free disk space in GiB required on a runner before starting a model download",
+          "default": "10"
+        },
+        {
+          "name": "requireSha256",
+          "description": "Require verified SHA-256 checksum on every staged weight file before container mount",
+          "default": "true"
+        },
+        {
+          "name": "autoDiscoverHeartbeat",
+          "description": "Sync local and cached runner model inventory from heartbeats",
+          "default": "true"
+        },
+        {
+          "name": "scanRoots",
+          "description": "JSON array of runner-local scan root hints (active in runner_host mode only)",
+          "default": "[]"
+        }
+      ]
+    }
+  }
+}

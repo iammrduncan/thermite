@@ -1,18 +1,23 @@
 import type { CoreActionName, InputOf, OutputOf, PluginActionBinding } from "../api/index.ts";
 import {
+  type ArtifactStorageTarget,
   type AttemptState,
+  type CampaignRuntimeMount,
   type DeviceInfo,
   type DomainEvent,
+  type JobOutcome,
   type JobState,
+  type MachineArtifactSource,
   type ModeRuntimePolicy,
   type ModeRuntimeRequirements,
   type RunMode,
   type RunState,
+  type RuntimePrepareArtifactStage,
   resolveModeRuntimeRequirements,
   type Verdict,
 } from "../machine/index.ts";
 import type { Capability, PolicyGrant } from "../policy/index.ts";
-import type { HarnessPlugin } from "./harness.ts";
+import type { HarnessPlugin, HarnessTool } from "./harness.ts";
 import type { KbPluginHooks } from "./kb.ts";
 import type { ReadOnlyMount, WallBoundary, WallPlugin } from "./wall.ts";
 
@@ -64,15 +69,155 @@ export type DeviceSelfTestReport = R<{
 }>;
 export type RuntimeArtifactInfo = R<{
   name: string;
-  kind: "file" | "dir";
+  kind: "file" | "dir" | "volume";
   sizeBytes?: number;
   available: boolean;
+  provider?: string;
+  source?: MachineArtifactSource;
+  revision?: string;
+  digest?: string;
+  format?: string;
+  storageTarget?: ArtifactStorageTarget;
+  storage?: ArtifactStorageTarget;
+  managed?: boolean;
+  hasPickleWeights?: boolean;
+  activeRuns?: number;
+  verifiedAt?: string;
+  tags?: Strs;
+  lastUsedAt?: number;
+}>;
+export type RuntimeArtifactVolumeStageSpec = R<{
+  volumeName: string;
+  labels: StrMap;
+  helperImage: string;
+  argv: Strs;
+  env?: StrMap;
+  stdinJson?: string;
+}>;
+export type RuntimeArtifactPrepareRequest = R<{
+  mount: CampaignRuntimeMount;
+  jobId: string;
+  storageTarget: ArtifactStorageTarget;
+  containerEngine?: "podman" | "docker";
+  controlUrl?: string;
+  prepToken?: string;
+}>;
+export type RuntimeArtifactPrepareProgress = R<{
+  artifact: string;
+  stage: RuntimePrepareArtifactStage;
+  bytesDone: number;
+  bytesTotal: number;
+  rateBps?: number;
+  digest?: string;
+  detail?: string;
+}>;
+export type RuntimeArtifactPrepareContext = R<{
+  signal: AbortSignal;
+  onLine?: (line: string) => void;
+  onProgress?: (p: RuntimeArtifactPrepareProgress) => void;
+  stageIntoVolume?: (opts: RuntimeArtifactVolumeStageSpec) => P<void>;
+  removeVolume?: (volumeName: string) => P<void>;
+}>;
+export type PreparedRuntimeArtifact = R<{
+  kind: "file" | "dir" | "volume";
+  hostPath?: string;
+  volumeName?: string;
+  digest?: string;
+  revision?: string;
+  cacheHit?: boolean;
+  env?: StrMap;
+  release(): P<void>;
+}>;
+export type RuntimeArtifactPruneOptions = R<{
+  maxCacheGb?: number;
+  all?: boolean;
+  slug?: string;
+  removeVolume?: (volumeName: string) => P<void>;
+}>;
+export type RuntimeArtifactPruneResult = R<{
+  reclaimedBytes: number;
+  cacheUsedBytes: number;
+  prunedRefs: Strs;
+  skippedActiveRefs?: Strs;
+}>;
+export type RuntimeArtifactCacheStats = R<{
+  usedBytes: number;
+  limitBytes: number;
 }>;
 export type RuntimeArtifactProvider = IdVer &
   R<{
+    schemes?: Strs;
+    mountPrefixes?: Strs;
+    storageTargets?: readonly ArtifactStorageTarget[];
     listArtifacts(): P<readonly RuntimeArtifactInfo[]>;
     resolveArtifact(name: string): P<R<{ hostPath: string; kind: "file" | "dir" }> | null>;
+    prepareArtifact?(
+      req: RuntimeArtifactPrepareRequest,
+      ctx: RuntimeArtifactPrepareContext,
+    ): P<PreparedRuntimeArtifact | null>;
+    pruneCache?(opts?: RuntimeArtifactPruneOptions): P<RuntimeArtifactPruneResult>;
+    getCacheStats?(): P<RuntimeArtifactCacheStats>;
+    scan?(): P<readonly RuntimeArtifactInfo[]>;
+    stageIntoVolume?(opts: RuntimeArtifactVolumeStageSpec): P<void>;
+    removeVolume?(volumeName: string): P<void>;
+    setStorageTarget?(target: ArtifactStorageTarget): P<void>;
   }>;
+export type ArtifactPrepTokenRequest = R<{
+  jobId: string;
+  machineId: string;
+  mounts: readonly CampaignRuntimeMount[];
+  ttlMs?: number;
+}>;
+export type ArtifactPrepTokenProvider = R<{
+  issue(req: ArtifactPrepTokenRequest): P<string | null>;
+  revokeByJob?(jobId: string): P<void>;
+}>;
+export type BootstrapExtensionContext = R<{
+  runId: string;
+  campaignId?: string;
+  mode: RunMode;
+  device?: string;
+  repoUrl?: string;
+  objective?: string;
+  machines?: readonly Row[];
+}>;
+export type BootstrapExtensionTool = HarnessTool & R<{ readonly writes: false }>;
+export type BootstrapExtension = R<{
+  id: string;
+  getPromptSection?(ctx: BootstrapExtensionContext): P<string | null> | string | null;
+  getTools?(
+    ctx: BootstrapExtensionContext,
+  ): P<readonly BootstrapExtensionTool[]> | readonly BootstrapExtensionTool[];
+  normalizeProposedMount?(
+    mount: CampaignRuntimeMount,
+    ctx?: BootstrapExtensionContext,
+  ): P<CampaignRuntimeMount> | CampaignRuntimeMount;
+}>;
+export type MachineArtifactOpKind = "prewarm" | "verify" | "prune" | "scan" | "set_storage_target";
+export type MachineArtifactOpSpec = R<{
+  providerId: string;
+  op: MachineArtifactOpKind;
+  params: R<Row>;
+  prepToken?: string;
+}>;
+export type MachineArtifactOpRequest = R<{
+  jobId?: string;
+  machineId: string;
+  providerId?: string;
+  op: MachineArtifactOpKind;
+  params?: R<Row>;
+  prepToken?: string;
+  timeoutMs?: number;
+  idempotencyKey?: string;
+}>;
+export type MachineArtifactOpResult = R<{
+  jobId: string;
+  machineId: string;
+  queued: boolean;
+  outcome?: JobOutcome;
+  detail?: string;
+  data?: R<Row>;
+}>;
 type Drain = { drained: boolean; detail?: string };
 type Target = { id: string; label: string; kind: string; available: boolean };
 type Prov = { targetId: string; label?: string; image?: string };
@@ -153,6 +298,9 @@ type A10 = {
   registerWall(w: WallPlugin): void;
   registerCampaign(c: CampaignPlugin): void;
   registerRuntimeArtifactProvider(p: RuntimeArtifactProvider): void;
+  registerArtifactPrepTokenProvider(providerId: string, provider: ArtifactPrepTokenProvider): void;
+  registerBootstrapExtension(ext: BootstrapExtension): void;
+  dispatchMachineArtifactOp(req: MachineArtifactOpRequest): P<MachineArtifactOpResult>;
 };
 type ApiCore = A1 & A2 & A3 & A4 & A5;
 export type PluginApi = ApiCore & A6 & A7 & A8 & A9 & A10;

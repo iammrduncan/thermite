@@ -4,7 +4,10 @@ type Cap1 = { boundary: WallBoundary; localShell: boolean };
 export type WallCapabilities = Cap1 & { externalCli: boolean; networkProxy: boolean };
 type Lim1 = { memoryMb: number; diskMb: number; cpuCores?: number };
 export type ZoneLimits = Lim1 & { maxProcs?: number; timeoutMs?: number };
-export type ReadOnlyMount = string | Readonly<{ source: string; target: string }>;
+export type ReadOnlyMountKind = "bind" | "volume";
+export type ReadOnlyMount =
+  | string
+  | Readonly<{ kind?: ReadOnlyMountKind; source: string; target: string }>;
 type Zs1 = { runId: string; laneId: string; workspaceDir: string; scratchDir: string };
 type Zs2 = {
   image?: string;

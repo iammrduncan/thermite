@@ -5,8 +5,11 @@ import type { DoorExecutor } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
 import { isThermiteError } from "@thermite/core/errors";
 import {
+  type ArtifactStorageTarget,
   type Effect,
   type ModelApplyMode,
+  type RuntimePrepareArtifactProgress,
+  type RuntimePrepareArtifactStage,
   type RuntimePrepareStage,
   type RuntimePrepareStatus,
   sanitizeJobError,
@@ -28,6 +31,7 @@ import {
   type OnPruneMachineCache,
   type OnReverifyMachine,
   type OnRunCampaignUpdated,
+  type OnSetMachineArtifactStorage,
   type OnTerminalInput,
   type ResolveProviderHost,
   type TestProviderInput,
@@ -71,6 +75,7 @@ type O5 = {
   onPluginSetEnabled?: OnPluginSetEnabled;
   onReverifyMachine?: OnReverifyMachine;
   onPruneMachineCache?: OnPruneMachineCache;
+  onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   liveBuffer?: RunLiveBuffer;
@@ -93,6 +98,16 @@ type S3 = {
 export type ControlServer = Readonly<S1 & S2 & S3 & { close(): Promise<void> }>;
 
 const PREPARE_RUNTIME_RE = /^\[prepare_runtime\]\s+stage=([a-z_]+)(?:\s+(.*))?$/i;
+export const PREPARE_EVENT_THROTTLE_MS = 2_000;
+
+const VALID_ARTIFACT_STAGES = new Set<RuntimePrepareArtifactStage>([
+  "pending",
+  "downloading",
+  "verifying",
+  "cached",
+  "failed",
+]);
+const VALID_STORAGE_TARGETS = new Set<ArtifactStorageTarget>(["container_volume", "runner_host"]);
 
 export type ParsedPrepareRuntimeUpdate = Readonly<{
   status: RuntimePrepareStatus;
@@ -101,7 +116,19 @@ export type ParsedPrepareRuntimeUpdate = Readonly<{
   imageDigest?: string;
   cacheHit?: boolean;
   detail?: string;
+  artifact?: RuntimePrepareArtifactProgress;
+  storageTarget?: ArtifactStorageTarget;
 }>;
+
+function parseNonNegInt(raw: string): number | undefined {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+}
+
+function parseNonNegNum(raw: string): number | undefined {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
 
 export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUpdate | null {
   const m = PREPARE_RUNTIME_RE.exec(rawLine.trim());
@@ -110,7 +137,10 @@ export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUp
   let status: RuntimePrepareStatus;
   let stage: RuntimePrepareStage;
   let cacheHit: boolean | undefined;
-  if (rawStage === "preparing" || rawStage === "building" || rawStage === "pulling") {
+  if (rawStage === "prepare_artifacts") {
+    status = "preparing";
+    stage = "prepare_artifacts";
+  } else if (rawStage === "preparing" || rawStage === "building" || rawStage === "pulling") {
     status = "preparing";
     stage = "prepare_image";
   } else if (rawStage === "allocate_device") {
@@ -135,6 +165,14 @@ export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUp
   const rest = (m[2] ?? "").trim();
   let image: string | undefined;
   let imageDigest: string | undefined;
+  let artifactSlug: string | undefined;
+  let artifactProvider: string | undefined;
+  let artifactStage: RuntimePrepareArtifactStage | undefined;
+  let artifactDigest: string | undefined;
+  let bytesDone: number | undefined;
+  let bytesTotal: number | undefined;
+  let rateBps: number | undefined;
+  let storageTarget: ArtifactStorageTarget | undefined;
   const detailParts: string[] = [];
   if (rest) {
     const tokens = rest.split(/\s+/);
@@ -143,9 +181,37 @@ export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUp
       if (tok.startsWith("image=")) {
         const v = tok.slice(6).trim();
         if (v) image = v;
-      } else if (tok.startsWith("digest=") || tok.startsWith("imageDigest=")) {
-        const v = tok.slice(tok.indexOf("=") + 1).trim();
+      } else if (tok.startsWith("imageDigest=")) {
+        const v = tok.slice(12).trim();
         if (v) imageDigest = v;
+      } else if (tok.startsWith("digest=")) {
+        const v = tok.slice(7).trim();
+        if (v) {
+          if (rawStage === "prepare_artifacts" || artifactSlug) artifactDigest = v;
+          else imageDigest = v;
+        }
+      } else if (tok.startsWith("artifact=")) {
+        const v = tok.slice(9).trim();
+        if (v) artifactSlug = v;
+      } else if (tok.startsWith("provider=")) {
+        const v = tok.slice(9).trim();
+        if (v) artifactProvider = v;
+      } else if (tok.startsWith("artifactStage=")) {
+        const v = tok.slice(14).trim().toLowerCase() as RuntimePrepareArtifactStage;
+        if (VALID_ARTIFACT_STAGES.has(v)) artifactStage = v;
+      } else if (tok.startsWith("storageTarget=")) {
+        const v = tok.slice(14).trim().toLowerCase() as ArtifactStorageTarget;
+        if (VALID_STORAGE_TARGETS.has(v)) storageTarget = v;
+      } else if (tok.startsWith("bytesDone=")) {
+        bytesDone = parseNonNegInt(tok.slice(10).trim());
+      } else if (tok.startsWith("bytesTotal=")) {
+        bytesTotal = parseNonNegInt(tok.slice(11).trim());
+      } else if (tok.startsWith("rateBps=")) {
+        rateBps = parseNonNegNum(tok.slice(8).trim());
+      } else if (tok.startsWith("fromStage=")) {
+        if (rawStage === "failed" && tok.slice(10).trim().toLowerCase() === "prepare_artifacts") {
+          stage = "prepare_artifacts";
+        }
       } else if (tok.startsWith("cached=") || tok.startsWith("cacheHit=")) {
         const v = tok
           .slice(tok.indexOf("=") + 1)
@@ -162,7 +228,32 @@ export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUp
       }
     }
   }
+  if (rawStage === "failed" && artifactSlug) {
+    stage = "prepare_artifacts";
+  }
   const detail = sanitizeJobError(detailParts.join(" "), 240);
+  let artifact: RuntimePrepareArtifactProgress | undefined;
+  if (artifactSlug) {
+    const resolvedArtStage: RuntimePrepareArtifactStage =
+      rawStage === "failed"
+        ? "failed"
+        : (artifactStage ??
+          (cacheHit === true
+            ? "cached"
+            : bytesDone !== undefined || bytesTotal !== undefined || rateBps !== undefined
+              ? "downloading"
+              : "pending"));
+    artifact = {
+      artifact: artifactSlug,
+      ...(artifactProvider ? { provider: artifactProvider } : {}),
+      stage: resolvedArtStage,
+      ...(bytesDone !== undefined ? { bytesDone } : {}),
+      ...(bytesTotal !== undefined ? { bytesTotal } : {}),
+      ...(rateBps !== undefined ? { rateBps } : {}),
+      ...(artifactDigest ? { digest: artifactDigest } : {}),
+      ...(detail ? { detail } : {}),
+    };
+  }
   return {
     status,
     stage,
@@ -170,6 +261,8 @@ export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUp
     ...(imageDigest ? { imageDigest } : {}),
     ...(cacheHit !== undefined ? { cacheHit } : {}),
     ...(detail ? { detail } : {}),
+    ...(artifact ? { artifact } : {}),
+    ...(storageTarget ? { storageTarget } : {}),
   };
 }
 
@@ -324,6 +417,14 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         }
       : bus;
   const subs: B.SubscriptionHandle[] = [];
+  type PrepareThrottleEntry = {
+    lastEmitAt?: number;
+    lastStage?: RuntimePrepareStage;
+    lastStatus?: RuntimePrepareStatus;
+    storageTarget?: ArtifactStorageTarget;
+    artifacts: Map<S, RuntimePrepareArtifactProgress>;
+  };
+  const prepareThrottle = new Map<S, PrepareThrottleEntry>();
   if (bus) {
     const onJob = async ({
       exitCode: _e,
@@ -331,21 +432,35 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       deviceProbes: _dp,
       runtimeCapabilities: _rc,
       artifacts: _art,
+      artifactOpData: _aod,
+      errorCode: _ec,
       error: rawError,
       ...m
     }: B.JobResultMessage) => {
       const error = sanitizeJobError(rawError);
-      await record.dispatch({
-        type: "job.finished",
+      const ev = {
+        type: "job.finished" as const,
         ...m,
         ...(error !== undefined ? { error } : {}),
-      });
+      };
+      await record.dispatch(ev);
+      if (pluginHost) {
+        await Promise.resolve()
+          .then(() => pluginHost.emitEvent(ev))
+          .catch(() => {});
+      }
     };
     const onHb = async ({ at: _a, transport, ...m }: B.MachineHeartbeatMessage) => {
       const t = typeof transport === "string" ? transport.trim() : "";
       if (t && t.length <= 64) mt.set(m.machineId, t);
       else mt.delete(m.machineId);
-      await record.dispatch({ type: "machine.heartbeat", ...m });
+      const ev = { type: "machine.heartbeat" as const, ...m };
+      await record.dispatch(ev);
+      if (pluginHost) {
+        await Promise.resolve()
+          .then(() => pluginHost.emitEvent(ev))
+          .catch(() => {});
+      }
     };
     const onJobLive = async (liveMsg: B.LiveMessage) => {
       const d = liveMsg.data;
@@ -355,13 +470,22 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       const text = typeof recObj.data === "string" ? recObj.data : "";
       if (!jobId || !text) return;
       const job = record.getState().jobs[jobId];
-      if (!job?.runId) return;
+      const runId =
+        job?.runId ??
+        (() => {
+          const m = /^job:([^:]+):/.exec(jobId);
+          const candidate = m?.[1];
+          return candidate && record.getState().runs[candidate] ? candidate : undefined;
+        })();
+      if (!runId) return;
       const machineId =
-        typeof recObj.machineId === "string" && recObj.machineId ? recObj.machineId : job.machineId;
+        typeof recObj.machineId === "string" && recObj.machineId
+          ? recObj.machineId
+          : job?.machineId;
       void doorBus
-        ?.publishLive(runLiveSubject(job.runId, "job"), {
+        ?.publishLive(runLiveSubject(runId, "job"), {
           jobId,
-          machineId,
+          ...(machineId ? { machineId } : {}),
           ...(typeof recObj.stream === "string" ? { stream: recObj.stream } : {}),
           data: text,
           at: liveMsg.at,
@@ -370,14 +494,50 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       for (const line of text.split(/\r?\n/)) {
         const parsed = parsePrepareRuntimeLine(line);
         if (!parsed) continue;
+        let entry = prepareThrottle.get(runId);
+        if (!entry) {
+          entry = { artifacts: new Map() };
+          prepareThrottle.set(runId, entry);
+        }
+        if (parsed.status === "preparing" && entry.lastStatus && entry.lastStatus !== "preparing") {
+          entry.artifacts.clear();
+          entry.storageTarget = undefined;
+        }
+        if (parsed.storageTarget) entry.storageTarget = parsed.storageTarget;
+        if (parsed.artifact) {
+          const prevArt = entry.artifacts.get(parsed.artifact.artifact);
+          entry.artifacts.set(parsed.artifact.artifact, {
+            ...(prevArt ?? {}),
+            ...parsed.artifact,
+          });
+        }
+        const curNow = now();
+        const isTransition =
+          entry.lastEmitAt === undefined ||
+          entry.lastStatus !== parsed.status ||
+          entry.lastStage !== parsed.stage;
+        const intervalElapsed =
+          entry.lastEmitAt === undefined || curNow - entry.lastEmitAt >= PREPARE_EVENT_THROTTLE_MS;
+        if (!isTransition && !intervalElapsed) continue;
+        entry.lastEmitAt = curNow;
+        entry.lastStatus = parsed.status;
+        entry.lastStage = parsed.stage;
+        const { artifact: _dropArt, ...evBase } = parsed;
+        const mergedArtifacts =
+          entry.artifacts.size > 0 ? [...entry.artifacts.values()] : undefined;
         await record
           .dispatch({
             type: "run.runtime_prepare_updated",
-            runId: job.runId,
-            machineId,
-            ...parsed,
+            runId,
+            ...(machineId ? { machineId } : {}),
+            ...evBase,
+            ...(entry.storageTarget ? { storageTarget: entry.storageTarget } : {}),
+            ...(mergedArtifacts ? { artifacts: mergedArtifacts } : {}),
           })
           .catch(() => {});
+        if (parsed.status === "ready" || parsed.status === "failed") {
+          entry.artifacts.clear();
+        }
       }
     };
     subs.push(
@@ -419,6 +579,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onPluginSetEnabled: opts.onPluginSetEnabled,
     onReverifyMachine: opts.onReverifyMachine,
     onPruneMachineCache: opts.onPruneMachineCache,
+    onSetMachineArtifactStorage: opts.onSetMachineArtifactStorage,
     onTerminalInput: opts.onTerminalInput,
     getBootstrapLog: opts.getBootstrapLog,
     now,

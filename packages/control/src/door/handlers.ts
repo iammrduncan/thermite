@@ -8,6 +8,7 @@ import {
   type CoreActionHandlers,
   createDoorExecutor,
   type DoorExecutor,
+  type RunArtifactSyncPreview,
   resolveInstallUrls,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
@@ -17,6 +18,7 @@ import {
   type CampaignManifest,
   canonicalizeJudgeContract,
   classifyCampaignDiff,
+  diffRuntimeMounts,
   getCampaignFieldTiers,
   isUnpinnedRuntimeImage,
   manifestToRunConfig,
@@ -24,6 +26,7 @@ import {
   parseCampaignYaml,
   parseSimpleYaml,
   patchCampaignYamlTopLevel,
+  stableJson,
   validateEditablePaths,
   validateManifestRuntimeWarnings,
 } from "@thermite/core/campaign";
@@ -78,8 +81,21 @@ type Row = Record<S, unknown>;
 export type OnReverifyMachine = (machineId: S) => Promise<{ queued: true; machineId: S }>;
 export type OnPruneMachineCache = (
   machineId: S,
-  opts?: Readonly<{ maxCacheGb?: number; all?: boolean }>,
+  opts?: Readonly<{
+    maxCacheGb?: number;
+    all?: boolean;
+    scope?: "images" | "artifacts" | "all";
+  }>,
 ) => Promise<{ queued: true; machineId: S; jobId?: S }>;
+export type OnSetMachineArtifactStorage = (
+  machineId: S,
+  artifactStorage: M.ArtifactStorageTarget,
+) => Promise<{
+  machineId: S;
+  artifactStorage: M.ArtifactStorageTarget;
+  previousStorage?: M.ArtifactStorageTarget;
+  updatedAt: S;
+}>;
 export type OnRunCampaignUpdated = (info: {
   runId: S;
   tier: M.CampaignEditTier;
@@ -88,6 +104,8 @@ export type OnRunCampaignUpdated = (info: {
   epochBumped: boolean;
   requiresRebaseline: boolean;
   judgeEpoch: number;
+  artifactSyncRequired?: boolean;
+  pendingArtifactSync?: M.PendingArtifactSyncState;
 }) => void;
 export type BootstrapLogResponse = Readonly<{ entries: readonly Row[] }>;
 export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
@@ -129,6 +147,7 @@ type D3 = {
   onPluginSetEnabled?: OnPluginSetEnabled;
   onReverifyMachine?: OnReverifyMachine;
   onPruneMachineCache?: OnPruneMachineCache;
+  onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
   now?: () => number;
@@ -830,6 +849,31 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               ...(l.runtimeCapabilities.defaultImage !== undefined
                 ? { defaultImage: l.runtimeCapabilities.defaultImage }
                 : {}),
+              ...(l.runtimeCapabilities.artifactStorage !== undefined
+                ? { artifactStorage: l.runtimeCapabilities.artifactStorage }
+                : {}),
+              ...(l.runtimeCapabilities.artifactStorageLocked !== undefined
+                ? { artifactStorageLocked: l.runtimeCapabilities.artifactStorageLocked }
+                : {}),
+              ...(l.runtimeCapabilities.artifactCacheUsedBytes !== undefined
+                ? {
+                    artifactCacheUsedBytes: Math.max(
+                      0,
+                      Math.trunc(l.runtimeCapabilities.artifactCacheUsedBytes),
+                    ),
+                  }
+                : {}),
+              ...(l.runtimeCapabilities.artifactCacheLimitBytes !== undefined
+                ? {
+                    artifactCacheLimitBytes: Math.max(
+                      0,
+                      Math.trunc(l.runtimeCapabilities.artifactCacheLimitBytes),
+                    ),
+                  }
+                : {}),
+              ...(l.runtimeCapabilities.artifactProviders !== undefined
+                ? { artifactProviders: [...l.runtimeCapabilities.artifactProviders] }
+                : {}),
             },
           }
         : {}),
@@ -842,6 +886,23 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                 ? { sizeBytes: Math.max(0, Math.trunc(a.sizeBytes)) }
                 : {}),
               available: Boolean(a.available),
+              ...(a.provider !== undefined ? { provider: a.provider } : {}),
+              ...(a.source !== undefined ? { source: a.source } : {}),
+              ...(a.revision !== undefined ? { revision: a.revision } : {}),
+              ...(a.digest !== undefined ? { digest: a.digest } : {}),
+              ...(a.format !== undefined ? { format: a.format } : {}),
+              ...(a.storageTarget !== undefined ? { storageTarget: a.storageTarget } : {}),
+              ...(a.storage !== undefined ? { storage: a.storage } : {}),
+              ...(a.managed !== undefined ? { managed: a.managed } : {}),
+              ...(a.hasPickleWeights !== undefined ? { hasPickleWeights: a.hasPickleWeights } : {}),
+              ...(a.activeRuns !== undefined
+                ? { activeRuns: Math.max(0, Math.trunc(a.activeRuns)) }
+                : {}),
+              ...(a.verifiedAt !== undefined ? { verifiedAt: a.verifiedAt } : {}),
+              ...(a.tags !== undefined ? { tags: [...a.tags] } : {}),
+              ...(a.lastUsedAt !== undefined
+                ? { lastUsedAt: Math.max(0, Math.trunc(a.lastUsedAt)) }
+                : {}),
             })),
           }
         : {}),
@@ -1084,7 +1145,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       campaignRevision: r.campaignRevision ?? 0,
       judgeEpoch: currentEpoch,
       ...(r.judgeContractDigest ? { judgeContractDigest: r.judgeContractDigest } : {}),
-      ...(r.runtimePrepare ? { runtimePrepare: r.runtimePrepare } : {}),
+      ...(r.runtimePrepare
+        ? (() => {
+            const { artifacts, ...rest } = r.runtimePrepare;
+            return {
+              runtimePrepare: {
+                ...rest,
+                ...(artifacts ? { artifacts: artifacts.map((a) => ({ ...a })) } : {}),
+              },
+            };
+          })()
+        : {}),
       ...(r.latestRuntimeImageDigest ? { runtimeImageDigest: r.latestRuntimeImageDigest } : {}),
       ...listProg,
     };
@@ -1127,6 +1198,82 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   };
   const modeReqsFor = (mode: M.RunMode): M.ModeRuntimeRequirements =>
     M.resolveModeRuntimeRequirements(mode, pluginHost?.campaigns.get(mode));
+  const classifyMountForMachine = (
+    mount: M.CampaignRuntimeMount,
+    m: M.MachineState,
+    allMachines: readonly M.MachineState[],
+  ): Readonly<{ status: "cached" | "fetchable" | "missing"; estimatedBytes?: number }> => {
+    const matchedArt = (m.artifacts ?? []).find((a) => {
+      if (!a.available || a.name !== mount.artifact) return false;
+      if (mount.digest && a.digest) return a.digest === mount.digest;
+      if (!mount.digest && mount.revision && a.revision) return a.revision === mount.revision;
+      return true;
+    });
+    if (matchedArt) {
+      return {
+        status: "cached",
+        ...(matchedArt.sizeBytes !== undefined ? { estimatedBytes: matchedArt.sizeBytes } : {}),
+      };
+    }
+    const providers = m.runtimeCapabilities?.artifactProviders ?? [];
+    if (mount.source && mount.provider && providers.includes(mount.provider)) {
+      let estimatedBytes: number | undefined;
+      for (const peer of allMachines) {
+        const ref = (peer.artifacts ?? []).find(
+          (a) =>
+            a.name === mount.artifact &&
+            a.sizeBytes !== undefined &&
+            (!mount.digest || !a.digest || a.digest === mount.digest),
+        );
+        if (ref?.sizeBytes !== undefined) {
+          estimatedBytes = ref.sizeBytes;
+          break;
+        }
+      }
+      return {
+        status: "fetchable",
+        ...(estimatedBytes !== undefined ? { estimatedBytes } : {}),
+      };
+    }
+    return { status: "missing" };
+  };
+  const buildArtifactSyncPreview = (
+    mounts: readonly M.CampaignRuntimeMount[],
+    matched: readonly M.MachineState[],
+    allMachines: readonly M.MachineState[],
+    machineNames: ReadonlyMap<S, S>,
+  ): RunArtifactSyncPreview[] =>
+    matched.map((m) => {
+      let cachedCount = 0;
+      let downloadCount = 0;
+      let downloadBytes = 0;
+      const missingArtifacts: S[] = [];
+      const fetchableArtifacts: S[] = [];
+      for (const mount of mounts) {
+        const cls = classifyMountForMachine(mount, m, allMachines);
+        if (cls.status === "cached") {
+          cachedCount += 1;
+        } else if (cls.status === "fetchable") {
+          downloadCount += 1;
+          fetchableArtifacts.push(mount.artifact);
+          if (cls.estimatedBytes !== undefined) downloadBytes += cls.estimatedBytes;
+        } else if (!mount.optional) {
+          missingArtifacts.push(mount.artifact);
+        }
+      }
+      const machineName = machineNames.get(m.machineId);
+      const storageTarget = m.runtimeCapabilities?.artifactStorage;
+      return {
+        machineId: m.machineId,
+        ...(machineName ? { machineName } : {}),
+        ...(storageTarget ? { storageTarget } : {}),
+        cachedCount,
+        downloadCount,
+        ...(downloadBytes > 0 ? { downloadBytes } : {}),
+        missingArtifacts,
+        ...(fetchableArtifacts.length ? { fetchableArtifacts } : {}),
+      };
+    });
   const evaluateRuntimeReadiness = (
     manifest: CampaignManifest,
     matched: readonly M.MachineState[],
@@ -1135,7 +1282,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   ) => {
     if (modeReqs.devicePolicy === "none") return undefined;
     const rt = manifest.runtime;
-    const requiredArtifacts = (rt?.mounts ?? []).filter((m) => !m.optional).map((m) => m.artifact);
+    const mounts = rt?.mounts ?? [];
+    const requiredArtifacts = mounts.filter((m) => !m.optional).map((m) => m.artifact);
+    const allMachines = Object.values(st().machines);
     const gpuPool = M.isGpuDevicePool(manifest.device);
     const devNorm = manifest.device.trim().toLowerCase();
     const wantsDockerfileBuild = Boolean(rt?.dockerfile || rt?.dockerfileInline);
@@ -1176,17 +1325,26 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         );
       }
       const missingArtifacts: S[] = [];
-      if (requiredArtifacts.length > 0) {
-        const avail = new Set((m.artifacts ?? []).filter((a) => a.available).map((a) => a.name));
-        for (const art of requiredArtifacts) {
-          if (!avail.has(art)) {
-            missingArtifacts.push(art);
-            issues.push(
-              `Machine ${label} is missing required read-only artifact '${art}'. Register it in runner.json or select another machine.`,
-            );
-          }
+      const fetchableArtifacts: S[] = [];
+      const cachedArtifacts: S[] = [];
+      let estimatedDownloadBytes = 0;
+      for (const mount of mounts) {
+        const cls = classifyMountForMachine(mount, m, allMachines);
+        if (cls.status === "cached") {
+          cachedArtifacts.push(mount.artifact);
+        } else if (cls.status === "fetchable") {
+          fetchableArtifacts.push(mount.artifact);
+          if (cls.estimatedBytes !== undefined) estimatedDownloadBytes += cls.estimatedBytes;
+        } else if (!mount.optional) {
+          missingArtifacts.push(mount.artifact);
+          issues.push(
+            mount.provider
+              ? `Machine ${label} is missing artifact provider "${mount.provider}" or cached artifact '${mount.artifact}'.`
+              : `Machine ${label} is missing required read-only artifact '${mount.artifact}'. Register it in runner.json or select another machine.`,
+          );
         }
       }
+      const storageTarget = m.runtimeCapabilities?.artifactStorage;
       const artifactsReady = missingArtifacts.length === 0;
       const ready = deviceReady && artifactsReady && issues.length === 0;
       return {
@@ -1196,6 +1354,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         deviceReady,
         artifactsReady,
         ...(missingArtifacts.length ? { missingArtifacts } : {}),
+        ...(fetchableArtifacts.length ? { fetchableArtifacts } : {}),
+        ...(cachedArtifacts.length ? { cachedArtifacts } : {}),
+        ...(estimatedDownloadBytes > 0 ? { estimatedDownloadBytes } : {}),
+        ...(storageTarget ? { storageTarget } : {}),
         ...(issues.length ? { issues } : {}),
       };
     });
@@ -2046,7 +2208,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(run.latestRuntimeImageDigest
           ? { runtimeImageDigest: run.latestRuntimeImageDigest }
           : {}),
-        ...(run.runtimePrepare ? { runtimePrepare: run.runtimePrepare } : {}),
+        ...(run.runtimePrepare
+          ? (() => {
+              const { artifacts, ...rest } = run.runtimePrepare;
+              return {
+                runtimePrepare: {
+                  ...rest,
+                  ...(artifacts ? { artifacts: artifacts.map((a) => ({ ...a })) } : {}),
+                },
+              };
+            })()
+          : {}),
         modeRequirements: modeReqsFor(run.mode),
       };
     },
@@ -2360,6 +2532,38 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const nextEpoch = classification.epochBumped ? prevEpoch + 1 : prevEpoch;
       const appliedTier: M.CampaignEditTier =
         changed && classification.tier === "none" ? "scope" : classification.tier;
+      const mountDelta = diffRuntimeMounts(
+        cur.parsed.manifest?.runtime?.mounts,
+        nextManifest.runtime?.mounts,
+      );
+      const nextMounts = nextManifest.runtime?.mounts ?? [];
+      let artifactSyncPreview: RunArtifactSyncPreview[] | undefined;
+      if (mountDelta.length > 0 || nextMounts.length > 0) {
+        const allMachines = Object.values(curState.machines);
+        const onlineMachines = allMachines.filter((m) => m.status === "online");
+        const effResources = nextManifest.resources ?? run.config.resources;
+        const pinnedIds = new Set(M.getMachineAllocations(effResources).map((a) => a.machineId));
+        const matchedMachines = onlineMachines.filter((m) =>
+          pinnedIds.size > 0 ? pinnedIds.has(m.machineId) : devMatches(m, nextManifest.device),
+        );
+        if (matchedMachines.length > 0) {
+          const machineNames = await loadMachineNames();
+          artifactSyncPreview = buildArtifactSyncPreview(
+            nextMounts,
+            matchedMachines,
+            allMachines,
+            machineNames,
+          );
+        }
+      }
+      const pendingArtifactSync: M.PendingArtifactSyncState | undefined =
+        mountDelta.length > 0
+          ? {
+              judgeEpoch: nextEpoch,
+              mountsDigest: sha256Hex(stableJson(nextMounts)),
+              delta: [...mountDelta],
+            }
+          : undefined;
 
       if (isDryRun) {
         return {
@@ -2383,6 +2587,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           resumed: false,
           resolvedNeedIds: [],
           warnings,
+          ...(artifactSyncPreview?.length ? { artifactSyncPreview } : {}),
         };
       }
 
@@ -2461,6 +2666,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             epochBumped: classification.epochBumped,
             requiresRebaseline: classification.requiresRebaseline,
             judgeEpoch: nextEpoch,
+            ...(pendingArtifactSync ? { artifactSyncRequired: true, pendingArtifactSync } : {}),
           });
         }
         await disp({
@@ -2475,6 +2681,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           epochBumped: classification.epochBumped,
           judgeContractDigest: nextJudgeDigest,
           requiresRebaseline: classification.requiresRebaseline,
+          ...(pendingArtifactSync ? { pendingArtifactSync } : {}),
           ...(Object.keys(configPatch).length > 0
             ? { configPatch: configPatch as M.RunConfigPatch }
             : {}),
@@ -2502,6 +2709,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             epochBumped: classification.epochBumped,
             requiresRebaseline: classification.requiresRebaseline,
             judgeEpoch: nextEpoch,
+            ...(pendingArtifactSync ? { artifactSyncRequired: true, pendingArtifactSync } : {}),
           });
         }
         if (applyMode === "apply_now" && !deps.onRunCampaignUpdated) {
@@ -2564,6 +2772,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         resumed,
         resolvedNeedIds,
         warnings,
+        ...(artifactSyncPreview?.length ? { artifactSyncPreview } : {}),
       };
     },
     "runs.confirm_bootstrap": async ({ runId, yaml, runtime, patch }, { actor }) => {
@@ -2947,10 +3156,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       );
       return { queued: true, machineId };
     },
-    "machines.prune_runtime_cache": async ({ machineId, maxCacheGb, all }, { nowMs }) => {
+    "machines.prune_runtime_cache": async ({ machineId, maxCacheGb, all, scope }, { nowMs }) => {
       const pruneOpts = {
         ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
         ...(all !== undefined ? { all } : {}),
+        ...(scope !== undefined ? { scope } : {}),
       };
       if (deps.onPruneMachineCache) return deps.onPruneMachineCache(machineId, pruneOpts);
       const live = st().machines[machineId];
@@ -2971,6 +3181,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         const env: Record<S, S> = {
           ...(all ? { THERMITE_PRUNE_ALL: "1" } : {}),
           ...(maxCacheGb !== undefined ? { THERMITE_PRUNE_MAX_CACHE_GB: String(maxCacheGb) } : {}),
+          ...(scope !== undefined ? { THERMITE_PRUNE_SCOPE: scope } : {}),
         };
         await bus.dispatchJob(machineId, {
           jobId,
@@ -2978,11 +3189,77 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           kind: "prune_cache",
           deviceIds: [],
           deadlineAt: nowMs + 60_000,
+          ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
+          ...(all ? { pruneAll: true } : {}),
+          ...(scope !== undefined ? { pruneScope: scope } : {}),
           ...(Object.keys(env).length ? { env } : {}),
         });
         return { queued: true as const, machineId, jobId };
       }
       return { queued: true as const, machineId };
+    },
+    "machines.set_artifact_storage": async ({ machineId, artifactStorage }, { nowMs }) => {
+      const live = st().machines[machineId];
+      let status: S | undefined = live?.status;
+      if (!status) {
+        const [row] = await q<{ status: S }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        status = str(must(row, `Machine "${machineId}" not found.`).status);
+      }
+      check(
+        status !== "retired" && status !== "offline",
+        "CONFLICT",
+        `Machine "${machineId}" is ${status} and cannot change artifact storage.`,
+      );
+      check(
+        live?.runtimeCapabilities?.artifactStorageLocked !== true,
+        "FORBIDDEN",
+        `Artifact storage target on machine "${machineId}" is locked by runner policy.`,
+      );
+      check(
+        !live || live.activeJobs.length === 0,
+        "CONFLICT",
+        `Machine "${machineId}" has active jobs; wait for them to finish before changing artifact storage.`,
+      );
+      if (deps.onSetMachineArtifactStorage) {
+        return deps.onSetMachineArtifactStorage(machineId, artifactStorage);
+      }
+      const previousStorage = live?.runtimeCapabilities?.artifactStorage;
+      if (bus) {
+        const jobId = `artifact_op:set_storage_target:${machineId}:${randomBytes(4).toString("hex")}`;
+        await bus.dispatchJob(machineId, {
+          jobId,
+          runId: "system",
+          kind: "artifact_op",
+          deviceIds: [],
+          deadlineAt: nowMs + 30_000,
+          artifactOp: {
+            providerId: "core",
+            op: "set_storage_target",
+            params: { artifactStorage },
+          },
+        });
+      }
+      if (live) {
+        await disp({
+          type: "machine.heartbeat",
+          machineId,
+          devices: live.telemetry,
+          activeJobs: live.activeJobs,
+          runtimeCapabilities: {
+            ...(live.runtimeCapabilities ?? {}),
+            artifactStorage,
+          },
+          ...(live.artifacts ? { artifacts: live.artifacts } : {}),
+        });
+      }
+      return {
+        machineId,
+        artifactStorage,
+        ...(previousStorage ? { previousStorage } : {}),
+        updatedAt: iso(nowMs),
+      };
     },
     "machines.drain": (i) => setMach(i.machineId, "draining"),
     "machines.retire": (i) => setMach(i.machineId, "retired"),

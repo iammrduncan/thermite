@@ -289,7 +289,14 @@ export function isActiveRuntimePrepareStatus(status?: string | null): boolean {
 }
 
 export function shouldShowRuntimePrepareScreen(
-  run: Pick<Api.RunDetail, "status" | "runtimePrepare" | "judgeEpoch"> | null | undefined,
+  run:
+    | Readonly<{
+        status?: Api.RunDetail["status"];
+        runtimePrepare?: Api.RunRuntimePrepareState | Api.RunDetail["runtimePrepare"] | null;
+        judgeEpoch?: number;
+      }>
+    | null
+    | undefined,
   attemptsCount: number,
   opts?: Readonly<{ latestAttemptEpoch?: number }>,
 ): boolean {

@@ -158,3 +158,35 @@ Owner Gate 5 `/grill-me` sign-off on `2026-12-01` locked all 8 architectural, UX
 
 8. **`[Decided]` Build sequencing & Gate 5 sign-off (`2026-12-01`)** ([`phases/_completed/p2p-runners.md`](phases/_completed/p2p-runners.md) §5)
    - *Decision:* **Gate 5 Approved (`2026-12-01`) for Phase A + Phase B** — build and verify **Phase A** (`plugins/p2p-webrtc` + Cloudflare Worker stateless signal relay + `join.sh --pair`) first, then **Phase B** (`plugins/net-wireguard`) back-to-back.
+
+---
+
+## 5. Post-Goal-0 Owner Decisions: Generic Core Artifact Staging & Optional ML Models Plugin (2026-12-05)
+
+Owner Gate 5 sign-off on `2026-12-05` locked all 8 architectural, security, storage, and UX calls for the **Generic Core Pluggable Artifact Staging System** and bundled optional **`plugins/machinelearning-models`** (`REQ-072`–`REQ-075`, captured in [`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) and [`mockups/machinelearning-models-plugin.html`](mockups/machinelearning-models-plugin.html)):
+
+### Gate 5 Owner Calls — All 8 Locked (2026-12-05)
+
+1. **`[Decided]` Expand `PLUGIN_UI_SLOTS` (`8 → 11`) + add Core `#/compute/:machineId` Machine Detail page** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §3.4 & §5)
+   - *Decision:* **Expand `PLUGIN_UI_SLOTS` from `8 → 11`** with strictly domain-agnostic names (`runtime.artifacts`, `compute.machine.summary`, `compute.machine.detail`), add Core **`#/compute/:machineId`** (`MachineDetailView`), and update `design-plan.md`, `process.md` Red Line #1, and `AGENTS.md` in the same commit. Keeps `ComputeView` list cards clean (at most a 1-line summary per plugin) while hosting wall proofs, devices, OCI cache, artifact storage mode, and full plugin inventories on the dedicated Machine Detail page.
+
+2. **`[Decided]` Core `RUNTIME_MOUNT_PREFIXES` back-compat + neutralized copy + provider-registered prefixes** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §0.3 & §5)
+   - *Decision:* **Keep `/models/` accepted in `RUNTIME_MOUNT_PREFIXES`** for `REQ-069` backwards compatibility while single-sourcing the prefix list from `@thermite/core/api`, neutralizing all Core UI/bootstrap copy and placeholders to `/artifacts/` and `/data/`, and allowing `RuntimeArtifactProvider` plugins to declare additional safe mount prefixes.
+
+3. **`[Decided]` Bundled default-OFF plugin distribution + toggleable left-nav visibility (`showNavItem`)** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §3.3 & §5)
+   - *Decision:* **Ship `plugins/machinelearning-models` bundled under `plugins/` and default-OFF** (`0` processes, timers, DB tables, sockets, and UI bundle bytes when disabled). When enabled, `showNavItem` defaults to `true` and can be toggled off in `Setup › ML Models` (backed by reactive `PluginTabSpec` nav visibility in Core) while keeping `Open Models catalog →` (`#/plugins/ml-models`) 1 click away.
+
+4. **`[Decided]` Isolated artifact cache budget (`200 GiB` default + `10 GiB` free-disk floor)** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §3.2 & §5)
+   - *Decision:* **Set `maxArtifactCacheGb` default to `200 GiB` with a `10 GiB` `minFreeDiskGb` preflight floor**, physically isolated from the `40 GiB` OCI container image cache (`runtime-cache.json`), with active-run ref-count eviction protection (`PreparedRuntime.release()` fixed on `skipImage` paths).
+
+5. **`[Decided]` Runner prepare broker auth (`auth: "public"` + mandatory scoped `Bearer thm_ml_*`)** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §3.3 & §5)
+   - *Decision:* **Mount `POST /v1/plugins/machinelearning-models/broker/resolve` with `auth: "public"` at Door + mandatory internal `Authorization: Bearer thm_ml_*` constant-time SHA-256 verification**, `{ jobId, machineId, artifactSlugs, commitShas }` scope binding (15-min TTL, revoked before offline wall entry), `assertNotInternalCaller`, per-token rate limit, and audit logging — keeping raw `hf_*` tokens strictly inside Control (`auth: "owner"` `isOwnerSessionAuth` + AES-256-GCM `thermite_secrets`).
+
+6. **`[Decided]` Generic `JobKind: "artifact_op"` on existing NATS `JOBS` workqueue** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §3.2 & §5)
+   - *Decision:* **Add `"artifact_op"` to `JobKind` on the existing `JOBS` stream** (exposed via `PluginApi.dispatchMachineArtifactOp`), enabling pre-warm, verify, prune, scan, and storage-target updates with `0` NATS NKey ACL changes.
+
+7. **`[Decided]` Plugin-scoped `PolicyGrant` capabilities for `ml.models.*`** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §3.3 & §5)
+   - *Decision:* **Use plugin-scoped `machinelearning-models:read` (`list`/`get`/`resolve`), `machinelearning-models:write` (`pin`/`unpin`), and `machinelearning-models:manage` (`prewarm`/`verify`/`prune`/`scan`)** via `PluginApi.registerActions` (satisfying `assertPluginCapability` while permitting `autonomous_delegate` via `plugin:*` and isolating HF token CRUD strictly behind `auth: "owner"`).
+
+8. **`[Decided]` Dual runner artifact storage targets (`container_volume` vs. `runner_host`), editable per machine** ([`phases/machinelearning-models-plugin.md`](phases/machinelearning-models-plugin.md) §3.2 & §5)
+   - *Decision:* **Default to `"container_volume"` on `--wall container` runners** (ephemeral helper container stages verified weights into engine-managed named volumes `thermite-art-*` mounted `:ro` into `--network=none` walls, writing `0` artifact files to the raw host filesystem and pruning via `volume rm`) and **default to `"runner_host"` on `--wall host` runners** (opt-in on `--wall container` for sharded host CAS dedup and bounded local `scanRoots` discovery). Editable per machine from `#/compute/:machineId` via Core `machines.set_artifact_storage` (`PATCH /v1/machines/:machineId/artifact-storage`, `compute:manage`, audited, rejecting active-job switches with `409 CONFLICT` and host-locked runners with `403 FORBIDDEN`).

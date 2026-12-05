@@ -1,9 +1,44 @@
-import { CircleAlertIcon, LoaderCircleIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { CircleAlertIcon, LoaderCircleIcon, XIcon } from "lucide-react";
+import { type ReactNode, useState, useSyncExternalStore } from "react";
 import { cn } from "../lib/utils.ts";
+import { Button } from "../primitives/button.tsx";
 import { Act } from "./act.tsx";
+import {
+  clearDismissedCallout,
+  dismissCallout,
+  getDismissedCalloutsVersion,
+  isCalloutDismissed,
+  resetDismissedCallouts,
+  subscribeDismissedCallouts,
+} from "./callout-dismiss.ts";
 import { Dot } from "./chip.tsx";
 import { type Tone, toneText } from "./tone.ts";
+
+export {
+  CALLOUT_DISMISSED_STORAGE_PREFIX,
+  clearDismissedCallout,
+  dismissCallout,
+  isCalloutDismissed,
+  resetDismissedCallouts,
+} from "./callout-dismiss.ts";
+
+/**
+ * React hook returning which `keys` are currently dismissed alongside a `reset()` helper for
+ * shared `"Show hidden notes (N)"` restore triggers.
+ */
+export function useDismissedCallouts(keys: readonly string[]): {
+  dismissedKeys: readonly string[];
+  dismissedCount: number;
+  reset: () => void;
+} {
+  useSyncExternalStore(subscribeDismissedCallouts, getDismissedCalloutsVersion, () => 0);
+  const dismissedKeys = keys.filter(isCalloutDismissed);
+  return {
+    dismissedKeys,
+    dismissedCount: dismissedKeys.length,
+    reset: () => resetDismissedCallouts(keys),
+  };
+}
 
 /** Semantic tone for an inline `Callout`: neutral note, calm blue info, positive confirmation, amber caution, or red error. */
 export type CalloutTone = "neutral" | "info" | "good" | "needs" | "wrong";
@@ -35,6 +70,21 @@ export interface CalloutProps {
   children?: ReactNode;
   /** Optional right-aligned action control. */
   action?: ReactNode;
+  /** When true, renders a subtle top-right dismiss button (`Hide note`) for read-once notes. */
+  dismissible?: boolean;
+  /**
+   * Optional persistence key used when `dismissible` is true. Persists hidden state in
+   * `localStorage` under `thermite:callout:dismissed:<dismissKey>` (with safe SSR /
+   * private-browsing fallback).
+   */
+  dismissKey?: string;
+  /** Optional callback fired when the user dismisses the callout. */
+  onDismiss?: () => void;
+  /**
+   * Optional quiet ghost button label rendered when dismissed (e.g. `"Show note"`) so the user can
+   * restore the callout inline. When omitted, the dismissed callout returns `null`.
+   */
+  restoreLabel?: string;
   className?: string;
   "data-testid"?: string;
 }
@@ -50,25 +100,61 @@ export function Callout({
   title,
   children,
   action,
+  dismissible = false,
+  dismissKey,
+  onDismiss,
+  restoreLabel,
   className,
   "data-testid": dataTestId,
 }: CalloutProps) {
+  const [localDismissed, setLocalDismissed] = useState(false);
+  const persistedDismissed = useSyncExternalStore(
+    subscribeDismissedCallouts,
+    () => (dismissible && dismissKey ? isCalloutDismissed(dismissKey) : false),
+    () => false,
+  );
+  const isDismissed = dismissible && (dismissKey ? persistedDismissed : localDismissed);
+
+  const handleDismiss = () => {
+    if (dismissKey) {
+      dismissCallout(dismissKey);
+    } else {
+      setLocalDismissed(true);
+    }
+    onDismiss?.();
+  };
+
+  const handleRestore = () => {
+    if (dismissKey) {
+      clearDismissedCallout(dismissKey);
+    } else {
+      setLocalDismissed(false);
+    }
+  };
+
+  if (isDismissed) {
+    if (!restoreLabel) return null;
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        data-slot="callout-restore"
+        data-testid={dataTestId ? `${dataTestId}-restore` : undefined}
+        onClick={handleRestore}
+        className="w-fit rounded-sm px-1.5 text-xs font-normal text-quiet hover:bg-accent hover:text-foreground"
+      >
+        {restoreLabel}
+      </Button>
+    );
+  }
+
   const dotTone = CALLOUT_DOT_TONE[tone];
   const role = tone === "wrong" ? "alert" : tone === "neutral" ? undefined : "status";
   const bodySize = title ? "text-xs" : "text-sm";
 
-  return (
-    <div
-      role={role}
-      data-slot="callout"
-      data-tone={tone}
-      data-testid={dataTestId}
-      className={cn(
-        "flex min-w-0 max-w-full flex-wrap items-start justify-between gap-x-3.5 gap-y-2.5 rounded-md border px-3.5 py-3",
-        CALLOUT_SURFACE[tone],
-        className,
-      )}
-    >
+  const content = (
+    <>
       <div className="flex min-w-0 flex-[1_1_220px] flex-col gap-1">
         {eyebrow ? (
           <>
@@ -107,6 +193,54 @@ export function Callout({
           {action}
         </div>
       )}
+    </>
+  );
+
+  if (!dismissible) {
+    return (
+      <div
+        role={role}
+        data-slot="callout"
+        data-tone={tone}
+        data-testid={dataTestId}
+        className={cn(
+          "flex min-w-0 max-w-full flex-wrap items-start justify-between gap-x-3.5 gap-y-2.5 rounded-md border px-3.5 py-3",
+          CALLOUT_SURFACE[tone],
+          className,
+        )}
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role={role}
+      data-slot="callout"
+      data-tone={tone}
+      data-testid={dataTestId}
+      className={cn(
+        "flex min-w-0 max-w-full items-start justify-between gap-2 rounded-md border px-3.5 py-3",
+        CALLOUT_SURFACE[tone],
+        className,
+      )}
+    >
+      <div className="flex min-w-0 flex-1 flex-wrap items-start justify-between gap-x-3.5 gap-y-2.5">
+        {content}
+      </div>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        data-slot="callout-dismiss"
+        aria-label="Hide note"
+        title="Hide note"
+        onClick={handleDismiss}
+        className="-mt-0.5 -mr-1.5 size-6 flex-none rounded-sm text-quiet hover:bg-accent hover:text-foreground"
+      >
+        <XIcon className="size-3.5" aria-hidden="true" />
+      </Button>
     </div>
   );
 }

@@ -52,6 +52,7 @@ export type RunState = R<
       campaignRevisions?: readonly T.CampaignRevisionEntry[];
       runtimePrepare?: T.RunRuntimePrepareState;
       latestRuntimeImageDigest?: string;
+      pendingArtifactSync?: T.PendingArtifactSyncState;
     }
 >;
 type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };

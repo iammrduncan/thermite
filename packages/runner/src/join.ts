@@ -26,6 +26,8 @@ type C2 = {
   transport?: RunnerTransportConfig;
   allowedDevices?: readonly string[];
   devicePlugins?: readonly string[];
+  artifactPlugins?: readonly string[];
+  pluginSettings?: R<Record<string, Record<string, unknown>>>;
   runtimePolicy?: RunnerRuntimePolicy;
 };
 export type RunnerConfigFile = R<C1 & C2>;
@@ -33,6 +35,8 @@ type J1 = { controlUrl: string; token: string; configDir: string; name?: string 
 type J2 = {
   devicePlugins?: readonly DevicePlugin[];
   devicePluginSlugs?: readonly string[];
+  artifactPluginSlugs?: readonly string[];
+  pluginSettings?: R<Record<string, Record<string, unknown>>>;
   allowedDevices?: readonly string[];
   runtimePolicy?: RunnerRuntimePolicy;
   wall?: WallPlugin;
@@ -199,6 +203,8 @@ export async function joinMachine(opts: JoinOptions): Promise<JoinResult> {
     wallVersion,
     ...(allowedDevices.length ? { allowedDevices } : {}),
     ...(opts.devicePluginSlugs?.length ? { devicePlugins: [...opts.devicePluginSlugs] } : {}),
+    ...(opts.artifactPluginSlugs?.length ? { artifactPlugins: [...opts.artifactPluginSlugs] } : {}),
+    ...(opts.pluginSettings ? { pluginSettings: opts.pluginSettings } : {}),
     ...(opts.runtimePolicy ? { runtimePolicy: opts.runtimePolicy } : {}),
   };
   const configPath = join(opts.configDir, "runner.json");

@@ -38,7 +38,14 @@ type RegFn = (plugin: string, bindings: readonly A.PluginActionBinding[]) => voi
 type VerG = (g: PolicyGrant) => boolean;
 type O1 = { thermiteVersion: string; breaks?: readonly PluginBreakRule[]; localUrl?: string };
 type O2 = { callAction: CallFn; registerPluginActions?: RegFn };
-type O3 = { unregisterPluginActions?: (p: string) => void; verifyGrant?: VerG };
+type O3 = {
+  unregisterPluginActions?: (p: string) => void;
+  verifyGrant?: VerG;
+  dispatchMachineArtifactOp?: (
+    pluginName: string,
+    req: T.MachineArtifactOpRequest,
+  ) => Promise<T.MachineArtifactOpResult>;
+};
 export type PluginHostOptions = Readonly<O1 & O2 & O3>;
 type S1 = { manifest: unknown; code?: string | null; setup: T.PluginSetup };
 type S2 = { settings?: Readonly<Record<string, string>>; sql?: T.PluginSql; pluginGrant?: G };
@@ -129,6 +136,20 @@ function memSecrets(): T.PluginApi["secrets"] {
   return { get: async (k) => m.get(k) ?? null, set };
 }
 
+function wrapBootstrapExtension(ext: T.BootstrapExtension): T.BootstrapExtension {
+  const { getTools } = ext;
+  if (!getTools) return ext;
+  return {
+    ...ext,
+    async getTools(ctx: T.BootstrapExtensionContext) {
+      const tools = await getTools.call(ext, ctx);
+      return tools.filter((tool): tool is T.BootstrapExtensionTool =>
+        Boolean(tool && tool.writes === false),
+      );
+    },
+  };
+}
+
 export function createPluginHost(opts: PluginHostOptions) {
   const breaks = opts.breaks ?? DEFAULT_PLUGIN_BREAKS;
   const localUrl = opts.localUrl ?? "http://127.0.0.1:8800";
@@ -147,6 +168,8 @@ export function createPluginHost(opts: PluginHostOptions) {
     judges: new Map<string, Proof<T.JudgePlugin, T.JudgeCalibrationReport>>(),
     campaigns: new Map<string, T.CampaignPlugin>(),
     runtimeArtifactProviders: new Map<string, T.RuntimeArtifactProvider>(),
+    artifactPrepTokenProviders: new Map<string, T.ArtifactPrepTokenProvider>(),
+    bootstrapExtensions: new Map<string, T.BootstrapExtension>(),
   };
   const drop = (name: string, undo: (() => void)[]) => {
     for (const fn of undo.reverse()) fn();
@@ -251,6 +274,30 @@ export function createPluginHost(opts: PluginHostOptions) {
       },
       registerRuntimeArtifactProvider: (p) =>
         put(reg.runtimeArtifactProviders, p.id, p, "RuntimeArtifactProvider"),
+      registerArtifactPrepTokenProvider: (providerId, provider) => {
+        const pid = providerId?.trim();
+        if (!pid) throw err("VALIDATION_ERROR", "ArtifactPrepTokenProvider id must be non-empty.");
+        put(reg.artifactPrepTokenProviders, pid, provider, "ArtifactPrepTokenProvider");
+      },
+      registerBootstrapExtension: (ext) => {
+        const extId = ext.id?.trim();
+        if (!extId) throw err("VALIDATION_ERROR", "BootstrapExtension id must be non-empty.");
+        put(reg.bootstrapExtensions, extId, wrapBootstrapExtension(ext), "BootstrapExtension");
+      },
+      dispatchMachineArtifactOp: async (req) => {
+        if (rec.controller.signal.aborted) throw err("FORBIDDEN", `Plugin "${name}" unloaded`);
+        if (!opts.dispatchMachineArtifactOp) {
+          throw err("INTERNAL", "Machine artifact_op dispatch is not configured.");
+        }
+        const providerId = req.providerId ?? name;
+        if (providerId !== name) {
+          throw err(
+            "FORBIDDEN",
+            `Plugin "${name}" cannot dispatch artifact_op for provider "${providerId}".`,
+          );
+        }
+        return opts.dispatchMachineArtifactOp(name, { ...req, providerId });
+      },
     };
 
     loaded.set(name, rec);
@@ -297,5 +344,26 @@ export function createPluginHost(opts: PluginHostOptions) {
       string,
       T.RuntimeArtifactProvider
     >,
+    artifactPrepTokenProviders: reg.artifactPrepTokenProviders as ReadonlyMap<
+      string,
+      T.ArtifactPrepTokenProvider
+    >,
+    issueArtifactPrepToken: async (
+      providerId: string,
+      req: T.ArtifactPrepTokenRequest,
+    ): Promise<string | null> => {
+      const provider = reg.artifactPrepTokenProviders.get(providerId);
+      if (!provider) return null;
+      return provider.issue(req);
+    },
+    revokeArtifactPrepTokensForJob: async (jobId: string): Promise<void> => {
+      for (const provider of [...reg.artifactPrepTokenProviders.values()]) {
+        await provider.revokeByJob?.(jobId);
+      }
+    },
+    bootstrapExtensions: reg.bootstrapExtensions as ReadonlyMap<string, T.BootstrapExtension>,
+    getBootstrapExtensions: (): readonly T.BootstrapExtension[] => [
+      ...reg.bootstrapExtensions.values(),
+    ],
   };
 }

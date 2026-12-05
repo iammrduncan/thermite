@@ -1,6 +1,12 @@
 import type { Tone } from "@iammrduncan/magnesium/parts";
 import type { DeviceSignInState, ProviderCatalogEntry } from "@iammrduncan/magnesium/providers";
-import type { CampaignRuntimeInput, InputOf, OutputOf, ThemeMeta } from "@thermite/core/api";
+import type {
+  CampaignRuntimeInput,
+  InputOf,
+  OutputOf,
+  RunArtifactSyncPreview,
+  ThemeMeta,
+} from "@thermite/core/api";
 import { createThermiteClient, type ThermiteClient } from "@thermite/core/client";
 import type {
   GitCheckMatchedCredential,
@@ -37,6 +43,7 @@ export type {
   AdvisorModelsConfig,
   AdvisorModelsConfigPatch,
   AdvisorRole,
+  ArtifactStorageTarget,
   AttemptModelProvenance,
   BootstrapGoalSpec,
   BootstrapProposal,
@@ -53,6 +60,7 @@ export type {
   JobStepOutcome,
   JobStepResult,
   MachineArtifactInfo,
+  MachineArtifactSource,
   MachineDeviceProbe,
   MachineResourceAllocation,
   MachineRuntimeCapabilities,
@@ -63,6 +71,7 @@ export type {
   ModelSpec,
   ModeRuntimePolicy,
   ModeRuntimeRequirements,
+  PendingArtifactSyncState,
   ReasoningEffort,
   RunBootstrapState,
   RunBriefingEntry,
@@ -72,6 +81,8 @@ export type {
   RunRuntimePrepareState,
   RunStatus,
   RuntimeImagePolicyMode,
+  RuntimePrepareArtifactProgress,
+  RuntimePrepareArtifactStage,
   RuntimePrepareStage,
   RuntimePrepareStatus,
 } from "@thermite/core/machine";
@@ -100,6 +111,7 @@ export type {
   MatchGitCredentialResult,
   ParsedGitRemote,
   ResourceAllocation,
+  RunArtifactSyncPreview,
   ThemeMeta,
   ValidateGitRemoteResult,
 };
@@ -129,6 +141,8 @@ export type NeedSummary = OutputOf<"needs.list">["needs"][number];
 export type MachineSummary = OutputOf<"machines.list">["machines"][number];
 export type PruneRuntimeCacheInput = InputOf<"machines.prune_runtime_cache">;
 export type PruneRuntimeCacheResult = OutputOf<"machines.prune_runtime_cache">;
+export type SetArtifactStorageInput = InputOf<"machines.set_artifact_storage">;
+export type SetArtifactStorageResult = OutputOf<"machines.set_artifact_storage">;
 export type KbCollection = OutputOf<"kb.collections_list">["collections"][number];
 export type KbHit = OutputOf<"kb.search">["hits"][number];
 export type KbItemDetail = OutputOf<"kb.item_get">["item"];
@@ -470,13 +484,19 @@ export const reverifyMachine = (machineId: S) =>
   createAppClient().call("machines.reverify", { machineId });
 export const pruneMachineRuntimeCache = (
   machineId: S,
-  opts?: Readonly<{ maxCacheGb?: number; all?: B }>,
+  opts?: Readonly<{ maxCacheGb?: number; all?: B; scope?: PruneRuntimeCacheInput["scope"] }>,
 ): Promise<PruneRuntimeCacheResult> =>
   createAppClient().call("machines.prune_runtime_cache", {
     machineId,
     ...(opts?.maxCacheGb !== undefined ? { maxCacheGb: opts.maxCacheGb } : {}),
     ...(opts?.all !== undefined ? { all: opts.all } : {}),
+    ...(opts?.scope !== undefined ? { scope: opts.scope } : {}),
   });
+export const setMachineArtifactStorage = (
+  machineId: S,
+  artifactStorage: SetArtifactStorageInput["artifactStorage"],
+): Promise<SetArtifactStorageResult> =>
+  createAppClient().call("machines.set_artifact_storage", { machineId, artifactStorage });
 export const listCampaigns = (): Promise<{ campaigns: CampaignListItem[] }> =>
   createAppClient().call("campaigns.list", {});
 export const listEvents = (params?: {

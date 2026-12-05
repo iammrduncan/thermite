@@ -972,13 +972,52 @@ export function createRestHandler(opts: RestHandlerOptions) {
       if (pluginHost && p.startsWith("/v1/plugins/")) {
         for (const ep of pluginHost.routes.values()) {
           if (ep.method !== method || !matchPath(ep.fullPath, p)) continue;
-          await authorizePluginEndpoint(req, sql, authOpts(), ep.auth, ep.pluginName);
+          const pluginAuth = await authorizePluginEndpoint(
+            req,
+            sql,
+            authOpts(),
+            ep.auth,
+            ep.pluginName,
+          );
           const ac = new AbortController();
           res.on("close", () => ac.abort());
           const body = method === "GET" || method === "HEAD" ? undefined : await readJson(req);
           const [headers, query] = [flatHeaders(req), Object.fromEntries(url.searchParams)];
           const { signal } = ac;
-          const out = await ep.handler({ method, path: p, headers, query, body, signal });
+          const isMutating =
+            method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+          const shouldAudit =
+            Boolean(pluginAuth?.grant) &&
+            (ep.auth === "owner" ||
+              (isMutating && typeof ep.auth === "object" && ep.auth !== null));
+          const writePluginAudit = async (status: number, ok: boolean, errorCode?: S) => {
+            if (!shouldAudit || !pluginAuth?.grant) return;
+            const authLabel =
+              ep.auth === "owner"
+                ? "owner"
+                : typeof ep.auth === "object" && ep.auth !== null
+                  ? ep.auth.capability
+                  : String(ep.auth ?? "unknown");
+            const scope = {
+              actor: pluginAuth.principalId,
+              method,
+              path: p,
+              status,
+              pluginName: ep.pluginName,
+              auth: authLabel,
+            };
+            await sql`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,error_code,scope) VALUES (${new Date(pluginAuth.nowMs).toISOString()},${`plugin.route.${ep.pluginName}`},${authLabel},${pluginAuth.principalId},${pluginAuth.grant.principalKind},${pluginAuth.grant.id},${ok},${errorCode ?? null},${JSON.stringify(scope)}::jsonb)`;
+          };
+          let out: Awaited<ReturnType<typeof ep.handler>>;
+          try {
+            out = await ep.handler({ method, path: p, headers, query, body, signal });
+          } catch (handlerErr) {
+            const errStatus = isThermiteError(handlerErr) ? handlerErr.status : 500;
+            const errCode = isThermiteError(handlerErr) ? handlerErr.code : "INTERNAL";
+            await writePluginAudit(errStatus, false, errCode).catch(() => {});
+            throw handlerErr;
+          }
+          await writePluginAudit(out.status, out.status < 400);
           if (typeof out.body !== "string" && !(out.body instanceof Uint8Array))
             return send(out.status, out.body ?? null, out.headers);
           res.writeHead(out.status, out.headers);

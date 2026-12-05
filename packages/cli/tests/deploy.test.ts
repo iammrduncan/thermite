@@ -372,7 +372,7 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   );
   assert.ok(joinSh.includes("install_official_node22"));
   assert.ok(joinSh.includes("SHASUMS256.txt"));
-  assert.ok(joinSh.includes("p2p-webrtc net-wireguard"));
+  assert.ok(joinSh.includes("plugins/*/plugin.json"));
   assert.ok(joinSh.includes("packages/*/package.json"));
   assert.ok(joinSh.includes("/opt/thermite/node/bin"));
   assert.ok(joinSh.includes("install_runner_wrapper"));
@@ -583,6 +583,11 @@ test("setup.sh and join.sh handle --help, --dry-run, input validation, --wall fo
     await mkdir(binDir, { recursive: true });
     await writeFile(join(mockSrc, "package.json"), '{"name":"thermite","type":"module"}\n', "utf8");
     await writeFile(join(mockSrc, "package-lock.json"), "{}\n", "utf8");
+    await writeFile(
+      join(mockSrc, "plugins", "p2p-webrtc", "plugin.json"),
+      '{"name":"p2p-webrtc","extensions":{"com.usethermite":{"runner":"./src/runner-adapter.ts"}}}\n',
+      "utf8",
+    );
     await writeFile(
       join(mockSrc, "plugins", "p2p-webrtc", "src", "runner-adapter.ts"),
       "export const ok = true;\n",
@@ -1418,8 +1423,18 @@ exit 0
       "utf8",
     );
     await writeFile(
+      join(mockSrcNoNm, "plugins", "p2p-webrtc", "plugin.json"),
+      '{"name":"p2p-webrtc","extensions":{"com.usethermite":{"runner":"./src/runner-adapter.ts"}}}\n',
+      "utf8",
+    );
+    await writeFile(
       join(mockSrcNoNm, "plugins", "p2p-webrtc", "src", "runner-adapter.ts"),
       "export const webrtc = true;\n",
+      "utf8",
+    );
+    await writeFile(
+      join(mockSrcNoNm, "plugins", "net-wireguard", "plugin.json"),
+      '{"name":"net-wireguard","extensions":{"com.usethermite":{"runner":"./src/index.ts"}}}\n',
       "utf8",
     );
     await writeFile(

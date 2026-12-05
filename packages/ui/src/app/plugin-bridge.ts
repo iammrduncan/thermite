@@ -2,19 +2,28 @@ import * as parts from "@iammrduncan/magnesium/parts";
 import * as primitives from "@iammrduncan/magnesium/primitives";
 import { THERMITE_VERSION } from "@thermite/core";
 import type { ThermiteClient } from "@thermite/core/client";
+import { PLUGIN_UI_SLOTS, type PluginUiSlot } from "@thermite/core/plugin";
 import React, { type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import ReactDOM from "react-dom";
 import type * as Api from "./api.ts";
 
-export type PluginTabContext = { client: ThermiteClient; pluginId: string };
+export type PluginTabLayout = "screen" | "workbench";
+export type PluginTabContext = {
+  client: ThermiteClient;
+  pluginId: string;
+  navigate?: (hash: string) => void;
+};
 export type PluginTabSpec = {
   id: string;
   label: string;
   pluginName: string;
   icon?: ComponentType<{ className?: string }>;
+  layout?: PluginTabLayout;
+  showInNav?: boolean;
+  visible?: () => boolean;
   render: (ctx: PluginTabContext) => ReactNode;
 };
-export type PluginSlotName = "setup.section" | "compute.add_machine" | "run.summary.main";
+export type PluginSlotName = PluginUiSlot;
 export type PluginRunSlotContext = Readonly<{
   run: Api.RunDetail;
   attempts: readonly Api.AttemptSummary[];
@@ -23,11 +32,21 @@ export type PluginRunSlotContext = Readonly<{
   onSelectAttempt: (attemptId: string) => void;
   onRefresh: () => void;
 }>;
+export type RuntimeArtifactsSurface = "create" | "bootstrap" | "config";
 type SlotCbs = {
   navigate?: (hash: string) => void;
   onClose?: () => void;
   onRefresh?: () => void;
   runContext?: PluginRunSlotContext;
+  surface?: RuntimeArtifactsSurface;
+  mode?: string;
+  device?: string;
+  machines?: readonly Api.MachineSummary[];
+  runtime?: Partial<Api.CampaignRuntimeSpec>;
+  onRuntimeChange?: (next: Partial<Api.CampaignRuntimeSpec>) => void;
+  disabled?: boolean;
+  canEditJudge?: boolean;
+  machine?: Api.MachineSummary;
 };
 export type PluginSlotContext = PluginTabContext & SlotCbs;
 type SlotMeta = { slot: PluginSlotName; label?: string; order?: number; campaignMode?: string };
@@ -81,8 +100,10 @@ export interface ThermitePluginRuntime {
     readonly primitives: typeof primitives;
   }>;
   readonly client: ThermiteClient;
+  readonly navigate: (hash: string) => void;
   registerTab(spec: PluginTabSpec): () => void;
   unregisterTab(id: string): void;
+  setTabNavVisible(id: string, visible: boolean): void;
   getTabs(): readonly PluginTabSpec[];
   registerSlot(spec: PluginSlotSpec): () => void;
   unregisterSlot(id: string): void;
@@ -100,6 +121,7 @@ declare global {
 }
 
 const tabMap = new Map<string, PluginTabSpec>();
+const tabNavOverrides = new Map<string, boolean>();
 const slotMap = new Map<string, PluginSlotSpec>();
 const listeners = new Set<() => void>();
 const emptySlots: readonly PluginSlotSpec[] = Object.freeze([]);
@@ -112,18 +134,42 @@ const emit = () => {
     [...slotMap.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100)),
   );
   slotSnaps = { "": all };
-  for (const k of ["setup.section", "compute.add_machine", "run.summary.main"] as const)
+  for (const k of PLUGIN_UI_SLOTS) {
     slotSnaps[k] = Object.freeze(all.filter((s) => s.slot === k));
+  }
   for (const fn of listeners) fn();
 };
 
 export function registerTab(spec: PluginTabSpec): () => void {
-  tabMap.set(spec.id, spec);
+  const override = tabNavOverrides.get(spec.id);
+  const nextSpec: PluginTabSpec =
+    override !== undefined ? { ...spec, showInNav: override } : { ...spec };
+  tabMap.set(spec.id, nextSpec);
   emit();
   return () => unregisterTab(spec.id);
 }
 export function unregisterTab(id: string): void {
+  tabNavOverrides.delete(id);
   if (tabMap.delete(id)) emit();
+}
+export function setTabNavVisible(id: string, visible: boolean): void {
+  tabNavOverrides.set(id, visible);
+  const existing = tabMap.get(id);
+  if (!existing) return;
+  if (existing.showInNav === visible) return;
+  tabMap.set(id, { ...existing, showInNav: visible });
+  emit();
+}
+export function isPluginTabVisibleInNav(tab: PluginTabSpec): boolean {
+  if (tab.showInNav === false) return false;
+  if (typeof tab.visible === "function") {
+    try {
+      if (tab.visible() === false) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 export const getTabs = (): readonly PluginTabSpec[] => snapshot;
 export function registerSlot(spec: PluginSlotSpec): () => void {
@@ -137,6 +183,7 @@ export function unregisterPlugin(pluginName: string): void {
   for (const [id, spec] of [...tabMap.entries()]) {
     if (spec.pluginName === pluginName) {
       tabMap.delete(id);
+      tabNavOverrides.delete(id);
       changed = true;
     }
   }
@@ -225,8 +272,10 @@ export function installPluginRuntimeBridge(client: ThermiteClient): ThermitePlug
     ReactDOM,
     magnesium: Object.freeze({ parts, primitives }),
     client,
+    navigate: (hash: string) => goPluginHash(hash),
     registerTab,
     unregisterTab,
+    setTabNavVisible,
     getTabs,
     registerSlot,
     unregisterSlot,

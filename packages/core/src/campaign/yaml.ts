@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  ARTIFACT_DIGEST_RE,
+  ARTIFACT_PROVIDER_ID_RE,
   CampaignRuntimeInputSchema,
   CampaignRuntimeMountSchema,
   CampaignRuntimeSchema,
@@ -7,12 +9,16 @@ import {
   DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
   DEFAULT_RUNTIME_TMPFS_EXEC,
   DEFAULT_RUNTIME_TMPFS_MB,
+  isValidRuntimeMountTarget,
+  isValidSafeVolumeName,
   MAX_DOCKERFILE_INLINE_BYTES,
   MAX_RUNTIME_GUIDANCE_CHARS,
   ModelSpecSchema,
   normalizeCampaignRuntime,
   OCI_IMAGE_REF_RE,
+  RUNTIME_MOUNT_PREFIXES,
   RunModelConfigSchema,
+  SAFE_VOLUME_NAME_RE,
 } from "../api/actions.ts";
 import { ThermiteError } from "../errors.ts";
 import {
@@ -27,6 +33,8 @@ import {
 import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/types.ts";
 
 export {
+  ARTIFACT_DIGEST_RE,
+  ARTIFACT_PROVIDER_ID_RE,
   CampaignRuntimeInputSchema,
   CampaignRuntimeMountSchema,
   CampaignRuntimeSchema,
@@ -34,10 +42,14 @@ export {
   DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS,
   DEFAULT_RUNTIME_TMPFS_EXEC,
   DEFAULT_RUNTIME_TMPFS_MB,
+  isValidRuntimeMountTarget,
+  isValidSafeVolumeName,
   MAX_DOCKERFILE_INLINE_BYTES,
   MAX_RUNTIME_GUIDANCE_CHARS,
   normalizeCampaignRuntime,
   OCI_IMAGE_REF_RE,
+  RUNTIME_MOUNT_PREFIXES,
+  SAFE_VOLUME_NAME_RE,
 };
 
 type R<T> = Readonly<T>;

@@ -182,7 +182,10 @@ export const DEFAULT_RUNTIME_MAX_PROCS = 1024;
 export const DEFAULT_RUNTIME_PREPARE_TIMEOUT_MS = 600_000;
 export const MAX_DOCKERFILE_INLINE_BYTES = 16_384;
 export const MAX_RUNTIME_GUIDANCE_CHARS = 2_000;
-export const RUNTIME_MOUNT_PREFIXES = ["/artifacts/", "/models/", "/data/"] as const;
+export const RUNTIME_MOUNT_PREFIXES = ["/artifacts/", "/data/", "/models/"] as const;
+export const SAFE_VOLUME_NAME_RE = /^thermite-art-[a-z0-9._-]{1,96}$/;
+export const ARTIFACT_PROVIDER_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
+export const ARTIFACT_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 export const OCI_IMAGE_REF_RE =
   /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:[0-9]{1,5}\/)?[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_.-]+)?(?:@sha256:[a-f0-9]{64})?$/;
 export const RUNTIME_ARTIFACT_NAME_RE = /^[a-z0-9][a-z0-9._/-]{0,127}$/;
@@ -215,12 +218,20 @@ export const isValidOciImageRef = (v: string): boolean =>
   OCI_IMAGE_REF_RE.test(v) &&
   !v.includes("..") &&
   !v.includes("//");
+const SAFE_MOUNT_PREFIX_RE = /^\/[a-z][a-z0-9._-]{0,63}\/$/;
+export const isValidSafeVolumeName = (v: string): boolean => SAFE_VOLUME_NAME_RE.test(v);
 export const isValidRuntimeArtifactName = (v: string): boolean =>
   RUNTIME_ARTIFACT_NAME_RE.test(v) &&
   !v.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
-export function isValidRuntimeMountTarget(v: string): boolean {
+export function isValidRuntimeMountTarget(v: string, extraPrefixes?: readonly string[]): boolean {
   if (!v || v.length > 256 || v.includes("\\") || hasCtrl(v) || /\s/.test(v)) return false;
-  const pfx = RUNTIME_MOUNT_PREFIXES.find((p) => v.startsWith(p));
+  const prefixes: string[] = [...RUNTIME_MOUNT_PREFIXES];
+  if (extraPrefixes) {
+    for (const ep of extraPrefixes) {
+      if (SAFE_MOUNT_PREFIX_RE.test(ep) && !prefixes.includes(ep)) prefixes.push(ep);
+    }
+  }
+  const pfx = prefixes.find((p) => v.startsWith(p));
   if (!pfx) return false;
   const tail = v.slice(pfx.length);
   if (!tail) return false;
@@ -329,14 +340,41 @@ const rtEnvS = z.record(s, s.max(1024)).superRefine((m, ctx) => {
     }
   }
 });
+const rtMountFilePatternS = s
+  .trim()
+  .min(1)
+  .max(256)
+  .refine(
+    (v) =>
+      !hasCtrl(v) && !v.startsWith("/") && !v.includes("\\") && !/(?:^|\/)\.\.(?:\/|$)/.test(v),
+    "Invalid runtime mount file pattern.",
+  );
 export const CampaignRuntimeMountSchema = o({
   artifact: s.refine(isValidRuntimeArtifactName, "Invalid logical runtime artifact name."),
   target: s.refine(
-    isValidRuntimeMountTarget,
-    "Mount target must stay under /artifacts/, /models/, or /data/ without traversal.",
+    (v) => isValidRuntimeMountTarget(v),
+    "Mount target must stay under /artifacts/, /data/, or /models/ without traversal.",
   ),
   env: rtEnvKeyS.optional(),
   optional: ob,
+  provider: s.regex(ARTIFACT_PROVIDER_ID_RE, "Invalid artifact provider id.").optional(),
+  source: s
+    .trim()
+    .min(1)
+    .max(1024)
+    .refine((v) => !hasCtrl(v), "Control characters are forbidden in runtime mount source.")
+    .optional(),
+  revision: s
+    .trim()
+    .min(1)
+    .max(256)
+    .refine(
+      (v) => !hasCtrl(v) && !/\s/.test(v),
+      "Whitespace and control characters are forbidden in runtime mount revision.",
+    )
+    .optional(),
+  files: arr(rtMountFilePatternS).max(64).optional(),
+  digest: s.regex(ARTIFACT_DIGEST_RE, 'Mount digest must be "sha256:<64-hex>".').optional(),
 }).strict();
 const rtMountsS = arr(CampaignRuntimeMountSchema)
   .max(16)
@@ -509,6 +547,9 @@ export const MachineDeviceProbeSchema = o({
   detail: opt,
 });
 export const RuntimeImagePolicyModeSchema = e(["any", "allowlist"]);
+export const ArtifactStorageTargetSchema = e(["container_volume", "runner_host"]);
+export const MachineArtifactSourceSchema = e(["static", "local", "cached"]);
+export const RuntimeCachePruneScopeSchema = e(["images", "artifacts", "all"]);
 export const MachineRuntimeCapabilitiesSchema = o({
   containerEngine: e(["podman", "docker", "none"]).optional(),
   cdiReady: ob,
@@ -518,20 +559,56 @@ export const MachineRuntimeCapabilitiesSchema = o({
   cacheUsedBytes: uInt,
   cacheLimitBytes: uInt,
   defaultImage: opt,
+  artifactStorage: ArtifactStorageTargetSchema.optional(),
+  artifactStorageLocked: ob,
+  artifactCacheUsedBytes: uInt,
+  artifactCacheLimitBytes: uInt,
+  artifactProviders: oss,
 });
 export const MachineArtifactInfoSchema = o({
   name: s,
-  kind: e(["file", "dir"]),
+  kind: e(["file", "dir", "volume"]),
   sizeBytes: uInt,
   available: b,
+  provider: opt,
+  source: MachineArtifactSourceSchema.optional(),
+  revision: opt,
+  digest: opt,
+  format: opt,
+  storageTarget: ArtifactStorageTargetSchema.optional(),
+  storage: ArtifactStorageTargetSchema.optional(),
+  managed: ob,
+  hasPickleWeights: ob,
+  activeRuns: uInt,
+  verifiedAt: opt,
+  tags: oss,
+  lastUsedAt: uInt,
 });
 export const RuntimePrepareStatusSchema = e(["preparing", "ready", "failed"]);
 export const RuntimePrepareStageSchema = e([
+  "prepare_artifacts",
   "prepare_image",
   "allocate_device",
   "verify_wall",
   "ready",
 ]);
+export const RuntimePrepareArtifactStageSchema = e([
+  "pending",
+  "downloading",
+  "verifying",
+  "cached",
+  "failed",
+]);
+export const RuntimePrepareArtifactProgressSchema = o({
+  artifact: s,
+  provider: opt,
+  stage: RuntimePrepareArtifactStageSchema,
+  bytesDone: uInt,
+  bytesTotal: uInt,
+  rateBps: z.number().nonnegative().optional(),
+  digest: opt,
+  detail: opt,
+});
 export const RunRuntimePrepareStateSchema = o({
   status: RuntimePrepareStatusSchema,
   stage: RuntimePrepareStageSchema.optional(),
@@ -540,9 +617,22 @@ export const RunRuntimePrepareStateSchema = o({
   imageDigest: opt,
   cacheHit: ob,
   detail: opt,
+  artifacts: arr(RuntimePrepareArtifactProgressSchema).optional(),
+  storageTarget: ArtifactStorageTargetSchema.optional(),
   startedAt: nnInt,
   updatedAt: nnInt,
 });
+export const RunArtifactSyncPreviewSchema = o({
+  machineId: s,
+  machineName: opt,
+  storageTarget: ArtifactStorageTargetSchema.optional(),
+  cachedCount: nnInt,
+  downloadCount: nnInt,
+  downloadBytes: uInt,
+  missingArtifacts: ss,
+  fetchableArtifacts: oss,
+});
+export type RunArtifactSyncPreview = z.output<typeof RunArtifactSyncPreviewSchema>;
 export const RuntimeReadinessMachineSchema = o({
   machineId: s,
   name: opt,
@@ -550,6 +640,10 @@ export const RuntimeReadinessMachineSchema = o({
   deviceReady: b,
   artifactsReady: b,
   missingArtifacts: oss,
+  fetchableArtifacts: oss,
+  cachedArtifacts: oss,
+  estimatedDownloadBytes: uInt,
+  storageTarget: ArtifactStorageTargetSchema.optional(),
   issues: oss,
 });
 export const RuntimeReadinessSummarySchema = o({
@@ -1134,6 +1228,7 @@ const rucO = o({
   resumed: b,
   resolvedNeedIds: ss,
   warnings: ss,
+  artifactSyncPreview: arr(RunArtifactSyncPreviewSchema).optional(),
 });
 const alI = o({ runId: id, limit: lim });
 const alO = o({ attempts: arr(Att) });
@@ -1335,8 +1430,19 @@ const prcI = o({
   machineId: id,
   maxCacheGb: z.number().nonnegative().max(10_000).optional(),
   all: ob,
+  scope: RuntimeCachePruneScopeSchema.optional(),
 });
 const prcO = o({ queued: lit(true), machineId: s, jobId: opt });
+const masI = o({
+  machineId: id,
+  artifactStorage: ArtifactStorageTargetSchema,
+});
+const masO = o({
+  machineId: s,
+  artifactStorage: ArtifactStorageTargetSchema,
+  previousStorage: ArtifactStorageTargetSchema.optional(),
+  updatedAt: s,
+});
 const ProvCatEntry = z.looseObject({
   id: s,
   name: s,
@@ -1389,10 +1495,15 @@ type Extra = Pick<ActionDef, "idempotent" | "mcp" | "cli"> & { readonly http?: H
 
 function autoScope(input: unknown): ActionScope {
   if (!input || typeof input !== "object") return {};
-  const { campaignId: c, runId: r } = input as { campaignId?: unknown; runId?: unknown };
+  const {
+    campaignId: c,
+    runId: r,
+    machineId: m,
+  } = input as { campaignId?: unknown; runId?: unknown; machineId?: unknown };
   return {
     ...(typeof c === "string" && c ? { campaignId: c } : {}),
     ...(typeof r === "string" && r ? { runId: r } : {}),
+    ...(typeof m === "string" && m ? { machineId: m } : {}),
   };
 }
 
@@ -1529,9 +1640,19 @@ export const CORE_ACTIONS = [
     cli: { path: "thermite machines prune-cache" },
   })(
     "machines.prune_runtime_cache",
-    `POST ${MP}/runtime-cache/prune|compute:manage|Queue runtime OCI image cache prune on a compute runner.`,
+    `POST ${MP}/runtime-cache/prune|compute:manage|Queue runtime OCI image or artifact cache prune on a compute runner.`,
     prcI,
     prcO,
+  ),
+  mk({
+    idempotent: true,
+    http: { cacheControl: "no-store" },
+    cli: { path: "thermite machines set-artifact-storage" },
+  })(
+    "machines.set_artifact_storage",
+    `PATCH ${MP}/artifact-storage|compute:manage|Configure per-machine artifact storage target (container_volume or runner_host).`,
+    masI,
+    masO,
   ),
   idem("machines.drain", `POST ${MP}/drain|compute:manage|Drain compute machine.`, mWhy, drO),
   ds("machines.retire", `DELETE ${MP}|compute:manage|Retire compute machine.`, mWhy, rtO),

@@ -801,10 +801,13 @@ install_thin_runner_bundle() {
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/core" "${_stage}/packages/core"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/runner" "${_stage}/packages/runner"
     cp -R -- "${THERMITE_SOURCE_DIR}/packages/cli" "${_stage}/packages/cli"
-    for _plugin in p2p-webrtc net-wireguard device-rocm device-vulkan; do
-      if [ -d "${THERMITE_SOURCE_DIR}/plugins/${_plugin}" ]; then
+    for _plugin_manifest in "${THERMITE_SOURCE_DIR}"/plugins/*/plugin.json; do
+      [ -f "$_plugin_manifest" ] || continue
+      if node --input-type=module -e 'import { readFileSync } from "node:fs"; const m = JSON.parse(readFileSync(process.argv[1], "utf8")); const r = m?.extensions?.["com.usethermite"]?.runner; process.exit(typeof r === "string" && r.trim() ? 0 : 1);' "$_plugin_manifest" >/dev/null 2>&1; then
+        _plugin_dir="$(dirname -- "$_plugin_manifest")"
+        _plugin="$(basename -- "$_plugin_dir")"
         mkdir -p -- "${_stage}/plugins"
-        cp -R -- "${THERMITE_SOURCE_DIR}/plugins/${_plugin}" "${_stage}/plugins/${_plugin}"
+        cp -R -- "$_plugin_dir" "${_stage}/plugins/${_plugin}"
       fi
     done
     if [ -d "${THERMITE_SOURCE_DIR}/node_modules" ]; then

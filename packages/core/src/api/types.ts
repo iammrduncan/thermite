@@ -3,7 +3,11 @@ import type * as P from "../policy/index.ts";
 
 type Z = z.ZodType;
 export type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
-export type ActionScope = { readonly campaignId?: string; readonly runId?: string };
+export type ActionScope = {
+  readonly campaignId?: string;
+  readonly runId?: string;
+  readonly machineId?: string;
+};
 export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = Z> = {
   readonly name: N;
   readonly summary: string;

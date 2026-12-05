@@ -5,6 +5,7 @@ import { fromSeed } from "@nats-io/nkeys";
 import { connect, type NodeConnectionOptions } from "@nats-io/transport-node";
 import * as Bus from "@thermite/core/bus";
 import type * as M from "@thermite/core/machine";
+import type * as P from "@thermite/core/plugin";
 import WsWebSocket from "ws";
 
 type R<T> = Readonly<T>;
@@ -24,6 +25,11 @@ export type RunnerJobRuntimeMount = R<{
   target: string;
   env?: string;
   optional?: boolean;
+  provider?: string;
+  source?: string;
+  revision?: string;
+  files?: readonly string[];
+  digest?: string;
 }>;
 export type RunnerJobRuntimeSpec = R<{
   image?: string;
@@ -38,6 +44,8 @@ export type RunnerJobRuntimeSpec = R<{
   mounts?: readonly RunnerJobRuntimeMount[];
   env?: R<Record<string, string>>;
   hostEnvAllowlist?: readonly string[];
+  artifactPrepToken?: string;
+  controlUrl?: string;
 }>;
 type J1 = { machineId?: string; repoUrl?: string; jobToken?: string; limits?: Limits };
 type J2 = {
@@ -47,12 +55,20 @@ type J2 = {
   steps?: readonly M.JobStepSpec[];
   maxCacheGb?: number;
   pruneAll?: boolean;
+  pruneScope?: "images" | "artifacts" | "all";
+  artifactOp?: P.MachineArtifactOpSpec;
 };
 export type RunnerJobDispatch = M.JobSpec & R<J1 & J2>;
 type PJ = { readonly job: RunnerJobDispatch; readonly msgId?: string };
 export type PulledJob = PJ & { ack(): Promise<void>; nak?(delayMs?: number): Promise<void> };
 type R1 = { jobId: string; runId?: string; machineId: string; outcome: M.JobOutcome };
-type R2 = { exitCode?: number | null; signal?: string | null; errorHash?: string; error?: string };
+type R2 = {
+  exitCode?: number | null;
+  signal?: string | null;
+  errorHash?: string;
+  error?: string;
+  errorCode?: string;
+};
 type R3 = {
   metrics?: M.MetricSamples;
   artifactsDigest?: string;
@@ -64,6 +80,7 @@ type R3 = {
   deviceProbes?: readonly M.MachineDeviceProbe[];
   runtimeCapabilities?: M.MachineRuntimeCapabilities;
   artifacts?: readonly M.MachineArtifactInfo[];
+  artifactOpData?: R<Record<string, unknown>>;
 };
 export type RunnerJobResult = R<R1 & R2 & R3>;
 type C1 = { jobId: string; machineId: string; stream: "stdout" | "stderr"; data: string };

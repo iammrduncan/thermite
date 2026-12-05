@@ -2082,9 +2082,19 @@ test("CLI runtime parity: machines prune-cache, campaigns dry-run, runs confirm-
 
     const io: CliIo = { cwd: dir, env: { THERMITE_URL: ctl.url } };
 
-    // 1. `thermite machines prune-cache <machineId>` (generated alias from CORE_ACTIONS)
+    // 1. `thermite machines prune-cache <machineId>` (generated alias from CORE_ACTIONS, including --scope)
     const pruneRes = await invokeCli(
-      ["machines", "prune-cache", "m_cli_rt", "--all", "--max-cache-gb", "15", "--json"],
+      [
+        "machines",
+        "prune-cache",
+        "m_cli_rt",
+        "--all",
+        "--max-cache-gb",
+        "15",
+        "--scope",
+        "artifacts",
+        "--json",
+      ],
       io,
     );
     assert.equal(pruneRes.code, 0, pruneRes.stderr);
@@ -2092,6 +2102,28 @@ test("CLI runtime parity: machines prune-cache, campaigns dry-run, runs confirm-
     assert.equal(pruneJson.queued, true);
     assert.equal(pruneJson.machineId, "m_cli_rt");
     assert.ok(pruneJson.jobId?.startsWith("prune_cache:m_cli_rt:"));
+
+    // 1b. `thermite machines set-artifact-storage <machineId> --artifact-storage runner_host --json`
+    const storageRes = await invokeCli(
+      [
+        "machines",
+        "set-artifact-storage",
+        "m_cli_rt",
+        "--artifact-storage",
+        "runner_host",
+        "--json",
+      ],
+      io,
+    );
+    assert.equal(storageRes.code, 0, storageRes.stderr);
+    const storageJson = storageRes.json as {
+      machineId: string;
+      artifactStorage: string;
+      updatedAt: string;
+    };
+    assert.equal(storageJson.machineId, "m_cli_rt");
+    assert.equal(storageJson.artifactStorage, "runner_host");
+    assert.ok(storageJson.updatedAt);
 
     // 2. `thermite campaigns dry-run --yaml @file --json` surfaces modeRequirements & runtimeWarnings
     const yamlFile = join(dir, "camp.yaml");

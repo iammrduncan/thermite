@@ -231,7 +231,7 @@ export const PAGES: Page[] = [
       {
         file: "callout",
         title: "Callout",
-        rule: "Uniform 1 px semantic hairline callout across five tones (neutral, info, good, needs, wrong) with a circular 6 px status dot and zero coloured left stripe. Use neutral or calm blue info for explanations and expected consequences; reserve amber needs for caution and red wrong (role='alert') for errors.",
+        rule: "Uniform 1 px semantic hairline callout across five tones (neutral, info, good, needs, wrong) with a circular 6 px status dot and zero coloured left stripe. Use neutral or calm blue info (optionally dismissible with localStorage persistence) for explanations; reserve amber needs for caution and red wrong (role='alert') for errors.",
       },
       {
         file: "need-card",

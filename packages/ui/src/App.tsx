@@ -18,10 +18,12 @@ import { ComputeView } from "./app/ComputeView.tsx";
 import { ExplorerView } from "./app/ExplorerView.tsx";
 import { HomeView, type SidebarSnapshot } from "./app/HomeView.tsx";
 import { KnowledgeView } from "./app/KnowledgeView.tsx";
+import { MachineDetailView } from "./app/MachineDetailView.tsx";
 import { Onboarding } from "./app/Onboarding.tsx";
 import { ProfileView } from "./app/ProfileView.tsx";
 import {
   installPluginRuntimeBridge,
+  isPluginTabVisibleInNav,
   loadModule,
   PluginErrorBoundary,
   type PluginTabSpec,
@@ -111,6 +113,7 @@ function PluginNavLine({ tab, chosen }: { tab: PluginTabSpec; chosen: boolean })
 
 type Route =
   | { kind: "onboarding" | "home" | "compute" | "knowledge" | "profile" }
+  | { kind: "machine"; machineId: string }
   | { kind: "campaigns"; isNew?: boolean }
   | { kind: "explorer"; runId?: string }
   | { kind: "setup"; section?: string }
@@ -143,6 +146,10 @@ function parseHash(raw: string): Route {
     return {
       kind: path as "onboarding" | "compute" | "knowledge" | "campaigns" | "setup" | "profile",
     };
+  }
+  if (path.startsWith("compute/") && path.length > 8) {
+    const seg = path.slice(8).split("/", 1)[0] ?? "";
+    return seg ? { kind: "machine", machineId: safeDecode(seg) } : { kind: "compute" };
   }
   if (path.startsWith("setup/") && path.length > 6) {
     const seg = path.slice(6).split("/", 1)[0] ?? "";
@@ -185,16 +192,26 @@ function readTheme(): { mode: ColorMode; isDark: boolean } {
   return { mode: "system", isDark: prefersDark };
 }
 
-function PluginBody({ tab, client }: { tab: PluginTabSpec; client: ThermiteClient }) {
-  return <>{tab.render({ client, pluginId: tab.id })}</>;
+function PluginBody({
+  tab,
+  client,
+  navigate,
+}: {
+  tab: PluginTabSpec;
+  client: ThermiteClient;
+  navigate: (hash: string) => void;
+}) {
+  return <>{tab.render({ client, pluginId: tab.id, navigate })}</>;
 }
 
 function PluginTabHost({
   tab,
   client,
+  navigate,
 }: {
   tab: PluginTabSpec | undefined;
   client: ThermiteClient;
+  navigate: (hash: string) => void;
 }) {
   if (!tab)
     return (
@@ -210,10 +227,22 @@ function PluginTabHost({
         </M.Empty>
       </M.Screen>
     );
+  if (tab.layout === "workbench") {
+    return (
+      <div
+        data-testid={`plugin-workbench-${tab.id}`}
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+      >
+        <PluginErrorBoundary key={tab.id} pluginName={tab.pluginName}>
+          <PluginBody tab={tab} client={client} navigate={navigate} />
+        </PluginErrorBoundary>
+      </div>
+    );
+  }
   return (
     <M.Screen kind="tool" title={tab.label} sentence={`Provided by ${tab.pluginName}.`}>
       <PluginErrorBoundary key={tab.id} pluginName={tab.pluginName}>
-        <PluginBody tab={tab} client={client} />
+        <PluginBody tab={tab} client={client} navigate={navigate} />
       </PluginErrorBoundary>
     </M.Screen>
   );
@@ -339,7 +368,12 @@ export function App() {
 
   useEffect(() => {
     if (!auth?.authenticated) return;
-    if (route.kind === "run" || route.kind === "campaigns" || route.kind === "compute") {
+    if (
+      route.kind === "run" ||
+      route.kind === "campaigns" ||
+      route.kind === "compute" ||
+      route.kind === "machine"
+    ) {
       syncSidebar();
     }
   }, [auth?.authenticated, route, syncSidebar]);
@@ -627,6 +661,8 @@ export function App() {
     );
   }
 
+  const visiblePluginTabs = pluginTabs.filter(isPluginTabVisibleInNav);
+
   return (
     <M.Frame
       name="Thermite"
@@ -645,7 +681,7 @@ export function App() {
             href="#/compute"
             icon={CpuIcon}
             label="Compute"
-            chosen={route.kind === "compute"}
+            chosen={route.kind === "compute" || route.kind === "machine"}
             end={onlineMachines > 0 ? <M.Count tone="none">{onlineMachines}</M.Count> : undefined}
           />
           <M.NavLine
@@ -687,10 +723,10 @@ export function App() {
               ))}
             </M.NavList>
           )}
-          {pluginTabs.length > 0 && (
+          {visiblePluginTabs.length > 0 && (
             <>
               <M.NavDivider />
-              {pluginTabs.map((t) => (
+              {visiblePluginTabs.map((t) => (
                 <PluginNavLine
                   key={`p-${t.id}`}
                   tab={t}
@@ -728,7 +764,15 @@ export function App() {
           onSidebarSync={applySidebarSnapshot}
         />
       )}
-      {route.kind === "compute" && <ComputeView client={client} />}
+      {route.kind === "compute" && <ComputeView client={client} onNavigate={navigate} />}
+      {route.kind === "machine" && (
+        <MachineDetailView
+          key={route.machineId}
+          machineId={route.machineId}
+          client={client}
+          onNavigate={navigate}
+        />
+      )}
       {route.kind === "knowledge" && <KnowledgeView client={client} />}
       {route.kind === "explorer" && (
         <ExplorerView client={client} initialRunId={route.runId} onNavigate={navigate} />
@@ -758,7 +802,11 @@ export function App() {
         />
       )}
       {route.kind === "plugin" && (
-        <PluginTabHost tab={pluginTabs.find((t) => t.id === route.pluginId)} client={client} />
+        <PluginTabHost
+          tab={pluginTabs.find((t) => t.id === route.pluginId)}
+          client={client}
+          navigate={navigate}
+        />
       )}
     </M.Frame>
   );

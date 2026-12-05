@@ -16,6 +16,7 @@ import type {
 import { runLiveSubject } from "@thermite/core/bus";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
+  type ArtifactStorageTarget,
   type AttemptModelProvenance,
   type ControlState,
   DEFAULT_BREAKER_CONFIG,
@@ -44,6 +45,8 @@ import {
 import {
   createPluginHost,
   type HarnessPlugin,
+  type MachineArtifactOpRequest,
+  type MachineArtifactOpResult,
   type PluginHost,
   type PluginSql,
   type WallPlugin,
@@ -586,6 +589,7 @@ function expandTemplate(tpl: string, vars: Readonly<Record<string, unknown>>): s
 function buildJobDispatchRuntime(
   manifest: CampaignManifest,
   snapshot: JudgeSnapshot,
+  controlUrl?: string,
 ): JobDispatchRuntime | undefined {
   const rt = manifest.runtime;
   if (!rt && snapshot.dockerfileBytes === undefined) return undefined;
@@ -604,6 +608,7 @@ function buildJobDispatchRuntime(
     ...(rt?.mounts?.length ? { mounts: rt.mounts.map((m) => ({ ...m })) } : {}),
     ...(rt?.env ? { env: { ...rt.env } } : {}),
     ...(rt?.hostEnvAllowlist?.length ? { hostEnvAllowlist: [...rt.hostEnvAllowlist] } : {}),
+    ...(rt?.mounts?.length && controlUrl ? { controlUrl } : {}),
   };
 }
 
@@ -1180,7 +1185,11 @@ export async function bootControlRuntime(
 
     const pruneMachineRuntimeCache = async (
       machineId: string,
-      pruneOpts?: Readonly<{ maxCacheGb?: number; all?: boolean }>,
+      pruneOpts?: Readonly<{
+        maxCacheGb?: number;
+        all?: boolean;
+        scope?: "images" | "artifacts" | "all";
+      }>,
     ): Promise<{ queued: true; machineId: string; jobId: string }> => {
       if (closed) {
         throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
@@ -1208,6 +1217,7 @@ export async function bootControlRuntime(
         ...(pruneOpts?.maxCacheGb !== undefined
           ? { THERMITE_PRUNE_MAX_CACHE_GB: String(pruneOpts.maxCacheGb) }
           : {}),
+        ...(pruneOpts?.scope ? { THERMITE_PRUNE_SCOPE: pruneOpts.scope } : {}),
       };
       await rawBus.dispatchJob(machineId, {
         jobId,
@@ -1215,9 +1225,214 @@ export async function bootControlRuntime(
         kind: "prune_cache",
         deviceIds: [],
         deadlineAt: Date.now() + 60_000,
+        ...(pruneOpts?.maxCacheGb !== undefined ? { maxCacheGb: pruneOpts.maxCacheGb } : {}),
+        ...(pruneOpts?.all ? { pruneAll: true } : {}),
+        ...(pruneOpts?.scope ? { pruneScope: pruneOpts.scope } : {}),
         ...(Object.keys(env).length ? { env } : {}),
       });
       return { queued: true, machineId, jobId };
+    };
+
+    const dispatchMachineArtifactOp = async (
+      providerId: string,
+      req: MachineArtifactOpRequest,
+    ): Promise<MachineArtifactOpResult> => {
+      if (closed) {
+        throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
+      }
+      const machineId = req.machineId;
+      const live = recordRef?.getState().machines[machineId];
+      let status: string | undefined = live?.status;
+      if (!status) {
+        const [row] = await sql<{ status: string }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        if (!row) {
+          throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
+        }
+        status = String(row.status);
+      }
+      if (status === "retired" || status === "offline") {
+        throw new ThermiteError(
+          "CONFLICT",
+          `Machine "${machineId}" is ${status} and cannot run artifact_op "${req.op}".`,
+        );
+      }
+      const effectiveProvider = req.providerId ?? providerId;
+      const explicitJobId = req.jobId?.trim();
+      const jobId = explicitJobId
+        ? explicitJobId
+        : req.idempotencyKey
+          ? `artifact_op:${effectiveProvider}:${req.op}:${req.idempotencyKey}`
+          : `artifact_op:${effectiveProvider}:${req.op}:${randomBytes(4).toString("hex")}`;
+      const timeoutMs = req.timeoutMs ?? 60_000;
+      const payload: JobDispatchPayload = {
+        jobId,
+        runId: "system",
+        kind: "artifact_op",
+        deviceIds: [],
+        deadlineAt: Date.now() + timeoutMs,
+        artifactOp: {
+          providerId: effectiveProvider,
+          op: req.op,
+          params: req.params ?? {},
+          ...(req.prepToken ? { prepToken: req.prepToken } : {}),
+        },
+      };
+      if (req.op === "set_storage_target") {
+        const ac = new AbortController();
+        const waiter = waitForJobResult(jobId, machineId, timeoutMs, ac.signal);
+        void waiter.catch(() => {});
+        try {
+          await rawBus.dispatchJob(machineId, payload);
+        } catch (err) {
+          const p = pendingJobs.get(jobId);
+          if (p) {
+            p.cleanup();
+            pendingJobs.delete(jobId);
+          }
+          throw err;
+        }
+        const res = await waiter;
+        return {
+          jobId,
+          machineId,
+          queued: false,
+          outcome: res.outcome,
+          ...(res.error ? { detail: sanitizeJobError(res.error) } : {}),
+          ...(res.artifactOpData ? { data: res.artifactOpData } : {}),
+        };
+      }
+      await rawBus.dispatchJob(machineId, payload);
+      return { jobId, machineId, queued: true };
+    };
+
+    const setMachineArtifactStorage = async (
+      machineId: string,
+      artifactStorage: ArtifactStorageTarget,
+    ): Promise<{
+      machineId: string;
+      artifactStorage: ArtifactStorageTarget;
+      previousStorage?: ArtifactStorageTarget;
+      updatedAt: string;
+    }> => {
+      if (closed) {
+        throw new ThermiteError("CONFLICT", "Control runtime is shutting down.");
+      }
+      const live = recordRef?.getState().machines[machineId];
+      let status: string | undefined = live?.status;
+      if (!status) {
+        const [row] = await sql<{ status: string }>`
+          SELECT status FROM thermite_machines WHERE machine_id = ${machineId}
+        `;
+        if (!row) {
+          throw new ThermiteError("NOT_FOUND", `Machine "${machineId}" not found.`);
+        }
+        status = String(row.status);
+      }
+      if (status === "retired" || status === "offline") {
+        throw new ThermiteError(
+          "CONFLICT",
+          `Machine "${machineId}" is ${status} and cannot change artifact storage.`,
+        );
+      }
+      if (live?.runtimeCapabilities?.artifactStorageLocked === true) {
+        throw new ThermiteError(
+          "FORBIDDEN",
+          `Artifact storage target on machine "${machineId}" is locked by runner policy.`,
+        );
+      }
+      if (live && live.activeJobs.length > 0) {
+        throw new ThermiteError(
+          "CONFLICT",
+          `Machine "${machineId}" has active jobs; wait for them to finish before changing artifact storage.`,
+        );
+      }
+      const previousStorage = live?.runtimeCapabilities?.artifactStorage;
+      const jobId = `artifact_op:core:set_storage_target:${machineId}:${randomBytes(4).toString("hex")}`;
+      const ac = new AbortController();
+      const waiter = waitForJobResult(jobId, machineId, 30_000, ac.signal);
+      void waiter.catch(() => {});
+      try {
+        await rawBus.dispatchJob(machineId, {
+          jobId,
+          runId: "system",
+          kind: "artifact_op",
+          deviceIds: [],
+          deadlineAt: Date.now() + 30_000,
+          artifactOp: {
+            providerId: "core",
+            op: "set_storage_target",
+            params: { artifactStorage },
+          },
+        });
+      } catch (err) {
+        const p = pendingJobs.get(jobId);
+        if (p) {
+          p.cleanup();
+          pendingJobs.delete(jobId);
+        }
+        throw err;
+      }
+      const res = await waiter;
+      if (res.outcome !== "ok") {
+        const errText = sanitizeJobError(res.error);
+        if (
+          res.errorCode === "FORBIDDEN" ||
+          (errText && /locked|lockArtifactStorage|forbidden/i.test(errText))
+        ) {
+          throw new ThermiteError(
+            "FORBIDDEN",
+            errText ||
+              `Artifact storage target on machine "${machineId}" is locked by runner policy.`,
+          );
+        }
+        if (
+          res.errorCode === "CONFLICT" ||
+          (errText && /active job|active ref|in use|busy|conflict/i.test(errText))
+        ) {
+          throw new ThermiteError(
+            "CONFLICT",
+            errText || `Machine "${machineId}" has active jobs; cannot switch artifact storage.`,
+          );
+        }
+        throw new ThermiteError(
+          "INTERNAL",
+          errText ||
+            `Runner "${machineId}" failed to update artifact storage target (${res.outcome}).`,
+        );
+      }
+      const prevFromRunner = res.artifactOpData?.previousStorage;
+      const resolvedPrev =
+        prevFromRunner === "container_volume" || prevFromRunner === "runner_host"
+          ? prevFromRunner
+          : previousStorage;
+      const curMachine = recordRef?.getState().machines[machineId];
+      if (recordRef && curMachine) {
+        await recordRef
+          .dispatch({
+            type: "machine.heartbeat",
+            machineId,
+            devices: curMachine.telemetry,
+            activeJobs: curMachine.activeJobs,
+            runtimeCapabilities: res.runtimeCapabilities ?? {
+              ...(curMachine.runtimeCapabilities ?? {}),
+              artifactStorage,
+            },
+            ...(res.artifacts !== undefined
+              ? { artifacts: res.artifacts }
+              : curMachine.artifacts !== undefined
+                ? { artifacts: curMachine.artifacts }
+                : {}),
+          })
+          .catch(() => {});
+      }
+      return {
+        machineId,
+        artifactStorage,
+        ...(resolvedPrev ? { previousStorage: resolvedPrev } : {}),
+        updatedAt: new Date().toISOString(),
+      };
     };
 
     const handleJobResult = async (msg: JobResultMessage) => {
@@ -1264,6 +1479,34 @@ export async function bootControlRuntime(
             ...(msg.artifacts !== undefined ? { artifacts: msg.artifacts } : {}),
           })
           .catch(() => {});
+        return;
+      }
+      if (
+        recordRef &&
+        !closed &&
+        (msg.runtimeCapabilities !== undefined || msg.artifacts !== undefined)
+      ) {
+        const m = recordRef.getState().machines[msg.machineId];
+        if (m) {
+          await recordRef
+            .dispatch({
+              type: "machine.heartbeat",
+              machineId: msg.machineId,
+              devices: m.telemetry,
+              activeJobs: m.activeJobs,
+              ...(msg.runtimeCapabilities !== undefined
+                ? { runtimeCapabilities: msg.runtimeCapabilities }
+                : m.runtimeCapabilities !== undefined
+                  ? { runtimeCapabilities: m.runtimeCapabilities }
+                  : {}),
+              ...(msg.artifacts !== undefined
+                ? { artifacts: msg.artifacts }
+                : m.artifacts !== undefined
+                  ? { artifacts: m.artifacts }
+                  : {}),
+            })
+            .catch(() => {});
+        }
       }
     };
 
@@ -1931,7 +2174,7 @@ export async function bootControlRuntime(
         ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
         forbiddenRoots: [worktreesDir],
       });
-      const dispatchRuntime = buildJobDispatchRuntime(epochManifest, snapshot);
+      const dispatchRuntime = buildJobDispatchRuntime(epochManifest, snapshot, serverUrl);
       let needsCoordinatorRestart = false;
 
       try {
@@ -1947,6 +2190,33 @@ export async function bootControlRuntime(
             }
             return rec.dispatch(ev);
           },
+        };
+        const attachArtifactPrepToken = async (
+          baseRuntime: JobDispatchRuntime | undefined,
+          targetJobId: string,
+          targetMachineId: string,
+          ttlMs: number,
+        ): Promise<JobDispatchRuntime | undefined> => {
+          if (!baseRuntime?.mounts?.length || !realPluginHost) return baseRuntime;
+          const providerIds = new Set<string>();
+          for (const mount of baseRuntime.mounts) {
+            if (mount.provider) providerIds.add(mount.provider);
+          }
+          for (const pid of providerIds) {
+            const providerMounts = baseRuntime.mounts.filter((m) => m.provider === pid);
+            const tok = await realPluginHost
+              .issueArtifactPrepToken(pid, {
+                jobId: targetJobId,
+                machineId: targetMachineId,
+                mounts: providerMounts,
+                ttlMs: Math.max(60_000, ttlMs + 60_000),
+              })
+              .catch(() => null);
+            if (tok) {
+              return { ...baseRuntime, artifactPrepToken: tok };
+            }
+          }
+          return baseRuntime;
         };
         const runJob: JobRunner = async (
           job: JobSpec,
@@ -2038,6 +2308,12 @@ export async function bootControlRuntime(
                   THERMITE_JOB_ROLE: ctx.role ?? "goal_check",
                   ...(ctx.caseName ? { THERMITE_CASE: ctx.caseName } : {}),
                 };
+            const jobRuntime = await attachArtifactPrepToken(
+              dispatchRuntime,
+              jobId,
+              targetMid,
+              timeoutMs,
+            );
             const payload: JobDispatchPayload = {
               ...job,
               jobId,
@@ -2047,7 +2323,7 @@ export async function bootControlRuntime(
               jobToken,
               ...(builtCmd ? { command: builtCmd.command } : {}),
               ...(hasMultiSteps ? { steps: ctx.steps } : {}),
-              ...(dispatchRuntime ? { runtime: dispatchRuntime } : {}),
+              ...(jobRuntime ? { runtime: jobRuntime } : {}),
               env,
               limits,
             };
@@ -2116,6 +2392,7 @@ export async function bootControlRuntime(
             throw err;
           } finally {
             if (jobToken) srv.jobTokens.revoke(jobToken);
+            await realPluginHost?.revokeArtifactPrepTokensForJob(jobId).catch(() => {});
           }
         };
 
@@ -2137,6 +2414,174 @@ export async function bootControlRuntime(
           judgeEpoch: coordinatorEpoch,
           campaignRevision: activeRevision,
         });
+
+        // Pre-baseline runtime/artifact resync when Edit Run Config changed runtime.mounts
+        const pendingSync = rec.getState().runs[runId]?.pendingArtifactSync;
+        if (pendingSync && pendingSync.judgeEpoch === coordinatorEpoch) {
+          const nextMounts = epochManifest.runtime?.mounts ?? [];
+          if (nextMounts.length === 0) {
+            await rec
+              .dispatch({
+                type: "run.runtime_prepare_updated",
+                runId,
+                status: "ready",
+                stage: "ready",
+                machineId: machine.machineId,
+                detail: "Removed runtime mounts cleared before epoch baseline.",
+              })
+              .catch(() => {});
+          } else {
+            const syncResources = rec.getState().runs[runId]?.config.resources;
+            const pinnedAllocs = getMachineAllocations(syncResources);
+            const stNow = rec.getState();
+            const targetMachines: MachineState[] = [];
+            if (pinnedAllocs.length > 0) {
+              for (const alloc of pinnedAllocs) {
+                const tm = stNow.machines[alloc.machineId];
+                if (tm && isMachineEligible(tm)) targetMachines.push(tm);
+              }
+            }
+            if (targetMachines.length === 0) targetMachines.push(machine);
+
+            const initialArtProgress = nextMounts.map((m) => ({
+              artifact: m.artifact,
+              ...(m.provider ? { provider: m.provider } : {}),
+              stage: "pending" as const,
+              ...(m.digest ? { digest: m.digest } : {}),
+            }));
+            await rec
+              .dispatch({
+                type: "run.runtime_prepare_updated",
+                runId,
+                status: "preparing",
+                stage: "prepare_artifacts",
+                machineId: targetMachines[0]?.machineId ?? machine.machineId,
+                ...(targetMachines[0]?.runtimeCapabilities?.artifactStorage
+                  ? { storageTarget: targetMachines[0].runtimeCapabilities.artifactStorage }
+                  : {}),
+                artifacts: initialArtProgress,
+                detail: `Resyncing ${nextMounts.length} runtime mount(s) before Epoch ${coordinatorEpoch} baseline.`,
+              })
+              .catch(() => {});
+
+            const syncCommitRef =
+              rec.getState().runs[runId]?.epochBaseline?.baseCommitRef ||
+              initialRun.epochBaseCommitRef ||
+              "HEAD";
+            const syncTimeoutMs =
+              opts.jobTimeoutMs ??
+              epochManifest.runtime?.prepareTimeoutMs ??
+              rec.getState().runs[runId]?.config.defaultJobTimeoutMs ??
+              DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+            let lastPrepRes: JobResultMessage | undefined;
+            for (const tm of targetMachines) {
+              if (signal.aborted || closed) return;
+              const prepJobId = scopeJobId(`job:${runId}:prep_${coordinatorEpoch}_${tm.machineId}`);
+              const tmSlice =
+                getAllocationForMachine(syncResources, tm.machineId) ??
+                (!syncResources?.machines?.length ? syncResources : undefined);
+              const tmDeviceIds = resolveDeviceIdsForMachine(tm, epochManifest.device, tmSlice);
+              let prepToken = "";
+              try {
+                prepToken = srv.jobTokens.issue({
+                  jobId: prepJobId,
+                  machineId: tm.machineId,
+                  repoId: repo.repoId,
+                  ttlMs: Math.max(30_000, syncTimeoutMs + 15_000),
+                });
+                const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
+                const prepRuntime = await attachArtifactPrepToken(
+                  dispatchRuntime,
+                  prepJobId,
+                  tm.machineId,
+                  syncTimeoutMs,
+                );
+                const prepPayload: JobDispatchPayload = {
+                  jobId: prepJobId,
+                  runId,
+                  laneId: "prepare-runtime",
+                  deviceIds: tmDeviceIds,
+                  kind: "experiment",
+                  commitRef: syncCommitRef,
+                  deadlineAt: Date.now() + syncTimeoutMs,
+                  repoUrl,
+                  jobToken: prepToken,
+                  command: ["true"],
+                  ...(prepRuntime ? { runtime: prepRuntime } : {}),
+                  env: { THERMITE_JOB_ROLE: "prepare_runtime" },
+                };
+                const waiter = waitForJobResult(prepJobId, tm.machineId, syncTimeoutMs, signal);
+                void waiter.catch(() => {});
+                try {
+                  await rawBus.dispatchJob(tm.machineId, prepPayload);
+                } catch (dispatchErr) {
+                  const p = pendingJobs.get(prepJobId);
+                  if (p) {
+                    p.cleanup();
+                    pendingJobs.delete(prepJobId);
+                  }
+                  throw dispatchErr;
+                }
+                const prepRes = await waiter;
+                lastPrepRes = prepRes;
+                if (prepRes.outcome !== "ok") {
+                  const errText =
+                    sanitizeJobError(prepRes.error) ||
+                    `prepare_runtime failed (${prepRes.outcome}) on machine "${tm.machineId}"`;
+                  await rec
+                    .dispatch({
+                      type: "run.runtime_prepare_updated",
+                      runId,
+                      status: "failed",
+                      stage: "prepare_artifacts",
+                      machineId: tm.machineId,
+                      ...(tm.runtimeCapabilities?.artifactStorage
+                        ? { storageTarget: tm.runtimeCapabilities.artifactStorage }
+                        : {}),
+                      detail: errText,
+                    })
+                    .catch(() => {});
+                  await blockRun(
+                    runId,
+                    `Artifact resync failed before Epoch ${coordinatorEpoch} baseline on "${tm.machineId}": ${errText}.`,
+                    "artifact_sync",
+                    "artifact_sync_failed",
+                  );
+                  return;
+                }
+              } finally {
+                if (prepToken) srv.jobTokens.revoke(prepToken);
+                await realPluginHost?.revokeArtifactPrepTokensForJob(prepJobId).catch(() => {});
+              }
+            }
+            const readyArtifacts = nextMounts.map((m) => ({
+              artifact: m.artifact,
+              ...(m.provider ? { provider: m.provider } : {}),
+              stage: "cached" as const,
+              ...(m.digest ? { digest: m.digest } : {}),
+            }));
+            await rec
+              .dispatch({
+                type: "run.runtime_prepare_updated",
+                runId,
+                status: "ready",
+                stage: "ready",
+                machineId: machine.machineId,
+                ...(machine.runtimeCapabilities?.artifactStorage
+                  ? { storageTarget: machine.runtimeCapabilities.artifactStorage }
+                  : {}),
+                ...(lastPrepRes?.runtimeImageDigest
+                  ? { imageDigest: lastPrepRes.runtimeImageDigest }
+                  : {}),
+                ...(lastPrepRes?.runtimeCacheHit !== undefined
+                  ? { cacheHit: lastPrepRes.runtimeCacheHit }
+                  : {}),
+                artifacts: readyArtifacts,
+                detail: `Staged ${nextMounts.length} runtime mount(s) for Epoch ${coordinatorEpoch}.`,
+              })
+              .catch(() => {});
+          }
+        }
 
         // Judge-only Epoch Baseline before dispatching any worker LLM turn
         const pendingBaseline = rec.getState().runs[runId]?.epochBaseline;
@@ -3046,6 +3491,7 @@ export async function bootControlRuntime(
       onPluginSetEnabled,
       onReverifyMachine: reverifyMachineWall,
       onPruneMachineCache: pruneMachineRuntimeCache,
+      onSetMachineArtifactStorage: setMachineArtifactStorage,
       onTerminalInput: (input) => steeringRegistry.steer(input),
       getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
       liveBuffer: runLiveBuffer,
@@ -3100,6 +3546,7 @@ export async function bootControlRuntime(
         doorRef?.registerPluginActions(p, wrapped);
       },
       unregisterPluginActions: (p) => doorRef?.unregisterPluginActions(p),
+      dispatchMachineArtifactOp,
     });
     const pluginHost: PluginHost = {
       ...rawPluginHost,

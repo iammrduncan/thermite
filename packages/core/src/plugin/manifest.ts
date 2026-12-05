@@ -9,7 +9,8 @@ const S2 = [
   "setup.section",
   "compute.add_machine",
 ] as const;
-export const PLUGIN_UI_SLOTS = [...S1, ...S2] as const;
+const S3 = ["runtime.artifacts", "compute.machine.summary", "compute.machine.detail"] as const;
+export const PLUGIN_UI_SLOTS = [...S1, ...S2, ...S3] as const;
 export type PluginUiSlot = (typeof PLUGIN_UI_SLOTS)[number];
 export const PLUGIN_NAME_RE = /^[a-z][a-z0-9-]*$/;
 export const CAMPAIGN_MODE_RE = /^[a-z][a-z0-9_-]{0,63}$/;

@@ -1,6 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import { ProviderMark } from "@iammrduncan/magnesium/providers";
+import type { ThermiteClient } from "@thermite/core/client";
 import {
   CheckIcon,
   CopyIcon,
@@ -29,10 +30,13 @@ import {
 } from "./CampaignFields.tsx";
 import {
   isAllEditablePaths,
+  mergeRuntimeSlotIntoDraft,
   parseEditablePathsFromYaml,
   parseEditablePathsInput,
+  runtimeDraftToSlotSpec,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
+import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import { formatUsageCompact, formatUsageTooltip, notifyRunsChanged } from "./ui.tsx";
 
 const DEFAULT_STAGES = [
@@ -333,22 +337,30 @@ function BootstrapThinkingLog({
 
 export function BootstrapView({
   run,
+  client,
+  machines,
   providers,
   catalog,
   onRefresh,
   onOpenModelPicker,
   onCancelRun,
+  onNavigate,
   busyAction,
 }: {
   run: Api.RunDetail;
+  client?: ThermiteClient;
+  machines?: readonly Api.MachineSummary[];
   providers: readonly Api.ProviderRecord[];
   catalog?: readonly Api.ProviderCatalogItem[];
   onRefresh: () => void;
   onOpenModelPicker: () => void;
   onCancelRun: () => void;
+  onNavigate?: (hash: string) => void;
   busyAction?: string;
 }) {
   const id = useId();
+  const effectiveClient = useMemo(() => client ?? Api.createAppClient(), [client]);
+  const artifactSlots = usePluginSlots("runtime.artifacts");
   const isBootstrapping = run.status === "bootstrapping";
   const bootstrap = run.bootstrap;
   const proposal = bootstrap?.proposal;
@@ -809,7 +821,7 @@ export function BootstrapView({
             ) : (
               <>
                 {modeReqs.supportsRuntimeConfig && (
-                  <div className="border-b pb-4">
+                  <div className="flex flex-col gap-3 border-b pb-4">
                     <RuntimeFields
                       idPrefix={`${id}-boot-rt`}
                       value={edits.runtime}
@@ -820,6 +832,33 @@ export function BootstrapView({
                       showJudgeSnapshotNotice
                       testIdPrefix="boot-rt"
                     />
+                    {artifactSlots.length > 0 && (
+                      <div
+                        className="flex flex-col gap-3"
+                        data-testid="bootstrap-runtime-artifacts-slot"
+                      >
+                        {artifactSlots.map((slot) => (
+                          <PluginErrorBoundary key={slot.id} pluginName={slot.pluginName}>
+                            {slot.render({
+                              client: effectiveClient,
+                              pluginId: slot.id,
+                              surface: "bootstrap",
+                              mode: run.mode,
+                              device: proposal?.device,
+                              machines: machines ?? [],
+                              runtime: runtimeDraftToSlotSpec(edits.runtime),
+                              onRuntimeChange: (next) =>
+                                setEdits((p) => ({
+                                  ...p,
+                                  runtime: mergeRuntimeSlotIntoDraft(p.runtime, next),
+                                })),
+                              disabled: Boolean(submitting),
+                              navigate: onNavigate,
+                            })}
+                          </PluginErrorBoundary>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 

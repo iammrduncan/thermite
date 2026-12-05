@@ -1,13 +1,26 @@
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { chmod, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fromSeed } from "@nats-io/nkeys";
-import type { DevicePlugin, PluginApi, WallPlugin } from "@thermite/core/plugin";
+import type { ArtifactStorageTarget } from "@thermite/core/machine";
+import type {
+  DevicePlugin,
+  PluginApi,
+  RuntimeArtifactProvider,
+  WallBoundary,
+  WallPlugin,
+} from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import type { RunnerConfigFile } from "./join.ts";
 import { createNatsRunnerBus, type RunnerBus, type RunnerTransportFactory } from "./nats.ts";
-import type { RunnerRuntimePolicy, RuntimeProvisioner } from "./runtime-provisioner.ts";
+import {
+  DEFAULT_MAX_ARTIFACT_CACHE_GB,
+  DEFAULT_MIN_FREE_DISK_GB,
+  type RunnerRuntimePolicy,
+  type RuntimeProvisioner,
+} from "./runtime-provisioner.ts";
 import {
   createHostWallPlugin,
   createWallContainerPlugin,
@@ -15,6 +28,23 @@ import {
   type WallHostOptions,
 } from "./wall/index.ts";
 import { createRunnerWorker, type RunnerDevicePlugin } from "./worker.ts";
+
+export type RunnerArtifactProviderContext = Readonly<{
+  workRoot: string;
+  artifactCacheDir: string;
+  machineId: string;
+  controlUrl: string;
+  storageTarget: ArtifactStorageTarget;
+  wallBoundary: WallBoundary;
+  maxArtifactCacheGb: number;
+  minFreeDiskGb: number;
+  settings: Readonly<Record<string, unknown>>;
+  policy: RunnerRuntimePolicy;
+}>;
+
+export type RunnerArtifactProviderFactory = (
+  ctx: RunnerArtifactProviderContext,
+) => RuntimeArtifactProvider | Promise<RuntimeArtifactProvider>;
 
 export type RunnerDaemonOptions = Readonly<{
   configDir: string;
@@ -33,6 +63,7 @@ export type RunnerDaemonOptions = Readonly<{
   bus?: RunnerBus;
   wall?: WallPlugin;
   devicePlugins?: readonly RunnerDevicePlugin[];
+  artifactProviders?: readonly RuntimeArtifactProvider[];
   gitProbe?: GitProbeFn;
 }>;
 
@@ -65,6 +96,38 @@ function createStderrErrorLogger(
     recent.set(ctx, { msg, at: now, suppressed: 0 });
     process.stderr.write(`[thermite-runner] ${ctx}: ${msg}${suffix}\n`);
   };
+}
+
+function parsePluginSlugs(
+  raw: unknown,
+  field: string,
+  configPath: string,
+): readonly string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw) || raw.some((x) => typeof x !== "string" || !PLUGIN_RE.test(x.trim()))) {
+    throw new Error(`Runner config at ${configPath} has invalid "${field}" field`);
+  }
+  const list = [...new Set(raw.map((x) => (x as string).trim()).filter(Boolean))];
+  return list.length > 0 ? list : undefined;
+}
+
+function parsePluginSettings(
+  raw: unknown,
+  field: string,
+  configPath: string,
+): Record<string, Record<string, unknown>> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Runner config at ${configPath} has invalid "${field}" field`);
+  }
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!PLUGIN_RE.test(k.trim()) || !v || typeof v !== "object" || Array.isArray(v)) {
+      throw new Error(`Runner config at ${configPath} has invalid "${field}.${k}" entry`);
+    }
+    out[k.trim()] = { ...(v as Record<string, unknown>) };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
@@ -107,17 +170,9 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     const list = [...new Set(obj.allowedDevices.map((x) => (x as string).trim()).filter(Boolean))];
     if (list.length > 0) allowedDevices = list;
   }
-  let devicePlugins: readonly string[] | undefined;
-  if (obj.devicePlugins !== undefined && obj.devicePlugins !== null) {
-    if (
-      !Array.isArray(obj.devicePlugins) ||
-      obj.devicePlugins.some((x) => typeof x !== "string" || !PLUGIN_RE.test(x.trim()))
-    ) {
-      throw new Error(`Runner config at ${path} has invalid "devicePlugins" field`);
-    }
-    const list = [...new Set(obj.devicePlugins.map((x) => (x as string).trim()).filter(Boolean))];
-    if (list.length > 0) devicePlugins = list;
-  }
+  const devicePlugins = parsePluginSlugs(obj.devicePlugins, "devicePlugins", path);
+  const artifactPlugins = parsePluginSlugs(obj.artifactPlugins, "artifactPlugins", path);
+  const pluginSettings = parsePluginSettings(obj.pluginSettings, "pluginSettings", path);
   let runtimePolicy: RunnerRuntimePolicy | undefined;
   if (obj.runtimePolicy !== undefined && obj.runtimePolicy !== null) {
     if (typeof obj.runtimePolicy !== "object" || Array.isArray(obj.runtimePolicy)) {
@@ -132,6 +187,12 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       }
       return val.map((x) => (x as string).trim()).filter(Boolean);
     };
+    const nonNegNum = (key: string): number | undefined => {
+      const val = rp[key];
+      if (val === undefined || val === null) return undefined;
+      if (typeof val === "number" && Number.isFinite(val) && val >= 0) return val;
+      throw new Error(`Runner config at ${path} has invalid "runtimePolicy.${key}"`);
+    };
     const imagePolicyMode =
       rp.imagePolicyMode === undefined
         ? undefined
@@ -140,6 +201,16 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
           : (() => {
               throw new Error(
                 `Runner config at ${path} has invalid "runtimePolicy.imagePolicyMode"`,
+              );
+            })();
+    const artifactStorage =
+      rp.artifactStorage === undefined || rp.artifactStorage === null
+        ? undefined
+        : rp.artifactStorage === "container_volume" || rp.artifactStorage === "runner_host"
+          ? rp.artifactStorage
+          : (() => {
+              throw new Error(
+                `Runner config at ${path} has invalid "runtimePolicy.artifactStorage"`,
               );
             })();
     const allowedImages = strArr("allowedImages");
@@ -157,14 +228,19 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
         artifacts[k] = v.trim();
       }
     }
-    const maxCacheGb =
-      rp.maxCacheGb === undefined
-        ? undefined
-        : typeof rp.maxCacheGb === "number" && Number.isFinite(rp.maxCacheGb) && rp.maxCacheGb >= 0
-          ? rp.maxCacheGb
-          : (() => {
-              throw new Error(`Runner config at ${path} has invalid "runtimePolicy.maxCacheGb"`);
-            })();
+    const maxCacheGb = nonNegNum("maxCacheGb");
+    const maxArtifactCacheGb = nonNegNum("maxArtifactCacheGb");
+    const minFreeDiskGb = nonNegNum("minFreeDiskGb");
+    const rpArtifactPlugins = parsePluginSlugs(
+      rp.artifactPlugins,
+      "runtimePolicy.artifactPlugins",
+      path,
+    );
+    const rpPluginSettings = parsePluginSettings(
+      rp.pluginSettings,
+      "runtimePolicy.pluginSettings",
+      path,
+    );
     runtimePolicy = {
       ...(imagePolicyMode ? { imagePolicyMode } : {}),
       ...(allowedImages ? { allowedImages } : {}),
@@ -177,6 +253,14 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
       ...(maxCacheGb !== undefined ? { maxCacheGb } : {}),
       ...(artifacts ? { artifacts } : {}),
       ...(allowedHostEnv ? { allowedHostEnv } : {}),
+      ...(artifactStorage ? { artifactStorage } : {}),
+      ...(typeof rp.lockArtifactStorage === "boolean"
+        ? { lockArtifactStorage: rp.lockArtifactStorage }
+        : {}),
+      ...(maxArtifactCacheGb !== undefined ? { maxArtifactCacheGb } : {}),
+      ...(minFreeDiskGb !== undefined ? { minFreeDiskGb } : {}),
+      ...(rpArtifactPlugins ? { artifactPlugins: rpArtifactPlugins } : {}),
+      ...(rpPluginSettings ? { pluginSettings: rpPluginSettings } : {}),
     };
   }
   return {
@@ -187,6 +271,8 @@ function parseRunnerConfig(raw: string, path: string): RunnerConfigFile {
     ...(transport ? { transport } : {}),
     ...(allowedDevices ? { allowedDevices } : {}),
     ...(devicePlugins ? { devicePlugins } : {}),
+    ...(artifactPlugins ? { artifactPlugins } : {}),
+    ...(pluginSettings ? { pluginSettings } : {}),
     ...(runtimePolicy ? { runtimePolicy } : {}),
     wallPlugin: wallPlugin || "wall-container",
     wallVersion: wallVersion || "1.0.0",
@@ -197,11 +283,11 @@ const PLUGIN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export async function loadRunnerPluginModule(
   slug: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
-  kind: "transport" | "device" = "transport",
+  kind: "transport" | "device" | "artifact" = "transport",
 ): Promise<Record<string, unknown> | undefined> {
   if (!PLUGIN_RE.test(slug)) throw new Error(`Invalid runner plugin "${slug}".`);
   const f =
-    kind === "device"
+    kind === "device" || kind === "artifact"
       ? ["src/runner-adapter.ts", "dist/runner-adapter.js", "src/index.ts", "dist/index.js"]
       : ["src/runner-adapter.ts", "dist/runner-adapter.js"];
   const pkgSpec =
@@ -219,6 +305,42 @@ export async function loadRunnerPluginModule(
     if (p) throw err;
     return undefined;
   }
+}
+
+function isRuntimeArtifactProvider(val: unknown): val is RuntimeArtifactProvider {
+  if (!val || typeof val !== "object") return false;
+  const obj = val as Record<string, unknown>;
+  return (
+    typeof obj.id === "string" &&
+    obj.id.length > 0 &&
+    typeof obj.version === "string" &&
+    typeof obj.listArtifacts === "function" &&
+    typeof obj.resolveArtifact === "function"
+  );
+}
+
+export async function loadRunnerArtifactPlugin(
+  slug: string,
+  ctx: RunnerArtifactProviderContext,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<RuntimeArtifactProvider | undefined> {
+  const mod = await loadRunnerPluginModule(slug, env, "artifact");
+  if (!mod) return undefined;
+  const candidate =
+    mod.createRunnerArtifactProvider ??
+    mod.createArtifactProvider ??
+    mod.artifactProvider ??
+    Object.entries(mod).find(
+      ([k, v]) => /^create[A-Z].*ArtifactProvider$/.test(k) && typeof v === "function",
+    )?.[1] ??
+    mod.default;
+  if (typeof candidate === "function") {
+    const created = await (candidate as RunnerArtifactProviderFactory)(ctx);
+    if (isRuntimeArtifactProvider(created)) return created;
+    throw new Error(`Runner artifact plugin "${slug}" factory returned invalid provider.`);
+  }
+  if (isRuntimeArtifactProvider(candidate)) return candidate;
+  return undefined;
 }
 
 export async function loadRunnerDevicePlugin(
@@ -412,16 +534,73 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     close: () => bus.close(),
   };
 
+  const workRoot = opts.workRoot ?? join(configDir, "work");
+  const controlUrl = active?.loopbackControlUrl ?? cfg.controlUrl;
+  let artifactProviders: readonly RuntimeArtifactProvider[];
+  if (opts.artifactProviders) {
+    artifactProviders = opts.artifactProviders;
+  } else {
+    const artSlugs = [
+      ...new Set([...(cfg.artifactPlugins ?? []), ...(effectivePolicy?.artifactPlugins ?? [])]),
+    ];
+    const mergedSettings: Record<string, Record<string, unknown>> = {
+      ...(cfg.pluginSettings ?? {}),
+      ...(effectivePolicy?.pluginSettings ?? {}),
+    };
+    const defaultStorage: ArtifactStorageTarget =
+      effectivePolicy?.artifactStorage ??
+      (wall.capabilities.boundary === "container" ? "container_volume" : "runner_host");
+    const loadedArt: RuntimeArtifactProvider[] = [];
+    const seenArtIds = new Set<string>();
+    for (const artSlug of artSlugs) {
+      const provider = await loadRunnerArtifactPlugin(artSlug, {
+        workRoot,
+        artifactCacheDir: join(workRoot, "artifacts", artSlug),
+        machineId: cfg.machineId,
+        controlUrl,
+        storageTarget: defaultStorage,
+        wallBoundary: wall.capabilities.boundary,
+        maxArtifactCacheGb: effectivePolicy?.maxArtifactCacheGb ?? DEFAULT_MAX_ARTIFACT_CACHE_GB,
+        minFreeDiskGb: effectivePolicy?.minFreeDiskGb ?? DEFAULT_MIN_FREE_DISK_GB,
+        settings: mergedSettings[artSlug] ?? {},
+        policy: effectivePolicy ?? {},
+      });
+      if (!provider) {
+        throw new Error(`Runner artifact plugin "${artSlug}" is not installed.`);
+      }
+      if (!seenArtIds.has(provider.id)) {
+        seenArtIds.add(provider.id);
+        loadedArt.push(provider);
+      }
+    }
+    artifactProviders = loadedArt;
+  }
+
+  const persistRuntimePolicy = async (nextPolicy: RunnerRuntimePolicy): Promise<void> => {
+    const latestRaw = await readFile(configPath, "utf8");
+    const latestObj = JSON.parse(latestRaw) as Record<string, unknown>;
+    const updated = { ...latestObj, runtimePolicy: nextPolicy };
+    const tmpPath = `${configPath}.${randomBytes(4).toString("hex")}.tmp`;
+    await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await chmod(tmpPath, 0o600);
+    await rename(tmpPath, configPath);
+  };
+
   const worker = createRunnerWorker({
     machineId: cfg.machineId,
-    controlUrl: active?.loopbackControlUrl ?? cfg.controlUrl,
+    controlUrl,
     ...(active?.forceControlGitProxy ? { forceControlGitProxy: true } : {}),
     bus: workerBus,
     wall,
-    workRoot: opts.workRoot ?? join(configDir, "work"),
+    workRoot,
     devicePlugins,
+    ...(artifactProviders.length ? { artifactProviders } : {}),
     ...(effectivePolicy ? { runtimePolicy: effectivePolicy } : {}),
     ...(opts.runtimeProvisioner ? { runtimeProvisioner: opts.runtimeProvisioner } : {}),
+    persistRuntimePolicy,
     dedupStatePath: join(configDir, "dedup.json"),
     heartbeatIntervalMs: opts.heartbeatIntervalMs ?? 5_000,
     pollTimeoutMs: opts.pollTimeoutMs ?? 5_000,

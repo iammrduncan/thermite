@@ -1,0 +1,24 @@
+{
+  "name": "@thermite/plugin-machinelearning-models",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned Hugging Face & URL ML model provisioning, local on-disk model discovery, and content-addressed read-only weight caching for offline containers.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./runner": "./src/runner-adapter.ts",
+    "./ui": "./ui/index.ts",
+    "./ui/client": "./ui/client.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@thermite/core": "*",
+    "zod": "^4.6.7"
+  }
+}

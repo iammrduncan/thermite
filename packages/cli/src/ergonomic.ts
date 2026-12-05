@@ -564,12 +564,24 @@ function formatEditResult(r: EditOut): S {
     r.revision === r.previousRevision ? r.revision : `${r.previousRevision}->${r.revision}`;
   const ep = r.epochBumped ? `${r.previousJudgeEpoch}->${r.judgeEpoch} (new epoch)` : r.judgeEpoch;
   const rs = r.resolvedNeedIds.length ? `, resolved: ${r.resolvedNeedIds.join(", ")}` : "";
+  const syncLines = (r.artifactSyncPreview ?? []).map((p) => {
+    const label = p.machineName || p.machineId;
+    const parts = [
+      p.cachedCount > 0 ? `${p.cachedCount} cached` : "",
+      p.downloadCount > 0
+        ? `${p.downloadCount} will download${p.downloadBytes ? ` (${fmtBytes(p.downloadBytes)})` : ""}`
+        : "",
+      p.missingArtifacts.length > 0 ? `${p.missingArtifacts.length} missing` : "",
+    ].filter(Boolean);
+    return `${label}: ${parts.join(", ") || "no mounts"}`;
+  });
   const head = formatKeyValue([
     ["runId", r.runId],
     ["revision", `${rev} (${r.dryRun ? "dry-run" : "applied"}, tier: ${r.appliedTier})`],
     ["judgeEpoch", `${ep}${r.requiresRebaseline ? " (re-baseline required)" : ""}`],
     ["status", `${r.status}${r.resumed ? " (resumed)" : ""}${rs}`],
     ["changedFields", r.changedFields.join(", ") || "(none)"],
+    ["artifactSync", syncLines.length ? syncLines.join("; ") : undefined],
     ["warnings", r.warnings.join("; ") || undefined],
   ]);
   return `${head}${r.unifiedDiff.trimEnd() ? `\n\n${r.unifiedDiff.trimEnd()}` : ""}\n`;

@@ -278,6 +278,12 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       machineId: i.machineId,
       jobId: "prune-1",
     }),
+    "machines.set_artifact_storage": (i) => ({
+      machineId: i.machineId,
+      artifactStorage: i.artifactStorage,
+      previousStorage: "container_volume",
+      updatedAt: "2026-12-05T05:00:00Z",
+    }),
     "machines.drain": (i) => ({ machineId: i.machineId, status: "draining" }),
     "machines.retire": (i) => ({ machineId: i.machineId, status: "retired" }),
     "kb.collections_list": () => ({ collections: [sampleCollection] }),
@@ -475,7 +481,8 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
     devices: [{ id: "gpu-0", kind: "cuda", name: "GPU 0", capabilities: ["fp16"] }],
   },
   "machines.reverify": { machineId: "m-1" },
-  "machines.prune_runtime_cache": { machineId: "m-1", maxCacheGb: 20 },
+  "machines.prune_runtime_cache": { machineId: "m-1", maxCacheGb: 20, scope: "all" },
+  "machines.set_artifact_storage": { machineId: "m-1", artifactStorage: "runner_host" },
   "machines.drain": { machineId: "m-1", reason: "reboot" },
   "machines.retire": { machineId: "m-1", reason: "retired" },
   "kb.collections_list": { kind: "shared" },
@@ -514,7 +521,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 58);
+    assert.equal(CORE_ACTIONS.length, 59);
 
     const names = new Set<string>();
     const routes = new Set<string>();

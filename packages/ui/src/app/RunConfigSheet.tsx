@@ -42,14 +42,17 @@ import {
   type GuardDraft,
   isAllEditablePaths,
   type MetricDraft,
+  mergeRuntimeSlotIntoDraft,
   nextRowKey,
   parseEditablePathsInput,
   type RuntimeDraft,
   runtimeDraftToInput,
+  runtimeDraftToSlotSpec,
   runtimeSpecToDraft,
   STANDARD_DEVICE_POOLS,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
+import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
 import { ResourceAllocationPicker } from "./ResourceAllocationPicker.tsx";
 import {
   buildCloneCampaignPayload,
@@ -253,6 +256,7 @@ export function RunConfigSheet({
   onNavigate?: (hash: string) => void;
 }) {
   const id = useId();
+  const artifactSlots = usePluginSlots("runtime.artifacts");
   const [loading, setLoading] = useState(false);
   const [loadErr, setLoadErr] = useState("");
   const [campaign, setCampaign] = useState<Api.RunCampaignInfo | null>(null);
@@ -1261,6 +1265,68 @@ export function RunConfigSheet({
                   </M.Callout>
                 )}
 
+                {(dryRunPreview?.artifactSyncPreview?.length ?? 0) > 0 && (
+                  <div className="flex flex-col gap-1.5" data-testid="config-artifact-sync-preview">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-foreground">
+                        Per-machine artifact resync plan (before Epoch {activeEpoch + 1} baseline)
+                      </span>
+                      <span className="font-mono text-[11px] text-quiet">prepare_artifacts</span>
+                    </div>
+                    <M.HairlineList>
+                      {(dryRunPreview?.artifactSyncPreview ?? []).map((entry) => {
+                        const hasMissing = entry.missingArtifacts.length > 0;
+                        const willDownload = entry.downloadCount > 0;
+                        const dlBytes = entry.downloadBytes ?? 0;
+                        const tone: M.Tone = hasMissing
+                          ? "wrong"
+                          : willDownload
+                            ? "working"
+                            : "good";
+                        const storageBadge =
+                          entry.storageTarget === "runner_host"
+                            ? "runner host"
+                            : entry.storageTarget === "container_volume"
+                              ? "container volume"
+                              : undefined;
+                        return (
+                          <div
+                            key={entry.machineId}
+                            className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-semibold text-foreground">
+                                  {entry.machineName || entry.machineId}
+                                </span>
+                                {storageBadge && (
+                                  <span className="rounded-sm border border-border bg-sidebar px-1.5 py-0.5 font-mono text-[10px] text-quiet">
+                                    {storageBadge}
+                                  </span>
+                                )}
+                              </div>
+                              {hasMissing && (
+                                <div className="mt-0.5 text-[11px] text-wrong">
+                                  Missing: {entry.missingArtifacts.join(", ")}
+                                </div>
+                              )}
+                            </div>
+                            <M.Status tone={tone}>
+                              {hasMissing
+                                ? `${entry.missingArtifacts.length} missing`
+                                : willDownload
+                                  ? dlBytes > 0
+                                    ? `will download ${Api.formatBytes(dlBytes)} (${entry.downloadCount})`
+                                    : `will stage ${entry.downloadCount} ${entry.downloadCount === 1 ? "artifact" : "artifacts"}`
+                                  : `cached (${entry.cachedCount} instant)`}
+                            </M.Status>
+                          </div>
+                        );
+                      })}
+                    </M.HairlineList>
+                  </div>
+                )}
+
                 <M.DiffView
                   title="thermite.yaml"
                   diff={dryRunPreview?.unifiedDiff || unifiedDiff}
@@ -1787,7 +1853,7 @@ export function RunConfigSheet({
                           </div>
 
                           {modeReqs.supportsRuntimeConfig && (
-                            <div className="border-t pt-3.5">
+                            <div className="flex flex-col gap-3 border-t pt-3.5">
                               <RuntimeFields
                                 idPrefix={`${id}-cfg-rt`}
                                 value={runtimeDraft}
@@ -1797,6 +1863,33 @@ export function RunConfigSheet({
                                 availableArtifacts={matchedArtifacts}
                                 testIdPrefix="cfg-rt"
                               />
+                              {artifactSlots.length > 0 && (
+                                <div
+                                  className="flex flex-col gap-3"
+                                  data-testid="config-runtime-artifacts-slot"
+                                >
+                                  {artifactSlots.map((slot) => (
+                                    <PluginErrorBoundary key={slot.id} pluginName={slot.pluginName}>
+                                      {slot.render({
+                                        client,
+                                        pluginId: slot.id,
+                                        surface: "config",
+                                        mode: activeMode,
+                                        device: activeManifest.device,
+                                        machines,
+                                        runtime: runtimeDraftToSlotSpec(runtimeDraft),
+                                        onRuntimeChange: (next) =>
+                                          handleRuntimeChange(
+                                            mergeRuntimeSlotIntoDraft(runtimeDraft, next),
+                                          ),
+                                        disabled: saving || !canEditJudge,
+                                        canEditJudge,
+                                        navigate: onNavigate,
+                                      })}
+                                    </PluginErrorBoundary>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           )}
 

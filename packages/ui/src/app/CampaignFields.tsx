@@ -1,6 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
-import { PlusIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, PlusIcon, XIcon } from "lucide-react";
+import { useState } from "react";
 import * as Api from "./api.ts";
 import {
   GIT_SYNC_OPTIONS,
@@ -680,7 +681,17 @@ export function RuntimeFields({
   availableArtifacts?: readonly Api.MachineArtifactInfo[];
   testIdPrefix?: string;
 }) {
+  const [expandedMounts, setExpandedMounts] = useState<Record<string, boolean>>({});
   const patch = (partial: Partial<RuntimeDraft>) => onChange({ ...value, ...partial });
+
+  const hasV2MountMeta = (m: RuntimeMountDraft) =>
+    Boolean(
+      m.provider?.trim() ||
+        m.source?.trim() ||
+        m.revision?.trim() ||
+        (m.files && m.files.length > 0) ||
+        m.digest?.trim(),
+    );
 
   const updateMount = (idx: number, partial: Partial<RuntimeMountDraft>) =>
     patch({
@@ -690,10 +701,10 @@ export function RuntimeFields({
   const addMount = (artifactName?: string) => {
     const clean = artifactName?.trim() ?? "";
     const defaultTarget = clean
-      ? clean.startsWith("models/")
-        ? `/${clean}`
-        : clean.startsWith("datasets/")
-          ? `/data/${clean.slice("datasets/".length)}`
+      ? clean.startsWith("datasets/")
+        ? `/data/${clean.slice("datasets/".length)}`
+        : clean.startsWith("data/")
+          ? `/${clean}`
           : `/artifacts/${clean}`
       : "";
     patch({
@@ -1075,11 +1086,11 @@ export function RuntimeFields({
                 ) : (
                   <p className="text-[11.5px] text-quiet">
                     No named artifacts registered on matched machines — configure logical aliases in{" "}
-                    <span className="font-mono">runner.json</span> (mounted{" "}
-                    <span className="font-mono">:ro</span> under{" "}
-                    <span className="font-mono">/models/</span>,{" "}
-                    <span className="font-mono">/data/</span>, or{" "}
-                    <span className="font-mono">/artifacts/</span>).
+                    <span className="font-mono">runner.json</span> or attach a provider-backed
+                    artifact (mounted <span className="font-mono">:ro</span> under{" "}
+                    <span className="font-mono">/artifacts/</span>,{" "}
+                    <span className="font-mono">/data/</span>, or a provider-registered mount
+                    prefix).
                   </p>
                 )}
 
@@ -1093,53 +1104,130 @@ export function RuntimeFields({
 
                 {value.mounts.length > 0 && (
                   <div className="flex flex-col gap-2">
-                    {value.mounts.map((m, idx) => (
-                      <div
-                        key={m.key}
-                        className="grid grid-cols-1 items-center gap-2 rounded-md border bg-background p-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.85fr)_auto_28px]"
-                      >
-                        <M.TextInput
-                          aria-label={`Artifact name ${idx + 1}`}
-                          list={dedupedArtifacts.length > 0 ? datalistId : undefined}
-                          placeholder="models/llama-3"
-                          value={m.artifact}
-                          disabled={disabled}
-                          onChange={(e) => updateMount(idx, { artifact: e.target.value })}
-                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
-                        />
-                        <M.TextInput
-                          aria-label={`Mount target ${idx + 1}`}
-                          placeholder="/models/llama-3"
-                          value={m.target}
-                          disabled={disabled}
-                          onChange={(e) => updateMount(idx, { target: e.target.value })}
-                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
-                        />
-                        <M.TextInput
-                          aria-label={`Mount env var ${idx + 1}`}
-                          placeholder="MODEL_PATH (opt)"
-                          value={m.env}
-                          disabled={disabled}
-                          onChange={(e) => updateMount(idx, { env: e.target.value })}
-                          className="h-7.5 max-w-none font-mono text-base sm:text-xs"
-                        />
-                        <span
-                          title="Read-only bind mount"
-                          className="inline-flex h-5 items-center justify-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10.5px] font-semibold text-soft"
+                    {value.mounts.map((m, idx) => {
+                      const showMeta = expandedMounts[m.key] ?? hasV2MountMeta(m);
+                      return (
+                        <div
+                          key={m.key}
+                          className="flex flex-col gap-2 rounded-md border bg-background p-2"
                         >
-                          ro
-                        </span>
-                        <button
-                          type="button"
-                          disabled={disabled}
-                          onClick={() => removeMount(idx)}
-                          aria-label={`Remove artifact mount ${idx + 1}`}
-                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
-                        >
-                          <XIcon className="size-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    ))}
+                          <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.85fr)_auto_auto_28px]">
+                            <M.TextInput
+                              aria-label={`Artifact name ${idx + 1}`}
+                              list={dedupedArtifacts.length > 0 ? datalistId : undefined}
+                              placeholder="datasets/bench"
+                              value={m.artifact}
+                              disabled={disabled}
+                              onChange={(e) => updateMount(idx, { artifact: e.target.value })}
+                              className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                            />
+                            <M.TextInput
+                              aria-label={`Mount target ${idx + 1}`}
+                              placeholder="/artifacts/dataset"
+                              value={m.target}
+                              disabled={disabled}
+                              onChange={(e) => updateMount(idx, { target: e.target.value })}
+                              className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                            />
+                            <M.TextInput
+                              aria-label={`Mount env var ${idx + 1}`}
+                              placeholder="ARTIFACT_PATH (opt)"
+                              value={m.env}
+                              disabled={disabled}
+                              onChange={(e) => updateMount(idx, { env: e.target.value })}
+                              className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                            />
+                            <span
+                              title="Read-only mount"
+                              className="inline-flex h-5 items-center justify-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10.5px] font-semibold text-soft"
+                            >
+                              ro
+                            </span>
+                            <button
+                              type="button"
+                              aria-expanded={showMeta}
+                              aria-label={`Toggle provider source fields for mount ${idx + 1}`}
+                              onClick={() =>
+                                setExpandedMounts((prev) => ({
+                                  ...prev,
+                                  [m.key]: !showMeta,
+                                }))
+                              }
+                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10.5px] text-soft hover:bg-muted hover:text-foreground"
+                            >
+                              {showMeta ? (
+                                <ChevronDownIcon className="size-3" aria-hidden="true" />
+                              ) : (
+                                <ChevronRightIcon className="size-3" aria-hidden="true" />
+                              )}
+                              <span>Source</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              onClick={() => removeMount(idx)}
+                              aria-label={`Remove artifact mount ${idx + 1}`}
+                              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
+                            >
+                              <XIcon className="size-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+
+                          {showMeta && (
+                            <div className="grid grid-cols-1 gap-2 border-t border-border pt-2 sm:grid-cols-2">
+                              <M.TextInput
+                                aria-label={`Mount provider ${idx + 1}`}
+                                placeholder="Provider ID (e.g. artifact-s3)"
+                                value={m.provider ?? ""}
+                                disabled={disabled}
+                                onChange={(e) => updateMount(idx, { provider: e.target.value })}
+                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                              />
+                              <M.TextInput
+                                aria-label={`Mount source ${idx + 1}`}
+                                placeholder="Source ref (e.g. s3://bucket/prefix)"
+                                value={m.source ?? ""}
+                                disabled={disabled}
+                                onChange={(e) => updateMount(idx, { source: e.target.value })}
+                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                              />
+                              <M.TextInput
+                                aria-label={`Mount revision ${idx + 1}`}
+                                placeholder="Revision / version (opt)"
+                                value={m.revision ?? ""}
+                                disabled={disabled}
+                                onChange={(e) => updateMount(idx, { revision: e.target.value })}
+                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                              />
+                              <M.TextInput
+                                aria-label={`Mount files ${idx + 1}`}
+                                placeholder="File globs, comma-separated (opt)"
+                                value={(m.files ?? []).join(", ")}
+                                disabled={disabled}
+                                onChange={(e) => {
+                                  const nextFiles = e.target.value
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean);
+                                  updateMount(idx, { files: nextFiles });
+                                }}
+                                className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                              />
+                              <div className="sm:col-span-2">
+                                <M.TextInput
+                                  aria-label={`Mount digest ${idx + 1}`}
+                                  placeholder="Pinned digest sha256:... (opt)"
+                                  value={m.digest ?? ""}
+                                  disabled={disabled}
+                                  onChange={(e) => updateMount(idx, { digest: e.target.value })}
+                                  className="h-7.5 max-w-none font-mono text-base sm:text-xs"
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

@@ -4,7 +4,12 @@ import type { ZoneExecResult } from "@thermite/core/plugin";
 type S = "stdout" | "stderr";
 type Env = Readonly<Record<string, string | undefined>>;
 type O1 = { cwd?: string; env?: Env; timeoutMs?: number; killGraceMs?: number };
-type O2 = { signal?: AbortSignal; maxOutputBytes?: number; onChunk?: (c: ExecChunk) => void };
+type O2 = {
+  signal?: AbortSignal;
+  maxOutputBytes?: number;
+  stdin?: string | Uint8Array;
+  onChunk?: (c: ExecChunk) => void;
+};
 export type ExecChunk = Readonly<{ stream: S; data: string; atMs: number }>;
 export type PgidExecOptions = Readonly<O1 & O2>;
 export type PgidExecResult = ZoneExecResult & Readonly<{ timedOut: boolean; cancelled: boolean }>;
@@ -53,7 +58,14 @@ export function spawnInProcessGroup(argv: readonly string[], opts?: PgidExecOpti
   const [max, grace] = [opts?.maxOutputBytes ?? 256 * 1024, opts?.killGraceMs ?? 250];
   return new Promise<PgidExecResult>((resolve, reject) => {
     const so = { cwd: opts?.cwd, env: opts?.env, detached: POSIX };
-    const child = spawn(cmd, args, { ...so, stdio: ["ignore", "pipe", "pipe"] });
+    const hasStdin = opts?.stdin !== undefined;
+    const child = hasStdin
+      ? spawn(cmd, args, { ...so, stdio: ["pipe", "pipe", "pipe"] })
+      : spawn(cmd, args, { ...so, stdio: ["ignore", "pipe", "pipe"] });
+    if (hasStdin && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(opts.stdin);
+    }
     const out = pipe(child.stdout, "stdout", max, opts?.onChunk);
     const err = pipe(child.stderr, "stderr", max, opts?.onChunk);
     let [done, graceUntil] = [false, 0];

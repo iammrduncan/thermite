@@ -18,6 +18,7 @@ import { connect, type NodeConnectionOptions } from "@nats-io/transport-node";
 import * as B from "@thermite/core/bus";
 import { ThermiteError } from "@thermite/core/errors";
 import type {
+  CampaignRuntimeMount,
   DeviceTelemetry,
   JobOutcome,
   JobSpec,
@@ -28,6 +29,7 @@ import type {
   MachineRuntimeCapabilities,
   MetricSamples,
 } from "@thermite/core/machine";
+import type { MachineArtifactOpSpec } from "@thermite/core/plugin";
 import { type NatsUsersConfigOptions, renderNatsUsersConfig } from "./nats-config.ts";
 
 type R<T> = Readonly<T>;
@@ -40,12 +42,7 @@ export type JobDispatchLimits = R<{
   gpuCount?: number;
   gpuMemoryMb?: number;
 }>;
-export type JobDispatchRuntimeMount = R<{
-  artifact: string;
-  target: string;
-  env?: string;
-  optional?: boolean;
-}>;
+export type JobDispatchRuntimeMount = CampaignRuntimeMount;
 export type JobDispatchRuntime = R<{
   image?: string;
   dockerfile?: string;
@@ -59,6 +56,8 @@ export type JobDispatchRuntime = R<{
   mounts?: readonly JobDispatchRuntimeMount[];
   env?: R<Record<string, string>>;
   hostEnvAllowlist?: readonly string[];
+  artifactPrepToken?: string;
+  controlUrl?: string;
 }>;
 export type JobDispatchPayload = JobSpec &
   R<{
@@ -69,6 +68,10 @@ export type JobDispatchPayload = JobSpec &
     runtime?: JobDispatchRuntime;
     env?: R<Record<string, string>>;
     limits?: JobDispatchLimits;
+    maxCacheGb?: number;
+    pruneAll?: boolean;
+    pruneScope?: "images" | "artifacts" | "all";
+    artifactOp?: MachineArtifactOpSpec;
   }>;
 export type JobResultMessage = R<{
   jobId: string;
@@ -77,6 +80,7 @@ export type JobResultMessage = R<{
   outcome: JobOutcome;
   errorHash?: string;
   error?: string;
+  errorCode?: string;
   metrics?: MetricSamples;
   artifactsDigest?: string;
   exitCode?: number | null;
@@ -87,6 +91,7 @@ export type JobResultMessage = R<{
   deviceProbes?: readonly MachineDeviceProbe[];
   runtimeCapabilities?: MachineRuntimeCapabilities;
   artifacts?: readonly MachineArtifactInfo[];
+  artifactOpData?: R<Record<string, unknown>>;
 }>;
 export type MachineHeartbeatMessage = R<{
   machineId: string;

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
+import { CampaignRuntimeMountSchema } from "@thermite/core/api";
 import {
   type CampaignManifest,
   CampaignRuntimeSchema,
@@ -693,13 +694,35 @@ function buildProposeSchema(
             },
             target: {
               type: "string",
-              description: "Container mount target under /artifacts/, /models/, or /data/.",
+              description:
+                "Container mount target under /artifacts/ or /data/ (or provider-registered mount prefixes).",
             },
             env: {
               type: "string",
               description: "Optional uppercase env var bound to target path.",
             },
             optional: { type: "boolean" },
+            provider: {
+              type: "string",
+              description: "Optional registered artifact provider id.",
+            },
+            source: {
+              type: "string",
+              description: "Optional provider-scoped artifact source reference.",
+            },
+            revision: {
+              type: "string",
+              description: "Optional immutable revision or commit identifier.",
+            },
+            files: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional file allowlist or glob patterns.",
+            },
+            digest: {
+              type: "string",
+              description: "Optional pinned sha256:<64-hex> digest.",
+            },
           },
           required: ["artifact", "target"],
         },
@@ -807,7 +830,7 @@ function buildProposeSchema(
         type: "array",
         items: { type: "string" },
         description:
-          'Relative file paths or glob patterns workers may edit (e.g. "src/**", "build.zig", "zig/src/families/qwen4/**"). Trailing-slash directories are normalized to "<dir>/**".',
+          'Relative file paths or glob patterns workers may edit (e.g. "src/**", "build.zig", "src/kernels/**"). Trailing-slash directories are normalized to "<dir>/**".',
       },
       summary: { type: "string" },
       rationale: { type: "string" },
@@ -1093,6 +1116,45 @@ export async function runTeacherBootstrap(
     const kbTools = (await deps.kbToolsForRole?.({ run, role: "teacher" })) ?? [];
     const readOnlyKbTools = kbTools.filter((t) => !t.writes);
     const kbBrief = (await deps.kbBriefForRole?.({ run, role: "teacher" }))?.trim();
+    const extCtx: P.BootstrapExtensionContext = {
+      runId,
+      campaignId: run.campaignId,
+      mode: manifest.mode,
+      device: manifest.device,
+      ...(campaign.repoUrl || manifest.repo ? { repoUrl: campaign.repoUrl ?? manifest.repo } : {}),
+      ...(manifest.objective || run.bootstrap?.objective
+        ? { objective: manifest.objective ?? run.bootstrap?.objective }
+        : {}),
+      machines: matchedMachines.map((m) => ({
+        machineId: m.machineId,
+        wallPlugin: m.wallPlugin,
+        devices: m.devices,
+        runtimeCapabilities: m.runtimeCapabilities,
+        artifacts: m.artifacts,
+      })),
+    };
+    const bootstrapExtensions = deps.pluginHost?.getBootstrapExtensions?.() ?? [];
+    const extPromptSections: string[] = [];
+    const extTools: P.HarnessTool[] = [];
+    const reservedToolNames = new Set([
+      ...tools.map((t) => t.name),
+      ...readOnlyKbTools.map((t) => t.name),
+    ]);
+    for (const ext of bootstrapExtensions) {
+      if (ext.getPromptSection) {
+        const sec = (await ext.getPromptSection(extCtx))?.trim();
+        if (sec) extPromptSections.push(sec);
+      }
+      if (ext.getTools) {
+        const rawExtTools = (await ext.getTools(extCtx)) ?? [];
+        for (const tool of rawExtTools) {
+          if (tool.writes !== false) continue;
+          if (reservedToolNames.has(tool.name)) continue;
+          reservedToolNames.add(tool.name);
+          extTools.push(tool);
+        }
+      }
+    }
     const baseInstructions =
       manifest.mode === "goal"
         ? "You are Thermite's Teacher setting up a goal campaign from a plain-English objective. " +
@@ -1100,12 +1162,15 @@ export async function runTeacherBootstrap(
         : "You are Thermite's Teacher setting up a hill-climb optimization campaign from a plain-English objective. " +
           "Inspect the repository read-only with list_files and read_file, determine the exact build, benchmark run, correctness check, primary score metric/direction, optional secondary/tertiary metrics, safety guards, editable paths, and container runtime environment when needed, then call propose_campaign_config.";
     const instructions = kbBrief ? `${baseInstructions}\n\n${kbBrief}` : baseInstructions;
-    const prompt = buildBootstrapPrompt(manifest, run, {
+    const basePrompt = buildBootstrapPrompt(manifest, run, {
       modeRequirements,
       allowBootstrapRuntime,
       matchedMachines,
       deviceHints,
     });
+    const prompt = extPromptSections.length
+      ? `${basePrompt}\n\n${extPromptSections.join("\n\n")}`
+      : basePrompt;
 
     const events: P.HarnessEvent[] = [];
     let turnEnd: Extract<P.HarnessEvent, { type: "turn_end" }> | undefined;
@@ -1124,7 +1189,7 @@ export async function runTeacherBootstrap(
         credentials,
         ...(onCredentials ? { onCredentials } : {}),
         instructions,
-        tools: [...tools, ...readOnlyKbTools],
+        tools: [...tools, ...readOnlyKbTools, ...extTools],
         workspaceDir: activeZone.workspaceDir,
       });
       const turnOpts = signal ? { limits, signal } : { limits };
@@ -1172,7 +1237,30 @@ export async function runTeacherBootstrap(
       );
     }
 
-    const acceptedProposal = proposed as ProposedRaw;
+    let acceptedProposal = proposed as ProposedRaw;
+    if (acceptedProposal.runtime?.mounts?.length && bootstrapExtensions.length > 0) {
+      const normalizedMounts: M.CampaignRuntimeMount[] = [];
+      for (const rawMount of acceptedProposal.runtime.mounts) {
+        let curMount = rawMount;
+        for (const ext of bootstrapExtensions) {
+          if (ext.normalizeProposedMount) {
+            curMount = await ext.normalizeProposedMount(curMount, extCtx);
+          }
+        }
+        const checked = CampaignRuntimeMountSchema.safeParse(curMount);
+        if (!checked.success) {
+          const msg = checked.error.issues
+            .map((i) => `${i.path.join(".")}${i.path.length ? ": " : ""}${i.message}`)
+            .join("; ");
+          return await fail(`Bootstrap extension produced invalid runtime mount: ${msg}`);
+        }
+        normalizedMounts.push(checked.data);
+      }
+      acceptedProposal = {
+        ...acceptedProposal,
+        runtime: { ...acceptedProposal.runtime, mounts: normalizedMounts },
+      };
+    }
     emit({
       type: "bootstrap.stage",
       stage: "validating",

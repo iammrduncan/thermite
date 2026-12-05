@@ -1,4 +1,10 @@
-import { type CampaignEditTier, patchRunModelConfig, type RunMode } from "../machine/index.ts";
+import {
+  type CampaignEditTier,
+  type CampaignRuntimeMount,
+  patchRunModelConfig,
+  type RunMode,
+  type RuntimeMountDeltaEntry,
+} from "../machine/index.ts";
 import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/types.ts";
 import { type CampaignManifest, normalizeEditablePaths } from "./yaml.ts";
 
@@ -267,4 +273,62 @@ export function classifyCampaignDiff(
     epochBumped,
     requiresJudgeConfirmation: epochBumped,
   };
+}
+
+export function diffRuntimeMounts(
+  prevMounts?: readonly CampaignRuntimeMount[],
+  nextMounts?: readonly CampaignRuntimeMount[],
+): readonly RuntimeMountDeltaEntry[] {
+  const prev = prevMounts ?? [];
+  const next = nextMounts ?? [];
+  const prevCounts = new Map<string, number>();
+  const nextCounts = new Map<string, number>();
+  for (const m of prev) prevCounts.set(m.artifact, (prevCounts.get(m.artifact) ?? 0) + 1);
+  for (const m of next) nextCounts.set(m.artifact, (nextCounts.get(m.artifact) ?? 0) + 1);
+  const keyOf = (m: CampaignRuntimeMount) =>
+    (prevCounts.get(m.artifact) ?? 0) > 1 || (nextCounts.get(m.artifact) ?? 0) > 1
+      ? `${m.artifact}\0${m.target}`
+      : m.artifact;
+
+  const prevMap = new Map(prev.map((m) => [keyOf(m), m]));
+  const nextMap = new Map(next.map((m) => [keyOf(m), m]));
+  const out: RuntimeMountDeltaEntry[] = [];
+
+  for (const [k, pm] of prevMap) {
+    const nm = nextMap.get(k);
+    if (!nm) {
+      out.push({
+        artifact: pm.artifact,
+        kind: "removed",
+        ...(pm.provider !== undefined ? { provider: pm.provider } : {}),
+        ...(pm.digest !== undefined ? { prevDigest: pm.digest } : {}),
+        ...(pm.revision !== undefined ? { prevRevision: pm.revision } : {}),
+      });
+    } else if (stableJson(pm) !== stableJson(nm)) {
+      const filesChanged = stableJson(pm.files ?? null) !== stableJson(nm.files ?? null);
+      const provider = nm.provider ?? pm.provider;
+      out.push({
+        artifact: nm.artifact,
+        kind: "modified",
+        ...(provider !== undefined ? { provider } : {}),
+        ...(pm.digest !== undefined ? { prevDigest: pm.digest } : {}),
+        ...(nm.digest !== undefined ? { nextDigest: nm.digest } : {}),
+        ...(pm.revision !== undefined ? { prevRevision: pm.revision } : {}),
+        ...(nm.revision !== undefined ? { nextRevision: nm.revision } : {}),
+        ...(filesChanged ? { filesChanged: true } : {}),
+      });
+    }
+  }
+  for (const [k, nm] of nextMap) {
+    if (!prevMap.has(k)) {
+      out.push({
+        artifact: nm.artifact,
+        kind: "added",
+        ...(nm.provider !== undefined ? { provider: nm.provider } : {}),
+        ...(nm.digest !== undefined ? { nextDigest: nm.digest } : {}),
+        ...(nm.revision !== undefined ? { nextRevision: nm.revision } : {}),
+      });
+    }
+  }
+  return out;
 }

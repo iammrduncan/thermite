@@ -301,6 +301,7 @@ export function createTestBus(): TestBus {
         },
         async publishHeartbeat(hb) {
           const full: MachineHeartbeatMessage = {
+            ...hb,
             machineId: hb.machineId ?? id,
             devices: hb.devices,
             activeJobs: hb.activeJobs,

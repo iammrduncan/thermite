@@ -97,6 +97,19 @@ Declarative per-campaign `runtime:` specs, two-phase online `prepare_runtime` vs
 
 Existing credited work above also informed this phase (zero code copied): **`Modal`** (content-addressed image assembly and environment separation alongside validate-before-cutover semantics already credited in In-Place Run Editing above).
 
+### Thermite v1 Generic Artifact Staging & Optional ML Models Plugin (Prior Art Studied)
+
+Thermite v1's domain-agnostic Core Pluggable Artifact Staging System (`packages/{core,control,runner,ui}`) and optional `plugins/machinelearning-models` plugin drew on the following public works (studied from public documentation and specifications only; zero code copied, zero new runtime npm dependencies):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [`huggingface_hub`](https://github.com/huggingface/huggingface_hub) & [HF Hub REST API](https://huggingface.co/docs/hub/api) | Hugging Face | Apache-2.0 | Hub REST commit pinning (`/api/models/{id}/revision/{rev}`, `/tree/{rev}?recursive=true` `lfs.oid` SHA-256 + `size`, `/resolve/{rev}/{path}` `302` pre-signed CDN/Xet redirects), `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1`, and opt-in `$HF_HOME/hub` discovery in `runner_host` mode (implemented with zero-dep Node 22 streaming `fetch` + `node:crypto`). |
+| [`safetensors`](https://github.com/huggingface/safetensors) & [`ggml` / GGUF](https://github.com/ggml-org/ggml) | Hugging Face; ggml-org | Apache-2.0 (`safetensors`); MIT (`ggml`) | Header-inspectable, pickle-free weight formats recognized by the local catalog scanner (`.safetensors` + `config.json`/`model.safetensors.index.json` and `.gguf`), flagging legacy `.bin`/`.pt`/`.pkl` pickle weights with an advisory warning. |
+| [`DVC`](https://github.com/iterative/dvc) | Iterative / Treeverse | Apache-2.0 | Sharded content-addressed blob cache (`blobs/sha256/<ab>/<64-hex>`) and `reflink → hardlink → copy` immutable snapshot materialization in `runner_host` mode without host-relative symlinks that break inside `--read-only` containers. |
+| [`ORAS`](https://github.com/oras-project/oras) & [CNCF ModelPack (`model-spec`)](https://github.com/modelpack/model-spec) | ORAS Project (CNCF); ModelPack (CNCF) | Apache-2.0 each | Digest-addressed artifact manifests decoupled from base container runtime images, informing Core's generic provider-keyed `RuntimeArtifactProvider` seams so future `plugins/artifact-oci` and other artifact backends plug in with zero Core changes. |
+
+Existing credited works above and below also informed this phase (zero code copied): **`Podman`** & **`Docker`** (engine-managed named volumes `volume create` / `-v name:/target:ro` / `volume rm` for zero host-FS artifact writes in `container_volume` mode), **`Ollama`** (MIT; opt-in local `~/.ollama/models` manifest/blob discovery in `runner_host` mode and single-file `manifest.json` referencing verified SHA-256 blobs), **`llama.cpp`** (offline GGUF consumption), **`MLflow`** & **`Weights & Biases`** (immutable versioned artifact manifests and per-run lineage provenance), and **`SkyPilot`** (`file_mounts`) & **`Ray`** (`runtime_env`, declarative read-only artifact mounts separated from job execution containers).
+
 ## Research behind the design
 
 ### Papers Thermite adopts from

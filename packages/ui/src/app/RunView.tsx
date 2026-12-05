@@ -555,6 +555,46 @@ const RUNTIME_PREPARE_STAGES = [
   { id: "verify_wall", label: "3. Offline wall ready" },
 ] as const;
 
+const RUNTIME_PREPARE_STAGES_WITH_ARTIFACTS = [
+  { id: "prepare_artifacts", label: "1. Stage & verify artifacts" },
+  { id: "prepare_image", label: "2. Prepare image online (zero secrets)" },
+  { id: "allocate_device", label: "3. Allocate device" },
+  { id: "verify_wall", label: "4. Offline wall ready" },
+] as const;
+
+function formatArtifactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
+  return `${Math.round(bytes)} B`;
+}
+
+function formatTransferRate(bps?: number): string {
+  if (!bps || !Number.isFinite(bps) || bps <= 0) return "";
+  if (bps >= 1024 ** 2) return `${(bps / 1024 ** 2).toFixed(1)} MB/s`;
+  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
+  return `${Math.round(bps)} B/s`;
+}
+
+function artifactStageMeta(stage: Api.RuntimePrepareArtifactStage): {
+  tone: M.Tone;
+  label: string;
+} {
+  switch (stage) {
+    case "downloading":
+      return { tone: "working", label: "Downloading" };
+    case "verifying":
+      return { tone: "working", label: "Verifying SHA-256" };
+    case "cached":
+      return { tone: "good", label: "Verified · cached" };
+    case "failed":
+      return { tone: "wrong", label: "Failed" };
+    default:
+      return { tone: "none", label: "Pending" };
+  }
+}
+
 function formatElapsedMmSs(startedAtMs: number, nowMs: number): string {
   const sec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
   const m = Math.floor(sec / 60);
@@ -638,10 +678,45 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
   }, [logCount]);
 
   const startedAtMs = prep?.startedAt ?? (Date.parse(run.createdAt) || nowMs);
-  const stage = prep?.stage ?? "prepare_image";
-  const stageIdx =
-    stage === "ready" || stage === "verify_wall" ? 2 : stage === "allocate_device" ? 1 : 0;
   const rt = run.runtime;
+  const mounts = rt?.mounts ?? [];
+  const prepArtifacts = prep?.artifacts ?? [];
+  const stage = prep?.stage ?? (prepArtifacts.length > 0 ? "prepare_artifacts" : "prepare_image");
+  const showArtifactStage =
+    stage === "prepare_artifacts" || prepArtifacts.length > 0 || mounts.length > 0;
+  const activeStages = showArtifactStage
+    ? RUNTIME_PREPARE_STAGES_WITH_ARTIFACTS
+    : RUNTIME_PREPARE_STAGES;
+  const stageIdx = showArtifactStage
+    ? stage === "ready" || stage === "verify_wall"
+      ? 3
+      : stage === "allocate_device"
+        ? 2
+        : stage === "prepare_image"
+          ? 1
+          : 0
+    : stage === "ready" || stage === "verify_wall"
+      ? 2
+      : stage === "allocate_device"
+        ? 1
+        : 0;
+  const artifactRows: readonly Api.RuntimePrepareArtifactProgress[] =
+    prepArtifacts.length > 0
+      ? prepArtifacts
+      : mounts.map((m) => ({
+          artifact: m.artifact,
+          ...(m.provider ? { provider: m.provider } : {}),
+          stage: "pending" as const,
+          bytesDone: 0,
+          bytesTotal: 0,
+          ...(m.digest ? { digest: m.digest } : {}),
+        }));
+  const storageTargetLabel =
+    prep?.storageTarget === "runner_host"
+      ? "Runner host cache"
+      : prep?.storageTarget === "container_volume"
+        ? "Container volume"
+        : "";
   const runtimeSource = rt?.image
     ? rt.image
     : rt?.dockerfile
@@ -649,7 +724,6 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
       : rt?.dockerfileInline
         ? "runtime.dockerfile_inline (Judge Snapshot)"
         : prep?.image || "Runner default container";
-  const mounts = rt?.mounts ?? [];
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -663,7 +737,9 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
               <div className="flex flex-wrap items-center gap-2">
                 <LoaderCircleIcon className="size-4 animate-spin text-brand-accent" />
                 <h2 className="text-base font-semibold text-foreground">
-                  Preparing runtime image
+                  {stage === "prepare_artifacts"
+                    ? "Staging & verifying artifacts"
+                    : "Preparing runtime image"}
                   {prep?.machineId ? (
                     <>
                       {" "}
@@ -674,24 +750,34 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                 <P.Badge variant="outline" className="font-mono text-xs tabular-nums">
                   {formatElapsedMmSs(startedAtMs, nowMs)}
                 </P.Badge>
+                {storageTargetLabel && (
+                  <P.Badge
+                    variant="outline"
+                    data-testid="runtime-prepare-storage-target"
+                    className="font-mono text-[11px]"
+                  >
+                    {storageTargetLabel}
+                  </P.Badge>
+                )}
               </div>
               <p className="text-xs text-quiet">
-                Runs once per OCI digest before Attempt 1 (or after a Tier 3 runtime edit), then
-                caches locally on the runner. Attempts stay blocked until the digest is pinned and
-                the offline wall is verified.
+                {showArtifactStage
+                  ? "Stages and verifies read-only artifacts and the runtime image before attempts start (or after a Tier 3 runtime edit). Offline execution stays blocked until digests are verified."
+                  : "Runs once per OCI digest before Attempt 1 (or after a Tier 3 runtime edit), then caches locally on the runner. Attempts stay blocked until the digest is pinned and the offline wall is verified."}
               </p>
             </div>
           </div>
 
-          {/* 3-step stage progress strip */}
+          {/* Stage progress strip (3 stages normally, 4 when artifact mounts exist) */}
           <div className="flex flex-wrap items-center gap-2 border-t pt-3">
-            {RUNTIME_PREPARE_STAGES.map((st, idx) => {
+            {activeStages.map((st, idx) => {
               const isCurrent = idx === stageIdx;
               const isDone = idx < stageIdx;
               const tone: M.Tone = isCurrent ? "working" : isDone ? "good" : "none";
               return (
                 <span
                   key={st.id}
+                  data-testid={`prepare-stage-${st.id}`}
                   className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs ${
                     isCurrent
                       ? "border-brand-accent bg-brand-accent-tint font-semibold text-foreground"
@@ -717,6 +803,101 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                   : "CONNECTING"}
             </span>
           </div>
+
+          {/* Per-artifact staging & SHA-256 verification progress */}
+          {showArtifactStage && artifactRows.length > 0 && (
+            <div className="flex flex-col gap-2" data-testid="runtime-prepare-artifacts">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-foreground">
+                  Staged read-only artifacts ({artifactRows.length})
+                </span>
+                {storageTargetLabel && (
+                  <span className="font-mono text-[11px] text-quiet">
+                    Storage: {storageTargetLabel} · mounted :ro
+                  </span>
+                )}
+              </div>
+              <M.HairlineList>
+                {artifactRows.map((item) => {
+                  const meta = artifactStageMeta(item.stage);
+                  const bytesDone = item.bytesDone ?? 0;
+                  const bytesTotal = item.bytesTotal ?? 0;
+                  const pct =
+                    item.stage === "cached"
+                      ? 100
+                      : bytesTotal > 0
+                        ? Math.min(100, Math.round((bytesDone / bytesTotal) * 100))
+                        : 0;
+                  const rate = formatTransferRate(item.rateBps);
+                  const hasBytes = bytesTotal > 0 || bytesDone > 0;
+                  return (
+                    <div
+                      key={`${item.provider ?? "core"}-${item.artifact}`}
+                      data-testid={`prepare-artifact-row-${item.artifact}`}
+                      className="flex flex-col gap-1.5 px-3 py-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <span className="truncate font-mono font-semibold text-foreground">
+                            {item.artifact}
+                          </span>
+                          {item.provider && (
+                            <span className="rounded-sm border border-border bg-sidebar px-1.5 py-0.5 font-mono text-[10.5px] text-quiet">
+                              {item.provider}
+                            </span>
+                          )}
+                          {item.digest && (
+                            <span
+                              title={item.digest}
+                              className="inline-flex items-center gap-1 font-mono text-[11px] text-good"
+                            >
+                              <CheckIcon className="size-3" aria-hidden="true" />
+                              {shortDigest(item.digest)}
+                            </span>
+                          )}
+                        </div>
+                        <M.Status tone={meta.tone}>{meta.label}</M.Status>
+                      </div>
+
+                      {(hasBytes || item.stage === "downloading" || item.stage === "verifying") && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <M.UtilBar
+                            pct={pct}
+                            widthClass="w-[140px]"
+                            tone={meta.tone}
+                            label={
+                              bytesTotal > 0
+                                ? `${formatArtifactBytes(bytesDone)} / ${formatArtifactBytes(bytesTotal)}`
+                                : hasBytes
+                                  ? formatArtifactBytes(bytesDone)
+                                  : `${pct}%`
+                            }
+                          />
+                          {rate && (
+                            <span className="font-mono text-[11px] text-quiet tabular-nums">
+                              {rate}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {item.detail && (
+                        <div
+                          className={
+                            item.stage === "failed"
+                              ? "text-[11.5px] text-wrong"
+                              : "text-[11.5px] text-quiet"
+                          }
+                        >
+                          {item.detail}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </M.HairlineList>
+            </div>
+          )}
 
           {/* Compact runtime summary */}
           <div className="flex flex-col gap-1 rounded-md border bg-sidebar px-3.5 py-2.5 text-xs text-soft">
@@ -3254,6 +3435,7 @@ export function RunView({
           {alertBanners && <div className="shrink-0 px-5 pt-3">{alertBanners}</div>}
           <BootstrapView
             run={run}
+            client={client}
             providers={providers}
             catalog={catalog}
             onRefresh={() => {
@@ -3263,6 +3445,7 @@ export function RunView({
             }}
             onOpenModelPicker={() => openModelEditor(false)}
             onCancelRun={() => setConfirmClose(true)}
+            onNavigate={onNavigate}
             busyAction={busy}
           />
         </>

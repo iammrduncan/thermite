@@ -334,6 +334,9 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
         actor: e.actor,
         at: now,
         yamlSha256: e.yamlSha256,
+        ...(e.pendingArtifactSync !== undefined
+          ? { pendingArtifactSync: e.pendingArtifactSync }
+          : {}),
       };
       const campaignRevisions = [...(patched.campaignRevisions ?? []), revEntry].slice(
         -MAX_CAMPAIGN_REVISIONS,
@@ -353,6 +356,9 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
         ...(epochBaseAttemptId !== undefined ? { epochBaseAttemptId } : {}),
         ...(epochBaseCommitRef !== undefined ? { epochBaseCommitRef } : {}),
         ...(epochBaseline ? { epochBaseline } : {}),
+        ...(e.pendingArtifactSync !== undefined
+          ? { pendingArtifactSync: e.pendingArtifactSync }
+          : {}),
       };
       return fin("campaign", { p: { r: nextRun } });
     }
@@ -504,11 +510,15 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
         ...(e.imageDigest !== undefined ? { imageDigest: e.imageDigest } : {}),
         ...(e.cacheHit !== undefined ? { cacheHit: e.cacheHit } : {}),
         ...(e.detail !== undefined ? { detail: e.detail } : {}),
+        ...(e.artifacts !== undefined ? { artifacts: e.artifacts } : {}),
+        ...(e.storageTarget !== undefined ? { storageTarget: e.storageTarget } : {}),
         startedAt,
         updatedAt: now,
       };
+      const { pendingArtifactSync: _clearedSync, ...runRest } = run;
+      const baseNextRun = e.status === "ready" ? runRest : run;
       const nextRun: S.RunState = {
-        ...run,
+        ...baseNextRun,
         runtimePrepare,
         ...(e.imageDigest !== undefined ? { latestRuntimeImageDigest: e.imageDigest } : {}),
       };
