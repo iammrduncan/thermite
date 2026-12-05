@@ -1,0 +1,1735 @@
+<!doctype html>
+<html lang="en" class="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Thermite · Magnesium Step Flow (Option A × B Variations)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Geist:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  /* Authentic @iammrduncan/magnesium + Thermite tokens */
+  :root, html.light {
+    --sans-font: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --mono-font: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --background: #ffffff;
+    --foreground: #141414;
+    --card: #ffffff;
+    --sidebar: #f8f8f8;
+    --surface-header: #f4f4f4;
+    --muted: #f1f1f1;
+    --muted-foreground: #666666;
+    --soft: #4a4a4a;
+    --border: #e0e0e0;
+    --input: #d1d1d1;
+
+    --brand-accent: #b83c0a;
+    --brand-accent-tint: #fff1e2;
+    --brand-accent-edge: #e9b18f;
+    --brand-mark: #f0712a;
+
+    --good: #147538;
+    --good-tint: #e8f7ee;
+    --good-edge: #9ed7b4;
+    --working: #1d4ed8;
+    --working-tint: #e8effe;
+    --working-edge: #adc7f7;
+    --needs: #a64b08;
+    --needs-tint: #fdf1dc;
+    --needs-edge: #e5c37e;
+    --wrong: #b91c1c;
+    --wrong-tint: #fdecec;
+    --wrong-edge: #ebb2b2;
+    --idle: #525252;
+    --idle-tint: #f5f5f5;
+
+    --r-sm: 4px;
+    --r-md: 6px;
+    --r-lg: 8px;
+    --elev-card: 0 1px 2px rgb(0 0 0 / 0.04);
+  }
+
+  html.dark {
+    --background: #141414;
+    --foreground: #f8f8f8;
+    --card: #1d1d1d;
+    --sidebar: #181818;
+    --surface-header: #252525;
+    --muted: #2a2a2a;
+    --muted-foreground: #9e9e9e;
+    --soft: #c7c7c7;
+    --border: rgba(255, 255, 255, 0.14);
+    --input: rgba(255, 255, 255, 0.2);
+
+    --brand-accent: #fb923c;
+    --brand-accent-tint: #351d0e;
+    --brand-accent-edge: #7c421c;
+    --brand-mark: #f0712a;
+
+    --good: #4ade80;
+    --good-tint: #132e1d;
+    --good-edge: #245c39;
+    --working: #60a5fa;
+    --working-tint: #172744;
+    --working-edge: #2d4c82;
+    --needs: #fbbf24;
+    --needs-tint: #332410;
+    --needs-edge: #6b5220;
+    --wrong: #f87171;
+    --wrong-tint: #381919;
+    --wrong-edge: #6e2d2d;
+    --idle: #a3a3a3;
+    --idle-tint: #262626;
+
+    --elev-card: 0 1px 2px rgb(0 0 0 / 0.35);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--sidebar);
+    color: var(--foreground);
+    font-family: var(--sans-font);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Toolbar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    justify-content: space-between;
+  }
+  .topbar-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-mark {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--brand-mark);
+    flex-shrink: 0;
+  }
+  .topbar-title {
+    font-weight: 600;
+    font-size: 14px;
+    letter-spacing: -0.01em;
+  }
+  .topbar-sub {
+    font-size: 12px;
+    color: var(--muted-foreground);
+    font-family: var(--mono-font);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .ctrl-group {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--background);
+    overflow: hidden;
+  }
+  .ctrl-btn {
+    appearance: none;
+    border: 0;
+    border-right: 1px solid var(--border);
+    background: transparent;
+    color: var(--soft);
+    font-family: var(--sans-font);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 10px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ctrl-btn:last-child { border-right: 0; }
+  .ctrl-btn:hover { background: var(--muted); color: var(--foreground); }
+  .ctrl-btn.active {
+    background: var(--foreground);
+    color: var(--background);
+    font-weight: 600;
+  }
+  .ctrl-btn.accent.active { background: var(--brand-accent); color: #fff; }
+  .ctrl-btn.danger.active { background: var(--wrong); color: #fff; }
+
+  .page {
+    max-width: 1120px;
+    margin: 24px auto 80px;
+    padding: 0 20px;
+    transition: max-width 200ms ease;
+  }
+  .page.mobile-frame { max-width: 430px; }
+
+  .intro { margin-bottom: 22px; }
+  .intro h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .intro p {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--muted-foreground);
+    max-width: 74ch;
+  }
+
+  .showcase {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    margin-bottom: 20px;
+    overflow: hidden;
+    box-shadow: var(--elev-card);
+  }
+  .showcase-head {
+    padding: 11px 16px;
+    background: var(--surface-header);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .showcase-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .opt-tag {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--foreground);
+  }
+  .opt-tag.rec {
+    border-color: var(--brand-accent);
+    background: var(--brand-accent-tint);
+    color: var(--brand-accent);
+  }
+  .showcase-title { font-size: 13.5px; font-weight: 600; }
+  .showcase-note { font-size: 12px; color: var(--muted-foreground); }
+  .showcase-body { padding: 18px 18px 20px; }
+
+  .mono { font-family: var(--mono-font); font-variant-numeric: tabular-nums; }
+  .live-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--good);
+  }
+  .live-dot.wrong { background: var(--wrong); }
+
+  /* ======================================================================
+     SHARED KEYFRAMES (zero-flicker: elements persist, classes transition)
+     ====================================================================== */
+  @keyframes spin-arc {
+    to { transform: rotate(360deg); }
+  }
+  @keyframes dash-trace {
+    to { stroke-dashoffset: -84; }
+  }
+  @keyframes rail-shimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+  @keyframes rail-spark {
+    0% { transform: translateX(-100%); opacity: 0; }
+    18% { opacity: 1; }
+    82% { opacity: 1; }
+    100% { transform: translateX(350%); opacity: 0; }
+  }
+  @keyframes indeterminate-bar {
+    0% { transform: translateX(-100%) scaleX(0.45); }
+    50% { transform: translateX(65%) scaleX(0.65); }
+    100% { transform: translateX(220%) scaleX(0.45); }
+  }
+  @keyframes check-once {
+    0% { transform: scale(0.72); opacity: 0.25; }
+    100% { transform: scale(1); opacity: 1; }
+  }
+
+  html.reduced-motion *,
+  html.reduced-motion *::before,
+  html.reduced-motion *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+
+  /* Icon visibility driven by step state (no DOM rebuilds!) */
+  .glyph-num, .glyph-check, .glyph-x, .glyph-spin, .node-ring { display: none; }
+  [data-state="pending"] .glyph-num { display: inline; }
+  [data-state="active"] .glyph-num { display: inline; }
+  [data-state="active"] .node-ring { display: block; }
+  [data-state="active"] .glyph-spin { display: inline-flex; }
+  [data-state="done"] .glyph-check { display: inline-flex; animation: check-once 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+  [data-state="failed"] .glyph-x { display: inline-flex; animation: check-once 180ms ease-out both; }
+
+  .spin-svg {
+    width: 13px;
+    height: 13px;
+    animation: spin-arc 0.95s linear infinite;
+  }
+
+  /* ======================================================================
+     A1: Classic Connected Pipeline (Fixed zero-flicker baseline)
+     ====================================================================== */
+  .va1 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .page.mobile-frame .va1 {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .va1-step {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-right: 14px;
+    min-width: 0;
+  }
+  .page.mobile-frame .va1-step {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 12px;
+    padding-right: 0;
+  }
+  .va1-row {
+    display: flex;
+    align-items: center;
+  }
+  .page.mobile-frame .va1-row {
+    flex-direction: column;
+    align-self: stretch;
+  }
+  .va1-node {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1.5px solid var(--border);
+    background: var(--card);
+    color: var(--muted-foreground);
+    display: grid;
+    place-items: center;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    font-weight: 600;
+    position: relative;
+    flex-shrink: 0;
+    transition: border-color 180ms ease, background 180ms ease, color 180ms ease;
+    z-index: 2;
+  }
+  .va1-step[data-state="done"] .va1-node {
+    border-color: var(--good);
+    background: var(--good-tint);
+    color: var(--good);
+  }
+  .va1-step[data-state="active"] .va1-node {
+    border-color: var(--working);
+    background: var(--working-tint);
+    color: var(--working);
+  }
+  .va1-step[data-state="failed"] .va1-node {
+    border-color: var(--wrong);
+    background: var(--wrong-tint);
+    color: var(--wrong);
+  }
+  .va1-ring {
+    position: absolute;
+    inset: -3.5px;
+    width: calc(100% + 7px);
+    height: calc(100% + 7px);
+    animation: spin-arc 1.15s linear infinite;
+  }
+  .va1-conn {
+    flex: 1;
+    height: 2px;
+    background: var(--border);
+    margin: 0 -14px 0 6px;
+    position: relative;
+    overflow: hidden;
+    border-radius: 1px;
+  }
+  .va1-step:last-child .va1-conn { display: none; }
+  .page.mobile-frame .va1-conn {
+    width: 2px;
+    height: auto;
+    min-height: 22px;
+    margin: 4px 0 -12px 0;
+  }
+  .va1-conn-fill {
+    position: absolute;
+    inset: 0;
+    background: var(--good);
+    transform-origin: left center;
+    transform: scaleX(0);
+    transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
+  }
+  .va1-step[data-state="done"] .va1-conn-fill { transform: scaleX(1); }
+  .va1-step[data-state="active"] .va1-conn-fill {
+    transform: scaleX(1);
+    background: linear-gradient(90deg, transparent 0%, var(--working-edge) 25%, var(--working) 50%, var(--working-edge) 75%, transparent 100%);
+    background-size: 200% 100%;
+    animation: rail-shimmer 1.8s linear infinite;
+  }
+  .va1-step[data-state="failed"] .va1-conn-fill {
+    transform: scaleX(0.35);
+    background: var(--wrong);
+  }
+  .va1-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .va1-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    transition: color 160ms ease;
+  }
+  .va1-step[data-state="done"] .va1-label { color: var(--soft); }
+  .va1-step[data-state="active"] .va1-label { color: var(--foreground); font-weight: 600; }
+  .va1-step[data-state="failed"] .va1-label { color: var(--wrong); font-weight: 600; }
+  .va1-sub {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va1-step[data-state="done"] .va1-sub { color: var(--good); }
+  .va1-step[data-state="active"] .va1-sub { color: var(--working); }
+  .va1-step[data-state="failed"] .va1-sub { color: var(--wrong); }
+
+  /* ======================================================================
+     A2: Magnesium Instrument Track (A + B: Squircle Nodes + Determinate Rail + Timers)
+     ====================================================================== */
+  .va2 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .page.mobile-frame .va2 {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .va2-step {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding-right: 16px;
+    min-width: 0;
+  }
+  .va2-step:last-child { padding-right: 0; }
+  .page.mobile-frame .va2-step {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 12px;
+    padding-right: 0;
+  }
+  .va2-rail-row {
+    display: flex;
+    align-items: center;
+  }
+  .page.mobile-frame .va2-rail-row {
+    flex-direction: column;
+    align-self: stretch;
+  }
+  .va2-node {
+    width: 26px;
+    height: 26px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--sidebar);
+    color: var(--muted-foreground);
+    display: grid;
+    place-items: center;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    font-weight: 600;
+    position: relative;
+    flex-shrink: 0;
+    transition: border-color 180ms ease, background 180ms ease, color 180ms ease;
+    z-index: 2;
+  }
+  .va2-step[data-state="done"] .va2-node {
+    border-color: var(--good-edge);
+    background: var(--good-tint);
+    color: var(--good);
+  }
+  .va2-step[data-state="active"] .va2-node {
+    border-color: transparent;
+    background: var(--brand-accent-tint);
+    color: var(--brand-accent);
+  }
+  .va2-step[data-state="failed"] .va2-node {
+    border-color: var(--wrong-edge);
+    background: var(--wrong-tint);
+    color: var(--wrong);
+  }
+  /* Perimeter animated SVG border around the active 5px Magnesium square */
+  .va2-trace {
+    position: absolute;
+    inset: -1px;
+    width: calc(100% + 2px);
+    height: calc(100% + 2px);
+    pointer-events: none;
+  }
+  .va2-trace .trace-bg {
+    stroke: var(--brand-accent-edge);
+    stroke-width: 1.25;
+  }
+  .va2-trace .trace-fg {
+    stroke: var(--brand-accent);
+    stroke-width: 1.75;
+    stroke-dasharray: 26 58;
+    stroke-linecap: round;
+    animation: dash-trace 1.5s linear infinite;
+  }
+  .va2-conn {
+    flex: 1;
+    height: 3px;
+    background: var(--border);
+    margin: 0 -16px 0 6px;
+    border-radius: 2px;
+    position: relative;
+    overflow: hidden;
+  }
+  .va2-step:last-child .va2-conn { display: none; }
+  .page.mobile-frame .va2-conn {
+    width: 2.5px;
+    height: auto;
+    min-height: 24px;
+    margin: 4px 0 -12px 0;
+  }
+  .va2-conn-bar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 0%;
+    background: var(--good);
+    transition: width 350ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease;
+    overflow: hidden;
+  }
+  .va2-step[data-state="done"] .va2-conn-bar {
+    width: 100% !important;
+    background: var(--good);
+  }
+  .va2-step[data-state="active"] .va2-conn-bar {
+    background: var(--working);
+  }
+  .va2-step[data-state="active"] .va2-conn-bar::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.55), transparent);
+    background-size: 200% 100%;
+    animation: rail-shimmer 1.4s linear infinite;
+  }
+  .va2-step[data-state="active"].indet .va2-conn-bar {
+    width: 45% !important;
+    background: var(--brand-accent);
+    animation: indeterminate-bar 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  .va2-step[data-state="active"].indet .va2-conn-bar::after { display: none; }
+  .va2-step[data-state="failed"] .va2-conn-bar {
+    width: 32% !important;
+    background: var(--wrong);
+  }
+  .va2-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  .va2-title-line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .va2-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va2-step[data-state="done"] .va2-label { color: var(--soft); }
+  .va2-step[data-state="active"] .va2-label { color: var(--foreground); font-weight: 600; }
+  .va2-step[data-state="failed"] .va2-label { color: var(--wrong); font-weight: 600; }
+  .va2-time {
+    font-family: var(--mono-font);
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    flex-shrink: 0;
+  }
+  .va2-step[data-state="active"] .va2-time { color: var(--foreground); font-weight: 600; }
+  .va2-step[data-state="failed"] .va2-time { color: var(--wrong); font-weight: 600; }
+  .va2-sub {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va2-step[data-state="done"] .va2-sub { color: var(--good); }
+  .va2-step[data-state="active"] .va2-sub { color: var(--working); }
+  .va2-step[data-state="failed"] .va2-sub { color: var(--wrong); }
+
+  /* ======================================================================
+     A3: Framed Pipeline Deck (Option A Rail Inside Option B Hairline Rack)
+     ====================================================================== */
+  .va3 {
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--sidebar);
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    overflow: hidden;
+  }
+  .page.mobile-frame .va3 { grid-template-columns: 1fr; }
+
+  .va3-cell {
+    position: relative;
+    padding: 12px 14px 14px;
+    border-right: 1px solid var(--border);
+    background: var(--sidebar);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    transition: background 180ms ease;
+  }
+  .va3-cell:last-child { border-right: 0; }
+  .page.mobile-frame .va3-cell {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .page.mobile-frame .va3-cell:last-child { border-bottom: 0; }
+  .va3-cell[data-state="active"] { background: var(--card); }
+  .va3-cell[data-state="failed"] { background: var(--wrong-tint); }
+
+  .va3-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .va3-node {
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted-foreground);
+    display: grid;
+    place-items: center;
+    font-family: var(--mono-font);
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+    position: relative;
+    transition: border-color 180ms ease, background 180ms ease, color 180ms ease;
+  }
+  .va3-cell[data-state="done"] .va3-node {
+    border-color: var(--good-edge);
+    background: var(--good-tint);
+    color: var(--good);
+  }
+  .va3-cell[data-state="active"] .va3-node {
+    border-color: var(--working-edge);
+    background: var(--working-tint);
+    color: var(--working);
+  }
+  .va3-cell[data-state="failed"] .va3-node {
+    border-color: var(--wrong-edge);
+    background: var(--wrong-tint);
+    color: var(--wrong);
+  }
+  .va3-rail {
+    flex: 1;
+    height: 2px;
+    background: var(--border);
+    border-radius: 1px;
+    position: relative;
+    overflow: hidden;
+  }
+  .va3-rail-fill {
+    position: absolute;
+    inset: 0;
+    transform-origin: left center;
+    transform: scaleX(0);
+    background: var(--good);
+    transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .va3-cell[data-state="done"] .va3-rail-fill { transform: scaleX(1); }
+  .va3-cell[data-state="active"] .va3-rail-fill {
+    transform: scaleX(1);
+    background: linear-gradient(90deg, transparent, var(--working-edge), var(--working), var(--working-edge), transparent);
+    background-size: 200% 100%;
+    animation: rail-shimmer 1.7s linear infinite;
+  }
+  .va3-cell[data-state="failed"] .va3-rail-fill {
+    transform: scaleX(0.4);
+    background: var(--wrong);
+  }
+  .va3-time {
+    font-family: var(--mono-font);
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    flex-shrink: 0;
+  }
+  .va3-cell[data-state="active"] .va3-time { color: var(--foreground); font-weight: 600; }
+  .va3-cell[data-state="failed"] .va3-time { color: var(--wrong); font-weight: 600; }
+
+  .va3-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .va3-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va3-cell[data-state="done"] .va3-label { color: var(--soft); }
+  .va3-cell[data-state="active"] .va3-label { color: var(--foreground); font-weight: 600; }
+  .va3-cell[data-state="failed"] .va3-label { color: var(--wrong); font-weight: 600; }
+  .va3-sub {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va3-cell[data-state="done"] .va3-sub { color: var(--good); }
+  .va3-cell[data-state="active"] .va3-sub { color: var(--working); }
+  .va3-cell[data-state="failed"] .va3-sub { color: var(--wrong); }
+
+  /* Bottom instrument progress bar (Option B DNA) */
+  .va3-bottom {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2.5px;
+    background: transparent;
+    overflow: hidden;
+  }
+  .va3-cell[data-state="done"] .va3-bottom { background: var(--good); }
+  .va3-cell[data-state="failed"] .va3-bottom { background: var(--wrong); }
+  .va3-cell[data-state="active"] .va3-bottom { background: var(--working-tint); }
+  .va3-bottom-fill {
+    display: none;
+    height: 100%;
+    background: var(--working);
+    transition: width 320ms ease;
+    position: relative;
+  }
+  .va3-cell[data-state="active"] .va3-bottom-fill { display: block; }
+  .va3-cell[data-state="active"]:not(.indet) .va3-bottom-fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.5), transparent);
+    background-size: 200% 100%;
+    animation: rail-shimmer 1.5s linear infinite;
+  }
+  .va3-cell[data-state="active"].indet .va3-bottom-fill {
+    width: 45% !important;
+    background: var(--brand-accent);
+    animation: indeterminate-bar 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  /* ======================================================================
+     A4: Thermite Signal Spine (Flame Active Accent + Traveling Spark + Micro-Bar)
+     ====================================================================== */
+  .va4 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .page.mobile-frame .va4 {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .va4-step {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-right: 16px;
+    min-width: 0;
+  }
+  .va4-step:last-child { padding-right: 0; }
+  .page.mobile-frame .va4-step {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 12px;
+    padding-right: 0;
+  }
+  .va4-row {
+    display: flex;
+    align-items: center;
+  }
+  .page.mobile-frame .va4-row {
+    flex-direction: column;
+    align-self: stretch;
+  }
+  .va4-node {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1.5px solid var(--border);
+    background: var(--card);
+    color: var(--muted-foreground);
+    display: grid;
+    place-items: center;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    font-weight: 600;
+    position: relative;
+    flex-shrink: 0;
+    transition: border-color 180ms ease, background 180ms ease, color 180ms ease;
+    z-index: 2;
+  }
+  .va4-step[data-state="done"] .va4-node {
+    border-color: var(--good);
+    background: var(--good);
+    color: #fff;
+  }
+  html.dark .va4-step[data-state="done"] .va4-node { color: #0a1b10; }
+  .va4-step[data-state="active"] .va4-node {
+    border-color: var(--brand-accent);
+    background: var(--brand-accent);
+    color: #fff;
+  }
+  html.dark .va4-step[data-state="active"] .va4-node { color: #140a04; }
+  .va4-step[data-state="failed"] .va4-node {
+    border-color: var(--wrong);
+    background: var(--wrong);
+    color: #fff;
+  }
+  .va4-conn {
+    flex: 1;
+    height: 2px;
+    background: var(--border);
+    margin: 0 -16px 0 8px;
+    position: relative;
+    overflow: hidden;
+  }
+  .va4-step:last-child .va4-conn { display: none; }
+  .page.mobile-frame .va4-conn {
+    width: 2px;
+    height: auto;
+    min-height: 24px;
+    margin: 4px 0 -14px 0;
+  }
+  .va4-conn-solid {
+    position: absolute;
+    inset: 0;
+    background: var(--good);
+    transform-origin: left center;
+    transform: scaleX(0);
+    transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .va4-step[data-state="done"] .va4-conn-solid { transform: scaleX(1); }
+  .va4-step[data-state="failed"] .va4-conn-solid { transform: scaleX(0.35); background: var(--wrong); }
+  .va4-spark {
+    display: none;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 34%;
+    background: linear-gradient(90deg, transparent, var(--brand-accent), transparent);
+    animation: rail-spark 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  .va4-step[data-state="active"] .va4-spark { display: block; }
+
+  .va4-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+  .va4-head-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .va4-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va4-step[data-state="done"] .va4-label { color: var(--soft); }
+  .va4-step[data-state="active"] .va4-label { color: var(--foreground); font-weight: 600; }
+  .va4-step[data-state="failed"] .va4-label { color: var(--wrong); font-weight: 600; }
+  .va4-time {
+    font-family: var(--mono-font);
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    flex-shrink: 0;
+  }
+  .va4-sub {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va4-step[data-state="done"] .va4-sub { color: var(--good); }
+  .va4-step[data-state="active"] .va4-sub { color: var(--brand-accent); }
+  .va4-step[data-state="failed"] .va4-sub { color: var(--wrong); }
+  .va4-micro {
+    height: 3px;
+    border-radius: 2px;
+    background: var(--border);
+    overflow: hidden;
+    margin-top: 2px;
+    opacity: 0;
+    transition: opacity 180ms ease;
+  }
+  .va4-step[data-state="active"] .va4-micro { opacity: 1; }
+  .va4-micro-fill {
+    height: 100%;
+    background: var(--brand-accent);
+    transition: width 320ms ease;
+  }
+  .va4-step[data-state="active"].indet .va4-micro-fill {
+    width: 45% !important;
+    animation: indeterminate-bar 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  /* ======================================================================
+     A5: Compact Single-Row Rail + Active Telemetry Strip (Tight Vertical Footprint)
+     ====================================================================== */
+  .va5 {
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--card);
+    overflow: hidden;
+  }
+  .va5-rail-wrap {
+    padding: 11px 14px;
+    display: flex;
+    align-items: center;
+    gap: 0;
+  }
+  .page.mobile-frame .va5-rail-wrap {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .va5-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-shrink: 1;
+  }
+  .va5-node {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--sidebar);
+    color: var(--muted-foreground);
+    display: grid;
+    place-items: center;
+    font-family: var(--mono-font);
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+    transition: border-color 180ms ease, background 180ms ease, color 180ms ease;
+  }
+  .va5-item[data-state="done"] .va5-node {
+    border-color: var(--good-edge);
+    background: var(--good-tint);
+    color: var(--good);
+  }
+  .va5-item[data-state="active"] .va5-node {
+    border-color: var(--working-edge);
+    background: var(--working-tint);
+    color: var(--working);
+  }
+  .va5-item[data-state="failed"] .va5-node {
+    border-color: var(--wrong-edge);
+    background: var(--wrong-tint);
+    color: var(--wrong);
+  }
+  .va5-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .va5-item[data-state="done"] .va5-label { color: var(--soft); }
+  .va5-item[data-state="active"] .va5-label { color: var(--foreground); font-weight: 600; }
+  .va5-item[data-state="failed"] .va5-label { color: var(--wrong); font-weight: 600; }
+
+  .va5-link {
+    flex: 1;
+    min-width: 14px;
+    height: 2px;
+    margin: 0 10px;
+    background: var(--border);
+    position: relative;
+    overflow: hidden;
+    border-radius: 1px;
+  }
+  .page.mobile-frame .va5-link { display: none; }
+  .va5-link-fill {
+    position: absolute;
+    inset: 0;
+    background: var(--good);
+    transform-origin: left center;
+    transform: scaleX(0);
+    transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .va5-link[data-state="done"] .va5-link-fill { transform: scaleX(1); }
+  .va5-link[data-state="active"] .va5-link-fill {
+    transform: scaleX(1);
+    background: linear-gradient(90deg, transparent, var(--working-edge), var(--working), var(--working-edge), transparent);
+    background-size: 200% 100%;
+    animation: rail-shimmer 1.7s linear infinite;
+  }
+  .va5-link[data-state="failed"] .va5-link-fill { transform: scaleX(0.35); background: var(--wrong); }
+
+  .va5-footer {
+    border-top: 1px solid var(--border);
+    background: var(--surface-header);
+    padding: 8px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    position: relative;
+  }
+  .va5-foot-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    min-width: 0;
+  }
+  .va5-step-code {
+    font-family: var(--mono-font);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid var(--working-edge);
+    background: var(--working-tint);
+    color: var(--working);
+  }
+  .va5-step-code.done { border-color: var(--good-edge); background: var(--good-tint); color: var(--good); }
+  .va5-step-code.failed { border-color: var(--wrong-edge); background: var(--wrong-tint); color: var(--wrong); }
+  .va5-foot-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: transparent;
+    overflow: hidden;
+  }
+  .va5-foot-bar-fill {
+    height: 100%;
+    background: var(--working);
+    transition: width 300ms ease;
+  }
+  .va5-foot-bar-fill.indet {
+    width: 45% !important;
+    background: var(--brand-accent);
+    animation: indeterminate-bar 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  .va5-foot-bar-fill.done { width: 100% !important; background: var(--good); }
+  .va5-foot-bar-fill.failed { width: 100% !important; background: var(--wrong); }
+
+  /* In-context preview card */
+  .context-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .context-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .context-h {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 14.5px;
+    font-weight: 600;
+  }
+  .context-chip {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    padding: 2px 7px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    color: var(--soft);
+  }
+  .artifact-box {
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .artifact-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+  .artifact-bar-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .artifact-bar {
+    width: 180px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--border);
+    overflow: hidden;
+  }
+  .artifact-bar-fill {
+    height: 100%;
+    background: var(--working);
+    transition: width 300ms ease;
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <div class="topbar-title">Option A × Magnesium Variations</div>
+        <div class="topbar-sub">Connected node-and-rail flows with Magnesium instrument craft · zero completed-step flashing</div>
+      </div>
+    </div>
+    <div class="controls">
+      <div class="ctrl-group" role="group" aria-label="Active step">
+        <button class="ctrl-btn active" data-step="0">Step 1</button>
+        <button class="ctrl-btn" data-step="1">Step 2</button>
+        <button class="ctrl-btn" data-step="2">Step 3</button>
+        <button class="ctrl-btn" data-step="3">Step 4</button>
+        <button class="ctrl-btn" data-step="4">Done</button>
+      </div>
+      <div class="ctrl-group" role="group" aria-label="Simulation controls">
+        <button class="ctrl-btn accent" id="btn-autoplay">Auto-play</button>
+        <button class="ctrl-btn danger" id="btn-fail">Simulate error</button>
+      </div>
+      <div class="ctrl-group" role="group" aria-label="Theme and viewport">
+        <button class="ctrl-btn active" id="btn-light">Light</button>
+        <button class="ctrl-btn" id="btn-dark">Dark</button>
+        <button class="ctrl-btn active" id="btn-desktop">1440px</button>
+        <button class="ctrl-btn" id="btn-mobile">390px</button>
+        <button class="ctrl-btn" id="btn-motion">Reduced motion</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page" id="page">
+    <div class="intro">
+      <h1>Five Option A variations with Magnesium Option B DNA</h1>
+      <p>Fixed the completed-step flashing bug (DOM nodes now persist across live progress ticks, so completion pops once and spinners never restart). Compare <strong>A1–A5</strong> across Step 1–4, Auto-play, Error, Light/Dark, and <code>390px</code> mobile below.</p>
+    </div>
+
+    <!-- A1 -->
+    <section class="showcase">
+      <div class="showcase-head">
+        <div class="showcase-title-wrap">
+          <span class="opt-tag">A1 · Baseline</span>
+          <span class="showcase-title">Classic Connected Pipeline (Fixed)</span>
+        </div>
+        <span class="showcase-note">Original Option A with in-place DOM updates · zero re-flash on completed steps</span>
+      </div>
+      <div class="showcase-body"><div id="mount-a1"></div></div>
+    </section>
+
+    <!-- A2 -->
+    <section class="showcase">
+      <div class="showcase-head">
+        <div class="showcase-title-wrap">
+          <span class="opt-tag rec">A2 · Recommended Hybrid</span>
+          <span class="showcase-title">Magnesium Instrument Track</span>
+        </div>
+        <span class="showcase-note">5px squircle nodes + perimeter SVG trace + determinate % rail + tabular step timers</span>
+      </div>
+      <div class="showcase-body"><div id="mount-a2"></div></div>
+    </section>
+
+    <!-- A3 -->
+    <section class="showcase">
+      <div class="showcase-head">
+        <div class="showcase-title-wrap">
+          <span class="opt-tag rec">A3 · Best of A + B</span>
+          <span class="showcase-title">Framed Pipeline Deck</span>
+        </div>
+        <span class="showcase-note">Connected node-and-rail track inside Option B’s 1px hairline rack + bottom live progress edge</span>
+      </div>
+      <div class="showcase-body"><div id="mount-a3"></div></div>
+    </section>
+
+    <!-- A4 -->
+    <section class="showcase">
+      <div class="showcase-head">
+        <div class="showcase-title-wrap">
+          <span class="opt-tag">A4 · Thermite Accent</span>
+          <span class="showcase-title">Flame Signal Spine</span>
+        </div>
+        <span class="showcase-note">High-contrast active flame node + traveling rail spark + inline active micro-bar</span>
+      </div>
+      <div class="showcase-body"><div id="mount-a4"></div></div>
+    </section>
+
+    <!-- A5 -->
+    <section class="showcase">
+      <div class="showcase-head">
+        <div class="showcase-title-wrap">
+          <span class="opt-tag">A5 · Compact</span>
+          <span class="showcase-title">Single-Row Node Rail + Live Telemetry Footer</span>
+        </div>
+        <span class="showcase-note">Ultra-compact horizontal connected rail with a single active-step status strip below</span>
+      </div>
+      <div class="showcase-body"><div id="mount-a5"></div></div>
+    </section>
+
+    <!-- IN-CONTEXT PREVIEW -->
+    <section class="showcase">
+      <div class="showcase-head">
+        <div class="showcase-title-wrap">
+          <span class="opt-tag">In-Context Preview</span>
+          <span class="showcase-title">Inside RuntimePreparingView</span>
+        </div>
+        <div class="ctrl-group" id="context-picker">
+          <button class="ctrl-btn" data-ctx="a1">A1</button>
+          <button class="ctrl-btn active" data-ctx="a2">A2</button>
+          <button class="ctrl-btn" data-ctx="a3">A3</button>
+          <button class="ctrl-btn" data-ctx="a4">A4</button>
+          <button class="ctrl-btn" data-ctx="a5">A5</button>
+        </div>
+      </div>
+      <div class="showcase-body">
+        <div class="context-card">
+          <div class="context-top">
+            <div class="context-h">
+              <span>Preparing runtime</span>
+              <span class="context-chip">Container volume</span>
+              <span class="context-chip">gpu-node-01</span>
+            </div>
+            <span class="live-indicator">
+              <span class="live-dot" id="ctx-live-dot"></span>
+              <span id="ctx-live-text">LIVE</span>
+              <span class="mono" style="margin-left:6px;" id="ctx-elapsed">01:42</span>
+            </span>
+          </div>
+
+          <div id="mount-context"></div>
+
+          <div class="artifact-box">
+            <div class="artifact-top">
+              <div>
+                <strong class="mono">ml/inkling-2-mini-ud-q4-k-m</strong>
+                <span class="context-chip" style="margin-left:6px;">machinelearning-models</span>
+              </div>
+              <span class="mono" id="ctx-art-status" style="color:var(--working);font-weight:600;">Downloading · 20.4 MB/s</span>
+            </div>
+            <div class="artifact-bar-wrap">
+              <div class="artifact-bar"><div class="artifact-bar-fill" id="ctx-art-bar" style="width:42%"></div></div>
+              <span class="mono" style="font-size:11.5px;color:var(--muted-foreground);" id="ctx-art-bytes">6.98 GB / 16.61 GB (42%)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+const STEPS = [
+  {
+    id: "prepare_artifacts",
+    short: "Stage & verify artifacts",
+    doneSub: "16.61 GB · sha256 ok",
+    activeSub: "42% · 20.4 MB/s",
+    failSub: "SHA-256 mismatch on shard",
+    durationDone: "02:18",
+    determinate: true,
+    detail: "Streaming unsloth/Inkling-2-Mini-GGUF into Podman volume thermite-art-ml-8a85dbf1 (:ro).",
+  },
+  {
+    id: "prepare_image",
+    short: "Prepare image online",
+    doneSub: "CUDA 12.9.2 + Zig 0.17",
+    activeSub: "RUN tar -xJf zig.tar.xz",
+    failSub: "Dockerfile RUN exit 1",
+    durationDone: "01:09",
+    determinate: false,
+    detail: "Building container image from runtime.dockerfile_inline (zero secrets).",
+  },
+  {
+    id: "allocate_device",
+    short: "Allocate device",
+    doneSub: "cuda-0, cuda-1 CDI ok",
+    activeSub: "Binding NVIDIA CDI",
+    failSub: "CDI device busy",
+    durationDone: "00:02",
+    determinate: false,
+    detail: "Reserving 2× GPU (64 GiB VRAM) and attaching read-only artifact mounts.",
+  },
+  {
+    id: "verify_wall",
+    short: "Offline wall ready",
+    doneSub: "--network=none verified",
+    activeSub: "Verifying egress block",
+    failSub: "Wall proof check failed",
+    durationDone: "00:01",
+    determinate: false,
+    detail: "Confirming container execution wall blocks egress before starting baseline.",
+  },
+];
+
+const ICON_CHECK = `<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>`;
+const ICON_X = `<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>`;
+const ICON_SPIN = `<svg class="spin-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
+const ROUND_RING = `<svg class="va1-ring node-ring" viewBox="0 0 30 30" fill="none" aria-hidden="true"><circle cx="15" cy="15" r="13.5" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.5"/><path d="M15 1.5A13.5 13.5 0 0 1 28.5 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
+const SQUARE_TRACE = `<svg class="va2-trace node-ring" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect class="trace-bg" x="1" y="1" width="26" height="26" rx="5"/><rect class="trace-fg" x="1" y="1" width="26" height="26" rx="5"/></svg>`;
+
+const state = {
+  stepIdx: 0,
+  failed: false,
+  pct: 42,
+  elapsedSec: 102,
+  autoplay: false,
+  ctxVariant: "a2",
+};
+
+function stepState(idx) {
+  if (state.stepIdx >= STEPS.length) return "done";
+  if (idx < state.stepIdx) return "done";
+  if (idx === state.stepIdx) return state.failed ? "failed" : "active";
+  return "pending";
+}
+
+function fmtTime(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function subFor(st, s) {
+  if (s === "done") return st.doneSub;
+  if (s === "failed") return st.failSub;
+  if (s === "active") {
+    if (st.id === "prepare_artifacts") {
+      const rate = (18.4 + (state.pct % 7) * 0.9).toFixed(1);
+      return `${state.pct}% · ${rate} MB/s`;
+    }
+    return st.activeSub;
+  }
+  return "Queued";
+}
+
+function timeFor(st, s) {
+  if (s === "done") return st.durationDone;
+  if (s === "active") return fmtTime(state.elapsedSec);
+  if (s === "failed") return "ERR";
+  return "—";
+}
+
+/* ======================================================================
+   ONE-TIME MOUNT BUILDERS (nodes stay mounted -> animations never reset!)
+   ====================================================================== */
+function buildA1(root) {
+  root.innerHTML = `<div class="va1">${STEPS.map((st, i) => `
+    <div class="va1-step" data-idx="${i}" data-state="pending">
+      <div class="va1-row">
+        <div class="va1-node">
+          ${ROUND_RING}
+          <span class="glyph-num">${i + 1}</span>
+          <span class="glyph-check">${ICON_CHECK}</span>
+          <span class="glyph-x">${ICON_X}</span>
+        </div>
+        <div class="va1-conn"><div class="va1-conn-fill"></div></div>
+      </div>
+      <div class="va1-meta">
+        <div class="va1-label">${st.short}</div>
+        <div class="va1-sub" data-sub></div>
+      </div>
+    </div>`).join("")}</div>`;
+}
+
+function buildA2(root) {
+  root.innerHTML = `<div class="va2">${STEPS.map((st, i) => `
+    <div class="va2-step ${st.determinate ? "" : "indet"}" data-idx="${i}" data-state="pending">
+      <div class="va2-rail-row">
+        <div class="va2-node">
+          ${SQUARE_TRACE}
+          <span class="glyph-num">0${i + 1}</span>
+          <span class="glyph-check">${ICON_CHECK}</span>
+          <span class="glyph-x">${ICON_X}</span>
+        </div>
+        <div class="va2-conn"><div class="va2-conn-bar" data-bar></div></div>
+      </div>
+      <div class="va2-meta">
+        <div class="va2-title-line">
+          <span class="va2-label">${st.short}</span>
+          <span class="va2-time" data-time></span>
+        </div>
+        <div class="va2-sub" data-sub></div>
+      </div>
+    </div>`).join("")}</div>`;
+}
+
+function buildA3(root) {
+  root.innerHTML = `<div class="va3">${STEPS.map((st, i) => `
+    <div class="va3-cell ${st.determinate ? "" : "indet"}" data-idx="${i}" data-state="pending">
+      <div class="va3-top">
+        <div class="va3-node">
+          <span class="glyph-num">${i + 1}</span>
+          <span class="glyph-spin">${ICON_SPIN}</span>
+          <span class="glyph-check">${ICON_CHECK}</span>
+          <span class="glyph-x">${ICON_X}</span>
+        </div>
+        <div class="va3-rail"><div class="va3-rail-fill"></div></div>
+        <span class="va3-time" data-time></span>
+      </div>
+      <div class="va3-body">
+        <div class="va3-label">${st.short}</div>
+        <div class="va3-sub" data-sub></div>
+      </div>
+      <div class="va3-bottom"><div class="va3-bottom-fill" data-bar></div></div>
+    </div>`).join("")}</div>`;
+  /* On A3 active state, show spinner instead of number inside the node */
+  root.querySelectorAll(".va3-cell .glyph-num").forEach((el) => {
+    el.classList.add("va3-num-only-pending");
+  });
+}
+
+function buildA4(root) {
+  root.innerHTML = `<div class="va4">${STEPS.map((st, i) => `
+    <div class="va4-step ${st.determinate ? "" : "indet"}" data-idx="${i}" data-state="pending">
+      <div class="va4-row">
+        <div class="va4-node">
+          <span class="glyph-num">${i + 1}</span>
+          <span class="glyph-spin">${ICON_SPIN}</span>
+          <span class="glyph-check">${ICON_CHECK}</span>
+          <span class="glyph-x">${ICON_X}</span>
+        </div>
+        <div class="va4-conn">
+          <div class="va4-conn-solid"></div>
+          <div class="va4-spark"></div>
+        </div>
+      </div>
+      <div class="va4-meta">
+        <div class="va4-head-line">
+          <span class="va4-label">${st.short}</span>
+          <span class="va4-time" data-time></span>
+        </div>
+        <div class="va4-sub" data-sub></div>
+        <div class="va4-micro"><div class="va4-micro-fill" data-bar></div></div>
+      </div>
+    </div>`).join("")}</div>`;
+}
+
+function buildA5(root) {
+  const items = [];
+  STEPS.forEach((st, i) => {
+    items.push(`
+      <div class="va5-item" data-idx="${i}" data-state="pending">
+        <div class="va5-node">
+          <span class="glyph-num">${i + 1}</span>
+          <span class="glyph-spin">${ICON_SPIN}</span>
+          <span class="glyph-check">${ICON_CHECK}</span>
+          <span class="glyph-x">${ICON_X}</span>
+        </div>
+        <span class="va5-label">${st.short}</span>
+      </div>`);
+    if (i < STEPS.length - 1) {
+      items.push(`<div class="va5-link" data-link-idx="${i}" data-state="pending"><div class="va5-link-fill"></div></div>`);
+    }
+  });
+  root.innerHTML = `
+    <div class="va5">
+      <div class="va5-rail-wrap">${items.join("")}</div>
+      <div class="va5-footer">
+        <div class="va5-foot-left">
+          <span class="va5-step-code" data-a5-code></span>
+          <span style="font-weight:600;color:var(--foreground)" data-a5-title></span>
+          <span style="color:var(--muted-foreground)" data-a5-detail></span>
+        </div>
+        <span class="mono" style="font-size:11px;color:var(--muted-foreground)" data-a5-right></span>
+        <div class="va5-foot-bar"><div class="va5-foot-bar-fill" data-a5-bar></div></div>
+      </div>
+    </div>`;
+}
+
+/* Hide glyph-num when active on A3/A4/A5 since they show ICON_SPIN inside node */
+const extraStyle = document.createElement("style");
+extraStyle.textContent = `
+  .va3-cell[data-state="active"] .glyph-num,
+  .va4-step[data-state="active"] .glyph-num,
+  .va5-item[data-state="active"] .glyph-num { display: none; }
+`;
+document.head.appendChild(extraStyle);
+
+const BUILDERS = { a1: buildA1, a2: buildA2, a3: buildA3, a4: buildA4, a5: buildA5 };
+
+/* ======================================================================
+   IN-PLACE STATE SYNC (only mutates changed attributes/text -> 0 flicker!)
+   ====================================================================== */
+function syncVariant(root, variant) {
+  if (variant === "a5") {
+    root.querySelectorAll("[data-idx]").forEach((el) => {
+      const idx = Number(el.dataset.idx);
+      const next = stepState(idx);
+      if (el.dataset.state !== next) el.dataset.state = next;
+    });
+    root.querySelectorAll("[data-link-idx]").forEach((el) => {
+      const idx = Number(el.dataset.linkIdx);
+      const next = stepState(idx);
+      if (el.dataset.state !== next) el.dataset.state = next;
+    });
+    const allDone = state.stepIdx >= STEPS.length;
+    const curIdx = Math.min(state.stepIdx, STEPS.length - 1);
+    const cur = STEPS[curIdx];
+    const s = stepState(curIdx);
+
+    const codeEl = root.querySelector("[data-a5-code]");
+    codeEl.textContent = allDone ? "4 / 4 READY" : state.failed ? `STEP 0${curIdx + 1} ERR` : `STEP 0${curIdx + 1} / 04`;
+    codeEl.className = `va5-step-code ${allDone ? "done" : state.failed ? "failed" : ""}`;
+
+    root.querySelector("[data-a5-title]").textContent = allDone ? "Runtime & offline wall verified" : cur.short;
+    root.querySelector("[data-a5-detail]").textContent = allDone ? "Ready for Epoch 2 baseline" : `· ${subFor(cur, s)}`;
+    root.querySelector("[data-a5-right]").textContent = allDone ? "Total 03:30" : `Elapsed ${timeFor(cur, s)}`;
+
+    const barEl = root.querySelector("[data-a5-bar]");
+    barEl.className = `va5-foot-bar-fill ${allDone ? "done" : state.failed ? "failed" : !cur.determinate ? "indet" : ""}`;
+    if (!allDone && !state.failed && cur.determinate) {
+      barEl.style.width = `${state.pct}%`;
+    }
+    return;
+  }
+
+  root.querySelectorAll("[data-idx]").forEach((el) => {
+    const idx = Number(el.dataset.idx);
+    const st = STEPS[idx];
+    const next = stepState(idx);
+    if (el.dataset.state !== next) el.dataset.state = next;
+    const subEl = el.querySelector("[data-sub]");
+    if (subEl) subEl.textContent = subFor(st, next);
+    const timeEl = el.querySelector("[data-time]");
+    if (timeEl) timeEl.textContent = timeFor(st, next);
+    const barEl = el.querySelector("[data-bar]");
+    if (barEl && next === "active" && st.determinate) {
+      barEl.style.width = `${state.pct}%`;
+    } else if (barEl && next === "pending") {
+      barEl.style.width = "0%";
+    }
+  });
+}
+
+// Mount all 5 showcase instances ONCE
+buildA1(document.getElementById("mount-a1"));
+buildA2(document.getElementById("mount-a2"));
+buildA3(document.getElementById("mount-a3"));
+buildA4(document.getElementById("mount-a4"));
+buildA5(document.getElementById("mount-a5"));
+
+let mountedCtxVariant = null;
+function ensureContextMounted() {
+  if (mountedCtxVariant !== state.ctxVariant) {
+    mountedCtxVariant = state.ctxVariant;
+    BUILDERS[state.ctxVariant](document.getElementById("mount-context"));
+  }
+}
+
+function syncAll() {
+  syncVariant(document.getElementById("mount-a1"), "a1");
+  syncVariant(document.getElementById("mount-a2"), "a2");
+  syncVariant(document.getElementById("mount-a3"), "a3");
+  syncVariant(document.getElementById("mount-a4"), "a4");
+  syncVariant(document.getElementById("mount-a5"), "a5");
+
+  ensureContextMounted();
+  syncVariant(document.getElementById("mount-context"), state.ctxVariant);
+
+  const artDone = state.stepIdx > 0;
+  const pct = artDone ? 100 : state.pct;
+  const gbDone = ((16.61 * pct) / 100).toFixed(2);
+  const artBar = document.getElementById("ctx-art-bar");
+  artBar.style.width = `${pct}%`;
+  artBar.style.background = artDone ? "var(--good)" : state.failed ? "var(--wrong)" : "var(--working)";
+  document.getElementById("ctx-art-bytes").textContent = `${gbDone} GB / 16.61 GB (${pct}%)`;
+  const artStatus = document.getElementById("ctx-art-status");
+  artStatus.textContent = artDone
+    ? "Verified · sha256:8a85dbf1"
+    : state.failed
+      ? "Failed · SHA-256 mismatch"
+      : `Downloading · ${(18.4 + (state.pct % 7) * 0.9).toFixed(1)} MB/s`;
+  artStatus.style.color = artDone ? "var(--good)" : state.failed ? "var(--wrong)" : "var(--working)";
+  document.getElementById("ctx-elapsed").textContent = fmtTime(state.elapsedSec);
+  document.getElementById("ctx-live-dot").className = `live-dot ${state.failed ? "wrong" : ""}`;
+  document.getElementById("ctx-live-text").textContent = state.failed ? "PAUSED" : "LIVE";
+
+  document.querySelectorAll("[data-step]").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.step) === state.stepIdx);
+  });
+  document.getElementById("btn-fail").classList.toggle("active", state.failed);
+  document.getElementById("btn-autoplay").classList.toggle("active", state.autoplay);
+}
+
+// Controls
+document.querySelectorAll("[data-step]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.stepIdx = Number(btn.dataset.step);
+    state.failed = false;
+    if (state.stepIdx === 0) state.pct = 42;
+    syncAll();
+  });
+});
+
+document.getElementById("btn-fail").addEventListener("click", () => {
+  if (state.stepIdx >= STEPS.length) state.stepIdx = 0;
+  state.failed = !state.failed;
+  state.autoplay = false;
+  syncAll();
+});
+
+document.getElementById("btn-autoplay").addEventListener("click", () => {
+  state.autoplay = !state.autoplay;
+  if (state.autoplay) {
+    state.failed = false;
+    if (state.stepIdx >= STEPS.length) {
+      state.stepIdx = 0;
+      state.pct = 12;
+    }
+  }
+  syncAll();
+});
+
+document.getElementById("btn-light").addEventListener("click", () => {
+  document.documentElement.classList.remove("dark");
+  document.documentElement.classList.add("light");
+  document.getElementById("btn-light").classList.add("active");
+  document.getElementById("btn-dark").classList.remove("active");
+});
+document.getElementById("btn-dark").addEventListener("click", () => {
+  document.documentElement.classList.remove("light");
+  document.documentElement.classList.add("dark");
+  document.getElementById("btn-dark").classList.add("active");
+  document.getElementById("btn-light").classList.remove("active");
+});
+
+document.getElementById("btn-desktop").addEventListener("click", () => {
+  document.getElementById("page").classList.remove("mobile-frame");
+  document.getElementById("btn-desktop").classList.add("active");
+  document.getElementById("btn-mobile").classList.remove("active");
+});
+document.getElementById("btn-mobile").addEventListener("click", () => {
+  document.getElementById("page").classList.add("mobile-frame");
+  document.getElementById("btn-mobile").classList.add("active");
+  document.getElementById("btn-desktop").classList.remove("active");
+});
+
+document.getElementById("btn-motion").addEventListener("click", (e) => {
+  document.documentElement.classList.toggle("reduced-motion");
+  e.currentTarget.classList.toggle("active");
+});
+
+document.querySelectorAll("[data-ctx]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.ctxVariant = btn.dataset.ctx;
+    document.querySelectorAll("[data-ctx]").forEach((b) => b.classList.toggle("active", b === btn));
+    syncAll();
+  });
+});
+
+setInterval(() => {
+  if (state.failed || state.stepIdx >= STEPS.length) return;
+  state.elapsedSec += 1;
+  if (state.autoplay) {
+    if (state.stepIdx === 0) {
+      state.pct = Math.min(100, state.pct + 14);
+      if (state.pct >= 100) state.stepIdx = 1;
+    } else {
+      state.stepIdx += 1;
+      if (state.stepIdx > STEPS.length) {
+        state.stepIdx = 0;
+        state.pct = 12;
+      }
+    }
+  } else if (state.stepIdx === 0 && state.pct < 98) {
+    state.pct += 1;
+  }
+  syncAll();
+}, 1200);
+
+syncAll();
+</script>
+</body>
+</html>
