@@ -690,7 +690,8 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       const errTxt = ex.stderr || ex.stdout || `exit:${ex.exitCode ?? ex.signal}`;
       const base = { jobId, runId, machineId, outcome, exitCode: ex.exitCode, signal: ex.signal };
       const artifactsDigest = sha256(`${sha ?? ""}:${ex.stdout}`);
-      const err = outcome === "invalid" ? { errorHash: sha256(errTxt) } : {};
+      const err =
+        outcome === "invalid" ? { errorHash: sha256(errTxt), error: tailLine(errTxt) } : {};
       const m = metrics ? { metrics } : {};
       return { ...base, ...err, ...m, ...runtimeMeta, artifactsDigest, finishedAt: now() };
     } catch (err) {

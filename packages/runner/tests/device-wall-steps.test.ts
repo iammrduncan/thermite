@@ -66,12 +66,25 @@ test("buildContainerArgs enforces ZoneSpec image, validated --device/--group-add
     env: { MODEL_PATH: "/models/llama-3" },
   });
 
-  // Security invariants preserved unconditionally
+  // Security invariants preserved unconditionally; CDI devices omit --read-only so OCI
+  // createContainer hooks (e.g. nvidia-cdi-hook create-symlinks/update-ldcache) do not EROFS.
   assert.ok(args.includes("--rm"));
   assert.ok(args.includes("--network=none"));
-  assert.ok(args.includes("--read-only"));
+  assert.equal(args.includes("--read-only"), false);
   assert.ok(args.includes("--cap-drop=ALL"));
   assert.ok(args.includes("--security-opt=no-new-privileges"));
+
+  // Non-CDI device mounts (/dev/kfd, /dev/dri/renderD128) still keep --read-only
+  const nonCdiArgs = buildContainerArgs(
+    { ...spec, devices: ["/dev/kfd", "/dev/dri/renderD128"] },
+    ["python3", "bench.py"],
+    {
+      engine: "podman",
+      image: "docker.io/library/alpine:3.20",
+      containerName: "thermite-rt-ro",
+    },
+  );
+  assert.ok(nonCdiArgs.includes("--read-only"));
 
   // Configurable tmpfs + pids + devices + groups + mapped :ro mounts + image override
   assert.ok(args.includes("--tmpfs=/tmp:rw,exec,nosuid,size=2048m"));

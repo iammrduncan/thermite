@@ -136,8 +136,19 @@ const inside = (r: string, p: string) => {
   const d = path.relative(r, p);
   return d === "" || (!d.startsWith("..") && !path.isAbsolute(d));
 };
+function isCdiDevice(dev: string): boolean {
+  const d = dev.trim();
+  return d.length > 0 && !d.startsWith("/") && d.includes("=");
+}
 export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<B1>): string[] {
-  const a = ["run", "--rm", "--name", o.containerName, "--network=none", "--read-only"];
+  const validatedDevices = (s.devices ?? []).map(validateContainerDevice);
+  const hasCdiDevice = validatedDevices.some(isCdiDevice);
+  // OCI runtimes (crun) mount --read-only rootfs before running CDI createContainer hooks
+  // (e.g. nvidia-cdi-hook create-symlinks + update-ldcache), which fails with EROFS. Keep
+  // --read-only for all non-CDI containers; CDI jobs stay isolated in an ephemeral --rm
+  // overlay with --network=none, --cap-drop=ALL, no-new-privileges, and :ro mounts.
+  const a = ["run", "--rm", "--name", o.containerName, "--network=none"];
+  if (!hasCdiDevice) a.push("--read-only");
   a.push("--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit");
   a.push(String(s.limits.maxProcs ?? DEFAULT_MAX_PROCS), "--memory", `${s.limits.memoryMb}m`);
   if (
@@ -147,7 +158,7 @@ export function buildContainerArgs(s: P.ZoneSpec, argv: readonly string[], o: R<
   ) {
     a.push("--cpus", String(s.limits.cpuCores));
   }
-  for (const dev of s.devices ?? []) a.push("--device", validateContainerDevice(dev));
+  for (const dev of validatedDevices) a.push("--device", dev);
   for (const grp of s.groups ?? []) a.push("--group-add", validateContainerGroup(grp));
   a.push("-w", "/workspace");
   const tmpfsMb =
