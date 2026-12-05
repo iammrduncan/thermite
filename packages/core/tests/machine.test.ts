@@ -753,6 +753,38 @@ test("Breaker 1: infra crash loop pauses run/lane/advisors, degrades host, reset
     ),
   );
 
+  // Dismissing infra_paused followed by run.status_changed(running) must also unpause paused lanes!
+  const dismissedState = step(
+    s,
+    { type: "need.resolved", needId: need.needId, resolution: "dismiss", actor: OWNER },
+    t + 50,
+  ).state;
+  assert.equal(dismissedState.runs["run-1"]?.lanes["lane-a"]?.status, "paused");
+  const afterRunResume = step(
+    dismissedState,
+    {
+      type: "run.status_changed",
+      runId: "run-1",
+      status: "running",
+      reason: "operator_resume",
+      actor: OWNER,
+    },
+    t + 60,
+  );
+  assert.equal(afterRunResume.state.runs["run-1"]?.status, "running");
+  assert.equal(afterRunResume.state.runs["run-1"]?.lanes["lane-a"]?.status, "active");
+  assert.equal(afterRunResume.state.runs["run-1"]?.lanes["lane-a"]?.pauseReason, undefined);
+  const runResumePg = afterRunResume.effects.find((e) => e.kind === "persist_pg");
+  assert.ok(
+    runResumePg?.projections.some(
+      (p) =>
+        p.table === "lanes" &&
+        p.id === "run-1:lane-a" &&
+        (p.data as { status?: string }).status === "active",
+    ),
+    "expected lanes upsert projection when run.status_changed(running) unpauses lanes",
+  );
+
   // Resolving infra_paused with resume restores running status, advisors, and emits lanes projection!
   const resumeEv: DomainEvent = {
     type: "need.resolved",

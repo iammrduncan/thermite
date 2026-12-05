@@ -234,8 +234,25 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     }
     case "run.status_changed": {
       if (!run) return noop(s);
-      const rst = e.status === "running" ? { advisorsPaused: false, infraCrashStreak: 0 } : {};
-      let draft = S.mergeState(s, { r: { ...run, ...rst, status: e.status } });
+      let nextRun: S.RunState = { ...run, status: e.status };
+      if (e.status === "running") {
+        let lanes = run.lanes;
+        for (const l of Object.values(run.lanes)) {
+          if (l.status !== "paused") continue;
+          lanes = S.put(lanes, l.laneId, {
+            ...l,
+            status: "active",
+            pauseReason: undefined,
+            identicalInvalidStreak: 0,
+            lastInvalidHash: undefined,
+          });
+        }
+        const planner = run.planner.paused
+          ? { ...run.planner, paused: false, invalidEpochStreak: 0 }
+          : run.planner;
+        nextRun = { ...nextRun, advisorsPaused: false, infraCrashStreak: 0, lanes, planner };
+      }
+      let draft = S.mergeState(s, { r: nextRun });
       const extra: Effect[] = [];
       if (e.status === "closed" || e.status === "completed") {
         const reason = `run_${e.status}`;
