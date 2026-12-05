@@ -673,10 +673,11 @@ describe("machinelearning-models runner fetcher, CAS cache, volume staging & loc
         }) as typeof fetch,
         stageIntoVolume: async () => {},
       });
-      assert.ok(failingProvider.prepareArtifact);
+      const prepareFail = failingProvider.prepareArtifact;
+      assert.ok(prepareFail);
       await assert.rejects(
         () =>
-          failingProvider.prepareArtifact?.(
+          prepareFail(
             {
               jobId: "job-fail-cause",
               storageTarget: "container_volume",

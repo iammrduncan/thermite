@@ -380,6 +380,8 @@ export function BootstrapView({
   const [err, setErr] = useState("");
   const copyTimer = useRef<number | null>(null);
   const refreshedOnReadyRef = useRef(false);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
 
   useEffect(
     () => () => {
@@ -435,7 +437,7 @@ export function BootstrapView({
         ) {
           if (!refreshedOnReadyRef.current) {
             refreshedOnReadyRef.current = true;
-            onRefresh();
+            onRefreshRef.current();
           }
         }
       },
@@ -444,7 +446,7 @@ export function BootstrapView({
 
     // Fallback poll so UI never stalls if SSE drops during transition
     const poll = window.setInterval(() => {
-      onRefresh();
+      onRefreshRef.current();
     }, 5000);
 
     return () => {
@@ -452,7 +454,7 @@ export function BootstrapView({
       unsub();
       window.clearInterval(poll);
     };
-  }, [run.runId, isBootstrapping, onRefresh]);
+  }, [run.runId, isBootstrapping]);
 
   // Live elapsed timer on Screen 2
   useEffect(() => {

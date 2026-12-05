@@ -608,6 +608,8 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
   const [logLines, setLogLines] = useState<string[]>([]);
   const logRef = useRef<HTMLPreElement>(null);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -616,6 +618,27 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
 
   useEffect(() => {
     let active = true;
+    let lastRefreshAt = 0;
+    let pendingRefreshTimer: number | null = null;
+    setLogLines([]);
+
+    const triggerRefresh = () => {
+      if (!active) return;
+      const now = Date.now();
+      const elapsed = now - lastRefreshAt;
+      if (elapsed >= 1000) {
+        lastRefreshAt = now;
+        onRefreshRef.current();
+      } else if (pendingRefreshTimer === null) {
+        pendingRefreshTimer = window.setTimeout(() => {
+          pendingRefreshTimer = null;
+          if (!active) return;
+          lastRefreshAt = Date.now();
+          onRefreshRef.current();
+        }, 1000 - elapsed);
+      }
+    };
+
     const appendChunk = (data: unknown) => {
       if (!data || typeof data !== "object") return;
       const rec = data as Record<string, unknown>;
@@ -650,7 +673,7 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
           t === "run.runtime_prepare_updated" ||
           (typeof obj?.data === "string" && obj.data.includes("[prepare_runtime]"))
         ) {
-          onRefresh();
+          triggerRefresh();
         }
       },
       setLiveStatus,
@@ -662,13 +685,17 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
       },
     );
 
-    const poll = window.setInterval(() => onRefresh(), 4000);
+    const poll = window.setInterval(() => {
+      lastRefreshAt = Date.now();
+      onRefreshRef.current();
+    }, 4000);
     return () => {
       active = false;
+      if (pendingRefreshTimer !== null) window.clearTimeout(pendingRefreshTimer);
       unsub();
       window.clearInterval(poll);
     };
-  }, [run.runId, onRefresh]);
+  }, [run.runId]);
 
   const logCount = logLines.length;
   useEffect(() => {
