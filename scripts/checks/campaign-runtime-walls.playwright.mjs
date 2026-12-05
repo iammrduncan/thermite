@@ -700,10 +700,11 @@ try {
         );
       }
 
-      const probesTxt = (await page.getByTestId("machine-probes-mach_gpu_ok").textContent()) ?? "";
+      const devicesTxt =
+        (await page.getByTestId("machine-devices-summary-mach_gpu_ok").textContent()) ?? "";
       assert(
-        probesTxt.includes("CDI ready") && probesTxt.includes("device-cuda"),
-        `${lbl}: expected CDI ready device-cuda probe, got "${probesTxt}"`,
+        devicesTxt.includes("Devices:") && devicesTxt.includes("CUDA"),
+        `${lbl}: expected compact inline Devices summary with CUDA, got "${devicesTxt}"`,
       );
       const footTxt =
         (await page.getByTestId("machine-runtime-foot-mach_gpu_ok").textContent()) ?? "";

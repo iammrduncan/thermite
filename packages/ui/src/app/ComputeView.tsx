@@ -339,6 +339,31 @@ export function extractRemediationCommand(
   return null;
 }
 
+export function summarizeMachineDevicesInline(
+  devices: readonly Api.DeviceInfo[],
+  cpuDeviceCount: number,
+  totalCpuCores: number,
+): readonly { key: string; label: string; kind: string; count: number }[] {
+  const groups: { key: string; label: string; kind: string; count: number }[] = [];
+  const byKey = new Map<string, { key: string; label: string; kind: string; count: number }>();
+  for (const d of devices) {
+    const isGpu = d.kind.toLowerCase() !== "cpu" || Boolean(d.capabilities?.includes("gpu"));
+    const stripTrailingCores = !isGpu && cpuDeviceCount === 1 && totalCpuCores > 0;
+    const modelName = formatDeviceModelName(d, stripTrailingCores);
+    const kind = d.kind.toUpperCase();
+    const key = `${kind}:${modelName}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      const entry = { key, label: modelName, kind, count: 1 };
+      byKey.set(key, entry);
+      groups.push(entry);
+    }
+  }
+  return groups;
+}
+
 export function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): string {
   if (!caps) return "";
   const used =
@@ -1150,29 +1175,6 @@ export function ComputeView({
                           </div>
                         </div>
 
-                        {/* Inline per-device-plugin readiness strip */}
-                        {deviceProbes.length > 0 && (
-                          <div
-                            data-testid={`machine-probes-${m.machineId}`}
-                            className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b bg-sidebar/40 px-4 py-2 text-[11.5px]"
-                          >
-                            <span className="font-semibold text-quiet">Device probes:</span>
-                            {deviceProbes.map((probe) => (
-                              <span
-                                key={probe.devicePluginId}
-                                className={`inline-flex items-center gap-1.5 font-mono ${
-                                  probe.ok ? "text-good" : "text-wrong"
-                                }`}
-                                title={probe.detail || formatDeviceProbeSummary(probe)}
-                              >
-                                <M.Dot tone={probe.ok ? "good" : "wrong"} className="size-1.5" />
-                                <span className="font-semibold">{probe.devicePluginId}</span>
-                                <span className="text-soft">{formatDeviceProbeSummary(probe)}</span>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
                         {/* Single inline Callout inside degraded card (zero redundant top-level banner) */}
                         {hasDegradedIssue && (
                           <div className="border-b px-4 py-3">
@@ -1249,111 +1251,64 @@ export function ComputeView({
                           </div>
                         )}
 
-                        {/* Tier 3: Clean device rows */}
-                        {m.devices.length > 0 ? (
-                          <div className="divide-y">
-                            {m.devices.map((d) => {
-                              const tel = m.telemetry?.find((t) => t.id === d.id);
-                              const isGpu =
-                                d.kind.toLowerCase() !== "cpu" ||
-                                Boolean(d.capabilities?.includes("gpu"));
-                              const stripTrailingCores =
-                                !isGpu && cpuDeviceCount === 1 && machineSummary.cpuCores > 0;
-                              const modelName = formatDeviceModelName(d, stripTrailingCores);
-                              const memSpec = formatDeviceMemorySpec(
-                                tel?.memoryUsedBytes,
-                                d.memoryBytes,
-                                isGpu,
-                              );
-                              const extraCoresSpec =
-                                !isGpu &&
-                                cpuDeviceCount > 1 &&
-                                d.cpuCores &&
-                                d.cpuCores > 0 &&
-                                !/\bcores?\b/i.test(modelName)
-                                  ? `${d.cpuCores} ${d.cpuCores === 1 ? "core" : "cores"}`
-                                  : "";
-                              const capsSpec = formatDeviceCapabilities(d);
-                              const probe = matchDeviceProbe(d, deviceProbes);
-                              const probeSummary = probe ? formatDeviceProbeSummary(probe) : "";
-                              const specParts = [memSpec, extraCoresSpec, capsSpec].filter(Boolean);
-                              const deviceBusy = tel?.drained === false || activeCount > 0;
-
-                              return (
-                                <div
-                                  key={d.id}
-                                  className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
-                                >
-                                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                    <div className="flex min-w-0 items-center gap-2">
-                                      <span className="inline-flex h-5 flex-none items-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10.5px] font-semibold tracking-wide text-soft uppercase">
-                                        {d.kind}
-                                      </span>
-                                      <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
-                                        {modelName}
-                                      </span>
-                                    </div>
-                                    {specParts.length > 0 && (
-                                      <div className="truncate font-mono text-xs text-quiet tabular-nums">
-                                        {specParts.join(" · ")}
-                                      </div>
-                                    )}
-                                    {probe && probeSummary && (
-                                      <div
-                                        className={`inline-flex items-center gap-1.5 truncate font-mono text-[11px] ${
-                                          probe.ok ? "text-good" : "text-wrong"
-                                        }`}
-                                      >
-                                        <M.Dot
-                                          tone={probe.ok ? "good" : "wrong"}
-                                          className="size-1.5"
-                                        />
-                                        <span className="truncate">{probeSummary}</span>
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  <div className="flex shrink-0 items-center justify-between gap-3 sm:justify-end">
-                                    {tel?.utilizationPct !== undefined && (
-                                      <M.UtilBar
-                                        pct={tel.utilizationPct}
-                                        tone={
-                                          m.status === "draining"
-                                            ? "needs"
-                                            : deviceBusy
-                                              ? "working"
-                                              : "good"
-                                        }
-                                      />
-                                    )}
-                                    {tel?.temperatureC !== undefined && (
-                                      <span className="w-10 text-right font-mono text-xs text-quiet tabular-nums">
-                                        {Math.round(tel.temperatureC)}°C
-                                      </span>
-                                    )}
-                                    <span className="flex min-w-[68px] justify-end">
-                                      {m.status === "retired" ? (
-                                        <M.Status tone="none">Retired</M.Status>
-                                      ) : m.status === "offline" ? (
-                                        <M.Status tone="wrong">Offline</M.Status>
-                                      ) : m.status === "draining" ? (
-                                        <M.Status tone="needs">Draining</M.Status>
-                                      ) : deviceBusy ? (
-                                        <M.Status tone="working">Busy</M.Status>
-                                      ) : (
-                                        <M.Status tone="good">Ready</M.Status>
-                                      )}
+                        {/* High-level inline device summary (full per-device telemetry & probes live on Machine Detail) */}
+                        {(() => {
+                          const deviceGroups = summarizeMachineDevicesInline(
+                            m.devices,
+                            cpuDeviceCount,
+                            machineSummary.cpuCores,
+                          );
+                          const anyDeviceBusy =
+                            activeCount > 0 ||
+                            Boolean(m.telemetry?.some((t) => t.drained === false));
+                          return (
+                            <div
+                              data-testid={`machine-devices-summary-${m.machineId}`}
+                              className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-2.5 text-xs"
+                            >
+                              <div className="min-w-0 flex-1 text-soft">
+                                {deviceGroups.length > 0 ? (
+                                  <>
+                                    <span className="mr-1.5 font-semibold text-quiet">
+                                      Devices:
                                     </span>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <div className="px-4 py-3 text-xs text-quiet">
-                            No hardware devices reported yet.
-                          </div>
-                        )}
+                                    <span>
+                                      {deviceGroups.map((g, idx) => (
+                                        <span key={g.key}>
+                                          {idx > 0 && <span className="text-quiet">, </span>}
+                                          <span className="font-medium text-foreground">
+                                            {g.count > 1 ? `${g.count}× ` : ""}
+                                            {g.label}
+                                          </span>{" "}
+                                          <span className="font-mono text-[11px] text-quiet">
+                                            ({g.kind})
+                                          </span>
+                                        </span>
+                                      ))}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-quiet">
+                                    No hardware devices reported yet.
+                                  </span>
+                                )}
+                              </div>
+                              <span className="flex shrink-0 items-center">
+                                {m.status === "retired" ? (
+                                  <M.Status tone="none">Retired</M.Status>
+                                ) : m.status === "offline" ? (
+                                  <M.Status tone="wrong">Offline</M.Status>
+                                ) : m.status === "draining" ? (
+                                  <M.Status tone="needs">Draining</M.Status>
+                                ) : anyDeviceBusy ? (
+                                  <M.Status tone="working">Busy</M.Status>
+                                ) : (
+                                  <M.Status tone="good">Ready</M.Status>
+                                )}
+                              </span>
+                            </div>
+                          );
+                        })()}
 
                         {/* Compact Artifacts & Runtime Cache footer line */}
                         {showRuntimeFoot && (
