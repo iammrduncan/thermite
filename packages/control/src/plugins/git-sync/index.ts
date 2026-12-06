@@ -30,6 +30,7 @@ type D3 = {
   dispatchEvent(ev: DomainEvent): Promise<unknown>;
   bundlesDir?: string;
   fetch?: typeof fetch;
+  onReady?: (api: GitSyncProvidedApi) => void;
 };
 export const GIT_SYNC_MANIFEST: PluginManifest = parsePluginManifest(
   JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8")),
@@ -506,9 +507,6 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
       });
     }
 
-    t.onEvent("attempt.promoted", async ({ runId, attemptId, commitRef, metricDelta }) => {
-      if (!t.signal.aborted) await syncChampion({ runId, attemptId, commitRef, metricDelta });
-    });
     const [s1, str, opt, n0] = [
       z.string().min(1),
       z.string(),
@@ -542,7 +540,9 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         pullRun,
       ),
     ]);
-    t.provide({ syncChampion, pullRun } satisfies GitSyncProvidedApi);
+    const provided: GitSyncProvidedApi = { syncChampion, pullRun };
+    t.provide(provided);
+    deps.onReady?.(provided);
   };
   return { manifest: GIT_SYNC_MANIFEST, setup };
 }

@@ -82,8 +82,16 @@ export type AdvisorRunnerDeps = R<{
 
 export type AdvisorRunner = R<{
   onAdvisor: AdvisorHandler;
-  runAdvisor: (ef: AdvisorEffect, state: M.ControlState) => Promise<AdvisorRunResult | null>;
-  runTeacherRound: (ef: AdvisorEffect, state: M.ControlState) => Promise<AdvisorRunResult>;
+  runAdvisor: (
+    ef: AdvisorEffect,
+    state: M.ControlState,
+    signal?: AbortSignal,
+  ) => Promise<AdvisorRunResult | null>;
+  runTeacherRound: (
+    ef: AdvisorEffect,
+    state: M.ControlState,
+    signal?: AbortSignal,
+  ) => Promise<AdvisorRunResult>;
 }>;
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -192,9 +200,8 @@ function parseDirectives(
 function parseFinding(raw: unknown): M.AuditFinding | undefined {
   if (!isObj(raw)) return undefined;
   const rawKind = str(raw.kind);
-  const kind: M.AuditFindingKind = FINDING_KINDS.has(rawKind as M.AuditFindingKind)
-    ? (rawKind as M.AuditFindingKind)
-    : "note";
+  if (!FINDING_KINDS.has(rawKind as M.AuditFindingKind)) return undefined;
+  const kind = rawKind as M.AuditFindingKind;
   const summary = str(raw.summary);
   if (!summary) return undefined;
   const rawSev = str(raw.severity);
@@ -412,8 +419,30 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     sessionTag: string;
     prompt: string;
     extraTools: readonly P.HarnessTool[];
+    deadlineAt?: number;
+    signal?: AbortSignal;
   }) {
-    const { run, kbRole, attemptId, specOverride, sessionTag, prompt, extraTools } = params;
+    const {
+      run,
+      kbRole,
+      attemptId,
+      specOverride,
+      sessionTag,
+      prompt,
+      extraTools,
+      deadlineAt,
+      signal,
+    } = params;
+    const sigs: AbortSignal[] = [];
+    if (deps.runSignal) sigs.push(deps.runSignal);
+    if (signal) sigs.push(signal);
+    if (deadlineAt !== undefined) {
+      sigs.push(AbortSignal.timeout(Math.max(1, deadlineAt - now())));
+    }
+    const sig = sigs.length === 0 ? undefined : sigs.length === 1 ? sigs[0] : AbortSignal.any(sigs);
+    if (sig?.aborted) {
+      throw new ThermiteError("CONFLICT", "Advisor turn aborted or deadline expired.");
+    }
     const { config, provenance } = await deps.resolveModel({
       runId: run.runId,
       role: "advisor",
@@ -429,7 +458,6 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     let text = "";
     let turnEnd: Extract<P.HarnessEvent, { type: "turn_end" }> | undefined;
     let session: P.HarnessSession | null = null;
-    const sig = deps.runSignal;
     const onAbort = () => {
       void session?.cancel("abort").catch(() => undefined);
     };
@@ -492,6 +520,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     ef: AdvisorEffect,
     run: M.RunState,
     state: M.ControlState,
+    signal?: AbortSignal,
   ): Promise<AdvisorRunResult> {
     const nowMs = now();
     const spec = M.resolveAdvisorModelSpec(run.config, ef.role);
@@ -519,28 +548,65 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
       sessionTag: `adv-${ef.role}`,
       prompt,
       extraTools: [submitTool],
+      deadlineAt: ef.deadlineAt,
+      signal,
     });
-    let finding: M.AuditFinding | undefined;
-    let directives: M.ScopedDirective[] = [];
-    let summary: string | undefined;
-    if (captured) {
-      const c = captured as {
+    const extractFromResult = (
+      cap: {
         finding?: M.AuditFinding;
         directives: M.ScopedDirective[];
         summary?: string;
-      };
-      finding = c.finding;
-      directives = c.directives;
-      summary = c.summary;
-    } else {
-      const fallback = tryParseJsonObject(turn.text);
+      } | null,
+      rawText: string,
+    ) => {
+      if (cap) {
+        return { finding: cap.finding, directives: cap.directives, summary: cap.summary };
+      }
+      const fallback = tryParseJsonObject(rawText);
       if (fallback) {
-        finding = parseFinding(fallback.finding);
-        directives = parseDirectives(fallback.directives, ef.role, nowMs, idPrefix);
-        summary = str(fallback.summary) || finding?.summary || undefined;
-      } else if (ef.role === "auditor" || ef.role === "reviewer") {
-        const txt = turn.text.trim() || `${ef.role} review completed.`;
-        finding = { kind: "note", summary: txt.slice(0, 500) };
+        const f = parseFinding(fallback.finding);
+        const dirs = parseDirectives(fallback.directives, ef.role, nowMs, idPrefix);
+        return { finding: f, directives: dirs, summary: str(fallback.summary) || f?.summary };
+      }
+      return { finding: undefined, directives: [] as M.ScopedDirective[], summary: undefined };
+    };
+    let { finding, directives, summary } = extractFromResult(captured, turn.text);
+    const needsStructuredFinding = ef.role === "auditor" || ef.role === "reviewer";
+    let lastText = turn.text;
+    if (needsStructuredFinding && !finding) {
+      const remainingMs = ef.deadlineAt - now();
+      if (!signal?.aborted && !deps.runSignal?.aborted && remainingMs > 2_000) {
+        captured = null;
+        try {
+          const repairPrompt = `${prompt}\n\nYour previous response did not call submit_advisor_output with a valid finding ({ kind: "clean" | "note" | "defect" | "gaming", summary }). You MUST call submit_advisor_output now.`;
+          const retryTurn = await execAdvisorSession({
+            run,
+            kbRole: ef.role,
+            attemptId: ef.targetId,
+            specOverride: spec,
+            sessionTag: `adv-${ef.role}-repair`,
+            prompt: repairPrompt,
+            extraTools: [submitTool],
+            deadlineAt: ef.deadlineAt,
+            signal,
+          });
+          lastText = retryTurn.text || lastText;
+          const repaired = extractFromResult(captured, retryTurn.text);
+          finding = repaired.finding;
+          if (repaired.directives.length) directives = repaired.directives;
+          if (repaired.summary) summary = repaired.summary;
+        } catch {
+          // Fall through to fail-closed defect below if repair attempt fails or times out.
+        }
+      }
+      if (!finding) {
+        const preview = lastText.trim();
+        const excerpt = preview ? preview.slice(0, 360) : "(empty response)";
+        finding = {
+          kind: "defect",
+          severity: "medium",
+          summary: `Advisor output was unparseable (fail-closed): ${excerpt}`,
+        };
         summary = finding.summary;
       }
     }
@@ -576,6 +642,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
   async function runTeacherRound(
     ef: AdvisorEffect,
     state: M.ControlState,
+    signal?: AbortSignal,
   ): Promise<AdvisorRunResult> {
     const run = state.runs[ef.runId];
     if (!run) throw new ThermiteError("NOT_FOUND", `Run "${ef.runId}" not found`);
@@ -611,6 +678,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           sessionTag: `teacher-${index + 1}`,
           prompt,
           extraTools: [tool],
+          deadlineAt: ef.deadlineAt,
+          signal,
         });
         let directives: M.ScopedDirective[] = [];
         let summary: string | undefined;
@@ -689,6 +758,8 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           sessionTag: "teacher-combiner",
           prompt: combPrompt,
           extraTools: [combTool],
+          deadlineAt: ef.deadlineAt,
+          signal,
         });
         combinerModel = turn.provenance;
         let combDirectives: M.ScopedDirective[] = [];
@@ -761,18 +832,20 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
   async function runAdvisor(
     ef: AdvisorEffect,
     state: M.ControlState,
+    signal?: AbortSignal,
   ): Promise<AdvisorRunResult | null> {
     const run = state.runs[ef.runId];
     if (!run) return null;
-    if (ef.role === "teacher") return runTeacherRound(ef, state);
-    return runSingleAdvisor(ef, run, state);
+    if (ef.role === "teacher") return runTeacherRound(ef, state, signal);
+    return runSingleAdvisor(ef, run, state, signal);
   }
 
   const onAdvisor: AdvisorHandler = async (
     ef: AdvisorEffect,
     state: M.ControlState,
+    signal?: AbortSignal,
   ): Promise<AdvisorOutput | null> => {
-    const res = await runAdvisor(ef, state);
+    const res = await runAdvisor(ef, state, signal);
     if (!res) return null;
     return {
       ...(res.finding ? { finding: res.finding } : {}),

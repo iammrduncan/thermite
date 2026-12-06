@@ -6,7 +6,9 @@ import test from "node:test";
 import { createUser } from "@nats-io/nkeys";
 import { CORE_ACTIONS } from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
+import { isThermiteError } from "@thermite/core/errors";
 import { createPluginHost } from "@thermite/core/plugin";
+import { createGrantFromProfile } from "@thermite/core/policy";
 import WebSocket from "ws";
 import {
   createControlServer,
@@ -700,5 +702,138 @@ test("REST_NON_ACTION_ALLOWLIST is unique, exported, and strictly disjoint from 
       `Allowlist must not shadow CORE_ACTIONS route: ${key}`,
     );
     assert.ok(entry.reason.length > 5);
+  }
+});
+
+test("CRIT-02: needs.resolve rejects cross-run PolicyGrant bypass and needs.list filters by grant scope", async () => {
+  const sql = await createTestPgSql();
+  const ctl = await createControlServer({ sql, port: 0, noAuthLoopback: false });
+  try {
+    const ownerGrant = createGrantFromProfile({
+      id: "g-owner-needs",
+      label: "owner",
+      profile: "owner",
+      principalKind: "owner_session",
+      grantedBy: "test",
+    });
+    const ownerAuth = { principalId: "owner-1", grant: ownerGrant, nowMs: Date.now() };
+    await ctl.record.dispatch({
+      type: "run.created",
+      runId: "run-A",
+      campaignId: "camp-A",
+      mode: "hill_climb",
+      config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+    });
+    await ctl.record.dispatch({
+      type: "run.created",
+      runId: "run-B",
+      campaignId: "camp-B",
+      mode: "hill_climb",
+      config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+    });
+    await ctl.record.dispatch({
+      type: "need.opened",
+      needId: "need-A",
+      runId: "run-A",
+      kind: "custom",
+      scope: {},
+      summary: "Need on run-A",
+    });
+    await ctl.record.dispatch({
+      type: "need.opened",
+      needId: "need-B",
+      runId: "run-B",
+      kind: "custom",
+      scope: {},
+      summary: "Need on run-B",
+    });
+
+    const runAScopedGrant = createGrantFromProfile({
+      id: "g-run-a-only",
+      label: "run-a-only",
+      profile: "autonomous_delegate",
+      principalKind: "delegated_agent",
+      grantedBy: "test",
+      scope: { runIds: ["run-A"] },
+    });
+    const runAAuth = { principalId: "agent-a", grant: runAScopedGrant, nowMs: Date.now() };
+
+    // Forged runId: attacker passes run-A in body to bypass Door scope check on need-B (owned by run-B).
+    await assert.rejects(
+      () =>
+        ctl.door.execute(
+          "needs.resolve",
+          { needId: "need-B", runId: "run-A", resolution: "approve" },
+          runAAuth,
+        ),
+      (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+      "must reject forged runId when need belongs to a different run",
+    );
+    assert.equal(
+      ctl.record.getState().needs["need-B"]?.status,
+      "open",
+      "need-B must remain open after rejected cross-run attempt",
+    );
+
+    // needs.list scoped to run-A (with AND without explicit runId) must not leak need-B.
+    const listedA = await ctl.door.execute("needs.list", { runId: "run-A" }, runAAuth);
+    assert.deepEqual(
+      listedA.needs.map((n) => n.needId),
+      ["need-A"],
+    );
+    const listedAUnfiltered = await ctl.door.execute("needs.list", {}, runAAuth);
+    assert.deepEqual(
+      listedAUnfiltered.needs.map((n) => n.needId),
+      ["need-A"],
+    );
+
+    // Omitting runId on needs.resolve still enforces persisted need's runId (rejects need-B!).
+    await assert.rejects(
+      () =>
+        ctl.door.execute("needs.resolve", { needId: "need-B", resolution: "approve" }, runAAuth),
+      (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // Campaign-scoped grant sees & resolves camp-A needs, rejects camp-B needs.
+    const campAGrant = createGrantFromProfile({
+      id: "g-camp-a-only",
+      label: "camp-a-only",
+      profile: "autonomous_delegate",
+      principalKind: "delegated_agent",
+      grantedBy: "test",
+      scope: { campaignIds: ["camp-A"] },
+    });
+    const campAAuth = { principalId: "agent-camp-a", grant: campAGrant, nowMs: Date.now() };
+    const listedCampA = await ctl.door.execute("needs.list", {}, campAAuth);
+    assert.deepEqual(
+      listedCampA.needs.map((n) => n.needId),
+      ["need-A"],
+    );
+    await assert.rejects(
+      () =>
+        ctl.door.execute("needs.resolve", { needId: "need-B", resolution: "approve" }, campAAuth),
+      (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // Legitimate in-scope resolution on run-A (with omitted runId) succeeds.
+    const resolvedA = await ctl.door.execute(
+      "needs.resolve",
+      { needId: "need-A", resolution: "approve" },
+      campAAuth,
+    );
+    assert.equal(resolvedA.needId, "need-A");
+    assert.equal(ctl.record.getState().needs["need-A"]?.status, "resolved");
+
+    // Owner can still resolve need-B cleanly.
+    const resolvedB = await ctl.door.execute(
+      "needs.resolve",
+      { needId: "need-B", resolution: "approve" },
+      ownerAuth,
+    );
+    assert.equal(resolvedB.needId, "need-B");
+    assert.equal(ctl.record.getState().needs["need-B"]?.status, "resolved");
+  } finally {
+    await ctl.close();
+    await sql.end();
   }
 });

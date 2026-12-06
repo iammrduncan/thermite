@@ -1,4 +1,5 @@
 import { eventToSubject, publicLiveSubject, runLiveSubject } from "@thermite/core/bus";
+import { ThermiteError } from "@thermite/core/errors";
 import type * as M from "@thermite/core/machine";
 import { createInitialState, reduce, replay } from "@thermite/core/machine";
 import type { PluginSql } from "@thermite/core/plugin";
@@ -8,7 +9,8 @@ export type ControlRecordOptions = Readonly<{
   sql: PluginSql;
   bus?: ControlBus;
   now?: () => number;
-  onEffect?: (effect: M.Effect) => void | Promise<void>;
+  onEffect?: (effect: M.Effect, state: M.ControlState) => void | Promise<void>;
+  executeEffect?: (effect: M.Effect, state: M.ControlState) => void | Promise<void>;
 }>;
 export type ControlRecord = {
   getState(): M.ControlState;
@@ -43,13 +45,36 @@ export async function persistPg(
   ts: number,
 ): Promise<void> {
   const write = async (tx: PluginSql) => {
+    let inserted = 0;
     for (const s of events) {
       const ev = s.event;
       const runId = "runId" in ev ? (ev.runId ?? null) : null;
       const machineId = "machineId" in ev ? (ev.machineId ?? null) : null;
-      await tx`INSERT INTO thermite_events (seq, at, type, run_id, machine_id, payload)
-        VALUES (${s.seq}, ${s.at}, ${ev.type}, ${runId}, ${machineId}, ${JSON.stringify(ev)}::jsonb)
-        ON CONFLICT (seq) DO NOTHING`;
+      try {
+        const rows = await tx<{ seq: string | number }>`
+          INSERT INTO thermite_events (seq, at, type, run_id, machine_id, payload)
+          VALUES (${s.seq}, ${s.at}, ${ev.type}, ${runId}, ${machineId}, ${JSON.stringify(ev)}::jsonb)
+          RETURNING seq`;
+        inserted += rows.length;
+      } catch (err) {
+        const pgCode =
+          err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code ?? "")
+            : "";
+        if (pgCode === "23505" || /duplicate key|unique constraint/i.test(String(err))) {
+          throw new ThermiteError(
+            "CONFLICT",
+            `Event sequence conflict at seq=${s.seq} (${ev.type}); ledger diverged.`,
+          );
+        }
+        throw err;
+      }
+    }
+    if (inserted !== events.length) {
+      throw new ThermiteError(
+        "CONFLICT",
+        `Event ledger write skew: expected ${events.length} inserted rows, got ${inserted}.`,
+      );
     }
     for (const p of projections) {
       if (p.op === "delete") {
@@ -91,10 +116,13 @@ export async function createControlRecord(opts: ControlRecordOptions): Promise<C
   const rows =
     await opts.sql<EventRow>`SELECT seq, at, payload FROM thermite_events ORDER BY seq ASC`;
   let state = createInitialState();
-  for (const row of rows) {
-    const stored = parseRow(row);
-    if (stored.seq > state.seq) state = replay(state, [{ event: stored.event, now: stored.at }]);
-  }
+  state = replay(
+    state,
+    rows.map((row) => {
+      const stored = parseRow(row);
+      return { seq: stored.seq, event: stored.event, now: stored.at };
+    }),
+  );
   let tail: Promise<void> = Promise.resolve();
   const settle = (): void => undefined;
 
@@ -106,8 +134,12 @@ export async function createControlRecord(opts: ControlRecordOptions): Promise<C
     }
     state = res.state;
     for (const ef of res.effects) {
-      if (ef.kind !== "persist_pg" && opts.bus) await forwardBusEffect(opts.bus, ef);
-      if (opts.onEffect) await opts.onEffect(ef);
+      if (opts.executeEffect) {
+        await opts.executeEffect(ef, state);
+      } else if (ef.kind !== "persist_pg" && opts.bus) {
+        await forwardBusEffect(opts.bus, ef);
+      }
+      if (opts.onEffect) await opts.onEffect(ef, state);
     }
     return res;
   }

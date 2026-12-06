@@ -27,6 +27,7 @@ export type ActionDef<N extends string = string, I extends Z = Z, O extends Z = 
   readonly cli?: { readonly path?: string; readonly alias?: string };
   readonly input: I;
   readonly output: O;
+  readonly deferScopeToHandler?: boolean;
   extractScope?(input: z.output<I>): ActionScope;
 };
 export type DoorAuditEntry = P.PolicyAudit & {

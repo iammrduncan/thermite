@@ -390,7 +390,8 @@ export async function configureLocalHost(opts: {
   const existingLocal = findMatchingLocalMachines(nonRetired, host);
   const stateMachines = opts.record?.getState().machines;
   for (const m of existingLocal) {
-    const activeCount = stateMachines?.[m.machineId]?.activeJobs.length ?? 0;
+    const stM = stateMachines?.[m.machineId];
+    const activeCount = (stM?.activeJobs.length ?? 0) + (stM?.reportedActiveJobs?.length ?? 0);
     if (activeCount > 0) {
       throw new ThermiteError(
         "CONFLICT",

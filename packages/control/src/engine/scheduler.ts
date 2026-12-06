@@ -50,7 +50,11 @@ export type AdvisorEffect = Extract<M.Effect, { readonly kind: "trigger_advisor"
 type AdvOut = { finding?: M.AuditFinding; directives?: readonly M.ScopedDirective[] };
 export type AdvisorOutput = R<AdvOut>;
 type AdvRet = AdvisorOutput | null | undefined;
-export type AdvisorHandler = (ef: AdvisorEffect, s: M.ControlState) => Promise<AdvRet> | AdvRet;
+export type AdvisorHandler = (
+  ef: AdvisorEffect,
+  s: M.ControlState,
+  signal?: AbortSignal,
+) => Promise<AdvRet> | AdvRet;
 type MC1 = { model: P.HarnessSessionSpec["model"]; provider: P.HarnessSessionSpec["provider"] };
 type MC2 = {
   credentials: P.HarnessSessionSpec["credentials"];
@@ -359,13 +363,20 @@ function appendPendingSteers(baseInstr: string, steers: readonly PendingSteer[])
 type D1 = { record: ControlRecord; pluginHost: P.PluginHost; harness: P.HarnessPlugin };
 type D2 = { wall: P.WallPlugin; worktrees: WorktreeManager; runJob: JobRunner };
 type MCfg = HarnessModelConfig | ModelConfigResolver;
-type D3 = { modelConfig: MCfg; scratchRoot: string; onAdvisor?: AdvisorHandler };
+type D3 = {
+  modelConfig: MCfg;
+  scratchRoot: string;
+  onAdvisor?: AdvisorHandler;
+  onGitSync?: (ef: Extract<M.Effect, { kind: "sync_git" }>, state: M.ControlState) => Promise<void>;
+};
 type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string; runSignal?: AbortSignal };
 type TurnSigFn = (runId: string) => AbortSignal | undefined;
 type D5 = {
   getTurnSignal?: TurnSigFn;
   onTurnDone?: (runId: string) => void;
   steering?: RunSteeringRegistry;
+  effectsManagedByRecord?: boolean;
+  awaitPendingAudit?: (runId: string, attemptId: string) => Promise<void>;
 };
 type D6 = {
   kbToolsForRole?: EngineKbToolsFn;
@@ -718,10 +729,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
 
   async function dispatch(event: M.DomainEvent, depth = 0): Promise<M.ReduceResult> {
     const res = await deps.record.dispatch(event);
+    if (deps.effectsManagedByRecord) return res;
     for (const ef of res.effects) {
       if (ef.kind === "persist_pg")
         for (const s of ef.events) await deps.pluginHost.emitEvent(s.event);
-      else if (ef.kind === "trigger_advisor" && deps.onAdvisor && depth < 3) {
+      else if (ef.kind === "sync_git" && deps.onGitSync) {
+        await deps.onGitSync(ef, st());
+      } else if (ef.kind === "trigger_advisor" && deps.onAdvisor && depth < 3) {
         const advRun = st().runs[ef.runId];
         if (advRun?.status !== "running" || advRun.advisorsPaused) continue;
         const out = await deps.onAdvisor(ef, st());
@@ -916,7 +930,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     try {
       res = await deps.runJob({ ...spec, jobId, deadlineAt }, ctx);
     } catch (err) {
-      await dispatch({ ...base, outcome: "cancelled" });
+      if (st().jobs[jobId]?.status !== "finished") {
+        await dispatch({ ...base, outcome: "cancelled" });
+      }
       throw err;
     }
     const {
@@ -929,17 +945,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       stepResults,
     } = res;
     const error = M.sanitizeJobError(res.error);
-    await dispatch({
-      ...base,
-      outcome,
-      errorHash,
-      ...(error !== undefined ? { error } : {}),
-      metrics,
-      artifactsDigest,
-      ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
-      ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
-      ...(stepResults !== undefined ? { stepResults } : {}),
-    });
+    if (st().jobs[jobId]?.status !== "finished") {
+      await dispatch({
+        ...base,
+        outcome,
+        errorHash,
+        ...(error !== undefined ? { error } : {}),
+        metrics,
+        artifactsDigest,
+        ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+        ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+        ...(stepResults !== undefined ? { stepResults } : {}),
+      });
+    }
     return error !== undefined ? { ...res, error } : res;
   }
   async function runWorkerTrial(req: TrialBase & { snapshotDir?: string }) {
@@ -1077,6 +1095,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         : {}),
       ...(prov?.runtimeCacheHit !== undefined ? { runtimeCacheHit: prov.runtimeCacheHit } : {}),
     });
+    if (deps.awaitPendingAudit) {
+      await deps.awaitPendingAudit(runId, attemptId);
+    }
     const att = st().attempts[attemptId];
     const held = att?.status === "held" || att?.pendingNeedId !== undefined;
     const promoted = !rejudgeOf && Boolean(on && verdict.outcome === on && !held);
@@ -1278,6 +1299,152 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
     };
     const curRun = st().runs[runId];
+    const { verdict } = await judgeAndPromote(
+      judge,
+      { ...j1, ...j2, ...j3 },
+      prev.commitRef,
+      undefined,
+      {
+        campaignRevision: req.campaignRevision ?? curRun?.campaignRevision,
+        judgeEpoch: req.judgeEpoch ?? curRun?.judgeEpoch,
+        judgeDigest: req.judgeDigest,
+        ...(meas.runtimeImageDigest !== undefined
+          ? { runtimeImageDigest: meas.runtimeImageDigest }
+          : {}),
+        ...(meas.runtimeCacheHit !== undefined ? { runtimeCacheHit: meas.runtimeCacheHit } : {}),
+      },
+    );
+    return { jobId: job.jobId, verdict, attempt: st().attempts[attemptId] };
+  }
+  async function executeRejudgeJob(
+    req: RejudgeAttemptRequest & {
+      readonly job: M.JobSpec;
+      readonly machineId: string;
+      readonly build?: string;
+      readonly check?: string;
+      readonly goals?: readonly GoalCheckSpec[];
+      readonly reviewPanel?: boolean;
+    },
+  ) {
+    const [judge, { runId, attemptId, machineId, job }] = [requireJudge(req.judgeId), req];
+    const prev = st().attempts[attemptId];
+    if (!prev || prev.runId !== runId) {
+      throw new ThermiteError("NOT_FOUND", `Attempt "${attemptId}" not found`);
+    }
+    const curRun = st().runs[runId];
+    const mode = curRun?.mode ?? "hill_climb";
+    const fin = { type: "job.finished" as const, jobId: job.jobId, machineId, runId };
+    if (mode === "goal") {
+      const goals = req.goals ?? [];
+      const buildCmd = req.build?.trim() || "";
+      const checkCmd = req.check?.trim() || "";
+      const steps: M.JobStepSpec[] = [
+        ...(buildCmd
+          ? [{ id: "build", kind: "build" as const, command: ["sh", "-c", buildCmd] }]
+          : []),
+        ...(checkCmd
+          ? [{ id: "check", kind: "check" as const, command: ["sh", "-c", checkCmd] }]
+          : []),
+        ...goals.map((g) => ({
+          id: g.id,
+          kind: "goal" as const,
+          command: ["sh", "-c", g.run],
+          ...(g.metric ? { metric: g.metric } : {}),
+        })),
+      ];
+      let res: JobRunResult;
+      try {
+        assertDevicesDrained(st(), machineId, job.deviceIds);
+        res = await execJob(
+          {
+            runId,
+            attemptId,
+            laneId: prev.laneId,
+            deviceIds: job.deviceIds,
+            kind: "experiment",
+            commitRef: prev.commitRef,
+            rejudgeOf: attemptId,
+          },
+          machineId,
+          {
+            snapshotDir: req.snapshotDir,
+            commitRef: prev.commitRef,
+            role: "goal_check",
+            rejudgeOf: attemptId,
+            ...(steps.length ? { steps } : {}),
+            ...(req.runtime ? { runtime: req.runtime } : {}),
+          },
+        );
+      } catch (err) {
+        if (st().jobs[job.jobId]?.status !== "finished") {
+          await dispatch({ ...fin, outcome: "cancelled" });
+        }
+        throw err;
+      }
+      if (st().jobs[job.jobId]?.status !== "finished") {
+        await dispatch({ ...fin, outcome: res.outcome === "ok" ? "ok" : res.outcome });
+      }
+      if (
+        res.outcome === "crash_infra" ||
+        res.outcome === "cancelled" ||
+        res.outcome === "timeout"
+      ) {
+        throw new ThermiteError("INTERNAL", `Goal rejudge failed: ${res.outcome}`);
+      }
+      const vOk = res.outcome === "ok" && res.passed !== false ? 1 : 0;
+      let tOk = 1;
+      let primary: number | undefined;
+      for (const g of goals) {
+        if (g.metric && g.op && g.value !== undefined) {
+          const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
+          if (Number.isFinite(val)) primary = val;
+          if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+        }
+      }
+      const cm: Record<string, number> = { verifiersPassed: vOk, thresholdsPassed: tOk };
+      if (primary !== undefined) cm.primary = primary;
+      const { verdict } = await judgeAndPromote(
+        judge,
+        { runId, attemptId, mode: "goal", rejudgeOf: attemptId, candidateMetrics: cm },
+        prev.commitRef,
+        undefined,
+        {
+          campaignRevision: req.campaignRevision ?? curRun?.campaignRevision,
+          judgeEpoch: req.judgeEpoch ?? curRun?.judgeEpoch,
+          judgeDigest: req.judgeDigest,
+          ...(res.runtimeImageDigest !== undefined
+            ? { runtimeImageDigest: res.runtimeImageDigest }
+            : {}),
+          ...(res.runtimeCacheHit !== undefined ? { runtimeCacheHit: res.runtimeCacheHit } : {}),
+        },
+      );
+      return { jobId: job.jobId, verdict, attempt: st().attempts[attemptId] };
+    }
+    let meas: Awaited<ReturnType<typeof measureInterleaved>>;
+    try {
+      assertDevicesDrained(st(), machineId, job.deviceIds);
+      const pRef = prev.parentId ? st().attempts[prev.parentId]?.commitRef : undefined;
+      const baselineRef = req.baselineCommitRef ?? pRef ?? prev.commitRef;
+      const m1 = { ...req, laneId: prev.laneId, machineId, deviceIds: job.deviceIds };
+      const m2 = { baselineRef, candidateRef: prev.commitRef, rejudgeOf: attemptId };
+      meas = await measureInterleaved({ ...m1, ...m2 });
+    } catch (err) {
+      if (st().jobs[job.jobId]?.status !== "finished") {
+        await dispatch({ ...fin, outcome: "cancelled" });
+      }
+      throw err;
+    }
+    if (st().jobs[job.jobId]?.status !== "finished") {
+      await dispatch({ ...fin, outcome: meas.ok ? "ok" : meas.outcome });
+    }
+    if (!meas.ok) throw new ThermiteError("INTERNAL", `Rejudge failed: ${meas.outcome}`);
+    const j1 = { runId, attemptId, mode, rejudgeOf: attemptId };
+    const j2 = { baselineMetrics: meas.baselineMetrics, candidateMetrics: meas.candidateMetrics };
+    const j3: JudgeEvalExtras = {
+      ...(req.guards?.length ? { guards: req.guards } : {}),
+      ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
+      ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
+    };
     const { verdict } = await judgeAndPromote(
       judge,
       { ...j1, ...j2, ...j3 },
@@ -1709,5 +1876,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const out1 = { archived, blocked, verifiedCitations: verified, rejectedCitations: rejected };
     return { ...out1, attemptId: aid, report, verdict, harnessEvents: turn.events };
   }
-  return { dispatch, runHillClimbAttempt, rejudgeAttempt, runGoalAttempt, runResearchSession };
+  return {
+    dispatch,
+    runHillClimbAttempt,
+    rejudgeAttempt,
+    executeRejudgeJob,
+    runGoalAttempt,
+    runResearchSession,
+  };
 }

@@ -5,17 +5,19 @@ import type * as T from "./types.ts";
 import { CERTAINTY_RANK } from "./types.ts";
 
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
+type JobDispEv = Extract<PersistedDomainEvent, { readonly type: "job.dispatched" }>;
 type JobFinEv = Extract<DomainEvent, { readonly type: "job.finished" }>;
 type PlanEv = Extract<DomainEvent, { readonly type: "planner.epoch_completed" }>;
 type ResEv = Extract<DomainEvent, { readonly type: "research.round_recorded" }>;
 type AdvEv = Extract<DomainEvent, { readonly type: "advisor.completed" }>;
 export type SyntheticNeed = Readonly<{ seq: number; need: S.NeedState; event: NeedEv }>;
+export type SyntheticJob = Readonly<{ seq: number; job: S.JobState; event: JobDispEv }>;
 export type BreakerCtx = Readonly<{ state: S.ControlState; now: number; nextSeq: () => number }>;
 export type BreakerOut = { run: S.RunState; effects: Effect[]; syntheticNeeds: SyntheticNeed[] };
 type NeedIn = { runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type AdvReq = { role: T.AdvisorRole; reason: string; now: number; tid?: string };
 type JobIn = { run: S.RunState; m: S.MachineState; job: S.JobState; ev: JobFinEv };
-type RejIn = { run: S.RunState; a: S.AttemptState; reason: string; seq?: number };
+type RejIn = { run: S.RunState; a: S.AttemptState; reason: string };
 
 const runLive = (r: S.RunState, tag: string, delta: unknown): Effect =>
   liveEffect(`run.${r.runId}.${tag}`, delta, r.runId, S.isPublicLiveRun(r));
@@ -112,13 +114,13 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
 
 export function scheduleRejudgeJob(ctx: BreakerCtx, i: RejIn) {
   const { run, a, reason } = i;
-  const seq = i.seq ?? ctx.nextSeq();
-  const m = S.selectEligibleMachine(ctx.state);
+  const m = S.selectEligibleMachine(ctx.state, run);
   if (!m) {
     const q = run.pendingRejudges;
     return { run: { ...run, pendingRejudges: q.includes(a.attemptId) ? q : [...q, a.attemptId] } };
   }
-  const jobId = `rejudge:${a.attemptId}:${seq}`;
+  const jobSeq = ctx.nextSeq();
+  const jobId = `rejudge:${a.attemptId}:${jobSeq}`;
   const deviceIds = m.devices.map((d) => d.id);
   const deadlineAt = ctx.now + S.resolveBreakerConfig(run.config).defaultJobTimeoutMs;
   const { attemptId, laneId, commitRef } = a;
@@ -127,9 +129,17 @@ export function scheduleRejudgeJob(ctx: BreakerCtx, i: RejIn) {
   const pendingRejudges = run.pendingRejudges.filter((id) => id !== attemptId);
   const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
   const job: S.JobState = { ...spec, machineId: m.machineId, status: "running" };
+  const jobEvent: JobDispEv = { type: "job.dispatched", machineId: m.machineId, ...spec };
+  const syntheticJob: SyntheticJob = { seq: jobSeq, job, event: jobEvent };
   const jSpec: T.JobSpec = { ...spec, commitRef, reason };
   const effect: Effect = { kind: "dispatch_job", machineId: m.machineId, job: jSpec };
-  return { run: { ...run, pendingRejudges }, machine: { ...m, activeJobs }, job, effect };
+  return {
+    run: { ...run, pendingRejudges },
+    machine: { ...m, activeJobs },
+    job,
+    effect,
+    syntheticJob,
+  };
 }
 
 export function applyJudgedVerdict(a: S.AttemptState, r: T.JudgedVerdictRecord, rej: boolean) {
@@ -262,6 +272,7 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
   const pubs: Effect[] = [];
   let changed = false;
   for (const run of Object.values(state.runs)) {
+    if (run.status !== "running") continue;
     const expired = Object.values(run.pendingAudits).filter((a) => now >= a.deadlineAt);
     if (!expired.length) continue;
     changed = true;
@@ -272,6 +283,17 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
       const attemptId = audit.targetId;
       delete rem[attemptId];
       if (action === "proceed") {
+        seq += 1;
+        const ev: PersistedDomainEvent = {
+          type: "audit.timed_out",
+          runId,
+          attemptId,
+          role: audit.role,
+          action,
+        };
+        const st: StoredEvent = { seq, at: now, event: ev };
+        stored.push(st);
+        pubs.push(buildEventPublishEffect(st, runId));
         live.push(runLive(run, "audit", { type: "audit.timeout", attemptId, action }));
         continue;
       }

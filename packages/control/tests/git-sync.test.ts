@@ -12,6 +12,7 @@ import { isThermiteError } from "@thermite/core/errors";
 import type { GitChampionPolicy, RunState } from "@thermite/core/machine";
 import { createPluginHost, parsePluginManifest } from "@thermite/core/plugin";
 import { createGrantFromProfile, type PolicyGrant } from "@thermite/core/policy";
+import { createSystemClock, createTaskScope } from "../src/lib/task-scope.ts";
 import {
   applyIncrementalPull,
   buildAllowedHttpsAuthEnv,
@@ -29,7 +30,7 @@ import {
   syncGitHubPullRequest,
   syncGitLabMergeRequest,
 } from "../src/plugins/git-sync/index.ts";
-import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
+import { createControlRecord, createEffectRouter, migrateControlDb } from "../src/record/index.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileP = promisify(execFile);
@@ -90,7 +91,27 @@ async function createHarness(opts: {
 }) {
   const sql = await createTestPgSql();
   await migrateControlDb(sql);
-  const record = await createControlRecord({ sql });
+  let gitSyncApi: GitSyncProvidedApi | null = null;
+  const scope = createTaskScope({ label: "git-sync-test" });
+  const router = createEffectRouter({
+    clock: createSystemClock(),
+    rootScope: scope,
+    runGitSync: async (ef, st) => {
+      if (!gitSyncApi) return;
+      const att = st.attempts[ef.attemptId];
+      const metricDelta = att?.metricDelta ?? att?.verdict?.metricDelta;
+      await gitSyncApi.syncChampion({
+        runId: ef.runId,
+        attemptId: ef.attemptId,
+        commitRef: ef.commitRef,
+        ...(metricDelta !== undefined ? { metricDelta } : {}),
+      });
+    },
+  });
+  const record = await createControlRecord({
+    sql,
+    executeEffect: (ef, st) => router.execute(ef, st),
+  });
   const door = createDoorExecutor({
     handlers: {},
     installedPluginPrefixes: ["git-sync"],
@@ -111,6 +132,9 @@ async function createHarness(opts: {
     bundlesDir: opts.bundlesDir,
     dispatchEvent: (ev) => record.dispatch(ev),
     fetch: opts.fetch,
+    onReady: (api) => {
+      gitSyncApi = api;
+    },
   });
   await pluginHost.load({
     manifest: plugin.manifest,
@@ -150,8 +174,11 @@ async function createHarness(opts: {
       metricDelta: delta,
       actor: ACTOR,
     };
-    await record.dispatch(ev);
-    await pluginHost.emitEvent(ev);
+    const res = await record.dispatch(ev);
+    await router.drain();
+    if (!res.effects.some((ef) => ef.kind === "sync_git") && gitSyncApi) {
+      await gitSyncApi.syncChampion({ runId, attemptId, commitRef, metricDelta: delta });
+    }
   };
   return { sql, record, door, pluginHost, secretMap, runId, campaignId, promote };
 }

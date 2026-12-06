@@ -9,6 +9,7 @@ export * from "./door/index.ts";
 export * from "./engine/index.ts";
 export * from "./git-http.ts";
 export * from "./kb/index.ts";
+export * from "./lib/task-scope.ts";
 export * from "./plugins/git-sync/index.ts";
 export * from "./plugins/nats/index.ts";
 export * from "./providers/index.ts";

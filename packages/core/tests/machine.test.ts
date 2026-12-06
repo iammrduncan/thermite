@@ -154,8 +154,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 29 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 29);
+test("all 30 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 30);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 8);
 
@@ -353,6 +353,16 @@ test("all 29 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         role: "auditor",
         targetId: "a1",
         finding: { kind: "clean", summary: "verified diff" },
+      },
+    },
+    {
+      now: 1115,
+      event: {
+        type: "audit.timed_out",
+        runId: "r-priv",
+        attemptId: "a1",
+        role: "auditor",
+        action: "proceed",
       },
     },
     {
@@ -2383,4 +2393,471 @@ test("addUsage, attempt.submitted usage, and usage.recorded reduction & replay s
   // Replay produces byte-identical state
   const replayed = replay(baseState, entries);
   assert.equal(JSON.stringify(replayed), JSON.stringify(s));
+});
+
+test("CRIT-01: evaluateAuditTimeouts ignores paused/completed/closed runs, persists audit.timed_out on proceed, and supports skipHeartbeatExpiry", () => {
+  // 1. Paused, completed, and closed runs MUST NOT fire evaluateAuditTimeouts on clock.tick.
+  for (const status of ["paused", "completed", "closed"] as const) {
+    let s = setupMachineAndRun({
+      runId: `run-${status}`,
+      config: { auditTimeoutMs: 1_000, onAuditTimeout: "need_owner" },
+    });
+    s = step(
+      s,
+      {
+        type: "attempt.submitted",
+        runId: `run-${status}`,
+        laneId: "lane-1",
+        attemptId: `a-${status}`,
+        commitRef: "ref-1",
+        summary: "candidate",
+      },
+      2_000,
+    ).state;
+    s = step(
+      s,
+      {
+        type: "attempt.judged",
+        runId: `run-${status}`,
+        attemptId: `a-${status}`,
+        verdict: { outcome: "improve", metricDelta: 0.1 },
+        judgePlugin: "judge-stat",
+        judgeVersion: "1.0.0",
+      },
+      2_010,
+    ).state;
+    assert.ok(s.runs[`run-${status}`]?.pendingAudits[`a-${status}`]);
+    s = step(
+      s,
+      {
+        type: "run.status_changed",
+        runId: `run-${status}`,
+        status,
+        reason: "test_transition",
+        actor: OWNER,
+      },
+      2_020,
+    ).state;
+
+    const tick = step(s, { type: "clock.tick", now: 10_000 }, 10_000);
+    assert.equal(
+      Object.values(tick.state.needs).some((n) => n.kind === "audit_timeout"),
+      false,
+      `${status} run must not open audit_timeout Need on clock.tick`,
+    );
+    assert.equal(
+      tick.effects.some((e) => e.kind === "persist_pg"),
+      false,
+      `${status} run must not persist audit timeout events on clock.tick`,
+    );
+  }
+
+  // 2. onAuditTimeout === "proceed" persists audit.timed_out and survives replay without resurrection.
+  let sp = setupMachineAndRun({
+    runId: "run-proc",
+    config: { auditTimeoutMs: 2_000, onAuditTimeout: "proceed" },
+  });
+  sp = step(
+    sp,
+    {
+      type: "attempt.submitted",
+      runId: "run-proc",
+      laneId: "lane-1",
+      attemptId: "ap-1",
+      commitRef: "ref-p",
+      summary: "candidate",
+    },
+    5_000,
+  ).state;
+  sp = step(
+    sp,
+    {
+      type: "attempt.judged",
+      runId: "run-proc",
+      attemptId: "ap-1",
+      verdict: { outcome: "improve", metricDelta: 0.2 },
+      judgePlugin: "judge-stat",
+      judgeVersion: "1.0.0",
+    },
+    5_010,
+  ).state;
+  const beforeTick = sp;
+  const tickProceed = step(sp, { type: "clock.tick", now: 7_010 }, 7_010);
+  const pg = tickProceed.effects.find((e) => e.kind === "persist_pg");
+  assert.ok(pg, 'onAuditTimeout="proceed" must emit persist_pg with audit.timed_out');
+  assert.equal(pg.events.length, 1);
+  const storedEv = pg.events[0];
+  assert.equal(storedEv?.event.type, "audit.timed_out");
+  assert.equal(tickProceed.state.seq, beforeTick.seq + 1);
+  assert.equal(tickProceed.state.runs["run-proc"]?.pendingAudits["ap-1"], undefined);
+  assert.equal(Object.keys(tickProceed.state.needs).length, 0);
+  const pub = tickProceed.effects.find((e) => e.kind === "publish_nats");
+  assert.ok(pub);
+  assert.equal(pub.headers?.["Thermite-Attempt"], "ap-1");
+
+  // Replaying persisted audit.timed_out produces byte-identical state and does not resurrect pendingAudits.
+  const replayed = replay(beforeTick, [
+    { seq: storedEv.seq, event: storedEv.event, now: storedEv.at },
+  ]);
+  assert.equal(JSON.stringify(replayed), JSON.stringify(tickProceed.state));
+  const followUpTick = step(replayed, { type: "clock.tick", now: 9_000 }, 9_000);
+  assert.equal(
+    followUpTick.effects.some((e) => e.kind === "persist_pg"),
+    false,
+    "follow-up clock.tick after replay must not re-fire audit.timed_out",
+  );
+
+  // 3. clock.tick with skipHeartbeatExpiry: true preserves online machines during boot grace.
+  const graceBase = setupMachineAndRun({ runId: "run-grace", machineId: "m-grace" });
+  const staleNow = 1_010 + DEFAULT_HEARTBEAT_TIMEOUT_MS + 5_000;
+  const graceTick = step(
+    graceBase,
+    { type: "clock.tick", now: staleNow, skipHeartbeatExpiry: true },
+    staleNow,
+  );
+  assert.equal(
+    graceTick.state.machines["m-grace"]?.status,
+    "online",
+    "skipHeartbeatExpiry must keep machine online during boot grace window",
+  );
+});
+
+test("CRIT-04 & CRIT-05: ephemeral heartbeats do not perturb selectEligibleMachine, rejudge persists synthetic job.dispatched, and replay is byte-identical", () => {
+  let s = setupMachineAndRun({ runId: "run-1", machineId: "m1" });
+  s = step(
+    s,
+    {
+      type: "machine.enrolled",
+      machineId: "m2",
+      devices: [{ id: "gpu0", kind: "cuda", name: "GPU-1" }],
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+    },
+    1_030,
+  ).state;
+  s = step(
+    s,
+    { type: "machine.wall_checked", machineId: "m2", passed: true, proofDigest: "sha256:m2" },
+    1_040,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      laneId: "lane-1",
+      attemptId: "a1",
+      commitRef: "commit-a1",
+      summary: "candidate",
+    },
+    1_050,
+  ).state;
+
+  const baseState = s;
+  const persistedLog: ReplayEntry[] = [];
+
+  // Ephemeral heartbeat reporting busy activeJobs on m1 MUST write reportedActiveJobs, NOT persisted activeJobs.
+  const hb = step(
+    s,
+    {
+      type: "machine.heartbeat",
+      machineId: "m1",
+      devices: [{ id: "gpu0", drained: false }],
+      activeJobs: ["ephemeral-job-1", "ephemeral-job-2"],
+    },
+    1_060,
+  );
+  s = hb.state;
+  assert.deepEqual(
+    s.machines.m1?.activeJobs,
+    [],
+    "ephemeral heartbeat must not overwrite persisted m.activeJobs",
+  );
+  assert.deepEqual(s.machines.m1?.reportedActiveJobs, ["ephemeral-job-1", "ephemeral-job-2"]);
+
+  // Rejudge request picks m1 deterministically (machineId tie-break on persisted activeJobs=[]),
+  // AND persists BOTH attempt.rejudge_requested AND synthetic job.dispatched with full dispatch_job payload!
+  const rej = step(
+    s,
+    {
+      type: "attempt.rejudge_requested",
+      runId: "run-1",
+      attemptId: "a1",
+      reason: "verify_determinism",
+      actor: DELEGATE,
+    },
+    1_070,
+  );
+  s = rej.state;
+  const rejPg = rej.effects.find((e) => e.kind === "persist_pg");
+  assert.ok(rejPg);
+  assert.equal(
+    rejPg.events.length,
+    2,
+    "rejudge_requested with eligible machine must persist synthetic job.dispatched",
+  );
+  assert.equal(rejPg.events[0]?.event.type, "attempt.rejudge_requested");
+  assert.equal(rejPg.events[1]?.event.type, "job.dispatched");
+  assert.equal(rejPg.events[1]?.seq, (rejPg.events[0]?.seq ?? 0) + 1);
+  for (const ev of rejPg.events) {
+    persistedLog.push({ seq: ev.seq, event: ev.event, now: ev.at });
+  }
+
+  const disp = rej.effects.find((e) => e.kind === "dispatch_job");
+  assert.ok(disp);
+  assert.equal(disp.machineId, "m1");
+  assert.equal(disp.job.rejudgeOf, "a1");
+  assert.equal(disp.job.commitRef, "commit-a1");
+  assert.equal(disp.job.reason, "verify_determinism");
+  assert.equal(disp.job.laneId, "lane-1");
+  const jobId = disp.job.jobId;
+
+  // Finish the rejudge job on m1.
+  const fin = step(s, { type: "job.finished", jobId, machineId: "m1", outcome: "ok" }, 1_080);
+  s = fin.state;
+  assert.equal(s.jobs[jobId]?.status, "finished");
+  const finPg = fin.effects.find((e) => e.kind === "persist_pg");
+  assert.ok(finPg);
+  for (const ev of finPg.events) {
+    persistedLog.push({ seq: ev.seq, event: ev.event, now: ev.at });
+  }
+
+  // Replaying ONLY persisted events (no heartbeat!) deduplicates synthetic job.dispatched by seq
+  // and produces finished job + identical persisted state!
+  const replayed = replay(baseState, persistedLog);
+  assert.equal(replayed.seq, s.seq);
+  assert.equal(replayed.jobs[jobId]?.status, "finished");
+  assert.equal(replayed.jobs[jobId]?.machineId, "m1");
+  assert.deepEqual(replayed.machines.m1?.activeJobs, []);
+  assert.deepEqual(replayed.machines.m2?.activeJobs, []);
+
+  // Also verify replay parity when ephemeral clock.tick forced live rejudge onto m2 while m1 looked offline:
+  let s2 = baseState;
+  const staleAt = 1_010 + DEFAULT_HEARTBEAT_TIMEOUT_MS + 100;
+  // Refresh m2 heartbeat so only m1 expires on clock.tick
+  s2 = step(
+    s2,
+    { type: "machine.heartbeat", machineId: "m2", devices: [], activeJobs: [] },
+    staleAt - 10,
+  ).state;
+  s2 = step(s2, { type: "clock.tick", now: staleAt }, staleAt).state;
+  assert.equal(s2.machines.m1?.status, "offline");
+  assert.equal(s2.machines.m2?.status, "online");
+
+  const log2: ReplayEntry[] = [];
+  const rej2 = step(
+    s2,
+    {
+      type: "attempt.rejudge_requested",
+      runId: "run-1",
+      attemptId: "a1",
+      reason: "failover_to_m2",
+      actor: DELEGATE,
+    },
+    staleAt + 10,
+  );
+  s2 = rej2.state;
+  const disp2 = rej2.effects.find((e) => e.kind === "dispatch_job");
+  assert.equal(disp2?.machineId, "m2");
+  const pg2 = rej2.effects.find((e) => e.kind === "persist_pg");
+  assert.ok(pg2);
+  for (const ev of pg2.events) log2.push({ seq: ev.seq, event: ev.event, now: ev.at });
+
+  const jobId2 = disp2?.job.jobId ?? "";
+  const fin2 = step(
+    s2,
+    { type: "job.finished", jobId: jobId2, machineId: "m2", outcome: "ok" },
+    staleAt + 20,
+  );
+  s2 = fin2.state;
+  const fin2Pg = fin2.effects.find((e) => e.kind === "persist_pg");
+  assert.ok(fin2Pg);
+  for (const ev of fin2Pg.events) log2.push({ seq: ev.seq, event: ev.event, now: ev.at });
+
+  // Replaying log2 from baseState (where m1 is online because ephemeral clock.tick wasn't persisted!)
+  // MUST apply persisted job.dispatched (m2) so job.finished(m2) succeeds instead of no-oping!
+  const replayed2 = replay(baseState, log2);
+  assert.equal(replayed2.seq, s2.seq);
+  assert.equal(replayed2.jobs[jobId2]?.machineId, "m2");
+  assert.equal(replayed2.jobs[jobId2]?.status, "finished");
+  assert.deepEqual(replayed2.machines.m1?.activeJobs, []);
+  assert.deepEqual(replayed2.machines.m2?.activeJobs, []);
+
+  // CRIT-05 phantom-job regression: when ephemeral clock.tick marks ALL machines offline before
+  // attempt.rejudge_requested (queued at seq N with NO synthetic job.dispatched), a real persisted
+  // event at seq N + 1 (e.g. run.status_changed) MUST NOT be dropped by a phantom synthetic job on replay!
+  let sOff = setupMachineAndRun({ runId: "run-off", machineId: "m-only" });
+  sOff = step(
+    sOff,
+    {
+      type: "attempt.submitted",
+      runId: "run-off",
+      laneId: "lane-1",
+      attemptId: "a-off",
+      commitRef: "sha-off",
+      summary: "candidate",
+    },
+    1_050,
+  ).state;
+  const offBase = sOff;
+  const offStaleAt = 1_010 + DEFAULT_HEARTBEAT_TIMEOUT_MS + 100;
+  sOff = step(sOff, { type: "clock.tick", now: offStaleAt }, offStaleAt).state;
+  assert.equal(sOff.machines["m-only"]?.status, "offline");
+
+  const offLog: ReplayEntry[] = [];
+  const offRej = step(
+    sOff,
+    {
+      type: "attempt.rejudge_requested",
+      runId: "run-off",
+      attemptId: "a-off",
+      reason: "queued_while_offline",
+      actor: DELEGATE,
+    },
+    offStaleAt + 10,
+  );
+  sOff = offRej.state;
+  assert.deepEqual(sOff.runs["run-off"]?.pendingRejudges, ["a-off"]);
+  const offRejPg = offRej.effects.find((ef) => ef.kind === "persist_pg");
+  assert.equal(offRejPg?.events.length, 1);
+  for (const ev of offRejPg?.events ?? [])
+    offLog.push({ seq: ev.seq, event: ev.event, now: ev.at });
+
+  const offPause = step(
+    sOff,
+    {
+      type: "run.status_changed",
+      runId: "run-off",
+      status: "paused",
+      reason: "operator_pause_after_rejudge_queue",
+      actor: OWNER,
+    },
+    offStaleAt + 20,
+  );
+  sOff = offPause.state;
+  const offPausePg = offPause.effects.find((ef) => ef.kind === "persist_pg");
+  assert.equal(offPausePg?.events.length, 1);
+  for (const ev of offPausePg?.events ?? [])
+    offLog.push({ seq: ev.seq, event: ev.event, now: ev.at });
+
+  // Replay without ephemeral clock.tick (so m-only is still "online" in offBase!):
+  // MUST NOT synthesize a phantom job.dispatched at seq N+1 or drop run.status_changed("paused")!
+  const replayedOff = replay(offBase, offLog);
+  assert.equal(replayedOff.seq, sOff.seq);
+  assert.deepEqual(replayedOff.runs["run-off"]?.pendingRejudges, ["a-off"]);
+  assert.equal(replayedOff.runs["run-off"]?.status, "paused");
+  assert.deepEqual(Object.keys(replayedOff.jobs), []);
+  assert.deepEqual(replayedOff.machines["m-only"]?.activeJobs, []);
+
+  // Pinned run.config.resources.machineId restricts rejudge scheduling to that machine,
+  // and draining pendingRejudges on wall_checked persists [machine.wall_checked, job.dispatched] with zero seq gaps.
+  let sPinned = createInitialState();
+  const pinnedLog: ReplayEntry[] = [];
+  const recStep = (ev: DomainEvent, now: number) => {
+    const res = step(sPinned, ev, now);
+    sPinned = res.state;
+    const pg = res.effects.find((ef) => ef.kind === "persist_pg");
+    if (pg) {
+      for (const se of pg.events) pinnedLog.push({ seq: se.seq, event: se.event, now: se.at });
+    }
+    return res;
+  };
+  recStep(
+    {
+      type: "run.created",
+      runId: "run-pin",
+      campaignId: "camp-1",
+      mode: "hill_climb",
+      config: baseConfig({ resources: { machineId: "m-pinned" } }),
+    },
+    1_000,
+  );
+  recStep(
+    {
+      type: "machine.enrolled",
+      machineId: "m-other",
+      devices: [{ id: "gpu0", kind: "cuda", name: "GPU-0" }],
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+    },
+    1_010,
+  );
+  recStep(
+    { type: "machine.wall_checked", machineId: "m-other", passed: true, proofDigest: "sha256:o" },
+    1_020,
+  );
+  recStep(
+    {
+      type: "attempt.submitted",
+      runId: "run-pin",
+      laneId: "lane-1",
+      attemptId: "a-pin",
+      commitRef: "sha-pin",
+      summary: "pinned candidate",
+    },
+    1_030,
+  );
+  // m-other is eligible, but run-pin pins m-pinned -> must queue in pendingRejudges with 1 persisted event (no seq gap).
+  const queuedPin = recStep(
+    {
+      type: "attempt.rejudge_requested",
+      runId: "run-pin",
+      attemptId: "a-pin",
+      reason: "pin_check",
+      actor: DELEGATE,
+    },
+    1_040,
+  );
+  assert.deepEqual(sPinned.runs["run-pin"]?.pendingRejudges, ["a-pin"]);
+  assert.equal(queuedPin.effects.find((ef) => ef.kind === "persist_pg")?.events.length, 1);
+
+  recStep(
+    {
+      type: "machine.enrolled",
+      machineId: "m-pinned",
+      devices: [{ id: "gpu0", kind: "cuda", name: "GPU-P" }],
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+    },
+    1_050,
+  );
+  const drainedPin = recStep(
+    { type: "machine.wall_checked", machineId: "m-pinned", passed: true, proofDigest: "sha256:p" },
+    1_060,
+  );
+  const drainPg = drainedPin.effects.find((ef) => ef.kind === "persist_pg");
+  assert.equal(drainPg?.events.length, 2);
+  assert.equal(drainPg?.events[0]?.event.type, "machine.wall_checked");
+  assert.equal(drainPg?.events[1]?.event.type, "job.dispatched");
+  assert.equal(drainPg?.events[1]?.seq, (drainPg?.events[0]?.seq ?? 0) + 1);
+  assert.equal(drainedPin.effects.find((ef) => ef.kind === "dispatch_job")?.machineId, "m-pinned");
+  const replayedPinned = replay(createInitialState(), pinnedLog);
+  assert.equal(JSON.stringify(replayedPinned), JSON.stringify(sPinned));
+
+  // Defense-in-depth (CRIT-02): need.resolved with mismatched runId is a no-op in reduce().
+  const withNeed = step(
+    baseState,
+    {
+      type: "need.opened",
+      needId: "need-run1",
+      runId: "run-1",
+      kind: "custom",
+      scope: {},
+      summary: "check",
+    },
+    2_000,
+  ).state;
+  const forgedRes = step(
+    withNeed,
+    {
+      type: "need.resolved",
+      needId: "need-run1",
+      runId: "run-other",
+      resolution: "approve",
+      actor: OWNER,
+    },
+    2_010,
+  );
+  assert.equal(forgedRes.effects.length, 0);
+  assert.equal(forgedRes.state.needs["need-run1"]?.status, "open");
 });

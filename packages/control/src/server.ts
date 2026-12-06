@@ -6,6 +6,7 @@ import { runLiveSubject } from "@thermite/core/bus";
 import { isThermiteError } from "@thermite/core/errors";
 import {
   type ArtifactStorageTarget,
+  type ControlState,
   type Effect,
   type ModelApplyMode,
   type RuntimePrepareArtifactProgress,
@@ -52,12 +53,14 @@ type NUC = Omit<B.SyncUsersConfigOptions, "runners">;
 type O1 = { sql: PluginSql; bus?: B.ControlBus; record?: ControlRecord; secrets?: SecretsStore };
 type O2 = { secretKeyPath?: S; pluginHost?: PluginHost; host?: S; port?: number; natsUrl?: S };
 type O3 = { wsFallbackUrl?: S; busCaPem?: S; natsWsUpstreamUrl?: S; natsWsPath?: S; reposDir?: S };
-type Fx = (e: Effect) => void | Promise<void>;
+type Fx = (e: Effect, state: ControlState) => void | Promise<void>;
 type O4 = { natsUsersConfig?: NUC; jobTokens?: JobTokenStore; noAuthLoopback?: boolean };
 type O5 = {
   skipMigrate?: boolean;
   now?: () => number;
   onEffect?: Fx;
+  executeEffect?: Fx;
+  normalizeJobResult?: (msg: B.JobResultMessage, state: ControlState) => B.JobResultMessage;
   devDemoTokens?: () => Record<string, unknown>;
   portalDistDir?: S;
   dataDir?: S;
@@ -389,7 +392,14 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       ...(opts.resolveProviderHost ? { resolveHost: opts.resolveProviderHost } : {}),
     });
   const record =
-    opts.record ?? (await createControlRecord({ sql, bus, now, onEffect: opts.onEffect }));
+    opts.record ??
+    (await createControlRecord({
+      sql,
+      bus,
+      now,
+      onEffect: opts.onEffect,
+      executeEffect: opts.executeEffect,
+    }));
   const kb = opts.kb ?? createKnowledgeStore({ sql, pluginHost, bus });
   const jobTokens = opts.jobTokens ?? createJobTokenStore({ now });
   const git = reposDir && createGitHttpHandler({ reposDir, validateToken: jobTokens.validate });
@@ -442,17 +452,21 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   };
   const prepareThrottle = new Map<S, PrepareThrottleEntry>();
   if (bus) {
-    const onJob = async ({
-      exitCode: _e,
-      cacheReclaimedBytes: _cr,
-      deviceProbes: _dp,
-      runtimeCapabilities: _rc,
-      artifacts: _art,
-      artifactOpData: _aod,
-      errorCode: _ec,
-      error: rawError,
-      ...m
-    }: B.JobResultMessage) => {
+    const onJob = async (rawMsg: B.JobResultMessage) => {
+      const normalized = opts.normalizeJobResult
+        ? opts.normalizeJobResult(rawMsg, record.getState())
+        : rawMsg;
+      const {
+        exitCode: _e,
+        cacheReclaimedBytes: _cr,
+        deviceProbes: _dp,
+        runtimeCapabilities: _rc,
+        artifacts: _art,
+        artifactOpData: _aod,
+        errorCode: _ec,
+        error: rawError,
+        ...m
+      } = normalized;
       const finishedJob = record.getState().jobs[m.jobId];
       const isPrepJob = m.jobId.includes(":prep_") || finishedJob?.laneId === "prepare-runtime";
       if (isPrepJob && m.outcome === "ok") {
@@ -465,8 +479,9 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         ...m,
         ...(error !== undefined ? { error } : {}),
       };
-      await record.dispatch(ev);
-      if (pluginHost) {
+      const res = await record.dispatch(ev);
+      const persisted = res.effects.some((ef) => ef.kind === "persist_pg");
+      if (pluginHost && (!opts.executeEffect || !persisted)) {
         await Promise.resolve()
           .then(() => pluginHost.emitEvent(ev))
           .catch(() => {});

@@ -23,7 +23,7 @@ import {
   type JobRunResult,
   registerDefaultJudge,
 } from "../src/engine/index.ts";
-import { bootControlRuntime } from "../src/index.ts";
+import { bootControlRuntime, type Clock } from "../src/index.ts";
 import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
 import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
@@ -742,6 +742,193 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
       assert.ok("goalChecks" in raceRes && raceRes.goalChecks?.[0]?.detail?.includes("offline"));
     } finally {
       await snap?.cleanup();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CRIT-01: Control 5s clock.tick loop enforces 30s boot grace, expires stale runners, and triggers audit_timeout", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-p0-clock-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+
+    let nowMs = 1_000_000;
+    const waiters: Array<{
+      wakeAt: number;
+      resolve: (ok: boolean) => void;
+      cleanup: () => void;
+    }> = [];
+    const fakeClock: Clock = {
+      now: () => nowMs,
+      sleep(ms, signal) {
+        if (signal?.aborted) return Promise.resolve(false);
+        return new Promise<boolean>((resolve) => {
+          const entry = {
+            wakeAt: nowMs + Math.max(0, ms),
+            resolve,
+            cleanup: () => signal?.removeEventListener("abort", onAbort),
+          };
+          const onAbort = () => {
+            const idx = waiters.indexOf(entry);
+            if (idx >= 0) waiters.splice(idx, 1);
+            resolve(false);
+          };
+          waiters.push(entry);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+    };
+    const advanceClock = async (ms: number) => {
+      nowMs += ms;
+      const ready = waiters.filter((w) => w.wakeAt <= nowMs);
+      for (const w of ready) {
+        const idx = waiters.indexOf(w);
+        if (idx >= 0) waiters.splice(idx, 1);
+        w.cleanup();
+        w.resolve(true);
+      }
+      for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
+    };
+
+    const hangingAuditorHarness: HarnessPlugin = {
+      id: "hang-auditor",
+      name: "hang-auditor",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: false,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(_prompt, turnOpts) {
+            await new Promise<void>((resolve) => {
+              const sig = turnOpts?.signal;
+              if (sig?.aborted) return resolve();
+              sig?.addEventListener("abort", () => resolve(), { once: true });
+            });
+            yield { type: "turn_end", stopReason: "cancelled" };
+          },
+          async steer() {
+            return { id: "s1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      sql,
+      bus,
+      harness: hangingAuditorHarness,
+      dataDir: join(dir, "data"),
+      port: 0,
+      host: "127.0.0.1",
+      natsUrl: "nats://127.0.0.1:4222",
+      autoResumeRuns: false,
+      clock: fakeClock,
+      clockTickMs: 5_000,
+      bootGraceMs: 30_000,
+    });
+    try {
+      await rt.server.providerStore?.connectProvider({
+        kind: "openai",
+        name: "Stub OpenAI",
+        apiKey: "test-key-clock",
+        enabled: true,
+      });
+      await rt.server.record.dispatch({
+        type: "machine.enrolled",
+        machineId: "m-clock",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+      });
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId: "m-clock",
+        passed: true,
+        proofDigest: "4".repeat(64),
+      });
+      await rt.server.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: "m-clock",
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+
+      // Within 30s boot grace window (t0 + 20s): machine stays online.
+      await advanceClock(20_000);
+      assert.equal(rt.server.record.getState().machines["m-clock"]?.status, "online");
+
+      // Advance past boot grace (t0 + 30s) AND heartbeat timeout (>30s since t0 -> t0 + 65s): flips offline!
+      await advanceClock(45_000);
+      await waitFor(() => rt.server.record.getState().machines["m-clock"]?.status === "offline");
+      assert.equal(rt.server.record.getState().machines["m-clock"]?.status, "offline");
+
+      // Create a valid campaign + bring m-clock back online so run-clock-aud stays "running" while auditor hangs.
+      const auth = ownerAuth();
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      await rt.server.record.dispatch({
+        type: "machine.heartbeat",
+        machineId: "m-clock",
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      await rt.server.record.dispatch({
+        type: "run.created",
+        runId: "run-clock-aud",
+        campaignId: cmp.campaignId,
+        mode: "hill_climb",
+        repoId: "matmul-cpu",
+        campaignYaml: MATMUL_CPU_SAMPLE_YAML,
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          auditTimeoutMs: 10_000,
+          onAuditTimeout: "need_owner",
+        },
+      });
+      await rt.server.record.dispatch({
+        type: "attempt.submitted",
+        runId: "run-clock-aud",
+        laneId: "lane-1",
+        attemptId: "att-clock-1",
+        commitRef: "b".repeat(40),
+        summary: "Audit timeout candidate",
+      });
+      await rt.server.record.dispatch({
+        type: "attempt.judged",
+        runId: "run-clock-aud",
+        attemptId: "att-clock-1",
+        verdict: { outcome: "improve", score: 1, metricDelta: 1, summary: "Better" },
+        judgePlugin: "statistical-judge",
+        judgeVersion: "1.0.0",
+      });
+      assert.ok(rt.server.record.getState().runs["run-clock-aud"]?.pendingAudits["att-clock-1"]);
+
+      // Advance past auditTimeoutMs (10s) -> clock.tick opens audit_timeout Need and holds attempt!
+      await advanceClock(15_000);
+      await waitFor(() =>
+        Object.values(rt.server.record.getState().needs).some(
+          (n) => n.runId === "run-clock-aud" && n.kind === "audit_timeout",
+        ),
+      );
+      assert.equal(rt.server.record.getState().attempts["att-clock-1"]?.status, "held");
+    } finally {
+      await rt.close();
+      await bus.close();
       await sql.end();
       await rm(dir, { recursive: true, force: true });
     }

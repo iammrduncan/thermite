@@ -69,6 +69,7 @@ export type MachineState = R<
     M3 & {
       enrolledAt: number;
       lastHeartbeatAt?: number;
+      reportedActiveJobs?: Strs;
       deviceProbes?: readonly T.MachineDeviceProbe[];
       runtimeCapabilities?: T.MachineRuntimeCapabilities;
       artifacts?: readonly T.MachineArtifactInfo[];
@@ -180,8 +181,13 @@ export function sanitizeJobError(raw: string | undefined, maxLen = 160): string 
 }
 const cmpM = (a: MachineState, b: MachineState) =>
   a.activeJobs.length - b.activeJobs.length || a.machineId.localeCompare(b.machineId);
-export const selectEligibleMachine = (s: ControlState) =>
-  Object.values(s.machines).filter(isMachineEligible).sort(cmpM)[0];
+export const selectEligibleMachine = (s: ControlState, run?: RunState) => {
+  const allocs = run ? getMachineAllocations(run.config.resources) : [];
+  const allowed = allocs.length > 0 ? new Set(allocs.map((a) => a.machineId)) : null;
+  return Object.values(s.machines)
+    .filter((m) => isMachineEligible(m) && (!allowed || allowed.has(m.machineId)))
+    .sort(cmpM)[0];
+};
 export const ensureLane = (run: RunState, laneId: string): LaneState =>
   run.lanes[laneId] ?? { laneId, status: "active", identicalInvalidStreak: 0 };
 export const selectActiveDirectives = (run: RunState, laneId: string, now: number) =>

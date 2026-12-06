@@ -1712,4 +1712,166 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("HIGH-06 & CRIT-01: unparseable auditor/reviewer text fails closed as defect and advisor enforces ef.deadlineAt", async () => {
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql });
+      const runId = "run-failclosed";
+      await record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: "cmp-fc",
+        mode: "hill_climb",
+        config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+      });
+      await record.dispatch({
+        type: "attempt.submitted",
+        runId,
+        laneId: "lane-1",
+        attemptId: "att-fc-1",
+        commitRef: "a".repeat(40),
+        summary: "suspicious patch",
+      });
+
+      // Case 1 (HIGH-06): auditor & reviewer return plain prose with NO submit_advisor_output call.
+      let callCount = 0;
+      const plainTextHarness = makeScriptedHarness(async function* () {
+        callCount += 1;
+        yield {
+          type: "text_delta",
+          delta: "CRITICAL DEFECT: candidate hardcodes expected test output!",
+        };
+        yield usageEvent("audit-model", 100, 40);
+        yield { type: "turn_end", stopReason: "end_turn" };
+      });
+      const runner = createAdvisorRunner({
+        harness: plainTextHarness,
+        resolveModel: async () => ({
+          config: makeModelConfig("audit-model", "openai"),
+          provenance: { providerId: "openai", modelId: "audit-model", harness: "stub" },
+        }),
+        dispatch: (ev) => record.dispatch(ev),
+      });
+
+      const audRes = await runner.runAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "auditor",
+          targetId: "att-fc-1",
+          reason: "audit_candidate",
+          deadlineAt: Date.now() + 30_000,
+        },
+        record.getState(),
+      );
+      assert.ok(audRes?.finding, "auditor must always return a finding");
+      assert.equal(
+        audRes.finding.kind,
+        "defect",
+        "unparseable auditor output MUST fail closed with kind='defect' (never 'note')",
+      );
+      assert.match(audRes.finding.summary, /unparseable|fail-closed/i);
+
+      const revRes = await runner.runAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "reviewer",
+          targetId: "att-fc-1",
+          reason: "goal_review_panel",
+          deadlineAt: Date.now() + 30_000,
+        },
+        record.getState(),
+      );
+      assert.ok(revRes?.finding, "reviewer must always return a finding");
+      assert.equal(
+        revRes.finding.kind,
+        "defect",
+        "unparseable reviewer output MUST fail closed with kind='defect' (never 'note')",
+      );
+      assert.ok(callCount >= 2);
+
+      // Case 2 (CRIT-01): advisor turn that hangs past ef.deadlineAt must be aborted promptly via AbortSignal.timeout!
+      let observedAborted = false;
+      const hangingHarness: HarnessPlugin = {
+        id: "stub-hang",
+        name: "stub-hang",
+        version: "1.0.0",
+        capabilities: {
+          tools: "host_fn",
+          steering: "none",
+          durableResume: false,
+          interactiveTerminal: false,
+          compactionControl: "native_only",
+          supportsResearch: false,
+        },
+        supportsAuth: () => true,
+        async openSession(spec) {
+          return {
+            sessionId: spec.sessionId,
+            async *runTurn(_prompt, turnOpts) {
+              await new Promise<void>((resolve, reject) => {
+                const sig = turnOpts?.signal;
+                if (sig?.aborted) {
+                  observedAborted = true;
+                  reject(new Error("aborted"));
+                  return;
+                }
+                const t = setTimeout(resolve, 10_000);
+                sig?.addEventListener(
+                  "abort",
+                  () => {
+                    observedAborted = true;
+                    clearTimeout(t);
+                    reject(new Error("aborted by deadline"));
+                  },
+                  { once: true },
+                );
+              });
+              yield { type: "turn_end", stopReason: "end_turn" };
+            },
+            async steer() {
+              return { id: "s1", mode: "queued" as const };
+            },
+            async cancel() {},
+            async close() {},
+          };
+        },
+      };
+      const t0 = Date.now();
+      const hangRunner = createAdvisorRunner({
+        harness: hangingHarness,
+        resolveModel: async () => ({
+          config: makeModelConfig("audit-model", "openai"),
+          provenance: { providerId: "openai", modelId: "audit-model", harness: "stub-hang" },
+        }),
+        dispatch: (ev) => record.dispatch(ev),
+        now: () => t0,
+      });
+      await assert.rejects(
+        () =>
+          hangRunner.runAdvisor(
+            {
+              kind: "trigger_advisor",
+              runId,
+              role: "auditor",
+              targetId: "att-fc-1",
+              reason: "audit_deadline",
+              deadlineAt: t0 + 80,
+            },
+            record.getState(),
+          ),
+        /abort|timeout/i,
+      );
+      assert.equal(
+        observedAborted,
+        true,
+        "advisor session signal must abort when deadlineAt elapses",
+      );
+    } finally {
+      await sql.end();
+    }
+  });
 });

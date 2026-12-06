@@ -26,6 +26,7 @@ export const DOMAIN_EVENT_TYPES = [
   "planner.epoch_completed",
   "research.round_recorded",
   "advisor.completed",
+  "audit.timed_out",
   "need.opened",
   "need.resolved",
   "git.sync_finished",
@@ -204,11 +205,12 @@ export type DomainEvent =
   | REv<"planner.epoch_completed", Plan>
   | REv<"research.round_recorded", ResRound>
   | REv<"advisor.completed", Adv & { directives?: readonly T.ScopedDirective[] }>
+  | AEv<"audit.timed_out", { role: T.AdvisorRole; action: T.AuditTimeoutAction }>
   | REv<"need.opened", NeedOp & { deadlineAt?: number }>
   | R<NeedRes & NeedRes2>
   | REv<"git.sync_finished", Omit<T.GitSyncStatus, "syncedAt">>
   | REv<"usage.recorded", UsageRec>
-  | R<{ type: "clock.tick"; now: number }>;
+  | R<{ type: "clock.tick"; now: number; skipHeartbeatExpiry?: boolean }>;
 
 export type EphemeralDomainEvent = Extract<DomainEvent, { readonly type: EphemeralEventType }>;
 export type PersistedDomainEvent = Exclude<DomainEvent, EphemeralDomainEvent>;

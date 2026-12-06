@@ -20,13 +20,14 @@ import {
   type AttemptModelProvenance,
   type ControlState,
   DEFAULT_BREAKER_CONFIG,
+  DEFAULT_HEARTBEAT_TIMEOUT_MS,
   deviceMatchesPool,
-  type Effect,
   getAllocationForMachine,
   getMachineAllocations,
   hasOpenNeed,
   isGpuDevicePool,
   isMachineEligible,
+  type JobOutcome,
   type JobSpec,
   type JobStepSpec,
   type MachineResourceAllocation,
@@ -107,12 +108,19 @@ import {
   registerDefaultJudge,
   runAACalibration,
   runTeacherBootstrap,
+  STATISTICAL_JUDGE_ID,
   type StatisticalJudgeOptions,
   sleepWithAbort,
   type TransientRetryConfig,
 } from "./engine/index.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
-import { createGitSyncPlugin } from "./plugins/git-sync/index.ts";
+import {
+  type Clock,
+  createSystemClock,
+  createTaskScope,
+  type TaskScope,
+} from "./lib/task-scope.ts";
+import { createGitSyncPlugin, type GitSyncProvidedApi } from "./plugins/git-sync/index.ts";
 import {
   derivePluginSlugFromSource,
   hasLocalPluginManifest,
@@ -137,9 +145,13 @@ import {
 import {
   type CloseablePluginSql,
   type ControlRecord,
+  createEffectRouter,
   createPgSql,
   createPluginSql,
+  type EffectRouter,
+  type GitSyncEffect,
   migrateControlDb,
+  type RouterAdvisorEffect,
 } from "./record/index.ts";
 import {
   computeRemainingResources,
@@ -160,6 +172,8 @@ import {
   createWorktreeManager,
   selectWallPlugin,
 } from "./walls/index.ts";
+
+export const CONTROL_CLOCK_TICK_MS = 5_000;
 
 export type ControlWallMode = "wall-tools" | "wall-os" | "wall-microsandbox";
 
@@ -195,6 +209,9 @@ export type ControlRuntimeOptions = Readonly<{
   trialPollMs?: number;
   transientRetry?: TransientRetryConfig;
   autoResumeRuns?: boolean;
+  clock?: Clock;
+  clockTickMs?: number;
+  bootGraceMs?: number;
   onLog?: (msg: string) => void;
 }>;
 
@@ -209,6 +226,7 @@ export type ControlRuntimeHandle = Readonly<{
   natsUsersConfigPath: string;
   pluginHost: PluginHost;
   activeRunIds(): readonly string[];
+  drainEffects(): Promise<void>;
   close(): Promise<void>;
 }>;
 
@@ -1025,6 +1043,7 @@ export async function bootControlRuntime(
 
   let ownedBus: ControlBus | null = null;
   let server: ControlServer | null = null;
+  let rootScopeRef: TaskScope | null = null;
   let realPluginHost: PluginHost | null = null;
   const loadedPluginOrder: string[] = [];
   const unloadAllPlugins = async () => {
@@ -1108,6 +1127,14 @@ export async function bootControlRuntime(
     }
 
     // 9. Orchestrator state, pending JOBS map, and single-consumer bus adapter
+    const clock = opts.clock ?? createSystemClock();
+    const rootScope = createTaskScope({ label: "control-runtime", clock });
+    rootScopeRef = rootScope;
+    const coordinatorOwnedJobs = new Set<string>();
+    const runScoreMetric = new Map<string, string>();
+    const campaignScoreMetric = new Map<string, string>();
+    let gitSyncApi: GitSyncProvidedApi | null = null;
+    let effectRouterRef: EffectRouter | null = null;
     const pendingJobs = new Map<string, PendingJob>();
     const activeRuns = new Map<string, ActiveRun>();
     const activeRunRevisions = new Map<string, number>();
@@ -1433,7 +1460,7 @@ export async function bootControlRuntime(
           `Artifact storage target on machine "${machineId}" is locked by runner policy.`,
         );
       }
-      if (live && live.activeJobs.length > 0) {
+      if (live && (live.activeJobs.length > 0 || (live.reportedActiveJobs?.length ?? 0) > 0)) {
         throw new ThermiteError(
           "CONFLICT",
           `Machine "${machineId}" has active jobs; wait for them to finish before changing artifact storage.`,
@@ -1505,7 +1532,9 @@ export async function bootControlRuntime(
             type: "machine.heartbeat",
             machineId,
             devices: curMachine.telemetry,
-            activeJobs: curMachine.activeJobs,
+            activeJobs: [
+              ...new Set([...curMachine.activeJobs, ...(curMachine.reportedActiveJobs ?? [])]),
+            ],
             runtimeCapabilities: res.runtimeCapabilities ?? {
               ...(curMachine.runtimeCapabilities ?? {}),
               artifactStorage,
@@ -1584,7 +1613,7 @@ export async function bootControlRuntime(
               type: "machine.heartbeat",
               machineId: msg.machineId,
               devices: m.telemetry,
-              activeJobs: m.activeJobs,
+              activeJobs: [...new Set([...m.activeJobs, ...(m.reportedActiveJobs ?? [])])],
               ...(msg.runtimeCapabilities !== undefined
                 ? { runtimeCapabilities: msg.runtimeCapabilities }
                 : m.runtimeCapabilities !== undefined
@@ -1605,10 +1634,7 @@ export async function bootControlRuntime(
       provisionStreams: () => rawBus.provisionStreams(),
       ensureRunnerConsumer: (id) => rawBus.ensureRunnerConsumer(id),
       publishEvent: (s, p, o) => rawBus.publishEvent(s, p, o),
-      dispatchJob: (mId, job) =>
-        job.jobId.startsWith("job:") && activeRuns.has(job.runId)
-          ? Promise.resolve({ duplicate: false })
-          : rawBus.dispatchJob(mId, job),
+      dispatchJob: (mId, job) => rawBus.dispatchJob(mId, job),
       cancelJob: (mId, jId, r) => rawBus.cancelJob(mId, jId, r),
       publishLive: (s, p) => emitRawLive(s, p),
       subscribeJobResults: (handler) =>
@@ -2126,6 +2152,9 @@ export async function bootControlRuntime(
         },
         onTurnDone,
         steering: steeringRegistry,
+        effectsManagedByRecord: true,
+        awaitPendingAudit: (rid: string, aid: string) =>
+          effectRouterRef ? effectRouterRef.awaitPendingAudit(rid, aid) : Promise.resolve(),
       };
 
       const epochModeReqs = resolveModeRuntimeRequirements(
@@ -2284,8 +2313,17 @@ export async function bootControlRuntime(
           sql: rec.sql,
           getState: () => rec.getState(),
           listEvents: (sinceSeq) => rec.listEvents(sinceSeq),
-          dispatch(ev) {
-            if (ev.type === "job.dispatched" || ev.type === "job.finished") {
+          async dispatch(ev) {
+            if (ev.type === "job.dispatched") {
+              const scopedId = scopeJobId(ev.jobId);
+              coordinatorOwnedJobs.add(scopedId);
+              try {
+                return await rec.dispatch({ ...ev, jobId: scopedId });
+              } finally {
+                coordinatorOwnedJobs.delete(scopedId);
+              }
+            }
+            if (ev.type === "job.finished") {
               return rec.dispatch({ ...ev, jobId: scopeJobId(ev.jobId) });
             }
             return rec.dispatch(ev);
@@ -3447,10 +3485,16 @@ export async function bootControlRuntime(
     };
 
     const pendingResumes = new Set<Promise<unknown>>();
-    const onEffect = async (ef: Effect) => {
-      if (ef.kind !== "persist_pg") return;
-      for (const { event: ev } of ef.events) {
+    const onPersistedEvents = async (
+      events: readonly { readonly event: Parameters<ControlRecord["dispatch"]>[0] }[],
+      postState: ControlState,
+    ) => {
+      for (const { event: ev } of events) {
         if (ev.type === "run.created") {
+          if (ev.campaignYaml) {
+            const p = parseCampaignYaml(ev.campaignYaml);
+            if (p.manifest?.score?.metric) runScoreMetric.set(ev.runId, p.manifest.score.metric);
+          }
           if (ev.initialStatus === "bootstrapping") startBootstrapLoop(ev.runId);
           else startRunLoop(ev.runId);
         } else if (ev.type === "run.bootstrap_retry") {
@@ -3476,6 +3520,7 @@ export async function bootControlRuntime(
               steeringRegistry.clearRun(ev.runId);
             } else if (ev.status === "closed") {
               calibrateAARuns.delete(ev.runId);
+              runScoreMetric.delete(ev.runId);
               bootstrapLogBuffer.clear(ev.runId);
               runLiveBuffer.clear(ev.runId);
               steeringRegistry.clearRun(ev.runId);
@@ -3484,15 +3529,18 @@ export async function bootControlRuntime(
         } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
           abortActiveWorkerTurn(ev.runId);
         } else if (ev.type === "run.campaign_updated") {
+          if (ev.yaml) {
+            const p = parseCampaignYaml(ev.yaml);
+            if (p.manifest?.score?.metric) runScoreMetric.set(ev.runId, p.manifest.score.metric);
+          }
           if (ev.applyMode === "apply_now") {
             abortActiveWorkerTurn(ev.runId);
           }
         } else if (ev.type === "need.resolved") {
           const rec = recordRef;
-          const runId = ev.runId ?? rec?.getState().needs[ev.needId]?.runId;
+          const runId = postState.needs[ev.needId]?.runId ?? ev.runId;
           if (!rec || !runId) continue;
-          const st = rec.getState();
-          const run = st.runs[runId];
+          const run = postState.runs[runId];
           if (run?.status === "running") {
             startRunLoop(runId);
           } else if (
@@ -3500,7 +3548,7 @@ export async function bootControlRuntime(
             (ev.resolution === "approve" || ev.resolution === "resume") &&
             !closed
           ) {
-            const hasRemainingOpen = Object.values(st.needs).some(
+            const hasRemainingOpen = Object.values(postState.needs).some(
               (n) => n.runId === runId && n.status === "open",
             );
             if (!hasRemainingOpen) {
@@ -3523,13 +3571,411 @@ export async function bootControlRuntime(
               pendingResumes.add(p);
             }
           }
-        } else if (ev.type === "machine.status_changed") {
-          await realPluginHost?.emitEvent(ev).catch((err) => {
-            log(`plugin event error (${ev.type}): ${errMsg(err)}`);
-          });
+        }
+        if (realPluginHost && !closed) {
+          const host = realPluginHost;
+          void rootScope.spawn(
+            `plugin-event:${ev.type}`,
+            async () => {
+              await host.emitEvent(ev);
+            },
+            {
+              onError: (err) => {
+                if (!closed) log(`plugin event error (${ev.type}): ${errMsg(err)}`);
+              },
+            },
+          );
         }
       }
     };
+
+    const normalizeJobResult = (msg: JobResultMessage, state: ControlState): JobResultMessage => {
+      if (!msg.metrics) return msg;
+      const job = state.jobs[msg.jobId];
+      const rid = msg.runId ?? job?.runId;
+      const run = rid ? state.runs[rid] : undefined;
+      let metric = rid ? runScoreMetric.get(rid) : undefined;
+      if (!metric && run?.campaignYaml) {
+        const p = parseCampaignYaml(run.campaignYaml);
+        metric = p.manifest?.score?.metric;
+        if (rid && metric) runScoreMetric.set(rid, metric);
+      }
+      if (!metric && run?.campaignId) {
+        metric = campaignScoreMetric.get(run.campaignId);
+      }
+      const metrics = normalizeMetrics(msg.metrics, metric ?? "time_s");
+      return metrics && metrics !== msg.metrics ? { ...msg, metrics } : msg;
+    };
+
+    const runAdvisorForEffect = async (
+      ef: RouterAdvisorEffect,
+      state: ControlState,
+      signal: AbortSignal,
+    ): Promise<void> => {
+      const rec = recordRef;
+      const srv = server;
+      if (!rec || !srv || closed || signal.aborted) return;
+      const curState = rec.getState();
+      const run = curState.runs[ef.runId] ?? state.runs[ef.runId];
+      if (!run || run.status === "closed" || run.status === "completed" || run.advisorsPaused) {
+        return;
+      }
+      if (ef.role !== "strategist" && run.status !== "running") return;
+      if (!(await providerStore.listProviders()).some((p) => p.enabled)) return;
+      const harness = makeHarness(ef.runId, true);
+      const resolveModel = (req: {
+        runId: string;
+        role: ModelRole;
+        laneId?: string;
+        specOverride?: ModelSpec;
+      }) =>
+        resolveAttemptModel({
+          run: rec.getState().runs[req.runId] ?? run,
+          role: req.role,
+          laneId: req.laneId,
+          specOverride: req.specOverride,
+          harnessId: harness.id,
+          providerStore,
+          modelCache: srv.providerModelCache,
+          fetch: opts.fetch,
+          skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
+        });
+      const onRecordAdvisor = async (input: RecordAdvisorHookInput) => {
+        const curRun = rec.getState().runs[input.runId];
+        if (!curRun) return;
+        await kbBridge.recordAdvisorOutcome({
+          collectionId: curRun.config.kb?.collectionId,
+          campaignId: curRun.campaignId,
+          runId: input.runId,
+          role: input.role,
+          targetId: input.targetId,
+          finding: input.finding,
+          directives: input.directives,
+        });
+      };
+      const runner = createAdvisorRunner({
+        harness,
+        resolveModel,
+        dispatch: (ev) => rec.dispatch(ev),
+        now: () => clock.now(),
+        runSignal: signal,
+        publishLive,
+        kbToolsForRole,
+        kbBriefForRole,
+        onRecordAdvisor,
+        steering: steeringRegistry,
+      });
+      const out = await runner.onAdvisor(ef, rec.getState(), signal);
+      if (!out || closed) return;
+      await rec.dispatch({
+        type: "advisor.completed",
+        runId: ef.runId,
+        role: ef.role,
+        targetId: ef.targetId,
+        ...out,
+      });
+    };
+
+    const runGitSyncForEffect = async (ef: GitSyncEffect, state: ControlState): Promise<void> => {
+      if (closed || !gitSyncApi || !realPluginHost?.getPlugin("git-sync")) return;
+      const att = recordRef?.getState().attempts[ef.attemptId] ?? state.attempts[ef.attemptId];
+      const metricDelta = att?.metricDelta ?? att?.verdict?.metricDelta;
+      await gitSyncApi.syncChampion({
+        runId: ef.runId,
+        attemptId: ef.attemptId,
+        commitRef: ef.commitRef,
+        ...(metricDelta !== undefined ? { metricDelta } : {}),
+      });
+    };
+
+    const enqueueRejudge = async (
+      machineId: string,
+      job: JobSpec,
+      _state: ControlState,
+      signal: AbortSignal,
+    ): Promise<void> => {
+      const rec = recordRef;
+      const srv = server;
+      const runId = job.runId;
+      const attemptId = job.rejudgeOf ?? job.attemptId;
+      if (!rec || !srv || !attemptId || closed) return;
+      const finishParent = async (outcome: JobOutcome, error?: string) => {
+        if (rec.getState().jobs[job.jobId]?.status === "finished") return;
+        await rec
+          .dispatch({
+            type: "job.finished",
+            jobId: job.jobId,
+            machineId,
+            runId,
+            outcome,
+            ...(error ? { error: sanitizeJobError(error) } : {}),
+          })
+          .catch(() => {});
+      };
+      let snapshot: JudgeSnapshot | null = null;
+      try {
+        const curState = rec.getState();
+        const run = curState.runs[runId];
+        const att = curState.attempts[attemptId];
+        if (!run || !att) {
+          await finishParent("invalid", `Run "${runId}" or attempt "${attemptId}" not found.`);
+          return;
+        }
+        const [campaign] = await sql<CampaignRow>`
+          SELECT campaign_id, name, mode, yaml, repo_url
+          FROM thermite_campaigns WHERE campaign_id = ${run.campaignId}
+        `;
+        const effectiveYaml =
+          run.campaignYaml !== undefined ? run.campaignYaml : String(campaign?.yaml ?? "");
+        const parsed = parseCampaignYaml(effectiveYaml);
+        if (!parsed.valid || !parsed.manifest) {
+          await finishParent("invalid", `Invalid campaign YAML: ${parsed.errors.join("; ")}`);
+          return;
+        }
+        const manifest = parsed.manifest;
+        if (manifest.score?.metric) runScoreMetric.set(runId, manifest.score.metric);
+        const repo = await resolveRepo(campaign, manifest, run.repoId);
+        if (!repo) {
+          await finishParent("crash_infra", `No bare repository for run "${runId}".`);
+          return;
+        }
+        const matmulJudge =
+          repo.repoId === "matmul-cpu" ||
+          run.repoId === "matmul-cpu" ||
+          (!run.repoId && manifest.name === "matmul-cpu");
+        snapshot = await createJudgeSnapshot(manifest, {
+          snapshotRoot: snapshotsDir,
+          repoBarePath: repo.bareRepoPath,
+          repoRef: run.epochBaseCommitRef ?? "HEAD",
+          ...(matmulJudge ? { judgeFiles: MATMUL_CPU_JUDGE_FILES } : {}),
+          forbiddenRoots: [worktreesDir],
+        });
+        const dispatchRuntime = buildJobDispatchRuntime(manifest, snapshot, serverUrl);
+        const jobEpoch = randomBytes(3).toString("hex");
+        const scopeJobId = (id: string) => (id.startsWith("job:") ? `${id}_rj_${jobEpoch}` : id);
+        const scopedRecord: ControlRecord = {
+          sql: rec.sql,
+          getState: () => rec.getState(),
+          listEvents: (sinceSeq) => rec.listEvents(sinceSeq),
+          async dispatch(ev) {
+            if (ev.type === "job.dispatched") {
+              const scopedId = scopeJobId(ev.jobId);
+              coordinatorOwnedJobs.add(scopedId);
+              try {
+                return await rec.dispatch({ ...ev, jobId: scopedId });
+              } finally {
+                coordinatorOwnedJobs.delete(scopedId);
+              }
+            }
+            if (ev.type === "job.finished") {
+              return rec.dispatch({ ...ev, jobId: scopeJobId(ev.jobId) });
+            }
+            return rec.dispatch(ev);
+          },
+        };
+        const runJob: JobRunner = async (innerJob, ctx): Promise<JobRunResult> => {
+          if (signal.aborted || closed) return { outcome: "cancelled", passed: false };
+          const innerJobId = scopeJobId(innerJob.jobId);
+          const stNow = rec.getState();
+          const targetMid = stNow.jobs[innerJobId]?.machineId ?? machineId;
+          const targetMachine = stNow.machines[targetMid];
+          if (!targetMachine || !isMachineEligible(targetMachine)) {
+            return {
+              outcome: "crash_infra",
+              passed: false,
+              error: `Machine "${targetMid}" is ineligible for rejudge`,
+            };
+          }
+          const resources = stNow.runs[runId]?.config.resources;
+          const machineSlice =
+            getAllocationForMachine(resources, targetMid) ??
+            (!resources?.machines?.length ? resources : undefined);
+          const targetRes = extractMachineResources(targetMachine.devices);
+          const runnerRamBytes =
+            targetRes.ramBytes > 0
+              ? targetRes.ramBytes
+              : targetMachine.devices.find(
+                  (d) => deviceMatchesPool(d, manifest.device) && d.memoryBytes,
+                )?.memoryBytes;
+          const hostLim = computeHostProportionalLimits({
+            runnerRamBytes,
+            overrides: manifest.limits,
+          });
+          const limits: JobDispatchLimits = {
+            memoryMb: machineSlice?.memoryMb ?? hostLim.memoryMb,
+            ...(machineSlice?.cpuCores !== undefined ? { cpuCores: machineSlice.cpuCores } : {}),
+            ...(machineSlice?.gpuCount !== undefined ? { gpuCount: machineSlice.gpuCount } : {}),
+            ...(machineSlice?.gpuMemoryMb !== undefined
+              ? { gpuMemoryMb: machineSlice.gpuMemoryMb }
+              : {}),
+            ...(manifest.runtime?.maxProcs !== undefined
+              ? { maxProcs: manifest.runtime.maxProcs }
+              : {}),
+          };
+          const commitRef = ctx.commitRef ?? innerJob.commitRef;
+          const timeoutMs = opts.jobTimeoutMs ?? Math.max(1_000, innerJob.deadlineAt - clock.now());
+          let jobToken = "";
+          try {
+            jobToken = srv.jobTokens.issue({
+              jobId: innerJobId,
+              machineId: targetMid,
+              repoId: repo.repoId,
+              ttlMs: Math.max(30_000, timeoutMs + 15_000),
+            });
+            const repoUrl = `${gitBaseUrl()}/git/${encodeURIComponent(repo.repoId)}.git`;
+            const hasMultiSteps = Boolean(ctx.steps?.length);
+            const builtCmd = hasMultiSteps ? null : buildJobCommand(manifest, ctx, matmulJudge);
+            const env: Record<string, string> = builtCmd
+              ? builtCmd.env
+              : {
+                  THERMITE_JOB_ROLE: ctx.role ?? "goal_check",
+                  ...(ctx.caseName ? { THERMITE_CASE: ctx.caseName } : {}),
+                };
+            let jobRuntime = dispatchRuntime;
+            if (dispatchRuntime?.mounts?.length && realPluginHost) {
+              const pid = dispatchRuntime.mounts.find((m) => m.provider)?.provider;
+              if (pid) {
+                const tok = await realPluginHost
+                  .issueArtifactPrepToken(pid, {
+                    jobId: innerJobId,
+                    machineId: targetMid,
+                    mounts: dispatchRuntime.mounts.filter((m) => m.provider === pid),
+                    ttlMs: Math.max(60_000, timeoutMs + 60_000),
+                  })
+                  .catch(() => null);
+                if (tok) jobRuntime = { ...dispatchRuntime, artifactPrepToken: tok };
+              }
+            }
+            const payload: JobDispatchPayload = {
+              ...innerJob,
+              jobId: innerJobId,
+              ...(commitRef ? { commitRef } : {}),
+              repoUrl,
+              jobToken,
+              ...(builtCmd ? { command: builtCmd.command } : {}),
+              ...(hasMultiSteps ? { steps: ctx.steps } : {}),
+              ...(jobRuntime ? { runtime: jobRuntime } : {}),
+              env,
+              limits,
+            };
+            const waiter = waitForJobResult(innerJobId, targetMid, timeoutMs, signal);
+            void waiter.catch(() => {});
+            try {
+              await rawBus.dispatchJob(targetMid, payload);
+            } catch (dispatchErr) {
+              const p = pendingJobs.get(innerJobId);
+              if (p) {
+                p.cleanup();
+                pendingJobs.delete(innerJobId);
+              }
+              throw dispatchErr;
+            }
+            const r = await waiter;
+            await waitForDevicesDrained(targetMid, innerJob.deviceIds, signal);
+            const metrics = normalizeMetrics(r.metrics, manifest.score?.metric ?? "time_s");
+            const error = sanitizeJobError(r.error);
+            return {
+              outcome: r.outcome,
+              ...(r.errorHash ? { errorHash: r.errorHash } : {}),
+              ...(error ? { error } : {}),
+              ...(metrics ? { metrics } : {}),
+              ...(r.artifactsDigest ? { artifactsDigest: r.artifactsDigest } : {}),
+              ...(r.runtimeImageDigest ? { runtimeImageDigest: r.runtimeImageDigest } : {}),
+              ...(r.runtimeCacheHit !== undefined ? { runtimeCacheHit: r.runtimeCacheHit } : {}),
+              ...(r.stepResults ? { stepResults: r.stepResults } : {}),
+              passed: r.outcome === "ok",
+            };
+          } finally {
+            if (jobToken) srv.jobTokens.revoke(jobToken);
+            await realPluginHost?.revokeArtifactPrepTokensForJob(innerJobId).catch(() => {});
+          }
+        };
+        const harness = makeHarness(runId, true);
+        const resolveModel = (req: {
+          runId: string;
+          role: ModelRole;
+          laneId?: string;
+          specOverride?: ModelSpec;
+        }) =>
+          resolveAttemptModel({
+            run: rec.getState().runs[req.runId] ?? run,
+            role: req.role,
+            laneId: req.laneId,
+            specOverride: req.specOverride,
+            harnessId: harness.id,
+            providerStore,
+            modelCache: srv.providerModelCache,
+            fetch: opts.fetch,
+            skipUnmockedProbe: Boolean(opts.harness && !opts.fetch),
+          });
+        const rejudgeEngine = createCampaignEngine({
+          record: scopedRecord,
+          pluginHost: pluginHostProxy,
+          harness,
+          wall,
+          worktrees,
+          runJob,
+          modelConfig: resolveModel,
+          scratchRoot: scratchDir,
+          runSignal: signal,
+          effectsManagedByRecord: true,
+          awaitPendingAudit: (rid, aid) =>
+            effectRouterRef ? effectRouterRef.awaitPendingAudit(rid, aid) : Promise.resolve(),
+        });
+        await rejudgeEngine.executeRejudgeJob({
+          runId,
+          attemptId,
+          machineId,
+          job,
+          reason: job.reason ?? "rejudge",
+          snapshotDir: snapshot.dir,
+          baselineCommitRef: run.epochBaseCommitRef,
+          blocks: opts.hillClimbBlocks ?? 4,
+          direction: manifest.score?.direction,
+          minEffect: manifest.score?.minEffect,
+          heldOutCases: Object.keys(snapshot.hiddenCases),
+          guards: manifest.guards,
+          secondaryMetrics: manifest.secondaryMetrics,
+          tertiaryMetrics: manifest.tertiaryMetrics,
+          runtime: manifest.runtime,
+          build: manifest.build,
+          check: manifest.check,
+          goals: manifest.goals,
+          reviewPanel: manifest.reviewPanel,
+          campaignRevision: run.campaignRevision ?? 0,
+          judgeEpoch: run.judgeEpoch ?? 1,
+          judgeDigest: run.judgeContractDigest,
+          judgeId: STATISTICAL_JUDGE_ID,
+        });
+        await finishParent("ok");
+      } catch (err) {
+        log(`rejudge ${job.jobId} failed: ${errMsg(err)}`);
+        await finishParent("cancelled", errMsg(err));
+      } finally {
+        await snapshot?.cleanup().catch(() => {});
+      }
+    };
+
+    const effectRouter = createEffectRouter({
+      bus: serverBus,
+      clock,
+      rootScope,
+      isCoordinatorOwnedJob: (jobId) => coordinatorOwnedJobs.has(jobId),
+      dispatchJobEnriched: async (machineId, job) => {
+        await rawBus.dispatchJob(machineId, job);
+      },
+      enqueueRejudge,
+      runAdvisor: runAdvisorForEffect,
+      runGitSync: runGitSyncForEffect,
+      enqueueHarnessTurn: async (ef) => {
+        log(`invoke_harness_turn effect queued for run=${ef.runId} lane=${ef.laneId}`);
+      },
+      onPersistedEvents,
+      onEffectError: (ef, err) => {
+        if (!closed) log(`effect ${ef.kind} error: ${errMsg(err)}`);
+      },
+    });
+    effectRouterRef = effectRouter;
 
     type BundledPluginSpec = Readonly<{
       manifest: PluginManifest;
@@ -3726,7 +4172,9 @@ export async function bootControlRuntime(
         includeJetstream: !omitJetstream,
         fileMode: 0o644,
       },
-      onEffect,
+      now: () => clock.now(),
+      executeEffect: (ef, st) => effectRouter.execute(ef, st),
+      normalizeJobResult,
       onRunConfigUpdated: (rid: string, mode?: ModelApplyMode) =>
         mode === "apply_now" ? abortActiveWorkerTurn(rid) : undefined,
       onRunCampaignUpdated: (info) => {
@@ -3847,6 +4295,9 @@ export async function bootControlRuntime(
         },
         bundlesDir,
         fetch: opts.fetch,
+        onReady: (api) => {
+          gitSyncApi = api;
+        },
       }),
       secrets: secrets.forPlugin("git-sync"),
       settings: { bundlesDir },
@@ -3968,6 +4419,9 @@ export async function bootControlRuntime(
     `;
     for (const c of existing) {
       const p = parseCampaignYaml(String(c.yaml ?? ""));
+      if (p.manifest?.score?.metric) {
+        campaignScoreMetric.set(c.campaign_id, p.manifest.score.metric);
+      }
       const remoteUrl = c.repo_url?.trim() || p.manifest?.repo?.trim() || null;
       const slug = sanitizeId(p.manifest?.name || c.name || c.campaign_id, c.campaign_id);
       const bareRepoPath = join(reposDir, `${slug}.git`);
@@ -3977,6 +4431,26 @@ export async function bootControlRuntime(
         campaignRepos.set(c.campaign_id, { repoId: slug, bareRepoPath, remoteUrl: null });
       }
     }
+
+    const bootGraceUntil = clock.now() + (opts.bootGraceMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS);
+    rootScope.interval(
+      "control-clock-tick",
+      opts.clockTickMs ?? CONTROL_CLOCK_TICK_MS,
+      async () => {
+        if (closed || !recordRef) return;
+        const now = clock.now();
+        await recordRef.dispatch({
+          type: "clock.tick",
+          now,
+          ...(now < bootGraceUntil ? { skipHeartbeatExpiry: true } : {}),
+        });
+      },
+      {
+        onError: (err) => {
+          if (!closed) log(`clock.tick error: ${errMsg(err)}`);
+        },
+      },
+    );
 
     if (opts.autoResumeRuns !== false) {
       for (const r of Object.values(server.record.getState().runs)) {
@@ -4017,6 +4491,8 @@ export async function bootControlRuntime(
           activeBootstraps.clear();
           runLiveBuffer.clearAll();
           steeringRegistry.clearAll();
+          await rootScope.close("shutdown");
+          await effectRouter.drain();
           await Promise.allSettled([...pendingResumes]);
           pendingResumes.clear();
           await unloadAllPlugins();
@@ -4039,9 +4515,11 @@ export async function bootControlRuntime(
       natsUsersConfigPath,
       pluginHost,
       activeRunIds: () => [...activeRuns.keys()],
+      drainEffects: () => effectRouter.drain(),
       close,
     };
   } catch (err) {
+    await rootScopeRef?.close("boot_error").catch(() => {});
     await unloadAllPlugins().catch(() => {});
     if (server) await server.close().catch(() => {});
     if (ownedBus) await ownedBus.close().catch(() => {});

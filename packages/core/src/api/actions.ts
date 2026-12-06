@@ -1492,7 +1492,12 @@ const smO = o({ name: s, yaml: s });
 type Cap = Exclude<CoreCapability, "*">;
 type Spec = `${HttpMethod} /${string}|${Cap}|${string}`;
 type HttpExtra = Partial<Pick<ActionDef["http"], "status" | "cacheControl">>;
-type Extra = Pick<ActionDef, "idempotent" | "mcp" | "cli"> & { readonly http?: HttpExtra };
+type Extra = Pick<
+  ActionDef,
+  "idempotent" | "mcp" | "cli" | "deferScopeToHandler" | "extractScope"
+> & {
+  readonly http?: HttpExtra;
+};
 
 function autoScope(input: unknown): ActionScope {
   if (!input || typeof input !== "object") return {};
@@ -1611,8 +1616,18 @@ export const CORE_ACTIONS = [
     iv,
   ),
   act("promotions.approve", `POST ${AP}/promote|promotions:approve|Approve promotion.`, pmI, pmO),
-  ro("needs.list", "GET /needs|runs:read|List open or resolved needs.", nlI, nlO),
-  idem("needs.resolve", "POST /needs/:needId/resolve|needs:resolve|Resolve open need.", nrI, nrO),
+  mk({ idempotent: true, mcp: { readOnly: true }, deferScopeToHandler: true })(
+    "needs.list",
+    "GET /needs|runs:read|List open or resolved needs.",
+    nlI,
+    nlO,
+  ),
+  mk({ idempotent: true, deferScopeToHandler: true, extractScope: () => ({}) })(
+    "needs.resolve",
+    "POST /needs/:needId/resolve|needs:resolve|Resolve open need.",
+    nrI,
+    nrO,
+  ),
   ro("machines.list", "GET /machines|compute:read|List enrolled machines.", mlI, mlO),
   roNoStore(
     "machines.local_host_get",

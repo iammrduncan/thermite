@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { isThermiteError } from "@thermite/core/errors";
 import type { DomainEvent, RunConfig } from "@thermite/core/machine";
+import { createSystemClock, createTaskScope } from "../src/lib/task-scope.ts";
 import {
   CONTROL_TABLES,
   createControlRecord,
+  createEffectRouter,
   createPluginSql,
   migrateControlDb,
   persistPg,
@@ -123,12 +125,22 @@ test("createControlRecord serializes concurrent dispatches, persists projections
     assert.ok(projRows.some((r) => r.table_name === "jobs" && r.id === "j-1"));
     assert.ok(projRows.some((r) => r.table_name === "attempts" && r.id === "att-1"));
 
-    // Verify idempotent ON CONFLICT (seq) DO NOTHING + projection delete op.
+    // Verify projection delete op succeeds and duplicate seq insert fails loud with CONFLICT.
     const firstEvent = allEvents[0];
     assert.ok(firstEvent);
+    await assert.rejects(
+      () =>
+        persistPg(
+          sql,
+          [firstEvent],
+          [{ table: "jobs", op: "delete", id: "j-1", runId: "r-1", data: null }],
+          tick,
+        ),
+      (err: unknown) => isThermiteError(err) && err.code === "CONFLICT",
+    );
     await persistPg(
       sql,
-      [firstEvent],
+      [],
       [{ table: "jobs", op: "delete", id: "j-1", runId: "r-1", data: null }],
       tick,
     );
@@ -332,6 +344,164 @@ test("pluginSchemaName and createPluginSql enforce strict Postgres schema isolat
     `;
     assert.deepEqual(schemaCheck, [{ schemaname: "plugin_demo", tablename: "items" }]);
   } finally {
+    await sql.end();
+  }
+});
+
+test("CRIT-05: persistPg and record.dispatch fail loud with CONFLICT on PG seq collision without mutating state", async () => {
+  const sql = await createTestPgSql();
+  let tick = 30_000;
+  try {
+    await migrateControlDb(sql);
+    const record = await createControlRecord({ sql, now: () => (tick += 10) });
+
+    await record.dispatch({
+      type: "run.created",
+      runId: "r-seq",
+      campaignId: "c-seq",
+      mode: "hill_climb",
+      config: BASE_CONFIG,
+    });
+    assert.equal(record.getState().seq, 1);
+
+    // Inject an out-of-band colliding row at seq = 2 to simulate split-brain writer skew.
+    await sql`INSERT INTO thermite_events (seq, at, type, run_id, machine_id, payload)
+      VALUES (${2}, ${tick}, ${"run.status_changed"}, ${"r-seq"}, ${null}, ${JSON.stringify({
+        type: "run.status_changed",
+        runId: "r-seq",
+        status: "paused",
+        reason: "injected",
+        actor: OWNER,
+      })}::jsonb)`;
+
+    // Next dispatch computes seq = 2 and MUST fail loud with CONFLICT, rolling back projections & RAM state.
+    await assert.rejects(
+      () =>
+        record.dispatch({
+          type: "run.status_changed",
+          runId: "r-seq",
+          status: "closed",
+          reason: "must_fail_conflict",
+          actor: OWNER,
+        }),
+      (err: unknown) => isThermiteError(err) && err.code === "CONFLICT",
+      "must throw CONFLICT on seq collision instead of silently swallowing via DO NOTHING",
+    );
+
+    assert.equal(record.getState().seq, 1, "in-memory seq must not advance after conflict");
+    assert.equal(
+      record.getState().runs["r-seq"]?.status,
+      "running",
+      "in-memory state must remain untouched after conflict",
+    );
+  } finally {
+    await sql.end();
+  }
+});
+
+test("CRIT-03: EffectRouter executes re-entrant auditor outside ControlRecord.tail without deadlocking and supports awaitPendingAudit", async () => {
+  const sql = await createTestPgSql();
+  const rootScope = createTaskScope({ label: "router-test" });
+  const runScope = rootScope.fork("run-r-aud");
+  try {
+    await migrateControlDb(sql);
+    let gitSynced = 0;
+    let harnessTurns = 0;
+    let recordRef: Awaited<ReturnType<typeof createControlRecord>> | null = null;
+
+    const router = createEffectRouter({
+      clock: createSystemClock(),
+      rootScope,
+      getRunScope: (rid) => (rid === "r-aud" ? runScope : undefined),
+      runAdvisor: async (ef) => {
+        if (ef.role === "auditor" && recordRef) {
+          // Re-entrant dispatch MUST NOT deadlock ControlRecord.tail!
+          await recordRef.dispatch({
+            type: "advisor.completed",
+            runId: ef.runId,
+            role: "auditor",
+            targetId: ef.targetId,
+            finding: { kind: "defect", severity: "high", summary: "Detected hardcoded score" },
+          });
+        }
+      },
+      runGitSync: async () => {
+        gitSynced += 1;
+      },
+      enqueueHarnessTurn: async () => {
+        harnessTurns += 1;
+      },
+    });
+    const record = await createControlRecord({
+      sql,
+      executeEffect: (ef, st) => router.execute(ef, st),
+    });
+    recordRef = record;
+
+    await record.dispatch({
+      type: "run.created",
+      runId: "r-aud",
+      campaignId: "c-aud",
+      mode: "hill_climb",
+      config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "push" } },
+    });
+    await record.dispatch({
+      type: "attempt.submitted",
+      runId: "r-aud",
+      laneId: "lane-1",
+      attemptId: "att-1",
+      commitRef: "c".repeat(40),
+      summary: "candidate",
+    });
+    await record.dispatch({
+      type: "attempt.judged",
+      runId: "r-aud",
+      attemptId: "att-1",
+      verdict: { outcome: "improve", score: 1, metricDelta: 1, summary: "fast" },
+      judgePlugin: "statistical-judge",
+      judgeVersion: "1.0.0",
+    });
+    await router.awaitPendingAudit("r-aud", "att-1");
+    assert.equal(
+      record.getState().attempts["att-1"]?.status,
+      "held",
+      "awaitPendingAudit must wait until re-entrant auditor.completed holds the attempt",
+    );
+
+    // Direct invoke_harness_turn & sync_git on rootScope (surviving runScope.close()).
+    await runScope.close("completed");
+    await router.execute(
+      {
+        kind: "sync_git",
+        runId: "r-aud",
+        attemptId: "att-1",
+        commitRef: "c".repeat(40),
+        policy: { onChampion: "push" },
+      },
+      record.getState(),
+    );
+    await router.execute(
+      {
+        kind: "invoke_harness_turn",
+        runId: "r-other",
+        laneId: "lane-1",
+        harness: "libfx",
+        promptCtx: {
+          runId: "r-other",
+          laneId: "lane-1",
+          goal: "test",
+          epoch: 1,
+          mode: "hill_climb",
+        },
+        directives: [],
+      },
+      record.getState(),
+    );
+    await router.drain();
+    assert.equal(gitSynced, 1, "sync_git on rootScope must execute even after runScope closes");
+    assert.equal(harnessTurns, 1, "invoke_harness_turn must invoke enqueueHarnessTurn");
+  } finally {
+    await rootScope.close();
     await sql.end();
   }
 });

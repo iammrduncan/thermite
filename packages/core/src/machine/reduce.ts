@@ -8,12 +8,25 @@ import { DEFAULT_HEARTBEAT_TIMEOUT_MS, MAX_CAMPAIGN_REVISIONS } from "./types.ts
 const BUILD_EVAL_FIELDS = new Set(["build", "run", "check", "goals"]);
 const SYSTEM_ACTOR = { principalId: "system", principalKind: "system" as const };
 
-export type ReplayEntry = Readonly<{ event: DomainEvent; now: number }>;
+export type ReplayEntry = Readonly<{ seq?: number; event: DomainEvent; now: number }>;
 const noop = (state: S.ControlState): ReduceResult => ({ state, effects: [] });
 
 export function replay(initial: S.ControlState, events: readonly ReplayEntry[]): S.ControlState {
   let cur = initial;
-  for (const e of events) cur = reduce(cur, e.event, e.now).state;
+  for (const e of events) {
+    if (e.seq !== undefined) {
+      if (e.seq <= cur.seq) continue;
+      if (e.event.type === "machine.heartbeat") {
+        cur = reduceHeartbeat(cur, e.event, e.now).state;
+      } else if (e.event.type === "clock.tick") {
+        cur = reduceClockTick(cur, e.event).state;
+      } else {
+        cur = reducePersisted(cur, e.event, e.now, true).state;
+      }
+      continue;
+    }
+    cur = reduce(cur, e.event, e.now).state;
+  }
   return cur;
 }
 
@@ -33,7 +46,7 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
     ...m,
     status,
     telemetry,
-    activeJobs,
+    reportedActiveJobs: activeJobs,
     lastHeartbeatAt: now,
     ...(ev.runtimeCapabilities !== undefined
       ? { runtimeCapabilities: ev.runtimeCapabilities }
@@ -56,12 +69,14 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
     effects.push({ kind: "cancel_job", machineId: j.machineId, jobId: j.jobId, reason: "timeout" });
     effects.push(liveEffect(`run.${j.runId}.job`, d, j.runId, S.isPublicLiveRun(s.runs[j.runId])));
   }
-  for (const m of Object.values(s.machines)) {
-    const lastSeen = m.lastHeartbeatAt ?? m.enrolledAt;
-    if (m.status !== "online" || t - lastSeen <= DEFAULT_HEARTBEAT_TIMEOUT_MS) continue;
-    machines = S.put(machines, m.machineId, { ...m, status: "offline" });
-    const d = { type: "machine.heartbeat_stale", machineId: m.machineId, lastSeen };
-    effects.push(liveEffect(`machine.${m.machineId}`, d));
+  if (!ev.skipHeartbeatExpiry) {
+    for (const m of Object.values(s.machines)) {
+      const lastSeen = m.lastHeartbeatAt ?? m.enrolledAt;
+      if (m.status !== "online" || t - lastSeen <= DEFAULT_HEARTBEAT_TIMEOUT_MS) continue;
+      machines = S.put(machines, m.machineId, { ...m, status: "offline" });
+      const d = { type: "machine.heartbeat_stale", machineId: m.machineId, lastSeen };
+      effects.push(liveEffect(`machine.${m.machineId}`, d));
+    }
   }
   for (const r of Object.values(s.runs)) {
     const active = r.activeDirectives.filter((d) => !d.expiresAt || d.expiresAt > t);
@@ -76,7 +91,8 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
 function applyMachineUpdate(ctx: B.BreakerCtx, m: S.MachineState) {
   let cur = S.mergeState(ctx.state, { m });
   const effects: Effect[] = [];
-  if (!S.isMachineEligible(m)) return { state: cur, effects };
+  const synJobs: B.SyntheticJob[] = [];
+  if (!S.isMachineEligible(m)) return { state: cur, effects, synJobs };
   for (const run of Object.values(cur.runs)) {
     if (run.status !== "running" || !run.pendingRejudges.length) continue;
     for (const aid of run.pendingRejudges) {
@@ -88,9 +104,10 @@ function applyMachineUpdate(ctx: B.BreakerCtx, m: S.MachineState) {
       if (!res.job || !res.machine || !res.effect) break;
       cur = S.mergeState(cur, { r: res.run, m: res.machine, j: res.job });
       effects.push(res.effect);
+      if (res.syntheticJob) synJobs.push(res.syntheticJob);
     }
   }
-  return { state: cur, effects };
+  return { state: cur, effects, synJobs };
 }
 
 function resolveNeedRun(run: S.RunState, prev: S.NeedState): S.RunState | undefined {
@@ -150,9 +167,18 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
 }
 
 type FO1 = { p?: S.StatePatch; draft?: S.ControlState; rid?: string };
-type FinOpts = FO1 & { extra?: readonly Effect[]; syn?: readonly B.SyntheticNeed[] };
+type FinOpts = FO1 & {
+  extra?: readonly Effect[];
+  syn?: readonly B.SyntheticNeed[];
+  synJobs?: readonly B.SyntheticJob[];
+};
 
-function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number): ReduceResult {
+function reducePersisted(
+  s: S.ControlState,
+  e: PersistedDomainEvent,
+  now: number,
+  replayingPersisted = false,
+): ReduceResult {
   const pSeq = s.seq + 1;
   let seq = pSeq;
   const ctx: B.BreakerCtx = { state: s, now, nextSeq: () => (seq += 1) };
@@ -171,6 +197,11 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       stored.push(sn);
       pubs.push(buildEventPublishEffect(sn, item.need.runId));
     }
+    for (const item of o.synJobs ?? []) {
+      const sj: StoredEvent = { seq: item.seq, at: now, event: item.event };
+      stored.push(sj);
+      pubs.push(buildEventPublishEffect(sj, item.job.runId));
+    }
     const next: S.ControlState = { ...base, seq, lastNow: Math.max(base.lastNow, now), needs };
     const projections = S.diffProjections(s, next);
     const pub = S.isPublicLiveRun(rid ? next.runs[rid] : undefined);
@@ -180,8 +211,9 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     return { state: next, effects: [pg, ...pubs, ...extra, liveEffect(scope, e, rid, pub)] };
   };
   const finM = (m: S.MachineState) => {
+    if (replayingPersisted) return fin(m.machineId, { p: { m } });
     const res = applyMachineUpdate(ctx, m);
-    return fin(m.machineId, { draft: res.state, extra: res.effects });
+    return fin(m.machineId, { draft: res.state, extra: res.effects, synJobs: res.synJobs });
   };
   const finB = (res: B.BreakerOut, tag: string) =>
     fin(tag, { p: { r: res.run }, extra: res.effects, syn: res.syntheticNeeds });
@@ -587,14 +619,23 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     }
     case "job.dispatched": {
       const m = s.machines[e.machineId];
-      if (!run || !S.isMachineEligible(m) || s.jobs[e.jobId]) return noop(s);
+      const machineOk = replayingPersisted ? m !== undefined : S.isMachineEligible(m);
+      if (!run || !m || !machineOk || s.jobs[e.jobId]) return noop(s);
       const a = e.attemptId ? s.attempts[e.attemptId] : undefined;
       const { jobId, runId, attemptId, machineId, deviceIds, kind, deadlineAt, goalId, rejudgeOf } =
         e;
       const s1 = { jobId, runId, attemptId, laneId: e.laneId ?? a?.laneId, deviceIds, kind };
       const spec = { ...s1, deadlineAt, ...(goalId ? { goalId } : {}), rejudgeOf };
       const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
-      const p = { m: { ...m, activeJobs }, j: { ...spec, machineId, status: "running" as const } };
+      const rUpd =
+        rejudgeOf !== undefined && run.pendingRejudges.includes(rejudgeOf)
+          ? { ...run, pendingRejudges: run.pendingRejudges.filter((id) => id !== rejudgeOf) }
+          : undefined;
+      const p = {
+        ...(rUpd ? { r: rUpd } : {}),
+        m: { ...m, activeJobs },
+        j: { ...spec, machineId, status: "running" as const },
+      };
       const extra: Effect[] = [
         { kind: "dispatch_job", machineId, job: { ...spec, commitRef: a?.commitRef } },
       ];
@@ -723,9 +764,18 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     case "attempt.rejudge_requested": {
       const a = s.attempts[e.attemptId];
       if (!run || !a || a.runId !== e.runId || !a.commitRef) return noop(s);
-      const res = B.scheduleRejudgeJob(ctx, { run, a, reason: e.reason, seq: pSeq });
+      if (replayingPersisted) {
+        const q = run.pendingRejudges;
+        const pendingRejudges = q.includes(a.attemptId) ? q : [...q, a.attemptId];
+        return fin("attempt", { p: { r: { ...run, pendingRejudges } } });
+      }
+      const res = B.scheduleRejudgeJob(ctx, { run, a, reason: e.reason });
       const p = { r: res.run, m: res.machine, j: res.job };
-      return fin("attempt", { p, extra: res.effect ? [res.effect] : [] });
+      return fin("attempt", {
+        p,
+        extra: res.effect ? [res.effect] : [],
+        synJobs: res.syntheticJob ? [res.syntheticJob] : undefined,
+      });
     }
     case "attempt.promoted": {
       const a = s.attempts[e.attemptId];
@@ -764,6 +814,15 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
       const syn = aud.syntheticNeed ? [aud.syntheticNeed] : [];
       return fin("advisor", { p: { r: aud.run, a: aud.attempt }, syn });
     }
+    case "audit.timed_out": {
+      if (!run) return noop(s);
+      let r: S.RunState | undefined;
+      if (run.pendingAudits[e.attemptId]) {
+        const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
+        r = { ...run, pendingAudits };
+      }
+      return fin("audit", { p: { r } });
+    }
     case "need.opened": {
       if (!run) return noop(s);
       const { needId, runId, kind, scope, summary, deadlineAt } = e;
@@ -785,6 +844,7 @@ function reducePersisted(s: S.ControlState, e: PersistedDomainEvent, now: number
     case "need.resolved": {
       const prev = s.needs[e.needId];
       if (!prev || prev.status === "resolved") return noop(s);
+      if (e.runId !== undefined && e.runId !== prev.runId) return noop(s);
       const { resolution, actor } = e;
       const rel = resolution === "approve" || resolution === "override" || resolution === "resume";
       const att = prev.scope.attemptId ? s.attempts[prev.scope.attemptId] : undefined;

@@ -88,7 +88,22 @@ export function createDoorExecutor(opts: DoorExecutorOptions): DoorExecutor {
     if (!pIn.success) fail("VALIDATION_ERROR", `Invalid input: "${name}".`, pIn.error.issues);
     const scope = def.extractScope ? def.extractScope(pIn.data) : {};
     const req = { capability: def.capability, principalId: auth.principalId, ...caller, ...scope };
-    const dec = evaluatePolicy(pre.grant, req, auth.nowMs, mOpts);
+    const grantForDoor = def.deferScopeToHandler
+      ? {
+          ...pre.grant,
+          scope: pre.grant.scope
+            ? {
+                ...(scope.campaignId !== undefined && pre.grant.scope.campaignIds
+                  ? { campaignIds: pre.grant.scope.campaignIds }
+                  : {}),
+                ...(scope.runId !== undefined && pre.grant.scope.runIds
+                  ? { runIds: pre.grant.scope.runIds }
+                  : {}),
+              }
+            : undefined,
+        }
+      : pre.grant;
+    const dec = evaluatePolicy(grantForDoor, req, auth.nowMs, mOpts);
     if (!dec.ok) fail(dec.code, dec.reason);
     if (!handler) fail("INTERNAL", `No handler for "${name}".`);
     const ctx: A.DoorContext = {

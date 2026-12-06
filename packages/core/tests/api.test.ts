@@ -931,6 +931,111 @@ describe("createDoorExecutor", () => {
       (err) => isThermiteError(err) && err.code === "INTERNAL",
     );
   });
+
+  it("CRIT-02: needs.resolve never trusts caller input.runId as PolicyGrant scope and defers entity scope to handler", async () => {
+    const audits: Array<{ action: string; scope?: Record<string, string | undefined> }> = [];
+    const seenGrants: string[] = [];
+    const handlers: CoreActionHandlers = {
+      ...buildAllCoreHandlers(),
+      "needs.resolve": (i, ctx) => {
+        seenGrants.push(ctx.grant.id);
+        return {
+          needId: i.needId,
+          resolution: i.resolution,
+          resolvedAt: "2026-11-28T12:00:00Z",
+        };
+      },
+    };
+    const door = createDoorExecutor({
+      handlers,
+      onAudit: (entry) => {
+        audits.push({ action: entry.action, scope: entry.scope });
+      },
+    });
+
+    const needsResolveDef = CORE_ACTIONS.find((a) => a.name === "needs.resolve");
+    assert.ok(needsResolveDef);
+    assert.deepEqual(
+      needsResolveDef.extractScope?.({
+        needId: "need-B",
+        runId: "run-A",
+        resolution: "approve",
+      }),
+      {},
+      "needs.resolve extractScope must never extract caller-supplied runId",
+    );
+
+    const runScopedGrant = createGrantFromProfile({
+      id: "g-runA",
+      label: "Run A delegate",
+      profile: "autonomous_delegate",
+      grantedBy: "owner-1",
+      scope: { runIds: ["run-A"] },
+    });
+    const campScopedGrant = createGrantFromProfile({
+      id: "g-campA",
+      label: "Campaign A delegate",
+      profile: "autonomous_delegate",
+      grantedBy: "owner-1",
+      scope: { campaignIds: ["camp-A"] },
+    });
+
+    // Run-scoped and campaign-scoped grants calling needs.resolve without runId/campaignId reach handler
+    // with full untouched grant so handler can enforce persisted need.runId / run.campaignId!
+    await door.execute(
+      "needs.resolve",
+      { needId: "need-A", resolution: "approve" },
+      { principalId: "del-1", grant: runScopedGrant, nowMs: NOW },
+    );
+    await door.execute(
+      "needs.resolve",
+      { needId: "need-A", resolution: "approve" },
+      { principalId: "del-2", grant: campScopedGrant, nowMs: NOW },
+    );
+    assert.deepEqual(seenGrants, ["g-runA", "g-campA"]);
+    assert.equal(
+      audits.at(-1)?.scope,
+      undefined,
+      "Door audit must not record forged caller-supplied scope for needs.resolve",
+    );
+
+    // Internal principals and grants lacking needs:resolve are still structurally denied at Door.
+    await assert.rejects(
+      () =>
+        door.execute(
+          "needs.resolve",
+          { needId: "need-A", resolution: "approve" },
+          {
+            principalId: "worker-1",
+            grant: runScopedGrant,
+            callerKind: "run_worker",
+            nowMs: NOW,
+          },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // needs.list defers unscoped query `{}` to handler for scoped grants, but still rejects explicit out-of-scope runId!
+    await door.execute(
+      "needs.list",
+      {},
+      { principalId: "del-1", grant: runScopedGrant, nowMs: NOW },
+    );
+    await door.execute(
+      "needs.list",
+      {},
+      { principalId: "del-2", grant: campScopedGrant, nowMs: NOW },
+    );
+    await assert.rejects(
+      () =>
+        door.execute(
+          "needs.list",
+          { runId: "run-B" },
+          { principalId: "del-1", grant: runScopedGrant, nowMs: NOW },
+        ),
+      (err) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+  });
 });
 
 describe("createThermiteClient", () => {

@@ -5,15 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { promisify } from "node:util";
+import { createUser } from "@nats-io/nkeys";
 import { isThermiteError } from "@thermite/core/errors";
 import type { ControlState, RunConfig } from "@thermite/core/machine";
 import {
   createPluginHost,
   type HarnessEvent,
+  type HarnessPlugin,
   type HarnessSessionSpec,
   type PluginApi,
 } from "@thermite/core/plugin";
+import { createGrantFromProfile } from "@thermite/core/policy";
 import { createLibfxHarnessPlugin } from "@thermite/harness-libfx";
+import type { JobDispatchPayload } from "../src/bus/index.ts";
 import {
   createJudgeSnapshot,
   createMatmulSampleBareRepo,
@@ -40,9 +44,15 @@ import {
   studentTCritical,
   twoSidedPValue,
 } from "../src/engine/index.ts";
-import { createGitSyncPlugin, gitDir } from "../src/plugins/git-sync/index.ts";
+import { bootControlRuntime } from "../src/index.ts";
+import {
+  createGitSyncPlugin,
+  type GitSyncProvidedApi,
+  gitDir,
+} from "../src/plugins/git-sync/index.ts";
 import { createControlRecord, migrateControlDb } from "../src/record/index.ts";
 import { createWallToolsPlugin, createWorktreeManager } from "../src/walls/index.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileP = promisify(execFile);
@@ -331,6 +341,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         };
 
         // Load bundled git-sync plugin onto pluginHost
+        let gitSyncApi: GitSyncProvidedApi | null = null;
         const gitSync = createGitSyncPlugin({
           getRun: (id) => record.getState().runs[id],
           getAttempt: (id) => record.getState().attempts[id],
@@ -341,6 +352,9 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
               : origin.bareRepoPath,
           dispatchEvent: (ev) => record.dispatch(ev),
           fetch: ghFetch,
+          onReady: (api) => {
+            gitSyncApi = api;
+          },
         });
         await pluginHost.load({
           manifest: gitSync.manifest,
@@ -422,6 +436,15 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           harness,
           wall,
           worktrees,
+          onGitSync: async (ef, st) => {
+            const att = st.attempts[ef.attemptId];
+            await gitSyncApi?.syncChampion({
+              runId: ef.runId,
+              attemptId: ef.attemptId,
+              commitRef: ef.commitRef,
+              metricDelta: att?.metricDelta ?? att?.verdict?.metricDelta,
+            });
+          },
           modelConfig: makeModelConfig(),
           scratchRoot: path.join(tmp, "scratch"),
           onAdvisor: async (ef) => {
@@ -710,12 +733,16 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
           { a1: [10, 10.01, 9.99, 10], a2: [10, 10, 10, 10] },
         ],
       });
+      let goalGitSyncApi: GitSyncProvidedApi | null = null;
       const gitSync = createGitSyncPlugin({
         getRun: (id) => record.getState().runs[id],
         getAttempt: (id) => record.getState().attempts[id],
         getBareRepoPath: () => mirror.mirrorDir,
         getRemoteUrl: () => origin.bareRepoPath,
         dispatchEvent: (ev) => record.dispatch(ev),
+        onReady: (api) => {
+          goalGitSyncApi = api;
+        },
       });
       await pluginHost.load({ manifest: gitSync.manifest, setup: gitSync.setup });
 
@@ -749,6 +776,15 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         worktrees,
         modelConfig: makeModelConfig(),
         scratchRoot: path.join(tmp, "scratch"),
+        onGitSync: async (ef, st) => {
+          const att = st.attempts[ef.attemptId];
+          await goalGitSyncApi?.syncChampion({
+            runId: ef.runId,
+            attemptId: ef.attemptId,
+            commitRef: ef.commitRef,
+            metricDelta: att?.metricDelta ?? att?.verdict?.metricDelta,
+          });
+        },
         onAdvisor: async (ef) => {
           if (ef.role === "reviewer")
             return { finding: { kind: "clean", summary: "Review passed" } };
@@ -1993,6 +2029,356 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         "error + mid-switch + nochange emitted 3 usage.recorded events",
       );
     } finally {
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("CRIT-03 & CRIT-04: promotions.approve triggers sync_git+strategist, remote job.finished normalizes metrics+runs teacher, and attempts.rejudge dispatches hydrated jobs", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-p0-crit34-"));
+    const sql = await createTestPgSql();
+    const rawBus = createTestBus();
+    const publishedPayloads: JobDispatchPayload[] = [];
+    const spyingBus = {
+      ...rawBus,
+      async dispatchJob(machineId: string, job: JobDispatchPayload) {
+        publishedPayloads.push(job);
+        return rawBus.dispatchJob(machineId, job);
+      },
+    };
+    const originBare = path.join(tmp, "origin.git");
+    const workDir = path.join(tmp, "work");
+    const dataDir = path.join(tmp, "data");
+    await execFileP("git", ["init", "--bare", "--initial-branch=main", originBare]);
+    await execFileP("git", ["clone", originBare, workDir]);
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@local",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@local",
+    };
+    await fs.writeFile(path.join(workDir, "src.txt"), "v1\n", "utf8");
+    await execFileP("git", ["add", "src.txt"], { cwd: workDir, env: gitEnv });
+    await execFileP("git", ["commit", "-m", "init"], { cwd: workDir, env: gitEnv });
+    await execFileP("git", ["push", "origin", "HEAD:refs/heads/main"], {
+      cwd: workDir,
+      env: gitEnv,
+    });
+    await fs.writeFile(path.join(workDir, "src.txt"), "v2\n", "utf8");
+    await execFileP("git", ["add", "src.txt"], { cwd: workDir, env: gitEnv });
+    await execFileP("git", ["commit", "-m", "candidate"], { cwd: workDir, env: gitEnv });
+    const candSha = (await execFileP("git", ["rev-parse", "HEAD"], { cwd: workDir })).stdout.trim();
+
+    const advisorRolesSeen: string[] = [];
+    const scriptedHarness: HarnessPlugin = {
+      id: "stub-crit34",
+      name: "stub-crit34",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: false,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(): AsyncIterable<HarnessEvent> {
+            if (spec.sessionId.includes("strategist")) advisorRolesSeen.push("strategist");
+            else if (spec.sessionId.includes("teacher")) advisorRolesSeen.push("teacher");
+            else if (spec.sessionId.includes("auditor")) advisorRolesSeen.push("auditor");
+            const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
+            if (submit) {
+              await submit.execute(
+                {
+                  summary: "Advisor guidance",
+                  ...(spec.sessionId.includes("auditor")
+                    ? { finding: { kind: "clean", summary: "Clean" } }
+                    : {}),
+                  directives: [
+                    {
+                      kind: "focus",
+                      instruction: `Focus from ${spec.sessionId}`,
+                    },
+                  ],
+                },
+                { signal: new AbortController().signal, callId: "c-adv" },
+              );
+            }
+            yield { type: "text_delta", delta: "ok" };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          },
+          async steer() {
+            return { id: "s1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      sql,
+      bus: spyingBus,
+      harness: scriptedHarness,
+      dataDir,
+      port: 0,
+      host: "127.0.0.1",
+      natsUrl: "nats://127.0.0.1:4222",
+      autoResumeRuns: false,
+      hillClimbBlocks: 2,
+    });
+    const waitUntil = async (fn: () => boolean, ms = 5_000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`Timed out waiting after ${ms}ms`);
+    };
+    try {
+      const auth = {
+        principalId: "owner:crit34",
+        grant: createGrantFromProfile({
+          id: "g-owner-crit34",
+          label: "owner",
+          profile: "owner",
+          grantedBy: "test",
+        }),
+        nowMs: Date.now(),
+      };
+      await rt.server.providerStore?.connectProvider({
+        kind: "openai",
+        name: "Stub OpenAI",
+        apiKey: "test-key-crit34",
+        enabled: true,
+      });
+
+      // Mirror originBare into dataDir/repos/crit34-repo.git so git-sync & rejudge have the commit!
+      const mirrorBare = path.join(dataDir, "repos", "crit34-repo.git");
+      await execFileP("git", ["clone", "--bare", originBare, mirrorBare]);
+      await execFileP("git", ["push", mirrorBare, `${candSha}:refs/heads/cand`], {
+        cwd: workDir,
+        env: gitEnv,
+      });
+
+      const tok = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "crit34-runner", ttlSeconds: 300 },
+        auth,
+      );
+      const rk = createUser();
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          name: "crit34-runner",
+          publicKey: rk.getPublicKey(),
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+        },
+        auth,
+      );
+      const machineId = enrolled.machineId;
+      await rt.server.record.dispatch({
+        type: "machine.wall_checked",
+        machineId,
+        passed: true,
+        proofDigest: "3".repeat(64),
+      });
+
+      const yaml = [
+        "name: crit34-repo",
+        "mode: hill_climb",
+        `repo: ${originBare}`,
+        "device: cpu",
+        'run: "echo 1.0"',
+        "score:",
+        "  metric: gflops",
+        "  direction: max",
+      ].join("\n");
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "crit34-repo", yaml },
+        auth,
+      );
+
+      const runId = "run-crit34";
+      await rt.server.record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: cmp.campaignId,
+        mode: "hill_climb",
+        repoId: "crit34-repo",
+        campaignYaml: yaml,
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "push" },
+          identicalBuildLimit: 5,
+        },
+      });
+      await rt.server.record.dispatch({
+        type: "attempt.submitted",
+        runId,
+        laneId: "lane-1",
+        attemptId: "att-c34",
+        commitRef: candSha,
+        summary: "Manual promote candidate",
+      });
+      await rt.server.record.dispatch({
+        type: "attempt.judged",
+        runId,
+        attemptId: "att-c34",
+        verdict: { outcome: "improve", score: 120, metricDelta: 20, summary: "Better" },
+        judgePlugin: STATISTICAL_JUDGE_ID,
+        judgeVersion: "1.0.0",
+      });
+
+      // Part 1 (CRIT-03): Manual promotions.approve MUST trigger sync_git EXACTLY ONCE,
+      // run strategist, AND deliver attempt.promoted to plugin t.onEvent listeners!
+      const promotedListenerEvents: string[] = [];
+      await rt.pluginHost.load({
+        manifest: {
+          name: "promo-observer",
+          version: "1.0.0",
+          description: "Observes attempt.promoted persisted domain events",
+          license: "Apache-2.0",
+          extensions: { "com.usethermite": { minThermite: "1.0.0" } },
+        },
+        setup(t: PluginApi) {
+          t.onEvent("attempt.promoted", (ev) => {
+            promotedListenerEvents.push(`${ev.runId}:${ev.attemptId}`);
+          });
+        },
+      });
+      await rt.server.door.execute("promotions.approve", { runId, attemptId: "att-c34" }, auth);
+      await waitUntil(
+        () =>
+          rt.server.record.getState().runs[runId]?.lastGitSync?.ok === true &&
+          advisorRolesSeen.includes("strategist") &&
+          promotedListenerEvents.includes(`${runId}:att-c34`),
+        4_000,
+      );
+      await rt.drainEffects();
+      const syncEvents = (await rt.server.record.listEvents()).filter(
+        (e) => e.event.type === "git.sync_finished" && e.event.runId === runId,
+      );
+      assert.equal(
+        syncEvents.length,
+        1,
+        "git-sync must execute EXACTLY ONCE per promotion (no duplicate onEvent hook)",
+      );
+      assert.deepEqual(
+        promotedListenerEvents,
+        [`${runId}:att-c34`],
+        "persisted domain events must still be delivered to plugin t.onEvent listeners",
+      );
+      assert.equal(rt.server.record.getState().runs[runId]?.lastGitSync?.ok, true);
+      assert.ok(advisorRolesSeen.includes("strategist"), "strategist must run on manual promote");
+
+      // Part 2 (CRIT-03): Remote NATS job.finished normalizes metrics.primary once & trips Breaker 2 teacher!
+      const runnerPort = rawBus.createRunnerPort(machineId);
+      try {
+        for (let i = 1; i <= 5; i += 1) {
+          const jid = `remote-inv-${i}`;
+          await rt.server.record.dispatch({
+            type: "job.dispatched",
+            jobId: jid,
+            runId,
+            laneId: "lane-1",
+            attemptId: "att-c34",
+            machineId,
+            deviceIds: ["cpu-0"],
+            kind: "measure",
+            deadlineAt: Date.now() + 30_000,
+          });
+          const pulled = await runnerPort.pullJob(1_000);
+          assert.ok(pulled && pulled.job.jobId === jid);
+          await runnerPort.publishJobResult({
+            jobId: jid,
+            runId,
+            machineId,
+            outcome: "invalid",
+            errorHash: "same-build-error-hash",
+            error: "compile error",
+            metrics: { primary: 1, extra: { gflops: 42.5 } },
+          });
+          await pulled.ack();
+        }
+        await waitUntil(
+          () =>
+            rt.server.record.getState().jobs["remote-inv-5"]?.status === "finished" &&
+            advisorRolesSeen.includes("teacher"),
+          4_000,
+        );
+        assert.equal(
+          rt.server.record.getState().jobs["remote-inv-1"]?.metrics?.primary,
+          42.5,
+          "remote job.finished must normalize metrics.primary against score.metric before persisting",
+        );
+        assert.ok(advisorRolesSeen.includes("teacher"), "Breaker 2 must trigger teacher advisor");
+
+        // Part 3 (CRIT-04): Door attempts.rejudge MUST NOT publish bare rejudge:* payload onto NATS;
+        // every dispatched rejudge job payload must be hydrated (command/steps + repoUrl + jobToken).
+        publishedPayloads.length = 0;
+        const rjOut = await rt.server.door.execute(
+          "attempts.rejudge",
+          { runId, attemptId: "att-c34", reason: "verify_hydrated" },
+          auth,
+        );
+        assert.ok(rjOut.jobId.startsWith("rejudge:att-c34:"));
+
+        // Serve 4 hydrated measure legs (2 blocks * 2 legs) via runnerPort.
+        for (let leg = 0; leg < 4; leg += 1) {
+          const pulled = await runnerPort.pullJob(2_000);
+          assert.ok(pulled, `expected hydrated rejudge measure job leg ${leg + 1}`);
+          assert.equal(
+            pulled.job.jobId.startsWith("rejudge:"),
+            false,
+            `bare rejudge:* job must NEVER be published to NATS (got ${pulled.job.jobId})`,
+          );
+          assert.ok(
+            Boolean(pulled.job.command?.length || pulled.job.steps?.length),
+            "hydrated rejudge job must have command or steps",
+          );
+          assert.ok(Boolean(pulled.job.repoUrl), "hydrated rejudge job must have repoUrl");
+          assert.ok(Boolean(pulled.job.jobToken), "hydrated rejudge job must have jobToken");
+          await runnerPort.publishJobResult({
+            jobId: pulled.job.jobId,
+            runId,
+            machineId,
+            outcome: "ok",
+            metrics: { primary: 100 + leg * 5, extra: { gflops: 100 + leg * 5 } },
+          });
+          await pulled.ack();
+        }
+        await waitUntil(
+          () => (rt.server.record.getState().attempts["att-c34"]?.rejudges.length ?? 0) >= 1,
+          4_000,
+        );
+        assert.equal(
+          publishedPayloads.every(
+            (p) =>
+              !p.jobId.startsWith("rejudge:") &&
+              Boolean(p.command?.length || p.steps?.length) &&
+              Boolean(p.repoUrl) &&
+              Boolean(p.jobToken),
+          ),
+          true,
+          "every published NATS payload for rejudge must be hydrated and executable",
+        );
+      } finally {
+        await runnerPort.close();
+      }
+    } finally {
+      await rt.close();
+      await rawBus.close();
       await sql.end();
       await fs.rm(tmp, { recursive: true, force: true });
     }

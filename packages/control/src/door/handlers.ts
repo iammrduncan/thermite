@@ -799,7 +799,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       ...(l?.wallDetail ? { wallDetail: l.wallDetail } : {}),
       ...(l?.wallProofDigest ? { wallProofDigest: l.wallProofDigest } : {}),
       ...(l?.lastHeartbeatAt !== undefined ? { lastHeartbeatAt: iso(l.lastHeartbeatAt) } : {}),
-      ...(l ? { activeJobs: [...l.activeJobs] } : {}),
+      ...(l
+        ? { activeJobs: [...new Set([...l.activeJobs, ...(l.reportedActiveJobs ?? [])])] }
+        : {}),
       ...(l
         ? {
             telemetry: l.telemetry.map((t) => ({
@@ -3034,14 +3036,68 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       await disp({ ...ev1, metricDelta: a.metricDelta ?? a.verdict?.metricDelta ?? 0, actor });
       return { attemptId, runId, promoted: true };
     },
-    "needs.list": ({ runId: r, status: s }) => ({
-      needs: filt(st().needs, (n) => (!r || n.runId === r) && (!s || n.status === s)),
-    }),
-    "needs.resolve": async ({ needId, runId, resolution, note }, { actor, nowMs }) => {
-      const prev = must(st().needs[needId], `Need "${needId}" not found.`);
+    "needs.list": ({ runId: r, status: s }, { grant, actor, auth, nowMs }) => {
+      const state = st();
+      if (r) {
+        const targetRun = state.runs[r];
+        const dec = targetRun
+          ? evalRunPolicy(grant, actor, auth.callerKind, "runs:read", targetRun, nowMs)
+          : evaluatePolicy(
+              grant,
+              {
+                capability: "runs:read",
+                principalId: actor.principalId,
+                ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
+                runId: r,
+              },
+              nowMs,
+            );
+        if (!dec.ok) fail(dec.code, dec.reason);
+      }
+      return {
+        needs: filt(state.needs, (n) => {
+          if (r && n.runId !== r) return false;
+          if (s && n.status !== s) return false;
+          if (!grant.scope?.runIds && !grant.scope?.campaignIds) return true;
+          const run = state.runs[n.runId];
+          const dec = run
+            ? evalRunPolicy(grant, actor, auth.callerKind, "runs:read", run, nowMs)
+            : evaluatePolicy(
+                grant,
+                {
+                  capability: "runs:read",
+                  principalId: actor.principalId,
+                  ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
+                  runId: n.runId,
+                },
+                nowMs,
+              );
+          return dec.ok;
+        }),
+      };
+    },
+    "needs.resolve": async ({ needId, runId, resolution, note }, { grant, actor, auth, nowMs }) => {
+      const state = st();
+      const prev = must(state.needs[needId], `Need "${needId}" not found.`);
+      if (runId !== undefined && runId !== prev.runId) {
+        fail("FORBIDDEN", `Need "${needId}" does not belong to run "${runId}".`);
+      }
+      const prevRun = state.runs[prev.runId];
+      const dec = prevRun
+        ? evalRunPolicy(grant, actor, auth.callerKind, "needs:resolve", prevRun, nowMs)
+        : evaluatePolicy(
+            grant,
+            {
+              capability: "needs:resolve",
+              principalId: actor.principalId,
+              ...(auth.callerKind ? { callerKind: auth.callerKind } : {}),
+              runId: prev.runId,
+            },
+            nowMs,
+          );
+      if (!dec.ok) fail(dec.code, dec.reason);
       check(prev.status !== "resolved", "CONFLICT", `Need "${needId}" already resolved.`);
-      const rid = runId ?? prev.runId;
-      await disp({ type: "need.resolved", needId, runId: rid, resolution, note, actor });
+      await disp({ type: "need.resolved", needId, runId: prev.runId, resolution, note, actor });
       return { needId, resolution, resolvedAt: iso(nowMs) };
     },
     "machines.list": async ({ status }) => {
@@ -3227,7 +3283,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         `Artifact storage target on machine "${machineId}" is locked by runner policy.`,
       );
       check(
-        !live || live.activeJobs.length === 0,
+        !live || (live.activeJobs.length === 0 && (live.reportedActiveJobs?.length ?? 0) === 0),
         "CONFLICT",
         `Machine "${machineId}" has active jobs; wait for them to finish before changing artifact storage.`,
       );
@@ -3255,7 +3311,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           type: "machine.heartbeat",
           machineId,
           devices: live.telemetry,
-          activeJobs: live.activeJobs,
+          activeJobs: [...new Set([...live.activeJobs, ...(live.reportedActiveJobs ?? [])])],
           runtimeCapabilities: {
             ...(live.runtimeCapabilities ?? {}),
             artifactStorage,
