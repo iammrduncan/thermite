@@ -13,6 +13,7 @@ import {
   type DoorAuditEntry,
   defineAction,
   definePluginAction,
+  getCoreAction,
   mcpToolName,
   PLUGIN_SLUG_RE,
   resolveInstallUrls,
@@ -1547,6 +1548,56 @@ describe("providers & run model selection actions", () => {
     assert.deepEqual(rg.usage, metered);
     const al = await door.execute("attempts.list", { runId: "run-1" }, auth);
     assert.deepEqual(al.attempts[0]?.usage, unmetered);
+  });
+
+  it("round-trips optional activeCampaignRevision on runs.get and rejects invalid values", async () => {
+    const auth = { principalId: "owner-1", grant: ownerGrant, nowMs: NOW };
+    const handlers: CoreActionHandlers = {
+      ...buildAllCoreHandlers(),
+      "runs.get": (i) => ({
+        runId: i.runId,
+        campaignId: "camp-1",
+        mode: "hill_climb" as const,
+        status: "running" as const,
+        live: false,
+        createdAt: "2026-11-28T00:00:00Z",
+        config: { live: false },
+        campaignRevision: 2,
+        activeCampaignRevision: 1,
+      }),
+    };
+    const door = createDoorExecutor({ handlers });
+    const rg = await door.execute("runs.get", { runId: "run-1" }, auth);
+    assert.equal(rg.campaignRevision, 2);
+    assert.equal(rg.activeCampaignRevision, 1);
+
+    const schema = getCoreAction("runs.get").output;
+    assert.equal(
+      schema.safeParse({
+        runId: "run-1",
+        campaignId: "camp-1",
+        mode: "hill_climb",
+        status: "running",
+        live: false,
+        createdAt: "2026-11-28T00:00:00Z",
+        config: {},
+        activeCampaignRevision: -1,
+      }).success,
+      false,
+    );
+    assert.equal(
+      schema.safeParse({
+        runId: "run-1",
+        campaignId: "camp-1",
+        mode: "hill_climb",
+        status: "running",
+        live: false,
+        createdAt: "2026-11-28T00:00:00Z",
+        config: {},
+        activeCampaignRevision: 1.5,
+      }).success,
+      false,
+    );
   });
 
   it("resolveInstallUrls defaults to usethermite.com and validates dev overrides safely", () => {

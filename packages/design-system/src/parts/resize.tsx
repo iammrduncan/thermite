@@ -87,28 +87,15 @@ export interface ResizeGutterProps {
   shut?: { shut: boolean; set: (shut: boolean) => void };
 }
 
-/**
- * WAI-ARIA window splitter gutter between two panes.
- * Supports pointer drag (17 px coarse touch target via `.gutter`), 8 px default snap,
- * double-click reset, Escape cancel, drag-to-close, and keyboard resize (Arrow/Shift+Arrow/Home/End/Enter).
- */
-export function ResizeGutter({
-  label,
-  edge,
-  width,
-  target,
-  property,
-  css,
-  measure,
-  bounds,
-  home,
-  keep,
-  shut,
-}: ResizeGutterProps) {
+export function createResizeGutterHandlers(
+  deps: Omit<ResizeGutterProps, "label" | "width"> & {
+    setDragging: (dragging: boolean) => void;
+    gone: RefObject<(() => void) | null>;
+  },
+) {
+  const { edge, target, property, css, measure, bounds, home, keep, shut, setDragging, gone } =
+    deps;
   const grows = edge === "right" ? 1 : -1;
-  const [dragging, setDragging] = useState(false);
-  const gone = useRef<(() => void) | null>(null);
-  useEffect(() => () => gone.current?.(), []);
 
   const cursorAt = (px: number, { min, max }: { min: number; max: number }) =>
     px <= min
@@ -121,12 +108,18 @@ export function ResizeGutter({
           : "e-resize"
         : "col-resize";
 
-  const save = (px: number | null) => keep(px === null || px === home() ? null : px);
+  const save = (px: number | null) => keep(px === null ? null : Math.round(px));
 
   function down(event: PointerEvent<HTMLDivElement>) {
     if (event.button !== 0) return;
     event.preventDefault();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const gutter = event.currentTarget;
+    const pointerId = event.pointerId;
+    try {
+      gutter.setPointerCapture?.(pointerId);
+    } catch {
+      // Ignore capture rejections from synthetic or inactive pointer events.
+    }
     const root = document.documentElement;
     const el = target();
     const drawn = el?.style.getPropertyValue(property) ?? "";
@@ -174,6 +167,13 @@ export function ResizeGutter({
       removeEventListener("pointerup", up);
       removeEventListener("pointercancel", cancel);
       removeEventListener("keydown", onEscape, true);
+      try {
+        if (!gutter.hasPointerCapture || gutter.hasPointerCapture(pointerId)) {
+          gutter.releasePointerCapture?.(pointerId);
+        }
+      } catch {
+        // Capture may already have been released on pointerup or element unmount.
+      }
       delete root.dataset.resizing;
       root.style.removeProperty("--resize-cursor");
       gone.current = null;
@@ -186,8 +186,11 @@ export function ResizeGutter({
         if (wasShut) shut?.set(false);
         return;
       }
-      undraw();
-      if (!closed) save(now);
+      if (closed) {
+        undraw();
+        return;
+      }
+      save(now);
     };
 
     const cancel = () => {
@@ -234,8 +237,27 @@ export function ResizeGutter({
     if (next === null) return;
     event.preventDefault();
     if (shut?.shut) shut.set(false);
-    save(clamp(next, limits.min, limits.max));
+    save(clamp(Math.round(next), limits.min, limits.max));
   }
+
+  return { grows, cursorAt, save, down, key };
+}
+
+/**
+ * WAI-ARIA window splitter gutter between two panes.
+ * Supports pointer drag (17 px coarse touch target via `.gutter`), 8 px default snap,
+ * double-click reset, Escape cancel, drag-to-close, and keyboard resize (Arrow/Shift+Arrow/Home/End/Enter).
+ */
+export function ResizeGutter(props: ResizeGutterProps) {
+  const { label, edge, width, measure, bounds, home, shut } = props;
+  const [dragging, setDragging] = useState(false);
+  const gone = useRef<(() => void) | null>(null);
+  useEffect(() => () => gone.current?.(), []);
+  const { grows, cursorAt, save, down, key } = createResizeGutterHandlers({
+    ...props,
+    setDragging,
+    gone,
+  });
 
   const limits = bounds();
   return (

@@ -161,6 +161,8 @@ describe("query params, grant capability helpers, clone payload & pending revisi
   it("parses valid config query params and rejects invalid values", () => {
     assert.equal(parseConfigQueryParam("paths"), "paths");
     assert.equal(parseConfigQueryParam("COMMANDS"), "commands");
+    assert.equal(parseConfigQueryParam("runtime"), "runtime");
+    assert.equal(parseConfigQueryParam("RUNTIME"), "runtime");
     assert.equal(parseConfigQueryParam("limits"), "limits");
     assert.equal(parseConfigQueryParam("yaml"), "yaml");
     assert.equal(parseConfigQueryParam("history"), "history");
@@ -256,5 +258,122 @@ describe("query params, grant capability helpers, clone payload & pending revisi
       ),
       null,
     );
+
+    // False positive #1: edited while paused with applyMode='next_attempt', then resumed
+    const pausedThenResumed: Api.EventListItem[] = [
+      ...events,
+      {
+        seq: 13,
+        at: 2100,
+        type: "run.status_changed",
+        runId: "run-1",
+        machineId: null,
+        payload: { status: "running", reason: "resume" },
+      },
+    ];
+    assert.equal(
+      detectPendingCampaignRevision(
+        { status: "running", campaignRevision: 2, judgeEpoch: 1 },
+        [{ campaignRevision: 1 }],
+        pausedThenResumed,
+      ),
+      null,
+    );
+
+    // False positive #2: Tier 3 edit bumped judgeEpoch (restarts coordinator immediately)
+    const tier3Bumped: Api.EventListItem[] = [
+      {
+        seq: 14,
+        at: 2200,
+        type: "run.campaign_updated",
+        runId: "run-1",
+        machineId: null,
+        payload: {
+          revision: 3,
+          applyMode: "next_attempt",
+          epochBumped: true,
+          changedFields: ["run"],
+        },
+      },
+    ];
+    assert.equal(
+      detectPendingCampaignRevision(
+        { status: "running", campaignRevision: 3, judgeEpoch: 2 },
+        [{ campaignRevision: 1 }],
+        tier3Bumped,
+      ),
+      null,
+    );
+
+    // False positive #3: missing/empty applyMode never treated as queued
+    const missingApplyMode: Api.EventListItem[] = [
+      {
+        seq: 15,
+        at: 2300,
+        type: "run.campaign_updated",
+        runId: "run-1",
+        machineId: null,
+        payload: {
+          revision: 2,
+          changedFields: ["editable_paths"],
+        },
+      },
+    ];
+    assert.equal(
+      detectPendingCampaignRevision(
+        { status: "running", campaignRevision: 2, judgeEpoch: 1 },
+        [{ campaignRevision: 1 }],
+        missingApplyMode,
+      ),
+      null,
+    );
+
+    // False positive #4: epoch baseline already recorded at campaignRevision >= rev, or no prior attempts (latestAttemptRev === 0)
+    const baselineRecorded: Api.EventListItem[] = [
+      ...events,
+      {
+        seq: 16,
+        at: 2400,
+        type: "run.epoch_baseline_recorded",
+        runId: "run-1",
+        machineId: null,
+        payload: { judgeEpoch: 1, campaignRevision: 2, status: "measured" },
+      },
+    ];
+    assert.equal(
+      detectPendingCampaignRevision(
+        { status: "running", campaignRevision: 2, judgeEpoch: 1 },
+        [{ campaignRevision: 1 }],
+        baselineRecorded,
+      ),
+      null,
+    );
+    assert.equal(
+      detectPendingCampaignRevision(
+        { status: "running", campaignRevision: 2, judgeEpoch: 1 },
+        [],
+        events,
+      ),
+      null,
+    );
+
+    // Server ground-truth activeCampaignRevision: clears immediately once active turn is on rev N
+    assert.equal(
+      detectPendingCampaignRevision(
+        { status: "running", campaignRevision: 2, activeCampaignRevision: 2, judgeEpoch: 1 },
+        [{ campaignRevision: 1 }],
+        events,
+      ),
+      null,
+    );
+    // Server ground-truth activeCampaignRevision < rev reports exact activeRevision even before Attempt 1 submits
+    const activeOlder = detectPendingCampaignRevision(
+      { status: "running", campaignRevision: 2, activeCampaignRevision: 0, judgeEpoch: 1 },
+      [],
+      events,
+    );
+    assert.ok(activeOlder);
+    assert.equal(activeOlder.revision, 2);
+    assert.equal(activeOlder.activeRevision, 0);
   });
 });

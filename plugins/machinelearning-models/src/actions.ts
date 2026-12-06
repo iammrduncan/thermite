@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { definePluginAction } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
 import type { PluginApi } from "@thermite/core/plugin";
+import type { PolicyGrant } from "@thermite/core/policy";
 import { z } from "zod";
 import type { PrepTokenStore } from "./broker.ts";
 import {
@@ -95,10 +96,78 @@ export type ModelActionsOptions = Readonly<{
   prepTokens: PrepTokenStore;
   getHfToken: () => Promise<string | null>;
   hfClientOpts?: HfClientOptions;
+  reconcileMachines?: (callerGrant?: PolicyGrant) => Promise<void>;
+  trackPrewarmJob?: (jobId: string, machineId: string, slug: string) => void;
+  now?: () => number;
 }>;
 
 export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): void {
-  const { store, prepTokens, getHfToken, hfClientOpts } = opts;
+  const { store, prepTokens, getHfToken, hfClientOpts, reconcileMachines, trackPrewarmJob, now } =
+    opts;
+  const nowIso = () => (now ? new Date(now()).toISOString() : undefined);
+
+  async function dispatchPrewarm(spec: {
+    jobId: string;
+    machineId: string;
+    slug: string;
+    source?: string;
+    revision?: string;
+    digest: string;
+    files: readonly string[];
+    totalBytes: number;
+    format: string;
+    hasPickleWeights: boolean;
+    idempotencyKey?: string;
+  }): Promise<string> {
+    const issued = spec.revision
+      ? prepTokens.issue({
+          jobId: spec.jobId,
+          machineId: spec.machineId,
+          artifactSlugs: [spec.slug],
+          commitShas: [spec.revision],
+        })
+      : undefined;
+    let res: Awaited<ReturnType<PluginApi["dispatchMachineArtifactOp"]>>;
+    try {
+      res = await t.dispatchMachineArtifactOp({
+        jobId: spec.jobId,
+        machineId: spec.machineId,
+        op: "prewarm",
+        params: {
+          slug: spec.slug,
+          ...(spec.source ? { source: spec.source } : {}),
+          ...(spec.revision ? { revision: spec.revision } : {}),
+          digest: spec.digest,
+          files: spec.files,
+        },
+        ...(issued ? { prepToken: issued.token } : {}),
+        ...(spec.idempotencyKey ? { idempotencyKey: spec.idempotencyKey } : {}),
+      });
+    } catch (err) {
+      prepTokens.revokeByJob(spec.jobId);
+      await store.clearWarmingPresence(spec.machineId, spec.slug);
+      throw err;
+    }
+    if (res.outcome && res.outcome !== "ok") {
+      prepTokens.revokeByJob(res.jobId);
+      await store.clearWarmingPresence(spec.machineId, spec.slug);
+    } else {
+      if (!res.outcome) trackPrewarmJob?.(res.jobId, spec.machineId, spec.slug);
+      await store.upsertMachinePresence({
+        machineId: spec.machineId,
+        slug: spec.slug,
+        source: "cached",
+        storageTarget: "container_volume",
+        status: "warming",
+        digest: spec.digest,
+        sizeBytes: spec.totalBytes,
+        format: spec.format,
+        hasPickleWeights: spec.hasPickleWeights,
+        lastSeenAt: nowIso(),
+      });
+    }
+    return res.jobId;
+  }
 
   t.registerActions([
     // 1. ml.models.list
@@ -124,7 +193,8 @@ export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): v
           cacheSummary: CacheSummarySchema,
         }),
       },
-      async (inp) => {
+      async (inp, ctx) => {
+        await reconcileMachines?.(ctx.grant);
         const res = await store.listModels({
           source: inp.source,
           machineId: inp.machineId,
@@ -163,8 +233,9 @@ export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): v
           manifestPreview: z.record(Z, z.unknown()),
         }),
       },
-      async (inp) => {
+      async (inp, ctx) => {
         const slug = assertValidSlug(inp.slug);
+        await reconcileMachines?.(ctx.grant);
         const found = await store.getModelBySlug(slug);
         if (!found) {
           throw new ThermiteError("NOT_FOUND", `ML model "${slug}" not found.`);
@@ -369,39 +440,19 @@ export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): v
         const prewarmJobIds: string[] = [];
         for (const machineId of inp.prewarmMachineIds ?? []) {
           const jobId = `artifact_op:machinelearning-models:prewarm:${randomBytes(6).toString("hex")}`;
-          const issued = resolved.commitSha
-            ? prepTokens.issue({
-                jobId,
-                machineId,
-                artifactSlugs: [slug],
-                commitShas: [resolved.commitSha],
-              })
-            : undefined;
-          const job = await t.dispatchMachineArtifactOp({
+          const dispatchedId = await dispatchPrewarm({
             jobId,
             machineId,
-            op: "prewarm",
-            params: {
-              slug,
-              source: resolved.repoId ? `hf:${resolved.repoId}` : `url:${resolved.sourceUrl}`,
-              revision: resolved.commitSha ?? resolved.revision,
-              digest: resolved.manifestDigest,
-              files: inp.files ?? [],
-            },
-            ...(issued ? { prepToken: issued.token } : {}),
-          });
-          prewarmJobIds.push(job.jobId);
-          await store.upsertMachinePresence({
-            machineId,
             slug,
-            source: "cached",
-            storageTarget: "container_volume",
-            status: "warming",
+            source: resolved.repoId ? `hf:${resolved.repoId}` : `url:${resolved.sourceUrl}`,
+            revision: resolved.commitSha ?? resolved.revision,
             digest: resolved.manifestDigest,
-            sizeBytes: resolved.totalBytes,
+            files: inp.files ?? [],
+            totalBytes: resolved.totalBytes,
             format: resolved.format,
             hasPickleWeights: resolved.hasPickleWeights,
           });
+          prewarmJobIds.push(dispatchedId);
         }
 
         return {
@@ -496,8 +547,9 @@ export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): v
           jobs: z.array(z.object({ machineId: Z, jobId: Z })),
         }),
       },
-      async (inp) => {
+      async (inp, ctx) => {
         const slug = assertValidSlug(inp.slug);
+        await reconcileMachines?.(ctx.grant);
         const found = await store.getModelBySlug(slug);
         if (!found) throw new ThermiteError("NOT_FOUND", `ML model "${slug}" not found.`);
         const jobs: { machineId: string; jobId: string }[] = [];
@@ -511,40 +563,20 @@ export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): v
           const jobId = idemKey
             ? `artifact_op:machinelearning-models:prewarm:${idemKey}`
             : `artifact_op:machinelearning-models:prewarm:${randomBytes(6).toString("hex")}`;
-          const issued = found.model.revision
-            ? prepTokens.issue({
-                jobId,
-                machineId,
-                artifactSlugs: [slug],
-                commitShas: [found.model.revision],
-              })
-            : undefined;
-          const res = await t.dispatchMachineArtifactOp({
+          const dispatchedId = await dispatchPrewarm({
             jobId,
             machineId,
-            op: "prewarm",
-            params: {
-              slug,
-              ...(source ? { source } : {}),
-              ...(found.model.revision ? { revision: found.model.revision } : {}),
-              digest: found.model.manifestDigest,
-              files: found.model.fileGlobs,
-            },
-            ...(issued ? { prepToken: issued.token } : {}),
-            ...(idemKey ? { idempotencyKey: idemKey } : {}),
-          });
-          jobs.push({ machineId, jobId: res.jobId });
-          await store.upsertMachinePresence({
-            machineId,
             slug,
-            source: "cached",
-            storageTarget: "container_volume",
-            status: "warming",
+            source,
+            revision: found.model.revision,
             digest: found.model.manifestDigest,
-            sizeBytes: found.model.totalBytes,
+            files: found.model.fileGlobs,
+            totalBytes: found.model.totalBytes,
             format: found.model.format,
             hasPickleWeights: found.model.hasPickleWeights,
+            idempotencyKey: idemKey,
           });
+          jobs.push({ machineId, jobId: dispatchedId });
         }
         return { jobs };
       },

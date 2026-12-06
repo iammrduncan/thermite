@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
+import type { ArtifactStorageTarget } from "@thermite/core/machine";
 import type { PluginApi, PluginManifest, PluginSetup } from "@thermite/core/plugin";
 import { parsePluginManifest } from "@thermite/core/plugin";
+import type { PolicyGrant } from "@thermite/core/policy";
 import { registerModelActions } from "./actions.ts";
 import { registerMlBootstrapExtension } from "./bootstrap.ts";
 import {
@@ -140,11 +142,96 @@ export function createMachineLearningModelsPlugin(opts?: MachineLearningModelsPl
       allowHttp: opts?.allowHttp,
     });
 
+    type LiveMachineSnapshot = Readonly<{
+      machineId: string;
+      runtimeCapabilities?: Readonly<{ artifactStorage?: ArtifactStorageTarget }>;
+      artifacts?: readonly Readonly<{
+        name: string;
+        available: boolean;
+        provider?: string;
+        source?: string;
+        storageTarget?: ArtifactStorageTarget;
+        storage?: ArtifactStorageTarget;
+        digest?: string;
+        sizeBytes?: number;
+        activeRuns?: number;
+        format?: string;
+        hasPickleWeights?: boolean;
+        verifiedAt?: string;
+      }>[];
+    }>;
+
+    const WARMING_STALE_MS = 15 * 60_000;
+    const nowMs = opts?.now ?? Date.now;
+    const nowIso = () => (opts?.now ? new Date(opts.now()).toISOString() : undefined);
+    const pendingPrewarmJobs = new Map<string, { machineId: string; slug: string }>();
+
+    const syncMachineArtifacts = async (machine: LiveMachineSnapshot): Promise<void> => {
+      const mlArtifacts = (machine.artifacts ?? []).filter(
+        (a) => a.provider === "machinelearning-models" || a.name.startsWith("ml/"),
+      );
+      const storageTarget = machine.runtimeCapabilities?.artifactStorage ?? "container_volume";
+      const seenSlugs: string[] = [];
+      for (const art of mlArtifacts) {
+        seenSlugs.push(art.name);
+        await store.upsertMachinePresence({
+          machineId: machine.machineId,
+          slug: art.name,
+          source: art.source === "local" ? "local" : "cached",
+          storageTarget: art.storageTarget ?? art.storage ?? storageTarget,
+          status: art.available ? "verified" : "stale",
+          digest: art.digest,
+          sizeBytes: art.sizeBytes ?? 0,
+          activeRunCount: art.activeRuns ?? 0,
+          format: art.format,
+          hasPickleWeights: Boolean(art.hasPickleWeights),
+          lastVerifiedAt: art.verifiedAt,
+          lastSeenAt: nowIso(),
+        });
+      }
+      // Preserve existing cached entries when a restarted runner emits an empty first heartbeat
+      // (audit alignment HIGH-07 / MED-08).
+      await store.removeStaleMachinePresence(machine.machineId, seenSlugs, {
+        preserveCachedWhenEmpty: true,
+      });
+      const cutoffIso = new Date(nowMs() - WARMING_STALE_MS).toISOString();
+      await store.clearExpiredWarmingPresence(machine.machineId, cutoffIso, seenSlugs);
+    };
+
+    const reconcileLiveMachines = async (callerGrant?: PolicyGrant): Promise<void> => {
+      const currentSettings = await store.getSettings(defaultSettings);
+      if (!currentSettings.autoDiscoverHeartbeat) return;
+      let res: { machines?: readonly LiveMachineSnapshot[] } | null = null;
+      try {
+        res = await t.callAction("machines.list", {});
+      } catch {
+        if (!callerGrant) {
+          // Plugin startup without a pluginGrant or before Door is initialized: skip silently;
+          // subsequent ml.models.list / machine.heartbeat calls will reconcile live presence.
+          return;
+        }
+        try {
+          res = await t.callAction("machines.list", {}, callerGrant);
+        } catch {
+          // Caller lacks compute:read or host cannot verify grant: keep stored presence intact.
+          return;
+        }
+      }
+      for (const machine of res?.machines ?? []) {
+        await syncMachineArtifacts(machine);
+      }
+    };
+
     registerModelActions(t, {
       store,
       prepTokens,
       getHfToken,
       hfClientOpts,
+      reconcileMachines: reconcileLiveMachines,
+      trackPrewarmJob: (jobId, machineId, slug) => {
+        pendingPrewarmJobs.set(jobId, { machineId, slug });
+      },
+      now: opts?.now,
     });
 
     registerMlBootstrapExtension(t, {
@@ -190,34 +277,23 @@ export function createMachineLearningModelsPlugin(opts?: MachineLearningModelsPl
     t.onEvent("machine.heartbeat", async (ev) => {
       const currentSettings = await store.getSettings(defaultSettings);
       if (!currentSettings.autoDiscoverHeartbeat) return;
-      const mlArtifacts = (ev.artifacts ?? []).filter(
-        (a) => a.provider === "machinelearning-models" || a.name.startsWith("ml/"),
-      );
-      const storageTarget = ev.runtimeCapabilities?.artifactStorage ?? "container_volume";
-      const seenSlugs: string[] = [];
-      for (const art of mlArtifacts) {
-        seenSlugs.push(art.name);
-        await store.upsertMachinePresence({
-          machineId: ev.machineId,
-          slug: art.name,
-          source: art.source === "local" ? "local" : "cached",
-          storageTarget: art.storageTarget ?? art.storage ?? storageTarget,
-          status: art.available ? "verified" : "stale",
-          digest: art.digest,
-          sizeBytes: art.sizeBytes ?? 0,
-          activeRunCount: art.activeRuns ?? 0,
-          format: art.format,
-          hasPickleWeights: Boolean(art.hasPickleWeights),
-          lastVerifiedAt: art.verifiedAt,
-        });
-      }
-      await store.removeStaleMachinePresence(ev.machineId, seenSlugs);
+      await syncMachineArtifacts(ev);
     });
 
-    // Revoke job-scoped prep tokens as soon as a job finishes.
-    t.onEvent("job.finished", (ev) => {
+    // Revoke job-scoped prep tokens and clear failed/timed-out warming rows on job finish.
+    t.onEvent("job.finished", async (ev) => {
       prepTokens.revokeByJob(ev.jobId);
+      const pending = pendingPrewarmJobs.get(ev.jobId);
+      if (pending) {
+        pendingPrewarmJobs.delete(ev.jobId);
+        if (ev.outcome !== "ok") {
+          await store.clearWarmingPresence(pending.machineId, pending.slug);
+        }
+      }
     });
+
+    // Best-effort initial presence reconciliation on plugin startup (no background timers).
+    await reconcileLiveMachines();
 
     const providedApi: MachineLearningModelsProvidedApi = {
       manifest: MACHINELEARNING_MODELS_MANIFEST,
@@ -230,6 +306,7 @@ export function createMachineLearningModelsPlugin(opts?: MachineLearningModelsPl
     t.provide(providedApi);
 
     return () => {
+      pendingPrewarmJobs.clear();
       prepTokens.clear();
     };
   };

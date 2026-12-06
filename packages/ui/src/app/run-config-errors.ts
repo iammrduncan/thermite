@@ -3,7 +3,7 @@ import type * as Api from "./api.ts";
 import { isAllEditablePaths, parseEditablePathsInput } from "./campaign-draft.ts";
 
 export type ConfigErrorKind = "editable_paths" | "build_loop" | "invalid_yaml" | "epoch_baseline";
-export type ConfigFocusSection = "paths" | "commands" | "limits" | "yaml" | "history";
+export type ConfigFocusSection = "paths" | "commands" | "runtime" | "limits" | "yaml" | "history";
 
 export interface PathChipSuggestion {
   readonly label: string;
@@ -40,6 +40,7 @@ const INVALID_YAML_RE =
 const VALID_SECTIONS = new Set<ConfigFocusSection>([
   "paths",
   "commands",
+  "runtime",
   "limits",
   "yaml",
   "history",
@@ -358,7 +359,10 @@ export interface PendingCampaignRevisionInfo {
 }
 
 export function detectPendingCampaignRevision(
-  run: Pick<Api.RunDetail, "status" | "campaignRevision" | "judgeEpoch"> | null,
+  run: Pick<
+    Api.RunDetail,
+    "status" | "campaignRevision" | "activeCampaignRevision" | "judgeEpoch"
+  > | null,
   attempts: readonly Pick<Api.AttemptSummary, "campaignRevision">[],
   events: readonly Api.EventListItem[],
 ): PendingCampaignRevisionInfo | null {
@@ -370,12 +374,45 @@ export function detectPendingCampaignRevision(
     .sort((a, b) => b.seq - a.seq)
     .find((e) => e.type === "run.campaign_updated");
   if (!latestUpdate) return null;
+
   const applyMode =
     typeof latestUpdate.payload.applyMode === "string" ? latestUpdate.payload.applyMode : "";
-  if (applyMode === "apply_now") return null;
+  if (applyMode !== "next_attempt") return null;
+  if (latestUpdate.payload.epochBumped === true) return null;
+
+  if (
+    events.some(
+      (e) =>
+        e.seq > latestUpdate.seq &&
+        e.type === "run.status_changed" &&
+        e.payload.status === "running",
+    )
+  ) {
+    return null;
+  }
+
+  if (
+    events.some(
+      (e) =>
+        e.type === "run.epoch_baseline_recorded" &&
+        typeof e.payload.campaignRevision === "number" &&
+        e.payload.campaignRevision >= rev,
+    )
+  ) {
+    return null;
+  }
 
   const latestAttemptRev = attempts.reduce((max, a) => Math.max(max, a.campaignRevision ?? 0), 0);
   if (latestAttemptRev >= rev) return null;
+
+  let activeRevision: number;
+  if (typeof run.activeCampaignRevision === "number") {
+    if (run.activeCampaignRevision >= rev) return null;
+    activeRevision = run.activeCampaignRevision;
+  } else {
+    if (latestAttemptRev === 0) return null;
+    activeRevision = latestAttemptRev;
+  }
 
   const changedFields = Array.isArray(latestUpdate.payload.changedFields)
     ? latestUpdate.payload.changedFields.filter((f): f is string => typeof f === "string")
@@ -384,6 +421,6 @@ export function detectPendingCampaignRevision(
     revision: rev,
     judgeEpoch: run.judgeEpoch ?? 1,
     changedFields,
-    activeRevision: latestAttemptRev,
+    activeRevision,
   };
 }

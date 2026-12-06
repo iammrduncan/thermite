@@ -14,16 +14,31 @@ function uiTouched() {
   try {
     const out = execFileSync(
       "git",
-      ["status", "--porcelain", "--", "packages/ui", "packages/design-system"],
+      [
+        "status",
+        "--porcelain",
+        "--",
+        "packages/ui",
+        "packages/design-system",
+        "plugins",
+        "packages/control/src/plugins",
+      ],
       { encoding: "utf8" },
     );
-    return out.trim().length > 0;
+    return out.split("\n").some((line) => {
+      const p = line.slice(3).trim();
+      return (
+        p.startsWith("packages/ui/") ||
+        p.startsWith("packages/design-system/") ||
+        /\/ui\/.*\.mjs$/.test(p)
+      );
+    });
   } catch {
     return true;
   }
 }
 
-/** @type {Array<{ name: string; args: string[] }>} */
+/** @type {Array<{ name: string; cmd?: string; args: string[] }>} */
 const steps = [
   { name: "typecheck", args: ["run", "typecheck"] },
   { name: "lint", args: ["run", "lint"] },
@@ -35,7 +50,14 @@ const steps = [
 ];
 
 const runUiBuild = uiTouched();
-if (runUiBuild) steps.push({ name: "build:ui", args: ["run", "build:ui"] });
+if (runUiBuild) {
+  steps.push({ name: "build:ui", args: ["run", "build:ui"] });
+  steps.push({
+    name: "check:plugin-css",
+    cmd: process.execPath,
+    args: ["scripts/checks/plugin-ui-css.mjs"],
+  });
+}
 
 const totalStart = performance.now();
 /** @type {Array<{ name: string; seconds: string }>} */
@@ -44,7 +66,7 @@ const timings = [];
 for (const step of steps) {
   console.log(`\n==> ${step.name}`);
   const start = performance.now();
-  const res = spawnSync(npmCmd, step.args, { stdio: "inherit" });
+  const res = spawnSync(step.cmd ?? npmCmd, step.args, { stdio: "inherit" });
   const seconds = ((performance.now() - start) / 1000).toFixed(2);
   if (res.status !== 0) {
     console.error(`\ncheck: ${step.name} failed after ${seconds}s`);

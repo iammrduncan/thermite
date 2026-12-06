@@ -288,9 +288,17 @@ export function isActiveRuntimePrepareStatus(status?: string | null): boolean {
   return status === "preparing" || status === "pulling" || status === "building";
 }
 
+export function runtimePrepareFailureKey(
+  runId: string | undefined,
+  prep: Pick<Api.RunRuntimePrepareState, "updatedAt"> | null | undefined,
+): string {
+  return `${runId ?? ""}:${prep?.updatedAt ?? ""}`;
+}
+
 export function shouldShowRuntimePrepareScreen(
   run:
     | Readonly<{
+        runId?: string;
         status?: Api.RunDetail["status"];
         runtimePrepare?: Api.RunRuntimePrepareState | Api.RunDetail["runtimePrepare"] | null;
         judgeEpoch?: number;
@@ -298,10 +306,21 @@ export function shouldShowRuntimePrepareScreen(
     | null
     | undefined,
   attemptsCount: number,
-  opts?: Readonly<{ latestAttemptEpoch?: number }>,
+  opts?: Readonly<{ latestAttemptEpoch?: number; dismissedFailedPrepKey?: string }>,
 ): boolean {
-  if (run?.status !== "running") return false;
-  if (!isActiveRuntimePrepareStatus(run.runtimePrepare?.status)) return false;
+  if (!run) return false;
+  const prep = run.runtimePrepare;
+  const isActive = run.status === "running" && isActiveRuntimePrepareStatus(prep?.status);
+  const isFailed =
+    (run.status === "running" || run.status === "paused") && prep?.status === "failed";
+  if (!isActive && !isFailed) return false;
+  if (
+    isFailed &&
+    opts?.dismissedFailedPrepKey &&
+    opts.dismissedFailedPrepKey === runtimePrepareFailureKey(run.runId, prep)
+  ) {
+    return false;
+  }
   if (attemptsCount === 0) return true;
   const curEpoch = run.judgeEpoch ?? 1;
   return opts?.latestAttemptEpoch !== undefined && opts.latestAttemptEpoch < curEpoch;

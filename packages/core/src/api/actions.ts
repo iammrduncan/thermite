@@ -1006,6 +1006,7 @@ const rO = Run.extend({
   campaignProgress: CampaignProgressOutSchema.optional(),
   runtime: CampaignRuntimeSchema.optional(),
   modeRequirements: ModeRuntimeRequirementsSchema.optional(),
+  activeCampaignRevision: uInt,
 });
 const stI = o({
   campaignId: id,

@@ -3,6 +3,7 @@ type Obj = Record<string, unknown>;
 
 export const DEFAULT_LIVE_BUFFER_MAX_TURNS = 25;
 export const DEFAULT_LIVE_BUFFER_MAX_BYTES = 256 * 1024;
+export const DEFAULT_LIVE_BUFFER_MAX_NON_TURN_BYTES = 64 * 1024;
 export const DEFAULT_LIVE_BUFFER_MAX_RUNS = 64;
 
 const RUN_LIVE_SUBJECT_RE = /^t\.run\.([^.]+)\.live\.([^.]+)$/;
@@ -31,6 +32,7 @@ export type RunLiveAppendInput = R<{
 export type RunLiveBufferOptions = R<{
   maxTurnsPerRun?: number;
   maxBytesPerRun?: number;
+  maxNonTurnBytesPerRun?: number;
   maxRuns?: number;
 }>;
 
@@ -49,6 +51,7 @@ type InternalEntry = {
 type RunBucket = {
   items: InternalEntry[];
   bytes: number;
+  nonTurnBytes: number;
   lastSeq: number;
   truncated: boolean;
   activeTurnBySession: Map<string, number>;
@@ -100,6 +103,7 @@ export function parseRunIdFromLiveSubject(subject: string): string | null {
 export class RunLiveBuffer {
   readonly #maxTurnsPerRun: number;
   readonly #maxBytesPerRun: number;
+  readonly #maxNonTurnBytesPerRun: number;
   readonly #maxRuns: number;
   readonly #runs = new Map<string, RunBucket>();
   #seq = 0;
@@ -114,6 +118,13 @@ export class RunLiveBuffer {
       256,
       Math.trunc(opts.maxBytesPerRun ?? DEFAULT_LIVE_BUFFER_MAX_BYTES),
     );
+    this.#maxNonTurnBytesPerRun = Math.max(
+      0,
+      Math.min(
+        this.#maxBytesPerRun,
+        Math.trunc(opts.maxNonTurnBytesPerRun ?? DEFAULT_LIVE_BUFFER_MAX_NON_TURN_BYTES),
+      ),
+    );
     this.#maxRuns = Math.max(1, Math.trunc(opts.maxRuns ?? DEFAULT_LIVE_BUFFER_MAX_RUNS));
   }
 
@@ -127,6 +138,7 @@ export class RunLiveBuffer {
     const created: RunBucket = {
       items: [],
       bytes: 0,
+      nonTurnBytes: 0,
       lastSeq: 0,
       truncated: false,
       activeTurnBySession: new Map(),
@@ -198,9 +210,23 @@ export class RunLiveBuffer {
     if (bucket.turnOrder.length > 0) {
       while (bucket.items.length > 0 && bucket.items[0]?.turnGroup === null) {
         const dropped = bucket.items.shift();
-        if (dropped) bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
+        if (dropped) {
+          bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
+          bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
+        }
       }
     }
+    return true;
+  }
+
+  #evictOldestNonTurn(bucket: RunBucket): boolean {
+    const idx = bucket.items.findIndex((item) => item.turnGroup === null);
+    if (idx < 0) return false;
+    const [dropped] = bucket.items.splice(idx, 1);
+    if (!dropped) return false;
+    bucket.truncated = true;
+    bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
+    bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
     return true;
   }
 
@@ -209,7 +235,9 @@ export class RunLiveBuffer {
     if (!dropped) return false;
     bucket.truncated = true;
     bucket.bytes = Math.max(0, bucket.bytes - dropped.bytes);
-    if (dropped.turnGroup !== null) {
+    if (dropped.turnGroup === null) {
+      bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - dropped.bytes);
+    } else {
       const stillPresent = bucket.items.some((item) => item.turnGroup === dropped.turnGroup);
       if (!stillPresent) {
         const idx = bucket.turnOrder.indexOf(dropped.turnGroup);
@@ -226,7 +254,11 @@ export class RunLiveBuffer {
     while (bucket.turnOrder.length > this.#maxTurnsPerRun) {
       if (!this.#evictOldestTurn(bucket)) break;
     }
+    while (bucket.nonTurnBytes > this.#maxNonTurnBytesPerRun && bucket.items.length > 1) {
+      if (!this.#evictOldestNonTurn(bucket)) break;
+    }
     while (bucket.bytes > this.#maxBytesPerRun && bucket.items.length > 1) {
+      if (bucket.nonTurnBytes > 0 && this.#evictOldestNonTurn(bucket)) continue;
       if (bucket.turnOrder.length > 1) {
         if (!this.#evictOldestTurn(bucket)) break;
       } else if (!this.#evictOldestItem(bucket)) {
@@ -251,7 +283,12 @@ export class RunLiveBuffer {
           ...data,
           delta: `${target.entry.data.delta}${data.delta}`,
         };
-        let nextEntry: RunLiveEntry = { seq, subject, data: mergedData, at: target.entry.at };
+        let nextEntry: RunLiveEntry = {
+          seq: target.entry.seq,
+          subject,
+          data: mergedData,
+          at: target.entry.at,
+        };
         let nextBytes = entryByteSize(nextEntry);
         if (nextBytes > this.#maxBytesPerRun) {
           bucket.truncated = true;
@@ -259,6 +296,9 @@ export class RunLiveBuffer {
           nextBytes = entryByteSize(nextEntry);
         }
         bucket.bytes = Math.max(0, bucket.bytes - target.bytes) + nextBytes;
+        if (target.turnGroup === null) {
+          bucket.nonTurnBytes = Math.max(0, bucket.nonTurnBytes - target.bytes) + nextBytes;
+        }
         target.entry = nextEntry;
         target.bytes = nextBytes;
         this.#enforceBounds(bucket);
@@ -307,6 +347,9 @@ export class RunLiveBuffer {
 
     bucket.items.push({ entry, bytes, turnGroup, sessionId });
     bucket.bytes += bytes;
+    if (turnGroup === null) {
+      bucket.nonTurnBytes += bytes;
+    }
     this.#enforceBounds(bucket);
     return entry;
   }
@@ -314,7 +357,8 @@ export class RunLiveBuffer {
   recordSubject(subject: string, data: unknown, at?: number): number | undefined {
     const runId = parseRunIdFromLiveSubject(subject);
     if (!runId) return undefined;
-    return this.append(runId, { subject, data, at }).seq;
+    this.append(runId, { subject, data, at });
+    return this.#runs.get(runId)?.lastSeq;
   }
 
   getSnapshot(runId: string): RunLiveSnapshot {

@@ -109,6 +109,7 @@ export type OnRunCampaignUpdated = (info: {
 }) => void;
 export type BootstrapLogResponse = Readonly<{ entries: readonly Row[] }>;
 export type GetBootstrapLog = (runId: S) => BootstrapLogResponse | Promise<BootstrapLogResponse>;
+export type GetActiveCampaignRevision = (runId: S) => number | undefined;
 export type PluginInstallHookResult = Readonly<{ name: S; version: S; description: S }>;
 export type OnPluginInstall = (input: {
   source: S;
@@ -151,6 +152,7 @@ type D3 = {
   onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
+  getActiveCampaignRevision?: GetActiveCampaignRevision;
   now?: () => number;
   installUrl?: S;
   appTarballUrl?: S;
@@ -1827,6 +1829,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             syncedAt: Math.max(0, Math.trunc(gs.syncedAt)),
           }
         : undefined;
+      const rawActiveRev = deps.getActiveCampaignRevision?.(runId);
+      const activeCampaignRevision =
+        typeof rawActiveRev === "number" && Number.isInteger(rawActiveRev) && rawActiveRev >= 0
+          ? rawActiveRev
+          : undefined;
       return {
         ...toRun(r, {
           curState,
@@ -1845,6 +1852,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...detailProg,
         ...(effMf?.runtime ? { runtime: effMf.runtime } : {}),
         modeRequirements: modeReqsFor(r.mode),
+        ...(activeCampaignRevision !== undefined ? { activeCampaignRevision } : {}),
       };
     },
     "runs.start": async (

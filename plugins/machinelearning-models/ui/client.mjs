@@ -4,8 +4,35 @@
 const PLUGIN_NAME = "machinelearning-models";
 const TAB_ID = "ml-models";
 const SETUP_SLOT_ID = "machinelearning-models";
+const WEIGHT_EXT_RE = /\.(?:safetensors|gguf|ggml|bin|pt|pth|ckpt|tffp6|onnx|npz)$/i;
+const SHARD_RE =
+  /^(.+?)[-_](\d{2,6})-of-(\d{2,6})(\.(?:safetensors|gguf|ggml|bin|pt|pth|ckpt|tffp6))$/i;
+const FMT_LBL = {
+  gguf: "GGUF",
+  safetensors: "Safetensors",
+  mlx: "MLX",
+  tffp6: "TFFP6",
+  pickle_legacy: "Pickle",
+  mixed: "Mixed",
+  unknown: "Unknown",
+};
+const STG_LBL = { container_volume: "Container volume", runner_host: "Runner host" };
+const ROW_CLS =
+  "cursor-pointer transition-colors hover:bg-muted/60 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+const LNK_CLS =
+  "truncate font-mono text-xs font-medium text-foreground outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring";
 
 const errMsg = (e) => (e instanceof Error ? e.message : String(e));
+const fmtLabel = (f) => FMT_LBL[f] ?? (f ? String(f).toUpperCase() : "Unknown");
+const stgLabel = (s) => STG_LBL[s] ?? s ?? "Container volume";
+const shortSlug = (s) => String(s ?? "").replace(/^ml\/(?:local\/)?/, "");
+const isWeight = (p) => WEIGHT_EXT_RE.test(String(p ?? ""));
+const isDot = (p) =>
+  (
+    String(p ?? "")
+      .split("/")
+      .pop() ?? ""
+  ).startsWith(".");
 
 function formatBytes(bytes) {
   const n = Number(bytes ?? 0);
@@ -18,6 +45,54 @@ function formatBytes(bytes) {
     idx += 1;
   }
   return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[idx]}`;
+}
+
+function cmpFile(a, b) {
+  const aw = isWeight(a.path) ? 0 : isDot(a.path) ? 2 : 1;
+  const bw = isWeight(b.path) ? 0 : isDot(b.path) ? 2 : 1;
+  if (aw !== bw) return aw - bw;
+  const d = Number(b.sizeBytes ?? 0) - Number(a.sizeBytes ?? 0);
+  return aw < 2 && d !== 0 ? d : String(a.path).localeCompare(String(b.path));
+}
+
+export function organizeModelFiles(rawFiles) {
+  const list = Array.isArray(rawFiles) ? rawFiles : [];
+  const buckets = new Map();
+  const standalone = [];
+  for (const f of list) {
+    const m = SHARD_RE.exec(String(f?.path ?? ""));
+    if (!m) {
+      standalone.push(f);
+      continue;
+    }
+    const key = `${m[1].toLowerCase()}::${m[3]}::${m[4].toLowerCase()}`;
+    const arr = buckets.get(key) ?? [];
+    arr.push({ file: f, idx: Number.parseInt(m[2], 10) || 0 });
+    buckets.set(key, arr);
+  }
+  const shardGroups = [];
+  for (const [key, entries] of buckets.entries()) {
+    if (entries.length < 2) {
+      for (const e of entries) standalone.push(e.file);
+      continue;
+    }
+    entries.sort((a, b) => a.idx - b.idx || a.file.path.localeCompare(b.file.path));
+    const files = entries.map((e) => ({ ...e.file, isWeight: true }));
+    const totalBytes = files.reduce((s, f) => s + Number(f.sizeBytes ?? 0), 0);
+    shardGroups.push({
+      key,
+      label: `${files.length} weight shards · ${formatBytes(totalBytes)}`,
+      totalBytes,
+      files,
+    });
+  }
+  shardGroups.sort((a, b) => b.totalBytes - a.totalBytes || a.key.localeCompare(b.key));
+  const tag = (f) => ({ ...f, isWeight: isWeight(f.path) });
+  return {
+    shardGroups,
+    files: standalone.map(tag).sort(cmpFile),
+    allSorted: list.map(tag).sort(cmpFile),
+  };
 }
 
 async function apiJson(method, path, body) {
@@ -38,470 +113,1234 @@ async function apiJson(method, path, body) {
     data = { message: text };
   }
   if (!res.ok) {
-    const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
-    const err = new Error(msg);
+    const err = new Error(data?.error?.message || data?.message || `HTTP ${res.status}`);
     err.status = res.status;
     throw err;
   }
   return data;
 }
 
-function makeModelsWorkspace(rt) {
-  const { createElement: h, useState, useEffect, useCallback } = rt.React;
-  const M = rt.magnesium.parts;
+const callPluginRoute = (rt, m, p, b) =>
+  typeof rt?.client?.callPlugin === "function" && p.startsWith("/v1/plugins/")
+    ? rt.client.callPlugin(m, p, b)
+    : apiJson(m, p, b);
 
-  return function MlModelsWorkspace() {
-    const [items, setItems] = useState([]);
+function useIsMobile(rt) {
+  const { useState, useEffect } = rt.React;
+  const [mob, setMob] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 767px)");
+    const on = () => setMob(window.innerWidth < 768);
+    on();
+    mql.addEventListener("change", on);
+    return () => mql.removeEventListener("change", on);
+  }, []);
+  return mob;
+}
+
+function hwShort(mc) {
+  const devs = Array.isArray(mc?.devices) ? mc.devices : [];
+  const gpus = devs.filter((d) => d.kind && d.kind !== "cpu");
+  return gpus.length > 0
+    ? `${gpus.length}× ${String(gpus[0].kind).toUpperCase()}`
+    : devs.find((d) => d.kind === "cpu")?.name || "CPU";
+}
+
+function readinessOf(item, onlineN, tokOk) {
+  if (item.gated && tokOk === false) return { tone: "needs", label: "Token needed" };
+  const ms = Array.isArray(item.machines) ? item.machines : [];
+  if (ms.some((p) => p.status === "error")) return { tone: "wrong", label: "Error" };
+  if (ms.some((p) => p.status === "warming")) return { tone: "working", label: "Warming" };
+  const ok = ms.filter((p) => p.status === "verified").length;
+  const pool = Math.max(onlineN, ms.length);
+  return ok > 0
+    ? { tone: "good", label: pool > 0 ? `Ready (${ok}/${pool})` : `Ready (${ok})` }
+    : { tone: "none", label: "Not cached" };
+}
+
+const localDetail = (i) => ({
+  model: i,
+  files: [],
+  machines: Array.isArray(i.machines) ? i.machines : [],
+  manifestPreview: {
+    schemaVersion: 1,
+    provider: PLUGIN_NAME,
+    artifact: i.slug,
+    source: i.sourceKind,
+    manifestDigest: i.manifestDigest,
+    totalBytes: i.totalBytes,
+    defaultTarget: i.defaultTarget,
+    defaultEnv: i.defaultEnv,
+    files: [],
+  },
+});
+
+function makeKit(rt) {
+  const h = rt.React.createElement;
+  const M = rt.magnesium.parts;
+  const P = rt.magnesium.primitives;
+  const div = (className, ...c) => h("div", className ? { className } : null, ...c);
+  const span = (className, ...c) => h("span", className ? { className } : null, ...c);
+  const btn = (lbl, props) => h(P.Button, { type: "button", ...props }, lbl);
+  const slugEl = (slug) => {
+    const t = String(slug ?? "");
+    return t.startsWith("ml/")
+      ? span(
+          "truncate text-[13.5px] font-semibold text-foreground",
+          span("font-mono font-normal text-quiet", "ml/"),
+          t.slice(3),
+        )
+      : span("truncate text-[13.5px] font-semibold text-foreground", t);
+  };
+  return { h, F: rt.React.Fragment, M, P, div, span, btn, slugEl };
+}
+
+function renderInspector(k, st) {
+  const { h, F, M, P, div, span, btn } = k;
+  const {
+    detail,
+    activeRuns,
+    tokOk,
+    rows,
+    org,
+    fq,
+    setFq,
+    tab,
+    setTab,
+    copied,
+    setCopied,
+    busy,
+    nav,
+    onPrewarm,
+    onVerify,
+    onPrune,
+    onAskUnpin,
+  } = st;
+  if (!detail) return null;
+  const m = detail.model;
+  const fileCount = detail.files?.length || m.fileCount || 0;
+  const manifestJson = JSON.stringify(detail.manifestPreview ?? {}, null, 2);
+  const uncachedIds = rows
+    .filter((r) => r.mc.status === "online" && r.p?.status !== "verified")
+    .map((r) => r.mc.machineId);
+  const srcText = m.repoId || m.sourceUrl || "On-disk local";
+  const goMach = (id) => nav?.(`#/compute/${encodeURIComponent(id)}`);
+  const goSetup = () => nav?.(`#/setup/${SETUP_SLOT_ID}`);
+
+  let body;
+  if (tab === "overview") {
+    const facts = [
+      { label: "Slug", value: h(M.CopyId, { id: m.slug, label: "model slug" }) },
+      {
+        label: "Source",
+        value: h(
+          "span",
+          { className: "block truncate font-mono text-xs text-foreground", title: srcText },
+          srcText,
+        ),
+      },
+      {
+        label: "Revision",
+        value: m.revision
+          ? h(M.CopyId, { id: m.revision, label: "commit SHA" })
+          : span("font-mono text-xs text-quiet", "—"),
+      },
+      {
+        label: "Mount",
+        value: span("font-mono text-xs text-foreground", `${m.defaultTarget}:ro · ${m.defaultEnv}`),
+      },
+      {
+        label: "Bundle",
+        value: span(
+          "font-mono text-xs text-foreground tabular-nums",
+          `${formatBytes(m.totalBytes)} · ${fileCount} ${fileCount === 1 ? "file" : "files"} · ${fmtLabel(m.format)}`,
+        ),
+      },
+    ];
+    const machList = rows.map(({ mc, p }) => {
+      const tone =
+        p?.status === "verified"
+          ? "good"
+          : p?.status === "warming"
+            ? "working"
+            : p?.status === "error"
+              ? "wrong"
+              : "none";
+      const nm = mc.name || mc.machineId;
+      const end =
+        p?.status === "verified"
+          ? span(
+              "shrink-0 font-mono text-[11.5px] text-good tabular-nums",
+              `Verified · ${formatBytes(p.sizeBytes)}`,
+            )
+          : p?.status === "warming"
+            ? span("shrink-0 font-mono text-[11.5px] text-working", "Warming")
+            : btn("Pre-warm", {
+                variant: "outline",
+                size: "xs",
+                disabled: busy || mc.status !== "online",
+                onClick: () => void onPrewarm(m.slug, [mc.machineId], nm),
+              });
+      return h(
+        "div",
+        { key: mc.machineId, className: "flex items-center justify-between gap-2 py-2 text-xs" },
+        div(
+          "flex min-w-0 items-center gap-2",
+          h(M.Dot, { tone, className: "size-1.5" }),
+          h(
+            "button",
+            { type: "button", className: LNK_CLS, onClick: () => goMach(mc.machineId) },
+            nm,
+          ),
+        ),
+        end,
+      );
+    });
+    body = div(
+      "flex min-w-0 flex-col gap-4",
+      m.hasPickleWeights &&
+        h(
+          M.Callout,
+          { tone: "needs", eyebrow: "Legacy pickle weights" },
+          "Contains legacy pickle weights. Prefer Safetensors or GGUF where available; offline walls still isolate runs.",
+        ),
+      Boolean(m.gated) &&
+        tokOk === false &&
+        h(
+          M.Callout,
+          {
+            tone: "needs",
+            eyebrow: "Gated repository",
+            action: h(
+              M.Act,
+              { look: "main", type: "button", className: "h-7.5 px-3 text-xs", onClick: goSetup },
+              "Configure HF token",
+            ),
+          },
+          "Requires a read-only Hugging Face token with accepted license terms before runners can download shards.",
+        ),
+      activeRuns > 0 &&
+        h(
+          M.Callout,
+          { tone: "info", eyebrow: "Mounted in active campaign" },
+          `Mounted read-only across ${activeRuns} active run${activeRuns === 1 ? "" : "s"}.`,
+        ),
+      h(M.Facts, { facts }),
+      div(
+        "flex min-w-0 flex-col gap-2 border-t pt-3",
+        div(
+          "flex items-center justify-between gap-2",
+          span("text-xs font-semibold text-foreground", "Machine readiness"),
+          h(
+            M.Act,
+            {
+              look: "text",
+              type: "button",
+              className: "h-6 text-xs",
+              onClick: () => setTab("machines"),
+            },
+            `Manage all (${rows.length})`,
+          ),
+        ),
+        machList.length === 0
+          ? h(M.Nothing, null, "No machines enrolled yet.")
+          : div("divide-y divide-border border-y", ...machList),
+      ),
+    );
+  } else if (tab === "machines") {
+    body =
+      rows.length === 0
+        ? h(M.Nothing, null, "No machines enrolled yet. Add a machine in Compute to stage weights.")
+        : div(
+            "divide-y divide-border border-y",
+            ...rows.map(({ mc, p }) => {
+              const nm = mc.name || mc.machineId;
+              const tgt = stgLabel(
+                p?.storageTarget ?? mc.runtimeCapabilities?.artifactStorage ?? "container_volume",
+              );
+              const actN = Number(p?.activeRunCount ?? 0);
+              const ctrls =
+                p?.status === "verified"
+                  ? h(
+                      F,
+                      null,
+                      h(M.Status, { tone: "good", className: "text-[11.5px]" }, "Verified"),
+                      btn("Verify", {
+                        variant: "ghost",
+                        size: "xs",
+                        disabled: busy,
+                        onClick: () => void onVerify(m.slug, mc.machineId, nm),
+                      }),
+                      btn("Prune", {
+                        variant: "ghost",
+                        size: "xs",
+                        disabled: busy || actN > 0,
+                        title: actN > 0 ? "In use by active run" : `Prune ${m.slug} on ${nm}`,
+                        onClick: () => void onPrune(m.slug, mc.machineId, nm),
+                      }),
+                    )
+                  : p?.status === "warming"
+                    ? h(M.Status, { tone: "working", className: "text-[11.5px]" }, "Warming")
+                    : h(
+                        F,
+                        null,
+                        h(
+                          M.Status,
+                          {
+                            tone: p?.status === "error" ? "wrong" : "none",
+                            className: "text-[11.5px]",
+                          },
+                          p?.status === "error" ? "Error" : "Not cached",
+                        ),
+                        btn("Pre-warm", {
+                          variant: "outline",
+                          size: "xs",
+                          disabled: busy || mc.status !== "online",
+                          onClick: () => void onPrewarm(m.slug, [mc.machineId], nm),
+                        }),
+                      );
+              return h(
+                "div",
+                {
+                  key: mc.machineId,
+                  className: "flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs",
+                },
+                div(
+                  "flex min-w-0 flex-col gap-0.5",
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: `${LNK_CLS} text-left font-semibold`,
+                      onClick: () => goMach(mc.machineId),
+                    },
+                    nm,
+                  ),
+                  span("truncate font-mono text-[11px] text-quiet", `${tgt} · ${hwShort(mc)}`),
+                ),
+                div("flex shrink-0 items-center gap-1.5", ctrls),
+              );
+            }),
+          );
+  } else if (tab === "files") {
+    const qLow = fq.trim().toLowerCase();
+    const flat = qLow
+      ? org.allSorted.filter((f) => f.path.toLowerCase().includes(qLow))
+      : org.files;
+    const fRow = (f) =>
+      h(
+        "div",
+        { key: f.path, className: "flex items-center justify-between gap-2 py-1.5 font-mono" },
+        h(
+          "span",
+          {
+            className: f.isWeight
+              ? "min-w-0 truncate font-semibold text-foreground"
+              : "min-w-0 truncate text-soft",
+            title: f.path,
+          },
+          f.path,
+        ),
+        span("shrink-0 text-quiet tabular-nums", formatBytes(f.sizeBytes)),
+      );
+    body =
+      org.allSorted.length === 0
+        ? h(M.Nothing, null, "No file manifest recorded for this model.")
+        : div(
+            "flex min-w-0 flex-col gap-2.5",
+            org.allSorted.length > 10 &&
+              h(P.Input, {
+                type: "search",
+                "aria-label": "Filter model files",
+                placeholder: `Filter ${org.allSorted.length} files…`,
+                value: fq,
+                onChange: (e) => setFq(e.target.value),
+                className: "h-8 bg-background text-base sm:text-xs",
+              }),
+            div(
+              "flex max-h-[380px] min-w-0 flex-col gap-2 overflow-y-auto",
+              !qLow &&
+                org.shardGroups.length > 0 &&
+                div(
+                  "flex flex-col gap-1.5",
+                  ...org.shardGroups.map((g) =>
+                    h(
+                      M.Fold,
+                      { key: g.key, title: g.label },
+                      div(
+                        "flex flex-col divide-y divide-border text-[11.5px]",
+                        ...g.files.map(fRow),
+                      ),
+                    ),
+                  ),
+                ),
+              flat.length === 0 && qLow
+                ? h(M.Nothing, null, "No files match your filter.")
+                : flat.length > 0 &&
+                    div("divide-y divide-border border-y text-[11.5px]", ...flat.map(fRow)),
+            ),
+          );
+  } else {
+    const copyJson = () => {
+      if (typeof M.copyText !== "function") return;
+      void M.copyText(manifestJson).then((ok) => {
+        if (!ok) return;
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      });
+    };
+    body = div(
+      "flex min-w-0 flex-col gap-2",
+      div(
+        "flex items-center justify-between gap-2",
+        span("text-xs text-quiet", "Immutable pinned manifest"),
+        btn(copied ? "Copied" : "Copy JSON", { variant: "outline", size: "xs", onClick: copyJson }),
+      ),
+      h(
+        "pre",
+        {
+          className:
+            "max-h-[380px] overflow-y-auto rounded-md border bg-sidebar p-3 font-mono text-[11px] text-soft",
+        },
+        manifestJson,
+      ),
+    );
+  }
+
+  return h(
+    F,
+    null,
+    div(
+      "flex flex-none flex-col border-b",
+      h(M.ScreenHeader, { title: shortSlug(m.slug), className: "h-auto px-4 pt-3 pb-1" }),
+      h(
+        "div",
+        { className: "truncate px-4 pb-2 font-mono text-[11px] text-quiet", title: m.slug },
+        m.slug,
+      ),
+      div(
+        "px-4",
+        h(M.Tabs, {
+          bare: true,
+          label: "Model inspector sections",
+          chosen: tab,
+          onChoose: setTab,
+          tabs: [
+            { id: "overview", label: "Overview" },
+            { id: "machines", label: "Machines", count: rows.length },
+            { id: "files", label: "Files", count: fileCount },
+            { id: "manifest", label: "Manifest" },
+          ],
+        }),
+      ),
+    ),
+    div("flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4", body),
+    div(
+      "flex flex-none items-center justify-between gap-2 border-t bg-sidebar/50 px-4 py-2.5",
+      div(
+        "flex items-center gap-1.5",
+        btn("Pre-warm", {
+          variant: "outline",
+          size: "sm",
+          disabled: busy || !m.pinned,
+          onClick: () =>
+            void onPrewarm(
+              m.slug,
+              uncachedIds,
+              `${uncachedIds.length} machine${uncachedIds.length === 1 ? "" : "s"}`,
+            ),
+        }),
+        btn("Use in campaign", {
+          variant: "ghost",
+          size: "sm",
+          onClick: () => nav?.("#/campaigns/new"),
+        }),
+      ),
+      m.pinned &&
+        h(
+          M.Act,
+          {
+            look: "red",
+            type: "button",
+            disabled: busy,
+            className: "h-7.5 px-3 text-xs",
+            onClick: () => onAskUnpin(m.slug),
+          },
+          "Unpin",
+        ),
+    ),
+  );
+}
+
+function makeModelsWorkspace(rt) {
+  const k = makeKit(rt);
+  const { h, F, M, P, div, span, btn, slugEl } = k;
+  const { useState, useEffect, useCallback, useMemo, useRef } = rt.React;
+
+  return function MlModelsWorkspace(ctx) {
+    const nav = ctx?.navigate ?? rt.navigate;
+    const isMobile = useIsMobile(rt);
+    const [allItems, setAllItems] = useState([]);
     const [summary, setSummary] = useState(null);
+    const [machines, setMachines] = useState([]);
+    const [tokOk, setTokOk] = useState(null);
+    const [loading, setLoading] = useState(true);
     const [filter, setFilter] = useState("all");
+    const [machFilter, setMachFilter] = useState("all");
     const [q, setQ] = useState("");
-    const [selectedSlug, setSelectedSlug] = useState("");
+    const [selSlug, setSelSlug] = useState("");
+    const [panelOpen, setPanelOpen] = useState(false);
+    const userClosed = useRef(false);
+    const allItemsRef = useRef([]);
+    const detailReqRef = useRef(0);
     const [detail, setDetail] = useState(null);
-    const [detailTab, setDetailTab] = useState("files");
+    const [tab, setTab] = useState("overview");
+    const [fq, setFq] = useState("");
+    const [copied, setCopied] = useState(false);
     const [pinOpen, setPinOpen] = useState(false);
-    const [pinKind, setPinKind] = useState("huggingface");
-    const [pinRepo, setPinRepo] = useState("");
-    const [pinRev, setPinRev] = useState("main");
-    const [pinUrl, setPinUrl] = useState("");
-    const [pinFiles, setPinFiles] = useState("");
+    const [pin, setPin] = useState({
+      kind: "huggingface",
+      repo: "",
+      rev: "main",
+      url: "",
+      files: "",
+    });
     const [resolved, setResolved] = useState(null);
+    const [pinErr, setPinErr] = useState("");
+    const [unpinSlug, setUnpinSlug] = useState("");
     const [busy, setBusy] = useState(false);
     const [err, setErr] = useState("");
     const [note, setNote] = useState("");
 
-    const loadList = useCallback(async () => {
+    const loadAll = useCallback(async () => {
+      setErr("");
       try {
-        const params = new URLSearchParams();
-        if (filter === "huggingface" || filter === "local") params.set("source", filter);
-        if (filter === "active") params.set("activeOnly", "true");
-        if (q.trim()) params.set("q", q.trim());
-        const qs = params.toString();
-        const res = await apiJson("GET", `/v1/ml/models${qs ? `?${qs}` : ""}`);
-        setItems(res.items ?? []);
-        setSummary(res.cacheSummary ?? null);
+        const [mRes, mcRes, tRes] = await Promise.all([
+          apiJson("GET", "/v1/ml/models?limit=200"),
+          rt.client?.call ? rt.client.call("machines.list", {}).catch(() => null) : null,
+          callPluginRoute(rt, "GET", "/v1/plugins/machinelearning-models/token").catch(() => null),
+        ]);
+        const nextItems = Array.isArray(mRes?.items) ? mRes.items : [];
+        allItemsRef.current = nextItems;
+        setAllItems(nextItems);
+        setSummary(mRes?.cacheSummary ?? null);
+        if (Array.isArray(mcRes?.machines)) setMachines(mcRes.machines);
+        if (typeof tRes?.configured === "boolean") setTokOk(tRes.configured);
+        return nextItems;
       } catch (e) {
         setErr(errMsg(e));
+        return allItemsRef.current;
+      } finally {
+        setLoading(false);
       }
-    }, [filter, q]);
+    }, []);
 
     const loadDetail = useCallback(async (slug) => {
+      const reqId = ++detailReqRef.current;
       if (!slug) {
         setDetail(null);
         return;
       }
+      const known = allItemsRef.current.find((i) => i.slug === slug);
+      if (known && known.pinned === false) {
+        setDetail(localDetail(known));
+        return;
+      }
       try {
         const res = await apiJson("GET", `/v1/ml/models/${encodeURIComponent(slug)}`);
+        if (reqId !== detailReqRef.current) return;
         setDetail(res);
-      } catch {
-        setDetail(null);
+      } catch (e) {
+        if (reqId !== detailReqRef.current) return;
+        const fb = allItemsRef.current.find((i) => i.slug === slug);
+        setDetail(e?.status === 404 && fb ? localDetail(fb) : null);
       }
     }, []);
 
     useEffect(() => {
-      void loadList();
-    }, [loadList]);
+      void loadAll();
+    }, [loadAll]);
 
     useEffect(() => {
-      void loadDetail(selectedSlug);
-    }, [selectedSlug, loadDetail]);
-
-    const handleResolve = async () => {
-      setBusy(true);
-      setErr("");
-      try {
-        const files = pinFiles
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const body =
-          pinKind === "huggingface"
-            ? {
-                sourceKind: "huggingface",
-                repoId: pinRepo.trim(),
-                revision: pinRev.trim() || "main",
-                ...(files.length ? { files } : {}),
-              }
-            : { sourceKind: "url", url: pinUrl.trim() };
-        const res = await apiJson("POST", "/v1/ml/models/resolve", body);
-        setResolved(res);
-      } catch (e) {
-        setErr(errMsg(e));
-      } finally {
-        setBusy(false);
+      if (allItems.length === 0) {
+        setSelSlug("");
+        setPanelOpen(false);
+        return;
       }
-    };
+      const has = selSlug && allItems.some((i) => i.slug === selSlug);
+      if (!has) {
+        if (!isMobile && !userClosed.current) {
+          setSelSlug(allItems[0].slug);
+          setPanelOpen(true);
+        } else {
+          setSelSlug("");
+          setPanelOpen(false);
+        }
+      } else if (!isMobile && !panelOpen && !userClosed.current) {
+        setPanelOpen(true);
+      }
+    }, [allItems, isMobile, selSlug, panelOpen]);
 
-    const handlePin = async () => {
+    useEffect(() => {
+      setFq("");
+      setCopied(false);
+      void loadDetail(selSlug);
+    }, [selSlug, loadDetail]);
+
+    const online = useMemo(() => machines.filter((m) => m.status === "online"), [machines]);
+    const machMap = useMemo(() => new Map(machines.map((m) => [m.machineId, m])), [machines]);
+    const counts = useMemo(
+      () => ({
+        all: allItems.length,
+        huggingface: allItems.filter((i) => i.sourceKind === "huggingface").length,
+        local: allItems.filter((i) => i.sourceKind === "local").length,
+        active: allItems.filter((i) => Number(i.activeRunCount ?? 0) > 0).length,
+      }),
+      [allItems],
+    );
+    const visible = useMemo(() => {
+      const needle = q.trim().toLowerCase();
+      return allItems.filter((i) => {
+        if (filter === "huggingface" && i.sourceKind !== "huggingface") return false;
+        if (filter === "local" && i.sourceKind !== "local") return false;
+        if (filter === "active" && Number(i.activeRunCount ?? 0) <= 0) return false;
+        if (
+          machFilter !== "all" &&
+          !(i.machines ?? []).some((p) => p.machineId === machFilter && p.status === "verified")
+        )
+          return false;
+        return (
+          !needle ||
+          `${i.slug} ${i.repoId ?? ""} ${i.sourceUrl ?? ""} ${i.format}`
+            .toLowerCase()
+            .includes(needle)
+        );
+      });
+    }, [allItems, filter, machFilter, q]);
+
+    const selItem = useMemo(
+      () => allItems.find((i) => i.slug === selSlug) ?? null,
+      [allItems, selSlug],
+    );
+    const activeDetail =
+      detail?.model?.slug === selSlug ? detail : selItem ? localDetail(selItem) : null;
+    const inspRows = useMemo(() => {
+      const pMap = new Map((activeDetail?.machines ?? []).map((p) => [p.machineId, p]));
+      const seen = new Set();
+      const out = [];
+      for (const mc of online) {
+        seen.add(mc.machineId);
+        out.push({ mc, p: pMap.get(mc.machineId) ?? null });
+      }
+      for (const p of activeDetail?.machines ?? []) {
+        if (seen.has(p.machineId)) continue;
+        seen.add(p.machineId);
+        out.push({
+          mc: machMap.get(p.machineId) ?? {
+            machineId: p.machineId,
+            name: p.machineId,
+            status: "offline",
+            devices: [],
+            runtimeCapabilities: { artifactStorage: p.storageTarget },
+          },
+          p,
+        });
+      }
+      return out;
+    }, [activeDetail, online, machMap]);
+    const org = useMemo(() => organizeModelFiles(activeDetail?.files ?? []), [activeDetail]);
+
+    const meta = useMemo(() => {
+      if (loading && allItems.length === 0) return null;
+      if (allItems.length === 0) return "0 pinned";
+      const total = allItems.reduce((s, i) => s + Number(i.totalBytes ?? 0), 0);
+      const pinned = summary?.pinnedCount ?? allItems.filter((i) => i.pinned).length;
+      const local = summary?.localCount ?? counts.local;
+      const cached = summary?.totalCachedBytes ?? 0;
+      const parts = [
+        pinned > 0 && `${pinned} pinned`,
+        local > 0 && `${local} local`,
+        total > 0 && formatBytes(total),
+        cached > 0 && `${formatBytes(cached)} cached`,
+      ].filter(Boolean);
+      return parts.join(" · ") || `${allItems.length} models`;
+    }, [loading, allItems, summary, counts.local]);
+
+    const runOp = async (slug, fn, okNote) => {
       setBusy(true);
       setErr("");
       setNote("");
       try {
-        const files = pinFiles
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const body =
-          pinKind === "huggingface"
-            ? {
-                sourceKind: "huggingface",
-                repoId: pinRepo.trim(),
-                revision: resolved?.commitSha || pinRev.trim() || "main",
-                ...(files.length ? { files } : {}),
-              }
-            : { sourceKind: "url", url: pinUrl.trim() };
-        const res = await apiJson("POST", "/v1/ml/models/pin", body);
+        await fn();
+        setNote(okNote);
+        await loadAll();
+        if (slug) await loadDetail(slug);
+      } catch (e) {
+        setErr(errMsg(e));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const onPrewarm = (slug, ids, lbl) => {
+      if (!ids.length) {
+        setTab("machines");
+        return Promise.resolve();
+      }
+      return runOp(
+        slug,
+        () =>
+          apiJson("POST", `/v1/ml/models/${encodeURIComponent(slug)}/prewarm`, {
+            machineIds: ids,
+          }),
+        `Pre-warm queued for ${lbl}.`,
+      );
+    };
+    const onVerify = (slug, machineId, nm) =>
+      runOp(
+        slug,
+        () => apiJson("POST", `/v1/ml/models/${encodeURIComponent(slug)}/verify`, { machineId }),
+        `Verification queued on ${nm}.`,
+      );
+    const onPrune = (slug, machineId, nm) =>
+      runOp(
+        slug,
+        () => apiJson("POST", "/v1/ml/cache/prune", { machineId, slug }),
+        `Prune queued on ${nm}.`,
+      );
+    const onUnpin = (slug) =>
+      runOp(
+        "",
+        async () => {
+          await apiJson("DELETE", `/v1/ml/models/${encodeURIComponent(slug)}`);
+          detailReqRef.current += 1;
+          setUnpinSlug("");
+          const remaining = allItemsRef.current.filter((i) => i.slug !== slug);
+          allItemsRef.current = remaining;
+          setAllItems(remaining);
+          if (selSlug === slug) {
+            setDetail(null);
+            if (!isMobile && !userClosed.current && remaining.length > 0) {
+              setSelSlug(remaining[0].slug);
+            } else {
+              setSelSlug("");
+              setPanelOpen(false);
+            }
+          }
+        },
+        `Unpinned ${slug}.`,
+      );
+
+    const pinBody = (useSha) => {
+      const files = pin.files
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return pin.kind === "huggingface"
+        ? {
+            sourceKind: "huggingface",
+            repoId: pin.repo.trim(),
+            revision: (useSha ? resolved?.commitSha : "") || pin.rev.trim() || "main",
+            ...(files.length ? { files } : {}),
+          }
+        : { sourceKind: "url", url: pin.url.trim() };
+    };
+    const handleResolve = async () => {
+      setBusy(true);
+      setPinErr("");
+      try {
+        setResolved(await apiJson("POST", "/v1/ml/models/resolve", pinBody(false)));
+      } catch (e) {
+        setPinErr(errMsg(e));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const handlePin = async () => {
+      setBusy(true);
+      setPinErr("");
+      setErr("");
+      setNote("");
+      try {
+        const res = await apiJson("POST", "/v1/ml/models/pin", pinBody(true));
         setPinOpen(false);
         setResolved(null);
-        setPinRepo("");
-        setPinUrl("");
-        setPinFiles("");
-        setSelectedSlug(res.model?.slug ?? "");
-        setNote(`Pinned ${res.model?.slug ?? "model"}.`);
-        await loadList();
+        setPin({ kind: "huggingface", repo: "", rev: "main", url: "", files: "" });
+        userClosed.current = false;
+        const slug = res.model?.slug ?? "";
+        setNote(`Pinned ${slug || "model"}.`);
+        const nextItems = await loadAll();
+        if (slug) {
+          if (!nextItems.some((i) => i.slug === slug) && res.model) {
+            const merged = [{ ...res.model, machines: [], activeRunCount: 0 }, ...nextItems];
+            allItemsRef.current = merged;
+            setAllItems(merged);
+          }
+          const alreadySelected = selSlug === slug;
+          setSelSlug(slug);
+          setPanelOpen(true);
+          if (alreadySelected) await loadDetail(slug);
+        }
       } catch (e) {
-        setErr(errMsg(e));
+        setPinErr(errMsg(e));
       } finally {
         setBusy(false);
       }
     };
 
-    const handleUnpin = async (slug) => {
-      setBusy(true);
-      setErr("");
-      try {
-        await apiJson("DELETE", `/v1/ml/models/${encodeURIComponent(slug)}`);
-        if (selectedSlug === slug) setSelectedSlug("");
-        setNote(`Unpinned ${slug}.`);
-        await loadList();
-      } catch (e) {
-        setErr(errMsg(e));
-      } finally {
-        setBusy(false);
-      }
+    const openRow = (slug) => {
+      userClosed.current = false;
+      setSelSlug(slug);
+      setPanelOpen(true);
     };
-
-    return h(
-      "div",
-      { className: "flex min-w-0 flex-1 flex-col gap-4 p-4 md:p-6" },
-      h(
-        "div",
-        { className: "flex min-w-0 flex-wrap items-center justify-between gap-3" },
+    const openAdd = () => {
+      setPinErr("");
+      setResolved(null);
+      setPinOpen(true);
+    };
+    const filterTabs = h(M.Tabs, {
+      bare: true,
+      label: "Filter models",
+      chosen: filter,
+      onChoose: setFilter,
+      tabs: [
+        { id: "all", label: "All", count: counts.all },
+        { id: "huggingface", label: "Hugging Face", count: counts.huggingface },
+        { id: "local", label: "Local", count: counts.local },
+        { id: "active", label: "In use", count: counts.active },
+      ],
+    });
+    const endCtrls = div(
+      isMobile ? "flex min-w-0 flex-1 items-center gap-2" : "flex items-center gap-2",
+      machines.length > 1 &&
         h(
-          "div",
-          { className: "min-w-0" },
-          h("h1", { className: "text-lg font-semibold text-ink" }, "Models"),
-          h(
-            "p",
-            { className: "text-xs text-soft" },
-            summary
-              ? `${summary.totalModels} models · ${summary.pinnedCount} pinned · ${summary.localCount} local · ${formatBytes(summary.totalCachedBytes)} cached`
-              : "Pinned Hugging Face & URL weights staged read-only for offline walls.",
+          M.Select,
+          {
+            "aria-label": "Filter by machine cache",
+            value: machFilter,
+            onChange: (e) => setMachFilter(e.target.value),
+            className:
+              "w-auto min-w-[140px] max-w-[215px] shrink-0 [&_select]:h-7.5 [&_select]:text-base sm:[&_select]:text-xs",
+          },
+          h("option", { value: "all" }, "All machines"),
+          ...machines.map((mc) =>
+            h("option", { key: mc.machineId, value: mc.machineId }, mc.name || mc.machineId),
           ),
         ),
-        h(
-          M.Acts,
-          null,
-          h(M.Act, { type: "button", onClick: () => void loadList() }, "Refresh"),
+      h(P.Input, {
+        type: "search",
+        "aria-label": "Filter models",
+        placeholder: "Filter models…",
+        value: q,
+        onChange: (e) => setQ(e.target.value),
+        className: isMobile
+          ? "h-8 min-w-0 flex-1 bg-background text-base sm:text-xs"
+          : "h-7.5 w-52 bg-background text-xs",
+      }),
+    );
+
+    const listEl =
+      loading && allItems.length === 0
+        ? div("p-6", h(M.Loading, { what: "Loading models" }))
+        : allItems.length === 0
+          ? div(
+              "mx-auto max-w-xl px-5 py-10",
+              h(
+                M.Empty,
+                {
+                  action: div(
+                    "flex flex-wrap items-center justify-center gap-2",
+                    h(
+                      M.Act,
+                      {
+                        look: "main",
+                        type: "button",
+                        className: "h-8 px-3 text-xs",
+                        onClick: openAdd,
+                      },
+                      "Add model",
+                    ),
+                    h(
+                      M.Act,
+                      {
+                        type: "button",
+                        className: "h-8 px-3 text-xs",
+                        onClick: () => nav?.(`#/setup/${SETUP_SLOT_ID}`),
+                      },
+                      "Configure HF token",
+                    ),
+                  ),
+                },
+                "No models pinned or discovered yet. Pin a Hugging Face repository or direct HTTPS weights URL to resolve its immutable commit digest and stage read-only mounts across runners.",
+              ),
+            )
+          : visible.length === 0
+            ? div(
+                "mx-auto max-w-xl px-5 py-10",
+                h(
+                  M.Empty,
+                  {
+                    action: h(
+                      M.Act,
+                      {
+                        type: "button",
+                        className: "h-8 px-3 text-xs",
+                        onClick: () => {
+                          setFilter("all");
+                          setMachFilter("all");
+                          setQ("");
+                        },
+                      },
+                      "Clear filters",
+                    ),
+                  },
+                  "No models match your current filter.",
+                ),
+              )
+            : isMobile
+              ? div(
+                  "divide-y divide-border border-b",
+                  ...visible.map((i) => {
+                    const sel = Boolean(panelOpen && selSlug === i.slug);
+                    const rdy = readinessOf(i, online.length, tokOk);
+                    const sub = `${i.repoId || i.sourceUrl || "On-disk local"}${i.revision ? ` · @${i.revision.slice(0, 12)}` : ""}`;
+                    return h(
+                      "button",
+                      {
+                        key: i.slug,
+                        type: "button",
+                        "aria-pressed": sel,
+                        "data-testid": `ml-model-row-${i.slug}`,
+                        onClick: () => openRow(i.slug),
+                        className: `flex w-full flex-col gap-1 px-4 py-3 text-left ${ROW_CLS} ${sel ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]" : ""}`,
+                      },
+                      div(
+                        "flex min-w-0 items-baseline justify-between gap-2",
+                        slugEl(i.slug),
+                        span(
+                          "shrink-0 font-mono text-xs font-semibold text-foreground tabular-nums",
+                          formatBytes(i.totalBytes),
+                        ),
+                      ),
+                      div("truncate font-mono text-[11px] text-quiet", sub),
+                      div(
+                        "flex items-center justify-between gap-2 pt-0.5",
+                        span(
+                          "flex items-center gap-1.5 font-mono text-[11px] text-soft",
+                          fmtLabel(i.format),
+                          i.gated && span("text-needs", "· gated"),
+                          i.hasPickleWeights && span("text-needs", "· pickle"),
+                        ),
+                        h(M.Status, { tone: rdy.tone, className: "text-[11.5px]" }, rdy.label),
+                      ),
+                    );
+                  }),
+                )
+              : h(
+                  "table",
+                  {
+                    "aria-label": "Models catalog",
+                    className: "w-full border-collapse border-b text-left text-xs",
+                  },
+                  h(
+                    "thead",
+                    { className: "border-b bg-surface-header text-[11.5px] text-quiet" },
+                    h(
+                      "tr",
+                      null,
+                      h("th", { className: "px-5 py-2 font-semibold" }, "Model"),
+                      h("th", { className: "px-3 py-2 font-semibold" }, "Format"),
+                      h("th", { className: "px-3 py-2 text-right font-semibold" }, "Size"),
+                      h("th", { className: "px-5 py-2 text-right font-semibold" }, "Readiness"),
+                    ),
+                  ),
+                  h(
+                    "tbody",
+                    { className: "divide-y divide-border" },
+                    ...visible.map((i) => {
+                      const sel = Boolean(panelOpen && selSlug === i.slug);
+                      const rdy = readinessOf(i, online.length, tokOk);
+                      const sub = `${i.repoId || i.sourceUrl || "On-disk local"}${i.revision ? ` · @${i.revision.slice(0, 12)}` : ""}`;
+                      return h(
+                        "tr",
+                        {
+                          key: i.slug,
+                          tabIndex: 0,
+                          "aria-selected": sel,
+                          "data-testid": `ml-model-row-${i.slug}`,
+                          onClick: () => openRow(i.slug),
+                          onKeyDown: (e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              openRow(i.slug);
+                            }
+                          },
+                          className: `${ROW_CLS} ${sel ? "bg-muted/60" : ""}`,
+                        },
+                        h(
+                          "td",
+                          {
+                            style: { maxWidth: 0 },
+                            className: `w-full px-5 py-3 ${sel ? "shadow-[inset_2px_0_0_var(--brand-accent)]" : ""}`,
+                          },
+                          div(
+                            "flex min-w-0 flex-col gap-0.5",
+                            div(
+                              "flex min-w-0 items-baseline gap-2",
+                              slugEl(i.slug),
+                              i.gated && span("shrink-0 font-mono text-[11px] text-needs", "gated"),
+                              i.hasPickleWeights &&
+                                span("shrink-0 font-mono text-[11px] text-needs", "pickle"),
+                            ),
+                            span("truncate font-mono text-[11.5px] text-quiet", sub),
+                          ),
+                        ),
+                        h(
+                          "td",
+                          { className: "px-3 py-3 font-mono text-xs whitespace-nowrap text-soft" },
+                          fmtLabel(i.format),
+                        ),
+                        h(
+                          "td",
+                          {
+                            className:
+                              "px-3 py-3 text-right font-mono text-xs font-semibold whitespace-nowrap text-foreground tabular-nums",
+                          },
+                          formatBytes(i.totalBytes),
+                        ),
+                        h(
+                          "td",
+                          { className: "px-5 py-3 text-right whitespace-nowrap" },
+                          h(M.Status, { tone: rdy.tone }, rdy.label),
+                        ),
+                      );
+                    }),
+                  ),
+                );
+
+    const isGatedErr = Boolean(err) && /\b401\b|gated|token|unauthorized/i.test(err);
+    const canPin =
+      !busy && (pin.kind === "huggingface" ? Boolean(pin.repo.trim()) : Boolean(pin.url.trim()));
+    return h(
+      M.Workbench,
+      null,
+      h(M.WorkbenchBar, {
+        title: "Models",
+        meta,
+        actions: div(
+          "flex items-center gap-1.5",
+          btn("Refresh", {
+            variant: "ghost",
+            size: "sm",
+            disabled: busy,
+            onClick: () => void loadAll(),
+          }),
           h(
             M.Act,
-            { look: "main", type: "button", onClick: () => setPinOpen((v) => !v) },
-            pinOpen ? "Close pin form" : "+ Add / Pin model",
+            { look: "main", type: "button", className: "h-7.5 px-3 text-xs", onClick: openAdd },
+            "Add model",
           ),
         ),
+      }),
+      isMobile
+        ? h(
+            F,
+            null,
+            h(M.WorkbenchSubbar, { tabs: filterTabs }),
+            div("flex flex-none items-center gap-2 border-b bg-background px-4 py-2", endCtrls),
+          )
+        : h(M.WorkbenchSubbar, { tabs: filterTabs, end: endCtrls }),
+      h(
+        M.BesideHost,
+        {
+          panel: h(
+            M.BesidePanel,
+            {
+              open: Boolean(panelOpen && activeDetail),
+              label: "Model inspector",
+              description: "Inspect model metadata, machine readiness, files, and manifest",
+              storageKey: "ml-models-beside",
+              defaultWidth: "410px",
+              minWidth: 340,
+              onClose: () => {
+                userClosed.current = true;
+                setPanelOpen(false);
+              },
+            },
+            renderInspector(k, {
+              detail: activeDetail,
+              activeRuns: Number(selItem?.activeRunCount ?? 0),
+              tokOk,
+              rows: inspRows,
+              org,
+              fq,
+              setFq,
+              tab,
+              setTab,
+              copied,
+              setCopied,
+              busy,
+              nav,
+              onPrewarm,
+              onVerify,
+              onPrune,
+              onAskUnpin: setUnpinSlug,
+            }),
+          ),
+        },
+        div(
+          "min-h-0 flex-1 overflow-y-auto",
+          err &&
+            div(
+              "px-4 pt-3 pb-1 md:px-5",
+              isGatedErr
+                ? h(
+                    M.Callout,
+                    {
+                      tone: "needs",
+                      eyebrow: "Hugging Face token required",
+                      title: "Gated repository access failed",
+                      action: h(
+                        M.Act,
+                        {
+                          look: "main",
+                          type: "button",
+                          className: "h-7.5 px-3 text-xs",
+                          onClick: () => nav?.(`#/setup/${SETUP_SLOT_ID}`),
+                        },
+                        "Configure HF token",
+                      ),
+                    },
+                    err,
+                  )
+                : h(M.Callout, { tone: "wrong", eyebrow: "Catalog error" }, err),
+            ),
+          note &&
+            div(
+              "border-b bg-sidebar/40 px-4 py-1.5 md:px-5",
+              h("p", { role: "status", className: "text-xs font-medium text-good" }, note),
+            ),
+          listEl,
+        ),
       ),
-      err && h(M.Wrong, { said: err }),
-      note && h("p", { role: "status", className: "text-xs font-medium text-good" }, note),
-      pinOpen &&
-        h(
-          M.Group,
-          {
-            title: "Pin model artifact",
-            about: "Resolves immutable commit SHA & SHA-256 digests before staging.",
-          },
+      h(
+        M.ResponsiveDialog,
+        {
+          open: pinOpen,
+          onOpenChange: setPinOpen,
+          title: "Add model",
+          description: "Resolves immutable commit SHA & SHA-256 digests before read-only staging.",
+        },
+        div(
+          "flex min-w-0 flex-col gap-4",
+          pinErr && h(M.Callout, { tone: "wrong", eyebrow: "Resolution error" }, pinErr),
           h(M.Segmented, {
             label: "Model source",
-            chosen: pinKind,
+            chosen: pin.kind,
             onChoose: (v) => {
-              setPinKind(v);
+              setPin((c) => ({ ...c, kind: v }));
               setResolved(null);
+              setPinErr("");
             },
             options: [
-              { value: "huggingface", label: "Hugging Face Repo" },
+              { value: "huggingface", label: "Hugging Face" },
               { value: "url", label: "Direct HTTPS URL" },
             ],
           }),
-          pinKind === "huggingface"
-            ? h(
-                "div",
-                { className: "grid gap-3 md:grid-cols-2" },
+          pin.kind === "huggingface"
+            ? div(
+                "flex flex-col gap-3",
                 h(
                   M.Field,
-                  { label: "Hugging Face repo ID", help: "e.g. Qwen/Qwen2.5-7B-Instruct-GGUF" },
+                  { label: "Repository ID", help: "e.g. Qwen/Qwen2.5-7B-Instruct-GGUF" },
                   h(M.TextInput, {
-                    value: pinRepo,
+                    value: pin.repo,
                     placeholder: "org/model-repo",
-                    onChange: (e) => setPinRepo(e.target.value),
+                    onChange: (e) => setPin((c) => ({ ...c, repo: e.target.value })),
                   }),
                 ),
-                h(
-                  M.Field,
-                  {
-                    label: "Revision / commit SHA",
-                    help: "Floating branch names are resolved to 40-char commitSha.",
-                  },
-                  h(M.TextInput, {
-                    value: pinRev,
-                    placeholder: "main",
-                    onChange: (e) => setPinRev(e.target.value),
-                  }),
-                ),
-                h(
-                  M.Field,
-                  {
-                    label: "File filter globs (optional)",
-                    help: "Comma-separated, e.g. *Q4_K_M*.gguf, config.json",
-                  },
-                  h(M.TextInput, {
-                    value: pinFiles,
-                    placeholder: "*.safetensors, config.json",
-                    onChange: (e) => setPinFiles(e.target.value),
-                  }),
+                div(
+                  "grid gap-3 sm:grid-cols-2",
+                  h(
+                    M.Field,
+                    {
+                      label: "Revision",
+                      help: "Floating branch names resolve to a 40-char commit SHA.",
+                    },
+                    h(M.TextInput, {
+                      value: pin.rev,
+                      placeholder: "main",
+                      onChange: (e) => setPin((c) => ({ ...c, rev: e.target.value })),
+                    }),
+                  ),
+                  h(
+                    M.Field,
+                    {
+                      label: "File filter globs (optional)",
+                      help: "Comma-separated, e.g. *Q4_K_M*.gguf, config.json",
+                    },
+                    h(M.TextInput, {
+                      value: pin.files,
+                      placeholder: "*.safetensors, config.json",
+                      onChange: (e) => setPin((c) => ({ ...c, files: e.target.value })),
+                    }),
+                  ),
                 ),
               )
             : h(
                 M.Field,
                 {
-                  label: "Direct HTTPS artifact URL",
+                  label: "HTTPS artifact URL",
                   help: "HTTPS only; embedded credentials are rejected.",
                 },
                 h(M.TextInput, {
-                  value: pinUrl,
+                  value: pin.url,
                   placeholder: "https://example.org/weights/model.gguf",
-                  onChange: (e) => setPinUrl(e.target.value),
+                  onChange: (e) => setPin((c) => ({ ...c, url: e.target.value })),
                 }),
               ),
           resolved &&
             h(
-              "div",
+              M.Callout,
               {
-                className:
-                  "rounded-md border border-border bg-surface-header px-3 py-2 text-xs text-soft",
+                tone: resolved.hasPickleWeights ? "needs" : "good",
+                eyebrow: resolved.hasPickleWeights
+                  ? "Resolved with legacy pickle weights"
+                  : "Resolved immutable digest",
               },
-              `Resolved ${resolved.format} · ${resolved.files?.length ?? 0} file(s) · ${formatBytes(resolved.totalBytes)}`,
-              resolved.commitSha ? ` · commit ${resolved.commitSha.slice(0, 12)}` : "",
-              resolved.hasPickleWeights ? " · Legacy pickle weights detected" : "",
+              span(
+                "font-mono text-xs",
+                `${fmtLabel(resolved.format)} · ${resolved.files?.length ?? 0} file(s) · ${formatBytes(resolved.totalBytes)}${resolved.commitSha ? ` · commit ${resolved.commitSha.slice(0, 12)}` : ""}`,
+              ),
             ),
-          h(
-            M.Acts,
-            null,
+          div(
+            "flex items-center justify-end gap-2 pt-1",
             h(
               M.Act,
-              { type: "button", disabled: busy, onClick: () => void handleResolve() },
-              "Resolve metadata",
+              { type: "button", disabled: !canPin, onClick: () => void handleResolve() },
+              "Resolve",
             ),
             h(
               M.Act,
-              { look: "main", type: "button", disabled: busy, onClick: () => void handlePin() },
+              { look: "main", type: "button", disabled: !canPin, onClick: () => void handlePin() },
               "Pin model",
             ),
           ),
         ),
-      h(
-        "div",
-        { className: "flex min-w-0 flex-wrap items-center justify-between gap-2" },
-        h(M.Segmented, {
-          label: "Filter models",
-          small: true,
-          chosen: filter,
-          onChoose: setFilter,
-          options: [
-            { value: "all", label: "All" },
-            { value: "huggingface", label: "Pinned HF" },
-            { value: "local", label: "On-Disk Local" },
-            { value: "active", label: "Active in Runs" },
-          ],
-        }),
-        h(
-          "div",
-          { className: "w-full sm:w-64" },
-          h(M.TextInput, {
-            value: q,
-            placeholder: "Search slug, repo, format…",
-            onChange: (e) => setQ(e.target.value),
-          }),
-        ),
       ),
-      h(
-        "div",
-        { className: "grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_410px]" },
-        h(
-          "div",
-          { className: "min-w-0 overflow-x-auto rounded-md border border-border bg-surface" },
-          items.length === 0
-            ? h(
-                "div",
-                { className: "p-6" },
-                h(M.Nothing, null, "No ML models pinned or discovered yet."),
-              )
-            : h(
-                "table",
-                { className: "w-full border-collapse text-left text-xs" },
-                h(
-                  "thead",
-                  { className: "border-b border-border bg-surface-header text-quiet" },
-                  h(
-                    "tr",
-                    null,
-                    h("th", { className: "px-3 py-2 font-medium" }, "Model"),
-                    h("th", { className: "px-3 py-2 font-medium" }, "Format"),
-                    h("th", { className: "px-3 py-2 font-medium text-right" }, "Size"),
-                    h("th", { className: "px-3 py-2 font-medium text-right" }, "Runners"),
-                  ),
-                ),
-                h(
-                  "tbody",
-                  { className: "divide-y divide-border" },
-                  ...items.map((item) => {
-                    const isSelected = selectedSlug === item.slug;
-                    return h(
-                      "tr",
-                      {
-                        key: item.slug,
-                        onClick: () => setSelectedSlug(item.slug),
-                        className: `cursor-pointer hover:bg-surface-hover ${isSelected ? "bg-surface-selected shadow-[inset_2px_0_0_var(--brand-accent)]" : ""}`,
-                      },
-                      h(
-                        "td",
-                        { className: "px-3 py-2" },
-                        h("div", { className: "font-mono text-ink" }, item.slug),
-                        h(
-                          "div",
-                          { className: "text-quiet" },
-                          item.repoId || item.sourceUrl || item.sourceKind,
-                        ),
-                      ),
-                      h(
-                        "td",
-                        { className: "px-3 py-2 font-mono text-soft" },
-                        item.format,
-                        item.hasPickleWeights ? " · pickle" : "",
-                      ),
-                      h(
-                        "td",
-                        { className: "px-3 py-2 text-right font-mono tabular-nums text-soft" },
-                        formatBytes(item.totalBytes),
-                      ),
-                      h(
-                        "td",
-                        { className: "px-3 py-2 text-right font-mono tabular-nums text-soft" },
-                        `${item.machines?.length ?? 0}${item.activeRunCount > 0 ? ` (${item.activeRunCount} active)` : ""}`,
-                      ),
-                    );
-                  }),
-                ),
-              ),
-        ),
-        h(
-          "div",
-          { className: "min-w-0 rounded-md border border-border bg-surface p-4" },
-          !detail
-            ? h(M.Nothing, null, "Select a model to inspect files, machines, and manifest.json.")
-            : h(
-                "div",
-                { className: "flex min-w-0 flex-col gap-3" },
-                h(
-                  "div",
-                  { className: "flex items-start justify-between gap-2" },
-                  h(
-                    "div",
-                    { className: "min-w-0" },
-                    h(
-                      "div",
-                      { className: "truncate font-mono text-sm font-semibold text-ink" },
-                      detail.model.slug,
-                    ),
-                    h(
-                      "div",
-                      { className: "truncate text-xs text-quiet" },
-                      detail.model.repoId || detail.model.sourceUrl || "Local",
-                    ),
-                  ),
-                  h(
-                    M.Act,
-                    {
-                      look: "red",
-                      type: "button",
-                      disabled: busy,
-                      onClick: () => void handleUnpin(detail.model.slug),
-                    },
-                    "Unpin",
-                  ),
-                ),
-                h(M.Segmented, {
-                  label: "Inspector tab",
-                  small: true,
-                  chosen: detailTab,
-                  onChoose: setDetailTab,
-                  options: [
-                    { value: "files", label: `Files (${detail.files?.length ?? 0})` },
-                    { value: "machines", label: `Machines (${detail.machines?.length ?? 0})` },
-                    { value: "manifest", label: "Manifest" },
-                  ],
-                }),
-                detailTab === "files" &&
-                  h(
-                    "div",
-                    { className: "flex flex-col divide-y divide-border text-xs" },
-                    ...(detail.files ?? []).map((f) =>
-                      h(
-                        "div",
-                        {
-                          key: f.path,
-                          className: "flex items-center justify-between gap-2 py-1.5",
-                        },
-                        h("span", { className: "truncate font-mono text-ink" }, f.path),
-                        h(
-                          "span",
-                          { className: "shrink-0 font-mono tabular-nums text-quiet" },
-                          formatBytes(f.sizeBytes),
-                        ),
-                      ),
-                    ),
-                  ),
-                detailTab === "machines" &&
-                  ((detail.machines ?? []).length === 0
-                    ? h(M.Nothing, null, "Not staged on any runner yet.")
-                    : h(
-                        "div",
-                        { className: "flex flex-col divide-y divide-border text-xs" },
-                        ...(detail.machines ?? []).map((m) =>
-                          h(
-                            "div",
-                            {
-                              key: m.machineId,
-                              className: "flex items-center justify-between gap-2 py-1.5",
-                            },
-                            h("span", { className: "font-mono text-ink" }, m.machineId),
-                            h(
-                              "span",
-                              { className: "text-quiet" },
-                              `${m.storageTarget} · ${m.status}`,
-                            ),
-                          ),
-                        ),
-                      )),
-                detailTab === "manifest" &&
-                  h(
-                    "pre",
-                    {
-                      className:
-                        "max-h-72 overflow-auto rounded border border-border bg-surface-header p-2 font-mono text-[11px] text-soft",
-                    },
-                    JSON.stringify(detail.manifestPreview, null, 2),
-                  ),
-              ),
-        ),
-      ),
+      h(M.Confirm, {
+        open: Boolean(unpinSlug),
+        onOpenChange: (o) => {
+          if (!o) setUnpinSlug("");
+        },
+        title: "Unpin model from catalog?",
+        text: `Remove ${unpinSlug} from the pinned catalog. Cached weights on runners stay intact unless pruned.`,
+        keep: "Keep pinned",
+        lose: "Unpin model",
+        onLose: () => void onUnpin(unpinSlug),
+      }),
     );
   };
 }
@@ -633,13 +1472,15 @@ function makeRuntimeArtifactsSlot(rt) {
 
     return h(
       "div",
-      { className: "flex min-w-0 flex-col gap-3 rounded-md border border-border bg-surface p-3" },
+      {
+        className: "flex min-w-0 flex-col gap-3 rounded-md border border-border bg-background p-3",
+      },
       h(
         "div",
         { className: "flex items-center justify-between gap-2" },
         h(
           "span",
-          { className: "text-xs font-semibold text-ink" },
+          { className: "text-xs font-semibold text-foreground" },
           "Model artifacts & weights (:ro)",
         ),
         h("span", { className: "font-mono text-[11px] text-quiet" }, `${mounts.length} mount(s)`),
@@ -654,14 +1495,14 @@ function makeRuntimeArtifactsSlot(rt) {
               "div",
               {
                 key: `${m.artifact}-${idx}`,
-                className: `flex items-center justify-between gap-2 py-1.5 ${editingIdx === idx ? "bg-surface-selected px-2 shadow-[inset_2px_0_0_var(--brand-accent)]" : ""}`,
+                className: `flex items-center justify-between gap-2 py-1.5 ${editingIdx === idx ? "bg-muted/60 px-2 shadow-[inset_2px_0_0_var(--brand-accent)]" : ""}`,
               },
               h(
                 "div",
                 { className: "min-w-0" },
                 h(
                   "div",
-                  { className: "truncate font-mono text-ink" },
+                  { className: "truncate font-mono text-foreground" },
                   `${m.artifact} -> ${m.target}`,
                 ),
                 h(
@@ -782,28 +1623,29 @@ function makeMachineSummarySlot(rt) {
     );
     const used = machine?.runtimeCapabilities?.artifactCacheUsedBytes ?? 0;
     const limit = machine?.runtimeCapabilities?.artifactCacheLimitBytes ?? 0;
-    return h(
-      "div",
-      { className: "flex min-w-0 items-center justify-between gap-2 text-xs text-soft" },
-      h("span", null, `ML Models: ${mlArtifacts.length} cached`),
-      limit > 0 &&
-        h(
-          "span",
-          { className: "font-mono tabular-nums text-quiet" },
-          `${formatBytes(used)} / ${formatBytes(limit)}`,
-        ),
-    );
+    const n = mlArtifacts.length;
+    const usage =
+      limit > 0
+        ? `${formatBytes(used)} / ${formatBytes(limit)}`
+        : used > 0
+          ? formatBytes(used)
+          : "";
+    const label = `${n} ${n === 1 ? "ML model" : "ML models"}${usage ? ` · ${usage}` : ""}`;
+    return h("span", { className: "block truncate" }, label);
   };
 }
 
 function makeMachineDetailSlot(rt) {
-  const { createElement: h, useState } = rt.React;
-  const M = rt.magnesium.parts;
+  const { h, F, M, div, span, btn } = makeKit(rt);
+  const { useState } = rt.React;
 
   return function MlMachineDetailSlot(ctx) {
     const machine = ctx?.machine;
     const machineId = machine?.machineId ?? "";
+    const machineName = machine?.name || machineId;
     const storageTarget = machine?.runtimeCapabilities?.artifactStorage ?? "container_volume";
+    const used = machine?.runtimeCapabilities?.artifactCacheUsedBytes ?? 0;
+    const limit = machine?.runtimeCapabilities?.artifactCacheLimitBytes ?? 0;
     const mlArtifacts = (machine?.artifacts ?? []).filter(
       (a) => a.provider === PLUGIN_NAME || String(a.name ?? "").startsWith("ml/"),
     );
@@ -826,70 +1668,145 @@ function makeMachineDetailSlot(rt) {
       }
     };
 
-    return h(
-      M.Group,
-      {
-        title: "ML Models & Cache",
-        about:
-          storageTarget === "container_volume"
-            ? "Container volumes mode: verified weights stay inside engine-managed named volumes (local host scanRoots disabled)."
-            : "Runner host mode: sharded CAS snapshots + opt-in bounded local scanRoots.",
-      },
-      err && h(M.Wrong, { said: err }),
-      msg && h("p", { role: "status", className: "text-xs font-medium text-good" }, msg),
-      h(
-        M.Acts,
-        null,
-        h(
-          M.Act,
-          {
-            type: "button",
+    const goModels = () => ctx?.navigate?.(`#/plugins/${TAB_ID}`);
+    const readout = `${mlArtifacts.length} cached${limit > 0 ? ` · ${formatBytes(used)} / ${formatBytes(limit)}` : ""}`;
+
+    return div(
+      "flex min-w-0 flex-col gap-3",
+      div(
+        "flex flex-wrap items-center justify-between gap-2",
+        div(
+          "flex min-w-0 flex-wrap items-baseline gap-2.5",
+          h("h2", { className: "text-sm font-semibold text-foreground" }, "ML Models & Cache"),
+          span("font-mono text-xs text-quiet tabular-nums", readout),
+        ),
+        div(
+          "flex flex-wrap items-center gap-1.5",
+          btn("Rescan", {
+            variant: "ghost",
+            size: "xs",
             disabled: busy || !machineId,
             onClick: () =>
               void runAction("Scan", `/v1/ml/machines/${encodeURIComponent(machineId)}/scan`, {}),
-          },
-          "Rescan",
-        ),
-        h(
-          M.Act,
-          {
-            type: "button",
-            disabled: busy || !machineId,
+          }),
+          btn("Prune unused", {
+            variant: "ghost",
+            size: "xs",
+            disabled: busy || !machineId || mlArtifacts.length === 0,
             onClick: () => void runAction("Prune", "/v1/ml/cache/prune", { machineId, all: true }),
-          },
-          "Prune unused",
-        ),
-        h(
-          M.Act,
-          { look: "text", type: "button", onClick: () => ctx?.navigate?.(`#/plugins/${TAB_ID}`) },
-          "Manage in Models →",
+          }),
+          btn("Open Models", { variant: "outline", size: "xs", onClick: goModels }),
         ),
       ),
+      err && h(M.Callout, { tone: "wrong", eyebrow: "Cache action failed" }, err),
+      msg && h("p", { role: "status", className: "text-xs font-medium text-good" }, msg),
       mlArtifacts.length === 0
-        ? h(M.Nothing, null, "No ML model artifacts cached on this machine.")
+        ? div(
+            "border-y border-border py-4 text-xs text-quiet",
+            "No ML models cached on ",
+            span("font-mono", machineName),
+            " yet. Pre-warm weights from the Models catalog or let a run stage them on demand.",
+          )
         : h(
-            "div",
-            { className: "flex flex-col divide-y divide-border text-xs" },
-            ...mlArtifacts.map((a) =>
+            F,
+            null,
+            div(
+              "hidden md:block",
               h(
-                "div",
-                { key: a.name, className: "flex items-center justify-between gap-2 py-2" },
+                "table",
+                {
+                  "aria-label": "Cached ML models on machine",
+                  className: "w-full border-collapse border-y border-border text-left text-xs",
+                },
                 h(
-                  "div",
-                  { className: "min-w-0" },
-                  h("div", { className: "truncate font-mono text-ink" }, a.name),
+                  "thead",
+                  { className: "border-b bg-surface-header text-[11.5px] text-quiet" },
                   h(
-                    "div",
-                    { className: "text-quiet" },
-                    `${a.format ?? "model"} · ${a.storageTarget ?? storageTarget}`,
+                    "tr",
+                    null,
+                    h("th", { className: "px-3 py-2 font-semibold" }, "Model"),
+                    h("th", { className: "px-3 py-2 font-semibold" }, "Format"),
+                    h("th", { className: "px-3 py-2 font-semibold" }, "Storage"),
+                    h("th", { className: "px-3 py-2 text-right font-semibold" }, "Size"),
                   ),
                 ),
                 h(
-                  "span",
-                  { className: "font-mono tabular-nums text-soft" },
-                  formatBytes(a.sizeBytes ?? 0),
+                  "tbody",
+                  { className: "divide-y divide-border" },
+                  ...mlArtifacts.map((a) => {
+                    const tgt = stgLabel(a.storageTarget ?? a.storage ?? storageTarget);
+                    return h(
+                      "tr",
+                      {
+                        key: a.name,
+                        tabIndex: 0,
+                        onClick: goModels,
+                        onKeyDown: (e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            goModels();
+                          }
+                        },
+                        className: ROW_CLS,
+                      },
+                      h(
+                        "td",
+                        { className: "px-3 py-2.5 font-mono font-semibold text-foreground" },
+                        a.name,
+                      ),
+                      h(
+                        "td",
+                        { className: "px-3 py-2.5 font-mono text-soft" },
+                        fmtLabel(a.format ?? "unknown"),
+                      ),
+                      h(
+                        "td",
+                        { className: "px-3 py-2.5 text-soft" },
+                        `${tgt} · `,
+                        span(
+                          a.available === false ? "text-needs" : "text-good",
+                          a.available === false ? "Stale" : "Verified",
+                        ),
+                      ),
+                      h(
+                        "td",
+                        {
+                          className:
+                            "px-3 py-2.5 text-right font-mono font-semibold text-foreground tabular-nums",
+                        },
+                        formatBytes(a.sizeBytes ?? 0),
+                      ),
+                    );
+                  }),
                 ),
               ),
+            ),
+            div(
+              "divide-y divide-border border-y border-border md:hidden",
+              ...mlArtifacts.map((a) => {
+                const tgt = stgLabel(a.storageTarget ?? a.storage ?? storageTarget);
+                return h(
+                  "button",
+                  {
+                    key: a.name,
+                    type: "button",
+                    onClick: goModels,
+                    className: `flex w-full flex-col gap-1 py-2.5 text-left ${ROW_CLS}`,
+                  },
+                  div(
+                    "flex items-center justify-between gap-2 font-mono text-xs",
+                    span("truncate font-semibold text-foreground", a.name),
+                    span(
+                      "shrink-0 font-semibold text-foreground tabular-nums",
+                      formatBytes(a.sizeBytes ?? 0),
+                    ),
+                  ),
+                  div(
+                    "font-mono text-[11px] text-quiet",
+                    `${fmtLabel(a.format ?? "unknown")} · ${tgt} · ${a.available === false ? "Stale" : "Verified"}`,
+                  ),
+                );
+              }),
             ),
           ),
     );
@@ -1038,7 +1955,7 @@ function makeSetupSection(rt) {
         h(
           "div",
           { className: "flex items-center justify-between gap-3" },
-          h("span", { className: "text-sm text-ink" }, "Show 'Models' in left navigation"),
+          h("span", { className: "text-sm text-foreground" }, "Show 'Models' in left navigation"),
           P?.Switch
             ? h(P.Switch, {
                 "aria-label": "Show 'Models' in left navigation",
@@ -1160,7 +2077,11 @@ function makeSetupSection(rt) {
         h(
           "div",
           { className: "flex items-center justify-between gap-3" },
-          h("span", { className: "text-sm text-ink" }, "Require SHA-256 verification before mount"),
+          h(
+            "span",
+            { className: "text-sm text-foreground" },
+            "Require SHA-256 verification before mount",
+          ),
           P?.Switch
             ? h(P.Switch, {
                 "aria-label": "Require SHA-256 verification before mount",
@@ -1272,7 +2193,9 @@ export function registerMachineLearningModelsUi(runtime) {
           rt.setTabNavVisible?.(TAB_ID, res.settings.showNavItem);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Non-fatal on unauthenticated boot; Setup section hydrates once signed in.
+      });
   }
 
   return () => {

@@ -61,6 +61,7 @@ import {
   canGrantEditJudge,
   canGrantEditRun,
   type DetectedConfigError,
+  type PendingCampaignRevisionInfo,
   saveCloneCampaignDraft,
 } from "./run-config-errors.ts";
 import { formatRunMode } from "./ui.tsx";
@@ -237,6 +238,7 @@ export function RunConfigSheet({
   providers,
   catalog,
   configError,
+  pendingConfigRev,
   initialFocusSection,
   onSaved,
   onNavigate,
@@ -251,6 +253,7 @@ export function RunConfigSheet({
   providers: readonly Api.ProviderRecord[];
   catalog?: readonly Api.ProviderCatalogItem[];
   configError?: DetectedConfigError | null;
+  pendingConfigRev?: PendingCampaignRevisionInfo | null;
   initialFocusSection?: ConfigFocusSection | null;
   onSaved: (result: Api.UpdateRunCampaignResult, applyMode: Api.ModelApplyMode) => void;
   onNavigate?: (hash: string) => void;
@@ -307,6 +310,7 @@ export function RunConfigSheet({
 
   const pathsInputRef = useRef<HTMLInputElement>(null);
   const commandsSectionRef = useRef<HTMLElement>(null);
+  const runtimeSectionRef = useRef<HTMLDivElement>(null);
   const limitsSectionRef = useRef<HTMLDivElement>(null);
 
   const hydrateFromManifest = useCallback((yaml: string, m: CampaignManifest) => {
@@ -398,6 +402,13 @@ export function RunConfigSheet({
     } else if (focus === "commands") {
       window.requestAnimationFrame(() =>
         commandsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+      );
+    } else if (focus === "runtime") {
+      window.requestAnimationFrame(() =>
+        (runtimeSectionRef.current ?? commandsSectionRef.current)?.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
+        }),
       );
     } else if (focus === "limits") {
       window.requestAnimationFrame(() =>
@@ -889,6 +900,16 @@ export function RunConfigSheet({
                 <M.Status tone={Api.runTone(campaign?.status ?? run.status)}>
                   {campaign?.status ?? run.status}
                 </M.Status>
+                {pendingConfigRev && (
+                  <P.Badge
+                    variant="outline"
+                    data-testid="config-sheet-queued-label"
+                    title={`Config revision ${pendingConfigRev.revision} is queued and will apply after the current attempt finishes on rev ${pendingConfigRev.activeRevision}`}
+                    className="border-working-edge bg-working-tint font-mono text-[10.5px] text-working tabular-nums"
+                  >
+                    Queued rev {pendingConfigRev.revision}
+                  </P.Badge>
+                )}
                 {isReadOnly && (
                   <P.Badge variant="outline" className="font-mono text-[10.5px]">
                     Read-only
@@ -1853,7 +1874,11 @@ export function RunConfigSheet({
                           </div>
 
                           {modeReqs.supportsRuntimeConfig && (
-                            <div className="flex flex-col gap-3 border-t pt-3.5">
+                            <div
+                              ref={runtimeSectionRef}
+                              data-testid="config-runtime-section"
+                              className="flex flex-col gap-3 border-t pt-3.5"
+                            >
                               <RuntimeFields
                                 idPrefix={`${id}-cfg-rt`}
                                 value={runtimeDraft}

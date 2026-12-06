@@ -2276,7 +2276,7 @@ export function ExplorerView({ client, initialRunId, onNavigate }: ExplorerViewP
       storageKey="explorer-inspector"
       defaultWidth="400px"
       minWidth={320}
-      maxWidth={560}
+      maxWidth={800}
     >
       {!selectedEvent ? (
         <div className="flex flex-1 items-center justify-center p-5 text-center text-xs text-quiet">

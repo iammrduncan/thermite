@@ -319,10 +319,6 @@ function makeKit(rt) {
     );
   };
   const table = ({ label, cols, rows, isMobile, selKey, onSel, framed = false }) => {
-    const selStyle = {
-      backgroundColor: "var(--brand-accent-tint)",
-      boxShadow: "inset 2px 0 0 var(--brand-accent)",
-    };
     if (isMobile) {
       return h(
         "div",
@@ -333,13 +329,21 @@ function makeKit(rt) {
           const tap = onSel
             ? { type: "button", "aria-pressed": sel, onClick: () => onSel(r.key) }
             : {};
+          const cls = [
+            "flex w-full flex-col gap-1 px-3 py-2 text-left text-xs",
+            onSel
+              ? "cursor-pointer transition-colors hover:bg-muted/60 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              : "",
+            sel ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
           return h(
             Tag,
             {
               key: r.key,
               ...tap,
-              className: `flex w-full flex-col gap-1 px-3 py-2 text-left text-xs ${onSel ? "cursor-pointer" : ""}`,
-              style: sel ? selStyle : undefined,
+              className: cls,
             },
             row("items-center justify-between gap-2", r.mTop, r.mRight),
             r.mSub,
@@ -364,8 +368,8 @@ function makeKit(rt) {
       const tap = onSel
         ? {
             tabIndex: 0,
-            "aria-selected": sel,
-            className: "cursor-pointer hover:bg-surface-header",
+            "aria-current": sel ? "true" : undefined,
+            className: `cursor-pointer transition-colors hover:bg-muted/60 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring${sel ? " bg-muted/60" : ""}`,
             onClick: () => onSel(r.key),
             onKeyDown: (e) => {
               if (e.key === "Enter" || e.key === " ") {
@@ -374,18 +378,20 @@ function makeKit(rt) {
               }
             },
           }
-        : {};
-      const tds = r.cells.map((v, i) =>
-        h(
-          "td",
-          {
-            key: cols[i].h,
-            className: `px-3 py-2 ${cols[i].num ? "text-right font-mono tabular-nums" : ""}`,
-          },
-          v,
-        ),
-      );
-      return h("tr", { key: r.key, ...tap, style: sel ? selStyle : undefined }, ...tds);
+        : sel
+          ? { className: "bg-muted/60" }
+          : {};
+      const tds = r.cells.map((v, i) => {
+        const cls = [
+          "px-3 py-2",
+          cols[i].num ? "text-right font-mono tabular-nums" : "",
+          sel && i === 0 ? "shadow-[inset_2px_0_0_var(--brand-accent)]" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return h("td", { key: cols[i].h, className: cls }, v);
+      });
+      return h("tr", { key: r.key, ...tap }, ...tds);
     });
     return h(
       "div",
@@ -865,7 +871,7 @@ function renderStreamsTab(k, st) {
             "span",
             { className: "inline-flex items-center gap-1.5" },
             h("strong", { className: "font-mono text-foreground" }, s.name),
-            badge(s.hasOverrides ? "Modified" : "Default", s.hasOverrides),
+            s.hasOverrides ? badge("Modified", true) : null,
           );
           const lim = `${fmtDur(s.config.maxAgeSec)} · ${fmtBytes(s.config.maxBytes)} · ${s.config.maxMsgsPerSubject === -1 ? "∞" : fmtNum(s.config.maxMsgsPerSubject)}`;
           return {

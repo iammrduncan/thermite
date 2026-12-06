@@ -5,6 +5,24 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "../primitives
 import { PaneGutter, usePaneWidth } from "./resize.tsx";
 import { BesideFrame } from "./screen-header.tsx";
 
+const LITERAL_WIDTH_RE = /^\s*(\d+(?:\.\d+)?)\s*(px|rem)\s*$/i;
+
+/** Resolves the reset/snap home width in pixels, matching literal `px`/`rem` defaults directly. */
+export function resolveHomeWidth(
+  defaultWidth: string | undefined,
+  row: number,
+  maxWidth: number | undefined,
+): number {
+  const match = typeof defaultWidth === "string" ? LITERAL_WIDTH_RE.exec(defaultWidth) : null;
+  if (match) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && value > 0) {
+      return Math.round(match[2]?.toLowerCase() === "rem" ? value * 16 : value);
+    }
+  }
+  return Math.min(Math.max(352, row / 2), maxWidth ?? 800);
+}
+
 /**
  * Secondary inspection panel rendered beside the main screen on desktop (with a draggable
  * `PaneGutter`) and as a full-screen `Sheet` on mobile.
@@ -81,7 +99,7 @@ export function BesidePanel({
         label={`Resize ${label}`}
         min={minWidth}
         max={maxWidth}
-        home={(row) => Math.min(Math.max(352, row / 2), maxWidth ?? 800)}
+        home={(row) => resolveHomeWidth(defaultWidth, row, maxWidth)}
         width={width}
         setWidth={setWidth}
         close={onClose}

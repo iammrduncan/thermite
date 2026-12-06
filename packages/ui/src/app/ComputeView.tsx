@@ -2,13 +2,19 @@ import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
 import type { ThermiteClient } from "@thermite/core/client";
 import {
-  ArrowRightIcon,
   CheckIcon,
   CopyIcon,
+  EyeIcon,
   HelpCircleIcon,
+  MoreHorizontalIcon,
+  PauseCircleIcon,
   PlusIcon,
+  PowerOffIcon,
   RefreshCwIcon,
   SearchIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Thermy } from "../brand/index.ts";
@@ -220,31 +226,6 @@ export function formatBytesOrZero(bytes: number): string {
   return Api.formatBytes(bytes) || "0 MiB";
 }
 
-export function formatCardCapacityParts(
-  summary: Api.MachineResourceSummary,
-  heartbeatAge: string,
-): string[] {
-  const parts: string[] = [];
-  if (summary.cpuCores > 0) {
-    parts.push(`${summary.cpuCores} ${summary.cpuCores === 1 ? "core" : "cores"}`);
-  }
-  if (summary.ramBytes > 0) {
-    parts.push(`${Api.formatBytes(summary.ramBytes)} RAM`);
-  }
-  if (summary.gpus.length > 0) {
-    const gpuLabel = `${summary.gpus.length} ${summary.gpus.length === 1 ? "GPU" : "GPUs"}`;
-    const vram =
-      summary.totalGpuVramBytes > 0
-        ? Api.formatMemoryMb(summary.totalGpuVramBytes / 1024 ** 2)
-        : "";
-    parts.push(vram ? `${gpuLabel} (${vram} VRAM)` : gpuLabel);
-  }
-  if (heartbeatAge) {
-    parts.push(`heartbeat ${heartbeatAge}`);
-  }
-  return parts;
-}
-
 export function formatDeviceModelName(device: Api.DeviceInfo, stripTrailingCores: boolean): string {
   const raw = device.name.trim();
   if (!stripTrailingCores) return raw;
@@ -364,6 +345,78 @@ export function summarizeMachineDevicesInline(
   return groups;
 }
 
+export function isMachineDegraded(machine: Api.MachineSummary): boolean {
+  if (machine.status === "retired") return false;
+  if ("degraded" in machine && (machine as { degraded?: boolean }).degraded) {
+    return true;
+  }
+  const failingProbes = (machine.deviceProbes ?? []).filter((p) => !p.ok);
+  return (
+    failingProbes.length > 0 ||
+    (!machine.wallPassed && Boolean(machine.wallDetail || machine.lastHeartbeatAt))
+  );
+}
+
+export function getMachineAbnormalStatus(
+  machine: Api.MachineSummary,
+  degraded: boolean,
+): { label: string; tone: M.Tone } | null {
+  if (degraded) return { label: "Degraded", tone: "wrong" };
+  if (machine.status === "draining") return { label: "Draining", tone: "needs" };
+  if (machine.status === "offline") return { label: "Offline", tone: "wrong" };
+  if (machine.status === "retired") return { label: "Retired", tone: "none" };
+  if (machine.status === "online" && !machine.wallPassed) {
+    return { label: "Unverified", tone: "needs" };
+  }
+  return null;
+}
+
+export function formatHardwareSummary(
+  devices: readonly Api.DeviceInfo[],
+  cpuDeviceCount: number,
+  totalCpuCores: number,
+): string {
+  const groups = summarizeMachineDevicesInline(devices, cpuDeviceCount, totalCpuCores);
+  return groups
+    .map((g) => `${g.count > 1 ? `${g.count}× ` : ""}${g.label} (${g.kind})`)
+    .join(" · ");
+}
+
+export function formatMachineCapacityLines(summary: Api.MachineResourceSummary): {
+  primary: string;
+  secondary: string;
+} {
+  const primaryParts: string[] = [];
+  if (summary.cpuCores > 0) {
+    primaryParts.push(`${summary.cpuCores} ${summary.cpuCores === 1 ? "core" : "cores"}`);
+  }
+  if (summary.ramBytes > 0) {
+    primaryParts.push(Api.formatBytes(summary.ramBytes));
+  }
+  let secondary = "";
+  if (summary.gpus.length > 0) {
+    const gpuLabel = `${summary.gpus.length} ${summary.gpus.length === 1 ? "GPU" : "GPUs"}`;
+    const vram =
+      summary.totalGpuVramBytes > 0
+        ? Api.formatMemoryMb(summary.totalGpuVramBytes / 1024 ** 2)
+        : "";
+    secondary = vram ? `${gpuLabel} · ${vram} VRAM` : gpuLabel;
+  } else if (summary.cpuCores > 0) {
+    secondary = "CPU only";
+  }
+  return { primary: primaryParts.join(" · "), secondary };
+}
+
+export function formatRuntimeSubline(machine: Api.MachineSummary): string {
+  const engine =
+    machine.runtimeCapabilities?.containerEngine &&
+    machine.runtimeCapabilities.containerEngine !== "none"
+      ? machine.runtimeCapabilities.containerEngine
+      : "";
+  const parts = [engine, machine.transport ?? ""].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : machine.wallVersion;
+}
+
 export function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): string {
   if (!caps) return "";
   const used =
@@ -382,55 +435,124 @@ export function formatCacheSummary(caps?: Api.MachineRuntimeCapabilities): strin
   return "";
 }
 
-export function MachineIdCopy({ id }: { id: string }) {
-  const [copied, setCopied] = useState(false);
-  const textRef = useRef<HTMLSpanElement>(null);
-  const timerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+export function machineLifecycleConfirmCopy(
+  machine: Api.MachineSummary,
+  action: "machines.drain" | "machines.retire",
+): { title: string; text: string; keep: string; lose: string } {
+  const activeJobs = machine.activeJobs?.length ?? 0;
+  if (action === "machines.retire") {
+    return {
+      title: `Retire ${machine.name}?`,
+      text:
+        activeJobs > 0
+          ? `Retiring permanently revokes ${machine.name}'s NATS credentials while ${activeJobs} active ${activeJobs === 1 ? "job is" : "jobs are"} running. To reconnect later, mint a new join token.`
+          : `Retiring permanently revokes ${machine.name}'s NATS credentials and removes it from the compute pool. To reconnect later, mint a new join token.`,
+      keep: "Keep machine",
+      lose: "Retire machine",
     };
-  }, []);
+  }
+  return {
+    title: `Drain ${machine.name}?`,
+    text:
+      activeJobs > 0
+        ? `Draining stops new jobs from scheduling on ${machine.name} while letting its ${activeJobs} active ${activeJobs === 1 ? "job" : "jobs"} finish.`
+        : `Draining marks ${machine.name} unavailable for new runs until it is brought back online or re-enrolled.`,
+    keep: "Cancel",
+    lose: "Drain machine",
+  };
+}
 
-  const shortId = id.length > 14 ? `${id.slice(0, 12)}…` : id;
-
+export function MachineDegradedCallout({
+  machine,
+  failingProbes,
+  busy,
+  copied,
+  onCopyFix,
+  onReverify,
+  reverifyLabel,
+  testId,
+  reverifyTestId,
+}: {
+  machine: Api.MachineSummary;
+  failingProbes: readonly Api.MachineDeviceProbe[];
+  busy: boolean;
+  copied: boolean;
+  onCopyFix: (cmd: string) => void;
+  onReverify: () => void;
+  reverifyLabel: string;
+  testId?: string;
+  reverifyTestId?: string;
+}) {
+  const fixCmd = extractRemediationCommand(machine, failingProbes);
   return (
-    <button
-      type="button"
-      title={`Copy machine ID (${id})`}
-      aria-label={`Copy machine ID ${id}`}
-      className="inline-flex max-w-full items-center gap-1 rounded-xs px-1 py-0.5 font-mono text-[11px] text-muted-foreground/75 transition-colors outline-none hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={() => {
-        void M.copyText(id).then((done) => {
-          if (done) {
-            setCopied(true);
-            if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-            timerRef.current = window.setTimeout(() => setCopied(false), 2000);
-          } else if (textRef.current) {
-            getSelection()?.selectAllChildren(textRef.current);
-          }
-        });
-      }}
+    <M.Callout
+      tone="wrong"
+      data-testid={testId}
+      eyebrow={
+        failingProbes.length > 0
+          ? `${failingProbes.length} device ${failingProbes.length === 1 ? "probe" : "probes"} failed`
+          : "Wall verification failed"
+      }
+      action={
+        <div className="flex flex-wrap items-center gap-1.5">
+          {fixCmd && (
+            <P.Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => onCopyFix(fixCmd)}
+              className="h-7 gap-1 px-2 text-xs"
+            >
+              {copied ? (
+                <>
+                  <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <CopyIcon className="size-3" aria-hidden="true" />
+                  Copy fix cmd
+                </>
+              )}
+            </P.Button>
+          )}
+          <P.Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid={reverifyTestId}
+            disabled={busy}
+            onClick={onReverify}
+            className="h-7 gap-1 px-2.5 text-xs"
+          >
+            <RefreshCwIcon className={busy ? "size-3 animate-spin" : "size-3"} aria-hidden="true" />
+            {busy ? "Reverifying…" : reverifyLabel}
+          </P.Button>
+        </div>
+      }
     >
-      <span ref={textRef} className="truncate">
-        {shortId}
-      </span>
-      {copied ? (
-        <CheckIcon className="size-3 shrink-0 text-good" aria-hidden="true" />
-      ) : (
-        <CopyIcon className="size-3 shrink-0" aria-hidden="true" />
-      )}
-    </button>
+      <div className="flex flex-col gap-1 text-xs text-wrong">
+        {!machine.wallPassed && machine.wallDetail && <div>{machine.wallDetail}</div>}
+        {failingProbes.map((p) => (
+          <div key={p.devicePluginId}>
+            <strong className="font-mono font-semibold">{p.devicePluginId}:</strong>{" "}
+            {formatDeviceProbeSummary(p)}
+          </div>
+        ))}
+      </div>
+    </M.Callout>
   );
 }
 
 export function WallStatusPopover({
   machine,
   onRefresh,
+  iconVariant = "help",
 }: {
   machine: Api.MachineSummary;
   onRefresh: () => Promise<unknown>;
+  /** Render a semantic shield trigger (Compute list) or quiet help icon (Machine detail KPI). */
+  iconVariant?: "shield" | "help";
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -517,6 +639,7 @@ export function WallStatusPopover({
 
   const heartbeatAge = Api.formatRelativeAge(machine.lastHeartbeatAt);
   const requesting = busy || Boolean(poll);
+  const degraded = isMachineDegraded(machine);
 
   return (
     <P.Popover>
@@ -525,13 +648,33 @@ export function WallStatusPopover({
           type="button"
           variant="ghost"
           size="icon-xs"
-          aria-label="Wall verification status and diagnostics"
+          data-row-action="wall"
+          aria-label={
+            machine.wallPassed
+              ? "Wall verified — view proof and diagnostics"
+              : "Wall verification status and diagnostics"
+          }
+          onClick={(e) => e.stopPropagation()}
           className="size-5 rounded-xs text-quiet hover:text-foreground"
         >
-          <HelpCircleIcon className="size-3" aria-hidden="true" />
+          {iconVariant === "shield" ? (
+            machine.wallPassed ? (
+              <ShieldCheckIcon className="size-3.5 text-good" aria-hidden="true" />
+            ) : degraded ? (
+              <ShieldAlertIcon className="size-3.5 text-wrong" aria-hidden="true" />
+            ) : (
+              <ShieldAlertIcon className="size-3.5 text-needs" aria-hidden="true" />
+            )
+          ) : (
+            <HelpCircleIcon className="size-3" aria-hidden="true" />
+          )}
         </P.Button>
       </P.PopoverTrigger>
-      <P.PopoverContent align="start" className="w-96 max-w-[calc(100vw-2rem)] gap-3 p-3.5 text-xs">
+      <P.PopoverContent
+        align="start"
+        onClick={(e) => e.stopPropagation()}
+        className="w-96 max-w-[calc(100vw-2rem)] gap-3 p-3.5 text-xs"
+      >
         <P.PopoverHeader>
           <P.PopoverTitle className="text-xs font-semibold text-foreground">
             Wall verification
@@ -661,7 +804,8 @@ export function ComputeView({
     appTarballUrl: "",
     copied: false,
   });
-  const [localSlotLock, setLocalSlotLock] = useState<"top" | "fold" | null>(null);
+  const [localLimitsOpen, setLocalLimitsOpen] = useState(false);
+  const [localPending, setLocalPending] = useState(false);
   const form = useForm({ label: "", ttl: "900" });
   const addSlots = usePluginSlots("compute.add_machine");
   const summarySlots = usePluginSlots("compute.machine.summary");
@@ -687,12 +831,10 @@ export function ComputeView({
   const openRuns = (view.data?.runs ?? []).filter(Api.isOpenRun);
   const attachedLocal =
     localHost?.machine && localHost.machine.status !== "retired" ? localHost.machine : null;
-  const naturalSlot: "top" | "fold" | null = localHost?.available
-    ? attachedLocal
-      ? "fold"
-      : "top"
-    : null;
-  const localSlot = localHost?.available ? (localSlotLock ?? naturalSlot) : null;
+  const showLocalLimitsTrigger = Boolean(localHost?.available && attachedLocal);
+  const showLocalAttachStrip = Boolean(
+    localHost?.available && (!attachedLocal || localPending) && !localLimitsOpen,
+  );
 
   const setOpen = (next: boolean) => {
     setOpenState(next);
@@ -880,31 +1022,13 @@ export function ComputeView({
     [machines, filter, search],
   );
 
-  const confirmCopy = useMemo(() => {
-    if (!pendingAction) return null;
-    const { machine, action } = pendingAction;
-    const activeJobs = machine.activeJobs?.length ?? 0;
-    if (action === "machines.retire") {
-      return {
-        title: `Retire ${machine.name}?`,
-        text:
-          activeJobs > 0
-            ? `Retiring permanently revokes ${machine.name}'s NATS credentials while ${activeJobs} active ${activeJobs === 1 ? "job is" : "jobs are"} running. To reconnect later, mint a new join token.`
-            : `Retiring permanently revokes ${machine.name}'s NATS credentials and removes it from the compute pool. To reconnect later, mint a new join token.`,
-        keep: "Keep machine",
-        lose: "Retire machine",
-      };
-    }
-    return {
-      title: `Drain ${machine.name}?`,
-      text:
-        activeJobs > 0
-          ? `Draining stops new jobs from scheduling on ${machine.name} while letting its ${activeJobs} active ${activeJobs === 1 ? "job" : "jobs"} finish.`
-          : `Draining marks ${machine.name} unavailable for new runs until it is brought back online or re-enrolled.`,
-      keep: "Cancel",
-      lose: "Drain machine",
-    };
-  }, [pendingAction]);
+  const confirmCopy = useMemo(
+    () =>
+      pendingAction
+        ? machineLifecycleConfirmCopy(pendingAction.machine, pendingAction.action)
+        : null,
+    [pendingAction],
+  );
 
   const showPluginSlot = addSlots.length > 0 && modalMode === "plugin";
 
@@ -922,6 +1046,7 @@ export function ComputeView({
       />
 
       <M.WorkbenchSubbar
+        className="max-md:h-auto max-md:min-h-0 max-md:flex-col max-md:items-stretch max-md:gap-0 max-md:overflow-x-visible max-md:px-0 max-md:[&>*:first-child]:overflow-x-auto max-md:[&>*:first-child]:border-b max-md:[&>*:first-child]:px-4 max-md:[&>*:last-child]:w-full max-md:[&>*:last-child]:px-4 max-md:[&>*:last-child]:py-2"
         tabs={
           <M.Tabs
             bare
@@ -932,78 +1057,94 @@ export function ComputeView({
           />
         }
         end={
-          <div className="relative w-60 max-w-full">
-            <SearchIcon
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-quiet"
-              aria-hidden="true"
-            />
-            <P.Input
-              type="search"
-              aria-label="Filter machines or devices"
-              placeholder="Filter machines or devices..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="h-7.5 w-full bg-background pl-8 text-xs"
-            />
-          </div>
+          <>
+            {showLocalLimitsTrigger && (
+              <P.Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                data-testid="local-limits-trigger"
+                onClick={() => setLocalLimitsOpen(true)}
+                className="h-7.5 shrink-0 px-2.5 text-xs font-medium text-soft hover:text-foreground"
+              >
+                Local limits
+              </P.Button>
+            )}
+            <div className="relative min-w-0 flex-1 md:w-56 md:flex-none">
+              <SearchIcon
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-quiet"
+                aria-hidden="true"
+              />
+              <P.Input
+                type="search"
+                aria-label="Filter machines or devices"
+                placeholder="Filter machines or devices…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="h-7.5 w-full bg-background pl-8 text-base md:text-xs"
+              />
+            </div>
+          </>
         }
       />
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-[1080px] flex-col gap-5 px-5 py-5">
-          {view.loading && !view.data && <M.Loading what="Loading machines" />}
-          {view.error && <M.Failure said={view.error} again={() => void view.reload()} />}
-          {actErr && <M.Wrong said={actErr} />}
+      <div className="min-h-0 flex-1 overflow-y-auto" data-testid="compute-view">
+        {view.loading && !view.data && (
+          <div className="px-4 py-6 md:px-5">
+            <M.Loading what="Loading machines" />
+          </div>
+        )}
+        {view.error && (
+          <div className="px-4 py-6 md:px-5">
+            <M.Failure said={view.error} again={() => void view.reload()} />
+          </div>
+        )}
+        {actErr && (
+          <div className="px-4 pt-4 md:px-5">
+            <M.Wrong said={actErr} />
+          </div>
+        )}
 
-          {!view.error && view.data && (
-            <>
-              {poolSummary && (
-                <section
-                  aria-label="Pool compute allocation"
-                  className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border bg-sidebar px-3.5 py-2.5 text-xs"
-                >
-                  <span>
-                    <span className="font-semibold text-foreground">Reserved:</span>{" "}
-                    <span className="font-mono text-soft tabular-nums">{poolSummary.reserved}</span>{" "}
-                    <span className="text-quiet">
-                      ({poolSummary.runCount}{" "}
-                      {poolSummary.runCount === 1 ? "open run" : "open runs"})
-                    </span>
+        {!view.error && view.data && (
+          <>
+            {poolSummary && (
+              <section
+                aria-label="Pool compute allocation"
+                data-testid="pool-allocation-strip"
+                className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b bg-sidebar/40 px-4 py-2 text-xs md:px-5"
+              >
+                <span className="text-soft">
+                  <span className="font-semibold text-foreground">Pool allocated:</span>{" "}
+                  <span className="font-mono tabular-nums">{poolSummary.reserved}</span>{" "}
+                  <span className="text-quiet">
+                    ({poolSummary.runCount} {poolSummary.runCount === 1 ? "open run" : "open runs"})
                   </span>
-                  {poolSummary.available && (
-                    <>
-                      <span aria-hidden="true" className="text-quiet">
-                        ·
-                      </span>
-                      <span>
-                        <span className="font-semibold text-foreground">Available:</span>{" "}
-                        <span className="font-mono text-foreground tabular-nums">
-                          {poolSummary.available}
-                        </span>
-                      </span>
-                    </>
-                  )}
-                </section>
-              )}
+                </span>
+                {poolSummary.available && (
+                  <span className="font-mono text-quiet tabular-nums">
+                    Available: <span className="text-foreground">{poolSummary.available}</span>
+                  </span>
+                )}
+              </section>
+            )}
 
-              {localSlot === "top" && localHost && (
+            {showLocalAttachStrip && localHost && (
+              <section
+                aria-label="Attach local machine"
+                data-testid="local-runner-attach-strip"
+                className="border-b bg-sidebar/40 px-4 py-3.5 md:px-5"
+              >
                 <LocalRunnerCard
+                  bare
                   localHost={localHost}
                   onRefresh={view.reload}
-                  onPendingChange={(p) => setLocalSlotLock(p ? (localSlot ?? naturalSlot) : null)}
+                  onPendingChange={setLocalPending}
                 />
-              )}
-              {localSlot === "fold" && localHost && (
-                <M.Fold title="Local machine device limits (optional)">
-                  <LocalRunnerCard
-                    localHost={localHost}
-                    onRefresh={view.reload}
-                    onPendingChange={(p) => setLocalSlotLock(p ? (localSlot ?? naturalSlot) : null)}
-                  />
-                </M.Fold>
-              )}
+              </section>
+            )}
 
-              {!machines.length ? (
+            {!machines.length ? (
+              <div className="mx-auto max-w-[960px] px-4 py-8 md:px-5">
                 <M.Empty
                   art={<Thermy size="medium" />}
                   action={
@@ -1014,26 +1155,43 @@ export function ComputeView({
                 >
                   No compute machines enrolled yet. Mint a one-time join token to enroll a runner.
                 </M.Empty>
-              ) : !filtered.length ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-4 py-4 text-sm text-soft">
-                  <span>No machines match the current filter.</span>
-                  <M.Act
-                    look="text"
-                    onClick={() => {
-                      setFilter("all");
-                      setSearch("");
-                    }}
-                  >
-                    Show all machines
-                  </M.Act>
+              </div>
+            ) : !filtered.length ? (
+              <div className="mx-auto max-w-[960px] px-4 py-8 md:px-5">
+                <M.Empty
+                  action={
+                    <M.Act
+                      onClick={() => {
+                        setFilter("all");
+                        setSearch("");
+                      }}
+                    >
+                      Show all machines
+                    </M.Act>
+                  }
+                >
+                  No machines match the current filter.
+                </M.Empty>
+              </div>
+            ) : (
+              <div data-testid="compute-machine-list">
+                <div
+                  aria-hidden="true"
+                  className="hidden border-b bg-surface-header px-5 py-2 text-[11.5px] font-semibold text-quiet lg:grid lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4"
+                >
+                  <span>Machine &amp; hardware</span>
+                  <span>Capacity</span>
+                  <span>Wall &amp; runtime</span>
+                  <span>Storage</span>
+                  <span className="text-right">Activity</span>
                 </div>
-              ) : (
-                <div className="flex flex-col gap-3.5">
+
+                <div className="divide-y border-b bg-background">
                   {filtered.map((m) => {
                     const busy = busyId === m.machineId;
                     const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
                     const machineSummary = Api.summarizeMachineResources(m.devices);
-                    const capacityParts = formatCardCapacityParts(machineSummary, heartbeatAge);
+                    const capacity = formatMachineCapacityLines(machineSummary);
                     const activeCount = m.activeJobs?.length ?? 0;
                     const machineTone = Api.machineTone(m.status);
                     const cpuDeviceCount = m.devices.filter(
@@ -1041,383 +1199,285 @@ export function ComputeView({
                     ).length;
                     const deviceProbes = m.deviceProbes ?? [];
                     const failingProbes = deviceProbes.filter((p) => !p.ok);
-                    const hasDegradedIssue =
-                      m.status !== "retired" &&
-                      (failingProbes.length > 0 ||
-                        (!m.wallPassed && Boolean(m.wallDetail || m.lastHeartbeatAt)));
-                    const fixCmd = hasDegradedIssue
-                      ? extractRemediationCommand(m, failingProbes)
-                      : null;
-                    const artifacts = m.artifacts ?? [];
-                    const availableArtifacts = artifacts.filter((a) => a.available);
-                    const cacheSummary = formatCacheSummary(m.runtimeCapabilities);
-                    const showRuntimeFoot = Boolean(
-                      m.runtimeCapabilities || artifacts.length > 0 || machineNotice[m.machineId],
+                    const degraded = isMachineDegraded(m);
+                    const abnormalStatus = getMachineAbnormalStatus(m, degraded);
+                    const dotTone: M.Tone = degraded
+                      ? "wrong"
+                      : m.status === "online" && !m.wallPassed
+                        ? "needs"
+                        : machineTone;
+                    const hardwareSummary = formatHardwareSummary(
+                      m.devices,
+                      cpuDeviceCount,
+                      machineSummary.cpuCores,
                     );
-
+                    const runtimeSubline = formatRuntimeSubline(m);
+                    const availableArtifacts = (m.artifacts ?? []).filter((a) => a.available);
+                    const cacheSummary = formatCacheSummary(m.runtimeCapabilities);
+                    const hasContainerEngine = Boolean(
+                      m.runtimeCapabilities?.containerEngine &&
+                        m.runtimeCapabilities.containerEngine !== "none",
+                    );
                     const detailHash = `#/compute/${encodeURIComponent(m.machineId)}`;
+                    const noticeText = machineNotice[m.machineId];
+
+                    const menuLines: M.MenuLine[] = [
+                      {
+                        label: "View details",
+                        icon: EyeIcon,
+                        onChoose: () => navigate(detailHash),
+                      },
+                    ];
+                    if (m.status !== "retired") {
+                      menuLines.push({
+                        label: reverifyBusyId === m.machineId ? "Reverifying…" : "Reverify wall",
+                        icon: RefreshCwIcon,
+                        onChoose: () => handleReverifyRecover(m.machineId),
+                      });
+                    }
+                    if (hasContainerEngine && m.status !== "offline" && m.status !== "retired") {
+                      menuLines.push({
+                        label: pruneBusyId === m.machineId ? "Pruning…" : "Prune OCI cache",
+                        icon: Trash2Icon,
+                        onChoose: () => handlePruneCache(m.machineId),
+                      });
+                    }
+                    if (!busy && m.status !== "draining" && m.status !== "retired") {
+                      menuLines.push({
+                        label: "Drain",
+                        icon: PauseCircleIcon,
+                        onChoose: () => setPendingAction({ machine: m, action: "machines.drain" }),
+                      });
+                    }
+                    if (!busy && m.status !== "retired") {
+                      menuLines.push({
+                        label: "Retire",
+                        icon: PowerOffIcon,
+                        red: true,
+                        onChoose: () => setPendingAction({ machine: m, action: "machines.retire" }),
+                      });
+                    }
 
                     return (
-                      <section
+                      <div
                         key={m.machineId}
-                        aria-label={m.name}
-                        data-testid={`machine-card-${m.machineId}`}
-                        className={`overflow-hidden rounded-md border bg-card ${
-                          hasDegradedIssue ? "border-wrong-edge" : "border-border"
-                        }`}
+                        data-testid={`machine-row-${m.machineId}`}
+                        className="bg-background"
                       >
-                        <div className="flex flex-col gap-2 border-b bg-surface-header px-4 py-3">
-                          {/* Tier 1: Primary header row */}
-                          <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 sm:items-center">
-                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
-                              <h2 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-foreground">
-                                <a
-                                  href={detailHash}
-                                  data-testid={`machine-link-${m.machineId}`}
-                                  className="rounded-xs outline-none hover:text-brand-accent hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                        <div className="relative grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 px-4 py-3 transition-colors hover:bg-muted/60 focus-within:bg-muted/40 md:px-5 lg:grid-cols-[minmax(0,2.2fr)_minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,1.25fr)_minmax(120px,0.95fr)] lg:items-center lg:gap-4">
+                          {/* Col 1: Machine & hardware */}
+                          <div className="min-w-0">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <M.Dot
+                                tone={dotTone}
+                                label={abnormalStatus ? undefined : "Online"}
+                                className="size-1.5"
+                              />
+                              <a
+                                href={detailHash}
+                                data-testid={`machine-link-${m.machineId}`}
+                                onClick={(e) => {
+                                  if (
+                                    onNavigate &&
+                                    !e.metaKey &&
+                                    !e.ctrlKey &&
+                                    !e.shiftKey &&
+                                    !e.altKey &&
+                                    e.button === 0
+                                  ) {
+                                    e.preventDefault();
+                                    navigate(detailHash);
+                                  }
+                                }}
+                                className="inline-flex min-w-0 max-w-full font-mono text-[14px] font-semibold text-foreground outline-none after:absolute after:inset-0 after:content-[''] hover:text-brand-accent focus-visible:underline"
+                              >
+                                <span className="truncate">{m.name}</span>
+                              </a>
+                              {abnormalStatus && (
+                                <span
+                                  className={`shrink-0 text-xs font-medium whitespace-nowrap ${M.toneText[abnormalStatus.tone]}`}
                                 >
-                                  {m.name}
-                                </a>
-                              </h2>
-                              <span
-                                className={`inline-flex h-6 flex-none items-center gap-1.5 rounded-sm border px-2 text-xs font-semibold whitespace-nowrap ${M.toneChip[machineTone]}`}
-                              >
-                                <M.Dot tone={machineTone} className="size-1.5" />
-                                {formatMachineStatusLabel(m.status)}
-                              </span>
-                              <span
-                                className={`inline-flex h-6 flex-none items-center gap-0.5 rounded-sm border pr-0.5 pl-2 text-xs font-medium whitespace-nowrap ${
-                                  m.wallPassed
-                                    ? "border-good-edge bg-good-tint/50 text-good"
-                                    : "border-needs-edge bg-needs-tint/60 text-needs"
-                                }`}
-                              >
-                                <span>{m.wallPassed ? "Wall verified" : "Wall unverified"}</span>
-                                <WallStatusPopover machine={m} onRefresh={view.reload} />
-                              </span>
-                              {activeCount > 0 && (
-                                <span className="font-mono text-xs font-medium text-working tabular-nums">
-                                  {activeCount} active {activeCount === 1 ? "job" : "jobs"}
+                                  {abnormalStatus.label}
                                 </span>
                               )}
                             </div>
-
-                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                              <P.Button
-                                asChild
-                                size="xs"
-                                variant="outline"
-                                data-testid={`machine-details-btn-${m.machineId}`}
-                              >
-                                <a href={detailHash} className="gap-1">
-                                  <span>Details</span>
-                                  <ArrowRightIcon className="size-3" aria-hidden="true" />
-                                </a>
-                              </P.Button>
-                              <P.Button
-                                type="button"
-                                size="xs"
-                                variant="outline"
-                                disabled={busy || m.status === "draining" || m.status === "retired"}
-                                onClick={() =>
-                                  setPendingAction({ machine: m, action: "machines.drain" })
-                                }
-                              >
-                                Drain
-                              </P.Button>
-                              <P.Button
-                                type="button"
-                                size="xs"
-                                variant="outline"
-                                disabled={busy || m.status === "retired"}
-                                onClick={() =>
-                                  setPendingAction({ machine: m, action: "machines.retire" })
-                                }
-                                className="border-wrong-edge text-wrong hover:bg-wrong-tint hover:text-wrong"
-                              >
-                                Retire
-                              </P.Button>
+                            <div className="truncate pl-3.5 text-xs text-quiet">
+                              {hardwareSummary || "No hardware devices reported yet"}
                             </div>
                           </div>
 
-                          {/* Tier 2: Quiet capacity summary separated from low-emphasis technical metadata */}
-                          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-                            {capacityParts.length > 0 ? (
-                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-soft tabular-nums">
-                                {capacityParts.map((part, idx) => (
-                                  <span key={part} className="inline-flex items-center gap-1.5">
-                                    {idx > 0 && (
-                                      <span aria-hidden="true" className="text-quiet">
-                                        ·
-                                      </span>
-                                    )}
-                                    <span>{part}</span>
-                                  </span>
-                                ))}
-                              </div>
-                            ) : (
-                              <span className="text-xs text-quiet">Awaiting hardware report</span>
-                            )}
-
-                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground/75">
-                              <MachineIdCopy id={m.machineId} />
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                {m.wallPlugin} {m.wallVersion}
-                              </span>
-                              {m.transport && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{m.transport}</span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Single inline Callout inside degraded card (zero redundant top-level banner) */}
-                        {hasDegradedIssue && (
-                          <div className="border-b px-4 py-3">
-                            <M.Callout
-                              tone="wrong"
-                              data-testid={`machine-degraded-alert-${m.machineId}`}
-                              eyebrow={
-                                failingProbes.length > 0
-                                  ? `${failingProbes.length} device ${failingProbes.length === 1 ? "probe" : "probes"} failed`
-                                  : "Wall verification failed"
-                              }
-                              action={
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  {fixCmd && (
-                                    <P.Button
-                                      type="button"
-                                      size="xs"
-                                      variant="ghost"
-                                      onClick={() => handleCopyFixCmd(m.machineId, fixCmd)}
-                                      className="h-7 gap-1 px-2 text-xs"
-                                    >
-                                      {copiedFixId === m.machineId ? (
-                                        <>
-                                          <CheckIcon
-                                            className="size-3 text-good"
-                                            aria-hidden="true"
-                                          />
-                                          Copied
-                                        </>
-                                      ) : (
-                                        <>
-                                          <CopyIcon className="size-3" aria-hidden="true" />
-                                          Copy fix cmd
-                                        </>
-                                      )}
-                                    </P.Button>
-                                  )}
-                                  <P.Button
-                                    type="button"
-                                    size="xs"
-                                    variant="outline"
-                                    data-testid={`reverify-recover-${m.machineId}`}
-                                    disabled={reverifyBusyId === m.machineId}
-                                    onClick={() => handleReverifyRecover(m.machineId)}
-                                    className="h-7 gap-1 px-2.5 text-xs"
-                                  >
-                                    <RefreshCwIcon
-                                      className={
-                                        reverifyBusyId === m.machineId
-                                          ? "size-3 animate-spin"
-                                          : "size-3"
-                                      }
-                                      aria-hidden="true"
-                                    />
-                                    {reverifyBusyId === m.machineId
-                                      ? "Reverifying…"
-                                      : "Reverify & recover"}
-                                  </P.Button>
-                                </div>
+                          {/* Col 2: Capacity */}
+                          <div className="col-span-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet tabular-nums lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                            <span
+                              className={
+                                capacity.primary ? "text-foreground lg:text-xs" : "text-quiet"
                               }
                             >
-                              <div className="flex flex-col gap-1 text-xs text-wrong">
-                                {!m.wallPassed && m.wallDetail && <div>{m.wallDetail}</div>}
-                                {failingProbes.map((p) => (
-                                  <div key={p.devicePluginId}>
-                                    <strong className="font-mono font-semibold">
-                                      {p.devicePluginId}:
-                                    </strong>{" "}
-                                    {formatDeviceProbeSummary(p)}
+                              {capacity.primary || "Awaiting report"}
+                            </span>
+                            {capacity.secondary && (
+                              <>
+                                <span aria-hidden="true" className="lg:hidden">
+                                  ·
+                                </span>
+                                <span className="text-[11px] text-quiet">{capacity.secondary}</span>
+                              </>
+                            )}
+                          </div>
+
+                          {/* Col 3: Wall & runtime */}
+                          <div className="col-span-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3.5 font-mono text-[11.5px] text-quiet lg:col-span-1 lg:flex-col lg:items-start lg:gap-0.5 lg:pl-0">
+                            <div className="flex min-w-0 items-center gap-1 text-foreground lg:text-xs">
+                              <span className="relative z-10 inline-flex shrink-0">
+                                <WallStatusPopover
+                                  machine={m}
+                                  onRefresh={view.reload}
+                                  iconVariant="shield"
+                                />
+                              </span>
+                              <span className="truncate">{m.wallPlugin}</span>
+                            </div>
+                            {runtimeSubline && (
+                              <>
+                                <span aria-hidden="true" className="lg:hidden">
+                                  ·
+                                </span>
+                                <span className="truncate text-[11px] text-quiet lg:pl-6">
+                                  {runtimeSubline}
+                                </span>
+                              </>
+                            )}
+                          </div>
+
+                          {/* Col 4: Storage + inline compute.machine.summary */}
+                          <div className="col-span-2 flex min-w-0 flex-col gap-0.5 pl-3.5 font-mono text-[11.5px] tabular-nums lg:col-span-1 lg:pl-0">
+                            <div className="truncate text-foreground">
+                              {cacheSummary
+                                ? `OCI ${cacheSummary}`
+                                : m.runtimeCapabilities?.artifactStorage === "runner_host"
+                                  ? "Host cache"
+                                  : m.runtimeCapabilities?.artifactStorage === "container_volume"
+                                    ? "Container volumes"
+                                    : "—"}
+                            </div>
+                            {summarySlots.length > 0 ? (
+                              <div
+                                data-testid={`machine-plugin-summary-${m.machineId}`}
+                                className="min-w-0 font-mono text-[11.5px] text-quiet tabular-nums"
+                              >
+                                {summarySlots.map((slot) => (
+                                  <div key={slot.id} className="min-w-0 truncate">
+                                    <PluginErrorBoundary pluginName={slot.pluginName}>
+                                      {slot.render({
+                                        client,
+                                        pluginId: slot.id,
+                                        machine: m,
+                                        navigate,
+                                        onRefresh,
+                                      })}
+                                    </PluginErrorBoundary>
                                   </div>
                                 ))}
                               </div>
-                            </M.Callout>
-                          </div>
-                        )}
-
-                        {/* High-level inline device summary (full per-device telemetry & probes live on Machine Detail) */}
-                        {(() => {
-                          const deviceGroups = summarizeMachineDevicesInline(
-                            m.devices,
-                            cpuDeviceCount,
-                            machineSummary.cpuCores,
-                          );
-                          const anyDeviceBusy =
-                            activeCount > 0 ||
-                            Boolean(m.telemetry?.some((t) => t.drained === false));
-                          return (
-                            <div
-                              data-testid={`machine-devices-summary-${m.machineId}`}
-                              className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-2.5 text-xs"
-                            >
-                              <div className="min-w-0 flex-1 text-soft">
-                                {deviceGroups.length > 0 ? (
-                                  <>
-                                    <span className="mr-1.5 font-semibold text-quiet">
-                                      Devices:
-                                    </span>
-                                    <span>
-                                      {deviceGroups.map((g, idx) => (
-                                        <span key={g.key}>
-                                          {idx > 0 && <span className="text-quiet">, </span>}
-                                          <span className="font-medium text-foreground">
-                                            {g.count > 1 ? `${g.count}× ` : ""}
-                                            {g.label}
-                                          </span>{" "}
-                                          <span className="font-mono text-[11px] text-quiet">
-                                            ({g.kind})
-                                          </span>
-                                        </span>
-                                      ))}
-                                    </span>
-                                  </>
-                                ) : (
-                                  <span className="text-quiet">
-                                    No hardware devices reported yet.
-                                  </span>
-                                )}
-                              </div>
-                              <span className="flex shrink-0 items-center">
-                                {m.status === "retired" ? (
-                                  <M.Status tone="none">Retired</M.Status>
-                                ) : m.status === "offline" ? (
-                                  <M.Status tone="wrong">Offline</M.Status>
-                                ) : m.status === "draining" ? (
-                                  <M.Status tone="needs">Draining</M.Status>
-                                ) : anyDeviceBusy ? (
-                                  <M.Status tone="working">Busy</M.Status>
-                                ) : (
-                                  <M.Status tone="good">Ready</M.Status>
-                                )}
-                              </span>
-                            </div>
-                          );
-                        })()}
-
-                        {/* Compact Artifacts & Runtime Cache footer line */}
-                        {showRuntimeFoot && (
-                          <div
-                            data-testid={`machine-runtime-foot-${m.machineId}`}
-                            className="flex flex-wrap items-center justify-between gap-2 border-t bg-sidebar/50 px-4 py-2 text-xs"
-                          >
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11.5px] text-soft tabular-nums">
-                              <span
+                            ) : (
+                              <div
+                                className="truncate text-quiet"
                                 title={
                                   availableArtifacts.length > 0
                                     ? availableArtifacts.map((a) => a.name).join(", ")
-                                    : "No logical artifacts registered in runner.json"
+                                    : undefined
                                 }
                               >
-                                Artifacts ({availableArtifacts.length})
-                                {availableArtifacts.length > 0 && (
-                                  <span className="ml-1.5 text-quiet">
-                                    {availableArtifacts
-                                      .slice(0, 2)
-                                      .map((a) => a.name)
-                                      .join(", ")}
-                                    {availableArtifacts.length > 2
-                                      ? ` +${availableArtifacts.length - 2}`
-                                      : ""}
-                                  </span>
-                                )}
-                              </span>
-                              {cacheSummary && (
-                                <>
-                                  <span aria-hidden="true" className="text-quiet">
-                                    ·
-                                  </span>
-                                  <span>Cache ({cacheSummary})</span>
-                                </>
-                              )}
-                              {m.runtimeCapabilities?.containerEngine &&
-                                m.runtimeCapabilities.containerEngine !== "none" && (
-                                  <>
-                                    <span aria-hidden="true" className="text-quiet">
-                                      ·
-                                    </span>
-                                    <span className="text-quiet">
-                                      {m.runtimeCapabilities.containerEngine}
-                                    </span>
-                                  </>
-                                )}
-                              {machineNotice[m.machineId] && (
-                                <>
-                                  <span aria-hidden="true" className="text-quiet">
-                                    ·
-                                  </span>
-                                  <span className="font-sans text-good">
-                                    {machineNotice[m.machineId]}
-                                  </span>
-                                </>
-                              )}
-                            </div>
+                                {availableArtifacts.length > 0
+                                  ? `Artifacts (${availableArtifacts.length})`
+                                  : "No artifacts"}
+                              </div>
+                            )}
+                          </div>
 
-                            {m.runtimeCapabilities?.containerEngine &&
-                              m.runtimeCapabilities.containerEngine !== "none" && (
+                          {/* Col 5: Activity + single overflow M.Menu */}
+                          <div className="col-start-2 row-start-1 flex shrink-0 items-center justify-end gap-2 lg:col-start-auto lg:row-start-auto">
+                            {activeCount > 0 ? (
+                              <span className="font-mono text-[11.5px] font-medium whitespace-nowrap text-working tabular-nums">
+                                {activeCount} active {activeCount === 1 ? "job" : "jobs"}
+                              </span>
+                            ) : (
+                              <span className="font-mono text-[11.5px] whitespace-nowrap text-quiet tabular-nums">
+                                {heartbeatAge || "Pending"}
+                              </span>
+                            )}
+                            <span className="relative z-10 inline-flex shrink-0">
+                              <M.Menu lines={menuLines}>
                                 <P.Button
                                   type="button"
-                                  size="xs"
-                                  variant="outline"
-                                  data-testid={`prune-cache-${m.machineId}`}
-                                  disabled={
-                                    pruneBusyId === m.machineId ||
-                                    m.status === "offline" ||
-                                    m.status === "retired"
-                                  }
-                                  onClick={() => handlePruneCache(m.machineId)}
-                                  className="h-6.5 px-2 text-[11.5px]"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  data-testid={`machine-menu-${m.machineId}`}
+                                  aria-label={`Actions for ${m.name}`}
+                                  className="size-7 rounded-sm text-quiet hover:text-foreground"
                                 >
-                                  {pruneBusyId === m.machineId ? "Pruning…" : "Prune cache"}
+                                  <MoreHorizontalIcon className="size-3.5" aria-hidden="true" />
                                 </P.Button>
-                              )}
+                              </M.Menu>
+                            </span>
                           </div>
-                        )}
-                        {/* Compact 1-line plugin summary slot (0 DOM nodes when no plugins registered) */}
-                        {summarySlots.length > 0 && (
+                        </div>
+
+                        {noticeText && (
                           <div
-                            data-testid={`machine-plugin-summary-${m.machineId}`}
-                            className="flex flex-col divide-y border-t bg-sidebar/30 px-4 text-xs"
+                            role="status"
+                            className="px-4 pb-2.5 pl-7 text-xs font-medium text-good md:px-5 md:pl-9"
                           >
-                            {summarySlots.map((slot) => (
-                              <div key={slot.id} className="py-1.5">
-                                <PluginErrorBoundary pluginName={slot.pluginName}>
-                                  {slot.render({
-                                    client,
-                                    pluginId: slot.id,
-                                    machine: m,
-                                    navigate,
-                                    onRefresh,
-                                  })}
-                                </PluginErrorBoundary>
-                              </div>
-                            ))}
+                            {noticeText}
                           </div>
                         )}
-                      </section>
+
+                        {degraded && (
+                          <div className="px-4 pb-3 pl-7 md:px-5 md:pl-9">
+                            <MachineDegradedCallout
+                              machine={m}
+                              failingProbes={failingProbes}
+                              busy={reverifyBusyId === m.machineId}
+                              copied={copiedFixId === m.machineId}
+                              onCopyFix={(cmd) => handleCopyFixCmd(m.machineId, cmd)}
+                              onReverify={() => handleReverifyRecover(m.machineId)}
+                              reverifyLabel="Reverify"
+                              testId={`machine-degraded-alert-${m.machineId}`}
+                              reverifyTestId={`reverify-recover-${m.machineId}`}
+                            />
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
-              )}
-            </>
-          )}
-        </div>
+              </div>
+            )}
+          </>
+        )}
       </div>
+
+      {localHost?.available && (
+        <M.ResponsiveDialog
+          open={localLimitsOpen}
+          onOpenChange={setLocalLimitsOpen}
+          title="Local machine device limits"
+          description={
+            localHost.host?.hostname
+              ? `Optional device allowlist for ${localHost.host.hostname}.`
+              : "Optional device allowlist for the local host runner."
+          }
+          className="sm:max-w-lg"
+        >
+          <LocalRunnerCard
+            bare
+            localHost={localHost}
+            onRefresh={view.reload}
+            onPendingChange={setLocalPending}
+            onClose={() => setLocalLimitsOpen(false)}
+          />
+        </M.ResponsiveDialog>
+      )}
 
       <M.ResponsiveDialog
         open={open}

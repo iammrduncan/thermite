@@ -38,6 +38,7 @@ import {
   machineMatchesDevicePool,
   type ResourceAllocation,
   type RunState,
+  type RuntimePrepareStage,
   resolveModeRuntimeRequirements,
   resolveRunModelSpec,
   sanitizeJobError,
@@ -260,6 +261,10 @@ const CONTROL_ACTOR: ActorRef = {
   principalId: "control-runtime",
   principalKind: "operator_token",
 };
+
+function isActiveRuntimePrepareStatus(status: string | undefined): boolean {
+  return status === "preparing" || status === "pulling" || status === "building";
+}
 const DEFAULT_AA_BLOCKS = [
   { a1: [10.0, 10.1, 9.9, 10.0], a2: [10.0, 10.05, 9.95, 10.0] },
   { a1: [10.0, 10.02, 9.98, 10.0], a2: [10.01, 9.99, 10.0, 10.0] },
@@ -1105,6 +1110,7 @@ export async function bootControlRuntime(
     // 9. Orchestrator state, pending JOBS map, and single-consumer bus adapter
     const pendingJobs = new Map<string, PendingJob>();
     const activeRuns = new Map<string, ActiveRun>();
+    const activeRunRevisions = new Map<string, number>();
     const activeWorkerTurns = new Map<string, Set<AbortController>>();
     const registerWorkerTurn = (runId: string, ac: AbortController) => {
       let set = activeWorkerTurns.get(runId);
@@ -1787,7 +1793,7 @@ export async function bootControlRuntime(
                 const inner = sess.runTurn(input, turnOpts);
                 return (async function* () {
                   for await (const ev of inner) {
-                    void emitRawLive(liveSubject, { ...ev, ...attr }).catch(() => {});
+                    await emitRawLive(liveSubject, { ...ev, ...attr }).catch(() => {});
                     yield ev;
                   }
                 })();
@@ -1805,9 +1811,7 @@ export async function bootControlRuntime(
         fetch: opts.fetch,
         ...(forwardLiveEvents
           ? {
-              onLiveEvent: (subj, ev) => {
-                void emitRawLive(subj, ev).catch(() => {});
-              },
+              onLiveEvent: (subj, ev) => emitRawLive(subj, ev).catch(() => {}),
             }
           : {}),
       });
@@ -1946,6 +1950,15 @@ export async function bootControlRuntime(
       const epochManifest = parsed.manifest;
       let activeRevision = initialRun.campaignRevision ?? 0;
       let activeManifest = epochManifest;
+      const inFlightLaneRevisions = new Map<string, number>();
+      const syncActiveCampaignRevision = () => {
+        if (inFlightLaneRevisions.size > 0) {
+          activeRunRevisions.set(runId, Math.min(...inFlightLaneRevisions.values()));
+        } else {
+          activeRunRevisions.set(runId, activeRevision);
+        }
+      };
+      syncActiveCampaignRevision();
       const coordinatorEpoch = initialRun.judgeEpoch ?? 1;
       const coordinatorDigest = initialRun.judgeContractDigest;
       const refreshManifest = (curRun: RunState): CampaignManifest | null => {
@@ -1955,6 +1968,7 @@ export async function bootControlRuntime(
           if (!reparsed.valid || !reparsed.manifest) return null;
           activeRevision = curRev;
           activeManifest = reparsed.manifest;
+          syncActiveCampaignRevision();
         }
         return activeManifest;
       };
@@ -2432,8 +2446,11 @@ export async function bootControlRuntime(
             const metrics = normalizeMetrics(r.metrics, epochManifest.score?.metric ?? "time_s");
             const error = sanitizeJobError(r.error);
             const prepNow = rec.getState().runs[runId]?.runtimePrepare;
-            if (prepNow?.status === "preparing") {
-              if (r.runtimeImageDigest || r.outcome === "ok") {
+            if (isActiveRuntimePrepareStatus(prepNow?.status)) {
+              if (
+                r.outcome === "ok" ||
+                (r.runtimeImageDigest && r.outcome !== "crash_infra" && r.outcome !== "timeout")
+              ) {
                 await rec
                   .dispatch({
                     type: "run.runtime_prepare_updated",
@@ -2445,14 +2462,31 @@ export async function bootControlRuntime(
                     ...(r.runtimeCacheHit !== undefined ? { cacheHit: r.runtimeCacheHit } : {}),
                   })
                   .catch(() => {});
-              } else if (r.outcome === "crash_infra") {
+              } else if (
+                r.outcome === "crash_infra" ||
+                r.outcome === "invalid" ||
+                r.outcome === "timeout"
+              ) {
+                const failedStage: RuntimePrepareStage =
+                  prepNow?.stage && prepNow.stage !== "ready"
+                    ? prepNow.stage
+                    : r.runtimeImageDigest
+                      ? "verify_wall"
+                      : "prepare_image";
+                const resolvedDigest = r.runtimeImageDigest ?? prepNow?.imageDigest;
+                const resolvedCacheHit = r.runtimeCacheHit ?? prepNow?.cacheHit;
                 await rec
                   .dispatch({
                     type: "run.runtime_prepare_updated",
                     runId,
                     status: "failed",
-                    stage: "prepare_image",
+                    stage: failedStage,
                     machineId: targetMid,
+                    ...(prepNow?.image ? { image: prepNow.image } : {}),
+                    ...(resolvedDigest ? { imageDigest: resolvedDigest } : {}),
+                    ...(resolvedCacheHit !== undefined ? { cacheHit: resolvedCacheHit } : {}),
+                    ...(prepNow?.storageTarget ? { storageTarget: prepNow.storageTarget } : {}),
+                    ...(prepNow?.artifacts ? { artifacts: [...prepNow.artifacts] } : {}),
                     ...(error ? { detail: error } : {}),
                   })
                   .catch(() => {});
@@ -2614,16 +2648,31 @@ export async function bootControlRuntime(
                   const errText =
                     sanitizeJobError(prepRes.error) ||
                     `prepare_runtime failed (${prepRes.outcome}) on machine "${tm.machineId}"`;
+                  const prevPrep = rec.getState().runs[runId]?.runtimePrepare;
+                  const stagingCompleted =
+                    prevPrep?.stage === "ready" ||
+                    prevPrep?.stage === "verify_wall" ||
+                    Boolean(prepRes.runtimeImageDigest);
+                  const failedStage: RuntimePrepareStage = stagingCompleted
+                    ? "verify_wall"
+                    : (prevPrep?.stage ??
+                      (nextMounts.length > 0 ? "prepare_artifacts" : "prepare_image"));
+                  const resolvedStorage =
+                    tm.runtimeCapabilities?.artifactStorage ?? prevPrep?.storageTarget;
+                  const resolvedDigest = prepRes.runtimeImageDigest ?? prevPrep?.imageDigest;
+                  const resolvedCacheHit = prepRes.runtimeCacheHit ?? prevPrep?.cacheHit;
                   await rec
                     .dispatch({
                       type: "run.runtime_prepare_updated",
                       runId,
                       status: "failed",
-                      stage: "prepare_artifacts",
+                      stage: failedStage,
                       machineId: tm.machineId,
-                      ...(tm.runtimeCapabilities?.artifactStorage
-                        ? { storageTarget: tm.runtimeCapabilities.artifactStorage }
-                        : {}),
+                      ...(prevPrep?.image ? { image: prevPrep.image } : {}),
+                      ...(resolvedDigest ? { imageDigest: resolvedDigest } : {}),
+                      ...(resolvedCacheHit !== undefined ? { cacheHit: resolvedCacheHit } : {}),
+                      ...(resolvedStorage ? { storageTarget: resolvedStorage } : {}),
+                      ...(prevPrep?.artifacts ? { artifacts: [...prevPrep.artifacts] } : {}),
                       detail: errText,
                     })
                     .catch(() => {});
@@ -3162,6 +3211,8 @@ export async function bootControlRuntime(
               ...(specOverride ? { specOverride } : {}),
             };
 
+            inFlightLaneRevisions.set(laneId, attemptRevision);
+            syncActiveCampaignRevision();
             try {
               const res =
                 epochManifest.mode === "goal"
@@ -3314,6 +3365,9 @@ export async function bootControlRuntime(
                 );
                 publishLive(runId, { type: "control.trial_error", attemptId, laneId, message });
               }
+            } finally {
+              inFlightLaneRevisions.delete(laneId);
+              syncActiveCampaignRevision();
             }
             await sleep(opts.trialPollMs ?? 200, signal);
           }
@@ -3372,7 +3426,10 @@ export async function bootControlRuntime(
           }
         })
         .finally(() => {
-          if (activeRuns.get(runId) === entry) activeRuns.delete(runId);
+          if (activeRuns.get(runId) === entry) {
+            activeRuns.delete(runId);
+            activeRunRevisions.delete(runId);
+          }
           if (
             !closed &&
             pendingRestarts.delete(runId) &&
@@ -3683,6 +3740,7 @@ export async function bootControlRuntime(
       onSetMachineArtifactStorage: setMachineArtifactStorage,
       onTerminalInput: (input) => steeringRegistry.steer(input),
       getBootstrapLog: (runId: string) => bootstrapLogBuffer.getLog(runId),
+      getActiveCampaignRevision: (runId: string) => activeRunRevisions.get(runId),
       liveBuffer: runLiveBuffer,
     });
     doorRef = server.door;
@@ -3955,6 +4013,7 @@ export async function bootControlRuntime(
             ...[...activeBootstraps.values()].map((a) => a.done),
           ]);
           activeRuns.clear();
+          activeRunRevisions.clear();
           activeBootstraps.clear();
           runLiveBuffer.clearAll();
           steeringRegistry.clearAll();

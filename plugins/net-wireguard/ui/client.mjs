@@ -2,7 +2,7 @@
 // Uses window.__THERMITE_PLUGIN_RUNTIME__ ({ React, magnesium, client, registerSlot }).
 
 const BOX =
-  "min-w-0 max-w-full overflow-x-auto whitespace-pre rounded-md border bg-sidebar px-3 py-2 font-mono text-xs";
+  "min-w-0 max-w-full overflow-x-auto rounded-md border bg-sidebar px-3 py-2 font-mono text-xs";
 const BAR = "min-w-0 break-words rounded-md border bg-sidebar px-3 py-2 text-xs text-soft";
 const ROW = "flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs";
 const NOTE =

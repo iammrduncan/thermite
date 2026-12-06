@@ -25,10 +25,16 @@ export function LocalRunnerCard({
   localHost,
   onRefresh,
   onPendingChange,
+  bare = false,
+  onClose,
 }: {
   localHost: Api.LocalHostStatus | null;
   onRefresh: () => Promise<unknown>;
   onPendingChange?: (pending: boolean) => void;
+  /** Omit outer card chrome when rendered inside a dialog or flat hairline strip. */
+  bare?: boolean;
+  /** Optional close handler when hosted inside a dialog. */
+  onClose?: () => void;
 }) {
   const idPrefix = useId();
   const host = localHost?.available ? (localHost.host ?? null) : null;
@@ -83,7 +89,9 @@ export function LocalRunnerCard({
     const timer = window.setTimeout(
       () => {
         void Promise.resolve(onRefreshRef.current())
-          .catch(() => {})
+          .catch(() => {
+            // Ignore transient refresh failures while polling local runner startup; next tick retries.
+          })
           .finally(() => {
             if (!cancelled) setPoll((p) => (p ? { ...p, tick: p.tick + 1 } : null));
           });
@@ -131,27 +139,29 @@ export function LocalRunnerCard({
       .then(
         () => {
           setPoll({ prevMachineId, deadline: Date.now() + POLL_TIMEOUT_MS, tick: 0 });
-          void Promise.resolve(onRefreshRef.current()).catch(() => {});
+          void Promise.resolve(onRefreshRef.current()).catch(() => {
+            // Polling timer handles subsequent refreshes if the immediate reload fails.
+          });
         },
         (e) => setErr(Api.errMsg(e)),
       )
       .finally(() => setBusy(false));
   };
 
-  const statusChip = machine ? (
+  const statusIndicator = machine ? (
     machine.status === "online" ? (
       machine.wallPassed ? (
-        <M.Chip tone="good">Online · Wall verified</M.Chip>
+        <M.Status tone="good">Online · Wall verified</M.Status>
       ) : (
-        <M.Chip tone="working">Verifying wall...</M.Chip>
+        <M.Status tone="working">Verifying wall…</M.Status>
       )
     ) : (
-      <M.Chip tone={Api.machineTone(machine.status)}>{machine.status}</M.Chip>
+      <M.Status tone={Api.machineTone(machine.status)}>{machine.status}</M.Status>
     )
   ) : poll ? (
-    <M.Chip tone="working">{poll.prevMachineId ? "Re-attaching..." : "Attaching..."}</M.Chip>
+    <M.Status tone="working">{poll.prevMachineId ? "Re-attaching…" : "Attaching…"}</M.Status>
   ) : (
-    <M.Chip tone="needs">Not attached</M.Chip>
+    <M.Status tone="needs">Not attached</M.Status>
   );
 
   const canAttach = !isAttached && canConfigure;
@@ -159,12 +169,12 @@ export function LocalRunnerCard({
   const showAction = canAttach || canApply || (Boolean(poll) && canConfigure);
   const actionLabel = busy
     ? isAttached
-      ? "Applying..."
-      : "Attaching..."
+      ? "Applying…"
+      : "Attaching…"
     : poll
       ? poll.prevMachineId
-        ? "Applying..."
-        : "Attaching..."
+        ? "Applying…"
+        : "Attaching…"
       : !isAttached
         ? "Attach this machine"
         : allSelected
@@ -173,33 +183,30 @@ export function LocalRunnerCard({
 
   const showTimedOut = timedOut && !(machine?.status === "online" && machine.wallPassed);
 
-  return (
-    <section
-      aria-label="This machine"
-      className="flex flex-col gap-3 rounded-lg border border-border bg-sidebar p-4 text-sm"
-    >
+  const body = (
+    <>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="font-semibold text-foreground">This machine</span>
-          <span className="font-mono text-xs text-quiet">{host.hostname}</span>
+          <span className="truncate font-mono text-xs text-quiet">{host.hostname}</span>
         </div>
-        {statusChip}
+        {statusIndicator}
       </div>
 
-      <p className="text-xs text-soft">
-        By default, all detected devices are available and each campaign run claims the device and
-        resources it needs. Uncheck devices only if you want to keep them off-limits.
+      <p className="text-xs leading-relaxed text-soft">
+        By default, all detected devices are available and each run claims the device and resources
+        it needs. Uncheck devices only to keep them off-limits.
       </p>
 
       {devices.length > 0 ? (
-        <ul className="flex flex-col gap-2">
+        <ul className="divide-y border-y">
           {devices.map((d) => {
             const cid = `${idPrefix}-${d.id}`;
             const checked = selected.has(d.id);
             const isLastChecked = checked && selected.size <= 1;
             const disabled = !canConfigure || pending || isLastChecked;
             return (
-              <li key={d.id} className="flex items-center gap-2.5 text-xs">
+              <li key={d.id} className="flex items-center gap-2.5 py-2 text-xs">
                 <P.Checkbox
                   id={cid}
                   checked={checked}
@@ -209,9 +216,11 @@ export function LocalRunnerCard({
                 />
                 <label
                   htmlFor={cid}
-                  className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-soft"
+                  className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-soft"
                 >
-                  <P.Badge variant="outline">{d.kind}</P.Badge>
+                  <span className="font-mono text-[11px] font-medium text-quiet uppercase">
+                    {d.kind}
+                  </span>
                   <span className="font-semibold text-foreground">{d.name}</span>
                   {d.memoryBytes ? (
                     <span className="font-mono text-quiet tabular-nums">
@@ -219,7 +228,7 @@ export function LocalRunnerCard({
                     </span>
                   ) : null}
                   {d.capabilities?.length ? (
-                    <span className="text-quiet">{d.capabilities.join(", ")}</span>
+                    <span className="text-quiet">{d.capabilities.join(" · ")}</span>
                   ) : null}
                 </label>
               </li>
@@ -235,8 +244,8 @@ export function LocalRunnerCard({
       {poll && (
         <p className="text-xs text-quiet">
           {poll.prevMachineId
-            ? "Applying device configuration and waiting for local runner..."
-            : "Waiting for local runner to come online..."}
+            ? "Applying device configuration and waiting for local runner…"
+            : "Waiting for local runner to come online…"}
         </p>
       )}
 
@@ -246,18 +255,43 @@ export function LocalRunnerCard({
         </p>
       )}
 
-      {showAction && (
+      {(showAction || onClose) && (
         <M.Acts>
-          <M.Act
-            look="main"
-            type="button"
-            disabled={pending || selectedIds.length === 0}
-            onClick={onConfigure}
-          >
-            {actionLabel}
-          </M.Act>
+          {onClose && (
+            <M.Act type="button" onClick={onClose}>
+              Close
+            </M.Act>
+          )}
+          {showAction && (
+            <M.Act
+              look="main"
+              type="button"
+              disabled={pending || selectedIds.length === 0}
+              onClick={onConfigure}
+            >
+              {actionLabel}
+            </M.Act>
+          )}
         </M.Acts>
       )}
+    </>
+  );
+
+  if (bare) {
+    return (
+      <div data-testid="local-runner-panel" className="flex min-w-0 flex-col gap-3 text-sm">
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-label="This machine"
+      data-testid="local-runner-panel"
+      className="flex min-w-0 flex-col gap-3 rounded-md border border-border bg-sidebar/50 p-4 text-sm"
+    >
+      {body}
     </section>
   );
 }

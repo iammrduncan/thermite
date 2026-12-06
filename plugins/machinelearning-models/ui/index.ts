@@ -1,5 +1,10 @@
 import type { CampaignRuntimeMount } from "@thermite/core/machine";
-import { registerMachineLearningModelsUi as registerClientUi } from "./client.mjs";
+import {
+  organizeModelFiles,
+  registerMachineLearningModelsUi as registerClientUi,
+} from "./client.mjs";
+
+export { organizeModelFiles };
 
 export const ML_MODELS_PLUGIN_NAME = "machinelearning-models" as const;
 export const ML_MODELS_TAB_ID = "ml-models" as const;

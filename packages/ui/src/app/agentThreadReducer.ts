@@ -15,6 +15,15 @@ type R<T> = Readonly<T>;
 type Obj = Record<string, unknown>;
 
 export type ThreadViewMode = "agent" | "events";
+export type EventCategory = "agent" | "jobs" | "control" | "kb" | "needs" | "machines";
+export const EVENT_CATEGORIES: readonly EventCategory[] = [
+  "agent",
+  "jobs",
+  "control",
+  "kb",
+  "needs",
+  "machines",
+];
 export type ThreadTone = "good" | "working" | "needs" | "wrong" | "none";
 export type ThreadTurnKind = "agent" | "operator" | "milestone";
 export type ThreadTurnStatus =
@@ -123,12 +132,22 @@ export type EventRow = R<{
   laneKey: string;
   actor: string;
   kind: string;
+  category: EventCategory;
   summary: string;
   body?: string;
   tone: ThreadTone;
   attemptId?: string;
+  jobId?: string;
+  stream?: "stdout" | "stderr";
   coalescedCount?: number;
   orderSeq?: number;
+}>;
+
+export type ActiveRunnerJob = R<{
+  jobId: string;
+  actor: string;
+  laneKey?: string;
+  attemptId?: string;
 }>;
 
 export type CoalescedEventRow = EventRow;
@@ -196,6 +215,7 @@ export type SnapshotInput =
   | R<{ entries?: readonly LiveMessage[]; events?: readonly LiveMessage[] }>;
 
 export type SelectEventRowsOptions = R<{
+  category?: "all" | EventCategory;
   laneFilter?: string;
   search?: string;
   visibleLimit?: number;
@@ -237,9 +257,18 @@ const GENERIC_CHANS = new Set([
   "delta",
 ]);
 const PERSISTED_DOMAIN_TYPES = new Set(
-  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated planner.epoch_completed research.round_recorded advisor.completed need.opened need.resolved git.sync_finished usage.recorded".split(
+  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated planner.epoch_completed research.round_recorded advisor.completed need.opened need.resolved git.sync_finished usage.recorded".split(
     " ",
   ),
+);
+const AGENT_EVENT_KINDS = new Set([
+  ...HARNESS_TYPES,
+  ..."terminal.input attempt.submitted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested advisor.started advisor.completed planner.epoch_completed research.round_recorded usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
+    " ",
+  ),
+]);
+const AGENT_CONTROL_TURN_TYPES = new Set(
+  "control.attempt_done control.trial_error control.model_fallback".split(" "),
 );
 const SEM_BUCKET_MS = 2000;
 const SEM_BOUNDARY_GUARD_MS = 250;
@@ -328,6 +357,43 @@ function parseSubject(subject: string): { channel: string; laneFromSubject?: str
   const tail = idx >= 0 ? parts.slice(idx + 1) : parts.slice(-1);
   const li = tail.indexOf("lane");
   return { channel: tail.join(".") || "live", laneFromSubject: li >= 0 ? tail[li + 1] : undefined };
+}
+
+export function classifyEventCategory(kind: string, subject = ""): EventCategory {
+  const k = kind.trim();
+  const { channel } = parseSubject(subject);
+  if (
+    k === "job.output" ||
+    k === "prepare_runtime" ||
+    k === "job.dispatched" ||
+    k === "job.finished" ||
+    channel === "job" ||
+    channel.endsWith(".job")
+  ) {
+    return "jobs";
+  }
+  if (k.startsWith("kb.") || channel === "kb" || channel.endsWith(".kb")) return "kb";
+  if (k.startsWith("need.") || channel === "need" || channel.endsWith(".need")) return "needs";
+  if (k.startsWith("machine.") || channel === "machine" || channel.endsWith(".machine")) {
+    return "machines";
+  }
+  if (AGENT_EVENT_KINDS.has(k)) return "agent";
+  return "control";
+}
+
+function isBootstrapOrigin(
+  laneId?: string,
+  role?: string,
+  channel?: string,
+  sessionId?: string,
+): boolean {
+  return (
+    laneId === "bootstrap" ||
+    role === "bootstrap" ||
+    channel === "bootstrap" ||
+    Boolean(channel?.startsWith("bootstrap.")) ||
+    Boolean(sessionId?.startsWith("boot-"))
+  );
 }
 
 function canonicalLane(laneId?: string, role?: string, channel?: string): string {
@@ -528,10 +594,7 @@ const compareEvents = (a: EventRow, b: EventRow): number =>
   a.atMs - b.atMs || (a.orderSeq ?? 0) - (b.orderSeq ?? 0);
 
 function isTurnVisibleInLane(t: ThreadTurn, laneKey: string): boolean {
-  return (
-    t.laneKey === laneKey ||
-    (t.laneKey === "*" && (t.kind === "operator" || t.kind === "milestone"))
-  );
+  return t.laneKey === laneKey || (t.laneKey === "*" && t.kind === "operator");
 }
 
 function recordAttemptLane(d: Draft, attemptId?: string, laneId?: string): void {
@@ -580,41 +643,63 @@ function pushTurn(d: Draft, turn: ThreadTurn): number {
   return turns.length - 1;
 }
 
-function appendEvent(d: Draft, row: EventRow, coalesce?: { key: string; delta: string }): void {
+function resolveSpecificLane(d: Draft, rawLane?: string, attemptId?: string): string | undefined {
+  recordAttemptLane(d, attemptId, rawLane);
+  const mapped = rawLane ?? (attemptId ? d.attemptLane[attemptId] : undefined);
+  return mapped && mapped !== "all" && mapped !== "*" ? mapped : undefined;
+}
+
+function summarizeJobLines(body: string, fallback: string, minLines = 1): string {
+  const lines = body
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const first = lines[0] ?? fallback;
+  const clean = first.length > 140 ? `${first.slice(0, 137)}…` : first;
+  const total = Math.max(lines.length, minLines);
+  return total > 1 ? `${clean} (+${total - 1} lines)` : clean;
+}
+
+function appendEvent(
+  d: Draft,
+  row: EventRow,
+  coalesce?: { key: string; delta: string; mode?: "delta" | "job" },
+): void {
   const events = mutEvents(d);
   const last = events[events.length - 1];
-  if (coalesce) {
-    if (
-      last &&
-      last.kind === row.kind &&
-      (last.sessionId ?? last.laneKey) === coalesce.key &&
-      row.atMs >= last.atMs
-    ) {
+  if (coalesce && last && last.kind === row.kind && row.atMs >= last.atMs) {
+    const matches =
+      coalesce.mode === "job"
+        ? (last.jobId ?? last.actor) === coalesce.key && last.stream === row.stream
+        : (last.sessionId ?? last.laneKey) === coalesce.key;
+    if (matches) {
       const prevBody = last.body ?? "";
+      const sep = coalesce.mode === "job" && prevBody ? "\n" : "";
       const body =
         prevBody.length >= d.s.maxToolPreviewBytes
           ? prevBody
-          : capPreview(`${prevBody}${coalesce.delta}`, d.s.maxToolPreviewBytes);
+          : capPreview(`${prevBody}${sep}${coalesce.delta}`, d.s.maxToolPreviewBytes);
+      const nextCount = (last.coalescedCount ?? 1) + 1;
+      const summary =
+        coalesce.mode === "job"
+          ? summarizeJobLines(body, row.summary, nextCount)
+          : body || row.summary;
       events[events.length - 1] = {
         ...last,
         atMs: Math.max(last.atMs, row.atMs),
-        summary: singleLine(body || row.summary),
+        summary: singleLine(summary),
         body,
-        coalescedCount: (last.coalescedCount ?? 1) + 1,
+        coalescedCount: nextCount,
       };
       return;
     }
-    if (last && row.atMs < last.atMs) d.eventsOutOfOrder = true;
-    events.push({
-      ...row,
-      coalescedCount: 1,
-      orderSeq: row.orderSeq ?? nextOrderSeq(d),
-    });
-    if (!d.eventsOutOfOrder) trimBuffers(d);
-    return;
   }
   if (last && row.atMs < last.atMs) d.eventsOutOfOrder = true;
-  events.push(row.orderSeq !== undefined ? row : { ...row, orderSeq: nextOrderSeq(d) });
+  events.push({
+    ...row,
+    ...(coalesce ? { coalescedCount: 1 } : {}),
+    orderSeq: row.orderSeq ?? nextOrderSeq(d),
+  });
   if (!d.eventsOutOfOrder) trimBuffers(d);
 }
 
@@ -639,39 +724,43 @@ function emitMilestone(
     status?: ThreadTurnStatus;
     error?: string;
     body?: string;
+    category?: EventCategory;
   },
 ): void {
-  const turnId = opts.id ?? nextId(d, "milestone");
-  const notice: ThreadNotice = {
-    id: `${turnId}:n`,
-    kind: opts.noticeKind,
-    text: capPreview(opts.text, d.s.maxToolPreviewBytes),
-    atMs: opts.atMs,
-    ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
-    tone: opts.tone,
-    eventType: opts.evType,
-  };
-  pushTurn(d, {
-    id: turnId,
-    kind: "milestone",
-    actor: opts.actor,
-    laneKey: opts.laneKey,
-    ...(opts.role ? { role: opts.role } : {}),
-    ...(opts.laneId ? { laneId: opts.laneId } : {}),
-    ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
-    source: opts.source,
-    startedAtMs: opts.atMs,
-    updatedAtMs: opts.atMs,
-    endedAtMs: opts.atMs,
-    status: opts.status ?? "done",
-    steps: [],
-    text: capPreview(opts.text, d.s.maxTextBytes),
-    ...(opts.body !== undefined ? { body: opts.body } : {}),
-    ...(opts.badge ? { badge: opts.badge } : {}),
-    tone: opts.tone,
-    ...(opts.error ? { error: opts.error } : {}),
-    notices: [notice],
-  });
+  const category = opts.category ?? classifyEventCategory(opts.evType, opts.subject);
+  if (opts.laneKey && opts.laneKey !== "*") {
+    const turnId = opts.id ?? nextId(d, "milestone");
+    const notice: ThreadNotice = {
+      id: `${turnId}:n`,
+      kind: opts.noticeKind,
+      text: capPreview(opts.text, d.s.maxToolPreviewBytes),
+      atMs: opts.atMs,
+      ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+      tone: opts.tone,
+      eventType: opts.evType,
+    };
+    pushTurn(d, {
+      id: turnId,
+      kind: "milestone",
+      actor: opts.actor,
+      laneKey: opts.laneKey,
+      ...(opts.role ? { role: opts.role } : {}),
+      ...(opts.laneId ? { laneId: opts.laneId } : {}),
+      ...(opts.attemptId ? { attemptId: opts.attemptId } : {}),
+      source: opts.source,
+      startedAtMs: opts.atMs,
+      updatedAtMs: opts.atMs,
+      endedAtMs: opts.atMs,
+      status: opts.status ?? "done",
+      steps: [],
+      text: capPreview(opts.text, d.s.maxTextBytes),
+      ...(opts.body !== undefined ? { body: opts.body } : {}),
+      ...(opts.badge ? { badge: opts.badge } : {}),
+      tone: opts.tone,
+      ...(opts.error ? { error: opts.error } : {}),
+      notices: [notice],
+    });
+  }
   appendEvent(d, {
     id: opts.eventId ?? nextId(d, "ev"),
     atMs: opts.atMs,
@@ -680,6 +769,7 @@ function emitMilestone(
     laneKey: opts.laneKey,
     actor: opts.actor,
     kind: opts.evType,
+    category,
     summary: singleLine(opts.text),
     ...(opts.body !== undefined ? { body: opts.body } : {}),
     tone: opts.tone,
@@ -700,7 +790,18 @@ function extractAttr(obj: Obj, subject: string, d: Draft): Attr {
   const { channel, laneFromSubject } = parseSubject(subject);
   const rawLaneId = str(obj.laneId) ?? laneFromSubject;
   const rawRole = str(obj.role);
+  const rawSessionId = str(obj.sessionId);
   const attemptId = str(obj.attemptId);
+  if (isBootstrapOrigin(rawLaneId, rawRole, channel, rawSessionId)) {
+    return {
+      sessionId: rawSessionId ?? "fallback:bootstrap",
+      role: "bootstrap",
+      laneId: "bootstrap",
+      attemptId,
+      laneKey: "bootstrap",
+      actor: "bootstrap",
+    };
+  }
   const laneKey = canonicalLane(rawLaneId, rawRole, channel);
   const role =
     rawRole ??
@@ -712,7 +813,7 @@ function extractAttr(obj: Obj, subject: string, d: Draft): Attr {
   const laneId = rawLaneId ?? (laneKey.startsWith("lane-") ? laneKey : undefined);
   recordAttemptLane(d, attemptId, laneId);
   return {
-    sessionId: str(obj.sessionId) ?? `fallback:${laneKey}`,
+    sessionId: rawSessionId ?? `fallback:${laneKey}`,
     role,
     laneId,
     attemptId,
@@ -885,6 +986,7 @@ function emitHarnessRow(
       laneKey: attr.laneKey,
       actor: attr.actor,
       kind,
+      category: "agent",
       summary: singleLine(summary),
       ...(body !== undefined ? { body } : {}),
       tone,
@@ -1235,6 +1337,7 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
       laneKey,
       actor,
       kind: "terminal.input",
+      category: "agent",
       summary: singleLine(
         delivery ? `[${delivery}] ${capped.text}` : capped.text || "Operator steer",
       ),
@@ -1304,24 +1407,42 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
       status = "error";
       error = m;
     }
-    emitMilestone(d, {
-      subject: msg.subject,
-      evType,
-      noticeKind: status === "error" ? "error" : "control",
-      actor: "control",
-      role: "control",
-      laneKey,
-      laneId: mapped,
-      attemptId,
-      source: "live",
-      atMs,
-      text,
-      badge,
-      tone,
-      status,
-      error,
-      body,
-    });
+    if (AGENT_CONTROL_TURN_TYPES.has(evType) && laneKey !== "*") {
+      emitMilestone(d, {
+        subject: msg.subject,
+        evType,
+        noticeKind: status === "error" ? "error" : "control",
+        actor: "control",
+        role: "control",
+        laneKey,
+        laneId: mapped,
+        attemptId,
+        source: "live",
+        atMs,
+        text,
+        badge,
+        tone,
+        status,
+        error,
+        body,
+        category: classifyEventCategory(evType, msg.subject),
+      });
+    } else {
+      appendEvent(d, {
+        id: nextId(d, "ev"),
+        atMs,
+        subject: msg.subject,
+        ...(mapped && mapped !== "*" ? { laneId: mapped } : {}),
+        laneKey,
+        actor: "control",
+        kind: evType,
+        category: classifyEventCategory(evType, msg.subject),
+        summary: singleLine(text),
+        body,
+        tone,
+        ...(attemptId ? { attemptId } : {}),
+      });
+    }
     return;
   }
 
@@ -1335,20 +1456,18 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
     ]
       .filter(Boolean)
       .join(" · ");
-    emitMilestone(d, {
-      subject: msg.subject,
-      evType,
-      noticeKind: "advisor",
-      actor: roleName,
-      role: "advisor",
-      laneKey: "advisor",
-      attemptId: targetId,
-      source: "live",
+    appendEvent(d, {
+      id: nextId(d, "ev"),
       atMs,
-      text,
-      badge: "Advisor",
-      tone: "working",
+      subject: msg.subject,
+      laneKey: "advisor",
+      actor: roleName,
+      kind: evType,
+      category: "agent",
+      summary: singleLine(text),
       body: stringifyCompact(obj, d.s.maxToolPreviewBytes),
+      tone: "working",
+      ...(targetId ? { attemptId: targetId } : {}),
     });
     return;
   }
@@ -1376,25 +1495,22 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
     const isErr = k === "bootstrap.error" || k.endsWith(".error");
     const stage = str(obj?.stage) ?? str(obj?.label);
     const msgTxt = str(obj?.error) ?? str(obj?.message) ?? str(obj?.detail) ?? stage ?? k;
-    emitMilestone(d, {
-      subject: msg.subject,
-      evType: k,
-      noticeKind: isErr ? "error" : "bootstrap",
-      actor: "bootstrap",
-      role: "bootstrap",
-      laneKey: "*",
-      source: "live",
+    const text = isErr
+      ? `Bootstrap error: ${msgTxt}`
+      : stage && msgTxt !== stage
+        ? `Bootstrap (${stage}): ${msgTxt}`
+        : `Bootstrap: ${msgTxt}`;
+    appendEvent(d, {
+      id: nextId(d, "ev"),
       atMs,
-      text: isErr
-        ? `Bootstrap error: ${msgTxt}`
-        : stage && msgTxt !== stage
-          ? `Bootstrap (${stage}): ${msgTxt}`
-          : `Bootstrap: ${msgTxt}`,
-      badge: isErr ? "Bootstrap error" : (stage ?? "Bootstrap"),
-      tone: isErr ? "wrong" : "working",
-      status: isErr ? "error" : "done",
-      ...(isErr ? { error: msgTxt } : {}),
+      subject: msg.subject,
+      laneKey: "bootstrap",
+      actor: "bootstrap",
+      kind: k,
+      category: "control",
+      summary: singleLine(text),
       ...(obj ? { body: stringifyCompact(obj, d.s.maxToolPreviewBytes) } : {}),
+      tone: isErr ? "wrong" : "working",
     });
     return;
   }
@@ -1407,19 +1523,17 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
       : str(obj?.collectionId) && obj?.itemId !== undefined
         ? `KB ${k}: item #${String(obj.itemId)} in ${str(obj?.collectionId)}`
         : `KB ${k}`;
-    emitMilestone(d, {
-      subject: msg.subject,
-      evType: k,
-      noticeKind: "kb",
-      actor: "kb",
-      role: "kb",
-      laneKey: "*",
-      source: "live",
+    appendEvent(d, {
+      id: nextId(d, "ev"),
       atMs,
-      text,
-      badge: "KB",
-      tone: "none",
+      subject: msg.subject,
+      laneKey: "*",
+      actor: "kb",
+      kind: k,
+      category: "kb",
+      summary: singleLine(text),
       ...(obj ? { body: stringifyCompact(obj, d.s.maxToolPreviewBytes) } : {}),
+      tone: "none",
     });
     return;
   }
@@ -1428,68 +1542,61 @@ function applyLiveMsg(d: Draft, msg: LiveMessage, nowMs: number, fromSnap: boole
     (channel === "job" || channel.endsWith(".job")) &&
     obj &&
     typeof obj.data === "string" &&
-    !evType
+    (!evType || evType === "job.output" || evType === "prepare_runtime")
   ) {
     const raw = obj.data.trim();
     if (!raw) return;
-    const stream = obj.stream === "stderr" ? "stderr" : "stdout";
+    const stream: "stdout" | "stderr" = obj.stream === "stderr" ? "stderr" : "stdout";
     const jobId = str(obj.jobId);
-    const rl = str(obj.laneId) ?? laneFromSubject;
     const attemptId = str(obj.attemptId);
-    recordAttemptLane(d, attemptId, rl);
-    const mapped = rl ?? (attemptId ? d.attemptLane[attemptId] : undefined);
-    const laneKey = mapped && mapped !== "all" && mapped !== "*" ? mapped : "*";
-    const lines = raw
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const firstLine = lines[0] ?? raw;
-    const isPrep = firstLine.startsWith("[prepare_runtime]");
-    const cleanLine = firstLine.length > 140 ? `${firstLine.slice(0, 137)}…` : firstLine;
-    const extraCount = lines.length > 1 ? ` (+${lines.length - 1} lines)` : "";
-    emitMilestone(d, {
-      subject: msg.subject,
-      evType: isPrep ? "prepare_runtime" : "job.output",
-      noticeKind: "live",
-      actor: str(obj.machineId) ?? (jobId ? `job:${jobId.slice(-8)}` : "runner"),
-      role: "runner",
-      laneKey,
-      laneId: mapped,
-      attemptId,
-      source: "live",
-      atMs,
-      text: `${cleanLine}${extraCount}`,
-      badge: isPrep ? "Runtime" : stream === "stderr" ? "Job stderr" : "Job",
-      tone: isPrep ? "working" : stream === "stderr" ? "needs" : "none",
-      body: capPreview(raw, d.s.maxToolPreviewBytes),
-    });
+    const mapped = resolveSpecificLane(d, str(obj.laneId) ?? laneFromSubject, attemptId);
+    const isPrep = evType === "prepare_runtime" || raw.startsWith("[prepare_runtime]");
+    const actor = str(obj.machineId) ?? (jobId ? `job:${jobId.slice(-8)}` : "runner");
+    appendEvent(
+      d,
+      {
+        id: nextId(d, "ev"),
+        atMs,
+        subject: msg.subject,
+        ...(mapped ? { laneId: mapped } : {}),
+        laneKey: mapped ?? "*",
+        actor,
+        kind: isPrep ? "prepare_runtime" : "job.output",
+        category: "jobs",
+        summary: singleLine(summarizeJobLines(raw, raw)),
+        body: capPreview(raw, d.s.maxToolPreviewBytes),
+        tone: isPrep ? "working" : stream === "stderr" ? "needs" : "none",
+        ...(attemptId ? { attemptId } : {}),
+        ...(jobId ? { jobId } : {}),
+        stream,
+      },
+      { key: jobId ?? actor, delta: raw, mode: "job" },
+    );
     return;
   }
 
-  const rl = str(obj?.laneId) ?? laneFromSubject;
   const attemptId = str(obj?.attemptId);
-  recordAttemptLane(d, attemptId, rl);
-  const mapped = rl ?? (attemptId ? d.attemptLane[attemptId] : undefined);
-  const laneKey = mapped && mapped !== "all" && mapped !== "*" ? mapped : "*";
+  const mapped = resolveSpecificLane(d, str(obj?.laneId) ?? laneFromSubject, attemptId);
   const summary =
     str(obj?.summary) ??
     str(obj?.message) ??
     (str(obj?.status) ? `Status updated: ${str(obj?.status)}` : undefined) ??
     (typeof msg.data === "string" && msg.data.trim() ? msg.data.trim() : undefined) ??
     `${evType || "notify_live"} (${channel})`;
-  emitMilestone(d, {
-    subject: msg.subject,
-    evType: evType || "notify_live",
-    noticeKind: "live",
-    actor: mapped ?? (channel === "judge" ? "judge" : "control"),
-    laneKey,
-    laneId: mapped,
-    attemptId,
-    source: "live",
+  const fallbackKind = evType || "notify_live";
+  appendEvent(d, {
+    id: nextId(d, "ev"),
     atMs,
-    text: summary,
-    tone: "none",
+    subject: msg.subject,
+    ...(mapped ? { laneId: mapped } : {}),
+    laneKey: mapped ?? "*",
+    actor: mapped ?? (channel === "judge" ? "judge" : "control"),
+    kind: fallbackKind,
+    category: classifyEventCategory(fallbackKind, msg.subject),
+    summary: singleLine(summary),
     body: stringifyCompact(msg.data, d.s.maxToolPreviewBytes),
+    tone: "none",
+    ...(attemptId ? { attemptId } : {}),
   });
 }
 
@@ -1620,8 +1727,18 @@ function domainSemKey(type: string, p: Obj, atMs: number): SemKeySpec | null {
   if (type === "run.status_changed") {
     return bucketedSemKey(`sem:${type}:${str(p.status) ?? ""}:${str(p.reason) ?? ""}`, atMs);
   }
+  if (type === "run.runtime_prepare_updated") {
+    return bucketedSemKey(
+      `sem:${type}:${str(p.status) ?? ""}:${str(p.stage) ?? ""}:${str(p.machineId) ?? ""}`,
+      atMs,
+    );
+  }
   if (type === "advisor.completed") {
-    return bucketedSemKey(`sem:${type}:${str(p.role) ?? "advisor"}:${str(p.targetId) ?? ""}`, atMs);
+    const detailKind = isObj(p.finding) || Array.isArray(p.directives) ? "full" : "summary";
+    return bucketedSemKey(
+      `sem:${type}:${detailKind}:${str(p.role) ?? "advisor"}:${str(p.targetId) ?? ""}`,
+      atMs,
+    );
   }
   if (type === "usage.recorded") {
     const u = isObj(p.usage) ? p.usage : null;
@@ -1758,6 +1875,7 @@ function applyDomainEvent(
       laneKey: laneId,
       actor: laneId,
       kind: type,
+      category: "agent",
       summary: singleLine(summary),
       body,
       tone: "working",
@@ -1765,7 +1883,7 @@ function applyDomainEvent(
     });
   } else if (type === "attempt.judged") {
     const attemptId = str(p.attemptId);
-    const mapped = attemptId ? d.attemptLane[attemptId] : undefined;
+    const specificLane = resolveSpecificLane(d, str(p.laneId), attemptId);
     const vObj = isObj(p.verdict) ? p.verdict : p;
     const outcome = str(vObj.outcome) ?? "judged";
     const delta = num(vObj.metricDelta) ?? num(p.metricDelta);
@@ -1780,8 +1898,8 @@ function applyDomainEvent(
       noticeKind: "control",
       actor: "judge",
       role: "judge",
-      laneKey: mapped ?? "*",
-      laneId: mapped,
+      laneKey: specificLane ?? "*",
+      laneId: specificLane,
       attemptId,
       source: "domain",
       atMs,
@@ -1789,10 +1907,11 @@ function applyDomainEvent(
       badge: outcome,
       tone: outcomeTone(outcome),
       body,
+      category: "agent",
     });
   } else if (type === "attempt.promoted") {
     const attemptId = str(p.attemptId);
-    const mapped = attemptId ? d.attemptLane[attemptId] : undefined;
+    const specificLane = resolveSpecificLane(d, str(p.laneId), attemptId);
     const delta = num(p.metricDelta);
     const ref = str(p.commitRef);
     const text = [
@@ -1810,8 +1929,8 @@ function applyDomainEvent(
       noticeKind: "control",
       actor: "judge",
       role: "judge",
-      laneKey: mapped ?? "*",
-      laneId: mapped,
+      laneKey: specificLane ?? "*",
+      laneId: specificLane,
       attemptId,
       source: "domain",
       atMs,
@@ -1819,10 +1938,11 @@ function applyDomainEvent(
       badge: "Promoted",
       tone: "good",
       body,
+      category: "agent",
     });
   } else if (type === "attempt.invalidated" || type === "attempt.rejudge_requested") {
     const attemptId = str(p.attemptId);
-    const mapped = attemptId ? d.attemptLane[attemptId] : undefined;
+    const specificLane = resolveSpecificLane(d, str(p.laneId), attemptId);
     const reason = str(p.reason);
     const inv = type === "attempt.invalidated";
     const text =
@@ -1835,8 +1955,8 @@ function applyDomainEvent(
       noticeKind: "control",
       actor: "judge",
       role: "judge",
-      laneKey: mapped ?? "*",
-      laneId: mapped,
+      laneKey: inv ? (specificLane ?? "*") : "*",
+      laneId: specificLane,
       attemptId,
       source: "domain",
       atMs,
@@ -1844,6 +1964,7 @@ function applyDomainEvent(
       badge: inv ? "Invalidated" : "Rejudge",
       tone: inv ? "wrong" : "needs",
       body,
+      category: "agent",
     });
   } else if (type === "advisor.completed") {
     const roleName = str(p.role) ?? "advisor";
@@ -1888,6 +2009,7 @@ function applyDomainEvent(
         laneKey: "advisor",
         actor: roleName,
         kind: type,
+        category: "agent",
         summary: singleLine(text),
         body,
         tone: "good",
@@ -1918,6 +2040,7 @@ function applyDomainEvent(
         badge: dc && dc > 0 ? `${dc} directive${dc === 1 ? "" : "s"}` : "Advisor",
         tone: "good",
         body,
+        category: "agent",
       });
     }
   } else if (type === "planner.epoch_completed") {
@@ -1965,6 +2088,7 @@ function applyDomainEvent(
       laneKey: "planner",
       actor: "planner",
       kind: type,
+      category: "agent",
       summary: singleLine(text),
       body,
       tone: valid ? "good" : "wrong",
@@ -1974,21 +2098,17 @@ function applyDomainEvent(
     const text = opened
       ? `Need opened (${str(p.kind) ?? "input"}): ${str(p.summary) ?? "Operator input needed"}`
       : `Need resolved (${str(p.resolution) ?? "resolved"})${str(p.note) ? `: ${str(p.note)}` : ""}`;
-    emitMilestone(d, {
-      id,
-      eventId,
-      subject,
-      evType: type,
-      noticeKind: "control",
-      actor: "control",
-      role: "control",
-      laneKey: "*",
-      source: "domain",
+    appendEvent(d, {
+      id: eventId,
       atMs,
-      text,
-      badge: opened ? "Needs input" : "Resolved",
-      tone: opened ? "needs" : "good",
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "needs",
+      summary: singleLine(text),
       body,
+      tone: opened ? "needs" : "good",
     });
   } else if (type === "run.status_changed") {
     const nextSt = str(p.status) ?? "updated";
@@ -2001,26 +2121,81 @@ function applyDomainEvent(
           : nextSt === "running"
             ? "working"
             : "none";
-    emitMilestone(d, {
-      id,
-      eventId,
-      subject,
-      evType: type,
-      noticeKind: "control",
-      actor: "control",
-      role: "control",
-      laneKey: "*",
-      source: "domain",
+    appendEvent(d, {
+      id: eventId,
       atMs,
-      text,
-      badge: nextSt,
-      tone,
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(text),
       body,
+      tone,
+    });
+  } else if (type === "run.runtime_prepare_updated") {
+    const prepSt = str(p.status) ?? "updated";
+    const stage = str(p.stage);
+    const detail = str(p.detail);
+    const machineId = str(p.machineId);
+    const text = [`Runtime prepare${stage ? ` (${stage})` : ""}: ${prepSt}`, detail ?? ""]
+      .filter(Boolean)
+      .join(" — ");
+    const tone: ThreadTone =
+      prepSt === "failed" ? "wrong" : prepSt === "ready" ? "good" : "working";
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: machineId ?? "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(text),
+      body,
+      tone,
+    });
+  } else if (type === "job.dispatched" || type === "job.finished") {
+    const jobId = str(p.jobId);
+    const attemptId = str(p.attemptId);
+    const laneId = str(p.laneId);
+    const machineId = str(p.machineId);
+    recordAttemptLane(d, attemptId, laneId);
+    const mapped = laneId ?? (attemptId ? d.attemptLane[attemptId] : undefined);
+    const specificLane = mapped && mapped !== "all" && mapped !== "*" ? mapped : undefined;
+    const outcome = str(p.outcome);
+    const text =
+      type === "job.dispatched"
+        ? `Dispatched job ${jobId ?? ""}${machineId ? ` on ${machineId}` : ""}`.trim()
+        : `Job ${jobId ?? ""} finished${outcome ? ` (${outcome})` : ""}`.trim();
+    const tone: ThreadTone =
+      type === "job.finished"
+        ? outcome === "ok"
+          ? "good"
+          : outcome && outcome !== "cancelled"
+            ? "wrong"
+            : "none"
+        : "none";
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      ...(specificLane ? { laneId: specificLane } : {}),
+      laneKey: specificLane ?? "*",
+      actor: machineId ?? specificLane ?? "runner",
+      kind: type,
+      category: "jobs",
+      summary: singleLine(text),
+      body,
+      tone,
+      ...(attemptId ? { attemptId } : {}),
+      ...(jobId ? { jobId } : {}),
     });
   } else {
     const laneId = str(p.laneId);
     const role = str(p.role);
     const attemptId = str(p.attemptId);
+    const machineId = str(p.machineId);
     const laneKey = laneId ?? (role && ADVISOR_ROLES.has(role) ? "advisor" : "*");
     appendEvent(d, {
       id: eventId,
@@ -2028,8 +2203,9 @@ function applyDomainEvent(
       subject,
       ...(laneId ? { laneId } : {}),
       laneKey,
-      actor: laneId ?? role ?? "control",
+      actor: laneId ?? machineId ?? role ?? "control",
       kind: type,
+      category: classifyEventCategory(type, subject),
       summary: singleLine(str(p.summary) ?? str(p.reason) ?? str(p.error) ?? type),
       body,
       tone: type.includes("failed") ? "wrong" : "none",
@@ -2088,7 +2264,8 @@ function laneOrder(id: string): [number, number, string] {
   const m = /^lane-(\d+)$/.exec(id);
   if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
   if (id === "advisor") return [3, 0, id];
-  if (id === "control") return [4, 0, id];
+  if (id === "bootstrap") return [4, 0, id];
+  if (id === "control") return [5, 0, id];
   return [2, 0, id];
 }
 
@@ -2097,11 +2274,13 @@ const laneLabel = (id: string): string =>
     ? "Planner"
     : id === "advisor"
       ? "Advisor"
-      : id === "control"
-        ? "Control"
-        : id === "agent"
-          ? "Agent"
-          : id;
+      : id === "bootstrap"
+        ? "Bootstrap"
+        : id === "control"
+          ? "Control"
+          : id === "agent"
+            ? "Agent"
+            : id;
 
 export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] {
   const map = new Map<
@@ -2188,10 +2367,73 @@ export function selectTurnsForLane(
   return state.turns.filter((t) => isTurnVisibleInLane(t, key));
 }
 
+export function selectEventCategoryCounts(
+  state: AgentThreadState,
+): R<Record<"all" | EventCategory, number>> {
+  const c: Record<"all" | EventCategory, number> = {
+    all: state.events.length,
+    agent: 0,
+    jobs: 0,
+    control: 0,
+    kb: 0,
+    needs: 0,
+    machines: 0,
+  };
+  for (const row of state.events) c[row.category] += 1;
+  return c;
+}
+
+export function selectActiveRunnerJob(
+  state: AgentThreadState,
+  laneId?: string,
+): ActiveRunnerJob | null {
+  const open = new Map<string, ActiveRunnerJob>();
+  const finished = new Set<string>();
+  const upsert = (jid: string, ev: EventRow) =>
+    open.set(jid, {
+      jobId: jid,
+      actor: ev.actor,
+      ...(ev.laneKey !== "*" ? { laneKey: ev.laneKey } : {}),
+      ...(ev.attemptId ? { attemptId: ev.attemptId } : {}),
+    });
+  for (const ev of state.events) {
+    if (ev.kind === "run.status_changed") {
+      if (!ev.summary.includes("running")) open.clear();
+    } else if (ev.kind === "job.dispatched") {
+      const jid = ev.jobId ?? ev.id;
+      finished.delete(jid);
+      upsert(jid, ev);
+    } else if (ev.kind === "job.output" || ev.kind === "prepare_runtime") {
+      const jid = ev.jobId ?? `anon:${ev.actor}`;
+      if (!finished.has(jid)) upsert(jid, ev);
+    } else if (ev.kind === "job.finished") {
+      if (ev.jobId) {
+        finished.add(ev.jobId);
+        open.delete(ev.jobId);
+      } else open.clear();
+    } else if (
+      ev.attemptId &&
+      (ev.kind === "attempt.judged" ||
+        ev.kind === "attempt.promoted" ||
+        ev.kind === "control.attempt_done")
+    ) {
+      for (const [k, job] of open) if (job.attemptId === ev.attemptId) open.delete(k);
+    }
+  }
+  const values = [...open.values()];
+  if (laneId) {
+    const match = [...values].reverse().find((v) => v.laneKey === laneId);
+    if (match) return match;
+  }
+  return values.at(-1) ?? null;
+}
+
 export function selectEventRows(
   state: AgentThreadState,
   options?: SelectEventRowsOptions,
 ): EventRowsWindow {
+  const cat = options?.category;
+  const hasCat = Boolean(cat) && cat !== "all";
   const lf = options?.laneFilter?.trim();
   const hasLane = Boolean(lf) && lf !== "all" && lf !== "*";
   const q = options?.search?.trim().toLowerCase() ?? "";
@@ -2200,12 +2442,13 @@ export function selectEventRows(
       ? Math.max(0, Math.floor(options.visibleLimit))
       : DEFAULT_VISIBLE_EVENT_LIMIT;
   const filtered =
-    !hasLane && !q
+    !hasCat && !hasLane && !q
       ? state.events
       : state.events.filter((r) => {
+          if (hasCat && r.category !== cat) return false;
           if (hasLane && r.laneKey !== lf && r.laneId !== lf && r.actor !== lf) return false;
           if (!q) return true;
-          return `${r.summary}\n${r.body ?? ""}\n${r.kind}\n${r.actor}\n${r.subject}\n${r.laneKey}\n${r.attemptId ?? ""}`
+          return `${r.summary}\n${r.body ?? ""}\n${r.kind}\n${r.category}\n${r.actor}\n${r.subject}\n${r.laneKey}\n${r.attemptId ?? ""}`
             .toLowerCase()
             .includes(q);
         });

@@ -488,6 +488,7 @@ export function createMlModelStore(sql: PluginSql) {
       format?: string;
       hasPickleWeights?: boolean;
       lastVerifiedAt?: string;
+      lastSeenAt?: string;
       errorDetail?: string | null;
     }>,
   ): Promise<void> {
@@ -496,7 +497,7 @@ export function createMlModelStore(sql: PluginSql) {
       `INSERT INTO plugin_machinelearning_models.machine_models (
         machine_id, slug, source, storage_target, status, digest, size_bytes,
         active_run_count, format, has_pickle_weights, last_verified_at, last_seen_at, error_detail
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), $12)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($13::timestamptz, NOW()), $12)
       ON CONFLICT (machine_id, slug) DO UPDATE SET
         source = EXCLUDED.source,
         storage_target = EXCLUDED.storage_target,
@@ -507,7 +508,7 @@ export function createMlModelStore(sql: PluginSql) {
         format = COALESCE(EXCLUDED.format, plugin_machinelearning_models.machine_models.format),
         has_pickle_weights = EXCLUDED.has_pickle_weights,
         last_verified_at = COALESCE(EXCLUDED.last_verified_at, plugin_machinelearning_models.machine_models.last_verified_at),
-        last_seen_at = NOW(),
+        last_seen_at = COALESCE($13::timestamptz, NOW()),
         error_detail = EXCLUDED.error_detail`,
       [
         rec.machineId,
@@ -522,6 +523,7 @@ export function createMlModelStore(sql: PluginSql) {
         rec.hasPickleWeights ?? false,
         rec.lastVerifiedAt ?? null,
         rec.errorDetail ?? null,
+        rec.lastSeenAt ?? null,
       ],
     );
   }
@@ -545,13 +547,13 @@ export function createMlModelStore(sql: PluginSql) {
   async function removeStaleMachinePresence(
     machineId: string,
     presentSlugs: readonly string[],
+    opts?: Readonly<{ preserveCachedWhenEmpty?: boolean }>,
   ): Promise<void> {
     if (presentSlugs.length === 0) {
-      await qSql(
-        sql,
-        "DELETE FROM plugin_machinelearning_models.machine_models WHERE machine_id = $1 AND status <> 'warming'",
-        [machineId],
-      );
+      const query = opts?.preserveCachedWhenEmpty
+        ? "DELETE FROM plugin_machinelearning_models.machine_models WHERE machine_id = $1 AND status <> 'warming' AND source <> 'cached'"
+        : "DELETE FROM plugin_machinelearning_models.machine_models WHERE machine_id = $1 AND status <> 'warming'";
+      await qSql(sql, query, [machineId]);
       return;
     }
     const existing = await listMachinePresence(machineId);
@@ -563,6 +565,32 @@ export function createMlModelStore(sql: PluginSql) {
           "DELETE FROM plugin_machinelearning_models.machine_models WHERE machine_id = $1 AND slug = $2",
           [machineId, row.slug],
         );
+      }
+    }
+  }
+
+  async function clearWarmingPresence(machineId: string, slug: string): Promise<void> {
+    await qSql(
+      sql,
+      "DELETE FROM plugin_machinelearning_models.machine_models WHERE machine_id = $1 AND slug = $2 AND status = 'warming'",
+      [machineId, slug],
+    );
+  }
+
+  async function clearExpiredWarmingPresence(
+    machineId: string,
+    cutoffIso: string,
+    presentSlugs: readonly string[],
+  ): Promise<void> {
+    const existing = await listMachinePresence(machineId);
+    const keep = new Set(presentSlugs);
+    const cutoffMs = Date.parse(cutoffIso);
+    if (!Number.isFinite(cutoffMs)) return;
+    for (const row of existing) {
+      if (row.status !== "warming" || keep.has(row.slug)) continue;
+      const seenMs = Date.parse(row.lastSeenAt);
+      if (Number.isFinite(seenMs) && seenMs < cutoffMs) {
+        await clearWarmingPresence(machineId, row.slug);
       }
     }
   }
@@ -637,6 +665,8 @@ export function createMlModelStore(sql: PluginSql) {
     upsertMachinePresence,
     listMachinePresence,
     removeStaleMachinePresence,
+    clearWarmingPresence,
+    clearExpiredWarmingPresence,
     getSettingValue,
     setSettingValue,
     getSettings,

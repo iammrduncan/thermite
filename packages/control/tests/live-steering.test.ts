@@ -20,11 +20,13 @@ import {
 } from "@thermite/core/plugin";
 import { createLibfxHarnessPlugin } from "@thermite/harness-libfx";
 import {
+  bootControlRuntime,
   createCampaignEngine,
   createControlRecord,
   createControlServer,
   createWorktreeManager,
   DEFAULT_LIVE_BUFFER_MAX_BYTES,
+  DEFAULT_LIVE_BUFFER_MAX_NON_TURN_BYTES,
   DEFAULT_LIVE_BUFFER_MAX_TURNS,
   migrateControlDb,
   RunLiveBuffer,
@@ -1070,5 +1072,293 @@ test("RunLiveBuffer: does not coalesce deltas across sessionId: null milestones 
   );
   for (let i = 1; i < snap.entries.length; i += 1) {
     assert.ok((snap.entries[i - 1]?.at ?? 0) <= (snap.entries[i]?.at ?? 0));
+    assert.ok(
+      (snap.entries[i - 1]?.seq ?? 0) < (snap.entries[i]?.seq ?? 0),
+      "Snapshot entry seq must stay strictly monotonic without in-place seq mutation (MED-03)",
+    );
+  }
+});
+
+test("RunLiveBuffer: evicts non-turn .job stderr floods first (64 KiB cap), preserves real agent turns intact, and keeps coalesced seq strictly monotonic", () => {
+  assert.equal(DEFAULT_LIVE_BUFFER_MAX_NON_TURN_BYTES, 64 * 1024);
+
+  const buf = new RunLiveBuffer();
+  const hSubj = runLiveSubject("run_flood", "harness");
+  const jSubj = runLiveSubject("run_flood", "job");
+
+  // 1. Seed 2 real agent turns (interleaved deltas to also verify MED-03 seq monotonicity)
+  const s1Seq1 = buf.recordSubject(
+    hSubj,
+    {
+      type: "text_delta",
+      delta: "Analyzing kernel ",
+      sessionId: "sess-a",
+      role: "worker",
+      laneId: "lane-1",
+    },
+    1000,
+  );
+  const s2Seq1 = buf.recordSubject(
+    hSubj,
+    {
+      type: "text_delta",
+      delta: "Reviewing ",
+      sessionId: "sess-b",
+      role: "advisor",
+      laneId: "advisor",
+    },
+    1001,
+  );
+  const s1Seq2 = buf.recordSubject(
+    hSubj,
+    {
+      type: "text_delta",
+      delta: "hot loop.",
+      sessionId: "sess-a",
+      role: "worker",
+      laneId: "lane-1",
+    },
+    1002,
+  );
+  const s2Seq2 = buf.recordSubject(
+    hSubj,
+    {
+      type: "text_delta",
+      delta: "cache tiling.",
+      sessionId: "sess-b",
+      role: "advisor",
+      laneId: "advisor",
+    },
+    1003,
+  );
+  assert.ok(s1Seq1 && s2Seq1 && s1Seq2 && s2Seq2);
+  assert.ok(s1Seq2 > s2Seq1 && s2Seq2 > s1Seq2, "recordSubject must return advancing lastSeq");
+
+  buf.recordSubject(
+    hSubj,
+    {
+      type: "tool_start",
+      callId: "call-1",
+      name: "edit_file",
+      sessionId: "sess-a",
+      role: "worker",
+      laneId: "lane-1",
+    },
+    1004,
+  );
+  buf.recordSubject(
+    hSubj,
+    {
+      type: "turn_end",
+      stopReason: "end_turn",
+      sessionId: "sess-a",
+      role: "worker",
+      laneId: "lane-1",
+    },
+    1005,
+  );
+  buf.recordSubject(
+    hSubj,
+    {
+      type: "turn_end",
+      stopReason: "end_turn",
+      sessionId: "sess-b",
+      role: "advisor",
+      laneId: "advisor",
+    },
+    1006,
+  );
+
+  // Verify coalesced entries retained original monotonic seqs without in-place mutation
+  const preFlood = buf.getSnapshot("run_flood");
+  assert.equal(preFlood.entries[0]?.seq, s1Seq1);
+  assert.equal(preFlood.entries[1]?.seq, s2Seq1);
+  for (let i = 1; i < preFlood.entries.length; i += 1) {
+    assert.ok((preFlood.entries[i - 1]?.seq ?? 0) < (preFlood.entries[i]?.seq ?? 0));
+  }
+
+  // 2. Flood > 256 KiB (~320 KiB) of turnGroup === null .job stderr chunks
+  const chunkPayload = "stderr-line ".repeat(90); // ~1 KiB per chunk
+  for (let i = 0; i < 320; i += 1) {
+    buf.recordSubject(
+      jSubj,
+      {
+        jobId: "job:run_flood:1",
+        machineId: "m-1",
+        stream: "stderr",
+        data: `[${i}] ${chunkPayload}\n`,
+      },
+      2000 + i,
+    );
+  }
+
+  const snap = buf.getSnapshot("run_flood");
+  assert.equal(snap.truncated, true);
+  assert.ok(
+    snap.bytes <= DEFAULT_LIVE_BUFFER_MAX_BYTES,
+    `Total bytes (${snap.bytes}) must remain <= ${DEFAULT_LIVE_BUFFER_MAX_BYTES}`,
+  );
+
+  const harnessEntries = snap.entries.filter((e) => e.subject === hSubj);
+  const jobEntries = snap.entries.filter((e) => e.subject === jSubj);
+  assert.equal(
+    harnessEntries.length,
+    5,
+    "All real agent turn entries must survive > 256 KiB .job stderr flood intact",
+  );
+  assert.equal(
+    (harnessEntries[0]?.data as { delta?: string } | undefined)?.delta,
+    "Analyzing kernel hot loop.",
+  );
+  assert.equal(
+    (harnessEntries[1]?.data as { delta?: string } | undefined)?.delta,
+    "Reviewing cache tiling.",
+  );
+  const jobBytes = jobEntries.reduce(
+    (acc, e) => acc + Buffer.byteLength(JSON.stringify(e), "utf8"),
+    0,
+  );
+  assert.ok(
+    jobBytes <= DEFAULT_LIVE_BUFFER_MAX_NON_TURN_BYTES,
+    `Non-turn .job bytes (${jobBytes}) must respect ${DEFAULT_LIVE_BUFFER_MAX_NON_TURN_BYTES} cap`,
+  );
+  assert.ok(
+    jobEntries.some((e) =>
+      String((e.data as { data?: string } | undefined)?.data ?? "").includes("[319]"),
+    ),
+    "Newest .job stderr tail should still be retained",
+  );
+  for (let i = 1; i < snap.entries.length; i += 1) {
+    assert.ok((snap.entries[i - 1]?.seq ?? 0) < (snap.entries[i]?.seq ?? 0));
+  }
+
+  // 3. Even when real agent turns consume ~210 KiB (< 256 KiB), adding 100 KiB of .job stderr
+  //    must evict .job entries FIRST under maxBytesPerRun without evicting any real agent turn.
+  const heavyBuf = new RunLiveBuffer();
+  const hSubj2 = runLiveSubject("run_heavy", "harness");
+  const jSubj2 = runLiveSubject("run_heavy", "job");
+  for (let t = 0; t < 4; t += 1) {
+    const sid = `heavy-turn-${t}`;
+    heavyBuf.recordSubject(
+      hSubj2,
+      {
+        type: "text_delta",
+        delta: `T${t}:${"A".repeat(50 * 1024)}`,
+        sessionId: sid,
+        role: "worker",
+      },
+      3000 + t * 2,
+    );
+    heavyBuf.recordSubject(
+      hSubj2,
+      { type: "turn_end", stopReason: "end_turn", sessionId: sid, role: "worker" },
+      3001 + t * 2,
+    );
+  }
+  for (let i = 0; i < 100; i += 1) {
+    heavyBuf.recordSubject(
+      jSubj2,
+      { jobId: "job:run_heavy:1", stream: "stderr", data: `burst-${i}:${"z".repeat(1024)}` },
+      4000 + i,
+    );
+  }
+  const heavySnap = heavyBuf.getSnapshot("run_heavy");
+  assert.ok(heavySnap.bytes <= DEFAULT_LIVE_BUFFER_MAX_BYTES);
+  const keptTurns = heavySnap.entries.filter(
+    (e) => e.subject === hSubj2 && (e.data as { type?: string }).type === "turn_end",
+  );
+  assert.equal(
+    keptTurns.length,
+    4,
+    "All 4 real agent turns (~200 KiB) must be preserved by evicting non-turn .job logs first",
+  );
+});
+
+test("bootControlRuntime: libfx onLiveEvent returns emitRawLive promise so final turn_end flushes before turn closes", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "thermite-live-flush-"));
+  const sql = await createTestPgSql();
+  const rawBus = createTestBus();
+
+  let turnEndFlushed = false;
+  let turnEndFlushedBeforeComplete: boolean | null = null;
+  let completedSeen = false;
+
+  const bus: typeof rawBus = {
+    ...rawBus,
+    async publishLive(subject, payload) {
+      const obj =
+        payload && typeof payload === "object" && !Array.isArray(payload)
+          ? (payload as Record<string, unknown>)
+          : null;
+      if (subject.endsWith(".live.harness") && obj?.type === "turn_end") {
+        // Delay turn_end publish to verify harness-libfx awaits onLiveEvent's returned promise
+        await new Promise((r) => setTimeout(r, 50));
+        turnEndFlushed = true;
+      }
+      if (subject.endsWith(".live.control") && obj?.type === "control.completed") {
+        completedSeen = true;
+        turnEndFlushedBeforeComplete = turnEndFlushed;
+      }
+      return rawBus.publishLive(subject, payload);
+    },
+  };
+
+  const rt = await bootControlRuntime({
+    dataDir,
+    sql,
+    bus,
+    port: 0,
+    noAuthLoopback: true,
+    fetch: async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/models")) {
+        return Response.json({ data: [{ id: "test-model" }] });
+      }
+      return makeChatSse([{ content: "completed research synthesis" }]);
+    },
+  });
+
+  try {
+    const client = createThermiteClient({ baseUrl: rt.url });
+    const providerStore = rt.server.providerStore;
+    assert.ok(providerStore);
+    const prov = await providerStore.connectProvider({
+      id: "prv_live_flush",
+      kind: "ollama",
+      name: "Test Ollama",
+      authKind: "local_http",
+      apiShape: "openai_chat",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      config: { defaultModel: "test-model", modelIds: ["test-model"] },
+      enabled: true,
+    });
+    await providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+    const cmp = await client.call("campaigns.create", {
+      name: "live-flush-research",
+      yaml: [
+        "name: live-flush-research",
+        "mode: research",
+        "topic: Flush test",
+        "questions:",
+        "  - Does turn_end flush before stream close?",
+      ].join("\n"),
+    });
+    await client.call("runs.start", { campaignId: cmp.campaignId });
+
+    const end = Date.now() + 10_000;
+    while (!completedSeen && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(completedSeen, true, "Research run must complete");
+    assert.equal(
+      turnEndFlushedBeforeComplete,
+      true,
+      "runtime.ts onLiveEvent must return the emitRawLive promise so harness-libfx awaits turn_end before ending the turn",
+    );
+  } finally {
+    await rt.close();
+    await sql.end();
+    await rm(dataDir, { recursive: true, force: true });
   }
 });

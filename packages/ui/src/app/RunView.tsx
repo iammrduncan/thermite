@@ -8,6 +8,7 @@ import {
   BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
+  CircleAlertIcon,
   CopyIcon,
   GitBranchIcon,
   GitForkIcon,
@@ -36,7 +37,11 @@ import {
 } from "react";
 import * as Api from "./api.ts";
 import { BootstrapView } from "./BootstrapView.tsx";
-import { extractAttemptStepResults, shouldShowRuntimePrepareScreen } from "./bootstrap-helpers.ts";
+import {
+  extractAttemptStepResults,
+  runtimePrepareFailureKey,
+  shouldShowRuntimePrepareScreen,
+} from "./bootstrap-helpers.ts";
 import { LiveTracePanel, type SteeringDraftProps } from "./LiveTracePanel.tsx";
 import * as MP from "./ModelPicker.tsx";
 import {
@@ -602,24 +607,83 @@ function formatElapsedMmSs(startedAtMs: number, nowMs: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefresh: () => void }) {
+interface PrepareLogLine {
+  readonly id: number;
+  readonly text: string;
+  readonly stream?: "stdout" | "stderr";
+}
+
+function isPrepareBlockingNeed(need: Api.NeedSummary): boolean {
+  return (
+    /artifact_sync|prepare_runtime|runtime_prepare/i.test(need.needId) ||
+    /artifact_sync|prepare_runtime|runtime_prepare/i.test(need.kind) ||
+    /prepare_runtime|artifact.*(?:sync|stage|staging|checksum|sha-?256)|runtime.*prepare/i.test(
+      need.summary,
+    )
+  );
+}
+
+const LIVE_REFRESH_EVENT_KINDS = new Set(
+  "need.opened need.resolved run.status_changed attempt.submitted attempt.judged attempt.promoted attempt.invalidated control.blocked control.completed run.runtime_prepare_updated run.campaign_updated".split(
+    " ",
+  ),
+);
+
+const PREPARE_STAGE_FAIL_LABEL: Readonly<Record<string, string>> = {
+  prepare_artifacts: "Artifact sync failed",
+  prepare_image: "Image prepare failed",
+  allocate_device: "Device allocation failed",
+  verify_wall: "Wall verification failed",
+};
+
+function RuntimePreparingView({
+  run,
+  openNeeds,
+  canWriteRun,
+  busy,
+  onRefresh,
+  onRetryPrepare,
+  onEditRuntimeConfig,
+  onOpenRun,
+}: {
+  run: Api.RunDetail;
+  openNeeds: readonly Api.NeedSummary[];
+  canWriteRun: boolean;
+  busy: string;
+  onRefresh: () => void;
+  onRetryPrepare: () => void;
+  onEditRuntimeConfig: () => void;
+  onOpenRun: () => void;
+}) {
   const prep = run.runtimePrepare;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [liveStatus, setLiveStatus] = useState<Api.LiveStatus>("connecting");
-  const [logLines, setLogLines] = useState<string[]>([]);
+  const [logLines, setLogLines] = useState<PrepareLogLine[]>([]);
+  const [copiedLog, setCopiedLog] = useState(false);
+  const logLineSeqRef = useRef(0);
   const logRef = useRef<HTMLPreElement>(null);
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
 
+  const rt = run.runtime;
+  const mounts = rt?.mounts ?? [];
+  const prepArtifacts = prep?.artifacts ?? [];
+  const stage = prep?.stage ?? (prepArtifacts.length > 0 ? "prepare_artifacts" : "prepare_image");
+  const isPrepFailed = prep?.status === "failed";
+  const allReady = stage === "ready" && !isPrepFailed;
+
   useEffect(() => {
+    if (isPrepFailed || allReady) return;
+    setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [isPrepFailed, allReady]);
 
   useEffect(() => {
     let active = true;
     let lastRefreshAt = 0;
     let pendingRefreshTimer: number | null = null;
+    const seenSeqs = new Set<number>();
     setLogLines([]);
 
     const triggerRefresh = () => {
@@ -639,7 +703,11 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
       }
     };
 
-    const appendChunk = (data: unknown) => {
+    const appendChunk = (data: unknown, seq?: number) => {
+      if (seq !== undefined && Number.isFinite(seq)) {
+        if (seenSeqs.has(seq)) return;
+        seenSeqs.add(seq);
+      }
       if (!data || typeof data !== "object") return;
       const rec = data as Record<string, unknown>;
       const rawText =
@@ -647,16 +715,41 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
           ? rec.data
           : typeof rec.detail === "string"
             ? rec.detail
-            : typeof rec.message === "string"
-              ? rec.message
-              : "";
+            : typeof rec.summary === "string"
+              ? rec.summary
+              : typeof rec.message === "string"
+                ? rec.message
+                : "";
       if (!rawText) return;
+      const stream: "stdout" | "stderr" | undefined =
+        rec.stream === "stderr"
+          ? "stderr"
+          : rec.stream === "stdout"
+            ? "stdout"
+            : rec.status === "failed" ||
+                rec.type === "control.blocked" ||
+                rec.type === "control.error"
+              ? "stderr"
+              : undefined;
       const parts = rawText
         .split(/\r?\n/)
         .map((l) => l.trimEnd())
-        .filter(Boolean);
+        .filter(Boolean)
+        .map((text): PrepareLogLine => {
+          logLineSeqRef.current += 1;
+          return stream
+            ? { id: logLineSeqRef.current, text, stream }
+            : { id: logLineSeqRef.current, text };
+        });
       if (!parts.length) return;
       setLogLines((prev) => [...prev, ...parts].slice(-200));
+    };
+
+    const isPrepareLogPayload = (subject: string, obj: Record<string, unknown> | null): boolean => {
+      const t = typeof obj?.type === "string" ? obj.type : "";
+      if (subject.includes(".job") || t.includes("prepare_runtime")) return true;
+      if (t === "run.runtime_prepare_updated" && obj?.status === "failed") return true;
+      return false;
     };
 
     const unsub = Api.subscribeRunLive(
@@ -666,11 +759,20 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
         const obj =
           m.data && typeof m.data === "object" ? (m.data as Record<string, unknown>) : null;
         const t = typeof obj?.type === "string" ? obj.type : "";
-        if (m.subject.includes(".job") || t.includes("prepare_runtime")) {
-          appendChunk(m.data);
+        const liveSeq =
+          typeof m.seq === "number"
+            ? m.seq
+            : typeof obj?.liveSeq === "number"
+              ? obj.liveSeq
+              : undefined;
+        if (isPrepareLogPayload(m.subject, obj)) {
+          appendChunk(m.data, liveSeq);
         }
         if (
           t === "run.runtime_prepare_updated" ||
+          t === "run.status_changed" ||
+          t === "need.opened" ||
+          t === "need.resolved" ||
           (typeof obj?.data === "string" && obj.data.includes("[prepare_runtime]"))
         ) {
           triggerRefresh();
@@ -680,7 +782,13 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
       (snap) => {
         if (!active) return;
         for (const entry of snap.entries) {
-          if (entry.subject.includes(".job")) appendChunk(entry.data);
+          const obj =
+            entry.data && typeof entry.data === "object"
+              ? (entry.data as Record<string, unknown>)
+              : null;
+          if (isPrepareLogPayload(entry.subject, obj)) {
+            appendChunk(entry.data, entry.seq);
+          }
         }
       },
     );
@@ -697,6 +805,16 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
     };
   }, [run.runId]);
 
+  useEffect(() => {
+    if (!isPrepFailed || !prep?.detail) return;
+    const detail = prep.detail;
+    setLogLines((prev) => {
+      if (prev.length > 0) return prev;
+      logLineSeqRef.current += 1;
+      return [{ id: logLineSeqRef.current, text: detail, stream: "stderr" }];
+    });
+  }, [isPrepFailed, prep?.detail]);
+
   const logCount = logLines.length;
   useEffect(() => {
     if (logCount > 0 && logRef.current) {
@@ -705,10 +823,6 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
   }, [logCount]);
 
   const startedAtMs = prep?.startedAt ?? (Date.parse(run.createdAt) || nowMs);
-  const rt = run.runtime;
-  const mounts = rt?.mounts ?? [];
-  const prepArtifacts = prep?.artifacts ?? [];
-  const stage = prep?.stage ?? (prepArtifacts.length > 0 ? "prepare_artifacts" : "prepare_image");
   const showArtifactStage =
     stage === "prepare_artifacts" || prepArtifacts.length > 0 || mounts.length > 0;
   const activeStages = showArtifactStage
@@ -767,9 +881,23 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
   const activeArtRate = formatTransferRate(
     artifactRows.find((a) => a.stage === "downloading" && (a.rateBps ?? 0) > 0)?.rateBps,
   );
-  const elapsedLabel = formatElapsedMmSs(startedAtMs, nowMs);
-  const isPrepFailed = prep?.status === "failed";
-  const allReady = stage === "ready";
+  const elapsedEndMs = isPrepFailed || allReady ? (prep?.updatedAt ?? nowMs) : nowMs;
+  const elapsedLabel = formatElapsedMmSs(startedAtMs, elapsedEndMs);
+  const prepareBlockingNeed = openNeeds.find(
+    (n) => (!n.status || n.status === "open") && isPrepareBlockingNeed(n),
+  );
+  const errorDetail =
+    prep?.detail?.trim() ||
+    prepareBlockingNeed?.summary?.trim() ||
+    "Runtime preparation failed on the runner. Inspect the log tail below, adjust runtime config if needed, or retry.";
+  const extraNeedSummary =
+    prep?.detail?.trim() &&
+    prepareBlockingNeed?.summary?.trim() &&
+    prepareBlockingNeed.summary.trim() !== prep.detail.trim() &&
+    !prep.detail.includes(prepareBlockingNeed.summary.trim())
+      ? prepareBlockingNeed.summary.trim()
+      : "";
+
   const stepFlowItems: M.StepFlowItem[] = activeStages.map((st, idx) => {
     const status: M.StepFlowStatus = allReady
       ? "done"
@@ -782,7 +910,11 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
           : "pending";
     let detail: string = status === "done" ? "Complete" : status === "failed" ? "Failed" : "Queued";
     let progressPct: number | undefined;
-    if (st.id === "prepare_artifacts") {
+    if (status === "failed") {
+      detail = prep?.detail
+        ? prep.detail.slice(0, 64)
+        : (PREPARE_STAGE_FAIL_LABEL[st.id] ?? "Failed");
+    } else if (st.id === "prepare_artifacts") {
       if (status === "done") {
         detail =
           totalArtBytes > 0
@@ -799,13 +931,11 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
         } else {
           detail = "Resolving manifest";
         }
-      } else if (status === "failed") {
-        detail = prep?.detail ? prep.detail.slice(0, 48) : "Artifact sync failed";
       }
     } else if (status === "active") {
       detail =
         st.id === "prepare_image"
-          ? "Zero-secret online build"
+          ? "Pulling / building image"
           : st.id === "allocate_device"
             ? "Binding runner devices"
             : "Checking egress block";
@@ -837,6 +967,16 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
     };
   });
 
+  const handleCopyLog = () => {
+    const text = logLines.map((l) => l.text).join("\n");
+    if (!text) return;
+    void M.copyText(text).then((ok) => {
+      if (!ok) return;
+      setCopiedLog(true);
+      window.setTimeout(() => setCopiedLog(false), 2000);
+    });
+  };
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div
@@ -847,11 +987,30 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex min-w-0 flex-col gap-1">
               <div className="flex flex-wrap items-center gap-2">
-                <LoaderCircleIcon className="size-4 animate-spin text-brand-accent" />
+                {isPrepFailed ? (
+                  <CircleAlertIcon
+                    className="size-4 shrink-0 text-wrong"
+                    aria-hidden="true"
+                    data-testid="runtime-prepare-failed-icon"
+                  />
+                ) : allReady ? (
+                  <CheckIcon className="size-4 shrink-0 text-good" aria-hidden="true" />
+                ) : (
+                  <LoaderCircleIcon
+                    className="size-4 shrink-0 animate-spin text-brand-accent"
+                    aria-hidden="true"
+                  />
+                )}
                 <h2 className="text-base font-semibold text-foreground">
-                  {stage === "prepare_artifacts"
-                    ? "Staging & verifying artifacts"
-                    : "Preparing runtime image"}
+                  {isPrepFailed
+                    ? stage === "prepare_artifacts"
+                      ? "Artifact staging failed"
+                      : "Runtime prepare failed"
+                    : allReady
+                      ? "Runtime ready"
+                      : stage === "prepare_artifacts"
+                        ? "Staging & verifying artifacts"
+                        : "Preparing runtime image"}
                   {prep?.machineId ? (
                     <>
                       {" "}
@@ -859,7 +1018,11 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                     </>
                   ) : null}
                 </h2>
-                <P.Badge variant="outline" className="font-mono text-xs tabular-nums">
+                <P.Badge
+                  variant="outline"
+                  data-testid="runtime-prepare-elapsed"
+                  className="font-mono text-xs tabular-nums"
+                >
                   {elapsedLabel}
                 </P.Badge>
                 {storageTargetLabel && (
@@ -873,9 +1036,11 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                 )}
               </div>
               <p className="text-xs text-quiet">
-                {showArtifactStage
-                  ? "Stages and verifies read-only artifacts and the runtime image before attempts start (or after a Tier 3 runtime edit). Offline execution stays blocked until digests are verified."
-                  : "Runs once per OCI digest before Attempt 1 (or after a Tier 3 runtime edit), then caches locally on the runner. Attempts stay blocked until the digest is pinned and the offline wall is verified."}
+                {isPrepFailed
+                  ? "Preparation stopped before execution. You remain on this screen with the live runner log preserved so you can inspect the failure and retry in place."
+                  : showArtifactStage
+                    ? "Stages and verifies read-only artifacts and the runtime image before attempts start (or after a Tier 3 runtime edit). Offline execution stays blocked until digests are verified."
+                    : "Runs once per OCI digest before Attempt 1 (or after a Tier 3 runtime edit), then caches locally on the runner. Attempts stay blocked until the digest is pinned and the offline wall is verified."}
               </p>
             </div>
             <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-quiet">
@@ -899,6 +1064,58 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
               steps={stepFlowItems}
             />
           </div>
+
+          {/* Inline failure diagnostics & single set of recovery actions */}
+          {isPrepFailed && (
+            <M.Callout
+              tone="wrong"
+              data-testid="prepare-error-callout"
+              eyebrow={`prepare_runtime failed · stage: ${stage}`}
+              title={
+                stage === "prepare_artifacts"
+                  ? "Artifact staging failed"
+                  : "Runtime preparation failed"
+              }
+              action={
+                <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                  {canWriteRun && (
+                    <M.Act
+                      look="main"
+                      data-testid="prepare-retry-btn"
+                      disabled={Boolean(busy)}
+                      onClick={onRetryPrepare}
+                      className="h-7.5 px-2.5 text-xs"
+                    >
+                      {busy === "retry-prepare" ? "Retrying…" : "Retry prepare"}
+                    </M.Act>
+                  )}
+                  {canWriteRun && (
+                    <M.Act
+                      data-testid="prepare-edit-config-btn"
+                      disabled={Boolean(busy)}
+                      onClick={onEditRuntimeConfig}
+                      className="h-7.5 px-2.5 text-xs"
+                    >
+                      Edit runtime config
+                    </M.Act>
+                  )}
+                  <M.Act
+                    look="text"
+                    data-testid="prepare-open-run-btn"
+                    onClick={onOpenRun}
+                    className="h-7.5 px-2 text-xs"
+                  >
+                    Open run
+                  </M.Act>
+                </div>
+              }
+            >
+              <div className="flex flex-col gap-1">
+                <span>{errorDetail}</span>
+                {extraNeedSummary && <span className="text-quiet">{extraNeedSummary}</span>}
+              </div>
+            </M.Callout>
+          )}
 
           {/* Per-artifact staging & SHA-256 verification progress */}
           {showArtifactStage && artifactRows.length > 0 && (
@@ -1024,7 +1241,7 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
                 {rt?.maxProcs ?? Api.DEFAULT_RUNTIME_MAX_PROCS} pids · --network=none
               </span>
             </div>
-            {prep?.detail && <div className="text-quiet">{prep.detail}</div>}
+            {!isPrepFailed && prep?.detail && <div className="text-quiet">{prep.detail}</div>}
           </div>
         </section>
 
@@ -1034,7 +1251,34 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
             <span className="text-xs font-semibold text-foreground">
               Runner <span className="font-mono">prepare_runtime</span> log
             </span>
-            <span className="font-mono text-[11px] text-quiet">online · zero secrets</span>
+            <div className="flex items-center gap-2.5">
+              <span
+                data-testid="runtime-prepare-log-status"
+                className={`font-mono text-[11px] tabular-nums ${
+                  isPrepFailed
+                    ? "font-semibold text-wrong"
+                    : allReady
+                      ? "font-semibold text-good"
+                      : "text-quiet"
+                }`}
+              >
+                {(() => {
+                  const state = isPrepFailed ? "failed" : allReady ? "ready" : "streaming";
+                  return logLines.length > 0
+                    ? `${logLines.length} ${logLines.length === 1 ? "line" : "lines"} · ${state}`
+                    : state[0]?.toUpperCase() + state.slice(1);
+                })()}
+              </span>
+              {logLines.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleCopyLog}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-sm font-sans text-[11px] font-medium text-soft outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {copiedLog ? "Copied" : "Copy log"}
+                </button>
+              )}
+            </div>
           </div>
           <pre
             ref={logRef}
@@ -1042,7 +1286,16 @@ function RuntimePreparingView({ run, onRefresh }: { run: Api.RunDetail; onRefres
             className="m-0 max-h-[300px] overflow-auto bg-background px-3.5 py-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-soft"
           >
             {logLines.length > 0
-              ? logLines.join("\n")
+              ? logLines.map((line, i) => (
+                  <span
+                    key={line.id}
+                    data-log-stream={line.stream ?? "stdout"}
+                    className={line.stream === "stderr" ? "text-wrong" : undefined}
+                  >
+                    {line.text}
+                    {i < logLines.length - 1 ? "\n" : ""}
+                  </span>
+                ))
               : prep?.detail ||
                 "Waiting for runner prepare_runtime output (pulling or building image digest)…"}
           </pre>
@@ -1741,6 +1994,7 @@ export function RunView({
   const [configOpen, setConfigOpen] = useState(false);
   const [configFocusSection, setConfigFocusSection] = useState<ConfigFocusSection | null>(null);
   const [localPendingRev, setLocalPendingRev] = useState<PendingCampaignRevisionInfo | null>(null);
+  const [dismissedFailedPrepKey, setDismissedFailedPrepKey] = useState("");
   const deepLinkAppliedRef = useRef("");
   const [inspectorOpen, setInspectorOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 768,
@@ -1800,6 +2054,15 @@ export function RunView({
   const run = view.data?.run ?? null;
   const isBootstrapMode =
     run?.status === "bootstrapping" || run?.status === "awaiting_confirmation";
+  const rawAttempts = view.data?.attempts ?? [];
+  const latestAttemptEpoch = rawAttempts.reduce((m, a) => Math.max(m, a.judgeEpoch ?? 1), 0);
+  const isRuntimePreparing =
+    !isBootstrapMode &&
+    shouldShowRuntimePrepareScreen(run, rawAttempts.length, {
+      ...(rawAttempts.length > 0 ? { latestAttemptEpoch } : {}),
+      ...(dismissedFailedPrepKey ? { dismissedFailedPrepKey } : {}),
+    });
+  const isPrepFailed = isRuntimePreparing && run?.runtimePrepare?.status === "failed";
 
   const openNeeds = view.data?.openNeeds ?? [];
   const persistedEvents = view.data?.events ?? [];
@@ -1807,22 +2070,78 @@ export function RunView({
   const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
   const catalog = view.data?.catalog;
 
-  const handleControlBlocked = useCallback((msg: Api.LiveMessage) => {
-    setBlockedLiveMsgs((prev) => [...prev.slice(-19), msg]);
+  const liveRefreshRef = useRef<{ lastAt: number; timer: number | null }>({
+    lastAt: 0,
+    timer: null,
+  });
+  const viewRefreshRef = useRef(view.refresh);
+  viewRefreshRef.current = view.refresh;
+
+  const scheduleLiveRefresh = useCallback(() => {
+    const tr = liveRefreshRef.current;
+    const elapsed = Date.now() - tr.lastAt;
+    if (elapsed >= 1000) {
+      tr.lastAt = Date.now();
+      void viewRefreshRef.current();
+    } else if (tr.timer === null) {
+      tr.timer = window.setTimeout(() => {
+        tr.timer = null;
+        tr.lastAt = Date.now();
+        void viewRefreshRef.current();
+      }, 1000 - elapsed);
+    }
   }, []);
 
-  const handleLiveReconnect = useCallback(() => {
-    void view.refresh();
-  }, [view]);
+  const handleControlBlocked = useCallback(
+    (msg: Api.LiveMessage) => {
+      setBlockedLiveMsgs((prev) => [...prev.slice(-19), msg]);
+      scheduleLiveRefresh();
+    },
+    [scheduleLiveRefresh],
+  );
+  const handleLiveReconnect = useCallback(() => void view.refresh(), [view]);
 
   const liveStore = useRunLiveStore({
     runId,
-    enabled: !isBootstrapMode,
+    enabled: Boolean(run) && !isBootstrapMode && !isRuntimePreparing,
     persistedEvents,
     persistedRunId: view.data?.run.runId,
     onControlBlocked: handleControlBlocked,
     onReconnect: handleLiveReconnect,
   });
+
+  useEffect(() => {
+    const liveIds = () =>
+      liveStore
+        .getSnapshot()
+        .events.filter((e) => !e.subject.startsWith("domain."))
+        .map((e) => e.id);
+    let seen = new Set(liveIds());
+    const unsub = liveStore.subscribe(() => {
+      const evs = liveStore.getSnapshot().events;
+      if (evs.length === 0) {
+        seen.clear();
+        return;
+      }
+      let refresh = false;
+      for (let i = evs.length - 1; i >= 0; i -= 1) {
+        const ev = evs[i];
+        if (!ev || ev.subject.startsWith("domain.")) continue;
+        if (seen.has(ev.id)) break;
+        seen.add(ev.id);
+        if (LIVE_REFRESH_EVENT_KINDS.has(ev.kind)) refresh = true;
+      }
+      if (seen.size > 2500) seen = new Set(liveIds());
+      if (refresh) scheduleLiveRefresh();
+    });
+    return () => {
+      unsub();
+      if (liveRefreshRef.current.timer !== null) {
+        window.clearTimeout(liveRefreshRef.current.timer);
+        liveRefreshRef.current.timer = null;
+      }
+    };
+  }, [liveStore, scheduleLiveRefresh]);
 
   useEffect(() => {
     if (!runId) return;
@@ -1844,6 +2163,7 @@ export function RunView({
     setConfigOpen(false);
     setConfigFocusSection(null);
     setLocalPendingRev(null);
+    setDismissedFailedPrepKey("");
     deepLinkAppliedRef.current = "";
     diffRequestedRef.current.clear();
   }, [runId]);
@@ -2332,7 +2652,7 @@ export function RunView({
       storageKey="run-inspector"
       defaultWidth="390px"
       minWidth={320}
-      maxWidth={560}
+      maxWidth={800}
     >
       <div className="flex min-h-[42px] flex-none items-center justify-between gap-2 border-b bg-background px-3">
         <div className="min-w-0 flex-1 overflow-x-auto [&_[role=tab]]:h-auto [&_[role=tab]]:min-h-[41px] [&_[role=tab]]:text-xs [&_[role=tablist]]:flex-nowrap [&_[role=tablist]]:gap-x-3.5 [&_[role=tablist]]:border-b-0">
@@ -2472,6 +2792,19 @@ export function RunView({
     const detected = detectPendingCampaignRevision(run, chronologicalAttempts, persistedEvents);
     if (detected) return detected;
     if (localPendingRev && run?.status === "running") {
+      if (
+        typeof run.activeCampaignRevision === "number" &&
+        run.activeCampaignRevision >= localPendingRev.revision
+      ) {
+        return null;
+      }
+      const hasPersistedUpdate = persistedEvents.some(
+        (e) =>
+          e.type === "run.campaign_updated" &&
+          typeof e.payload.revision === "number" &&
+          e.payload.revision >= localPendingRev.revision,
+      );
+      if (hasPersistedUpdate) return null;
       const latestAttRev = chronologicalAttempts.reduce(
         (m, a) => Math.max(m, a.campaignRevision ?? 0),
         0,
@@ -2505,7 +2838,12 @@ export function RunView({
 
   const handleConfigSaved = useCallback(
     (res: Api.UpdateRunCampaignResult, usedApplyMode: Api.ModelApplyMode) => {
-      if (usedApplyMode === "next_attempt" && res.status === "running" && res.changed) {
+      if (
+        usedApplyMode === "next_attempt" &&
+        res.status === "running" &&
+        res.changed &&
+        !res.epochBumped
+      ) {
         setLocalPendingRev({
           revision: res.revision,
           judgeEpoch: res.judgeEpoch,
@@ -2780,6 +3118,18 @@ export function RunView({
     </P.Popover>
   ) : null;
 
+  const configMenuTitle = pendingConfigRev
+    ? `Config revision ${pendingConfigRev.revision} is queued and will apply after the current attempt finishes on rev ${pendingConfigRev.activeRevision}`
+    : "Inspect or edit run configuration";
+  const queuedConfigTag = pendingConfigRev ? (
+    <span
+      data-testid="config-queued-label"
+      className="ml-auto inline-flex h-5 items-center rounded-sm border border-working-edge bg-working-tint px-1.5 font-mono text-[10.5px] font-medium text-working tabular-nums"
+    >
+      Queued rev {pendingConfigRev.revision}
+    </span>
+  ) : null;
+
   const runOverflowMenu = run ? (
     <P.DropdownMenu>
       <P.DropdownMenuTrigger asChild>
@@ -2791,13 +3141,6 @@ export function RunView({
           className="relative inline-flex size-7.5 cursor-pointer items-center justify-center rounded-md border border-edge bg-background text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           <MoreHorizontalIcon className="size-4" aria-hidden="true" />
-          {pendingConfigRev && (
-            <M.Dot
-              tone="working"
-              className="absolute top-1 right-1 size-1.5"
-              data-testid="more-pending-dot"
-            />
-          )}
         </button>
       </P.DropdownMenuTrigger>
       <P.DropdownMenuContent
@@ -2806,14 +3149,13 @@ export function RunView({
       >
         <P.DropdownMenuItem
           data-testid="menu-item-config"
+          title={configMenuTitle}
           onSelect={() => openConfigSheet("paths")}
           className="h-9 gap-2 rounded-none px-3.5 text-xs font-medium [&_svg]:size-3.5 [&_svg]:text-quiet"
         >
           <SlidersHorizontalIcon aria-hidden="true" />
           <span>Config</span>
-          {pendingConfigRev && (
-            <M.Dot tone="working" className="ml-auto size-1.5" data-testid="config-pending-dot" />
-          )}
+          {queuedConfigTag}
         </P.DropdownMenuItem>
         <P.DropdownMenuItem
           data-testid="menu-item-history"
@@ -2896,14 +3238,17 @@ export function RunView({
           className="relative inline-flex size-7.5 cursor-pointer items-center justify-center rounded-md border border-edge bg-background text-soft outline-none transition-colors hover:bg-chosen hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           <MoreHorizontalIcon className="size-4" aria-hidden="true" />
-          {pendingConfigRev && <M.Dot tone="working" className="absolute top-1 right-1 size-1.5" />}
         </button>
       </P.DropdownMenuTrigger>
       <P.DropdownMenuContent align="end" className="min-w-[200px]">
-        <P.DropdownMenuItem onSelect={() => openConfigSheet("paths")}>
+        <P.DropdownMenuItem
+          data-testid="menu-item-config"
+          title={configMenuTitle}
+          onSelect={() => openConfigSheet("paths")}
+        >
           <SlidersHorizontalIcon className="size-3.5 text-quiet" aria-hidden="true" />
           <span>Config</span>
-          {pendingConfigRev && <M.Dot tone="working" className="ml-auto size-1.5" />}
+          {queuedConfigTag}
         </P.DropdownMenuItem>
         <P.DropdownMenuItem onSelect={() => openConfigSheet("history")}>
           <HistoryIcon className="size-3.5 text-quiet" aria-hidden="true" />
@@ -3021,6 +3366,26 @@ export function RunView({
     await client.call("runs.resume", { runId });
   });
 
+  const handleRetryPrepare = act("retry-prepare", async () => {
+    setDismissedFailedPrepKey("");
+    const blockingNeeds = openNeeds.filter(
+      (n) => (!n.status || n.status === "open") && isPrepareBlockingNeed(n),
+    );
+    for (const need of blockingNeeds) {
+      await client
+        .call("needs.resolve", {
+          needId: need.needId,
+          runId: need.runId,
+          resolution: "resume",
+          note: "Retrying runtime preparation",
+        })
+        .catch(() => {
+          // Need may already be resolved concurrently; still attempt runs.resume below.
+        });
+    }
+    await client.call("runs.resume", { runId });
+  });
+
   const hasAlerts = Boolean(modelError || (configError && !isBootstrapMode) || actErr);
   const alertBanners = hasAlerts ? (
     <div className="flex flex-col gap-2.5" data-testid="run-alert-banners">
@@ -3082,15 +3447,6 @@ export function RunView({
     : breakerStatus.deltaTone !== "none"
       ? breakerStatus.deltaTone
       : "good";
-  const latestAttemptEpoch = chronologicalAttempts.reduce(
-    (m, a) => Math.max(m, a.judgeEpoch ?? 1),
-    0,
-  );
-  const isRuntimePreparing =
-    !isBootstrapMode &&
-    shouldShowRuntimePrepareScreen(run, chronologicalAttempts.length, {
-      ...(chronologicalAttempts.length > 0 ? { latestAttemptEpoch } : {}),
-    });
   const isFocusedSetupScreen = isBootstrapMode || isRuntimePreparing;
   const activeRuntimeDigest =
     run?.runtimeImageDigest ?? run?.runtimePrepare?.imageDigest ?? undefined;
@@ -3115,7 +3471,15 @@ export function RunView({
                 {shortId(runId, 14)}
               </span>
               {isRuntimePreparing ? (
-                <M.Status tone="working">Preparing runtime</M.Status>
+                isPrepFailed ? (
+                  <M.Status tone="wrong" data-testid="runtime-prepare-status">
+                    Prepare failed
+                  </M.Status>
+                ) : (
+                  <M.Status tone="working" data-testid="runtime-prepare-status">
+                    Preparing runtime
+                  </M.Status>
+                )
               ) : (
                 <M.Status tone={isBlocked ? "needs" : Api.runTone(run.status)}>
                   {isBlocked ? "Blocked" : capitalizeStatus(run.status)}
@@ -3134,28 +3498,30 @@ export function RunView({
         actions={
           run ? (
             isRuntimePreparing ? (
-              <>
-                {run.status === "running" && canWriteRun && (
-                  <M.Act
-                    icon={PauseIcon}
-                    disabled={Boolean(busy)}
-                    onClick={life("runs.pause")}
-                    className="h-7.5 px-2.5 text-xs"
-                  >
-                    Pause
-                  </M.Act>
-                )}
-                {canWriteRun && (
-                  <M.Act
-                    look="red"
-                    disabled={Boolean(busy)}
-                    onClick={() => setConfirmClose(true)}
-                    className="h-7.5 px-2.5 text-xs"
-                  >
-                    Cancel
-                  </M.Act>
-                )}
-              </>
+              isPrepFailed ? undefined : (
+                <>
+                  {run.status === "running" && canWriteRun && (
+                    <M.Act
+                      icon={PauseIcon}
+                      disabled={Boolean(busy)}
+                      onClick={life("runs.pause")}
+                      className="h-7.5 px-2.5 text-xs"
+                    >
+                      Pause
+                    </M.Act>
+                  )}
+                  {canWriteRun && (
+                    <M.Act
+                      look="red"
+                      disabled={Boolean(busy)}
+                      onClick={() => setConfirmClose(true)}
+                      className="h-7.5 px-2.5 text-xs"
+                    >
+                      Cancel
+                    </M.Act>
+                  )}
+                </>
+              )
             ) : isMobile && tab === "live" ? (
               <>
                 {rulesPopover}
@@ -3326,7 +3692,7 @@ export function RunView({
           ) : undefined
         }
       >
-        {pendingConfigRev && (
+        {pendingConfigRev && !isRuntimePreparing && (
           <M.Callout
             tone="neutral"
             data-testid="pending-config-banner"
@@ -3552,11 +3918,19 @@ export function RunView({
           {alertBanners && <div className="shrink-0 px-5 pt-3">{alertBanners}</div>}
           <RuntimePreparingView
             run={run}
+            openNeeds={openNeeds}
+            canWriteRun={canWriteRun}
+            busy={busy}
             onRefresh={() => {
               notifyRunsChanged();
               onRunsChanged?.();
               void view.refresh();
             }}
+            onRetryPrepare={handleRetryPrepare}
+            onEditRuntimeConfig={() => openConfigSheet("runtime")}
+            onOpenRun={() =>
+              setDismissedFailedPrepKey(runtimePrepareFailureKey(runId, run.runtimePrepare))
+            }
           />
         </>
       )}
@@ -4020,6 +4394,7 @@ export function RunView({
           providers={providers}
           catalog={catalog}
           configError={configError}
+          pendingConfigRev={pendingConfigRev}
           initialFocusSection={configFocusSection}
           onSaved={handleConfigSaved}
           onNavigate={onNavigate}

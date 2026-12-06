@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import type { DomainEvent, StoredEvent } from "@thermite/core/machine";
 import {
   applySnapshot,
+  classifyEventCategory,
   createInitialThreadState,
   DEFAULT_MAX_EVENTS,
   DEFAULT_MAX_REASONING_BYTES,
@@ -16,6 +17,8 @@ import {
   reduceLiveBatch,
   reduceLiveMessage,
   seedPersistedEvents,
+  selectActiveRunnerJob,
+  selectEventCategoryCounts,
   selectEventRows,
   selectLanes,
   selectTurnsForLane,
@@ -696,11 +699,16 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     const l1 = selectTurnsForLane(s, "lane-1");
     assert.ok(l1.some((t) => t.source === "domain" && t.text.includes("SIMD matmul")));
     assert.ok(l1.some((t) => t.badge === "improve") && l1.some((t) => t.badge === "Promoted"));
-    assert.ok(
-      l1.some((t) => t.badge === "Needs input") &&
-        l1.some((t) => t.badge === "Resolved") &&
-        l1.some((t) => t.badge === "completed"),
+    // Run-wide lifecycle events (need.opened/resolved, run.status_changed) live strictly in Events view
+    assert.equal(
+      l1.some(
+        (t) => t.badge === "Needs input" || t.badge === "Resolved" || t.badge === "completed",
+      ),
+      false,
     );
+    assert.ok(s.events.some((e) => e.kind === "need.opened" && e.category === "needs"));
+    assert.ok(s.events.some((e) => e.kind === "need.resolved" && e.category === "needs"));
+    assert.ok(s.events.some((e) => e.kind === "run.status_changed" && e.category === "control"));
     assert.ok(selectTurnsForLane(s, "advisor").some((t) => t.text.includes("Unroll by 4")));
   });
 
@@ -1030,13 +1038,13 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     const l1 = selectTurnsForLane(s, "lane-1");
     assert.deepEqual(
       l1.map((t) => t.kind),
-      ["agent", "milestone", "milestone", "operator", "agent"],
+      ["agent", "operator", "agent"],
     );
     for (let i = 1; i < l1.length; i += 1) {
       assert.ok((l1[i - 1]?.startedAtMs ?? 0) <= (l1[i]?.startedAtMs ?? 0));
     }
-    const [seg1, resolved, , , seg2] = l1;
-    assert.ok(seg1 && resolved?.badge === "Resolved" && seg2);
+    const [seg1, steer, seg2] = l1;
+    assert.ok(seg1 && steer?.kind === "operator" && seg2);
     assert.equal(seg1.status, "done");
     const preTools = seg1.steps.filter((st): st is ThreadToolCall => st.type === "tool");
     assert.deepEqual(
@@ -1057,17 +1065,19 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.ok(seg2.steps.some((st) => st.type === "tool" && st.id === "c-post" && st.interrupted));
     assert.ok(seg2.steps.some((st) => st.type === "reasoning" && st.text === "Applying tile 16"));
     assert.ok(seg2.notices.some((n) => n.kind === "provider_wait" && n.atMs === 1070));
-    assert.ok(l1.indexOf(seg2) > l1.indexOf(resolved));
+    assert.ok(l1.indexOf(seg2) > l1.indexOf(steer));
+    assert.ok(s.events.some((e) => e.kind === "need.resolved" && e.category === "needs"));
+    assert.ok(s.events.some((e) => e.kind === "run.status_changed" && e.category === "control"));
 
-    // Late tool_end after continuation already opened resolves in place without re-streaming seg1
+    // Late tool_end after an operator steer continuation resolves in place without re-streaming seg1
     const sLate = reduceLiveBatch(
       createInitialThreadState(),
       [
         w({ type: "tool_start", callId: "c-late", name: "grep" }, 2000, "s2"),
         msg(
-          { type: "need.resolved", runId: "run_1", needId: "n-late", resolution: "approve" },
+          { laneId: "lane-1", data: "Check grep hits", actor: "owner", delivery: "live" },
           2010,
-          "need",
+          "terminal",
         ),
         w({ type: "reasoning_delta", delta: "Still thinking" }, 2020, "s2"),
         w(
@@ -1180,18 +1190,19 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     ] as const) {
       assert.equal(
         state.turns.length,
-        2,
-        `${label}: expected only need.resolved + run.status_changed turns`,
+        0,
+        `${label}: run-wide need/status/usage/job events must stay strictly out of Agent turns`,
       );
-      const resolved = state.turns.filter((t) => t.kind === "milestone" && t.badge === "Resolved");
-      assert.equal(resolved.length, 1, `${label}: expected 1 Resolved milestone`);
-      assert.equal(resolved[0]?.tone, "good");
-      assert.match(resolved[0]?.text ?? "", /Need resolved \(dismiss\): Handled/);
-      assert.ok(resolved[0]?.body?.includes("n42"), `${label}: milestone must keep body`);
+      const resolvedEvents = state.events.filter((e) => e.kind === "need.resolved");
       assert.equal(
-        state.turns.some((t) => /need\.resolved \(need\)|usage\.recorded|job\./.test(t.text)),
-        false,
+        resolvedEvents.length,
+        1,
+        `${label}: expected 1 deduplicated need.resolved event`,
       );
+      assert.equal(resolvedEvents[0]?.tone, "good");
+      assert.equal(resolvedEvents[0]?.category, "needs");
+      assert.match(resolvedEvents[0]?.summary ?? "", /Need resolved \(dismiss\): Handled/);
+      assert.ok(resolvedEvents[0]?.body?.includes("n42"), `${label}: event must keep body`);
       assert.equal(state.events.length, 5, `${label}: expected 5 deduplicated event rows`);
     }
   });
@@ -1282,15 +1293,13 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
         ),
       );
     }
+    // Because need.resolved no longer enters Agent turns, sa2 stays unshattered as one streaming turn!
     const a2Segs = selectTurnsForLane(persistedFirst, "lane-1").filter(
       (t) => t.kind === "agent" && t.attemptId === "a2",
     );
     assert.deepEqual(
       a2Segs.map((t) => [t.startedAtMs, t.text]),
-      [
-        [3000, "Before need "],
-        [4000, "After need"],
-      ],
+      [[3000, "Before need After need"]],
     );
   });
 
@@ -1344,9 +1353,231 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     assert.equal(rows[1]?.summary, "warning: unused variable");
     assert.equal(rows[1]?.tone, "needs");
     assert.equal(rows[2]?.kind, "prepare_runtime");
+    assert.equal(rows[2]?.category, "jobs");
     assert.equal(
       rows.some((r) => r.summary.includes("notify_live")),
       false,
     );
+    assert.equal(s.turns.length, 0);
+  });
+
+  it("enforces strict Agent-only allowlist: 150 .job stderr chunks + kb/prepare/need/control events never enter turns, evict, or shatter active agent turns", () => {
+    const msgs: LiveMessage[] = [
+      msg(
+        {
+          type: "reasoning_delta",
+          delta: "Planning kernel optimization ",
+          sessionId: "s-live",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a-live",
+        },
+        1000,
+      ),
+      msg(
+        {
+          type: "text_delta",
+          delta: "Part 1 ",
+          sessionId: "s-live",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a-live",
+        },
+        1010,
+      ),
+    ];
+    for (let i = 0; i < 150; i += 1) {
+      msgs.push(
+        msg(
+          {
+            jobId: "job:run_1:eval_1",
+            machineId: "gpu-node-01",
+            stream: "stderr",
+            data: `ptxas info : register line ${i}\n`,
+          },
+          1020 + i,
+          "job",
+        ),
+      );
+    }
+    msgs.push(
+      msg(
+        { type: "kb.index_requested", itemId: 7, collectionId: "notes", title: "Kernel notes" },
+        1300,
+        "kb",
+      ),
+      msg(
+        {
+          type: "run.runtime_prepare_updated",
+          status: "failed",
+          stage: "prepare_artifacts",
+          machineId: "gpu-node-01",
+          detail: "HTTP 502",
+        },
+        1310,
+        "status",
+      ),
+      msg({ type: "notify_live", status: "paused", summary: "Noise" }, 1320, "run"),
+      msg({ type: "baseline_drift_warning", summary: "Baseline drifted" }, 1330, "control"),
+      msg(
+        { type: "need.opened", needId: "n-1", kind: "custom", summary: "Need input" },
+        1340,
+        "need",
+      ),
+      msg(
+        { type: "control.blocked", reason: "artifact_sync_failed", summary: "Sync failed" },
+        1350,
+        "control",
+      ),
+      msg({ type: "machine.wall_checked", machineId: "gpu-node-01", ok: true }, 1360, "machine"),
+      // Unattributed verdict without laneId or known attemptLane must stay out of state.turns
+      msg(
+        { type: "attempt.judged", attemptId: "orphan-att", verdict: { outcome: "pass" } },
+        1370,
+        "judge",
+      ),
+      // Continuation delta on active agent turn must stay in the SAME unshattered turn!
+      msg(
+        {
+          type: "text_delta",
+          delta: "Part 2.",
+          sessionId: "s-live",
+          role: "worker",
+          laneId: "lane-1",
+          attemptId: "a-live",
+        },
+        1400,
+      ),
+    );
+
+    const s = reduceLiveBatch(createInitialThreadState(), msgs, 1000);
+    const l1 = selectTurnsForLane(s, "lane-1");
+    assert.equal(s.turns.length, 1, "only the real agent turn should enter state.turns");
+    assert.equal(l1.length, 1, "active agent turn must not be evicted or shattered");
+    assert.equal(l1[0]?.text, "Part 1 Part 2.");
+    assert.equal(l1[0]?.status, "streaming");
+    assert.equal(s.activeTurnBySession["s-live"], l1[0]?.id);
+
+    // Consecutive 150 .job stderr chunks coalesce into 1 expandable Jobs event row
+    const jobsOnly = selectEventRows(s, { category: "jobs" });
+    assert.equal(jobsOnly.rows.length, 1);
+    assert.equal(jobsOnly.rows[0]?.coalescedCount, 150);
+    assert.equal(jobsOnly.rows[0]?.stream, "stderr");
+    assert.equal(jobsOnly.rows[0]?.jobId, "job:run_1:eval_1");
+    assert.match(jobsOnly.rows[0]?.summary ?? "", /ptxas info : register line 0 \(\+149 lines\)/);
+    assert.ok(jobsOnly.rows[0]?.body?.includes("register line 0"));
+
+    // Event categories & counts are accurate
+    const counts = selectEventCategoryCounts(s);
+    assert.equal(counts.jobs, 1);
+    assert.equal(counts.kb, 1);
+    assert.equal(counts.needs, 1);
+    assert.equal(counts.machines, 1);
+    assert.equal(counts.control, 4); // runtime_prepare_updated, notify_live, baseline_drift_warning, control.blocked
+    assert.ok(counts.agent >= 4); // reasoning_delta, text_delta (2), orphan attempt.judged
+    assert.equal(
+      counts.all,
+      counts.agent + counts.jobs + counts.control + counts.kb + counts.needs + counts.machines,
+    );
+    assert.equal(selectEventRows(s, { category: "kb" }).rows[0]?.kind, "kb.index_requested");
+    assert.equal(selectEventRows(s, { category: "needs" }).rows[0]?.kind, "need.opened");
+    assert.equal(
+      selectEventRows(s, { category: "machines" }).rows[0]?.kind,
+      "machine.wall_checked",
+    );
+    assert.equal(classifyEventCategory("run.runtime_prepare_updated"), "control");
+  });
+
+  it("preserves persisted advisor.completed full findings alongside live summary (MED-04) and isolates bootstrap turns (MED-03)", () => {
+    let s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          {
+            type: "text_delta",
+            delta: "Inspecting repo...",
+            sessionId: "boot-r1-1",
+            role: "advisor",
+          },
+          1000,
+          "bootstrap.harness",
+        ),
+        msg(
+          { type: "advisor.completed", role: "teacher", targetId: "a1", directiveCount: 1 },
+          2000,
+          "advisor",
+        ),
+      ],
+      1000,
+    );
+    // Bootstrap harness turn stays isolated from advisor and agent lanes
+    assert.equal(selectTurnsForLane(s, "bootstrap").length, 1);
+    assert.equal(selectTurnsForLane(s, "bootstrap")[0]?.text, "Inspecting repo...");
+    assert.equal(
+      selectTurnsForLane(s, "advisor").some((t) => t.text.includes("Inspecting repo")),
+      false,
+    );
+    assert.equal(selectTurnsForLane(s, "agent").length, 0);
+
+    // Persisted full advisor.completed must NOT be suppressed by prior live summary
+    s = seedPersistedEvents(
+      s,
+      [
+        {
+          seq: 20,
+          at: 2050,
+          type: "advisor.completed",
+          runId: "r1",
+          payload: {
+            role: "teacher",
+            targetId: "a1",
+            finding: { kind: "insight", summary: "Bank conflict on tile K=32" },
+            directives: [{ kind: "focus", instruction: "Pad shared memory stride by +8" }],
+          },
+        },
+      ],
+      2050,
+    );
+    const advTurns = selectTurnsForLane(s, "advisor");
+    assert.ok(
+      advTurns.some((t) => t.text.includes("Bank conflict on tile K=32")),
+      "persisted full advisor finding must not be suppressed by live summary",
+    );
+    assert.ok(advTurns.some((t) => t.text.includes("Pad shared memory stride by +8")));
+  });
+
+  it("tracks active runner job evaluation accurately via selectActiveRunnerJob", () => {
+    let s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          {
+            type: "job.dispatched",
+            jobId: "job-eval-1",
+            machineId: "gpu-node-01",
+            attemptId: "a2",
+            laneId: "lane-1",
+          },
+          3000,
+          "job",
+        ),
+      ],
+      3000,
+    );
+    const active = selectActiveRunnerJob(s, "lane-1");
+    assert.ok(active);
+    assert.equal(active.jobId, "job-eval-1");
+    assert.equal(active.laneKey, "lane-1");
+
+    s = reduceLiveMessage(
+      s,
+      msg(
+        { type: "job.finished", jobId: "job-eval-1", machineId: "gpu-node-01", outcome: "ok" },
+        4000,
+        "job",
+      ),
+      4000,
+    );
+    assert.equal(selectActiveRunnerJob(s, "lane-1"), null);
   });
 });

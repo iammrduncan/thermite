@@ -23,6 +23,7 @@ import {
   createControlDoor,
   createRestHandler,
   flatHeaders,
+  type GetActiveCampaignRevision,
   type GetBootstrapLog,
   matchPath,
   type OnPluginInstall,
@@ -79,6 +80,7 @@ type O5 = {
   onSetMachineArtifactStorage?: OnSetMachineArtifactStorage;
   onTerminalInput?: OnTerminalInput;
   getBootstrapLog?: GetBootstrapLog;
+  getActiveCampaignRevision?: GetActiveCampaignRevision;
   liveBuffer?: RunLiveBuffer;
   installUrl?: S;
   appTarballUrl?: S;
@@ -109,6 +111,12 @@ const VALID_ARTIFACT_STAGES = new Set<RuntimePrepareArtifactStage>([
   "failed",
 ]);
 const VALID_STORAGE_TARGETS = new Set<ArtifactStorageTarget>(["container_volume", "runner_host"]);
+const VALID_FAILED_FROM_STAGES = new Set<RuntimePrepareStage>([
+  "prepare_artifacts",
+  "prepare_image",
+  "allocate_device",
+  "verify_wall",
+]);
 
 export type ParsedPrepareRuntimeUpdate = Readonly<{
   status: RuntimePrepareStatus;
@@ -131,10 +139,14 @@ function parseNonNegNum(raw: string): number | undefined {
   return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
-export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUpdate | null {
+export function parsePrepareRuntimeLine(
+  rawLine: string,
+  opts?: Readonly<{ isPrepareRuntimeJob?: boolean }>,
+): ParsedPrepareRuntimeUpdate | null {
   const m = PREPARE_RUNTIME_RE.exec(rawLine.trim());
   if (!m) return null;
   const rawStage = (m[1] ?? "").toLowerCase();
+  const holdReadyForWallVerify = Boolean(opts?.isPrepareRuntimeJob);
   let status: RuntimePrepareStatus;
   let stage: RuntimePrepareStage;
   let cacheHit: boolean | undefined;
@@ -151,12 +163,12 @@ export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUp
     status = "preparing";
     stage = "verify_wall";
   } else if (rawStage === "cached") {
-    status = "ready";
-    stage = "ready";
+    status = holdReadyForWallVerify ? "preparing" : "ready";
+    stage = holdReadyForWallVerify ? "verify_wall" : "ready";
     cacheHit = true;
   } else if (rawStage === "ready") {
-    status = "ready";
-    stage = "ready";
+    status = holdReadyForWallVerify ? "preparing" : "ready";
+    stage = holdReadyForWallVerify ? "verify_wall" : "ready";
   } else if (rawStage === "failed") {
     status = "failed";
     stage = "prepare_image";
@@ -210,8 +222,9 @@ export function parsePrepareRuntimeLine(rawLine: string): ParsedPrepareRuntimeUp
       } else if (tok.startsWith("rateBps=")) {
         rateBps = parseNonNegNum(tok.slice(8).trim());
       } else if (tok.startsWith("fromStage=")) {
-        if (rawStage === "failed" && tok.slice(10).trim().toLowerCase() === "prepare_artifacts") {
-          stage = "prepare_artifacts";
+        const fromStage = tok.slice(10).trim().toLowerCase() as RuntimePrepareStage;
+        if (rawStage === "failed" && VALID_FAILED_FROM_STAGES.has(fromStage)) {
+          stage = fromStage;
         }
       } else if (tok.startsWith("cached=") || tok.startsWith("cacheHit=")) {
         const v = tok
@@ -420,6 +433,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       : bus;
   const subs: B.SubscriptionHandle[] = [];
   type PrepareThrottleEntry = {
+    jobId?: S;
     lastEmitAt?: number;
     lastStage?: RuntimePrepareStage;
     lastStatus?: RuntimePrepareStatus;
@@ -439,6 +453,12 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       error: rawError,
       ...m
     }: B.JobResultMessage) => {
+      const finishedJob = record.getState().jobs[m.jobId];
+      const isPrepJob = m.jobId.includes(":prep_") || finishedJob?.laneId === "prepare-runtime";
+      if (isPrepJob && m.outcome === "ok") {
+        const finishedRunId = finishedJob?.runId ?? /^job:([^:]+):/.exec(m.jobId)?.[1];
+        if (finishedRunId) prepareThrottle.delete(finishedRunId);
+      }
       const error = sanitizeJobError(rawError);
       const ev = {
         type: "job.finished" as const,
@@ -493,15 +513,26 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
           at: liveMsg.at,
         })
         .catch(() => {});
+      const isPrepareRuntimeJob = jobId.includes(":prep_") || job?.laneId === "prepare-runtime";
       for (const line of text.split(/\r?\n/)) {
-        const parsed = parsePrepareRuntimeLine(line);
+        const parsed = parsePrepareRuntimeLine(line, { isPrepareRuntimeJob });
         if (!parsed) continue;
         let entry = prepareThrottle.get(runId);
         if (!entry) {
-          entry = { artifacts: new Map() };
+          entry = { jobId, artifacts: new Map() };
           prepareThrottle.set(runId, entry);
+        } else if (entry.jobId && entry.jobId !== jobId) {
+          entry.jobId = jobId;
+          entry.lastEmitAt = undefined;
+          entry.lastStage = undefined;
+          entry.lastStatus = undefined;
+          entry.storageTarget = undefined;
+          entry.artifacts.clear();
         }
-        if (parsed.status === "preparing" && entry.lastStatus && entry.lastStatus !== "preparing") {
+        if (
+          parsed.status === "preparing" &&
+          (entry.lastStatus === "ready" || entry.lastStatus === "failed")
+        ) {
           entry.artifacts.clear();
           entry.storageTarget = undefined;
         }
@@ -537,7 +568,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
             ...(mergedArtifacts ? { artifacts: mergedArtifacts } : {}),
           })
           .catch(() => {});
-        if (parsed.status === "ready" || parsed.status === "failed") {
+        if (!isPrepareRuntimeJob && (parsed.status === "ready" || parsed.status === "failed")) {
           entry.artifacts.clear();
         }
       }
@@ -585,6 +616,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     onSetMachineArtifactStorage: opts.onSetMachineArtifactStorage,
     onTerminalInput: opts.onTerminalInput,
     getBootstrapLog: opts.getBootstrapLog,
+    getActiveCampaignRevision: opts.getActiveCampaignRevision,
     now,
     installUrl: opts.installUrl,
     appTarballUrl: opts.appTarballUrl,

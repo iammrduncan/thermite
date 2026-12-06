@@ -7,6 +7,7 @@ import {
 } from "@iammrduncan/magnesium/chat";
 import { useIsMobile } from "@iammrduncan/magnesium/hooks/use-mobile";
 import * as M from "@iammrduncan/magnesium/parts";
+import * as P from "@iammrduncan/magnesium/primitives";
 import { ArrowDownIcon, SearchIcon, XIcon } from "lucide-react";
 import {
   type RefObject,
@@ -20,10 +21,13 @@ import {
 import { AgentThreadView, type SavedScrollPosition } from "./AgentThreadView.tsx";
 import {
   DEFAULT_VISIBLE_EVENT_LIMIT,
+  type EventCategory,
   type EventRow,
   type LaneDescriptor,
   type LaneStatus,
   type SseStatus,
+  selectActiveRunnerJob,
+  selectEventCategoryCounts,
   selectEventRows,
   selectLanes,
   selectTurnsForLane,
@@ -37,6 +41,16 @@ const VIEW_MODE_STORAGE_KEY = "thermite.liveTrace.viewMode";
 const VIEW_MODE_OPTIONS: readonly { value: ThreadViewMode; label: string }[] = [
   { value: "agent", label: "Agent" },
   { value: "events", label: "Events" },
+];
+
+const EVENT_CATEGORY_CHIPS: readonly { id: "all" | EventCategory; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "agent", label: "Agent" },
+  { id: "jobs", label: "Jobs" },
+  { id: "control", label: "Control" },
+  { id: "kb", label: "KB" },
+  { id: "needs", label: "Needs" },
+  { id: "machines", label: "Machines" },
 ];
 
 export interface SteeringDraftProps {
@@ -92,16 +106,33 @@ function laneOrderTuple(id: string): [number, number, string] {
   const m = /^lane-(\d+)$/.exec(id);
   if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
   if (id === "advisor") return [3, 0, id];
-  if (id === "control") return [4, 0, id];
+  if (id === "bootstrap") return [4, 0, id];
+  if (id === "control") return [5, 0, id];
   return [2, 0, id];
 }
 
 function formatLaneLabel(id: string): string {
   if (id === "planner") return "Planner";
   if (id === "advisor") return "Advisor";
+  if (id === "bootstrap") return "Bootstrap";
   if (id === "control") return "Control";
   if (id === "agent") return "Agent";
   return id;
+}
+
+function formatEventBadge(row: EventRow, compact: boolean): string | undefined {
+  const base =
+    row.kind === "job.output"
+      ? row.stream === "stderr"
+        ? "Job stderr"
+        : "Job"
+      : row.kind === "prepare_runtime"
+        ? "Runtime"
+        : row.kind;
+  if (row.coalescedCount && row.coalescedCount > 1) {
+    return compact ? `×${row.coalescedCount}` : `${base} ×${row.coalescedCount}`;
+  }
+  return compact ? undefined : base;
 }
 
 function laneDotTone(status: LaneStatus): M.Tone {
@@ -223,25 +254,21 @@ function EventsStreamView({
                 </div>
               ) : (
                 rows.map((row) => (
-                  <M.TraceItem
+                  <div
                     key={row.id}
-                    data-message-id={row.id}
-                    who={row.actor}
-                    title={row.summary}
-                    tone={row.tone}
-                    badge={
-                      row.coalescedCount && row.coalescedCount > 1
-                        ? compact
-                          ? `×${row.coalescedCount}`
-                          : `${row.kind} ×${row.coalescedCount}`
-                        : compact
-                          ? undefined
-                          : row.kind
-                    }
-                    meta={formatEventTime(row.atMs)}
-                    body={row.body}
+                    data-ev-category={row.category}
                     className="border-b last:border-b-0"
-                  />
+                  >
+                    <M.TraceItem
+                      data-message-id={row.id}
+                      who={row.actor}
+                      title={row.summary}
+                      tone={row.tone}
+                      badge={formatEventBadge(row, compact)}
+                      meta={formatEventTime(row.atMs)}
+                      body={row.body}
+                    />
+                  </div>
                 ))
               )}
             </MessageScrollerContent>
@@ -277,6 +304,7 @@ export function LiveTracePanel({
   const threadState = useRunLiveStreamState(liveStore);
   const [viewMode, setViewMode] = useState<ThreadViewMode>(readStoredViewMode);
   const [selectedAgentLane, setSelectedAgentLane] = useState<string>("");
+  const [eventCategory, setEventCategory] = useState<"all" | EventCategory>("all");
   const [eventLaneFilter, setEventLaneFilter] = useState<string>("all");
   const [eventSearch, setEventSearch] = useState<string>("");
   const [visibleEventLimit, setVisibleEventLimit] = useState<number>(DEFAULT_VISIBLE_EVENT_LIMIT);
@@ -291,6 +319,7 @@ export function LiveTracePanel({
       scrollMemoryRef.current = {};
       manualLaneOverrideRef.current = false;
       setSelectedAgentLane("");
+      setEventCategory("all");
       setEventLaneFilter("all");
       setEventSearch("");
       setVisibleEventLimit(DEFAULT_VISIBLE_EVENT_LIMIT);
@@ -358,12 +387,14 @@ export function LiveTracePanel({
   const activeAgentLane = useMemo<LaneDescriptor>(() => {
     const found = agentLanes.find((l) => l.id === selectedAgentLane);
     if (found) return found;
-    const streaming = agentLanes.find((l) => l.streaming);
+    const preferred = agentLanes.filter((l) => l.id !== "bootstrap");
+    const pool = preferred.length > 0 ? preferred : agentLanes;
+    const streaming = pool.find((l) => l.streaming);
     if (streaming) return streaming;
-    const withTurns = agentLanes.find((l) => l.turnCount > 0);
+    const withTurns = pool.find((l) => l.turnCount > 0);
     if (withTurns) return withTurns;
     return (
-      agentLanes[0] ?? {
+      pool[0] ?? {
         id: "lane-1",
         label: "lane-1",
         role: "worker",
@@ -415,31 +446,32 @@ export function LiveTracePanel({
     [threadState, activeAgentLane.id],
   );
 
-  const eventFilterPills = useMemo<readonly string[]>(() => {
-    const ordered: string[] = ["all"];
-    const seen = new Set<string>(["all"]);
-    const add = (id: string) => {
-      const clean = id.trim();
-      if (!clean || clean === "*" || seen.has(clean)) return;
-      seen.add(clean);
-      ordered.push(clean);
-    };
-    for (const l of agentLanes) add(l.id);
-    for (const row of threadState.events) {
-      if (row.laneKey && row.laneKey !== "*") add(row.laneKey);
-      else if (row.actor) add(row.actor);
-    }
-    return ordered;
-  }, [agentLanes, threadState.events]);
+  const activeRunnerJob = useMemo(
+    () =>
+      runStatus === "running" && !activeAgentLane.streaming
+        ? selectActiveRunnerJob(threadState, activeAgentLane.id)
+        : null,
+    [runStatus, activeAgentLane.streaming, activeAgentLane.id, threadState],
+  );
+
+  const handleViewRunnerLogs = useCallback(() => {
+    setEventCategory("jobs");
+    setEventLaneFilter("all");
+    setVisibleEventLimit(DEFAULT_VISIBLE_EVENT_LIMIT);
+    handleViewModeChange("events");
+  }, [handleViewModeChange]);
+
+  const categoryCounts = useMemo(() => selectEventCategoryCounts(threadState), [threadState]);
 
   const eventsWindow = useMemo(
     () =>
       selectEventRows(threadState, {
+        category: eventCategory,
         laneFilter: eventLaneFilter,
-        search: readOnly ? "" : eventSearch,
+        search: eventSearch,
         visibleLimit: visibleEventLimit,
       }),
-    [threadState, eventLaneFilter, eventSearch, readOnly, visibleEventLimit],
+    [threadState, eventCategory, eventLaneFilter, eventSearch, visibleEventLimit],
   );
 
   const composerLaneOptions = useMemo<readonly M.SteeringLaneOption[]>(
@@ -494,35 +526,92 @@ export function LiveTracePanel({
       </div>
     ) : (
       <fieldset
-        key="event-lanes"
-        aria-label="Event lane filters"
-        data-testid="events-lane-filters"
+        key="event-categories"
+        aria-label="Event category filters"
+        data-testid="event-category-chips"
         className="no-scrollbar m-0 flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto border-0 p-0"
       >
-        {eventFilterPills.map((pill) => {
-          const active = eventLaneFilter === pill;
+        {EVENT_CATEGORY_CHIPS.map((chip) => {
+          const active = eventCategory === chip.id;
+          const count = categoryCounts[chip.id] ?? 0;
           return (
             <button
-              key={pill}
+              key={chip.id}
               type="button"
               aria-pressed={active}
-              data-filter-id={pill}
+              data-filter-category={chip.id}
               onClick={() => {
-                setEventLaneFilter(pill);
+                setEventCategory(chip.id);
                 setVisibleEventLimit(DEFAULT_VISIBLE_EVENT_LIMIT);
               }}
-              className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center rounded-sm border px-2 font-mono text-[11.5px] whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+              className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm border px-2 font-mono text-[11.5px] whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
                 active
                   ? "border-edge bg-background font-semibold text-foreground"
                   : "border-transparent bg-transparent font-medium text-soft hover:bg-muted hover:text-foreground"
               }`}
             >
-              {pill === "all" ? "All" : formatLaneLabel(pill)}
+              <span>{chip.label}</span>
+              <span className="text-[10.5px] text-quiet tabular-nums">{count}</span>
             </button>
           );
         })}
       </fieldset>
     );
+
+  const eventsFilterControls =
+    viewMode === "events" ? (
+      <div className="flex min-w-0 items-center gap-1.5">
+        {agentLanes.length > 1 && (
+          <M.Select
+            aria-label="Filter events by lane"
+            data-testid="events-lane-select"
+            value={eventLaneFilter}
+            onChange={(e) => {
+              setEventLaneFilter(e.target.value);
+              setVisibleEventLimit(DEFAULT_VISIBLE_EVENT_LIMIT);
+            }}
+            className="w-auto min-w-[96px] max-w-[140px] flex-none [&_select]:h-6.5 [&_select]:bg-background [&_select]:py-0 [&_select]:text-base sm:[&_select]:text-xs"
+          >
+            <P.NativeSelectOption value="all">All lanes</P.NativeSelectOption>
+            {agentLanes.map((lane) => (
+              <P.NativeSelectOption key={lane.id} value={lane.id}>
+                {lane.label}
+              </P.NativeSelectOption>
+            ))}
+          </M.Select>
+        )}
+        <div className="relative flex min-w-0 flex-1 items-center">
+          <SearchIcon
+            className="pointer-events-none absolute left-2 size-3.5 text-quiet"
+            aria-hidden="true"
+          />
+          <input
+            type="text"
+            aria-label="Filter events"
+            data-testid="events-search-input"
+            placeholder="Filter events…"
+            value={eventSearch}
+            onChange={(e) => {
+              setEventSearch(e.target.value);
+              setVisibleEventLimit(DEFAULT_VISIBLE_EVENT_LIMIT);
+            }}
+            className={`h-6.5 min-w-0 flex-1 rounded-sm border border-edge bg-background pr-6 pl-7 text-base text-foreground placeholder:text-quiet outline-none focus-visible:ring-2 focus-visible:ring-ring sm:text-xs ${
+              readOnly ? "w-full" : "w-full lg:w-32 xl:w-40"
+            }`}
+          />
+          {eventSearch && (
+            <button
+              type="button"
+              aria-label="Clear event filter"
+              onClick={() => setEventSearch("")}
+              className="absolute right-1.5 inline-flex size-4 cursor-pointer items-center justify-center rounded-sm text-quiet hover:text-foreground"
+            >
+              <XIcon className="size-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
+    ) : null;
 
   const header = (
     <div data-testid="trace-filter-bar" className="border-b bg-sidebar px-3 py-1.5 md:px-4">
@@ -549,34 +638,8 @@ export function LiveTracePanel({
           {!readOnly && <div className="hidden min-w-0 flex-1 lg:flex">{lanePills}</div>}
 
           <div className="flex shrink-0 items-center gap-2">
-            {!readOnly && viewMode === "events" && (
-              <div className="relative hidden items-center lg:flex">
-                <SearchIcon
-                  className="pointer-events-none absolute left-2 size-3.5 text-quiet"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  aria-label="Filter events"
-                  placeholder="Filter events…"
-                  value={eventSearch}
-                  onChange={(e) => {
-                    setEventSearch(e.target.value);
-                    setVisibleEventLimit(DEFAULT_VISIBLE_EVENT_LIMIT);
-                  }}
-                  className="h-6.5 w-32 rounded-sm border border-edge bg-background pr-6 pl-7 text-xs text-foreground placeholder:text-quiet outline-none focus-visible:ring-2 focus-visible:ring-ring xl:w-40"
-                />
-                {eventSearch && (
-                  <button
-                    type="button"
-                    aria-label="Clear event filter"
-                    onClick={() => setEventSearch("")}
-                    className="absolute right-1.5 inline-flex size-4 cursor-pointer items-center justify-center rounded-sm text-quiet hover:text-foreground"
-                  >
-                    <XIcon className="size-3" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
+            {!readOnly && eventsFilterControls && (
+              <div className="hidden items-center lg:flex">{eventsFilterControls}</div>
             )}
 
             <span
@@ -590,6 +653,11 @@ export function LiveTracePanel({
         </div>
 
         <div className={readOnly ? "flex min-w-0" : "flex min-w-0 lg:hidden"}>{lanePills}</div>
+        {eventsFilterControls && (
+          <div className={readOnly ? "flex min-w-0" : "flex min-w-0 lg:hidden"}>
+            {eventsFilterControls}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -625,7 +693,7 @@ export function LiveTracePanel({
     ) : undefined;
 
   const agentScrollKey = `${runId}:agent:${activeAgentLane.id}`;
-  const eventsScrollKey = `${runId}:events:${eventLaneFilter}`;
+  const eventsScrollKey = `${runId}:events:${eventCategory}:${eventLaneFilter}`;
 
   return (
     <M.ThreadViewport
@@ -645,6 +713,8 @@ export function LiveTracePanel({
           savedScroll={scrollMemoryRef.current[agentScrollKey]}
           onSaveScroll={handleSaveScroll}
           onOpenDiff={onOpenDiff}
+          runnerEvaluating={Boolean(activeRunnerJob)}
+          onViewRunnerLogs={handleViewRunnerLogs}
         />
       ) : (
         <EventsStreamView

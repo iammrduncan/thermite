@@ -29,6 +29,8 @@ export interface AgentThreadViewProps {
   savedScroll?: SavedScrollPosition;
   onSaveScroll?: (key: string, pos: SavedScrollPosition) => void;
   onOpenDiff?: (attemptId: string) => void;
+  runnerEvaluating?: boolean;
+  onViewRunnerLogs?: () => void;
 }
 
 function formatClock(atMs: number): string {
@@ -355,6 +357,8 @@ export function AgentThreadView({
   savedScroll,
   onSaveScroll,
   onOpenDiff,
+  runnerEvaluating = false,
+  onViewRunnerLogs,
 }: AgentThreadViewProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const restoredForRef = useRef<string>("");
@@ -381,6 +385,10 @@ export function AgentThreadView({
   const empty = emptyMessageFor(laneLabel, runStatus, sseStatus);
   const showDisconnected =
     sseStatus === "error" && runStatus !== "completed" && runStatus !== "closed";
+  const hasStreamingTurn = turns.some((t) => t.status === "streaming");
+  const showRunnerEvaluatingCue = Boolean(
+    runnerEvaluating && !hasStreamingTurn && onViewRunnerLogs,
+  );
 
   return (
     <div
@@ -433,6 +441,24 @@ export function AgentThreadView({
                     <AgentTurnBlock key={turn.id} turn={turn} onOpenDiff={onOpenDiff} />
                   ),
                 )
+              )}
+
+              {showRunnerEvaluatingCue && onViewRunnerLogs && (
+                <div
+                  data-testid="agent-runner-evaluating-cue"
+                  className="mt-2 flex flex-wrap items-center gap-1.5 border-t pt-2.5 text-xs text-quiet"
+                >
+                  <M.Dot tone="working" className="size-1.5 shrink-0" />
+                  <span>Evaluating on runner —</span>
+                  <button
+                    type="button"
+                    data-testid="agent-view-runner-logs-btn"
+                    onClick={onViewRunnerLogs}
+                    className="cursor-pointer font-medium text-brand-accent underline-offset-2 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    view runner logs in Events
+                  </button>
+                </div>
               )}
             </MessageScrollerContent>
           </MessageScrollerViewport>
