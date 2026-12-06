@@ -665,6 +665,7 @@ editable_paths: ["zig/src/families/qwen4/**"]
         worktrees,
         modelConfig: makeModelConfig(),
         scratchRoot: path.join(root, "scratch-direct"),
+        onAdvisor: async () => ({ finding: { kind: "clean", summary: "ok" } }),
         runJob: async () => ({ outcome: "ok", passed: true }),
       });
 
@@ -800,6 +801,7 @@ editable_paths: ["zig/src/families/qwen4/**"]
         worktrees,
         modelConfig: makeModelConfig(),
         scratchRoot: path.join(root, "scratch-libfx"),
+        onAdvisor: async () => ({ finding: { kind: "clean", summary: "ok" } }),
         runJob: async () => ({ outcome: "ok", passed: true }),
       });
 

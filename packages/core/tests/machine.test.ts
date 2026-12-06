@@ -154,8 +154,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 30 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 30);
+test("all 31 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 31);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 8);
 
@@ -256,6 +256,16 @@ test("all 30 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         status: "measured",
         primary: 1.25,
         judgeDigest: "sha256:snap1",
+      },
+    },
+    {
+      now: 1016,
+      event: {
+        type: "run.aa_calibrated",
+        runId: "r-priv",
+        judgeEpoch: 1,
+        noiseFloor: 0.01,
+        falsePositiveRate: 0.02,
       },
     },
     {
@@ -1391,7 +1401,30 @@ test("Breaker 6: narrowed non-blocking audit holds + auditor timeout (proceed an
   assert.equal(blockedPromote.effects.length, 0);
   assert.equal(s.runs["run-1"]?.championAttemptId, undefined);
 
-  // Other lane's attempt promotes without being blocked!
+  // Other lane's attempt judges cleanly and promotes without being blocked!
+  s = step(
+    s,
+    {
+      type: "attempt.judged",
+      runId: "run-1",
+      attemptId: "b-clean",
+      verdict: { outcome: "improve", metricDelta: 0.1 },
+      judgePlugin: "judge-stat",
+      judgeVersion: "1.0.0",
+    },
+    2032,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "auditor",
+      targetId: "b-clean",
+      finding: { kind: "clean", summary: "verified" },
+    },
+    2035,
+  ).state;
   const promotedB = step(
     s,
     {
@@ -1580,6 +1613,31 @@ test("Breaker 7: cooldown-gated advisors and active ScopedDirective / AVOID carv
       summary: "s2",
     },
     2010,
+  ).state;
+
+  // Judge + audit a1 cleanly before promoting.
+  s = step(
+    s,
+    {
+      type: "attempt.judged",
+      runId: "run-1",
+      attemptId: "a1",
+      verdict: { outcome: "improve", metricDelta: 0.05 },
+      judgePlugin: "judge-stat",
+      judgeVersion: "1.0.0",
+    },
+    2020,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "auditor",
+      targetId: "a1",
+      finding: { kind: "clean", summary: "ok" },
+    },
+    2030,
   ).state;
 
   // First promotion triggers strategist (and skips sync_git because onChampion === "none").
@@ -2860,4 +2918,1032 @@ test("CRIT-04 & CRIT-05: ephemeral heartbeats do not perturb selectEligibleMachi
   );
   assert.equal(forgedRes.effects.length, 0);
   assert.equal(forgedRes.state.needs["need-run1"]?.status, "open");
+});
+
+test("HIGH-01: terminal runs, retired machines, terminal attempts, and unjudged/pending-audit promotions", () => {
+  // 1. Terminal runs (closed & completed) cannot be resurrected by status_changed, late crash_infra, or need.resolved.
+  for (const terminalStatus of ["closed", "completed"] as const) {
+    let s = setupMachineAndRun({
+      runId: `run-${terminalStatus}`,
+      config: { infraCrashLimit: 1 },
+    });
+    // Dispatch an active job + open infra_paused/build_loop/planner_failed needs before closing.
+    s = step(
+      s,
+      {
+        type: "job.dispatched",
+        jobId: `j-${terminalStatus}`,
+        runId: `run-${terminalStatus}`,
+        laneId: "lane-1",
+        machineId: "m1",
+        deviceIds: ["gpu0"],
+        kind: "measure",
+        deadlineAt: 9_999,
+      },
+      2_000,
+    ).state;
+    s = step(
+      s,
+      {
+        type: "need.opened",
+        needId: `n-infra-${terminalStatus}`,
+        runId: `run-${terminalStatus}`,
+        kind: "infra_paused",
+        scope: { laneId: "lane-1" },
+        summary: "infra paused",
+      },
+      2_010,
+    ).state;
+    s = step(
+      s,
+      {
+        type: "run.status_changed",
+        runId: `run-${terminalStatus}`,
+        status: terminalStatus,
+        reason: "finished",
+        actor: OWNER,
+      },
+      2_020,
+    ).state;
+    assert.equal(s.runs[`run-${terminalStatus}`]?.status, terminalStatus);
+
+    // run.status_changed("running" | "paused") must no-op on terminal run.
+    const resurrect = step(
+      s,
+      {
+        type: "run.status_changed",
+        runId: `run-${terminalStatus}`,
+        status: "running",
+        reason: "late_resume",
+        actor: OWNER,
+      },
+      2_030,
+    );
+    assert.equal(resurrect.effects.length, 0);
+    assert.equal(resurrect.state.runs[`run-${terminalStatus}`]?.status, terminalStatus);
+
+    // Late job.finished(crash_infra) still closes job & cleans m1.activeJobs, but NEVER pauses run or opens infra_paused Need.
+    const lateCrash = step(
+      s,
+      {
+        type: "job.finished",
+        jobId: `j-${terminalStatus}`,
+        machineId: "m1",
+        outcome: "crash_infra",
+      },
+      2_040,
+    );
+    assert.equal(lateCrash.state.jobs[`j-${terminalStatus}`]?.status, "finished");
+    assert.deepEqual(lateCrash.state.machines.m1?.activeJobs, []);
+    assert.equal(lateCrash.state.runs[`run-${terminalStatus}`]?.status, terminalStatus);
+    assert.equal(lateCrash.state.runs[`run-${terminalStatus}`]?.infraCrashStreak, 0);
+    assert.equal(
+      Object.values(lateCrash.state.needs).filter((n) => n.kind === "infra_paused").length,
+      1,
+    );
+
+    // Resolving infra_paused Need on terminal run must NOT resurrect run status to "running".
+    const resNeed = step(
+      lateCrash.state,
+      {
+        type: "need.resolved",
+        needId: `n-infra-${terminalStatus}`,
+        resolution: "resume",
+        actor: OWNER,
+      },
+      2_050,
+    );
+    assert.equal(resNeed.state.runs[`run-${terminalStatus}`]?.status, terminalStatus);
+
+    // Late advisor.completed(auditor, defect/gaming) on a judged attempt in a terminal run
+    // must NOT open an audit_hold Need or overwrite the attempt to "held".
+    let sAud = setupMachineAndRun({ runId: `run-aud-${terminalStatus}` });
+    sAud = step(
+      sAud,
+      {
+        type: "attempt.submitted",
+        runId: `run-aud-${terminalStatus}`,
+        laneId: "lane-1",
+        attemptId: `a-judged-${terminalStatus}`,
+        commitRef: "sha-j",
+        summary: "judged before close",
+      },
+      2_000,
+    ).state;
+    sAud = step(
+      sAud,
+      {
+        type: "attempt.judged",
+        runId: `run-aud-${terminalStatus}`,
+        attemptId: `a-judged-${terminalStatus}`,
+        verdict: { outcome: "improve", metricDelta: 0.1 },
+        judgePlugin: "judge-stat",
+        judgeVersion: "1.0.0",
+      },
+      2_010,
+    ).state;
+    sAud = step(
+      sAud,
+      {
+        type: "run.status_changed",
+        runId: `run-aud-${terminalStatus}`,
+        status: terminalStatus,
+        reason: "finished",
+        actor: OWNER,
+      },
+      2_020,
+    ).state;
+    const lateAudTerm = step(
+      sAud,
+      {
+        type: "advisor.completed",
+        runId: `run-aud-${terminalStatus}`,
+        role: "auditor",
+        targetId: `a-judged-${terminalStatus}`,
+        finding: { kind: "defect", summary: "late defect after close" },
+      },
+      2_030,
+    );
+    assert.equal(lateAudTerm.state.attempts[`a-judged-${terminalStatus}`]?.status, "judged");
+    assert.equal(
+      lateAudTerm.state.attempts[`a-judged-${terminalStatus}`]?.pendingNeedId,
+      undefined,
+    );
+    assert.equal(
+      Object.values(lateAudTerm.state.needs).filter((n) => n.kind === "audit_hold").length,
+      0,
+    );
+  }
+
+  // 2. Retired machines cannot be resurrected by machine.status_changed, machine.enrolled, or machine.heartbeat.
+  let ms = setupMachineAndRun();
+  ms = step(
+    ms,
+    { type: "machine.status_changed", machineId: "m1", status: "retired" },
+    2_000,
+  ).state;
+  assert.equal(ms.machines.m1?.status, "retired");
+  const statusResurrect = step(
+    ms,
+    { type: "machine.status_changed", machineId: "m1", status: "online" },
+    2_010,
+  );
+  assert.equal(statusResurrect.effects.length, 0);
+  assert.equal(statusResurrect.state.machines.m1?.status, "retired");
+
+  const enrollResurrect = step(
+    ms,
+    {
+      type: "machine.enrolled",
+      machineId: "m1",
+      devices: [{ id: "gpu0", kind: "cuda", name: "GPU-0" }],
+      wallPlugin: "wall-container",
+      wallVersion: "1.0.0",
+    },
+    2_020,
+  );
+  assert.equal(enrollResurrect.effects.length, 0);
+  assert.equal(enrollResurrect.state.machines.m1?.status, "retired");
+
+  // 3. attempt.promoted rejects unjudged submitted attempts AND attempts with active pendingAudits.
+  let as = setupMachineAndRun({ config: { auditTimeoutMs: 5_000, onAuditTimeout: "need_owner" } });
+  as = step(
+    as,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      laneId: "lane-1",
+      attemptId: "a-unjudged",
+      commitRef: "sha-u",
+      summary: "unjudged",
+    },
+    2_000,
+  ).state;
+  const unjudgedProm = step(
+    as,
+    {
+      type: "attempt.promoted",
+      runId: "run-1",
+      attemptId: "a-unjudged",
+      commitRef: "sha-u",
+      metricDelta: 0.1,
+      actor: OWNER,
+    },
+    2_010,
+  );
+  assert.equal(unjudgedProm.effects.length, 0);
+  assert.equal(unjudgedProm.state.attempts["a-unjudged"]?.status, "submitted");
+  assert.equal(unjudgedProm.state.runs["run-1"]?.championAttemptId, undefined);
+
+  // Judged attempt with active pendingAudits["a-unjudged"] MUST also be rejected until auditor completes.
+  as = step(
+    as,
+    {
+      type: "attempt.judged",
+      runId: "run-1",
+      attemptId: "a-unjudged",
+      verdict: { outcome: "improve", metricDelta: 0.1 },
+      judgePlugin: "judge-stat",
+      judgeVersion: "1.0.0",
+    },
+    2_020,
+  ).state;
+  assert.ok(as.runs["run-1"]?.pendingAudits["a-unjudged"]);
+  const pendingAuditProm = step(
+    as,
+    {
+      type: "attempt.promoted",
+      runId: "run-1",
+      attemptId: "a-unjudged",
+      commitRef: "sha-u",
+      metricDelta: 0.1,
+      actor: OWNER,
+    },
+    2_030,
+  );
+  assert.equal(pendingAuditProm.effects.length, 0);
+  assert.equal(pendingAuditProm.state.attempts["a-unjudged"]?.status, "judged");
+
+  // Once auditor clears pendingAudits, promotion succeeds.
+  as = step(
+    as,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "auditor",
+      targetId: "a-unjudged",
+      finding: { kind: "clean", summary: "ok" },
+    },
+    2_040,
+  ).state;
+  as = step(
+    as,
+    {
+      type: "attempt.promoted",
+      runId: "run-1",
+      attemptId: "a-unjudged",
+      commitRef: "sha-u",
+      metricDelta: 0.1,
+      actor: OWNER,
+    },
+    2_050,
+  ).state;
+  assert.equal(as.attempts["a-unjudged"]?.status, "promoted");
+
+  // 4. promoted & invalidated attempts cannot be overwritten to held by late advisor.completed, clock.tick, or need.opened.
+  const lateAuditOnPromoted = step(
+    as,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "auditor",
+      targetId: "a-unjudged",
+      finding: { kind: "gaming", summary: "late finding" },
+    },
+    2_060,
+  );
+  assert.equal(lateAuditOnPromoted.state.attempts["a-unjudged"]?.status, "promoted");
+  assert.equal(lateAuditOnPromoted.state.attempts["a-unjudged"]?.pendingNeedId, undefined);
+  assert.equal(Object.keys(lateAuditOnPromoted.state.needs).length, 0);
+
+  for (const kind of ["audit_hold", "audit_timeout", "approval"] as const) {
+    const lateNeed = step(
+      as,
+      {
+        type: "need.opened",
+        needId: `n-late-${kind}`,
+        runId: "run-1",
+        kind,
+        scope: { attemptId: "a-unjudged" },
+        summary: "late hold",
+      },
+      2_070,
+    );
+    assert.equal(lateNeed.effects.length, 0);
+    assert.equal(lateNeed.state.attempts["a-unjudged"]?.status, "promoted");
+  }
+
+  // Invalidated attempt with synthetic lingering pendingAudit cannot be overwritten to held on clock.tick or advisor.completed.
+  let invS = step(
+    as,
+    {
+      type: "attempt.invalidated",
+      runId: "run-1",
+      attemptId: "a-unjudged",
+      reason: "bad data",
+      actor: OWNER,
+    },
+    2_080,
+  ).state;
+  assert.equal(invS.attempts["a-unjudged"]?.status, "invalidated");
+  const lateAuditOnInv = step(
+    invS,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "auditor",
+      targetId: "a-unjudged",
+      finding: { kind: "defect", summary: "late" },
+    },
+    2_090,
+  );
+  assert.equal(lateAuditOnInv.state.attempts["a-unjudged"]?.status, "invalidated");
+  assert.equal(Object.keys(lateAuditOnInv.state.needs).length, 0);
+
+  // Force a stale pendingAudits entry for an already-invalidated attempt and verify clock.tick does NOT hold it.
+  const invRun = invS.runs["run-1"];
+  assert.ok(invRun);
+  invS = {
+    ...invS,
+    runs: {
+      ...invS.runs,
+      "run-1": {
+        ...invRun,
+        pendingAudits: {
+          "a-unjudged": { targetId: "a-unjudged", role: "auditor", deadlineAt: 2_100 },
+        },
+      },
+    },
+  };
+  const tickOnInv = step(invS, { type: "clock.tick", now: 3_000 }, 3_000);
+  assert.equal(tickOnInv.state.attempts["a-unjudged"]?.status, "invalidated");
+  assert.equal(tickOnInv.state.attempts["a-unjudged"]?.pendingNeedId, undefined);
+  assert.equal(Object.keys(tickOnInv.state.needs).length, 0);
+});
+
+test("HIGH-05: dismissing research_oscillation unstalls hypothesis and infra_paused respects sibling blocking needs", () => {
+  let s = setupMachineAndRun({ config: { mode: "research", oscillationRounds: 3 } });
+  for (const [i, decision] of (["support", "refute", "support"] as const).entries()) {
+    s = step(
+      s,
+      {
+        type: "research.round_recorded",
+        runId: "run-1",
+        hypothesisId: "hyp-d",
+        decision,
+        certainty: "low",
+        summary: `r${i + 1}`,
+      },
+      2_000 + i * 100,
+    ).state;
+  }
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-d"]?.status, "stalled");
+  const oscNeed = Object.values(s.needs).find((n) => n.kind === "research_oscillation");
+  assert.ok(oscNeed);
+
+  // Resolving research_oscillation with "dismiss" must cleanly unstall hypothesis!
+  s = step(
+    s,
+    { type: "need.resolved", needId: oscNeed.needId, resolution: "dismiss", actor: OWNER },
+    2_500,
+  ).state;
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-d"]?.status, "active");
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-d"]?.resumedAtRound, 3);
+
+  // Sibling blocking need guard: resolving infra_paused while a custom blocking need is still open keeps run paused.
+  let s2 = setupMachineAndRun({ config: { infraCrashLimit: 1 } });
+  s2 = step(
+    s2,
+    {
+      type: "job.dispatched",
+      jobId: "j-c1",
+      runId: "run-1",
+      laneId: "lane-1",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      kind: "measure",
+      deadlineAt: 9_000,
+    },
+    2_000,
+  ).state;
+  s2 = step(
+    s2,
+    { type: "job.finished", jobId: "j-c1", machineId: "m1", outcome: "crash_infra" },
+    2_100,
+  ).state;
+  const infraNeed = Object.values(s2.needs).find((n) => n.kind === "infra_paused");
+  assert.ok(infraNeed);
+  s2 = step(
+    s2,
+    {
+      type: "need.opened",
+      needId: "n-custom-blocker",
+      runId: "run-1",
+      kind: "custom",
+      scope: {},
+      summary: "operator check required",
+    },
+    2_200,
+  ).state;
+  s2 = step(
+    s2,
+    { type: "need.resolved", needId: infraNeed.needId, resolution: "override", actor: OWNER },
+    2_300,
+  ).state;
+  assert.equal(s2.runs["run-1"]?.status, "paused");
+});
+
+test("HIGH-12: epoch-tagged runtime_prepare_updated, multi-machine pendingArtifactSync barrier, and Tier-3 carry-forward", () => {
+  let s = setupMachineAndRun();
+  s = step(
+    s,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      laneId: "lane-1",
+      attemptId: "a1",
+      commitRef: "sha-1",
+      summary: "base",
+    },
+    1_500,
+  ).state;
+  // Tier 3 edit bumps Epoch 1 -> 2 with multi-machine pendingArtifactSync.
+  s = step(
+    s,
+    {
+      type: "run.campaign_updated",
+      runId: "run-1",
+      yaml: "name: c\nmode: hill_climb\nrun: ./bench\n",
+      yamlSha256: "sha-y2",
+      tier: "judge",
+      changedFields: ["runtime"],
+      epochBumped: true,
+      judgeContractDigest: "jcd-2",
+      pendingArtifactSync: {
+        judgeEpoch: 2,
+        mountsDigest: "sha-mounts-2",
+        delta: [{ artifact: "ml/m1", kind: "added", nextDigest: "d1" }],
+        requiredMachineIds: ["m1", "m2"],
+      },
+      actor: OWNER,
+    },
+    2_000,
+  ).state;
+  assert.equal(s.runs["run-1"]?.pendingArtifactSync?.judgeEpoch, 2);
+
+  // Stale epoch ready event MUST NOT clear or advance pendingArtifactSync.
+  s = step(
+    s,
+    {
+      type: "run.runtime_prepare_updated",
+      runId: "run-1",
+      status: "ready",
+      stage: "ready",
+      machineId: "m1",
+      judgeEpoch: 1,
+    },
+    2_010,
+  ).state;
+  assert.equal(s.runs["run-1"]?.pendingArtifactSync?.judgeEpoch, 2);
+  assert.deepEqual(s.runs["run-1"]?.pendingArtifactSync?.readyMachineIds, undefined);
+
+  // m1 ready for epoch 2 advances readyMachineIds to ["m1"], keeping barrier open until m2 is ready.
+  s = step(
+    s,
+    {
+      type: "run.runtime_prepare_updated",
+      runId: "run-1",
+      status: "ready",
+      stage: "ready",
+      machineId: "m1",
+      judgeEpoch: 2,
+    },
+    2_020,
+  ).state;
+  assert.ok(s.runs["run-1"]?.pendingArtifactSync);
+  assert.deepEqual(s.runs["run-1"]?.pendingArtifactSync?.readyMachineIds, ["m1"]);
+
+  // Second Tier 3 edit bumps Epoch 2 -> 3 without new pendingArtifactSync: must carry forward pendingArtifactSync to Epoch 3!
+  s = step(
+    s,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      laneId: "lane-1",
+      attemptId: "a2",
+      commitRef: "sha-2",
+      summary: "e2",
+    },
+    2_025,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "run.campaign_updated",
+      runId: "run-1",
+      yaml: "name: c\nmode: hill_climb\nrun: ./bench2\n",
+      yamlSha256: "sha-y3",
+      tier: "judge",
+      changedFields: ["run"],
+      epochBumped: true,
+      judgeContractDigest: "jcd-3",
+      actor: OWNER,
+    },
+    2_030,
+  ).state;
+  assert.equal(s.runs["run-1"]?.judgeEpoch, 3);
+  assert.equal(s.runs["run-1"]?.pendingArtifactSync?.judgeEpoch, 3);
+
+  // Epoch 2 ready from m2 does NOT clear Epoch 3 barrier; Epoch 3 ready from m1 + m2 clears it!
+  s = step(
+    s,
+    {
+      type: "run.runtime_prepare_updated",
+      runId: "run-1",
+      status: "ready",
+      machineId: "m2",
+      judgeEpoch: 2,
+    },
+    2_040,
+  ).state;
+  assert.equal(s.runs["run-1"]?.pendingArtifactSync?.judgeEpoch, 3);
+
+  s = step(
+    s,
+    {
+      type: "run.runtime_prepare_updated",
+      runId: "run-1",
+      status: "ready",
+      machineId: "m1",
+      judgeEpoch: 3,
+    },
+    2_050,
+  ).state;
+  assert.ok(s.runs["run-1"]?.pendingArtifactSync);
+  s = step(
+    s,
+    {
+      type: "run.runtime_prepare_updated",
+      runId: "run-1",
+      status: "ready",
+      machineId: "m2",
+      judgeEpoch: 3,
+    },
+    2_060,
+  ).state;
+  assert.equal(s.runs["run-1"]?.pendingArtifactSync, undefined);
+});
+
+test("HIGH-13: duplicate creation guards and run.campaign_updated expectedRevision CAS", () => {
+  let s = setupMachineAndRun();
+  // Duplicate run.created no-ops without overwriting existing run.
+  const dupRun = step(
+    s,
+    {
+      type: "run.created",
+      runId: "run-1",
+      campaignId: "camp-hijack",
+      mode: "goal",
+      config: baseConfig({ mode: "goal" }),
+    },
+    2_000,
+  );
+  assert.equal(dupRun.effects.length, 0);
+  assert.equal(dupRun.state.runs["run-1"]?.campaignId, "camp-1");
+
+  // Duplicate machine.enrolled no-ops without resetting wallPassed.
+  const dupMach = step(
+    s,
+    {
+      type: "machine.enrolled",
+      machineId: "m1",
+      devices: [],
+      wallPlugin: "other",
+      wallVersion: "0.0.1",
+    },
+    2_010,
+  );
+  assert.equal(dupMach.effects.length, 0);
+  assert.equal(dupMach.state.machines.m1?.wallPassed, true);
+
+  // Duplicate attempt.submitted no-ops and NEVER double-counts run.usage.
+  const u: UsageTotals = {
+    inputTokens: 100,
+    outputTokens: 50,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: 0.05,
+    calls: 1,
+  };
+  s = step(
+    s,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      laneId: "lane-1",
+      attemptId: "att-dup",
+      commitRef: "sha-1",
+      summary: "orig",
+      usage: u,
+    },
+    2_020,
+  ).state;
+  const dupAtt = step(
+    s,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      laneId: "lane-1",
+      attemptId: "att-dup",
+      commitRef: "sha-2",
+      summary: "overwrite",
+      usage: u,
+    },
+    2_030,
+  );
+  assert.equal(dupAtt.effects.length, 0);
+  assert.equal(dupAtt.state.attempts["att-dup"]?.summary, "orig");
+  assert.equal(dupAtt.state.runs["run-1"]?.usage?.calls, 1);
+  assert.equal(dupAtt.state.runs["run-1"]?.usage?.costUsd, 0.05);
+
+  // Duplicate need.opened no-ops.
+  s = step(
+    s,
+    {
+      type: "need.opened",
+      needId: "n-dup",
+      runId: "run-1",
+      kind: "custom",
+      scope: {},
+      summary: "first",
+    },
+    2_040,
+  ).state;
+  const dupNeed = step(
+    s,
+    {
+      type: "need.opened",
+      needId: "n-dup",
+      runId: "run-1",
+      kind: "custom",
+      scope: {},
+      summary: "second",
+    },
+    2_050,
+  );
+  assert.equal(dupNeed.effects.length, 0);
+  assert.equal(dupNeed.state.needs["n-dup"]?.summary, "first");
+
+  // run.campaign_updated with mismatched expectedRevision no-ops (CAS).
+  const badCas = step(
+    s,
+    {
+      type: "run.campaign_updated",
+      runId: "run-1",
+      yaml: "name: c\nmode: hill_climb\nrun: ./b\n",
+      yamlSha256: "sha-cas",
+      expectedRevision: 99,
+      tier: "scope",
+      changedFields: ["name"],
+      judgeContractDigest: "jcd-1",
+      actor: OWNER,
+    },
+    2_060,
+  );
+  assert.equal(badCas.effects.length, 0);
+  assert.equal(badCas.state.runs["run-1"]?.campaignRevision, undefined);
+});
+
+test("HIGH-14: auto-resolve superseded breaker Needs on resume/build-edit (never audit/approval) and dedup audit_hold", () => {
+  // 1. run.status_changed("running") resolves open infra_paused / build_loop / planner_failed Needs,
+  //    preserves open audit_hold / audit_timeout / approval Needs, and allows subsequent breaker re-trips!
+  let s = setupMachineAndRun({
+    config: { infraCrashLimit: 1, identicalBuildLimit: 1, plannerInvalidEpochLimit: 1 },
+  });
+  s = step(
+    s,
+    {
+      type: "attempt.submitted",
+      runId: "run-1",
+      laneId: "lane-1",
+      attemptId: "att-hold",
+      commitRef: "sha-h",
+      summary: "cand",
+    },
+    2_000,
+  ).state;
+  // Open audit_hold + planner_failed + build_loop + infra_paused.
+  s = step(
+    s,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "auditor",
+      targetId: "att-hold",
+      finding: { kind: "defect", summary: "bug 1" },
+    },
+    2_010,
+  ).state;
+  const firstHoldId = s.attempts["att-hold"]?.pendingNeedId;
+  assert.ok(firstHoldId);
+
+  // Duplicate auditor defect on same attempt MUST NOT open a second audit_hold Need or overwrite pendingNeedId!
+  const dupAudit = step(
+    s,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "auditor",
+      targetId: "att-hold",
+      finding: { kind: "gaming", summary: "bug 2" },
+    },
+    2_015,
+  );
+  s = dupAudit.state;
+  assert.equal(s.attempts["att-hold"]?.pendingNeedId, firstHoldId);
+  assert.equal(Object.values(s.needs).filter((n) => n.kind === "audit_hold").length, 1);
+
+  s = step(
+    s,
+    { type: "planner.epoch_completed", runId: "run-1", epoch: 1, valid: false, error: "bad" },
+    2_020,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "job.dispatched",
+      jobId: "jb-1",
+      runId: "run-1",
+      laneId: "lane-1",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      kind: "build",
+      deadlineAt: 9_999,
+    },
+    2_030,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "job.finished",
+      jobId: "jb-1",
+      machineId: "m1",
+      outcome: "invalid",
+      errorHash: "h1",
+    },
+    2_040,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "job.dispatched",
+      jobId: "ji-1",
+      runId: "run-1",
+      laneId: "lane-1",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      kind: "measure",
+      deadlineAt: 9_999,
+    },
+    2_050,
+  ).state;
+  s = step(
+    s,
+    { type: "job.finished", jobId: "ji-1", machineId: "m1", outcome: "crash_infra" },
+    2_060,
+  ).state;
+
+  // Directly resume via run.status_changed("running").
+  s = step(
+    s,
+    {
+      type: "run.status_changed",
+      runId: "run-1",
+      status: "running",
+      reason: "manual_resume",
+      actor: OWNER,
+    },
+    2_100,
+  ).state;
+  for (const kind of ["infra_paused", "build_loop", "planner_failed"] as const) {
+    const all = Object.values(s.needs).filter((n) => n.kind === kind);
+    assert.ok(all.length >= 1, `expected ${kind} need`);
+    assert.equal(
+      all.every((n) => n.status === "resolved"),
+      true,
+      `open ${kind} must auto-resolve on run.status_changed("running")`,
+    );
+  }
+  assert.equal(
+    s.needs[firstHoldId]?.status,
+    "open",
+    "audit_hold Need must NEVER auto-resolve on run.status_changed('running')",
+  );
+
+  // 2. Editing build field auto-resolves open build_loop Need so a second build_loop trip opens a fresh Need!
+  s = step(
+    s,
+    { type: "machine.wall_checked", machineId: "m1", passed: true, proofDigest: "sha:ok" },
+    2_110,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "job.dispatched",
+      jobId: "jb-2",
+      runId: "run-1",
+      laneId: "lane-1",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      kind: "build",
+      deadlineAt: 9_999,
+    },
+    2_120,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "job.finished",
+      jobId: "jb-2",
+      machineId: "m1",
+      outcome: "invalid",
+      errorHash: "h2",
+    },
+    2_130,
+  ).state;
+  const openBuildLoops1 = Object.values(s.needs).filter(
+    (n) => n.kind === "build_loop" && n.status === "open",
+  );
+  assert.equal(openBuildLoops1.length, 1);
+
+  s = step(
+    s,
+    {
+      type: "run.campaign_updated",
+      runId: "run-1",
+      yaml: "name: c\nmode: hill_climb\nbuild: make -j2\nrun: ./b\n",
+      yamlSha256: "sha-b2",
+      tier: "judge",
+      changedFields: ["build"],
+      judgeContractDigest: "jcd-b2",
+      actor: OWNER,
+    },
+    2_140,
+  ).state;
+  const firstBuildLoopNeed = openBuildLoops1[0];
+  assert.ok(firstBuildLoopNeed);
+  assert.equal(s.needs[firstBuildLoopNeed.needId]?.status, "resolved");
+
+  // Re-trip build_loop -> must open a fresh open build_loop Need!
+  s = step(
+    s,
+    {
+      type: "job.dispatched",
+      jobId: "jb-3",
+      runId: "run-1",
+      laneId: "lane-1",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      kind: "build",
+      deadlineAt: 9_999,
+    },
+    2_150,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "job.finished",
+      jobId: "jb-3",
+      machineId: "m1",
+      outcome: "invalid",
+      errorHash: "h3",
+    },
+    2_160,
+  ).state;
+  const openBuildLoops2 = Object.values(s.needs).filter(
+    (n) => n.kind === "build_loop" && n.status === "open",
+  );
+  assert.equal(openBuildLoops2.length, 1);
+  assert.notEqual(openBuildLoops2[0]?.needId, openBuildLoops1[0]?.needId);
+});
+
+test("MED-07: RunState.startedAt, pendingAACalibrationEpoch, and persisted run.aa_calibrated survive replay", () => {
+  // 1. Bootstrapping run has startedAt=undefined until bootstrap_confirmed; running run initializes startedAt on run.created.
+  let s = step(
+    createInitialState(),
+    {
+      type: "run.created",
+      runId: "r-boot",
+      campaignId: "c1",
+      mode: "hill_climb",
+      config: baseConfig(),
+      initialStatus: "bootstrapping",
+    },
+    1_000,
+  ).state;
+  assert.equal(s.runs["r-boot"]?.startedAt, undefined);
+  s = step(
+    s,
+    {
+      type: "run.bootstrap_proposed",
+      runId: "r-boot",
+      proposal: { yaml: "name: c1\nmode: hill_climb\n", summary: "ok" },
+    },
+    1_100,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "run.bootstrap_confirmed",
+      runId: "r-boot",
+      yaml: "name: c1\nmode: hill_climb\n",
+      actor: OWNER,
+    },
+    1_500,
+  ).state;
+  assert.equal(s.runs["r-boot"]?.startedAt, 1_500);
+
+  // Pause & resume MUST preserve original startedAt (never reset maxDurationMs).
+  s = step(
+    s,
+    { type: "run.status_changed", runId: "r-boot", status: "paused", reason: "p", actor: OWNER },
+    2_000,
+  ).state;
+  s = step(
+    s,
+    { type: "run.status_changed", runId: "r-boot", status: "running", reason: "r", actor: OWNER },
+    3_000,
+  ).state;
+  assert.equal(s.runs["r-boot"]?.startedAt, 1_500);
+
+  // Direct running run initializes startedAt on run.created.
+  let s2 = setupMachineAndRun({ runId: "r-aa" });
+  assert.equal(s2.runs["r-aa"]?.startedAt, 1_000);
+
+  // Tier 3 edit with calibrateAA: true persists pendingAACalibrationEpoch across failed baseline,
+  // and run.aa_calibrated records aaCalibratedEpoch + clears pendingAACalibrationEpoch.
+  s2 = step(
+    s2,
+    {
+      type: "attempt.submitted",
+      runId: "r-aa",
+      laneId: "lane-1",
+      attemptId: "a1",
+      commitRef: "sha-1",
+      summary: "e1",
+    },
+    1_200,
+  ).state;
+  const log: ReplayEntry[] = [];
+  const base2 = s2;
+  const rec2 = (ev: DomainEvent, now: number) => {
+    const res = step(s2, ev, now);
+    s2 = res.state;
+    const pg = res.effects.find((ef) => ef.kind === "persist_pg");
+    if (pg) {
+      for (const se of pg.events) log.push({ seq: se.seq, event: se.event, now: se.at });
+    }
+    return res;
+  };
+  rec2(
+    {
+      type: "run.campaign_updated",
+      runId: "r-aa",
+      yaml: "name: c\nmode: hill_climb\nrun: ./b2\n",
+      yamlSha256: "sha-y2",
+      tier: "judge",
+      changedFields: ["run"],
+      epochBumped: true,
+      calibrateAA: true,
+      judgeContractDigest: "jcd-2",
+      actor: OWNER,
+    },
+    2_000,
+  );
+  assert.equal(s2.runs["r-aa"]?.pendingAACalibrationEpoch, 2);
+
+  // Failed baseline must keep pendingAACalibrationEpoch=2 intact for retry.
+  rec2(
+    {
+      type: "run.epoch_baseline_recorded",
+      runId: "r-aa",
+      judgeEpoch: 2,
+      campaignRevision: 1,
+      baseCommitRef: "HEAD",
+      status: "failed",
+      detail: "transient",
+    },
+    2_100,
+  );
+  assert.equal(s2.runs["r-aa"]?.pendingAACalibrationEpoch, 2);
+
+  // Persisted run.aa_calibrated updates aaCalibratedEpoch, clears pendingAACalibrationEpoch, and publishes cleanly.
+  const aaEv: DomainEvent = {
+    type: "run.aa_calibrated",
+    runId: "r-aa",
+    judgeEpoch: 2,
+    noiseFloor: 0.015,
+    falsePositiveRate: 0.02,
+  };
+  const aaRes = rec2(aaEv, 2_200);
+  assert.equal(s2.runs["r-aa"]?.aaCalibratedEpoch, 2);
+  assert.equal(s2.runs["r-aa"]?.pendingAACalibrationEpoch, undefined);
+  const pub = aaRes.effects.find((ef) => ef.kind === "publish_nats");
+  assert.equal(pub?.subject, "t.run.r-aa.ev.run_aa_calibrated");
+  assert.equal(eventToSubject(aaEv, "r-aa"), "t.run.r-aa.ev.run_aa_calibrated");
+  assert.deepEqual(eventHeaders(aaEv), {});
+
+  // Replay reproduces byte-identical state.
+  const replayed = replay(base2, log);
+  assert.equal(JSON.stringify(replayed), JSON.stringify(s2));
 });

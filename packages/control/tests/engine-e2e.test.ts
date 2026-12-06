@@ -2239,6 +2239,16 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         judgePlugin: STATISTICAL_JUDGE_ID,
         judgeVersion: "1.0.0",
       });
+      await rt.drainEffects();
+      if (rt.server.record.getState().runs[runId]?.pendingAudits["att-c34"]) {
+        await rt.server.record.dispatch({
+          type: "advisor.completed",
+          runId,
+          role: "auditor",
+          targetId: "att-c34",
+          finding: { kind: "clean", summary: "clean" },
+        });
+      }
 
       // Part 1 (CRIT-03): Manual promotions.approve MUST trigger sync_git EXACTLY ONCE,
       // run strategist, AND deliver attempt.promoted to plugin t.onEvent listeners!
@@ -2376,6 +2386,439 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       } finally {
         await runnerPort.close();
       }
+    } finally {
+      await rt.close();
+      await rawBus.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("HIGH-11: per-lane TaskScopes isolate apply_now abort handles AND revive single build_loop lane without restarting healthy sibling", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-high11-"));
+    const sql = await createTestPgSql();
+    const rawBus = createTestBus();
+    const auth = {
+      principalId: "owner-high11",
+      grant: createGrantFromProfile({
+        id: "gr-high11",
+        label: "owner",
+        profile: "owner",
+        grantedBy: "test",
+      }),
+      nowMs: Date.now(),
+    };
+
+    // Part A synchronization: lane-1 finishes turn #1 while lane-2 is mid-turn #1, then apply_now fires.
+    let lane1Turn1Done!: () => void;
+    const lane1Turn1DoneP = new Promise<void>((r) => {
+      lane1Turn1Done = r;
+    });
+    let lane2Turn1Started!: () => void;
+    const lane2Turn1StartedP = new Promise<void>((r) => {
+      lane2Turn1Started = r;
+    });
+    let lane2Turn1Aborted = false;
+    let lane2SawNewModel = false;
+    let lane1TurnCount = 0;
+    let lane2TurnCount = 0;
+
+    // Part B synchronization: lane-1 pauses on Breaker 2 (build_loop) while lane-2 keeps running, then lane-1 revives.
+    let lane1RevivedAfterBuildLoop = false;
+    let lane2StartedAfterPartB = 0;
+    let lane2AbortedInPartB = false;
+    let phase: "partA" | "partB" = "partA";
+
+    const harness: HarnessPlugin = {
+      id: "mock-high11",
+      name: "mock-high11",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: true,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(_prompt, turnOpts): AsyncIterable<HarnessEvent> {
+            if (spec.role !== "worker") {
+              yield { type: "text_delta", delta: "advisor-noop" };
+              yield { type: "turn_end", stopReason: "end_turn" };
+              return;
+            }
+            const lane = spec.laneId ?? "lane-1";
+            const wr = spec.tools.find((t) => t.name === "write_file");
+            if (phase === "partA") {
+              if (lane === "lane-1") {
+                lane1TurnCount += 1;
+                if (lane1TurnCount === 1) {
+                  // Wait until lane-2 has opened its turn & registered its AbortController
+                  // BEFORE lane-1 finishes turn #1 and invokes onTurnDone!
+                  await lane2Turn1StartedP;
+                }
+                if (wr) {
+                  await wr.execute(
+                    {
+                      path: "src/matmul.mjs",
+                      content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// l1-${lane1TurnCount}\n`,
+                    },
+                    { callId: "w-h11", signal: new AbortController().signal },
+                  );
+                }
+                yield { type: "text_delta", delta: `l1-${lane1TurnCount}` };
+                yield { type: "turn_end", stopReason: "end_turn" };
+                if (lane1TurnCount === 1) lane1Turn1Done();
+                return;
+              }
+              if (lane === "lane-2") {
+                lane2TurnCount += 1;
+                if (lane2TurnCount === 1) {
+                  lane2Turn1Started();
+                  // Hold lane-2 mid-turn until apply_now aborts it!
+                  await new Promise<void>((resolve) => {
+                    if (turnOpts?.signal?.aborted) {
+                      lane2Turn1Aborted = true;
+                      resolve();
+                      return;
+                    }
+                    const timer = setTimeout(resolve, 8_000);
+                    turnOpts?.signal?.addEventListener(
+                      "abort",
+                      () => {
+                        clearTimeout(timer);
+                        lane2Turn1Aborted = true;
+                        resolve();
+                      },
+                      { once: true },
+                    );
+                  });
+                  yield {
+                    type: "turn_end",
+                    stopReason: lane2Turn1Aborted ? "cancelled" : "end_turn",
+                  };
+                  return;
+                }
+                if (spec.model.id === "model-switched") lane2SawNewModel = true;
+                if (wr) {
+                  await wr.execute(
+                    {
+                      path: "src/matmul.mjs",
+                      content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// l2-${lane2TurnCount}\n`,
+                    },
+                    { callId: "w-h11", signal: new AbortController().signal },
+                  );
+                }
+                yield { type: "text_delta", delta: `l2-${lane2TurnCount}` };
+                yield { type: "turn_end", stopReason: "end_turn" };
+                return;
+              }
+            } else {
+              // Part B: lane-2 runs a long healthy turn while lane-1 hits build_loop and revives!
+              if (lane === "lane-2") {
+                lane2StartedAfterPartB += 1;
+                await new Promise<void>((resolve) => {
+                  const timer = setTimeout(resolve, 4_000);
+                  turnOpts?.signal?.addEventListener(
+                    "abort",
+                    () => {
+                      clearTimeout(timer);
+                      lane2AbortedInPartB = true;
+                      resolve();
+                    },
+                    { once: true },
+                  );
+                });
+                if (wr && !turnOpts?.signal?.aborted) {
+                  await wr.execute(
+                    {
+                      path: "src/matmul.mjs",
+                      content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// l2-partb\n`,
+                    },
+                    { callId: "w-h11", signal: new AbortController().signal },
+                  );
+                }
+                yield {
+                  type: "turn_end",
+                  stopReason: turnOpts?.signal?.aborted ? "cancelled" : "end_turn",
+                };
+                return;
+              }
+              if (lane === "lane-1") {
+                lane1TurnCount += 1;
+                if (lane1TurnCount > 2) lane1RevivedAfterBuildLoop = true;
+                if (wr) {
+                  await wr.execute(
+                    {
+                      path: "src/matmul.mjs",
+                      content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// l1-partb-${lane1TurnCount}\n`,
+                    },
+                    { callId: "w-h11", signal: new AbortController().signal },
+                  );
+                }
+                yield { type: "text_delta", delta: `l1-partb-${lane1TurnCount}` };
+                yield { type: "turn_end", stopReason: "end_turn" };
+                return;
+              }
+            }
+          },
+          async steer() {
+            return { id: "st-1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      dataDir: tmp,
+      sql,
+      bus: rawBus,
+      harness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      hillClimbBlocks: 1,
+      trialPollMs: 25,
+    });
+    try {
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_high11",
+        kind: "ollama",
+        name: "Test Ollama",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "model-initial", modelIds: ["model-initial", "model-switched"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      const waitUntil = async (fn: () => boolean, timeoutMs = 6_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (fn()) return;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        throw new Error(`Timed out after ${timeoutMs}ms`);
+      };
+      const ports = new Map<string, ReturnType<typeof rawBus.createRunnerPort>>();
+      const origDispatch = rawBus.dispatchJob.bind(rawBus);
+      let failLane1Invalid = false;
+      rawBus.dispatchJob = async (mid, payload) => {
+        const res = await origDispatch(mid, payload);
+        const port = ports.get(mid);
+        if (!port) return res;
+        if (payload.kind === "self_test") {
+          const { createHash } = await import("node:crypto");
+          const digest = createHash("sha256").update(`proof:${payload.jobId}`).digest("hex");
+          setTimeout(() => {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              machineId: mid,
+              outcome: "ok",
+              artifactsDigest: digest,
+            });
+          }, 5);
+          return res;
+        }
+        setTimeout(() => {
+          if (failLane1Invalid && payload.laneId === "lane-1") {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              runId: payload.runId,
+              machineId: mid,
+              outcome: "invalid",
+              errorHash: "same-err-hash-high11",
+              error: "build failed identically",
+            });
+            return;
+          }
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            metrics: { primary: 5.0 },
+          });
+        }, 5);
+        return res;
+      };
+
+      const enrollCpu = async (label: string) => {
+        const tok = await rt.server.door.execute("machines.token_create", { label }, auth);
+        const kp = createUser();
+        const enrolled = await rt.server.door.execute(
+          "machines.enroll",
+          {
+            token: tok.token,
+            publicKey: kp.getPublicKey(),
+            name: label,
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+            devices: [
+              {
+                id: "cpu-0",
+                kind: "cpu",
+                name: `${label} CPU`,
+                cpuCores: 4,
+                memoryBytes: 8 * 1024 ** 3,
+                capabilities: ["cpu"],
+              },
+            ],
+          },
+          auth,
+        );
+        const port = rawBus.createRunnerPort(enrolled.machineId);
+        ports.set(enrolled.machineId, port);
+        await port.publishHeartbeat({
+          devices: [{ id: "cpu-0", memoryUsedBytes: 0, drained: true }],
+          activeJobs: [],
+        });
+        await waitUntil(
+          () => rt.server.record.getState().machines[enrolled.machineId]?.wallPassed === true,
+          4_000,
+        );
+        return { machineId: enrolled.machineId, port };
+      };
+
+      const m1 = await enrollCpu("m1-high11");
+      const m2 = await enrollCpu("m2-high11");
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+
+      // Part A: 2-lane run where lane-1 finishes turn #1 while lane-2 is mid-turn -> apply_now MUST abort lane-2!
+      const runA = await rt.server.door.execute(
+        "runs.start",
+        {
+          campaignId: cmp.campaignId,
+          models: { default: { providerId: prov.id, modelId: "model-initial" } },
+          resources: {
+            machines: [{ machineId: m1.machineId }, { machineId: m2.machineId }],
+          },
+          configOverrides: { caps: { maxAttempts: 2 } },
+        },
+        auth,
+      );
+      await Promise.all([lane1Turn1DoneP, lane2Turn1StartedP]);
+      // Give lane-1's finally/onTurnDone a tick to run!
+      await new Promise((r) => setTimeout(r, 50));
+
+      await rt.server.door.execute(
+        "runs.update_config",
+        {
+          runId: runA.runId,
+          patch: { models: { default: { providerId: prov.id, modelId: "model-switched" } } },
+          applyMode: "apply_now",
+        },
+        auth,
+      );
+      await waitUntil(() => lane2Turn1Aborted && lane2SawNewModel, 2_000);
+      assert.equal(
+        lane2Turn1Aborted,
+        true,
+        "lane-1 finishing turn #1 must NOT clear lane-2's apply_now abort handle",
+      );
+      assert.equal(lane2SawNewModel, true, "lane-2 must switch immediately to model-switched");
+      await waitUntil(
+        () => rt.server.record.getState().runs[runA.runId]?.status === "completed",
+        6_000,
+      );
+
+      // Part B: 2-lane run where lane-1 hits Breaker 2 (build_loop) while lane-2 runs -> resolving Need revives lane-1!
+      phase = "partB";
+      lane1TurnCount = 0;
+      failLane1Invalid = true;
+      const runB = await rt.server.door.execute(
+        "runs.start",
+        {
+          campaignId: cmp.campaignId,
+          models: { default: { providerId: prov.id, modelId: "model-initial" } },
+          resources: {
+            machines: [{ machineId: m1.machineId }, { machineId: m2.machineId }],
+          },
+          configOverrides: {
+            identicalBuildLimit: 2,
+            caps: { maxAttempts: 10 },
+          },
+        },
+        auth,
+      );
+
+      // Wait until lane-1 pauses on build_loop while lane-2 is actively running!
+      await waitUntil(() => {
+        const st = rt.server.record.getState();
+        const r = st.runs[runB.runId];
+        return (
+          r?.status === "running" &&
+          r.lanes["lane-1"]?.status === "paused" &&
+          lane2StartedAfterPartB >= 1 &&
+          Object.values(st.needs).some(
+            (n) => n.runId === runB.runId && n.kind === "build_loop" && n.status === "open",
+          )
+        );
+      }, 6_000);
+
+      // Fix build error and resolve lane-1's build_loop Need while lane-2 is STILL running!
+      failLane1Invalid = false;
+      const buildNeed = Object.values(rt.server.record.getState().needs).find(
+        (n) => n.runId === runB.runId && n.kind === "build_loop" && n.status === "open",
+      );
+      assert.ok(buildNeed, "expected open build_loop Need on lane-1");
+      await rt.server.door.execute(
+        "needs.resolve",
+        { needId: buildNeed.needId, runId: runB.runId, resolution: "override" },
+        auth,
+      );
+
+      // lane-1 MUST revive inside the existing running coordinator slot BEFORE lane-2 finishes!
+      await waitUntil(() => lane1RevivedAfterBuildLoop, 1_500);
+      assert.equal(
+        lane1RevivedAfterBuildLoop,
+        true,
+        "resolving build_loop Need must immediately revive lane-1 inside the existing running coordinator slot",
+      );
+      assert.equal(
+        lane2AbortedInPartB,
+        false,
+        "reviving lane-1 must NOT abort or restart healthy sibling lane-2",
+      );
+
+      // Part C: lane-1 hits build_loop a second time while lane-2 is still active -> direct runs.resume
+      // (run.status_changed("running")) MUST also revive lane-1 inside the existing running coordinator slot!
+      failLane1Invalid = true;
+      await waitUntil(() => {
+        const st = rt.server.record.getState();
+        const r = st.runs[runB.runId];
+        return r?.status === "running" && r.lanes["lane-1"]?.status === "paused";
+      }, 6_000);
+      // Let lane-1 finish its trialPollMs sleep and exit its lane loop cleanly before resuming!
+      await new Promise((r) => setTimeout(r, 80));
+      const lane1TurnsBeforeDirectResume = lane1TurnCount;
+      failLane1Invalid = false;
+      await rt.server.door.execute(
+        "runs.resume",
+        { runId: runB.runId, reason: "direct_resume_revive_lane1" },
+        auth,
+      );
+      await waitUntil(() => lane1TurnCount > lane1TurnsBeforeDirectResume, 2_000);
+      assert.equal(
+        lane2AbortedInPartB,
+        false,
+        "direct runs.resume reviving lane-1 must NOT abort or restart healthy sibling lane-2",
+      );
+      await rt.server.door.execute("runs.close", { runId: runB.runId, reason: "test_done" }, auth);
     } finally {
       await rt.close();
       await rawBus.close();

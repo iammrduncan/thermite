@@ -166,6 +166,21 @@ async function createHarness(opts: {
       commitRef,
       summary,
     });
+    await record.dispatch({
+      type: "attempt.judged",
+      runId,
+      attemptId,
+      judgePlugin: "thermite-stat-judge",
+      judgeVersion: "1.0.0",
+      verdict: { outcome: "improve", metricDelta: delta, summary },
+    });
+    await record.dispatch({
+      type: "advisor.completed",
+      runId,
+      role: "auditor",
+      targetId: attemptId,
+      finding: { kind: "clean", summary: "clean" },
+    });
     const ev = {
       type: "attempt.promoted" as const,
       runId,
@@ -856,6 +871,21 @@ test("pull_bundle confines outputPath inside bundlesDir (fail-closed) and never 
       summary: "c1",
     });
     await h.record.dispatch({
+      type: "attempt.judged",
+      runId: h.runId,
+      attemptId: "att-1",
+      judgePlugin: "thermite-stat-judge",
+      judgeVersion: "1.0.0",
+      verdict: { outcome: "improve", metricDelta: -0.1, summary: "c1" },
+    });
+    await h.record.dispatch({
+      type: "advisor.completed",
+      runId: h.runId,
+      role: "auditor",
+      targetId: "att-1",
+      finding: { kind: "clean", summary: "clean" },
+    });
+    await h.record.dispatch({
       type: "attempt.promoted",
       runId: h.runId,
       attemptId: "att-1",
@@ -910,6 +940,21 @@ test("pull_bundle confines outputPath inside bundlesDir (fail-closed) and never 
       attemptId: "att-2",
       commitRef: sha2,
       summary: "c2",
+    });
+    await h.record.dispatch({
+      type: "attempt.judged",
+      runId: h.runId,
+      attemptId: "att-2",
+      judgePlugin: "thermite-stat-judge",
+      judgeVersion: "1.0.0",
+      verdict: { outcome: "improve", metricDelta: -0.2, summary: "c2" },
+    });
+    await h.record.dispatch({
+      type: "advisor.completed",
+      runId: h.runId,
+      role: "auditor",
+      targetId: "att-2",
+      finding: { kind: "clean", summary: "clean" },
     });
     await h.record.dispatch({
       type: "attempt.promoted",

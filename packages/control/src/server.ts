@@ -529,13 +529,22 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         })
         .catch(() => {});
       const isPrepareRuntimeJob = jobId.includes(":prep_") || job?.laneId === "prepare-runtime";
+      const prepEpochMatch = /:prep_(\d+)_/.exec(jobId);
+      const curStateNow = record.getState();
+      const jobAttemptEpoch = job?.attemptId
+        ? curStateNow.attempts[job.attemptId]?.judgeEpoch
+        : undefined;
+      const prepJudgeEpoch = prepEpochMatch?.[1]
+        ? Number.parseInt(prepEpochMatch[1], 10)
+        : (jobAttemptEpoch ?? curStateNow.runs[runId]?.judgeEpoch);
+      const throttleKey = machineId ? `${runId}:${machineId}` : runId;
       for (const line of text.split(/\r?\n/)) {
         const parsed = parsePrepareRuntimeLine(line, { isPrepareRuntimeJob });
         if (!parsed) continue;
-        let entry = prepareThrottle.get(runId);
+        let entry = prepareThrottle.get(throttleKey);
         if (!entry) {
           entry = { jobId, artifacts: new Map() };
-          prepareThrottle.set(runId, entry);
+          prepareThrottle.set(throttleKey, entry);
         } else if (entry.jobId && entry.jobId !== jobId) {
           entry.jobId = jobId;
           entry.lastEmitAt = undefined;
@@ -578,6 +587,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
             type: "run.runtime_prepare_updated",
             runId,
             ...(machineId ? { machineId } : {}),
+            ...(prepJudgeEpoch !== undefined && Number.isFinite(prepJudgeEpoch)
+              ? { judgeEpoch: prepJudgeEpoch }
+              : {}),
+            clearPendingArtifactSync: false,
             ...evBase,
             ...(entry.storageTarget ? { storageTarget: entry.storageTarget } : {}),
             ...(mergedArtifacts ? { artifacts: mergedArtifacts } : {}),

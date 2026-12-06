@@ -1252,4 +1252,533 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
     assert.match(prompt, /Feature '\.bf16' requires \.target sm_80 or higher/);
     assert.doesNotMatch(prompt, /old epoch failure/);
   });
+
+  test("HIGH-12: failed Epoch 2 epochBaseline retries on runs.resume before any worker trial runs", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-high12-base-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const { bootControlRuntime, MATMUL_CPU_OPTIMIZED_KERNEL, MATMUL_CPU_SAMPLE_YAML } =
+      await import("../src/index.ts");
+    const { createUser } = await import("@nats-io/nkeys");
+    const { createGrantFromProfile } = await import("@thermite/core/policy");
+    const auth = {
+      principalId: "owner-high12",
+      grant: createGrantFromProfile({
+        id: "gr-high12",
+        label: "owner",
+        profile: "owner",
+        grantedBy: "test",
+      }),
+      nowMs: Date.now(),
+    };
+
+    const waitFor = async (fn: () => boolean, timeoutMs = 8_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms`);
+    };
+
+    let workerStartedWhenBaselineNotMeasured = false;
+    let workerTurns = 0;
+    let targetRunId = "";
+    let rtRef: Awaited<ReturnType<typeof bootControlRuntime>> | null = null;
+    const harness: HarnessPlugin = {
+      id: "mock-high12",
+      name: "mock-high12",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: true,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(): AsyncIterable<HarnessEvent> {
+            workerTurns += 1;
+            const run = targetRunId ? rtRef?.server.record.getState().runs[targetRunId] : undefined;
+            if (run?.epochBaseline && run.epochBaseline.status !== "measured") {
+              workerStartedWhenBaselineNotMeasured = true;
+            }
+            const wr = spec.tools.find((t) => t.name === "write_file");
+            if (wr) {
+              await wr.execute(
+                {
+                  path: "src/matmul.mjs",
+                  content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// h12-${workerTurns}\n`,
+                },
+                { callId: `w-${workerTurns}`, signal: new AbortController().signal },
+              );
+            }
+            yield { type: "text_delta", delta: "ok" };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          },
+          async steer() {
+            return { id: "st-1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      harness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      hillClimbBlocks: 1,
+      trialPollMs: 25,
+    });
+    rtRef = rt;
+    try {
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_high12",
+        kind: "ollama",
+        name: "Test Ollama",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      const tok = await rt.server.door.execute("machines.token_create", { label: "cpu-h12" }, auth);
+      const kp = createUser();
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          publicKey: kp.getPublicKey(),
+          name: "cpu-h12",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [
+            {
+              id: "cpu-0",
+              kind: "cpu",
+              name: "CPU",
+              cpuCores: 4,
+              memoryBytes: 8 * 1024 ** 3,
+              capabilities: ["cpu"],
+            },
+          ],
+        },
+        auth,
+      );
+      const port = bus.createRunnerPort(enrolled.machineId);
+      let failNextEpochBaseline = true;
+      let baselineJobsSeen = 0;
+      const origDispatch = bus.dispatchJob.bind(bus);
+      bus.dispatchJob = async (mid, payload) => {
+        const res = await origDispatch(mid, payload);
+        if (payload.kind === "self_test") {
+          const { createHash } = await import("node:crypto");
+          const digest = createHash("sha256").update(`proof:${payload.jobId}`).digest("hex");
+          setTimeout(() => {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              machineId: mid,
+              outcome: "ok",
+              artifactsDigest: digest,
+            });
+          }, 5);
+          return res;
+        }
+        const isBaseline = payload.laneId === "epoch-baseline";
+        if (isBaseline) baselineJobsSeen += 1;
+        setTimeout(() => {
+          if (isBaseline && failNextEpochBaseline) {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              runId: payload.runId,
+              machineId: mid,
+              outcome: "invalid",
+              error: "transient baseline failure",
+            });
+            return;
+          }
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            metrics: { primary: 5.0 },
+          });
+        }, 5);
+        return res;
+      };
+      await port.publishHeartbeat({
+        devices: [{ id: "cpu-0", memoryUsedBytes: 0, drained: true }],
+        activeJobs: [],
+      });
+      await waitFor(
+        () => rt.server.record.getState().machines[enrolled.machineId]?.wallPassed === true,
+      );
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      const run = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId, configOverrides: { caps: { maxAttempts: 3 } } },
+        auth,
+      );
+      targetRunId = run.runId;
+      await waitFor(() =>
+        Object.values(rt.server.record.getState().attempts).some((a) => a.runId === run.runId),
+      );
+      await rt.server.door.execute("runs.pause", { runId: run.runId, reason: "prep_t3" }, auth);
+      await rt.server.door.execute(
+        "runs.update_campaign",
+        {
+          runId: run.runId,
+          expectedRevision: 0,
+          patch: { run: "node bench.mjs --size 72" },
+          confirmComparabilityBreak: true,
+          resume: true,
+        },
+        auth,
+      );
+
+      // Wait until Epoch 2 baseline fails and pauses the run!
+      await waitFor(() => {
+        const r = rt.server.record.getState().runs[run.runId];
+        return (
+          r?.status === "paused" &&
+          r.epochBaseline?.judgeEpoch === 2 &&
+          r.epochBaseline.status === "failed"
+        );
+      });
+      const failedBaselineJobs = baselineJobsSeen;
+      assert.ok(failedBaselineJobs >= 1, "Epoch 2 baseline should have attempted once and failed");
+
+      // Now allow baseline to succeed and resume the run!
+      failNextEpochBaseline = false;
+      await rt.server.door.execute(
+        "runs.resume",
+        { runId: run.runId, reason: "retry_baseline" },
+        auth,
+      );
+
+      await waitFor(() => rt.server.record.getState().runs[run.runId]?.status === "completed");
+      assert.equal(
+        rt.server.record.getState().runs[run.runId]?.epochBaseline?.status,
+        "measured",
+        "resuming after failed epochBaseline MUST retry baseline until measured",
+      );
+      assert.ok(
+        baselineJobsSeen > failedBaselineJobs,
+        "Epoch 2 baseline must actually re-run on resume",
+      );
+      assert.equal(
+        workerStartedWhenBaselineNotMeasured,
+        false,
+        "no worker trial may start while epochBaseline is still failed",
+      );
+    } finally {
+      await rt.close();
+      await sql.end();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("HIGH-12: multi-machine pendingArtifactSync populates requiredMachineIds and ignores stale-epoch or single-machine ready until all machines finish", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-high12-sync-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const { bootControlRuntime, MATMUL_CPU_OPTIMIZED_KERNEL, MATMUL_CPU_SAMPLE_YAML } =
+      await import("../src/index.ts");
+    const { createUser } = await import("@nats-io/nkeys");
+    const { createGrantFromProfile } = await import("@thermite/core/policy");
+    const { createHash } = await import("node:crypto");
+    const auth = {
+      principalId: "owner-high12-sync",
+      grant: createGrantFromProfile({
+        id: "gr-high12-sync",
+        label: "owner",
+        profile: "owner",
+        grantedBy: "test",
+      }),
+      nowMs: Date.now(),
+    };
+    const waitFor = async (fn: () => boolean, timeoutMs = 8_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms`);
+    };
+
+    const harness: HarnessPlugin = {
+      id: "mock-high12-sync",
+      name: "mock-high12-sync",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: true,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(): AsyncIterable<HarnessEvent> {
+            const wr = spec.tools.find((t) => t.name === "write_file");
+            if (wr) {
+              await wr.execute(
+                { path: "src/matmul.mjs", content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// sync\n` },
+                { callId: "w-sync", signal: new AbortController().signal },
+              );
+            }
+            yield { type: "text_delta", delta: "ok" };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          },
+          async steer() {
+            return { id: "st-1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      harness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      hillClimbBlocks: 1,
+      trialPollMs: 25,
+    });
+    try {
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_h12s",
+        kind: "ollama",
+        name: "Test Ollama",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      const ports = new Map<string, ReturnType<typeof bus.createRunnerPort>>();
+      let m2PrepGateResolve!: () => void;
+      const m2PrepGate = new Promise<void>((r) => {
+        m2PrepGateResolve = r;
+      });
+      let m1PrepDoneResolve!: () => void;
+      const m1PrepDone = new Promise<void>((r) => {
+        m1PrepDoneResolve = r;
+      });
+      let m1Id = "";
+      let m2Id = "";
+      const origDispatch = bus.dispatchJob.bind(bus);
+      bus.dispatchJob = async (mid, payload) => {
+        const res = await origDispatch(mid, payload);
+        const port = ports.get(mid);
+        if (!port) return res;
+        if (payload.kind === "self_test") {
+          const digest = createHash("sha256").update(`proof:${payload.jobId}`).digest("hex");
+          setTimeout(() => {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              machineId: mid,
+              outcome: "ok",
+              artifactsDigest: digest,
+            });
+          }, 5);
+          return res;
+        }
+        if (payload.laneId === "prepare-runtime") {
+          if (mid === m1Id) {
+            setTimeout(() => {
+              void port.publishJobResult({
+                jobId: payload.jobId,
+                runId: payload.runId,
+                machineId: mid,
+                outcome: "ok",
+                runtimeImageDigest: "sha256:img-e2",
+              });
+              m1PrepDoneResolve();
+            }, 5);
+          } else if (mid === m2Id) {
+            void m2PrepGate.then(() =>
+              port.publishJobResult({
+                jobId: payload.jobId,
+                runId: payload.runId,
+                machineId: mid,
+                outcome: "ok",
+                runtimeImageDigest: "sha256:img-e2",
+              }),
+            );
+          }
+          return res;
+        }
+        setTimeout(() => {
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            metrics: { primary: 5.0 },
+          });
+        }, 5);
+        return res;
+      };
+
+      const enroll = async (label: string) => {
+        const tok = await rt.server.door.execute("machines.token_create", { label }, auth);
+        const kp = createUser();
+        const enrolled = await rt.server.door.execute(
+          "machines.enroll",
+          {
+            token: tok.token,
+            publicKey: kp.getPublicKey(),
+            name: label,
+            wallPlugin: "wall-host",
+            wallVersion: "1.0.0",
+            devices: [
+              {
+                id: "cpu-0",
+                kind: "cpu",
+                name: label,
+                cpuCores: 4,
+                memoryBytes: 8 * 1024 ** 3,
+                capabilities: ["cpu"],
+              },
+            ],
+          },
+          auth,
+        );
+        const port = bus.createRunnerPort(enrolled.machineId);
+        ports.set(enrolled.machineId, port);
+        await port.publishHeartbeat({
+          devices: [{ id: "cpu-0", memoryUsedBytes: 0, drained: true }],
+          activeJobs: [],
+        });
+        await waitFor(
+          () => rt.server.record.getState().machines[enrolled.machineId]?.wallPassed === true,
+        );
+        return enrolled.machineId;
+      };
+      m1Id = await enroll("m1-h12");
+      m2Id = await enroll("m2-h12");
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      const run = await rt.server.door.execute(
+        "runs.start",
+        {
+          campaignId: cmp.campaignId,
+          resources: { machines: [{ machineId: m1Id }, { machineId: m2Id }] },
+          configOverrides: { caps: { maxAttempts: 4 } },
+        },
+        auth,
+      );
+      await waitFor(() =>
+        Object.values(rt.server.record.getState().attempts).some((a) => a.runId === run.runId),
+      );
+      await rt.server.door.execute("runs.pause", { runId: run.runId, reason: "prep_sync" }, auth);
+
+      // Tier 3 edit adding a runtime mount across BOTH m1 and m2 (paused first so we can inspect pendingArtifactSync!)
+      await rt.server.door.execute(
+        "runs.update_campaign",
+        {
+          runId: run.runId,
+          expectedRevision: 0,
+          patch: {
+            runtime: {
+              image: "docker.io/library/node:22-slim",
+              mounts: [{ artifact: "ml/demo", target: "/models/demo" }],
+            },
+          },
+          confirmComparabilityBreak: true,
+        },
+        auth,
+      );
+      const psAfterEdit = rt.server.record.getState().runs[run.runId]?.pendingArtifactSync;
+      assert.ok(psAfterEdit, "pendingArtifactSync must be set");
+      assert.deepEqual(
+        [...(psAfterEdit.requiredMachineIds ?? [])].sort(),
+        [m1Id, m2Id].sort(),
+        "pendingArtifactSync must populate multi-machine requiredMachineIds",
+      );
+
+      // A stale Epoch 1 live prepare_runtime line via server.ts MUST NOT clear Epoch 2 pendingArtifactSync!
+      await bus.publishLive(`t.machine.${m1Id}.job.job:${run.runId}:prep_1_${m1Id}.live`, {
+        jobId: `job:${run.runId}:prep_1_${m1Id}`,
+        machineId: m1Id,
+        data: "[prepare_runtime] stage=ready\n",
+      });
+      // A live [prepare_runtime] stage=ready line from a non-:prep_ job without attemptId MUST ALSO NOT advance or clear pendingArtifactSync!
+      await bus.publishLive(`t.machine.${m1Id}.job.job:${run.runId}:eb_1_0.live`, {
+        jobId: `job:${run.runId}:eb_1_0`,
+        machineId: m1Id,
+        data: "[prepare_runtime] stage=ready\n",
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      const psAfterLive = rt.server.record.getState().runs[run.runId]?.pendingArtifactSync;
+      assert.ok(
+        psAfterLive,
+        "live stdout prepare_runtime ready events must NOT clear Epoch 2 pendingArtifactSync",
+      );
+      assert.equal(
+        psAfterLive.readyMachineIds?.includes(m1Id) ?? false,
+        false,
+        "live stdout prepare_runtime ready event from non-:prep_ job must NOT advance readyMachineIds",
+      );
+
+      // Resume run: m1 finishes prepare_runtime while m2 is still gated!
+      await rt.server.door.execute("runs.resume", { runId: run.runId, reason: "run_sync" }, auth);
+      await m1PrepDone;
+      await new Promise((r) => setTimeout(r, 80));
+      const psMid = rt.server.record.getState().runs[run.runId]?.pendingArtifactSync;
+      assert.ok(
+        psMid,
+        "pendingArtifactSync must remain active after m1 finishes while m2 is still preparing",
+      );
+      assert.ok(psMid.readyMachineIds?.includes(m1Id), "m1 should be recorded in readyMachineIds");
+
+      // Now let m2 finish -> pendingArtifactSync MUST clear!
+      m2PrepGateResolve();
+      await waitFor(
+        () => rt.server.record.getState().runs[run.runId]?.pendingArtifactSync === undefined,
+      );
+      await rt.server.door.execute("runs.close", { runId: run.runId, reason: "done" }, auth);
+    } finally {
+      await rt.close();
+      await sql.end();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

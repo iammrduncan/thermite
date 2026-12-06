@@ -1562,7 +1562,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       );
       const run = await rt.server.door.execute(
         "runs.start",
-        { campaignId: cmp.campaignId, configOverrides: { caps: { maxAttempts: 2 } } },
+        { campaignId: cmp.campaignId, configOverrides: { caps: { maxAttempts: 3 } } },
         ownerAuth(),
       );
 
@@ -1590,9 +1590,18 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       // Coordinator drains Epoch 1, cleans up Epoch 1 snapshot, restarts into Epoch 2,
       // runs noisy 1-block Epoch Baseline (emitting baseline_noise_warning), and finishes Attempt 2 in Epoch 2!
       await waitFor(
-        () => rt.server.record.getState().runs[run.runId]?.status === "completed",
+        () =>
+          Object.values(rt.server.record.getState().attempts).some(
+            (a) => a.runId === run.runId && a.judgeEpoch === 2 && a.verdict !== undefined,
+          ),
         10_000,
       );
+      await rt.server.door.execute(
+        "runs.pause",
+        { runId: run.runId, reason: "check_rejudge" },
+        ownerAuth(),
+      );
+      await rt.drainEffects();
 
       const stFinal = rt.server.record.getState();
       const atts = Object.values(stFinal.attempts).filter((a) => a.runId === run.runId);
@@ -1637,6 +1646,15 @@ describe("Edit Existing Run (Control Wave 2)", () => {
         },
         judgeDigest: e2Att.verdicts.at(-1)?.judgeDigest,
       });
+      if (rt.server.record.getState().runs[run.runId]?.pendingAudits[e1Att.attemptId]) {
+        await rt.server.record.dispatch({
+          type: "advisor.completed",
+          runId: run.runId,
+          role: "auditor",
+          targetId: e1Att.attemptId,
+          finding: { kind: "clean", summary: "clean" },
+        });
+      }
       const promo = await rt.server.door.execute(
         "promotions.approve",
         { runId: run.runId, attemptId: e1Att.attemptId },
@@ -1647,6 +1665,458 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       await rt.close();
       await sql.end();
       await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("HIGH-02: Goal mode stale-epoch attempt.promoted no-op MUST NOT return promoted:true or complete run with no champion", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "thermite-high02-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    let releaseEval!: () => void;
+    const evalGate = new Promise<void>((r) => {
+      releaseEval = r;
+    });
+    let evalStartedResolve!: () => void;
+    const evalStarted = new Promise<void>((r) => {
+      evalStartedResolve = r;
+    });
+
+    const GOAL_YAML = [
+      "name: matmul-cpu",
+      "mode: goal",
+      "device: cpu",
+      "editable_paths: [src/matmul.mjs]",
+      "objective: Make the goal check pass",
+      "goals:",
+      "  - { id: pass-check, run: node check.mjs }",
+      "git: { onChampion: none }",
+      "live: false",
+      "",
+    ].join("\n");
+
+    let workerCalls = 0;
+    const harness: HarnessPlugin = {
+      id: "mock-high02",
+      name: "mock-high02",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: true,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(): AsyncIterable<HarnessEvent> {
+            if (spec.role === "advisor") {
+              const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
+              if (submit) {
+                await submit.execute(
+                  { finding: { kind: "clean", summary: "clean" } },
+                  { callId: "adv-1", signal: new AbortController().signal },
+                );
+              }
+              yield { type: "turn_end", stopReason: "end_turn" };
+              return;
+            }
+            workerCalls += 1;
+            const wr = spec.tools.find((t) => t.name === "write_file");
+            assert.ok(wr);
+            await wr.execute(
+              {
+                path: "src/matmul.mjs",
+                content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// high02-${workerCalls}\n`,
+              },
+              { callId: `w-${workerCalls}`, signal: new AbortController().signal },
+            );
+            yield { type: "text_delta", delta: "edited" };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          },
+          async steer() {
+            return { id: "st-1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      harness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      trialPollMs: 25,
+    });
+    try {
+      assert.ok(rt.server.providerStore);
+      await seedOllamaProvider(rt.server.providerStore);
+      const { machineId, port } = await enrollVerifiedMachine(rt.server.door, bus, "cpu-high02");
+      const origDispatch = bus.dispatchJob.bind(bus);
+      let firstGoalJobSeen = false;
+      bus.dispatchJob = async (mid, payload) => {
+        const res = await origDispatch(mid, payload);
+        if (payload.kind === "self_test") {
+          const digest = createHash("sha256").update(`proof:${payload.jobId}`).digest("hex");
+          setTimeout(() => {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              machineId: mid,
+              outcome: "ok",
+              artifactsDigest: digest,
+            });
+          }, 5);
+          return res;
+        }
+        if (!firstGoalJobSeen && payload.laneId === "lane-1") {
+          firstGoalJobSeen = true;
+          evalStartedResolve();
+          void evalGate.then(() =>
+            port.publishJobResult({
+              jobId: payload.jobId,
+              runId: payload.runId,
+              machineId: mid,
+              outcome: "ok",
+              stepResults: [{ id: "pass-check", kind: "goal", outcome: "ok", exitCode: 0 }],
+            }),
+          );
+          return res;
+        }
+        setTimeout(() => {
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            stepResults: [{ id: "pass-check", kind: "goal", outcome: "ok", exitCode: 0 }],
+          });
+        }, 5);
+        return res;
+      };
+
+      await port.publishHeartbeat({
+        devices: [{ id: "cpu-0", memoryUsedBytes: 0, drained: true }],
+        activeJobs: [],
+      });
+      await waitFor(() => rt.server.record.getState().machines[machineId]?.wallPassed === true);
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: GOAL_YAML },
+        ownerAuth(),
+      );
+      const run = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId, configOverrides: { caps: { maxAttempts: 3 } } },
+        ownerAuth(),
+      );
+
+      // Wait until Epoch 1 attempt is mid-evaluation (before attempt.promoted dispatches).
+      await evalStarted;
+
+      // Bump judgeEpoch 1 -> 2 mid-evaluation so Epoch 1's attempt.promoted is fenced as a no-op!
+      const t3 = await rt.server.door.execute(
+        "runs.update_campaign",
+        {
+          runId: run.runId,
+          expectedRevision: 0,
+          patch: { goals: [{ id: "pass-check", run: "node check.mjs --strict" }] },
+          confirmComparabilityBreak: true,
+          applyMode: "next_attempt",
+        },
+        ownerAuth(),
+      );
+      assert.equal(t3.judgeEpoch, 2);
+
+      // Pause the run right after Epoch 1 finishes judging so we can assert Epoch 1 did NOT falsely complete the run.
+      releaseEval();
+      await waitFor(() => {
+        const atts = Object.values(rt.server.record.getState().attempts).filter(
+          (a) => a.runId === run.runId && (a.judgeEpoch ?? 1) === 1,
+        );
+        return atts.some((a) => a.verdict !== undefined);
+      }, 10_000);
+
+      // Check the persisted event log: Epoch 1 attempt MUST NOT have caused a champion-less "goal_achieved" completion!
+      const events = await rt.server.record.listEvents();
+      const falseCompletion = events.find(
+        (e) =>
+          e.event.type === "run.status_changed" &&
+          e.event.runId === run.runId &&
+          e.event.status === "completed" &&
+          e.event.reason === "goal_achieved" &&
+          !events.some(
+            (p) =>
+              p.seq < e.seq &&
+              p.event.type === "attempt.promoted" &&
+              p.event.runId === run.runId &&
+              (rt.server.record.getState().attempts[p.event.attemptId]?.judgeEpoch ?? 1) === 2,
+          ),
+      );
+      assert.equal(
+        falseCompletion,
+        undefined,
+        "stale Epoch 1 attempt.promoted no-op must NEVER complete the Goal run with no champion",
+      );
+
+      // And Epoch 2 should cleanly run, promote, and complete WITH an Epoch 2 champion!
+      await waitFor(
+        () => rt.server.record.getState().runs[run.runId]?.status === "completed",
+        10_000,
+      );
+      const finalRun = rt.server.record.getState().runs[run.runId];
+      assert.ok(finalRun?.championAttemptId, "completed Goal run must have a real champion");
+      assert.equal(
+        rt.server.record.getState().attempts[finalRun.championAttemptId]?.judgeEpoch,
+        2,
+        "champion must be from Epoch 2",
+      );
+    } finally {
+      await rt.close();
+      await sql.end();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("HIGH-05: resolving a paused run's blocking Need with resolution='override' auto-resumes the run loop", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "thermite-high05-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    let workerTurns = 0;
+
+    const harness: HarnessPlugin = {
+      id: "mock-high05",
+      name: "mock-high05",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: true,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn(): AsyncIterable<HarnessEvent> {
+            workerTurns += 1;
+            const wr = spec.tools.find((t) => t.name === "write_file");
+            assert.ok(wr);
+            await wr.execute(
+              { path: "src/matmul.mjs", content: `${MATMUL_CPU_OPTIMIZED_KERNEL}\n// h05\n` },
+              { callId: "w-h05", signal: new AbortController().signal },
+            );
+            yield { type: "text_delta", delta: "ok" };
+            yield { type: "turn_end", stopReason: "end_turn" };
+          },
+          async steer() {
+            return { id: "st-1", mode: "queued" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus,
+      harness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      hillClimbBlocks: 1,
+      trialPollMs: 25,
+    });
+    try {
+      assert.ok(rt.server.providerStore);
+      await seedOllamaProvider(rt.server.providerStore);
+      const { machineId, port } = await enrollVerifiedMachine(rt.server.door, bus, "cpu-high05");
+      const origDispatch = bus.dispatchJob.bind(bus);
+      bus.dispatchJob = async (mid, payload) => {
+        const res = await origDispatch(mid, payload);
+        if (payload.kind === "self_test") {
+          const digest = createHash("sha256").update(`proof:${payload.jobId}`).digest("hex");
+          setTimeout(() => {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              machineId: mid,
+              outcome: "ok",
+              artifactsDigest: digest,
+            });
+          }, 5);
+          return res;
+        }
+        setTimeout(() => {
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId: mid,
+            outcome: "ok",
+            metrics: { primary: 5.0 },
+          });
+        }, 5);
+        return res;
+      };
+      await port.publishHeartbeat({
+        devices: [{ id: "cpu-0", memoryUsedBytes: 0, drained: true }],
+        activeJobs: [],
+      });
+      await waitFor(() => rt.server.record.getState().machines[machineId]?.wallPassed === true);
+
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        ownerAuth(),
+      );
+      // Create a paused run with an open custom Need (simulating a blocked run)
+      const runId = "run_high05_override";
+      await rt.server.record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: cmp.campaignId,
+        mode: "hill_climb",
+        campaignYaml: MATMUL_CPU_SAMPLE_YAML,
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          caps: { maxAttempts: 1 },
+        },
+      });
+      await rt.server.record.dispatch({
+        type: "run.status_changed",
+        runId,
+        status: "paused",
+        reason: "custom_block",
+        actor: { principalId: "test", principalKind: "owner_session" },
+      });
+      const needId = "need_high05_override";
+      await rt.server.record.dispatch({
+        type: "need.opened",
+        needId,
+        runId,
+        kind: "custom",
+        scope: {},
+        summary: "Operator review required",
+      });
+      assert.equal(rt.server.record.getState().runs[runId]?.status, "paused");
+
+      // Resolve with resolution: "override" — MUST auto-resume the run and complete attempt #1!
+      await rt.server.door.execute(
+        "needs.resolve",
+        { needId, runId, resolution: "override", note: "proceed anyway" },
+        ownerAuth(),
+      );
+
+      await waitFor(() => rt.server.record.getState().runs[runId]?.status === "completed", 5_000);
+      assert.ok(
+        workerTurns >= 1,
+        "overriding blocking Need must auto-resume and execute worker turn",
+      );
+    } finally {
+      await rt.close();
+      await sql.end();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("HIGH-13: concurrent runs.update_campaign with same expectedRevision serializes cleanly (1 succeeds rev=1, 1 fails CONFLICT)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-high13-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const srv = await createControlServer({
+      sql,
+      bus,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      dataDir: dir,
+    });
+    try {
+      const cmp = await srv.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: SAMPLE_WITH_COMMENTS_AND_CASES },
+        ownerAuth(),
+      );
+      const run = await srv.door.execute("runs.start", { campaignId: cmp.campaignId }, ownerAuth());
+      const colA = await srv.door.execute(
+        "kb.collection_create",
+        { kind: "shared", name: "Concurrent KB A" },
+        ownerAuth(),
+      );
+      const colB = await srv.door.execute(
+        "kb.collection_create",
+        { kind: "shared", name: "Concurrent KB B" },
+        ownerAuth(),
+      );
+
+      // Fire two concurrent runs.update_campaign requests with expectedRevision: 0 and async KB scope work!
+      const [resA, resB] = await Promise.allSettled([
+        srv.door.execute(
+          "runs.update_campaign",
+          {
+            runId: run.runId,
+            expectedRevision: 0,
+            patch: {
+              limits: { maxAttempts: 7 },
+              knowledge: { readableCollections: [colA.collectionId] },
+            },
+            reason: "concurrent-A",
+          },
+          ownerAuth(),
+        ),
+        srv.door.execute(
+          "runs.update_campaign",
+          {
+            runId: run.runId,
+            expectedRevision: 0,
+            patch: {
+              limits: { maxAttempts: 9 },
+              knowledge: { readableCollections: [colB.collectionId] },
+            },
+            reason: "concurrent-B",
+          },
+          ownerAuth(),
+        ),
+      ]);
+
+      const fulfilled = [resA, resB].filter((r) => r.status === "fulfilled");
+      const rejected = [resA, resB].filter((r) => r.status === "rejected");
+      assert.equal(
+        fulfilled.length,
+        1,
+        `exactly 1 concurrent update must succeed (got fulfilled=${fulfilled.length}, rejected=${rejected.length})`,
+      );
+      assert.equal(rejected.length, 1, "exactly 1 concurrent update must fail with CONFLICT");
+      const err = (rejected[0] as PromiseRejectedResult).reason as { code?: string };
+      assert.equal(err?.code, "CONFLICT");
+      assert.equal(
+        (fulfilled[0] as PromiseFulfilledResult<{ revision: number }>).value.revision,
+        1,
+      );
+
+      const updateEvents = (await srv.record.listEvents()).filter(
+        (e) => e.event.type === "run.campaign_updated" && e.event.runId === run.runId,
+      );
+      assert.equal(updateEvents.length, 1, "must persist only 1 run.campaign_updated event");
+      assert.equal(srv.record.getState().runs[run.runId]?.campaignRevision, 1);
+    } finally {
+      await srv.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

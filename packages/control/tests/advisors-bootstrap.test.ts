@@ -638,6 +638,7 @@ resources:
         worktrees,
         scratchRoot,
         modelConfig: makeModelConfig("worker-m"),
+        onAdvisor: async () => ({ finding: { kind: "clean", summary: "ok" } }),
         kbBriefForRole: (ctx) => (ctx.role === "worker" ? "WORKER-KB-BRIEF" : undefined),
         kbToolsForRole: () => [
           {

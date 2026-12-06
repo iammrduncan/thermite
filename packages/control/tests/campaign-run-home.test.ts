@@ -346,6 +346,13 @@ describe("Campaign Run Home (Control + CLI)", () => {
         verdict: { outcome: "pass", details: d4 },
       });
       await env.disp({
+        type: "advisor.completed",
+        runId,
+        role: "auditor",
+        targetId: "g-att-4",
+        finding: { kind: "clean", summary: "clean" },
+      });
+      await env.disp({
         type: "attempt.promoted",
         runId,
         attemptId: "g-att-4",
@@ -544,6 +551,13 @@ describe("Campaign Run Home (Control + CLI)", () => {
           metricDelta: 20,
           metrics: { primary: 8, extra: hcEx },
         },
+      });
+      await env.disp({
+        type: "advisor.completed",
+        runId: hc.runId,
+        role: "auditor",
+        targetId: "hc-1",
+        finding: { kind: "clean", summary: "clean" },
       });
       await env.disp({
         type: "attempt.promoted",

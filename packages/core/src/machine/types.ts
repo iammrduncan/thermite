@@ -248,6 +248,8 @@ export type PendingArtifactSyncState = R<{
   judgeEpoch: number;
   mountsDigest: string;
   delta: readonly RuntimeMountDeltaEntry[];
+  requiredMachineIds?: Strs;
+  readyMachineIds?: Strs;
 }>;
 export type CampaignRuntimeSpec = R<{
   image?: string;

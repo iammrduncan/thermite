@@ -437,6 +437,16 @@ describe("Sans-I/O state machine: campaign revisions, judge epochs & hazard #1",
         },
       },
       {
+        now: 1045,
+        event: {
+          type: "advisor.completed",
+          runId: "r1",
+          role: "auditor",
+          targetId: "a1",
+          finding: { kind: "clean", summary: "ok" },
+        },
+      },
+      {
         now: 1050,
         event: {
           type: "attempt.promoted",
@@ -514,8 +524,8 @@ describe("Sans-I/O state machine: campaign revisions, judge epochs & hazard #1",
     assert.equal(blockedPromote.effects.length, 0);
     assert.equal(blockedPromote.state.runs.r1?.championAttemptId, undefined);
 
-    // Rejudging a1 under Epoch 2 allows promoting a1 in Epoch 2
-    const rejudged = reduce(
+    // Rejudging a1 under Epoch 2 (and clearing auditor) allows promoting a1 in Epoch 2
+    let rejudged = reduce(
       s,
       {
         type: "attempt.judged",
@@ -529,6 +539,17 @@ describe("Sans-I/O state machine: campaign revisions, judge epochs & hazard #1",
         judgeDigest: "sha256:snap2",
       },
       1080,
+    ).state;
+    rejudged = reduce(
+      rejudged,
+      {
+        type: "advisor.completed",
+        runId: "r1",
+        role: "auditor",
+        targetId: "a1",
+        finding: { kind: "clean", summary: "ok" },
+      },
+      1085,
     ).state;
     const allowedPromote = reduce(
       rejudged,

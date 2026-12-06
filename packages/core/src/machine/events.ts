@@ -7,6 +7,7 @@ export const DOMAIN_EVENT_TYPES = [
   "run.config_updated",
   "run.campaign_updated",
   "run.epoch_baseline_recorded",
+  "run.aa_calibrated",
   "run.bootstrap_proposed",
   "run.bootstrap_failed",
   "run.bootstrap_confirmed",
@@ -105,12 +106,14 @@ export type DomainEvent =
         yaml: string;
         yamlSha256: string;
         revision?: number;
+        expectedRevision?: number;
         tier: Exclude<T.CampaignRevisionTier, "initial" | "bootstrap">;
         changedFields: readonly string[];
         judgeEpoch?: number;
         epochBumped?: boolean;
         judgeContractDigest: string;
         requiresRebaseline?: boolean;
+        calibrateAA?: boolean;
         pendingArtifactSync?: T.PendingArtifactSyncState;
         configPatch?: T.RunConfigPatch;
         applyMode?: T.ModelApplyMode;
@@ -131,6 +134,14 @@ export type DomainEvent =
         judgeDigest?: string;
         metrics?: Readonly<Record<string, unknown>>;
         detail?: string;
+      }
+    >
+  | REv<
+      "run.aa_calibrated",
+      {
+        judgeEpoch: number;
+        noiseFloor?: number;
+        falsePositiveRate?: number;
       }
     >
   | REv<
@@ -161,6 +172,9 @@ export type DomainEvent =
         detail?: string;
         artifacts?: readonly T.RuntimePrepareArtifactProgress[];
         storageTarget?: T.ArtifactStorageTarget;
+        judgeEpoch?: number;
+        mountsDigest?: string;
+        clearPendingArtifactSync?: boolean;
       }
     >
   | MEv<

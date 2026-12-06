@@ -152,6 +152,21 @@ test("control door: auth, REST + ThermiteClient, MCP policy filtering, revocatio
       summary: "vectorize loop",
     });
     await ctl.record.dispatch({
+      type: "attempt.judged",
+      runId: run.runId,
+      attemptId: "att-1",
+      judgePlugin: "thermite-stat-judge",
+      judgeVersion: "1.0.0",
+      verdict: { outcome: "improve", metricDelta: 12, summary: "faster" },
+    });
+    await ctl.record.dispatch({
+      type: "advisor.completed",
+      runId: run.runId,
+      role: "auditor",
+      targetId: "att-1",
+      finding: { kind: "clean", summary: "clean" },
+    });
+    await ctl.record.dispatch({
       type: "need.opened",
       needId: "need-1",
       runId: run.runId,

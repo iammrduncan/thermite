@@ -1170,6 +1170,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const a = must(st().attempts[aid], `Attempt "${aid}" not found.`);
     return a.runId === rid ? a : fail("NOT_FOUND", `Attempt "${aid}" not found.`);
   };
+  const campaignEditLocks = new Map<S, Promise<void>>();
+  const withRunCampaignLock = async <T>(runId: S, fn: () => Promise<T>): Promise<T> => {
+    const prev = campaignEditLocks.get(runId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    campaignEditLocks.set(runId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (campaignEditLocks.get(runId) === tail) {
+        campaignEditLocks.delete(runId);
+      }
+    }
+  };
   const setRun = async <K extends M.RunStatus>(id: S, s: K, actor: ActorRef, why?: S) => {
     reqRun(id);
     await disp({ type: "run.status_changed", runId: id, status: s, reason: why ?? s, actor });
@@ -2249,337 +2268,553 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       },
       { actor, auth, grant, nowMs },
     ) => {
-      const curState = st();
-      const run = must(curState.runs[runId], `Run "${runId}" not found.`);
-      const writeDec = evalRunPolicy(grant, actor, auth.callerKind, "runs:write", run, nowMs);
-      if (!writeDec.ok) fail(writeDec.code, writeDec.reason);
-      if (run.status === "closed" || run.status === "completed") {
-        fail(
-          "CONFLICT",
-          `Run "${runId}" is ${run.status} and cannot be edited; clone as a new run instead.`,
-        );
-      }
-      if (run.status === "bootstrapping" || run.status === "awaiting_confirmation") {
-        fail(
-          "CONFLICT",
-          `Run "${runId}" is ${run.status}; use runs.confirm_bootstrap or runs.retry_bootstrap instead.`,
-        );
-      }
-
-      const cur = await resolveRunCampaign(run);
-      const prevRev = cur.revision;
-      const prevEpoch = cur.judgeEpoch;
-      if (expectedRevision !== undefined && expectedRevision !== prevRev) {
-        fail(
-          "CONFLICT",
-          `Revision conflict on run "${runId}": expected revision ${expectedRevision}, current revision is ${prevRev}.`,
-        );
-      }
-
-      let nextYaml: S;
-      let nextManifest: CampaignManifest;
-      let nextRaw: Record<S, unknown>;
-      const warnings: S[] = [];
-
-      if (yaml !== undefined) {
-        check(
-          Buffer.byteLength(yaml, "utf8") <= MAX_CAMPAIGN_YAML_BYTES,
-          "VALIDATION_ERROR",
-          `Campaign YAML exceeds ${MAX_CAMPAIGN_YAML_BYTES} byte limit.`,
-        );
-        try {
-          nextRaw = parseSimpleYaml(yaml);
-        } catch (err) {
-          return fail("VALIDATION_ERROR", err instanceof Error ? err.message : String(err));
-        }
-        assertNoSecretsOrUrlCreds(nextRaw);
-        const rawEp = nextRaw.editable_paths ?? nextRaw.editablePaths;
-        if (Array.isArray(rawEp)) {
-          const epChk = validateEditablePaths(rawEp.map((x) => (typeof x === "string" ? x : "")));
-          if (!epChk.valid) {
-            return fail(
-              "VALIDATION_ERROR",
-              `Invalid editable_paths entry: ${epChk.invalid.map((x) => JSON.stringify(x)).join(", ")}.`,
-            );
-          }
-        }
-        const parsedNext = parseCampaignYaml(yaml, { strict: true });
-        if (!parsedNext.valid || !parsedNext.manifest) {
-          return fail("VALIDATION_ERROR", parsedNext.errors.join("; ") || "Invalid campaign YAML.");
-        }
-        nextManifest = parsedNext.manifest;
-        nextYaml = yaml;
-        warnings.push(...parsedNext.warnings);
-      } else {
-        if (!cur.parsed.valid || !cur.parsed.manifest) {
-          return fail(
-            "VALIDATION_ERROR",
-            'Current campaign YAML is invalid; provide full "yaml" to replace it.',
-          );
-        }
-        assertNoSecretsOrUrlCreds(patch);
-        const patchedManifest = applyCampaignManifestPatch(cur.parsed.manifest, patch ?? {});
-        const preDiff = classifyCampaignDiff(cur.parsed.manifest, patchedManifest, {
-          prevRaw: cur.rawObj,
-          modePlugin: pluginHost?.campaigns.get(run.mode),
-        });
-        const topKeys = [...new Set([...preDiff.changedFields, ...Object.keys(patch ?? {})])];
-        nextYaml = patchCampaignYamlTopLevel(cur.yaml, topKeys, patchedManifest);
-        check(
-          Buffer.byteLength(nextYaml, "utf8") <= MAX_CAMPAIGN_YAML_BYTES,
-          "VALIDATION_ERROR",
-          `Campaign YAML exceeds ${MAX_CAMPAIGN_YAML_BYTES} byte limit.`,
-        );
-        nextRaw = parseSimpleYaml(nextYaml);
-        const reParsed = parseCampaignYaml(nextYaml, { strict: true });
-        if (!reParsed.valid || !reParsed.manifest) {
-          return fail(
-            "VALIDATION_ERROR",
-            reParsed.errors.join("; ") || "Invalid patched campaign YAML.",
-          );
-        }
-        nextManifest = reParsed.manifest;
-        warnings.push(...reParsed.warnings);
-      }
-
-      const prevManifestBase: CampaignManifest = cur.parsed.manifest ?? {
-        name: cur.campaignName,
-        mode: run.mode,
-        ...(cur.repoUrl ? { repo: cur.repoUrl } : {}),
-        device: "cpu",
-        editable_paths: ["**"],
-        score: { metric: "time_s", direction: "min", minEffect: 0.03 },
-        scoreExplicit: false,
-        git: { onChampion: "none" },
-        live: false,
-      };
-      const prevForDiff: CampaignManifest = {
-        ...prevManifestBase,
-        ...(prevManifestBase.repo === undefined && cur.repoUrl ? { repo: cur.repoUrl } : {}),
-      };
-      const nextForDiff: CampaignManifest = {
-        ...nextManifest,
-        ...(nextManifest.repo === undefined && prevManifestBase.repo === undefined && cur.repoUrl
-          ? { repo: cur.repoUrl }
-          : {}),
-      };
-
-      if (nextManifest.runtime?.bootstrap === true) {
-        return fail(
-          "VALIDATION_ERROR",
-          "Active run campaign cannot leave runtime.bootstrap: true unresolved.",
-        );
-      }
-      if (nextManifest.runtime !== undefined && !modeReqsFor(run.mode).supportsRuntimeConfig) {
-        return fail(
-          "VALIDATION_ERROR",
-          `Mode "${run.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
-        );
-      }
-      const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
-      const hasCurrentEpochAttempts = runAttempts.some(
-        (a) => (a.judgeEpoch ?? 1) === prevEpoch || a.verdicts.at(-1)?.judgeEpoch === prevEpoch,
-      );
-      const hasChampion = run.championAttemptId !== undefined;
-      const classification = classifyCampaignDiff(prevForDiff, nextForDiff, {
-        attemptsCount: runAttempts.length,
-        hasCurrentEpochAttempts,
-        hasChampion,
-        prevRaw: cur.rawObj,
-        nextRaw,
-        modePlugin: pluginHost?.campaigns.get(run.mode),
-      });
-
-      const immutableList = [...classification.immutableFields];
-      if (nextManifest.mode !== run.mode && !immutableList.includes("mode")) {
-        immutableList.push("mode");
-      }
-      if (immutableList.length > 0) {
-        throw new ThermiteError(
-          "VALIDATION_ERROR",
-          `Immutable field(s) cannot be edited in place: ${immutableList.join(", ")}. Clone as a new run instead.`,
-          { immutableFields: immutableList },
-        );
-      }
-
-      const isDryRun = dryRun === true;
-      if (classification.tier === "judge") {
-        const judgeDec = evalRunPolicy(
-          grant,
-          actor,
-          auth.callerKind,
-          "runs:edit_judge",
-          run,
-          nowMs,
-        );
-        if (!judgeDec.ok) {
-          if (isDryRun) {
-            warnings.push(
-              'Grant lacks "runs:edit_judge"; committing this Tier 3 edit requires runs:edit_judge.',
-            );
-          } else {
-            fail(judgeDec.code, judgeDec.reason);
-          }
-        }
-        if (!isDryRun && classification.requiresJudgeConfirmation && !confirmComparabilityBreak) {
+      const executeUpdate = async () => {
+        const curState = st();
+        const run = must(curState.runs[runId], `Run "${runId}" not found.`);
+        const writeDec = evalRunPolicy(grant, actor, auth.callerKind, "runs:write", run, nowMs);
+        if (!writeDec.ok) fail(writeDec.code, writeDec.reason);
+        if (run.status === "closed" || run.status === "completed") {
           fail(
             "CONFLICT",
-            "Tier 3 judge/evaluation contract edit breaks comparability with existing attempts. Re-submit with confirmComparabilityBreak: true.",
+            `Run "${runId}" is ${run.status} and cannot be edited; clone as a new run instead.`,
           );
         }
-      }
-
-      const changedSet = new Set(classification.changedFields);
-      const changed = classification.changed || (!cur.parsed.valid && cur.yaml !== nextYaml);
-
-      // Domain validations: models, resources/device, git refs, KB collections & briefing items
-      let validatedModels: M.RunModelConfig | null | undefined;
-      if (changedSet.has("models")) {
-        const rawModels =
-          nextManifest.models ?? (nextManifest.model ? { default: nextManifest.model } : undefined);
-        if (rawModels) {
-          if (deps.providerStore) {
-            const byId = await loadProvidersById();
-            validatedModels = validateModelsPatch(rawModels, byId) as M.RunModelConfig;
-          } else {
-            validatedModels = rawModels;
-          }
-        } else {
-          validatedModels = null;
+        if (run.status === "bootstrapping" || run.status === "awaiting_confirmation") {
+          fail(
+            "CONFLICT",
+            `Run "${runId}" is ${run.status}; use runs.confirm_bootstrap or runs.retry_bootstrap instead.`,
+          );
         }
-      }
 
-      let sanitizedResources: M.ResourceAllocation | undefined;
-      const resourcesChanged = changedSet.has("resources");
-      const deviceChanged = changedSet.has("device");
-      if (resourcesChanged || deviceChanged) {
-        sanitizedResources = resourcesChanged
-          ? sanitizeResources(nextManifest.resources)
-          : run.config.resources;
-        assertComputePool(curState, run.mode, nextManifest.device, sanitizedResources, {
-          excludeRunId: runId,
-          checkHeadroomOnAttached: true,
-        });
-      }
-
-      if (changedSet.has("git.branch") && nextManifest.git.branch) {
-        normalizeBranchRef(nextManifest.git.branch, "branch");
-      }
-      if (changedSet.has("git.base") && nextManifest.git.base) {
-        normalizeBranchRef(nextManifest.git.base, "base");
-      }
-
-      const kbChanged =
-        changedSet.has("knowledge.readableCollections") ||
-        changedSet.has("knowledge.ownRunOnly") ||
-        changedSet.has("knowledge.briefing") ||
-        changedSet.has("knowledge.briefingItemIds");
-      let nextKbScope:
-        | {
-            collectionId: S;
-            collections: S[];
-            ownRunOnly: boolean;
-            briefing: M.RunBriefingEntry[];
-          }
-        | undefined;
-      if (kbChanged) {
-        const campColId =
-          run.config.kb?.collectionId ??
-          (await ensureCampaignCollection(run.campaignId, cur.campaignName)).collectionId;
-        const verifiedReadable = await verifyReadableCollectionIds(
-          nextManifest.knowledge?.readableCollections ?? [],
-          grant,
-        );
-        const collections = [...new Set([campColId, ...verifiedReadable])];
-        const ownRunOnly = nextManifest.knowledge?.ownRunOnly ?? run.config.kb?.ownRunOnly ?? false;
-        const allowedSet = new Set(collections);
-        const briefing: M.RunBriefingEntry[] = [];
-        const seenItemIds = new Set<number>();
-        for (const itemId of nextManifest.knowledge?.briefingItemIds ?? []) {
-          const item = must(
-            (await kb.getItem(itemId)) ?? undefined,
-            `Briefing KB item "${itemId}" not found.`,
+        const cur = await resolveRunCampaign(run);
+        const prevRev = cur.revision;
+        const prevEpoch = cur.judgeEpoch;
+        if (expectedRevision !== undefined && expectedRevision !== prevRev) {
+          fail(
+            "CONFLICT",
+            `Revision conflict on run "${runId}": expected revision ${expectedRevision}, current revision is ${prevRev}.`,
           );
+        }
+
+        let nextYaml: S;
+        let nextManifest: CampaignManifest;
+        let nextRaw: Record<S, unknown>;
+        const warnings: S[] = [];
+
+        if (yaml !== undefined) {
           check(
-            allowedSet.has(item.collectionId),
-            "FORBIDDEN",
-            `Briefing KB item "${itemId}" is outside this run's readable KB collections.`,
-          );
-          check(
-            item.kind !== "transcript",
+            Buffer.byteLength(yaml, "utf8") <= MAX_CAMPAIGN_YAML_BYTES,
             "VALIDATION_ERROR",
-            `Transcript KB item "${itemId}" cannot be attached as a run briefing.`,
+            `Campaign YAML exceeds ${MAX_CAMPAIGN_YAML_BYTES} byte limit.`,
           );
-          seenItemIds.add(item.itemId);
-          briefing.push({
-            itemId: item.itemId,
-            collectionId: item.collectionId,
-            title: item.title,
-            content: item.content.slice(0, 8_000),
-            kind: item.kind,
-            version: item.version,
-          });
-        }
-        for (const entry of nextManifest.knowledge?.briefing ?? []) {
-          if (entry.itemId !== undefined && seenItemIds.has(entry.itemId)) continue;
-          const content = entry.content.trim();
-          if (!content) continue;
-          briefing.push({
-            ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
-            ...(entry.collectionId !== undefined ? { collectionId: entry.collectionId } : {}),
-            title: entry.title,
-            content: content.slice(0, 16_000),
-            ...(entry.kind !== undefined ? { kind: entry.kind } : { kind: "note" }),
-            ...(entry.version !== undefined ? { version: entry.version } : {}),
-          });
-        }
-        nextKbScope = { collectionId: campColId, collections, ownRunOnly, briefing };
-      }
-
-      const unifiedDiff = buildUnifiedDiff(cur.yaml, nextYaml, "thermite.yaml");
-      const nextYamlSha256 = sha256Hex(nextYaml);
-      const nextJudgeDigest = computeJudgeDigest(nextManifest, nextRaw);
-      const nextRev = changed ? prevRev + 1 : prevRev;
-      const nextEpoch = classification.epochBumped ? prevEpoch + 1 : prevEpoch;
-      const appliedTier: M.CampaignEditTier =
-        changed && classification.tier === "none" ? "scope" : classification.tier;
-      const mountDelta = diffRuntimeMounts(
-        cur.parsed.manifest?.runtime?.mounts,
-        nextManifest.runtime?.mounts,
-      );
-      const nextMounts = nextManifest.runtime?.mounts ?? [];
-      let artifactSyncPreview: RunArtifactSyncPreview[] | undefined;
-      if (mountDelta.length > 0 || nextMounts.length > 0) {
-        const allMachines = Object.values(curState.machines);
-        const onlineMachines = allMachines.filter((m) => m.status === "online");
-        const effResources = nextManifest.resources ?? run.config.resources;
-        const pinnedIds = new Set(M.getMachineAllocations(effResources).map((a) => a.machineId));
-        const matchedMachines = onlineMachines.filter((m) =>
-          pinnedIds.size > 0 ? pinnedIds.has(m.machineId) : devMatches(m, nextManifest.device),
-        );
-        if (matchedMachines.length > 0) {
-          const machineNames = await loadMachineNames();
-          artifactSyncPreview = buildArtifactSyncPreview(
-            nextMounts,
-            matchedMachines,
-            allMachines,
-            machineNames,
-          );
-        }
-      }
-      const pendingArtifactSync: M.PendingArtifactSyncState | undefined =
-        mountDelta.length > 0
-          ? {
-              judgeEpoch: nextEpoch,
-              mountsDigest: sha256Hex(stableJson(nextMounts)),
-              delta: [...mountDelta],
+          try {
+            nextRaw = parseSimpleYaml(yaml);
+          } catch (err) {
+            return fail("VALIDATION_ERROR", err instanceof Error ? err.message : String(err));
+          }
+          assertNoSecretsOrUrlCreds(nextRaw);
+          const rawEp = nextRaw.editable_paths ?? nextRaw.editablePaths;
+          if (Array.isArray(rawEp)) {
+            const epChk = validateEditablePaths(rawEp.map((x) => (typeof x === "string" ? x : "")));
+            if (!epChk.valid) {
+              return fail(
+                "VALIDATION_ERROR",
+                `Invalid editable_paths entry: ${epChk.invalid.map((x) => JSON.stringify(x)).join(", ")}.`,
+              );
             }
-          : undefined;
+          }
+          const parsedNext = parseCampaignYaml(yaml, { strict: true });
+          if (!parsedNext.valid || !parsedNext.manifest) {
+            return fail(
+              "VALIDATION_ERROR",
+              parsedNext.errors.join("; ") || "Invalid campaign YAML.",
+            );
+          }
+          nextManifest = parsedNext.manifest;
+          nextYaml = yaml;
+          warnings.push(...parsedNext.warnings);
+        } else {
+          if (!cur.parsed.valid || !cur.parsed.manifest) {
+            return fail(
+              "VALIDATION_ERROR",
+              'Current campaign YAML is invalid; provide full "yaml" to replace it.',
+            );
+          }
+          assertNoSecretsOrUrlCreds(patch);
+          const patchedManifest = applyCampaignManifestPatch(cur.parsed.manifest, patch ?? {});
+          const preDiff = classifyCampaignDiff(cur.parsed.manifest, patchedManifest, {
+            prevRaw: cur.rawObj,
+            modePlugin: pluginHost?.campaigns.get(run.mode),
+          });
+          const topKeys = [...new Set([...preDiff.changedFields, ...Object.keys(patch ?? {})])];
+          nextYaml = patchCampaignYamlTopLevel(cur.yaml, topKeys, patchedManifest);
+          check(
+            Buffer.byteLength(nextYaml, "utf8") <= MAX_CAMPAIGN_YAML_BYTES,
+            "VALIDATION_ERROR",
+            `Campaign YAML exceeds ${MAX_CAMPAIGN_YAML_BYTES} byte limit.`,
+          );
+          nextRaw = parseSimpleYaml(nextYaml);
+          const reParsed = parseCampaignYaml(nextYaml, { strict: true });
+          if (!reParsed.valid || !reParsed.manifest) {
+            return fail(
+              "VALIDATION_ERROR",
+              reParsed.errors.join("; ") || "Invalid patched campaign YAML.",
+            );
+          }
+          nextManifest = reParsed.manifest;
+          warnings.push(...reParsed.warnings);
+        }
 
-      if (isDryRun) {
+        const prevManifestBase: CampaignManifest = cur.parsed.manifest ?? {
+          name: cur.campaignName,
+          mode: run.mode,
+          ...(cur.repoUrl ? { repo: cur.repoUrl } : {}),
+          device: "cpu",
+          editable_paths: ["**"],
+          score: { metric: "time_s", direction: "min", minEffect: 0.03 },
+          scoreExplicit: false,
+          git: { onChampion: "none" },
+          live: false,
+        };
+        const prevForDiff: CampaignManifest = {
+          ...prevManifestBase,
+          ...(prevManifestBase.repo === undefined && cur.repoUrl ? { repo: cur.repoUrl } : {}),
+        };
+        const nextForDiff: CampaignManifest = {
+          ...nextManifest,
+          ...(nextManifest.repo === undefined && prevManifestBase.repo === undefined && cur.repoUrl
+            ? { repo: cur.repoUrl }
+            : {}),
+        };
+
+        if (nextManifest.runtime?.bootstrap === true) {
+          return fail(
+            "VALIDATION_ERROR",
+            "Active run campaign cannot leave runtime.bootstrap: true unresolved.",
+          );
+        }
+        if (nextManifest.runtime !== undefined && !modeReqsFor(run.mode).supportsRuntimeConfig) {
+          return fail(
+            "VALIDATION_ERROR",
+            `Mode "${run.mode}" does not support runtime configuration (supportsRuntimeConfig: false).`,
+          );
+        }
+        const runAttempts = filt(curState.attempts, (a) => a.runId === runId);
+        const hasCurrentEpochAttempts = runAttempts.some(
+          (a) => (a.judgeEpoch ?? 1) === prevEpoch || a.verdicts.at(-1)?.judgeEpoch === prevEpoch,
+        );
+        const hasChampion = run.championAttemptId !== undefined;
+        const classification = classifyCampaignDiff(prevForDiff, nextForDiff, {
+          attemptsCount: runAttempts.length,
+          hasCurrentEpochAttempts,
+          hasChampion,
+          prevRaw: cur.rawObj,
+          nextRaw,
+          modePlugin: pluginHost?.campaigns.get(run.mode),
+        });
+
+        const immutableList = [...classification.immutableFields];
+        if (nextManifest.mode !== run.mode && !immutableList.includes("mode")) {
+          immutableList.push("mode");
+        }
+        if (immutableList.length > 0) {
+          throw new ThermiteError(
+            "VALIDATION_ERROR",
+            `Immutable field(s) cannot be edited in place: ${immutableList.join(", ")}. Clone as a new run instead.`,
+            { immutableFields: immutableList },
+          );
+        }
+
+        const isDryRun = dryRun === true;
+        if (classification.tier === "judge") {
+          const judgeDec = evalRunPolicy(
+            grant,
+            actor,
+            auth.callerKind,
+            "runs:edit_judge",
+            run,
+            nowMs,
+          );
+          if (!judgeDec.ok) {
+            if (isDryRun) {
+              warnings.push(
+                'Grant lacks "runs:edit_judge"; committing this Tier 3 edit requires runs:edit_judge.',
+              );
+            } else {
+              fail(judgeDec.code, judgeDec.reason);
+            }
+          }
+          if (!isDryRun && classification.requiresJudgeConfirmation && !confirmComparabilityBreak) {
+            fail(
+              "CONFLICT",
+              "Tier 3 judge/evaluation contract edit breaks comparability with existing attempts. Re-submit with confirmComparabilityBreak: true.",
+            );
+          }
+        }
+
+        const changedSet = new Set(classification.changedFields);
+        const changed = classification.changed || (!cur.parsed.valid && cur.yaml !== nextYaml);
+
+        // Domain validations: models, resources/device, git refs, KB collections & briefing items
+        let validatedModels: M.RunModelConfig | null | undefined;
+        if (changedSet.has("models")) {
+          const rawModels =
+            nextManifest.models ??
+            (nextManifest.model ? { default: nextManifest.model } : undefined);
+          if (rawModels) {
+            if (deps.providerStore) {
+              const byId = await loadProvidersById();
+              validatedModels = validateModelsPatch(rawModels, byId) as M.RunModelConfig;
+            } else {
+              validatedModels = rawModels;
+            }
+          } else {
+            validatedModels = null;
+          }
+        }
+
+        let sanitizedResources: M.ResourceAllocation | undefined;
+        const resourcesChanged = changedSet.has("resources");
+        const deviceChanged = changedSet.has("device");
+        if (resourcesChanged || deviceChanged) {
+          sanitizedResources = resourcesChanged
+            ? sanitizeResources(nextManifest.resources)
+            : run.config.resources;
+          assertComputePool(curState, run.mode, nextManifest.device, sanitizedResources, {
+            excludeRunId: runId,
+            checkHeadroomOnAttached: true,
+          });
+        }
+
+        if (changedSet.has("git.branch") && nextManifest.git.branch) {
+          normalizeBranchRef(nextManifest.git.branch, "branch");
+        }
+        if (changedSet.has("git.base") && nextManifest.git.base) {
+          normalizeBranchRef(nextManifest.git.base, "base");
+        }
+
+        const kbChanged =
+          changedSet.has("knowledge.readableCollections") ||
+          changedSet.has("knowledge.ownRunOnly") ||
+          changedSet.has("knowledge.briefing") ||
+          changedSet.has("knowledge.briefingItemIds");
+        let nextKbScope:
+          | {
+              collectionId: S;
+              collections: S[];
+              ownRunOnly: boolean;
+              briefing: M.RunBriefingEntry[];
+            }
+          | undefined;
+        if (kbChanged) {
+          const campColId =
+            run.config.kb?.collectionId ??
+            (await ensureCampaignCollection(run.campaignId, cur.campaignName)).collectionId;
+          const verifiedReadable = await verifyReadableCollectionIds(
+            nextManifest.knowledge?.readableCollections ?? [],
+            grant,
+          );
+          const collections = [...new Set([campColId, ...verifiedReadable])];
+          const ownRunOnly =
+            nextManifest.knowledge?.ownRunOnly ?? run.config.kb?.ownRunOnly ?? false;
+          const allowedSet = new Set(collections);
+          const briefing: M.RunBriefingEntry[] = [];
+          const seenItemIds = new Set<number>();
+          for (const itemId of nextManifest.knowledge?.briefingItemIds ?? []) {
+            const item = must(
+              (await kb.getItem(itemId)) ?? undefined,
+              `Briefing KB item "${itemId}" not found.`,
+            );
+            check(
+              allowedSet.has(item.collectionId),
+              "FORBIDDEN",
+              `Briefing KB item "${itemId}" is outside this run's readable KB collections.`,
+            );
+            check(
+              item.kind !== "transcript",
+              "VALIDATION_ERROR",
+              `Transcript KB item "${itemId}" cannot be attached as a run briefing.`,
+            );
+            seenItemIds.add(item.itemId);
+            briefing.push({
+              itemId: item.itemId,
+              collectionId: item.collectionId,
+              title: item.title,
+              content: item.content.slice(0, 8_000),
+              kind: item.kind,
+              version: item.version,
+            });
+          }
+          for (const entry of nextManifest.knowledge?.briefing ?? []) {
+            if (entry.itemId !== undefined && seenItemIds.has(entry.itemId)) continue;
+            const content = entry.content.trim();
+            if (!content) continue;
+            briefing.push({
+              ...(entry.itemId !== undefined ? { itemId: entry.itemId } : {}),
+              ...(entry.collectionId !== undefined ? { collectionId: entry.collectionId } : {}),
+              title: entry.title,
+              content: content.slice(0, 16_000),
+              ...(entry.kind !== undefined ? { kind: entry.kind } : { kind: "note" }),
+              ...(entry.version !== undefined ? { version: entry.version } : {}),
+            });
+          }
+          nextKbScope = { collectionId: campColId, collections, ownRunOnly, briefing };
+        }
+
+        const unifiedDiff = buildUnifiedDiff(cur.yaml, nextYaml, "thermite.yaml");
+        const nextYamlSha256 = sha256Hex(nextYaml);
+        const nextJudgeDigest = computeJudgeDigest(nextManifest, nextRaw);
+        const nextRev = changed ? prevRev + 1 : prevRev;
+        const nextEpoch = classification.epochBumped ? prevEpoch + 1 : prevEpoch;
+        const appliedTier: M.CampaignEditTier =
+          changed && classification.tier === "none" ? "scope" : classification.tier;
+        const mountDelta = diffRuntimeMounts(
+          cur.parsed.manifest?.runtime?.mounts,
+          nextManifest.runtime?.mounts,
+        );
+        const nextMounts = nextManifest.runtime?.mounts ?? [];
+        let artifactSyncPreview: RunArtifactSyncPreview[] | undefined;
+        let requiredMachineIds: S[] = [];
+        if (mountDelta.length > 0 || nextMounts.length > 0) {
+          const allMachines = Object.values(curState.machines);
+          const onlineMachines = allMachines.filter((m) => m.status === "online");
+          const effResources = nextManifest.resources ?? run.config.resources;
+          const pinnedIds = new Set(M.getMachineAllocations(effResources).map((a) => a.machineId));
+          const matchedMachines = onlineMachines.filter((m) =>
+            pinnedIds.size > 0 ? pinnedIds.has(m.machineId) : devMatches(m, nextManifest.device),
+          );
+          if (nextMounts.length > 0) {
+            requiredMachineIds =
+              pinnedIds.size > 0 ? [...pinnedIds] : matchedMachines.map((m) => m.machineId);
+          }
+          if (matchedMachines.length > 0) {
+            const machineNames = await loadMachineNames();
+            artifactSyncPreview = buildArtifactSyncPreview(
+              nextMounts,
+              matchedMachines,
+              allMachines,
+              machineNames,
+            );
+          }
+        }
+        const pendingArtifactSync: M.PendingArtifactSyncState | undefined =
+          mountDelta.length > 0
+            ? {
+                judgeEpoch: nextEpoch,
+                mountsDigest: sha256Hex(stableJson(nextMounts)),
+                delta: [...mountDelta],
+                ...(requiredMachineIds.length > 0 ? { requiredMachineIds } : {}),
+              }
+            : undefined;
+
+        if (isDryRun) {
+          return {
+            runId,
+            dryRun: true,
+            changed,
+            revision: nextRev,
+            previousRevision: prevRev,
+            judgeEpoch: nextEpoch,
+            previousJudgeEpoch: prevEpoch,
+            epochBumped: classification.epochBumped,
+            requiresRebaseline: classification.requiresRebaseline,
+            appliedTier,
+            changedFields: [...classification.changedFields],
+            diff: classification.diff.map((d) => ({ ...d })),
+            unifiedDiff,
+            yaml: nextYaml,
+            yamlSha256: nextYamlSha256,
+            judgeContractDigest: nextJudgeDigest,
+            status: run.status,
+            resumed: false,
+            resolvedNeedIds: [],
+            warnings,
+            ...(artifactSyncPreview?.length ? { artifactSyncPreview } : {}),
+          };
+        }
+
+        if (changed) {
+          const configPatch: Record<S, unknown> = {};
+          if (changedSet.has("models")) configPatch.models = validatedModels;
+          if (resourcesChanged) {
+            configPatch.resources = sanitizedResources
+              ? {
+                  cpuCores: sanitizedResources.cpuCores,
+                  memoryMb: sanitizedResources.memoryMb,
+                  gpuCount: sanitizedResources.gpuCount,
+                  gpuMemoryMb: sanitizedResources.gpuMemoryMb,
+                  machineId: sanitizedResources.machineId,
+                  machines: sanitizedResources.machines,
+                }
+              : {
+                  cpuCores: undefined,
+                  memoryMb: undefined,
+                  gpuCount: undefined,
+                  gpuMemoryMb: undefined,
+                  machineId: undefined,
+                  machines: undefined,
+                };
+          }
+          if (
+            changedSet.has("limits.maxTurns") ||
+            changedSet.has("limits.maxAttempts") ||
+            changedSet.has("limits.maxDurationMs") ||
+            changedSet.has("limits.maxSpendUsd")
+          ) {
+            configPatch.caps = {
+              maxTurns: nextManifest.limits?.maxTurns,
+              maxAttempts: nextManifest.limits?.maxAttempts,
+              maxDurationMs: nextManifest.limits?.maxDurationMs,
+              maxSpendUsd: nextManifest.limits?.maxSpendUsd,
+            };
+          }
+          if (changedSet.has("limits.timeoutMs")) {
+            configPatch.defaultJobTimeoutMs =
+              nextManifest.limits?.timeoutMs ?? M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+          }
+          if (changedSet.has("live")) configPatch.live = nextManifest.live;
+          if (
+            changedSet.has("git.onChampion") ||
+            changedSet.has("git.branch") ||
+            changedSet.has("git.base")
+          ) {
+            configPatch.gitPolicy = {
+              onChampion: nextManifest.git.onChampion,
+              branch: nextManifest.git.branch,
+              base: nextManifest.git.base,
+            };
+          }
+          if (nextKbScope) {
+            configPatch.kb = {
+              collectionId: nextKbScope.collectionId,
+              readableCollections: nextKbScope.collections,
+              ownRunOnly: nextKbScope.ownRunOnly,
+              briefing: nextKbScope.briefing.length ? nextKbScope.briefing : undefined,
+            };
+          }
+
+          const latestRevBeforeDisp = st().runs[runId]?.campaignRevision ?? prevRev;
+          if (latestRevBeforeDisp !== prevRev) {
+            fail(
+              "CONFLICT",
+              `Revision conflict on run "${runId}": expected revision ${expectedRevision ?? prevRev}, current revision is ${latestRevBeforeDisp}.`,
+            );
+          }
+
+          const evTier: Exclude<M.CampaignRevisionTier, "initial" | "bootstrap"> =
+            appliedTier === "judge" ? "judge" : appliedTier === "runtime" ? "runtime" : "scope";
+          if (evTier === "judge" && calibrateAA) {
+            deps.onRunCampaignUpdated?.({
+              runId,
+              tier: evTier,
+              applyMode,
+              calibrateAA: true,
+              epochBumped: classification.epochBumped,
+              requiresRebaseline: classification.requiresRebaseline,
+              judgeEpoch: nextEpoch,
+              ...(pendingArtifactSync ? { artifactSyncRequired: true, pendingArtifactSync } : {}),
+            });
+          }
+          await disp({
+            type: "run.campaign_updated",
+            runId,
+            yaml: nextYaml,
+            yamlSha256: nextYamlSha256,
+            revision: nextRev,
+            expectedRevision: prevRev,
+            tier: evTier,
+            changedFields: [...classification.changedFields],
+            judgeEpoch: nextEpoch,
+            epochBumped: classification.epochBumped,
+            judgeContractDigest: nextJudgeDigest,
+            requiresRebaseline: classification.requiresRebaseline,
+            ...(evTier === "judge" && calibrateAA ? { calibrateAA: true } : {}),
+            ...(pendingArtifactSync ? { pendingArtifactSync } : {}),
+            ...(Object.keys(configPatch).length > 0
+              ? { configPatch: configPatch as M.RunConfigPatch }
+              : {}),
+            ...(applyMode !== undefined ? { applyMode } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            actor,
+          });
+          const committedRev = st().runs[runId]?.campaignRevision ?? 0;
+          if (committedRev !== nextRev) {
+            fail(
+              "CONFLICT",
+              `Revision conflict on run "${runId}": expected revision ${prevRev}, current revision is ${committedRev}.`,
+            );
+          }
+          if (nextKbScope) {
+            await kb.setRunScope(runId, {
+              ownRunOnly: nextKbScope.ownRunOnly,
+              collections: nextKbScope.collections,
+            });
+          }
+          if (evTier === "judge") {
+            const judgeScope = {
+              runId,
+              campaignId: run.campaignId,
+              revision: nextRev,
+              judgeEpoch: nextEpoch,
+              changedFields: [...classification.changedFields],
+              yamlSha256: nextYamlSha256,
+            };
+            await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'runs.update_campaign.judge','runs:edit_judge',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(judgeScope)}::jsonb)`;
+          }
+          if (!(evTier === "judge" && calibrateAA)) {
+            deps.onRunCampaignUpdated?.({
+              runId,
+              tier: evTier,
+              applyMode,
+              calibrateAA: false,
+              epochBumped: classification.epochBumped,
+              requiresRebaseline: classification.requiresRebaseline,
+              judgeEpoch: nextEpoch,
+              ...(pendingArtifactSync ? { artifactSyncRequired: true, pendingArtifactSync } : {}),
+            });
+          }
+          if (applyMode === "apply_now" && !deps.onRunCampaignUpdated) {
+            deps.onRunConfigUpdated?.(runId, applyMode);
+          }
+        }
+
+        const resolvedNeedIds: S[] = [];
+        if (resolveBlockingNeeds) {
+          const eligibleNeeds = filt(
+            st().needs,
+            (n) => n.runId === runId && isEligibleConfigBlockerNeed(n),
+          );
+          for (const need of eligibleNeeds) {
+            const resKind: M.NeedResolution = need.kind === "build_loop" ? "override" : "dismiss";
+            await disp({
+              type: "need.resolved",
+              needId: need.needId,
+              runId,
+              resolution: resKind,
+              note: reason || "Resolved via runs.update_campaign",
+              actor,
+            });
+            resolvedNeedIds.push(need.needId);
+          }
+        }
+
+        let resumed = false;
+        const latestRun = st().runs[runId];
+        if (resume && latestRun?.status === "paused") {
+          await disp({
+            type: "run.status_changed",
+            runId,
+            status: "running",
+            reason: reason || "campaign_updated_resume",
+            actor,
+          });
+          resumed = true;
+        }
+
+        const finalStatus = st().runs[runId]?.status ?? run.status;
         return {
           runId,
-          dryRun: true,
+          dryRun: false,
           changed,
           revision: nextRev,
           previousRevision: prevRev,
@@ -2594,197 +2829,14 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           yaml: nextYaml,
           yamlSha256: nextYamlSha256,
           judgeContractDigest: nextJudgeDigest,
-          status: run.status,
-          resumed: false,
-          resolvedNeedIds: [],
+          status: finalStatus,
+          resumed,
+          resolvedNeedIds,
           warnings,
           ...(artifactSyncPreview?.length ? { artifactSyncPreview } : {}),
         };
-      }
-
-      if (changed) {
-        const configPatch: Record<S, unknown> = {};
-        if (changedSet.has("models")) configPatch.models = validatedModels;
-        if (resourcesChanged) {
-          configPatch.resources = sanitizedResources
-            ? {
-                cpuCores: sanitizedResources.cpuCores,
-                memoryMb: sanitizedResources.memoryMb,
-                gpuCount: sanitizedResources.gpuCount,
-                gpuMemoryMb: sanitizedResources.gpuMemoryMb,
-                machineId: sanitizedResources.machineId,
-                machines: sanitizedResources.machines,
-              }
-            : {
-                cpuCores: undefined,
-                memoryMb: undefined,
-                gpuCount: undefined,
-                gpuMemoryMb: undefined,
-                machineId: undefined,
-                machines: undefined,
-              };
-        }
-        if (
-          changedSet.has("limits.maxTurns") ||
-          changedSet.has("limits.maxAttempts") ||
-          changedSet.has("limits.maxDurationMs") ||
-          changedSet.has("limits.maxSpendUsd")
-        ) {
-          configPatch.caps = {
-            maxTurns: nextManifest.limits?.maxTurns,
-            maxAttempts: nextManifest.limits?.maxAttempts,
-            maxDurationMs: nextManifest.limits?.maxDurationMs,
-            maxSpendUsd: nextManifest.limits?.maxSpendUsd,
-          };
-        }
-        if (changedSet.has("limits.timeoutMs")) {
-          configPatch.defaultJobTimeoutMs =
-            nextManifest.limits?.timeoutMs ?? M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
-        }
-        if (changedSet.has("live")) configPatch.live = nextManifest.live;
-        if (
-          changedSet.has("git.onChampion") ||
-          changedSet.has("git.branch") ||
-          changedSet.has("git.base")
-        ) {
-          configPatch.gitPolicy = {
-            onChampion: nextManifest.git.onChampion,
-            branch: nextManifest.git.branch,
-            base: nextManifest.git.base,
-          };
-        }
-        if (nextKbScope) {
-          await kb.setRunScope(runId, {
-            ownRunOnly: nextKbScope.ownRunOnly,
-            collections: nextKbScope.collections,
-          });
-          configPatch.kb = {
-            collectionId: nextKbScope.collectionId,
-            readableCollections: nextKbScope.collections,
-            ownRunOnly: nextKbScope.ownRunOnly,
-            briefing: nextKbScope.briefing.length ? nextKbScope.briefing : undefined,
-          };
-        }
-
-        const evTier: Exclude<M.CampaignRevisionTier, "initial" | "bootstrap"> =
-          appliedTier === "judge" ? "judge" : appliedTier === "runtime" ? "runtime" : "scope";
-        if (evTier === "judge" && calibrateAA) {
-          deps.onRunCampaignUpdated?.({
-            runId,
-            tier: evTier,
-            applyMode,
-            calibrateAA: true,
-            epochBumped: classification.epochBumped,
-            requiresRebaseline: classification.requiresRebaseline,
-            judgeEpoch: nextEpoch,
-            ...(pendingArtifactSync ? { artifactSyncRequired: true, pendingArtifactSync } : {}),
-          });
-        }
-        await disp({
-          type: "run.campaign_updated",
-          runId,
-          yaml: nextYaml,
-          yamlSha256: nextYamlSha256,
-          revision: nextRev,
-          tier: evTier,
-          changedFields: [...classification.changedFields],
-          judgeEpoch: nextEpoch,
-          epochBumped: classification.epochBumped,
-          judgeContractDigest: nextJudgeDigest,
-          requiresRebaseline: classification.requiresRebaseline,
-          ...(pendingArtifactSync ? { pendingArtifactSync } : {}),
-          ...(Object.keys(configPatch).length > 0
-            ? { configPatch: configPatch as M.RunConfigPatch }
-            : {}),
-          ...(applyMode !== undefined ? { applyMode } : {}),
-          ...(reason !== undefined ? { reason } : {}),
-          actor,
-        });
-        if (evTier === "judge") {
-          const judgeScope = {
-            runId,
-            campaignId: run.campaignId,
-            revision: nextRev,
-            judgeEpoch: nextEpoch,
-            changedFields: [...classification.changedFields],
-            yamlSha256: nextYamlSha256,
-          };
-          await q`INSERT INTO thermite_audit (at,action,capability,principal_id,principal_kind,grant_id,ok,scope) VALUES (${iso(nowMs)},'runs.update_campaign.judge','runs:edit_judge',${actor.principalId},${actor.principalKind},${actor.grantId ?? null},TRUE,${JSON.stringify(judgeScope)}::jsonb)`;
-        }
-        if (!(evTier === "judge" && calibrateAA)) {
-          deps.onRunCampaignUpdated?.({
-            runId,
-            tier: evTier,
-            applyMode,
-            calibrateAA: false,
-            epochBumped: classification.epochBumped,
-            requiresRebaseline: classification.requiresRebaseline,
-            judgeEpoch: nextEpoch,
-            ...(pendingArtifactSync ? { artifactSyncRequired: true, pendingArtifactSync } : {}),
-          });
-        }
-        if (applyMode === "apply_now" && !deps.onRunCampaignUpdated) {
-          deps.onRunConfigUpdated?.(runId, applyMode);
-        }
-      }
-
-      const resolvedNeedIds: S[] = [];
-      if (resolveBlockingNeeds) {
-        const eligibleNeeds = filt(
-          st().needs,
-          (n) => n.runId === runId && isEligibleConfigBlockerNeed(n),
-        );
-        for (const need of eligibleNeeds) {
-          const resKind: M.NeedResolution = need.kind === "build_loop" ? "override" : "dismiss";
-          await disp({
-            type: "need.resolved",
-            needId: need.needId,
-            runId,
-            resolution: resKind,
-            note: reason || "Resolved via runs.update_campaign",
-            actor,
-          });
-          resolvedNeedIds.push(need.needId);
-        }
-      }
-
-      let resumed = false;
-      const latestRun = st().runs[runId];
-      if (resume && latestRun?.status === "paused") {
-        await disp({
-          type: "run.status_changed",
-          runId,
-          status: "running",
-          reason: reason || "campaign_updated_resume",
-          actor,
-        });
-        resumed = true;
-      }
-
-      const finalStatus = st().runs[runId]?.status ?? run.status;
-      return {
-        runId,
-        dryRun: false,
-        changed,
-        revision: nextRev,
-        previousRevision: prevRev,
-        judgeEpoch: nextEpoch,
-        previousJudgeEpoch: prevEpoch,
-        epochBumped: classification.epochBumped,
-        requiresRebaseline: classification.requiresRebaseline,
-        appliedTier,
-        changedFields: [...classification.changedFields],
-        diff: classification.diff.map((d) => ({ ...d })),
-        unifiedDiff,
-        yaml: nextYaml,
-        yamlSha256: nextYamlSha256,
-        judgeContractDigest: nextJudgeDigest,
-        status: finalStatus,
-        resumed,
-        resolvedNeedIds,
-        warnings,
-        ...(artifactSyncPreview?.length ? { artifactSyncPreview } : {}),
       };
+      return dryRun === true ? executeUpdate() : withRunCampaignLock(runId, executeUpdate);
     },
     "runs.confirm_bootstrap": async ({ runId, yaml, runtime, patch }, { actor }) => {
       const run = reqRun(runId);
@@ -3023,7 +3075,11 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "promotions.approve": async ({ runId, attemptId }, { actor }) => {
       const run = reqRun(runId);
       const a = reqAtt(runId, attemptId);
-      const ok = !["held", "invalidated", "declined"].includes(a.status) && !a.pendingNeedId;
+      const ok =
+        !["submitted", "held", "invalidated", "declined"].includes(a.status) &&
+        a.verdicts.length > 0 &&
+        !a.pendingNeedId &&
+        !run.pendingAudits[attemptId];
       check(ok, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
       const attEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
       const runEpoch = run.judgeEpoch ?? 1;
@@ -3034,7 +3090,12 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       );
       const ev1 = { type: "attempt.promoted" as const, runId, attemptId, commitRef: a.commitRef };
       await disp({ ...ev1, metricDelta: a.metricDelta ?? a.verdict?.metricDelta ?? 0, actor });
-      return { attemptId, runId, promoted: true };
+      const postState = st();
+      const promoted =
+        postState.attempts[attemptId]?.status === "promoted" &&
+        postState.runs[runId]?.championAttemptId === attemptId;
+      check(promoted, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
+      return { attemptId, runId, promoted: true as const };
     },
     "needs.list": ({ runId: r, status: s }, { grant, actor, auth, nowMs }) => {
       const state = st();

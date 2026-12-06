@@ -340,6 +340,23 @@ export class RunSteeringRegistry {
     return consumed;
   }
 
+  requeuePendingSteers(runId: string, steers: readonly PendingSteer[]): void {
+    if (!steers.length) return;
+    const existing = this.#pendingByRun.get(runId) ?? [];
+    const restored: InternalPendingSteer[] = steers.map((s) => ({
+      data: s.data,
+      actor: s.actor,
+      atMs: s.atMs,
+      ...(s.laneId !== undefined ? { laneId: s.laneId } : {}),
+      deliveredLaneIds: new Set(),
+    }));
+    const merged = [...restored, ...existing];
+    if (merged.length > MAX_PENDING_STEERS_PER_RUN) {
+      merged.splice(0, merged.length - MAX_PENDING_STEERS_PER_RUN);
+    }
+    this.#pendingByRun.set(runId, merged);
+  }
+
   clearRun(runId: string): void {
     this.#sessionsByRun.delete(runId);
     this.#pendingByRun.delete(runId);
@@ -370,10 +387,10 @@ type D3 = {
   onGitSync?: (ef: Extract<M.Effect, { kind: "sync_git" }>, state: M.ControlState) => Promise<void>;
 };
 type D4 = { actor?: ActorRef; now?: () => number; judgeId?: string; runSignal?: AbortSignal };
-type TurnSigFn = (runId: string) => AbortSignal | undefined;
+type TurnSigFn = (runId: string, laneId?: string) => AbortSignal | undefined;
 type D5 = {
   getTurnSignal?: TurnSigFn;
-  onTurnDone?: (runId: string) => void;
+  onTurnDone?: (runId: string, laneId?: string, signal?: AbortSignal) => void;
   steering?: RunSteeringRegistry;
   effectsManagedByRecord?: boolean;
   awaitPendingAudit?: (runId: string, attemptId: string) => Promise<void>;
@@ -806,7 +823,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   async function runTurn(t: TurnReq) {
     const { config, provenance } = await resolveModel(t);
     const { model, provider, credentials, onCredentials, limits } = config;
-    const turnSig = t.turnSignal ?? deps.getTurnSignal?.(t.runId);
+    const turnSig = t.turnSignal ?? deps.getTurnSignal?.(t.runId, t.laneId);
     const outerSig = t.runSignal ?? deps.runSignal;
     const sig = outerSig && turnSig ? AbortSignal.any([outerSig, turnSig]) : (outerSig ?? turnSig);
     const sw = (e?: TurnEndEvent) =>
@@ -828,6 +845,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     let session: P.HarnessSession | null = null;
     let thrown: unknown;
     let hasThrown = false;
+    const consumedSteers: PendingSteer[] = [];
     const onAbort = () => {
       void session?.cancel("abort").catch(() => {
         // Session may already have completed or closed when abort fires; cancellation is best-effort.
@@ -838,6 +856,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     try {
       if (!sw()) {
         const queuedSteers = deps.steering?.consumePendingSteers(t.runId, t.laneId) ?? [];
+        consumedSteers.push(...queuedSteers);
         const instr = appendPendingSteers(t.instr, queuedSteers);
         const s2 = { instructions: instr, tools: t.tools, workspaceDir: t.ws };
         session = await deps.harness.openSession({ ...s1, ...s2 });
@@ -850,6 +869,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           session,
         });
         const racedSteers = deps.steering?.consumePendingSteers(t.runId, t.laneId) ?? [];
+        consumedSteers.push(...racedSteers);
         for (const rs of racedSteers) {
           await session.steer(rs.data).catch(() => undefined);
         }
@@ -873,7 +893,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         deps.steering?.unregisterSession(t.runId, session.sessionId);
         await session.close();
       }
-      deps.onTurnDone?.(t.runId);
+      if (
+        consumedSteers.length > 0 &&
+        (sw(turnEnd) || (outerSig?.aborted && turnEnd?.stopReason !== "end_turn"))
+      ) {
+        deps.steering?.requeuePendingSteers(t.runId, consumedSteers);
+      }
+      deps.onTurnDone?.(t.runId, t.laneId, turnSig);
     }
     const usage = aggregateModelUsage(events);
     if (hasThrown) {
@@ -1100,11 +1126,16 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     const att = st().attempts[attemptId];
     const held = att?.status === "held" || att?.pendingNeedId !== undefined;
-    const promoted = !rejudgeOf && Boolean(on && verdict.outcome === on && !held);
-    if (promoted) {
+    const wantPromote = !rejudgeOf && Boolean(on && verdict.outcome === on && !held);
+    if (wantPromote) {
       const pEv = { type: "attempt.promoted" as const, runId, attemptId, commitRef: ref };
       await dispatch({ ...pEv, metricDelta: verdict.metricDelta ?? 0, actor });
     }
+    const after = st();
+    const actuallyPromoted =
+      wantPromote &&
+      after.attempts[attemptId]?.status === "promoted" &&
+      after.runs[runId]?.championAttemptId === attemptId;
     if (deps.onRecordVerdict) {
       await Promise.resolve(
         deps.onRecordVerdict({
@@ -1112,13 +1143,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           attemptId,
           laneId: att?.laneId,
           verdict,
-          promoted,
+          promoted: actuallyPromoted,
           held,
           rejudgeOf,
         }),
       ).catch(() => undefined);
     }
-    return { verdict, promoted, held };
+    return { verdict, promoted: actuallyPromoted, held };
   }
   async function measureInterleaved(opts: MeasureOpts) {
     const { runId, attemptId, laneId, machineId, deviceIds, snapshotDir, rejudgeOf } = opts;

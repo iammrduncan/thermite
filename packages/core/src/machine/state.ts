@@ -53,6 +53,9 @@ export type RunState = R<
       runtimePrepare?: T.RunRuntimePrepareState;
       latestRuntimeImageDigest?: string;
       pendingArtifactSync?: T.PendingArtifactSyncState;
+      startedAt?: number;
+      pendingAACalibrationEpoch?: number;
+      aaCalibratedEpoch?: number;
     }
 >;
 type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };
@@ -156,6 +159,12 @@ export function diffProjections(prev: ControlState, next: ControlState): T.Proje
 
 export const resolveBreakerConfig = (c: T.RunConfig) => ({ ...DEFAULT_BREAKER_CONFIG, ...c });
 export const isPublicLiveRun = (run: RunState | undefined): boolean => run?.config.live === true;
+export const isTerminalRunStatus = (status: T.RunStatus): boolean =>
+  status === "closed" || status === "completed";
+export const isTerminalRun = (run: RunState | undefined): boolean =>
+  run !== undefined && isTerminalRunStatus(run.status);
+export const isTerminalAttemptStatus = (status: AttemptStatus): boolean =>
+  status === "promoted" || status === "invalidated" || status === "declined";
 export const isMachineEligible = (m: MachineState | undefined): m is MachineState =>
   m !== undefined && m.status === "online" && m.wallPassed && !m.degraded;
 

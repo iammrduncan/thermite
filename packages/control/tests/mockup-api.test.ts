@@ -493,6 +493,13 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
       },
     });
     await ctl.record.dispatch({
+      type: "advisor.completed",
+      runId: run1.runId,
+      role: "auditor",
+      targetId: "att-1",
+      finding: { kind: "clean", summary: "clean" },
+    });
+    await ctl.record.dispatch({
       type: "attempt.promoted",
       runId: run1.runId,
       attemptId: "att-1",

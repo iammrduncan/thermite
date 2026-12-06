@@ -66,10 +66,11 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
     run = { ...run, lanes: S.put(run.lanes, l.laneId, l) };
   };
   if (ev.outcome === "crash_infra") {
-    const rs = run.infraCrashStreak + 1;
     const ms = m.infraCrashStreak + 1;
     const deg = ms >= cfg.infraCrashLimit;
     m = { ...m, infraCrashStreak: ms, degraded: m.degraded || deg };
+    if (S.isTerminalRun(run)) return { run, machine: m, syntheticNeeds: needs, effects };
+    const rs = run.infraCrashStreak + 1;
     run = { ...run, infraCrashStreak: rs };
     if (rs >= cfg.infraCrashLimit) {
       if (lid)
@@ -87,8 +88,9 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
       addNeed(ctx, needs, { runId, kind: "infra_paused", scope, summary });
     }
   } else {
-    if (run.infraCrashStreak) run = { ...run, infraCrashStreak: 0 };
     if (m.infraCrashStreak) m = { ...m, infraCrashStreak: 0 };
+    if (S.isTerminalRun(run)) return { run, machine: m, syntheticNeeds: needs, effects };
+    if (run.infraCrashStreak) run = { ...run, infraCrashStreak: 0 };
   }
   if (lid && (ev.outcome === "invalid" || ev.outcome === "ok")) {
     const existed = run.lanes[lid] !== undefined;
@@ -254,9 +256,16 @@ export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv)
     const { [tid]: _drop, ...pendingAudits } = run.pendingAudits;
     run = { ...run, pendingAudits };
   }
+  if (S.isTerminalRun(run)) return { run };
   if (!tid || !f || (f.kind !== "defect" && f.kind !== "gaming")) return { run };
   const a = ctx.state.attempts[tid];
-  if (!a || a.runId !== run.runId) return { run };
+  if (!a || a.runId !== run.runId || S.isTerminalAttemptStatus(a.status)) return { run };
+  if (
+    a.pendingNeedId !== undefined ||
+    S.hasOpenNeed(ctx.state, run.runId, "audit_hold", { attemptId: tid })
+  ) {
+    return { run };
+  }
   const summary = `Auditor flagged ${f.kind} on attempt ${tid}: ${f.summary}`;
   const { runId } = run;
   const meta = { runId, kind: "audit_hold" as const, scope: { attemptId: tid }, summary };
@@ -297,6 +306,14 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
         live.push(runLive(run, "audit", { type: "audit.timeout", attemptId, action }));
         continue;
       }
+      const a = attempts[attemptId];
+      if (a && a.runId === runId && S.isTerminalAttemptStatus(a.status)) continue;
+      if (
+        (a && a.runId === runId && a.pendingNeedId !== undefined) ||
+        S.hasOpenNeed(state, runId, "audit_timeout", { attemptId })
+      ) {
+        continue;
+      }
       seq += 1;
       const summary = `Audit timed out for attempt ${attemptId}; owner decision required`;
       const meta = { runId, kind: "audit_timeout" as const, scope: { attemptId }, summary };
@@ -306,7 +323,6 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
       const st: StoredEvent = { seq: syn.seq, at: now, event: syn.event };
       stored.push(st);
       pubs.push(buildEventPublishEffect(st, runId));
-      const a = attempts[attemptId];
       if (a && a.runId === runId)
         attempts = S.put(attempts, attemptId, { ...a, status: "held", pendingNeedId: needId });
       live.push(runLive(run, "need", { type: "audit.timeout", attemptId, action, needId }));

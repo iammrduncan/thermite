@@ -115,6 +115,15 @@ import {
 } from "./engine/index.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import {
+  abortSlotTurns,
+  type BootstrapSlot,
+  clearSlotTurn,
+  type LaneHandle,
+  type LaneTopologyEntry,
+  type RunCoordinatorSlot,
+  registerSlotTurn,
+} from "./lib/coordinator-slot.ts";
+import {
   type Clock,
   createSystemClock,
   createTaskScope,
@@ -265,7 +274,6 @@ type PendingJob = {
   reject: (err: Error) => void;
   cleanup: () => void;
 };
-type ActiveRun = { ac: AbortController; done: Promise<void> };
 type CachedRepo = { repoId: string; bareRepoPath: string; remoteUrl: string | null };
 type CampaignRow = {
   campaign_id: string;
@@ -1136,29 +1144,11 @@ export async function bootControlRuntime(
     let gitSyncApi: GitSyncProvidedApi | null = null;
     let effectRouterRef: EffectRouter | null = null;
     const pendingJobs = new Map<string, PendingJob>();
-    const activeRuns = new Map<string, ActiveRun>();
+    const runSlots = new Map<string, RunCoordinatorSlot>();
     const activeRunRevisions = new Map<string, number>();
-    const activeWorkerTurns = new Map<string, Set<AbortController>>();
-    const registerWorkerTurn = (runId: string, ac: AbortController) => {
-      let set = activeWorkerTurns.get(runId);
-      if (!set) {
-        set = new Set();
-        activeWorkerTurns.set(runId, set);
-      }
-      set.add(ac);
+    const abortActiveWorkerTurn = (runId: string, laneIds?: readonly string[]) => {
+      abortSlotTurns(runSlots.get(runId), "apply_now", laneIds);
     };
-    const unregisterWorkerTurn = (runId: string, ac?: AbortController) => {
-      const set = activeWorkerTurns.get(runId);
-      if (!set) return;
-      if (ac) set.delete(ac);
-      else set.clear();
-      if (set.size === 0) activeWorkerTurns.delete(runId);
-    };
-    const abortActiveWorkerTurn = (runId: string) => {
-      for (const ac of activeWorkerTurns.get(runId) ?? []) ac.abort("apply_now");
-    };
-    const pendingRestarts = new Set<string>();
-    const calibrateAARuns = new Map<string, number>();
     const campaignRepos = new Map<string, CachedRepo>();
     const selfTestJobs = new Map<
       string,
@@ -1766,8 +1756,7 @@ export async function bootControlRuntime(
     const kb = createKnowledgeStore({ sql, pluginHost: pluginHostProxy, bus: serverBus });
     const kbBridge = createKbBridge(kb);
     const bootstrapLogBuffer = new BootstrapLogBuffer();
-    const activeBootstraps = new Map<string, ActiveRun>();
-    const pendingBootstrapRestarts = new Set<string>();
+    const bootstrapSlots = new Map<string, BootstrapSlot>();
 
     const toKbBridgeRole = (role: EngineKbRole): KbBridgeRole =>
       role === "combiner" || role === "advisor" ? "teacher" : role;
@@ -1913,40 +1902,62 @@ export async function bootControlRuntime(
 
     const startBootstrapLoop = (runId: string) => {
       if (closed) return;
-      const existing = activeBootstraps.get(runId);
-      if (existing) {
-        if (existing.ac.signal.aborted) pendingBootstrapRestarts.add(runId);
+      const existing = bootstrapSlots.get(runId);
+      if (existing && existing.state !== "idle") {
+        if (existing.state === "draining") existing.restartAfterDrain = true;
         return;
       }
-      pendingBootstrapRestarts.delete(runId);
-      const ac = new AbortController();
-      const entry: ActiveRun = { ac, done: Promise.resolve() };
-      const done = runBootstrapCoordinator(runId, ac.signal)
+      const scope = rootScope.fork(`bootstrap:${runId}`);
+      const slot: BootstrapSlot = {
+        state: "running",
+        scope,
+        restartQueued: false,
+        done: Promise.resolve(),
+      };
+      const done = runBootstrapCoordinator(runId, scope.signal)
         .catch((err) => {
-          if (!ac.signal.aborted && !closed) {
+          if (!scope.signal.aborted && !closed) {
             log(`run ${runId} bootstrap error: ${errMsg(err)}`);
           }
         })
-        .finally(() => {
-          if (activeBootstraps.get(runId) === entry) activeBootstraps.delete(runId);
+        .finally(async () => {
+          await scope.close("bootstrap_exit").catch(() => {});
+          const cur = bootstrapSlots.get(runId);
+          let shouldRestart = false;
+          if (cur && cur.state !== "idle" && cur.scope === scope) {
+            shouldRestart = cur.state === "draining" ? cur.restartAfterDrain : cur.restartQueued;
+            bootstrapSlots.delete(runId);
+          }
           if (
             !closed &&
-            pendingBootstrapRestarts.delete(runId) &&
+            shouldRestart &&
             recordRef?.getState().runs[runId]?.status === "bootstrapping"
           ) {
             bootstrapLogBuffer.clear(runId);
             startBootstrapLoop(runId);
           }
         });
-      entry.done = done;
-      activeBootstraps.set(runId, entry);
+      slot.done = done;
+      bootstrapSlots.set(runId, slot);
     };
-    const stopBootstrapLoop = (runId: string, reason: string) => {
-      pendingBootstrapRestarts.delete(runId);
-      activeBootstraps.get(runId)?.ac.abort(reason);
+    const stopBootstrapLoop = (runId: string, reason: string, restartAfterDrain = false) => {
+      const existing = bootstrapSlots.get(runId);
+      if (!existing || existing.state === "idle") return;
+      if (existing.state === "draining") {
+        existing.restartAfterDrain = restartAfterDrain;
+        return;
+      }
+      bootstrapSlots.set(runId, {
+        state: "draining",
+        scope: existing.scope,
+        restartAfterDrain,
+        done: existing.done,
+      });
+      void existing.scope.close(reason);
     };
 
-    const runCoordinator = async (runId: string, signal: AbortSignal): Promise<void> => {
+    const runCoordinator = async (runId: string, runScope: TaskScope): Promise<void> => {
+      const signal = runScope.signal;
       const [rec, srv] = [recordRef, server];
       if (!rec || !srv || signal.aborted || closed) return;
       const initialRun = rec.getState().runs[runId];
@@ -2040,10 +2051,8 @@ export async function bootControlRuntime(
 
       const harness = makeHarness(runId, true);
 
-      const runTurnControllers = new Set<AbortController>();
-      const onTurnDone = (rid: string) => {
-        for (const ac of runTurnControllers) unregisterWorkerTurn(rid, ac);
-        runTurnControllers.clear();
+      const onTurnDone = (rid: string, lid?: string, turnSignal?: AbortSignal) => {
+        clearSlotTurn(runSlots.get(rid), lid, turnSignal);
       };
       const resolveModel = (req: {
         runId: string;
@@ -2144,12 +2153,8 @@ export async function bootControlRuntime(
         onRecordAdvisor,
         onRecordResearch,
         runSignal: signal,
-        getTurnSignal: (rid: string) => {
-          const ac = new AbortController();
-          runTurnControllers.add(ac);
-          registerWorkerTurn(rid, ac);
-          return ac.signal;
-        },
+        getTurnSignal: (rid: string, lid?: string) =>
+          registerSlotTurn(runSlots.get(rid), lid)?.signal,
         onTurnDone,
         steering: steeringRegistry,
         effectsManagedByRecord: true,
@@ -2176,7 +2181,7 @@ export async function bootControlRuntime(
         const pendingResBase = rec.getState().runs[runId]?.epochBaseline;
         if (
           pendingResBase &&
-          pendingResBase.status === "pending" &&
+          (pendingResBase.status === "pending" || pendingResBase.status === "failed") &&
           pendingResBase.judgeEpoch === coordinatorEpoch
         ) {
           try {
@@ -2496,6 +2501,7 @@ export async function bootControlRuntime(
                     status: "ready",
                     stage: "ready",
                     machineId: targetMid,
+                    judgeEpoch: coordinatorEpoch,
                     ...(r.runtimeImageDigest ? { imageDigest: r.runtimeImageDigest } : {}),
                     ...(r.runtimeCacheHit !== undefined ? { cacheHit: r.runtimeCacheHit } : {}),
                   })
@@ -2520,6 +2526,7 @@ export async function bootControlRuntime(
                     status: "failed",
                     stage: failedStage,
                     machineId: targetMid,
+                    judgeEpoch: coordinatorEpoch,
                     ...(prepNow?.image ? { image: prepNow.image } : {}),
                     ...(resolvedDigest ? { imageDigest: resolvedDigest } : {}),
                     ...(resolvedCacheHit !== undefined ? { cacheHit: resolvedCacheHit } : {}),
@@ -2584,7 +2591,9 @@ export async function bootControlRuntime(
                 runId,
                 status: "ready",
                 stage: "ready",
-                machineId: machine.machineId,
+                judgeEpoch: coordinatorEpoch,
+                mountsDigest: pendingSync.mountsDigest,
+                clearPendingArtifactSync: true,
                 detail: "Removed runtime mounts cleared before epoch baseline.",
               })
               .catch(() => {});
@@ -2593,11 +2602,19 @@ export async function bootControlRuntime(
             const pinnedAllocs = getMachineAllocations(syncResources);
             const stNow = rec.getState();
             const targetMachines: MachineState[] = [];
-            if (pinnedAllocs.length > 0) {
-              for (const alloc of pinnedAllocs) {
-                const tm = stNow.machines[alloc.machineId];
-                if (tm && isMachineEligible(tm)) targetMachines.push(tm);
+            const seenTargetIds = new Set<string>();
+            const addTarget = (mid: string) => {
+              if (seenTargetIds.has(mid)) return;
+              const tm = stNow.machines[mid];
+              if (tm && isMachineEligible(tm)) {
+                seenTargetIds.add(mid);
+                targetMachines.push(tm);
               }
+            };
+            if (pendingSync.requiredMachineIds?.length) {
+              for (const mid of pendingSync.requiredMachineIds) addTarget(mid);
+            } else if (pinnedAllocs.length > 0) {
+              for (const alloc of pinnedAllocs) addTarget(alloc.machineId);
             }
             if (targetMachines.length === 0) targetMachines.push(machine);
 
@@ -2614,6 +2631,8 @@ export async function bootControlRuntime(
                 status: "preparing",
                 stage: "prepare_artifacts",
                 machineId: targetMachines[0]?.machineId ?? machine.machineId,
+                judgeEpoch: coordinatorEpoch,
+                mountsDigest: pendingSync.mountsDigest,
                 ...(targetMachines[0]?.runtimeCapabilities?.artifactStorage
                   ? { storageTarget: targetMachines[0].runtimeCapabilities.artifactStorage }
                   : {}),
@@ -2631,7 +2650,12 @@ export async function bootControlRuntime(
               epochManifest.runtime?.prepareTimeoutMs ??
               rec.getState().runs[runId]?.config.defaultJobTimeoutMs ??
               DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
-            let lastPrepRes: JobResultMessage | undefined;
+            const readyArtifacts = nextMounts.map((m) => ({
+              artifact: m.artifact,
+              ...(m.provider ? { provider: m.provider } : {}),
+              stage: "cached" as const,
+              ...(m.digest ? { digest: m.digest } : {}),
+            }));
             for (const tm of targetMachines) {
               if (signal.aborted || closed) return;
               const prepJobId = scopeJobId(`job:${runId}:prep_${coordinatorEpoch}_${tm.machineId}`);
@@ -2681,7 +2705,6 @@ export async function bootControlRuntime(
                   throw dispatchErr;
                 }
                 const prepRes = await waiter;
-                lastPrepRes = prepRes;
                 if (prepRes.outcome !== "ok") {
                   const errText =
                     sanitizeJobError(prepRes.error) ||
@@ -2706,6 +2729,8 @@ export async function bootControlRuntime(
                       status: "failed",
                       stage: failedStage,
                       machineId: tm.machineId,
+                      judgeEpoch: coordinatorEpoch,
+                      mountsDigest: pendingSync.mountsDigest,
                       ...(prevPrep?.image ? { image: prevPrep.image } : {}),
                       ...(resolvedDigest ? { imageDigest: resolvedDigest } : {}),
                       ...(resolvedCacheHit !== undefined ? { cacheHit: resolvedCacheHit } : {}),
@@ -2722,37 +2747,33 @@ export async function bootControlRuntime(
                   );
                   return;
                 }
+                await rec
+                  .dispatch({
+                    type: "run.runtime_prepare_updated",
+                    runId,
+                    status: "ready",
+                    stage: "ready",
+                    machineId: tm.machineId,
+                    judgeEpoch: coordinatorEpoch,
+                    mountsDigest: pendingSync.mountsDigest,
+                    ...(tm.runtimeCapabilities?.artifactStorage
+                      ? { storageTarget: tm.runtimeCapabilities.artifactStorage }
+                      : {}),
+                    ...(prepRes.runtimeImageDigest
+                      ? { imageDigest: prepRes.runtimeImageDigest }
+                      : {}),
+                    ...(prepRes.runtimeCacheHit !== undefined
+                      ? { cacheHit: prepRes.runtimeCacheHit }
+                      : {}),
+                    artifacts: readyArtifacts,
+                    detail: `Staged ${nextMounts.length} runtime mount(s) for Epoch ${coordinatorEpoch} on ${tm.machineId}.`,
+                  })
+                  .catch(() => {});
               } finally {
                 if (prepToken) srv.jobTokens.revoke(prepToken);
                 await realPluginHost?.revokeArtifactPrepTokensForJob(prepJobId).catch(() => {});
               }
             }
-            const readyArtifacts = nextMounts.map((m) => ({
-              artifact: m.artifact,
-              ...(m.provider ? { provider: m.provider } : {}),
-              stage: "cached" as const,
-              ...(m.digest ? { digest: m.digest } : {}),
-            }));
-            await rec
-              .dispatch({
-                type: "run.runtime_prepare_updated",
-                runId,
-                status: "ready",
-                stage: "ready",
-                machineId: machine.machineId,
-                ...(machine.runtimeCapabilities?.artifactStorage
-                  ? { storageTarget: machine.runtimeCapabilities.artifactStorage }
-                  : {}),
-                ...(lastPrepRes?.runtimeImageDigest
-                  ? { imageDigest: lastPrepRes.runtimeImageDigest }
-                  : {}),
-                ...(lastPrepRes?.runtimeCacheHit !== undefined
-                  ? { cacheHit: lastPrepRes.runtimeCacheHit }
-                  : {}),
-                artifacts: readyArtifacts,
-                detail: `Staged ${nextMounts.length} runtime mount(s) for Epoch ${coordinatorEpoch}.`,
-              })
-              .catch(() => {});
           }
         }
 
@@ -2760,7 +2781,7 @@ export async function bootControlRuntime(
         const pendingBaseline = rec.getState().runs[runId]?.epochBaseline;
         if (
           pendingBaseline &&
-          pendingBaseline.status === "pending" &&
+          (pendingBaseline.status === "pending" || pendingBaseline.status === "failed") &&
           pendingBaseline.judgeEpoch === coordinatorEpoch
         ) {
           const baseCommitRef =
@@ -2891,8 +2912,10 @@ export async function bootControlRuntime(
               return;
             }
           } else {
-            const wantAA = calibrateAARuns.get(runId) === coordinatorEpoch;
-            if (wantAA) calibrateAARuns.delete(runId);
+            const curBaseRun = rec.getState().runs[runId];
+            const wantAA =
+              curBaseRun?.pendingAACalibrationEpoch === coordinatorEpoch &&
+              curBaseRun?.aaCalibratedEpoch !== coordinatorEpoch;
             const runLeg = async (
               idx: number,
               role: "baseline" | "candidate",
@@ -3071,6 +3094,16 @@ export async function bootControlRuntime(
                 });
               }
 
+              if (wantAA) {
+                await rec.dispatch({
+                  type: "run.aa_calibrated",
+                  runId,
+                  judgeEpoch: coordinatorEpoch,
+                  ...(noiseFloor !== undefined ? { noiseFloor } : {}),
+                  ...(falsePositiveRate !== undefined ? { falsePositiveRate } : {}),
+                });
+              }
+
               await rec.dispatch({
                 type: "run.epoch_baseline_recorded",
                 runId,
@@ -3097,7 +3130,7 @@ export async function bootControlRuntime(
           }
         }
 
-        const startedAt = Date.now();
+        const fallbackStartedAt = initialRun.startedAt ?? clock.now();
         const effectiveMaxAttempts = (r: RunState | undefined): number | undefined => {
           const runCap = r?.config.caps?.maxAttempts;
           if (opts.maxAttemptsPerRun !== undefined && runCap !== undefined) {
@@ -3113,6 +3146,7 @@ export async function bootControlRuntime(
         let claimedAttempts = completedAttempts;
         let completionDispatched = false;
         const transientSleep = opts.transientRetry?.sleep ?? sleepWithAbort;
+        const lanes = new Map<string, LaneHandle>();
 
         const markCompletedOnce = async (reason: string) => {
           if (completionDispatched || signal.aborted || closed) return;
@@ -3127,9 +3161,14 @@ export async function bootControlRuntime(
           });
         };
 
-        const runLaneLoop = async (laneId: string, preferredMachineId?: string) => {
+        const runLaneLoop = async (
+          laneId: string,
+          preferredMachineId: string | undefined,
+          laneScope: TaskScope,
+        ) => {
+          const laneSignal = laneScope.signal;
           const recovery = createTrialRecoveryTracker(opts.transientRetry);
-          while (!signal.aborted && !closed) {
+          while (!laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
 
@@ -3156,10 +3195,18 @@ export async function bootControlRuntime(
             const maxAttempts = effectiveMaxAttempts(curRun);
             const maxDurationMs = effectiveMaxDurationMs(curRun);
             if (maxAttempts !== undefined && claimedAttempts >= maxAttempts) {
-              if (completedAttempts >= maxAttempts) await markCompletedOnce("max_attempts_reached");
+              if (completedAttempts >= maxAttempts) {
+                await markCompletedOnce("max_attempts_reached");
+                break;
+              }
+              if (lanes.size > 1) {
+                await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
+                continue;
+              }
               break;
             }
-            if (maxDurationMs !== undefined && Date.now() - startedAt >= maxDurationMs) {
+            const effectiveStartedAt = curRun.startedAt ?? fallbackStartedAt;
+            if (maxDurationMs !== undefined && clock.now() - effectiveStartedAt >= maxDurationMs) {
               await markCompletedOnce("max_duration_reached");
               break;
             }
@@ -3192,8 +3239,8 @@ export async function bootControlRuntime(
               epochManifest.device,
               curSlice,
             );
-            await waitForDevicesDrained(curMachine.machineId, deviceIds, signal);
-            if (signal.aborted || closed) break;
+            await waitForDevicesDrained(curMachine.machineId, deviceIds, laneSignal);
+            if (laneSignal.aborted || signal.aborted || closed) break;
             const postDrainRun = rec.getState().runs[runId];
             if (
               postDrainRun?.status !== "running" ||
@@ -3208,8 +3255,14 @@ export async function bootControlRuntime(
             }
             const latestMaxAttempts = effectiveMaxAttempts(postDrainRun);
             if (latestMaxAttempts !== undefined && claimedAttempts >= latestMaxAttempts) {
-              if (completedAttempts >= latestMaxAttempts)
+              if (completedAttempts >= latestMaxAttempts) {
                 await markCompletedOnce("max_attempts_reached");
+                break;
+              }
+              if (lanes.size > 1) {
+                await clock.sleep(opts.trialPollMs ?? 200, laneSignal);
+                continue;
+              }
               break;
             }
             claimedAttempts += 1;
@@ -3245,6 +3298,7 @@ export async function bootControlRuntime(
               campaignRevision: attemptRevision,
               judgeEpoch: coordinatorEpoch,
               judgeDigest: snapshot.digest,
+              runSignal: laneSignal,
               ...(epochManifest.runtime ? { runtime: epochManifest.runtime } : {}),
               ...(specOverride ? { specOverride } : {}),
             };
@@ -3281,7 +3335,11 @@ export async function bootControlRuntime(
                 publishLive(runId, { type: "control.attempt_switched", attemptId });
                 continue;
               }
-              completedAttempts += 1;
+              if (res.verdict !== undefined) {
+                completedAttempts += 1;
+              } else {
+                claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
+              }
               recovery.recordSuccess();
               publishLive(runId, {
                 type: "control.attempt_done",
@@ -3295,7 +3353,7 @@ export async function bootControlRuntime(
               }
             } catch (err) {
               claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
-              if (signal.aborted || closed) break;
+              if (laneSignal.aborted || signal.aborted || closed) break;
               if (await handleModelBlock(err, attemptId)) break;
               const errDetails =
                 isThermiteError(err) && err.details && typeof err.details === "object"
@@ -3328,15 +3386,15 @@ export async function bootControlRuntime(
                   usingFallback: decision.usingFallback,
                 });
                 const sleepAc = new AbortController();
-                registerWorkerTurn(runId, sleepAc);
-                const backoffSig = AbortSignal.any([signal, sleepAc.signal]);
+                registerSlotTurn(runSlots.get(runId), laneId, sleepAc);
+                const backoffSig = AbortSignal.any([laneSignal, sleepAc.signal]);
                 let completedWait = false;
                 try {
                   completedWait = await transientSleep(decision.delayMs, backoffSig);
                 } finally {
-                  unregisterWorkerTurn(runId, sleepAc);
+                  clearSlotTurn(runSlots.get(runId), laneId, sleepAc.signal);
                 }
-                if (signal.aborted || closed) break;
+                if (laneSignal.aborted || signal.aborted || closed) break;
                 if (!completedWait) {
                   recovery.recordSwitch();
                   publishLive(runId, { type: "control.attempt_switched", attemptId });
@@ -3407,21 +3465,67 @@ export async function bootControlRuntime(
               inFlightLaneRevisions.delete(laneId);
               syncActiveCampaignRevision();
             }
-            await sleep(opts.trialPollMs ?? 200, signal);
+            await sleep(opts.trialPollMs ?? 200, laneSignal);
           }
         };
 
         const attachedAllocs = getMachineAllocations(initialRun.config.resources);
-        if (attachedAllocs.length > 1) {
-          await Promise.all(
-            attachedAllocs.map((alloc, idx) => runLaneLoop(`lane-${idx + 1}`, alloc.machineId)),
-          );
-          const finalMax = effectiveMaxAttempts(rec.getState().runs[runId]);
-          if (finalMax !== undefined && completedAttempts >= finalMax) {
-            await markCompletedOnce("max_attempts_reached");
+        const topology: LaneTopologyEntry[] =
+          attachedAllocs.length > 1
+            ? attachedAllocs.map((alloc, idx) => ({
+                laneId: `lane-${idx + 1}`,
+                preferredMachineId: alloc.machineId,
+              }))
+            : [{ laneId: "lane-1", preferredMachineId: attachedAllocs[0]?.machineId }];
+
+        const spawnLane = (laneId: string, preferredMachineId?: string): boolean => {
+          if (runScope.closed || signal.aborted || closed) return false;
+          if (lanes.has(laneId)) return false;
+          const curRun = rec.getState().runs[runId];
+          if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") {
+            return false;
           }
-        } else {
-          await runLaneLoop("lane-1", attachedAllocs[0]?.machineId);
+          const laneScope = runScope.fork(`lane:${laneId}`);
+          const handle: LaneHandle = {
+            laneId,
+            ...(preferredMachineId ? { preferredMachineId } : {}),
+            laneScope,
+            done: Promise.resolve(),
+          };
+          lanes.set(laneId, handle);
+          handle.done = runLaneLoop(laneId, preferredMachineId, laneScope).finally(async () => {
+            clearSlotTurn(runSlots.get(runId), laneId);
+            if (lanes.get(laneId) === handle) lanes.delete(laneId);
+            await laneScope.close("lane_exit").catch(() => {});
+          });
+          return true;
+        };
+
+        const curSlot = runSlots.get(runId);
+        if (curSlot && curSlot.state === "preparing" && curSlot.runScope === runScope) {
+          runSlots.set(runId, {
+            state: "running",
+            epoch: coordinatorEpoch,
+            topologyKey: initialTopologyKey,
+            runScope,
+            lanes,
+            fallbackTurns: curSlot.fallbackTurns,
+            topology,
+            spawnLane,
+            restartQueued: curSlot.restartQueued,
+            done: curSlot.done,
+          });
+        }
+
+        for (const entry of topology) {
+          spawnLane(entry.laneId, entry.preferredMachineId);
+        }
+        while (lanes.size > 0) {
+          await Promise.allSettled([...lanes.values()].map((h) => h.done));
+        }
+        const finalMax = effectiveMaxAttempts(rec.getState().runs[runId]);
+        if (finalMax !== undefined && completedAttempts >= finalMax) {
+          await markCompletedOnce("max_attempts_reached");
         }
       } finally {
         onTurnDone(runId);
@@ -3432,24 +3536,33 @@ export async function bootControlRuntime(
           !closed &&
           rec.getState().runs[runId]?.status === "running"
         ) {
-          pendingRestarts.add(runId);
+          const cur = runSlots.get(runId);
+          if (cur && cur.state !== "idle" && cur.runScope === runScope) {
+            if (cur.state === "draining") cur.restartAfterDrain = true;
+            else cur.restartQueued = true;
+          }
         }
       }
     };
 
     const startRunLoop = (runId: string) => {
       if (closed) return;
-      const existing = activeRuns.get(runId);
-      if (existing) {
-        if (existing.ac.signal.aborted) pendingRestarts.add(runId);
+      const existing = runSlots.get(runId);
+      if (existing && existing.state !== "idle") {
+        if (existing.state === "draining") existing.restartAfterDrain = true;
         return;
       }
-      pendingRestarts.delete(runId);
-      const ac = new AbortController();
-      const entry: ActiveRun = { ac, done: Promise.resolve() };
-      const done = runCoordinator(runId, ac.signal)
+      const runScope = rootScope.fork(`run:${runId}`);
+      const slot: RunCoordinatorSlot = {
+        state: "preparing",
+        runScope,
+        fallbackTurns: new Map(),
+        restartQueued: false,
+        done: Promise.resolve(),
+      };
+      const done = runCoordinator(runId, runScope)
         .catch(async (err) => {
-          if (!ac.signal.aborted && !closed) {
+          if (!runScope.signal.aborted && !closed) {
             const message = errMsg(err);
             log(`run ${runId} coordinator error: ${message}`);
             publishLive(runId, { type: "control.error", message });
@@ -3463,25 +3576,78 @@ export async function bootControlRuntime(
             });
           }
         })
-        .finally(() => {
-          if (activeRuns.get(runId) === entry) {
-            activeRuns.delete(runId);
+        .finally(async () => {
+          await runScope.close("coordinator_exit").catch(() => {});
+          const cur = runSlots.get(runId);
+          let shouldRestart = false;
+          if (cur && cur.state !== "idle" && cur.runScope === runScope) {
+            shouldRestart = cur.state === "draining" ? cur.restartAfterDrain : cur.restartQueued;
+            runSlots.delete(runId);
             activeRunRevisions.delete(runId);
           }
-          if (
-            !closed &&
-            pendingRestarts.delete(runId) &&
-            recordRef?.getState().runs[runId]?.status === "running"
-          ) {
+          if (!closed && shouldRestart && recordRef?.getState().runs[runId]?.status === "running") {
             startRunLoop(runId);
           }
         });
-      entry.done = done;
-      activeRuns.set(runId, entry);
+      slot.done = done;
+      runSlots.set(runId, slot);
     };
     const stopRunLoop = (runId: string, reason: string) => {
-      pendingRestarts.delete(runId);
-      activeRuns.get(runId)?.ac.abort(reason);
+      const existing = runSlots.get(runId);
+      if (!existing || existing.state === "idle") return;
+      abortSlotTurns(existing, reason);
+      if (existing.state === "draining") {
+        existing.restartAfterDrain = false;
+        return;
+      }
+      runSlots.set(runId, {
+        state: "draining",
+        runScope: existing.runScope,
+        restartAfterDrain: false,
+        done: existing.done,
+      });
+      void existing.runScope.close(reason);
+    };
+    const ensureLaneSpawned = (runId: string, laneId: string) => {
+      if (closed) return;
+      const existing = runSlots.get(runId);
+      if (!existing || existing.state === "idle") {
+        startRunLoop(runId);
+        return;
+      }
+      if (existing.state === "draining") {
+        existing.restartAfterDrain = true;
+        return;
+      }
+      if (existing.state === "preparing") {
+        return;
+      }
+      if (existing.lanes.has(laneId)) return;
+      const entry = existing.topology.find((t) => t.laneId === laneId);
+      if (entry) {
+        existing.spawnLane(entry.laneId, entry.preferredMachineId);
+      } else {
+        existing.restartQueued = true;
+      }
+    };
+    const ensureAllLanesSpawned = (runId: string) => {
+      if (closed) return;
+      const existing = runSlots.get(runId);
+      if (!existing || existing.state === "idle") {
+        startRunLoop(runId);
+        return;
+      }
+      if (existing.state === "draining") {
+        existing.restartAfterDrain = true;
+        return;
+      }
+      if (existing.state === "running") {
+        for (const entry of existing.topology) {
+          if (!existing.lanes.has(entry.laneId)) {
+            existing.spawnLane(entry.laneId, entry.preferredMachineId);
+          }
+        }
+      }
     };
 
     const pendingResumes = new Set<Promise<unknown>>();
@@ -3498,10 +3664,9 @@ export async function bootControlRuntime(
           if (ev.initialStatus === "bootstrapping") startBootstrapLoop(ev.runId);
           else startRunLoop(ev.runId);
         } else if (ev.type === "run.bootstrap_retry") {
-          const existing = activeBootstraps.get(ev.runId);
-          if (existing) {
-            pendingBootstrapRestarts.add(ev.runId);
-            existing.ac.abort("retry");
+          const existing = bootstrapSlots.get(ev.runId);
+          if (existing && existing.state !== "idle") {
+            stopBootstrapLoop(ev.runId, "retry", true);
           } else {
             bootstrapLogBuffer.clear(ev.runId);
             startBootstrapLoop(ev.runId);
@@ -3511,15 +3676,13 @@ export async function bootControlRuntime(
           startRunLoop(ev.runId);
         } else if (ev.type === "run.status_changed") {
           if (ev.status === "running") {
-            startRunLoop(ev.runId);
+            ensureAllLanesSpawned(ev.runId);
           } else {
             stopRunLoop(ev.runId, ev.status);
             stopBootstrapLoop(ev.runId, ev.status);
             if (ev.status === "completed") {
-              calibrateAARuns.delete(ev.runId);
               steeringRegistry.clearRun(ev.runId);
             } else if (ev.status === "closed") {
-              calibrateAARuns.delete(ev.runId);
               runScoreMetric.delete(ev.runId);
               bootstrapLogBuffer.clear(ev.runId);
               runLiveBuffer.clear(ev.runId);
@@ -3527,7 +3690,18 @@ export async function bootControlRuntime(
             }
           }
         } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
-          abortActiveWorkerTurn(ev.runId);
+          const modelsPatch = ev.patch.models;
+          const laneOnlyIds =
+            modelsPatch?.lanes &&
+            Object.keys(modelsPatch.lanes).length > 0 &&
+            modelsPatch.default === undefined &&
+            modelsPatch.roles === undefined &&
+            modelsPatch.fallback === undefined &&
+            ev.patch.resources === undefined &&
+            ev.patch.caps === undefined
+              ? Object.keys(modelsPatch.lanes)
+              : undefined;
+          abortActiveWorkerTurn(ev.runId, laneOnlyIds);
         } else if (ev.type === "run.campaign_updated") {
           if (ev.yaml) {
             const p = parseCampaignYaml(ev.yaml);
@@ -3536,18 +3710,27 @@ export async function bootControlRuntime(
           if (ev.applyMode === "apply_now") {
             abortActiveWorkerTurn(ev.runId);
           }
+          if (postState.runs[ev.runId]?.status === "running") {
+            ensureAllLanesSpawned(ev.runId);
+          }
         } else if (ev.type === "need.resolved") {
           const rec = recordRef;
-          const runId = postState.needs[ev.needId]?.runId ?? ev.runId;
+          const resolvedNeed = postState.needs[ev.needId];
+          const runId = resolvedNeed?.runId ?? ev.runId;
           if (!rec || !runId) continue;
           const run = postState.runs[runId];
+          const isResumeResolution =
+            ev.resolution === "approve" ||
+            ev.resolution === "resume" ||
+            ev.resolution === "override";
           if (run?.status === "running") {
-            startRunLoop(runId);
-          } else if (
-            run?.status === "paused" &&
-            (ev.resolution === "approve" || ev.resolution === "resume") &&
-            !closed
-          ) {
+            const laneId = resolvedNeed?.scope?.laneId;
+            if (laneId && isResumeResolution && run.lanes[laneId]?.status !== "paused") {
+              ensureLaneSpawned(runId, laneId);
+            } else {
+              startRunLoop(runId);
+            }
+          } else if (run?.status === "paused" && isResumeResolution && !closed) {
             const hasRemainingOpen = Object.values(postState.needs).some(
               (n) => n.runId === runId && n.status === "open",
             );
@@ -4177,9 +4360,6 @@ export async function bootControlRuntime(
       normalizeJobResult,
       onRunConfigUpdated: (rid: string, mode?: ModelApplyMode) =>
         mode === "apply_now" ? abortActiveWorkerTurn(rid) : undefined,
-      onRunCampaignUpdated: (info) => {
-        if (info.calibrateAA) calibrateAARuns.set(info.runId, info.judgeEpoch);
-      },
       onPluginInstall,
       onPluginUninstall,
       onPluginSetEnabled,
@@ -4464,31 +4644,35 @@ export async function bootControlRuntime(
       if (!closePromise) {
         closePromise = (async () => {
           closed = true;
-          pendingRestarts.clear();
-          calibrateAARuns.clear();
-          pendingBootstrapRestarts.clear();
           for (const wake of [...hbWaiters]) wake();
           hbWaiters.clear();
           for (const probe of selfTestJobs.values()) clearTimeout(probe.timer);
           selfTestJobs.clear();
-          for (const active of activeRuns.values()) active.ac.abort("shutdown");
-          for (const active of activeBootstraps.values()) active.ac.abort("shutdown");
-          for (const set of activeWorkerTurns.values()) {
-            for (const ac of set) ac.abort("shutdown");
+          const slotDones: Promise<void>[] = [];
+          for (const slot of runSlots.values()) {
+            if (slot.state === "idle") continue;
+            abortSlotTurns(slot, "shutdown");
+            if (slot.state === "draining") slot.restartAfterDrain = false;
+            else slot.restartQueued = false;
+            void slot.runScope.close("shutdown");
+            slotDones.push(slot.done);
           }
-          activeWorkerTurns.clear();
+          for (const slot of bootstrapSlots.values()) {
+            if (slot.state === "idle") continue;
+            if (slot.state === "draining") slot.restartAfterDrain = false;
+            else slot.restartQueued = false;
+            void slot.scope.close("shutdown");
+            slotDones.push(slot.done);
+          }
           for (const [jid, p] of [...pendingJobs.entries()]) {
             p.cleanup();
             pendingJobs.delete(jid);
             p.reject(new ThermiteError("CONFLICT", `Control shutting down; job ${jid} aborted.`));
           }
-          await Promise.allSettled([
-            ...[...activeRuns.values()].map((a) => a.done),
-            ...[...activeBootstraps.values()].map((a) => a.done),
-          ]);
-          activeRuns.clear();
+          await Promise.allSettled(slotDones);
+          runSlots.clear();
           activeRunRevisions.clear();
-          activeBootstraps.clear();
+          bootstrapSlots.clear();
           runLiveBuffer.clearAll();
           steeringRegistry.clearAll();
           await rootScope.close("shutdown");
@@ -4514,7 +4698,7 @@ export async function bootControlRuntime(
       wallProof,
       natsUsersConfigPath,
       pluginHost,
-      activeRunIds: () => [...activeRuns.keys()],
+      activeRunIds: () => [...runSlots.keys()],
       drainEffects: () => effectRouter.drain(),
       close,
     };

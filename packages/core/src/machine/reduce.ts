@@ -39,7 +39,7 @@ export function reduce(state: S.ControlState, event: DomainEvent, now: number): 
 type HbEv = Extract<DomainEvent, { readonly type: "machine.heartbeat" }>;
 function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult {
   const m = s.machines[ev.machineId];
-  if (!m) return noop(s);
+  if (!m || m.status === "retired") return noop(s);
   const status = m.status === "offline" ? "online" : m.status;
   const { devices: telemetry, activeJobs } = ev;
   const upd: S.MachineState = {
@@ -110,13 +110,60 @@ function applyMachineUpdate(ctx: B.BreakerCtx, m: S.MachineState) {
   return { state: cur, effects, synJobs };
 }
 
-function resolveNeedRun(run: S.RunState, prev: S.NeedState): S.RunState | undefined {
+const isBlockingRunNeed = (n: S.NeedState) =>
+  n.status === "open" &&
+  (n.kind === "infra_paused" || n.kind === "custom" || n.kind === "planner_failed");
+
+const isSupersededBreakerNeed = (k: T.NeedKind) =>
+  k === "infra_paused" || k === "build_loop" || k === "planner_failed";
+
+function autoResolveNeeds(
+  s: S.ControlState,
+  runId: string,
+  pred: (n: S.NeedState) => boolean,
+  actor: S.NeedState["resolvedBy"],
+  now: number,
+): S.ControlState {
+  let next = s;
+  for (const n of Object.values(s.needs)) {
+    if (n.runId !== runId || n.status !== "open" || !pred(n)) continue;
+    next = S.mergeState(next, {
+      n: {
+        ...n,
+        status: "resolved",
+        resolution: "resume",
+        resolvedBy: actor,
+        resolvedAt: now,
+      },
+    });
+  }
+  return next;
+}
+
+function resolveNeedRun(
+  s: S.ControlState,
+  run: S.RunState,
+  prev: S.NeedState,
+  now: number,
+): S.RunState | undefined {
+  if (S.isTerminalRun(run)) return undefined;
   const { kind, scope } = prev;
   if (kind === "infra_paused") {
     const l = scope.laneId ? run.lanes[scope.laneId] : undefined;
     const upd: S.LaneState | undefined = l && { ...l, pauseReason: undefined, status: "active" };
     const lanes = upd ? S.put(run.lanes, upd.laneId, upd) : run.lanes;
-    return { ...run, status: "running", advisorsPaused: false, infraCrashStreak: 0, lanes };
+    const hasOtherBlockingNeed = Object.values(s.needs).some(
+      (n) => n.needId !== prev.needId && n.runId === run.runId && isBlockingRunNeed(n),
+    );
+    if (hasOtherBlockingNeed) return { ...run, infraCrashStreak: 0, lanes };
+    return {
+      ...run,
+      status: "running",
+      startedAt: run.startedAt ?? now,
+      advisorsPaused: false,
+      infraCrashStreak: 0,
+      lanes,
+    };
   }
   if (kind === "build_loop" && scope.laneId) {
     const l = run.lanes[scope.laneId];
@@ -220,6 +267,7 @@ function reducePersisted(
 
   switch (e.type) {
     case "run.created": {
+      if (s.runs[e.runId]) return noop(s);
       const { runId, campaignId, mode } = e;
       const p = { lastEpoch: 0, invalidEpochStreak: 0, paused: false, usedFallback: false };
       const activeModel = S.resolveRunModelSpec(e.config, "planner").modelId;
@@ -252,6 +300,7 @@ function reducePersisted(
         planner,
         lanes: {},
         hypotheses: {},
+        ...(status === "running" ? { startedAt: now } : {}),
         ...(bootstrap ? { bootstrap } : {}),
         ...(e.campaignYaml !== undefined
           ? { campaignYaml: e.campaignYaml, campaignRevision: 0, judgeEpoch: 1 }
@@ -265,7 +314,7 @@ function reducePersisted(
       return fin("status", { p: { r: { ...a, ...b, ...c, ...d } } });
     }
     case "run.status_changed": {
-      if (!run) return noop(s);
+      if (!run || S.isTerminalRun(run)) return noop(s);
       let nextRun: S.RunState = { ...run, status: e.status };
       if (e.status === "running") {
         let lanes = run.lanes;
@@ -282,11 +331,29 @@ function reducePersisted(
         const planner = run.planner.paused
           ? { ...run.planner, paused: false, invalidEpochStreak: 0 }
           : run.planner;
-        nextRun = { ...nextRun, advisorsPaused: false, infraCrashStreak: 0, lanes, planner };
+        nextRun = {
+          ...nextRun,
+          startedAt: run.startedAt ?? now,
+          advisorsPaused: false,
+          infraCrashStreak: 0,
+          lanes,
+          planner,
+        };
+      } else if (S.isTerminalRunStatus(e.status)) {
+        nextRun = { ...nextRun, pendingAudits: {} };
       }
       let draft = S.mergeState(s, { r: nextRun });
+      if (e.status === "running") {
+        draft = autoResolveNeeds(
+          draft,
+          e.runId,
+          (n) => isSupersededBreakerNeed(n.kind),
+          e.actor,
+          now,
+        );
+      }
       const extra: Effect[] = [];
-      if (e.status === "closed" || e.status === "completed") {
+      if (S.isTerminalRunStatus(e.status)) {
         const reason = `run_${e.status}`;
         for (const j of Object.values(s.jobs)) {
           if (j.runId !== e.runId || j.status !== "running") continue;
@@ -312,6 +379,7 @@ function reducePersisted(
       }
       const patched = e.configPatch ? applyRunConfigPatch(run, e.configPatch) : run;
       const prevRev = patched.campaignRevision ?? 0;
+      if (e.expectedRevision !== undefined && e.expectedRevision !== prevRev) return noop(s);
       const nextRev = e.revision ?? prevRev + 1;
       const prevEpoch = patched.judgeEpoch ?? 1;
       const hasCurrentEpochAttempts = Object.values(s.attempts).some(
@@ -390,10 +458,35 @@ function reducePersisted(
       const campaignRevisions = [...(patched.campaignRevisions ?? []), revEntry].slice(
         -MAX_CAMPAIGN_REVISIONS,
       );
-      const { championAttemptId: _oldChamp, ...withoutChamp } = patched;
-      const baseRun: S.RunState = epochBumped ? withoutChamp : patched;
+      const {
+        championAttemptId: _oldChamp,
+        pendingArtifactSync: _oldSync,
+        pendingAACalibrationEpoch: _oldPendingAA,
+        ...withoutCarry
+      } = patched;
+      const nextPendingSync: T.PendingArtifactSyncState | undefined =
+        e.pendingArtifactSync !== undefined
+          ? e.pendingArtifactSync
+          : epochBumped && patched.pendingArtifactSync !== undefined
+            ? {
+                ...patched.pendingArtifactSync,
+                judgeEpoch: nextEpoch,
+                ...(patched.pendingArtifactSync.requiredMachineIds ? { readyMachineIds: [] } : {}),
+              }
+            : patched.pendingArtifactSync;
+      const nextPendingAA: number | undefined =
+        e.calibrateAA === true
+          ? nextEpoch
+          : e.calibrateAA === false || epochBumped
+            ? undefined
+            : patched.pendingAACalibrationEpoch;
       const nextRun: S.RunState = {
-        ...baseRun,
+        ...withoutCarry,
+        ...(epochBumped
+          ? { pendingAudits: {} }
+          : patched.championAttemptId !== undefined
+            ? { championAttemptId: patched.championAttemptId }
+            : {}),
         mode: run.mode,
         lanes,
         campaignYaml: e.yaml,
@@ -405,14 +498,17 @@ function reducePersisted(
         ...(epochBaseAttemptId !== undefined ? { epochBaseAttemptId } : {}),
         ...(epochBaseCommitRef !== undefined ? { epochBaseCommitRef } : {}),
         ...(epochBaseline ? { epochBaseline } : {}),
-        ...(e.pendingArtifactSync !== undefined
-          ? { pendingArtifactSync: e.pendingArtifactSync }
-          : {}),
+        ...(nextPendingSync !== undefined ? { pendingArtifactSync: nextPendingSync } : {}),
+        ...(nextPendingAA !== undefined ? { pendingAACalibrationEpoch: nextPendingAA } : {}),
       };
-      return fin("campaign", { p: { r: nextRun } });
+      let draft = S.mergeState(s, { r: nextRun });
+      if (resetBuildStreaks) {
+        draft = autoResolveNeeds(draft, e.runId, (n) => n.kind === "build_loop", e.actor, now);
+      }
+      return fin("campaign", { draft });
     }
     case "run.epoch_baseline_recorded": {
-      if (!run || e.judgeEpoch < (run.judgeEpoch ?? 1)) return noop(s);
+      if (!run || S.isTerminalRun(run) || e.judgeEpoch < (run.judgeEpoch ?? 1)) return noop(s);
       const epochBaseline: T.EpochBaselineState = {
         judgeEpoch: e.judgeEpoch,
         campaignRevision: e.campaignRevision,
@@ -426,7 +522,40 @@ function reducePersisted(
         ...(e.detail !== undefined ? { detail: e.detail } : {}),
         ...(e.status !== "pending" ? { measuredAt: now } : {}),
       };
-      return fin("campaign", { p: { r: { ...run, epochBaseline } } });
+      const clearPendingAA =
+        e.status === "measured" &&
+        run.pendingAACalibrationEpoch !== undefined &&
+        e.judgeEpoch >= run.pendingAACalibrationEpoch;
+      const { pendingAACalibrationEpoch: _dropPendingAA, ...runRest } = run;
+      const nextRun: S.RunState = clearPendingAA
+        ? { ...runRest, epochBaseline }
+        : { ...run, epochBaseline };
+      return fin("campaign", { p: { r: nextRun } });
+    }
+    case "run.aa_calibrated": {
+      if (!run || S.isTerminalRun(run) || e.judgeEpoch < (run.judgeEpoch ?? 1)) return noop(s);
+      const clearPendingAA =
+        run.pendingAACalibrationEpoch !== undefined &&
+        e.judgeEpoch >= run.pendingAACalibrationEpoch;
+      const { pendingAACalibrationEpoch: _dropPendingAA, ...runRest } = run;
+      const epochBaseline =
+        run.epochBaseline &&
+        run.epochBaseline.judgeEpoch === e.judgeEpoch &&
+        (e.noiseFloor !== undefined || e.falsePositiveRate !== undefined)
+          ? {
+              ...run.epochBaseline,
+              ...(e.noiseFloor !== undefined ? { noiseFloor: e.noiseFloor } : {}),
+              ...(e.falsePositiveRate !== undefined
+                ? { falsePositiveRate: e.falsePositiveRate }
+                : {}),
+            }
+          : run.epochBaseline;
+      const nextRun: S.RunState = {
+        ...(clearPendingAA ? runRest : run),
+        aaCalibratedEpoch: Math.max(run.aaCalibratedEpoch ?? 0, e.judgeEpoch),
+        ...(epochBaseline ? { epochBaseline } : {}),
+      };
+      return fin("campaign", { p: { r: nextRun } });
     }
     case "run.bootstrap_proposed": {
       if (!run || (run.status !== "bootstrapping" && run.status !== "awaiting_confirmation"))
@@ -509,6 +638,7 @@ function reducePersisted(
           r: {
             ...patched,
             status: "running",
+            startedAt: patched.startedAt ?? now,
             advisorsPaused: false,
             infraCrashStreak: 0,
             bootstrap,
@@ -543,7 +673,7 @@ function reducePersisted(
       });
     }
     case "run.runtime_prepare_updated": {
-      if (!run) return noop(s);
+      if (!run || S.isTerminalRun(run)) return noop(s);
       const prevPrep = run.runtimePrepare;
       const startedAt =
         prevPrep && prevPrep.status === "preparing" && e.status === "preparing"
@@ -564,16 +694,41 @@ function reducePersisted(
         startedAt,
         updatedAt: now,
       };
+      const pending = run.pendingArtifactSync;
+      let nextPending: T.PendingArtifactSyncState | undefined = pending;
+      if (pending && e.status === "ready" && e.clearPendingArtifactSync !== false) {
+        const epochMatch = e.judgeEpoch === undefined || e.judgeEpoch === pending.judgeEpoch;
+        const digestMatch = e.mountsDigest === undefined || e.mountsDigest === pending.mountsDigest;
+        if (epochMatch && digestMatch) {
+          const req = pending.requiredMachineIds;
+          if (req && req.length > 0) {
+            if (e.clearPendingArtifactSync === true && e.machineId === undefined) {
+              nextPending = undefined;
+            } else if (e.machineId !== undefined) {
+              const prevReady = pending.readyMachineIds ?? [];
+              const readyMachineIds =
+                req.includes(e.machineId) && !prevReady.includes(e.machineId)
+                  ? [...prevReady, e.machineId]
+                  : prevReady;
+              const allReady = req.every((mid) => readyMachineIds.includes(mid));
+              nextPending = allReady ? undefined : { ...pending, readyMachineIds };
+            }
+          } else {
+            nextPending = undefined;
+          }
+        }
+      }
       const { pendingArtifactSync: _clearedSync, ...runRest } = run;
-      const baseNextRun = e.status === "ready" ? runRest : run;
       const nextRun: S.RunState = {
-        ...baseNextRun,
+        ...runRest,
+        ...(nextPending !== undefined ? { pendingArtifactSync: nextPending } : {}),
         runtimePrepare,
         ...(e.imageDigest !== undefined ? { latestRuntimeImageDigest: e.imageDigest } : {}),
       };
       return fin("runtime", { p: { r: nextRun } });
     }
     case "machine.enrolled": {
+      if (s.machines[e.machineId]) return noop(s);
       const { machineId, wallPlugin, wallVersion, devices } = e;
       const m1 = { machineId, status: "online" as const, degraded: false, wallPlugin, wallVersion };
       const m2 = { wallPassed: false, devices, telemetry: [], activeJobs: [], infraCrashStreak: 0 };
@@ -613,7 +768,7 @@ function reducePersisted(
     }
     case "machine.status_changed": {
       const m = s.machines[e.machineId];
-      if (!m) return noop(s);
+      if (!m || m.status === "retired") return noop(s);
       const rst = e.status === "online" ? { degraded: false, infraCrashStreak: 0 } : {};
       return finM({ ...m, ...rst, status: e.status });
     }
@@ -663,7 +818,7 @@ function reducePersisted(
       const cleaned = { ...m, activeJobs: m.activeJobs.filter((id) => id !== e.jobId) };
       const b = B.evaluateJobOutcomeBreakers(ctx, { run: jr, m: cleaned, job: done, ev: e });
       const nextRun =
-        e.runtimeImageDigest !== undefined
+        !S.isTerminalRun(jr) && e.runtimeImageDigest !== undefined
           ? { ...b.run, latestRuntimeImageDigest: e.runtimeImageDigest }
           : b.run;
       const att = j.attemptId ? s.attempts[j.attemptId] : undefined;
@@ -679,7 +834,7 @@ function reducePersisted(
       return fin("job", { p, rid: jr.runId, extra: b.effects, syn: b.syntheticNeeds });
     }
     case "attempt.submitted": {
-      if (!run) return noop(s);
+      if (!run || S.isTerminalRun(run) || s.attempts[e.attemptId]) return noop(s);
       const { runId, laneId, attemptId, parentId, commitRef, summary, model } = e;
       const base = { attemptId, runId, laneId, parentId, commitRef, summary };
       const mOpt = model ? { model } : {};
@@ -779,8 +934,17 @@ function reducePersisted(
     }
     case "attempt.promoted": {
       const a = s.attempts[e.attemptId];
-      const bad = !a || a.runId !== e.runId || a.status === "held" || a.pendingNeedId !== undefined;
-      if (!run || bad || a.status === "invalidated" || a.status === "declined") return noop(s);
+      const bad =
+        !a ||
+        a.runId !== e.runId ||
+        a.status === "submitted" ||
+        a.status === "held" ||
+        a.status === "invalidated" ||
+        a.status === "declined" ||
+        a.verdicts.length === 0 ||
+        a.pendingNeedId !== undefined ||
+        run?.pendingAudits[e.attemptId] !== undefined;
+      if (!run || S.isTerminalRun(run) || bad) return noop(s);
       const effectiveEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
       if (effectiveEpoch !== (run.judgeEpoch ?? 1)) return noop(s);
       const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
@@ -798,8 +962,11 @@ function reducePersisted(
       const a = s.attempts[e.attemptId];
       if (!run || !a || a.runId !== e.runId) return noop(s);
       const champ = run.championAttemptId === e.attemptId ? undefined : run.championAttemptId;
+      const { [e.attemptId]: _dropAudit, ...pendingAudits } = run.pendingAudits;
       const inv: S.AttemptState = { ...a, pendingNeedId: undefined, status: "invalidated" };
-      return fin("attempt", { p: { r: { ...run, championAttemptId: champ }, a: inv } });
+      return fin("attempt", {
+        p: { r: { ...run, championAttemptId: champ, pendingAudits }, a: inv },
+      });
     }
     case "planner.epoch_completed":
       return run ? finB(B.evaluatePlannerEpoch(ctx, run, e), "planner") : noop(s);
@@ -824,12 +991,18 @@ function reducePersisted(
       return fin("audit", { p: { r } });
     }
     case "need.opened": {
-      if (!run) return noop(s);
+      if (!run || s.needs[e.needId]) return noop(s);
       const { needId, runId, kind, scope, summary, deadlineAt } = e;
       const base = { needId, runId, kind, scope, summary, deadlineAt };
       const aid = scope.attemptId;
       const hold = kind === "audit_hold" || kind === "audit_timeout" || kind === "approval";
       const t = aid && hold ? s.attempts[aid] : undefined;
+      if (
+        hold &&
+        (S.isTerminalRun(run) || (t && t.runId === runId && S.isTerminalAttemptStatus(t.status)))
+      ) {
+        return noop(s);
+      }
       const a =
         t && t.runId === runId
           ? { ...t, status: "held" as const, pendingNeedId: needId }
@@ -847,6 +1020,7 @@ function reducePersisted(
       if (e.runId !== undefined && e.runId !== prev.runId) return noop(s);
       const { resolution, actor } = e;
       const rel = resolution === "approve" || resolution === "override" || resolution === "resume";
+      const unstall = rel || (prev.kind === "research_oscillation" && resolution === "dismiss");
       const att = prev.scope.attemptId ? s.attempts[prev.scope.attemptId] : undefined;
       const nr = s.runs[prev.runId];
       const n1 = { ...prev, status: "resolved" as const, resolution };
@@ -856,7 +1030,7 @@ function reducePersisted(
         att && att.pendingNeedId === prev.needId
           ? { ...att, pendingNeedId: undefined, status: st }
           : undefined;
-      const r = nr && rel ? resolveNeedRun(nr, prev) : undefined;
+      const r = nr && unstall ? resolveNeedRun(s, nr, prev, now) : undefined;
       return fin("need", { p: { n, a, r }, rid: prev.runId });
     }
     case "git.sync_finished": {
