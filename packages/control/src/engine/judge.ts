@@ -137,14 +137,12 @@ export function extractExtraMetrics(
 
 function extractBlocks(m: R<Record<string, number>> | undefined, pref: "b" | "c"): number[] {
   if (!m) return [];
-  const [own, fb]: [[number, number][], [number, number][]] = [[], []];
+  const own: [number, number][] = [];
   for (const [k, v] of Object.entries(m)) {
     const hit = IDX_RE.exec(k);
     if (hit?.[1] === pref) own.push([Number(hit[2]), v]);
-    else if (hit?.[1] === "b") fb.push([Number(hit[2]), v]);
   }
-  const rows = own.length ? own : fb;
-  if (rows.length) return rows.sort((a, b) => a[0] - b[0]).map(([, v]) => v);
+  if (own.length) return own.sort((a, b) => a[0] - b[0]).map(([, v]) => v);
   return m.primary !== undefined ? [m.primary] : [];
 }
 function evalHillClimb(
@@ -214,12 +212,51 @@ function evalHillClimb(
   const dir: ScoreDirection = cand?.direction_max === 1 ? "max" : (opts?.direction ?? "min");
   const me = cand?.min_effect;
   const minEffect = me !== undefined && Number.isFinite(me) && me >= 0 ? me : opts?.minEffect;
+  const eb = cand?.equivalence_band;
+  const equivalenceBand =
+    eb !== undefined && Number.isFinite(eb) && eb >= 0 ? eb : opts?.equivalenceBand;
   const lk = cand?.looks;
   const looks = lk !== undefined && Number.isFinite(lk) && lk >= 1 ? lk : opts?.looks;
+  const minBlocksToPromote =
+    cand?.min_blocks_to_promote !== undefined &&
+    Number.isFinite(cand.min_blocks_to_promote) &&
+    cand.min_blocks_to_promote > 0
+      ? Math.trunc(cand.min_blocks_to_promote)
+      : undefined;
+  const maxBlocks =
+    cand?.max_blocks !== undefined && Number.isFinite(cand.max_blocks) && cand.max_blocks > 0
+      ? Math.trunc(cand.max_blocks)
+      : undefined;
+  const earlyStoppedAtBlock =
+    cand?.early_stopped_at_block !== undefined &&
+    Number.isFinite(cand.early_stopped_at_block) &&
+    cand.early_stopped_at_block > 0
+      ? Math.trunc(cand.early_stopped_at_block)
+      : undefined;
+  const earlyStopOutcome =
+    cand?.early_stop_regress === 1
+      ? ("regress" as const)
+      : cand?.early_stop_futile === 1
+        ? ("neutral" as const)
+        : undefined;
   try {
     const p1 = { baseline: bVals, candidate: cVals, direction: dir, minEffect, looks };
-    const p2 = { equivalenceBand: opts?.equivalenceBand, alpha: opts?.alpha };
+    const p2 = { equivalenceBand, alpha: opts?.alpha };
     const r = evaluatePairedBlocks({ ...p1, ...p2 });
+    let outcome = r.outcome;
+    let reason = r.reason;
+    if (earlyStoppedAtBlock !== undefined && earlyStopOutcome !== undefined) {
+      outcome = earlyStopOutcome;
+      reason =
+        earlyStopOutcome === "regress" ? "early_stop_block2_regress" : "early_stop_block2_futile";
+    } else if (
+      outcome === "improve" &&
+      minBlocksToPromote !== undefined &&
+      r.n < minBlocksToPromote
+    ) {
+      outcome = "neutral";
+      reason = "below_min_blocks_to_promote";
+    }
     const baseMean = bVals.reduce((s, v) => s + v, 0) / bVals.length;
     const candMean = cVals.reduce((s, v) => s + v, 0) / cVals.length;
     const e1 = { meanLogRatio: r.mean, pctDelta: r.pctDelta, pValue: r.pValue, ciLow: r.ciLow };
@@ -229,12 +266,17 @@ function evalHillClimb(
       ...e1,
       ciHigh: r.ciHigh,
       n: r.n,
+      looks: Math.floor(looks ?? 1),
+      alphaAdjusted: r.alphaAdjusted,
+      blocksExecuted: r.n,
+      ...(maxBlocks !== undefined ? { maxBlocks } : {}),
+      ...(earlyStoppedAtBlock !== undefined ? { earlyStoppedAtBlock } : {}),
       heldOutOk: cand?.heldOutOk ?? 1,
       baselinePrimary: baseMean,
       ...(guards?.length || cand?.guardsOk !== undefined ? { guardsOk: 1 } : {}),
     };
-    const summary = `${r.outcome} (${r.reason}): delta=${r.pctDelta.toFixed(2)}%, p=${r.pValue.toFixed(4)}, n=${r.n}`;
-    const v = { outcome: r.outcome, metricDelta: Number(r.pctDelta.toFixed(4)), score: r.mean };
+    const summary = `${outcome} (${reason}): delta=${r.pctDelta.toFixed(2)}%, p=${r.pValue.toFixed(4)}, n=${r.n}`;
+    const v = { outcome, metricDelta: Number(r.pctDelta.toFixed(4)), score: r.mean };
     return { ...v, summary, metrics: { primary: candMean, values: cVals, extra } };
   } catch (e) {
     return inv(`Invalid samples: ${e instanceof Error ? e.message : String(e)}`);

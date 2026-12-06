@@ -1,0 +1,2606 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Thermite v1 · Modes, Judging &amp; Coordinator Loops Audit</title>
+  <link rel="stylesheet" href="shared.css" />
+  <script src="shared.js"></script>
+</head>
+<body data-page="modes">
+  <header data-shell-nav></header>
+
+  <div class="page-shell">
+    <aside class="toc-sidebar" data-shell-toc aria-label="On this page"></aside>
+
+    <main class="page-main">
+      <nav class="toc-mobile" data-shell-toc-mobile aria-label="Jump to section"></nav>
+
+      <header class="page-header">
+        <h1>Campaign Modes, Judging &amp; Coordinator Loops</h1>
+        <p class="page-lead">
+          Deep-dive state-machine audit of the implicit in-memory coordinator loops in
+          <code>packages/control/src/runtime.ts</code>, end-to-end execution for
+          <strong>Goal</strong>, <strong>Hill-Climb</strong>, and <strong>Research</strong> modes,
+          statistical judging (<code>stats.ts</code> / <code>judge.ts</code>),
+          <strong>Teacher Bootstrap</strong>, <strong>Campaign Edit Tiers 1&ndash;4</strong>,
+          and the <strong>Promotion / <code>git-sync</code></strong> pipeline.
+        </p>
+        <div class="page-meta-row">
+          <span class="page-meta-item"><span class="dot dot-accent"></span>15 In-Memory Coordinator Structures</span>
+          <span class="page-meta-item"><span class="dot dot-working"></span>3 Built-In Modes &middot; 4 Edit Tiers</span>
+          <span class="page-meta-item"><span class="dot dot-wrong"></span>4 Critical &middot; 7 High &middot; 6 Medium Findings</span>
+          <span class="page-meta-item"><span class="dot dot-ok"></span>2 Verified Invariants</span>
+        </div>
+      </header>
+
+      <div class="kpi-grid" aria-label="Modes and coordinator metrics">
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-needs"></span>RAM Coordinator Maps</div>
+          <div class="kpi-value">15</div>
+          <div class="kpi-sub">Non-persisted structures in <code>runtime.ts</code></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-working"></span>Campaign Modes</div>
+          <div class="kpi-value">3</div>
+          <div class="kpi-sub">Goal &middot; Hill-Climb (AB/BA) &middot; Research</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-accent"></span>Edit Tiers</div>
+          <div class="kpi-value">1&ndash;4</div>
+          <div class="kpi-sub">Runtime &middot; Scope &middot; Judge (Epoch) &middot; Immutable</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-ok"></span>Default AB/BA Legs</div>
+          <div class="kpi-value">8</div>
+          <div class="kpi-sub">4 interleaved blocks + held-out + 12-leg A/A</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-neutral"></span>Git-Sync Policies</div>
+          <div class="kpi-value">4</div>
+          <div class="kpi-sub"><code>none</code> &middot; <code>push</code> &middot; <code>tag</code> &middot; <code>pr</code> (+ bundle pull)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-wrong"></span>Audit Findings</div>
+          <div class="kpi-value tone-wrong">17</div>
+          <div class="kpi-sub">4 Critical &middot; 7 High &middot; 6 Medium (F1&ndash;F17)</div>
+        </div>
+      </div>
+
+      <!-- ==================================================================
+           SECTION 1: Implicit In-Memory Coordinator State Machines
+           ================================================================== -->
+      <section class="section" id="coordinator-loops" data-toc-label="Coordinator Loops">
+        <div class="section-head">
+          <h2>1. Implicit In-Memory Coordinator Loops (<code>runtime.ts</code>)</h2>
+        </div>
+        <p class="section-desc">
+          Layered on top of the event-sourced PostgreSQL <code>ControlRecord</code>,
+          <code>bootControlRuntime</code> maintains 15 non-persisted in-memory state structures
+          driving run loops, epoch/topology restarts, per-lane model failover, bootstrap retries,
+          and graceful shutdown. Click any node or edge to inspect guards, effects, and restart hazards.
+        </p>
+
+        <div id="coordinator-lifecycle-graph"></div>
+
+        <div style="margin-top:18px;" id="coordinator-restart-stepper"></div>
+
+        <div style="margin-top:18px;" class="callout callout-needs">
+          <span class="dot dot-needs callout-dot"></span>
+          <div class="callout-body">
+            <div class="callout-title">Restart &amp; Crash State-Loss Boundary (F14)</div>
+            <p>
+              Graceful coordinator restarts (Tier 3 epoch/digest bump or <code>laneTopologyKey</code> change) keep
+              <code>closed === false</code> and re-enter <code>startRunLoop</code> via <code>pendingRestarts</code>,
+              while <code>close()</code> sets <code>closed = true</code> and aborts all active loops and NATS job waiters.
+              In both cases, <code>calibrateAARuns</code>, per-lane <code>recovery.usingFallback</code>,
+              <code>startedAt</code> (for <code>maxDurationMs</code>), and <code>RunSteeringRegistry.#pendingByRun</code>
+              are lost from RAM; <code>completedAttempts</code> also diverges on restart because live execution counts
+              unjudged attempts while replay filters <code>verdict !== undefined</code>.
+            </p>
+          </div>
+        </div>
+
+        <div style="margin-top:18px;" id="ram-registry-table" data-filter-table>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Filter 15 in-memory structures by symbol, scope, or restart impact..." aria-label="Search in-memory coordinator structures" />
+            <div class="chip-group" data-filter-group="scope" role="group" aria-label="Filter by scope">
+              <span class="chip-group-label">Scope</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (15)</button>
+              <button type="button" class="chip-btn" data-filter-value="process" aria-pressed="false">Process-wide</button>
+              <button type="button" class="chip-btn" data-filter-value="coordinator" aria-pressed="false">Per-Coordinator</button>
+              <button type="button" class="chip-btn" data-filter-value="lane" aria-pressed="false">Per-Lane</button>
+            </div>
+            <div class="chip-group" data-filter-group="risk" role="group" aria-label="Filter by audit risk">
+              <span class="chip-group-label">Risk</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="high" aria-pressed="false"><span class="dot dot-needs"></span>High / Hazard</button>
+              <button type="button" class="chip-btn" data-filter-value="medium" aria-pressed="false"><span class="dot dot-working"></span>Loss on Restart</button>
+              <button type="button" class="chip-btn" data-filter-value="low" aria-pressed="false"><span class="dot dot-ok"></span>Rebuilt / Safe</button>
+            </div>
+            <span class="filter-count" data-table-count></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>In-Memory Structure</th>
+                  <th>Scope</th>
+                  <th>Cleared On</th>
+                  <th>Restart / Concurrency Behavior</th>
+                </tr>
+              </thead>
+              <tbody id="ram-registry-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 2: Goal Mode End-to-End Flow
+           ================================================================== -->
+      <section class="section" id="goal-mode" data-toc-label="Goal Mode">
+        <div class="section-head">
+          <h2>2. Goal Mode End-to-End Flow</h2>
+        </div>
+        <p class="section-desc">
+          Goal Mode runs worker patch iterations against deterministic shell verifiers and thresholds in a
+          <strong>single shared-workspace job</strong> (<code>build &rarr; check &rarr; goals[]</code>),
+          gating optional LLM review strictly behind <code>vOk === 1 &amp;&amp; tOk === 1</code>, then
+          judging, running an inline <code>auditor</code>, promoting, and completing the run via
+          <code>markCompletedOnce("goal_achieved")</code>.
+        </p>
+
+        <div id="goal-mode-graph"></div>
+
+        <div style="margin-top:18px;" id="goal-mode-seq"></div>
+
+        <div style="margin-top:18px;" class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-ok"></span>Walls &amp; Determinism Gates</span>
+              <span class="tag tag-good">Enforced</span>
+            </div>
+            <div class="card-body">
+              <p><strong>Snapshot Separation:</strong> <code>scheduler.ts:953-957</code> checks realpaths of <code>wt.worktreeDir</code> and <code>snapshotDir</code>; throws <code>FORBIDDEN</code> on containment.</p>
+              <p><strong>Dual Editable &amp; Dockerfile Wall:</strong> Checked at tool time (<code>assertEditableToolPath</code>) and again at commit time (<code>validateAndDiffWorktree</code>): blocks <code>.git</code>, <code>.thermite</code>, symlink escapes, paths outside <code>editable_paths</code>, and <code>runtime.dockerfile</code>.</p>
+              <p><strong>Deterministic-First Review Gate:</strong> <code>goal_review_panel</code> is skipped when <code>vOk === 0 || tOk === 0</code>, preventing LLM review spend or false passes on broken code.</p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:552-599">scheduler.ts:552-599</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/walls/worktree.ts:76-161">worktree.ts:76-161</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:1529-1573">scheduler.ts:1529-1573</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-wrong"></span>Goal Mode Hazards (F4, F5, F10, F17)</span>
+              <span class="tag tag-wrong">Audit Risk</span>
+            </div>
+            <div class="card-body">
+              <p><strong>Stale-Epoch Split-Brain (F5):</strong> If a Tier 3 edit bumps <code>judgeEpoch</code> mid-attempt, <code>reduce.ts:735</code> silently no-ops <code>attempt.promoted</code>, yet <code>judgeAndPromote</code> still returns <code>promoted: true</code> &rarr; <code>runtime.ts:3203</code> calls <code>markCompletedOnce("goal_achieved")</code> and closes the run with no promoted champion.</p>
+              <p><strong>Swallowed Teacher Effect (F4):</strong> <code>server.ts:onJob</code> dispatches <code>job.finished</code> before <code>scheduler.ts:932</code>, dropping <code>trigger_advisor(teacher)</code> on 5th identical build failure.</p>
+              <p><strong>Fail-Open Review / Audit (F10) &amp; Primary Overwrite (F17):</strong> Plain-text advisor fallback becomes <code>finding.kind = "note"</code> (passes review &amp; audit); multiple numeric goals overwrite <code>primary</code> with the last numeric goal.</p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:1080-1100">scheduler.ts:1080-1100</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:3203-3206">runtime.ts:3203-3206</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/advisors.ts:541-545">advisors.ts:541-545</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 3: Hill-Climb Mode & Statistical Judging
+           ================================================================== -->
+      <section class="section" id="hill-climb" data-toc-label="Hill-Climb & Judging">
+        <div class="section-head">
+          <h2>3. Hill-Climb Mode &amp; Statistical Judging</h2>
+        </div>
+        <p class="section-desc">
+          Hill-Climb Mode pairs fail-closed A/A judge calibration with interleaved <code>AB / BA / AB / BA</code>
+          runner measurements, held-out verification, guard evaluation, and paired log-ratio Student's <em>t</em>
+          confidence intervals before triggering inline <code>auditor</code> review, champion promotion,
+          and <code>baseRef</code> advancement.
+        </p>
+
+        <div id="hill-climb-graph"></div>
+
+        <div style="margin-top:18px;" id="hill-climb-seq"></div>
+
+        <div style="margin-top:18px;" class="grid-3">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-accent"></span>Paired Log-Ratio &amp; Student's <em>t</em></span>
+              <span class="tag tag-neutral">stats.ts</span>
+            </div>
+            <div class="card-body">
+              <pre class="code-block">direction = "min":  r_i = ln(b_i / c_i)
+direction = "max":  r_i = ln(c_i / b_i)
+(requires finite b_i, c_i &gt; 0)
+
+alpha_adj = alpha / floor(looks)
+mean      = (1/n) * sum(r_i)
+pctDelta  = (exp(mean) - 1) * 100
+SE        = s / sqrt(n),  df = n - 1
+CI        = [mean - t_crit*SE, mean + t_crit*SE]</pre>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/stats.ts:74-112">stats.ts:74-112</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-ok"></span>Verdict Classification Order</span>
+              <span class="tag tag-good">judge.ts</span>
+            </div>
+            <div class="card-body">
+              <pre class="code-block">1. cand.heldOutOk === 0     -&gt; "regress"
+2. guard missing / violated -&gt; "regress"
+3. empty / mismatched / &lt;=0 -&gt; "invalid"
+4. n &lt; 2                    -&gt; "neutral"
+5. ciLow &gt; 0 &amp;&amp; mean&gt;=minE  -&gt; "improve"
+6. ciHigh &lt; 0               -&gt; "regress"
+7. [-eq, +eq] contains CI   -&gt; "neutral" (eq)
+8. otherwise                -&gt; "neutral" (inc)</pre>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/judge.ts:150-242">judge.ts:150-242</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-needs"></span>Unenforced Config Knobs (F12)</span>
+              <span class="tag tag-medium">Medium</span>
+            </div>
+            <div class="card-body">
+              <p><strong><code>score.equivalenceBand</code>:</strong> Parsed and Tier-2 classified, but never forwarded by <code>runtime.ts:3175</code> or <code>packMetrics</code>; always runs at default <code>0.01</code>.</p>
+              <p><strong><code>looks</code> (Bonferroni):</strong> Supported in <code>stats.ts:89</code>, never packed by <code>packMetrics</code>; sequential trials run unadjusted at <code>looks = 1</code>.</p>
+              <p><strong><code>limits.maxSpendUsd</code>:</strong> Stored in <code>run.config.caps</code>, never checked anywhere in coordinator, scheduler, or reducer.</p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:696-711">scheduler.ts:696-711</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:3175-3188">runtime.ts:3175-3188</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 4: Research Mode End-to-End Flow
+           ================================================================== -->
+      <section class="section" id="research-mode" data-toc-label="Research Mode">
+        <div class="section-head">
+          <h2>4. Research Mode, SSRF Wall &amp; Oscillation Breaker</h2>
+        </div>
+        <p class="section-desc">
+          Research Mode enters the <code>devicePolicy === "none"</code> coordinator path (no runner, bare mirror,
+          or multi-lane loop), fetching and archiving seed URLs behind an SSRF wall, verifying verbatim quotes,
+          recording hypothesis rounds, invoking the <code>reviewer</code> advisor, and archiving the synthesized report to KB.
+        </p>
+
+        <div id="research-mode-graph"></div>
+
+        <div style="margin-top:18px;" class="callout callout-wrong">
+          <span class="dot dot-wrong callout-dot"></span>
+          <div class="callout-body">
+            <div class="callout-title">Hardcoded Single "support" Round Makes Oscillation Breaker Unreachable (F12 &amp; F13)</div>
+            <p>
+              <code>runtime.ts:2182-2198</code> invokes <code>engine.runResearchSession</code> exactly once with a
+              hardcoded single round (<code>{ hypothesisId: "hyp-1", decision: "support", certainty: "medium" }</code>)
+              and immediately calls <code>markCompletedOnce("research_completed")</code>.
+              Because <code>detectResearchOscillation</code> requires at least <code>3</code> rounds with non-ascending
+              certainty and repeating non-adjacent decisions, the oscillation breaker <strong>cannot fire</strong> from
+              production <code>runtime.ts</code>, and Tier-2 <code>maxRounds</code> is never read.
+              Additionally, <code>runResearchSession</code> skips <code>abortedBySwitch</code> and <code>stopReason === "error" | "cancelled"</code> checks,
+              omits epoch provenance on submitted/judged events, and double-fetches seeds whenever a pending <code>epochBaseline</code> ran first.
+            </p>
+          </div>
+        </div>
+
+        <div style="margin-top:18px;" class="grid-3">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-ok"></span>SSRF Wall (<code>walls/ssrf.ts</code>)</span>
+              <span class="tag tag-good">Verified</span>
+            </div>
+            <div class="card-body">
+              <p>Enforces <code>http:</code>/<code>https:</code> only; blocks <code>localhost</code>, <code>*.localhost</code>, private/reserved IPv4 (<code>0/8</code>, <code>10/8</code>, <code>100.64/10</code>, <code>127/8</code>, <code>169.254/16</code>, <code>172.16/12</code>, <code>192.168/16</code>, <code>198.18/15</code>, <code>&gt;=224</code>) and IPv6 (<code>::</code>, <code>::1</code>, mapped/NAT64/6to4/ULA/link-local/multicast).</p>
+              <p>Resolves <code>dns.lookup(..., { all: true })</code> and rejects if <em>any</em> IP is private; follows up to <code>5</code> manual redirects re-checking every hop and stripping <code>authorization</code>/<code>cookie</code> cross-origin.</p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/walls/ssrf.ts:1-92">walls/ssrf.ts:1-92</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-working"></span>Archive &amp; Verbatim Quotes</span>
+              <span class="tag tag-working">research.ts</span>
+            </div>
+            <div class="card-body">
+              <p>Streams response bodies capped at <code>512 KiB</code> and <code>15s</code> timeout; strips <code>&lt;script&gt;/&lt;style&gt;/&lt;noscript&gt;</code> and HTML tags; hashes cleaned text to <code>sourceId = src_&lt;sha256[0..12]&gt;</code>.</p>
+              <p><code>verifyQuote</code> normalizes whitespace and requires <code>quote.length &gt;= 8</code> verbatim substring match. <code>evalResearch</code> passes iff <code>verifiedQuotes &gt;= 1 &amp;&amp; fabricatedQuotes === 0 &amp;&amp; sourcesArchived &gt;= 1</code>.</p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/research.ts:34-139">research.ts:34-139</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/judge.ts:272-283">judge.ts:272-283</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-needs"></span>Oscillation Breaker Math</span>
+              <span class="tag tag-needs">Core Ready / Unwired</span>
+            </div>
+            <div class="card-body">
+              <p><code>evaluateResearchRound</code> slices history from <code>resumedAtRound</code> and runs <code>detectResearchOscillation(slice, Math.max(3, oscillationRounds))</code>.</p>
+              <p>Trips <code>stalled</code> + opens <code>research_oscillation</code> Need iff tail is <em>not</em> strictly ascending in <code>CERTAINTY_RANK</code> (<code>low &lt; medium &lt; high &lt; verified</code>) AND any non-adjacent decision repeats.</p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/core/src/machine/breakers.ts:192-235">breakers.ts:192-235</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:2182-2212">runtime.ts:2182-2212</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 5: Teacher Bootstrap & Campaign Edit Tiers 1 / 2 / 3
+           ================================================================== -->
+      <section class="section" id="bootstrap-tiers" data-toc-label="Bootstrap & Edit Tiers">
+        <div class="section-head">
+          <h2>5. Teacher Bootstrap &amp; Campaign Edit Tiers 1&ndash;4</h2>
+        </div>
+        <p class="section-desc">
+          Switch between the <strong>Teacher Bootstrap</strong> onboarding state machine
+          (<code>bootstrapping &harr; awaiting_confirmation &rarr; running</code>) and the
+          <strong>Campaign Edit Tiers 1 / 2 / 3 (+ Tier 4 Immutable)</strong> diff classifier,
+          paused-run recovery path, epoch cutover, and artifact resync / baseline lifecycle.
+        </p>
+
+        <div data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="Bootstrap and Edit Tiers views">
+            <button type="button" class="tab-btn active" data-tab-btn="tab-bootstrap" role="tab" aria-selected="true">
+              1. Teacher Bootstrap Lifecycle
+            </button>
+            <button type="button" class="tab-btn" data-tab-btn="tab-tiers" role="tab" aria-selected="false">
+              2. Campaign Edit Tiers 1 / 2 / 3 &amp; Epoch Cutover
+            </button>
+          </div>
+
+          <!-- TAB 1: TEACHER BOOTSTRAP -->
+          <div class="tab-panel active" data-tab-panel="tab-bootstrap" role="tabpanel">
+            <div id="bootstrap-graph"></div>
+
+            <div style="margin-top:16px;" class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-working"></span>Trigger &amp; Read-Only Execution</span>
+                  <span class="tag tag-working">bootstrap.ts</span>
+                </div>
+                <div class="card-body">
+                  <p><strong><code>needsTeacherBootstrap</code>:</strong> <code>true</code> when <code>(runtime.bootstrap === true &amp;&amp; supportsBootstrapRuntime)</code>, OR <code>hill_climb</code> has <code>objective</code> without <code>run</code>, OR <code>goal</code> has <code>objective</code> without <code>goals</code>/<code>run</code>.</p>
+                  <p><strong>Read-Only Session:</strong> Mirrors repo into detached worktree + jailed wall zone; gives Teacher only <code>list_files</code>, <code>read_file</code>, <code>propose_campaign_config</code>, read-only KB tools, and <code>BootstrapExtension</code> read-only tools/hints.</p>
+                  <p><strong>Strict YAML Gate:</strong> Strips <code>runtime.bootstrap</code>/<code>guidance</code>, filters <code>runtime.dockerfile</code> out of <code>editable_paths</code>, and validates via <code>parseCampaignYaml(yaml, { strict: true })</code>.</p>
+                  <div class="cite-list" style="margin-top:8px;">
+                    <button type="button" class="cite-pill" data-cite="packages/core/src/campaign/yaml.ts:816-827">yaml.ts:816-827</button>
+                    <button type="button" class="cite-pill" data-cite="packages/control/src/engine/bootstrap.ts:931-1347">bootstrap.ts:931-1347</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-needs"></span>Confirm, Retry &amp; Subtle Gaps (F17)</span>
+                  <span class="tag tag-needs">handlers.ts</span>
+                </div>
+                <div class="card-body">
+                  <p><strong><code>runs.confirm_bootstrap</code>:</strong> Requires <code>awaiting_confirmation</code>, merges optional <code>yaml</code>/<code>runtime</code>/<code>patch</code> overrides, rejects unresolved <code>runtime.bootstrap: true</code>, runs <code>assertComputePool(..., { checkHeadroomOnAttached: true })</code>, sets <code>judgeContractDigest</code>, and transitions to <code>running</code>.</p>
+                  <p><strong><code>runs.retry_bootstrap</code>:</strong> Allowed in <code>awaiting_confirmation</code> or <code>bootstrapping</code>; if active, queues <code>pendingBootstrapRestarts</code> and aborts the active loop with reason <code>"retry"</code>.</p>
+                  <p><strong>Subtle Gaps (F17):</strong> Explicit user <code>device: cpu</code> is indistinguishable from default <code>"cpu"</code> and gets overridden by Teacher's <code>proposed.device</code>; <code>bootstrapLogBuffer</code> is never cleared on <code>bootstrap_confirmed</code> or <code>completed</code> (only on <code>retry</code> / <code>closed</code>).</p>
+                  <div class="cite-list" style="margin-top:8px;">
+                    <button type="button" class="cite-pill" data-cite="packages/control/src/door/handlers.ts:2779-2918">handlers.ts:2779-2918</button>
+                    <button type="button" class="cite-pill" data-cite="packages/control/src/engine/bootstrap.ts:261-263">bootstrap.ts:261-263</button>
+                    <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:3408-3425">runtime.ts:3408-3425</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: CAMPAIGN EDIT TIERS -->
+          <div class="tab-panel" data-tab-panel="tab-tiers" role="tabpanel">
+            <div id="edit-tiers-graph"></div>
+
+            <div style="margin-top:16px;" class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Tier</th>
+                    <th>Fields Classified (<code>diff.ts:98-211</code>)</th>
+                    <th>Capability &amp; Preconditions</th>
+                    <th>Reducer, Runtime &amp; Recovery Effect</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="tag tag-wrong"><span class="dot dot-wrong"></span>Tier 4 &middot; Immutable</span></td>
+                    <td><code>mode</code>, <code>repo</code>, <code>kit</code>, <code>knowledge.collectionId</code>, <code>campaignId</code>, <code>repoId</code>, <code>base_ref</code> (if attempts exist)</td>
+                    <td>Always rejected (<code>VALIDATION_ERROR</code>); operator must clone run</td>
+                    <td>No state change. Edits are also forbidden on <code>closed</code>, <code>completed</code>, <code>bootstrapping</code>, and <code>awaiting_confirmation</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-good"><span class="dot dot-ok"></span>Tier 1 &middot; Runtime</span></td>
+                    <td><code>models</code>, <code>resources</code>, <code>limits.{maxTurns, maxAttempts, maxDurationMs, maxSpendUsd}</code>, <code>live</code>, <code>git.{onChampion, branch, base}</code></td>
+                    <td><code>runs:write</code> &middot; 64 KiB cap &middot; secret/URL-cred denylist &middot; <code>expectedRevision</code></td>
+                    <td>Updates <code>campaignYaml</code>, increments <code>campaignRevision</code>, applies <code>configPatch</code>. No epoch bump. <code>applyMode: "apply_now"</code> aborts active worker turn (<code>runtime.ts:3430</code>); <code>resources</code> change triggers coordinator restart via <code>laneTopologyKey</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-working"><span class="dot dot-working"></span>Tier 2 &middot; Scope</span></td>
+                    <td><code>editable_paths</code>, <code>objective</code>, <code>limits.{timeoutMs, memoryMb}</code>, <code>secondaryMetrics</code>, <code>tertiaryMetrics</code>, <code>knowledge.*</code>, <code>maxRounds</code>, <code>name</code>, <code>score.{minEffect, equivalenceBand}</code>, <code>device</code> (when <code>devicePolicy === "none"</code>)</td>
+                    <td><code>runs:write</code> &middot; optional <code>resolveBlockingNeeds</code> &amp; <code>resume</code></td>
+                    <td>Hot-reloaded in-place by <code>refreshManifest</code> (<code>runtime.ts:1951</code>) without coordinator restart. Updates KB scope. <strong>Paused-run recovery (<code>handlers.ts:2721-2752</code>):</strong> resolves eligible open needs (<code>build_loop &rarr; override</code>, matching no-attempt <code>custom &rarr; dismiss</code>; excludes <code>audit_hold</code>, <code>audit_timeout</code>, <code>approval</code>) and dispatches <code>run.status_changed("running")</code> if <code>resume: true</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-needs"><span class="dot dot-needs"></span>Tier 3 &middot; Judge</span></td>
+                    <td><code>build</code>, <code>run</code>, <code>check</code>, <code>score.{metric, direction}</code>, <code>goals</code>, <code>guards</code>, <code>cases</code>, <code>reviewPanel</code>, <code>device</code> (when <code>devicePolicy !== "none"</code>), <code>runtime</code>, <code>topic</code>, <code>questions</code>, <code>seeds</code>, <code>judge_files</code>, <code>env</code>, <code>base_ref</code> (0 attempts)</td>
+                    <td><code>runs:write</code> + <code>runs:edit_judge</code> + <code>confirmComparabilityBreak: true</code> (if <code>epochBumped</code>) + <code>thermite_audit</code> row</td>
+                    <td>Bumps <code>judgeEpoch</code> (if current-epoch attempts or champion exist), archives old champion to <code>epochChampions[prev]</code>, clears <code>championAttemptId</code>, sets <code>epochBaseCommitRef</code> &amp; <code>epochBaseline: { status: "pending" }</code>, resets <code>build_loop</code> lanes (VER-04), sets <code>pendingArtifactSync</code> on mount diff, sets <code>calibrateAARuns</code> if <code>calibrateAA: true</code>. Coordinator restarts &rarr; artifact resync &rarr; epoch baseline.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div style="margin-top:16px;" class="grid-3">
+              <div class="callout callout-wrong">
+                <span class="dot dot-wrong callout-dot"></span>
+                <div class="callout-body">
+                  <div class="callout-title">Failed Baseline Skipped on Resume (F8)</div>
+                  <p>On baseline failure, coordinator dispatches <code>epochBaseline.status = "failed"</code> and pauses. On resume, <code>runtime.ts:2676</code> only runs when <code>status === "pending"</code>, silently skipping baseline re-measurement.</p>
+                </div>
+              </div>
+              <div class="callout callout-wrong">
+                <span class="dot dot-wrong callout-dot"></span>
+                <div class="callout-body">
+                  <div class="callout-title"><code>pendingArtifactSync</code> Premature Wipe (F9)</div>
+                  <p><code>reduce.ts:536</code> clears <code>pendingArtifactSync</code> on <em>any</em> <code>runtime_prepare_updated("ready")</code> regardless of epoch or machineId, letting old-epoch jobs or Machine 1 wipe resync for Machine 2.</p>
+                </div>
+              </div>
+              <div class="callout callout-needs">
+                <span class="dot dot-needs callout-dot"></span>
+                <div class="callout-body">
+                  <div class="callout-title">Non-Atomic Edit Race (F11)</div>
+                  <p><code>handlers.ts:2262-2692</code> checks <code>expectedRevision</code> and calls <code>kb.setRunScope</code> <em>before</em> serialized <code>record.dispatch()</code>; concurrent edits with equal revisions race and emit duplicate revision numbers.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 6: Promotion, Overrides, Rejudge & Git-Sync
+           ================================================================== -->
+      <section class="section" id="promotion-git" data-toc-label="Promotion & Git-Sync">
+        <div class="section-head">
+          <h2>6. Promotion, Manual Overrides, Rejudge &amp; <code>git-sync</code></h2>
+        </div>
+        <p class="section-desc">
+          Tracks the attempt transition path from <code>judged</code> through inline <code>auditor</code> gating,
+          <code>audit_hold</code> / <code>audit_timeout</code> resolution, manual <code>promotions.approve</code>,
+          <code>attempts.rejudge</code>, <code>attempts.invalidate</code>, and the bundled <code>git-sync</code>
+          plugin (<code>none</code> | <code>push</code> | <code>tag</code> | <code>pr</code> + incremental bundles).
+        </p>
+
+        <div id="promotion-git-graph"></div>
+
+        <div style="margin-top:18px;" class="grid-2">
+          <div class="callout callout-wrong">
+            <span class="dot dot-wrong callout-dot"></span>
+            <div class="callout-body">
+              <div class="callout-title">CRITICAL F1: Manual <code>promotions.approve</code> Bypasses <code>git-sync</code> &amp; <code>strategist</code></div>
+              <p>
+                <code>git-sync</code> subscribes via <code>pluginHost.onEvent("attempt.promoted", ...)</code>, which is
+                <strong>only</strong> emitted inside <code>scheduler.ts:722</code> during automatic promotions.
+                <code>handlers.ts:3026</code> dispatches <code>attempt.promoted</code> directly to <code>record.dispatch</code>;
+                neither <code>writer.ts</code> nor <code>runtime.ts:onEffect</code> forwards it to <code>pluginHost</code> or
+                runs the reducer's <code>sync_git</code> / <code>trigger_advisor(strategist)</code> effects.
+                Every manually approved promotion (including every attempt cleared from <code>audit_hold</code>) updates PG
+                <code>championAttemptId</code> while silently skipping git branch, tag, and PR sync.
+              </p>
+            </div>
+          </div>
+
+          <div class="callout callout-wrong">
+            <span class="dot dot-wrong callout-dot"></span>
+            <div class="callout-body">
+              <div class="callout-title">CRITICAL F2: <code>attempts.rejudge</code> Emits Broken Bare <code>rejudge:*</code> JobSpec</div>
+              <p>
+                <code>handlers.ts:3002</code> only dispatches <code>attempt.rejudge_requested</code>. The reducer's
+                <code>scheduleRejudgeJob</code> emits a bare <code>dispatch_job</code> (<code>jobId: "rejudge:&lt;aid&gt;:&lt;seq&gt;"</code>)
+                with <strong>no <code>command</code>, <code>steps</code>, <code>repoUrl</code>, <code>jobToken</code>, <code>runtime</code>, or <code>limits</code></strong>,
+                ignores device/resource constraints, and bypasses <code>runtime.ts:1603</code>'s <code>job:</code> filter straight onto NATS.
+                Meanwhile, <code>engine.rejudgeAttempt</code> (<code>scheduler.ts:1240-1297</code>) is dead code in production and hardcodes hill-climb measurement.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div style="margin-top:18px;" id="promo-git-table" data-filter-table>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Search actions, git-sync policies, guards, or risks..." aria-label="Search promotion and git-sync paths" />
+            <div class="chip-group" data-filter-group="category" role="group" aria-label="Filter by category">
+              <span class="chip-group-label">Category</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (11)</button>
+              <button type="button" class="chip-btn" data-filter-value="promotion" aria-pressed="false">Promotion &amp; Audit</button>
+              <button type="button" class="chip-btn" data-filter-value="manual" aria-pressed="false">Manual Actions</button>
+              <button type="button" class="chip-btn" data-filter-value="gitsync" aria-pressed="false">git-sync Policies</button>
+            </div>
+            <div class="chip-group" data-filter-group="status" role="group" aria-label="Filter by audit status">
+              <span class="chip-group-label">Audit Status</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="broken" aria-pressed="false"><span class="dot dot-wrong"></span>Critical / Broken</button>
+              <button type="button" class="chip-btn" data-filter-value="hazard" aria-pressed="false"><span class="dot dot-needs"></span>Hazard / Edge</button>
+              <button type="button" class="chip-btn" data-filter-value="healthy" aria-pressed="false"><span class="dot dot-ok"></span>Working</button>
+            </div>
+            <span class="filter-count" data-table-count></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Action / Policy</th>
+                  <th>Category</th>
+                  <th>Guards &amp; Auth</th>
+                  <th>State Mutation &amp; Side Effects</th>
+                  <th>Audit Status &amp; Citations</th>
+                </tr>
+              </thead>
+              <tbody id="promo-git-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 7: Modes & Coordinator Audit Findings & Risk Ledger
+           ================================================================== -->
+      <section class="section" id="findings" data-toc-label="Modes Findings">
+        <div class="section-head">
+          <h2>7. Modes &amp; Coordinator Audit Findings Ledger (F1&ndash;F17 + Verified)</h2>
+        </div>
+        <p class="section-desc">
+          Complete severity-ranked catalogue of all 17 findings from the Modes, Judging, Bootstrap, Promotion,
+          and Coordinator Loops audit plus 2 verified invariants. Click any <code>file:line</code> pill to copy.
+        </p>
+
+        <div id="modes-findings-container" data-filter-list>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Filter findings by ID (F1-F17), symbol, file, or failure mode..." aria-label="Search modes audit findings" />
+            <div class="chip-group" data-filter-group="severity" role="group" aria-label="Filter by severity">
+              <span class="chip-group-label">Severity</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (19)</button>
+              <button type="button" class="chip-btn" data-filter-value="critical" aria-pressed="false"><span class="dot dot-wrong"></span>Critical (4)</button>
+              <button type="button" class="chip-btn" data-filter-value="high" aria-pressed="false"><span class="dot dot-needs"></span>High (7)</button>
+              <button type="button" class="chip-btn" data-filter-value="medium" aria-pressed="false"><span class="dot dot-working"></span>Medium (6)</button>
+              <button type="button" class="chip-btn" data-filter-value="verified" aria-pressed="false"><span class="dot dot-ok"></span>Verified (2)</button>
+            </div>
+            <div class="chip-group" data-filter-group="area" role="group" aria-label="Filter by area">
+              <span class="chip-group-label">Area</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="coordinator" aria-pressed="false">Coordinator</button>
+              <button type="button" class="chip-btn" data-filter-value="goal" aria-pressed="false">Goal</button>
+              <button type="button" class="chip-btn" data-filter-value="hill-climb" aria-pressed="false">Hill-Climb</button>
+              <button type="button" class="chip-btn" data-filter-value="research" aria-pressed="false">Research</button>
+              <button type="button" class="chip-btn" data-filter-value="bootstrap-tiers" aria-pressed="false">Bootstrap &amp; Tiers</button>
+              <button type="button" class="chip-btn" data-filter-value="promotion-git" aria-pressed="false">Promotion &amp; Git</button>
+            </div>
+            <span class="filter-count" data-list-count></span>
+          </div>
+
+          <div class="finding-list" id="modes-findings-list"></div>
+          <div class="empty-state-box" data-filter-empty style="display:none;">
+            No findings match the active severity, area, or search filter. Reset a filter chip to inspect all 19 entries.
+          </div>
+        </div>
+      </section>
+
+      <footer data-shell-footer></footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      function esc(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      /* ====================================================================
+         1. Coordinator Loops: State Graph & Stepper & RAM Table
+         ==================================================================== */
+      var COORDINATOR_GRAPH = {
+        title: "Implicit Coordinator Lifecycle & Recovery Loop (runtime.ts)",
+        subtitle: "activeRuns · pendingRestarts · laneTopologyKey · recovery · close()",
+        viewBox: [0, 0, 940, 470],
+        groups: [
+          { id: "grp-boot", label: "Process Lifecycle & Boot", x: 14, y: 14, w: 204, h: 440 },
+          { id: "grp-loop", label: "activeRuns / pendingRestarts Coordinator Machine", x: 236, y: 14, w: 468, h: 280 },
+          { id: "grp-rec", label: "Per-Lane Recovery & Model Failover (recovery.ts)", x: 236, y: 310, w: 690, h: 144 },
+          { id: "grp-epoch", label: "Cutover & Restart Triggers", x: 722, y: 14, w: 204, h: 280 }
+        ],
+        nodes: [
+          {
+            id: "boot",
+            label: "Boot Auto-Resume",
+            sublabel: "PG replay -> loops",
+            x: 32, y: 56, w: 168, h: 56,
+            tone: "accent",
+            badge: "startup",
+            details: {
+              summary: "After Postgres replay, NATS sync, default judge A/A verification, plugin load, and campaignRepos warming, autoResumeRuns iterates runs: status === 'running' -> startRunLoop, status === 'bootstrapping' -> startBootstrapLoop.",
+              storage: "bootControlRuntime (runtime.ts:3923-3928)",
+              invariants: [
+                "Skipped only when opts.autoResumeRuns === false (unit tests).",
+                "Rebuilds activeRuns and activeBootstraps from durable ControlRecord state."
+              ],
+              risks: [
+                "F14: calibrateAARuns, recovery.usingFallback, startedAt (maxDurationMs), and RunSteeringRegistry.#pendingByRun are NOT restored on boot.",
+                "F3: No clock.tick timer is started at boot; stale pendingAudits and orphaned running jobs survive forever."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:3908-3928",
+                "packages/control/src/record/writer.ts:89-129"
+              ]
+            }
+          },
+          {
+            id: "idle",
+            label: "IDLE",
+            sublabel: "not in activeRuns",
+            x: 32, y: 192, w: 168, h: 54,
+            tone: "neutral",
+            badge: "implicit",
+            details: {
+              summary: "No coordinator task exists for this runId in activeRuns. Entered initially, after pause/completion cleanup, or after abort drain without pendingRestarts.",
+              storage: "!activeRuns.has(runId)",
+              invariants: [
+                "onEffect (persist_pg only) wakes IDLE via run.created, run.bootstrap_confirmed, run.status_changed('running'), or need.resolved."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1107,3348-3468"
+              ]
+            }
+          },
+          {
+            id: "shutdown",
+            label: "SHUTDOWN (closed)",
+            sublabel: "monotonic close() latch",
+            x: 32, y: 360, w: 168, h: 58,
+            tone: "wrong",
+            shape: "terminal",
+            badge: "terminal",
+            details: {
+              summary: "close() sets closed = true, clears pendingRestarts, calibrateAARuns, pendingBootstrapRestarts, hbWaiters, and selfTestJobs; aborts all activeRuns, activeBootstraps, and activeWorkerTurns ('shutdown'); rejects pendingJobs (triggering cancelJob over NATS); awaits all .done promises and pendingResumes.",
+              storage: "closed: boolean (runtime.ts:1137, 3931-3970)",
+              invariants: [
+                "Suppresses blockRun (1195), markCompletedOnce (3031), pendingRestarts.add (3340), and coordinator error handlers (3360).",
+                "Awaits Promise.allSettled on activeRuns/activeBootstraps so snapshot.cleanup() and worktree destruction finish cleanly."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1137,3931-3970"
+              ]
+            }
+          },
+          {
+            id: "active",
+            label: "ACTIVE (activeRuns)",
+            sublabel: "runCoordinator + lanes",
+            x: 262, y: 62, w: 184, h: 64,
+            tone: "good",
+            badge: "implicit",
+            details: {
+              summary: "runCoordinator captures immutable epochManifest, coordinatorEpoch, coordinatorDigest, and initialTopologyKey; runs pre-baseline artifact resync & epoch baseline (if pending); spawns 1 or N runLaneLoop promises (lane-1..lane-N).",
+              storage: "activeRuns.get(runId) = { ac, done }",
+              machines: [
+                "runTurnControllers: Set<AbortController> (shared across all lanes!)",
+                "refreshManifest(curRun) in-place hot-reload for Tier 1/2 campaignRevision changes",
+                "Multi-lane Promise.all(attachedAllocs.map(...))"
+              ],
+              risks: [
+                "F6: runTurnControllers is shared across all lanes; onTurnDone clears every lane's controller when any single lane finishes.",
+                "F7: If lane-1 pauses on build_loop and exits while lane-2 keeps running, startRunLoop sees activeRuns.has(runId) and no-ops when the need is resolved.",
+                "F17: Early lane death on claimedAttempts >= maxAttempts does not revive if another lane throws and rolls back."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1919-2007,3044-3346"
+              ]
+            }
+          },
+          {
+            id: "aborting",
+            label: "ABORTING",
+            sublabel: "ac.signal.aborted = true",
+            x: 500, y: 62, w: 182, h: 64,
+            tone: "needs",
+            shape: "dashed",
+            badge: "implicit",
+            details: {
+              summary: "Entered via stopRunLoop(runId, reason) on pause/complete/close/shutdown. Clears pendingRestarts and aborts the coordinator AbortController while in-flight worktree/snapshot cleanup drains.",
+              storage: "activeRuns.get(runId).ac.signal.aborted === true",
+              invariants: [
+                "If startRunLoop(runId) arrives while ABORTING (e.g., rapid pause -> resume), it adds runId to pendingRestarts instead of spawning a duplicate coordinator."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:3350-3390"
+              ]
+            }
+          },
+          {
+            id: "pending_restart",
+            label: "PENDING_RESTART",
+            sublabel: "pendingRestarts.has(id)",
+            x: 382, y: 204, w: 196, h: 60,
+            tone: "working",
+            shape: "dashed",
+            badge: "deferred",
+            details: {
+              summary: "Deferred restart queue checked inside startRunLoop's .finally() after deleting activeRuns[id]. If (!closed && pendingRestarts.delete(id) && run.status === 'running'), re-invokes startRunLoop(id) cleanly.",
+              storage: "pendingRestarts: Set<string> (runtime.ts:1127)",
+              invariants: [
+                "Guarantees at most one active runCoordinator per runId at any time.",
+                "Triggered both by rapid stop -> start and by clean needsCoordinatorRestart exits."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1127,3337-3385"
+              ]
+            }
+          },
+          {
+            id: "cutover",
+            label: "Epoch / Topology",
+            sublabel: "epoch · digest · lanes",
+            x: 740, y: 62, w: 168, h: 72,
+            tone: "accent",
+            badge: "poll gate",
+            details: {
+              summary: "Evaluated before every attempt (3050-3059) and again after waitForDevicesDrained (3110-3121). Compares curRun.judgeEpoch !== coordinatorEpoch, judgeContractDigest !== coordinatorDigest, and laneTopologyKey(curRun) !== initialTopologyKey.",
+              storage: "needsCoordinatorRestart (coordinator closure)",
+              invariants: [
+                "All lanes break cleanly; once Promise.all resolves, finally() destroys old judge snapshot and queues pendingRestarts.add(runId)."
+              ],
+              risks: [
+                "F17: If initialRun.judgeContractDigest is undefined, a 0-attempt Tier 3 edit (no epoch bump) will not trigger restart.",
+                "F5: Edits arriving after a lane passes waitForDevicesDrained are not caught until the attempt finishes, enabling stale-epoch split-brain."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1961-1966,3050-3059,3110-3121,3334-3345"
+              ]
+            }
+          },
+          {
+            id: "apply_now",
+            label: "apply_now Switch",
+            sublabel: "abortActiveWorkerTurn",
+            x: 740, y: 196, w: 168, h: 64,
+            tone: "working",
+            badge: "in-place",
+            details: {
+              summary: "run.config_updated or run.campaign_updated with applyMode === 'apply_now' calls abortActiveWorkerTurn(runId), aborting controllers in activeWorkerTurns (both LLM turns and transient backoff sleeps) without stopping the coordinator.",
+              storage: "activeWorkerTurns: Map<string, Set<AbortController>>",
+              risks: [
+                "F6: Cancels ALL lanes even for a single-lane models.lanes.<id> edit, and misses lanes whose controllers were wiped by another lane's onTurnDone."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1108-1126,3427-3432"
+              ]
+            }
+          },
+          {
+            id: "rec_primary",
+            label: "Primary Model",
+            sublabel: "transientStreak: 0..3",
+            x: 262, y: 356, w: 166, h: 62,
+            tone: "good",
+            badge: "per-lane",
+            details: {
+              summary: "Default lane model state inside createTrialRecoveryTracker. Transient HTTP 408/429/5xx/stream errors sleep 10s -> 30s -> 90s (+-20% jitter) registered in activeWorkerTurns so apply_now cancels sleep immediately. Hard auth/404/400 errors block immediately.",
+              storage: "recovery closure (runtime.ts:3044, recovery.ts:290-432)",
+              invariants: [
+                "otherStreak < 3 -> retry_now; otherStreak >= 3 -> blockRun('trial_err').",
+                "syncConfig resets usingFallback and streaks whenever primary model changes."
+              ],
+              citations: [
+                "packages/control/src/engine/recovery.ts:35-42,180-211,290-350",
+                "packages/control/src/runtime.ts:3044,3230-3265"
+              ]
+            }
+          },
+          {
+            id: "rec_fallback",
+            label: "Fallback Model",
+            sublabel: "usingFallback = true",
+            x: 492, y: 356, w: 174, h: 62,
+            tone: "working",
+            badge: "4th transient",
+            details: {
+              summary: "On the 4th consecutive transient failure (transientStreak === maxTransientErrors), if resolveWorkerFallbackSpec returns a distinct fallback spec, sets usingFallback = true, resets transientStreak = 0, and emits control.model_fallback.",
+              storage: "recovery.usingFallback (RAM only)",
+              risks: [
+                "F14: Lost on any coordinator restart (Tier 3 edit, topology change, pause/resume, or Control restart), snapping the lane back to the failing primary model."
+              ],
+              citations: [
+                "packages/control/src/engine/recovery.ts:355-410",
+                "packages/control/src/runtime.ts:3144,3255-3270"
+              ]
+            }
+          },
+          {
+            id: "rec_block",
+            label: "blockRun / Paused",
+            sublabel: "Need opened + pause",
+            x: 734, y: 356, w: 170, h: 62,
+            tone: "wrong",
+            badge: "escalated",
+            details: {
+              summary: "Reached on hard auth/model_not_found/bad_request errors, 4th transient error while already usingFallback (or with no fallback configured), or 3rd non-transient error. Opens Need and pauses the run (suppressed if closed === true).",
+              storage: "blockRun() -> run.status_changed('paused')",
+              citations: [
+                "packages/control/src/engine/recovery.ts:380-432",
+                "packages/control/src/runtime.ts:1195,3260-3290"
+              ]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "c1", from: "boot", to: "active",
+            label: "autoResumeRuns", tone: "accent",
+            details: {
+              trigger: "bootControlRuntime() -> status === 'running'",
+              summary: "Reconstructs activeRuns for every running campaign found in replayed ControlRecord.",
+              citations: ["packages/control/src/runtime.ts:3923-3928"]
+            }
+          },
+          {
+            id: "c2", from: "idle", to: "active",
+            label: "startRunLoop", tone: "good", curve: -18,
+            details: {
+              trigger: "onEffect(persist_pg): run.created / status_changed(running) / bootstrap_confirmed / need.resolved",
+              summary: "Spawns runCoordinator with fresh AbortController and registers { ac, done } in activeRuns.",
+              citations: ["packages/control/src/runtime.ts:3348-3386,3393-3468"]
+            }
+          },
+          {
+            id: "c3", from: "active", to: "aborting",
+            label: "stopRunLoop", tone: "needs", curve: -16,
+            details: {
+              trigger: "run.status_changed(paused|completed|closed) or close()",
+              summary: "Deletes pendingRestarts[runId] and calls existing.ac.abort(reason).",
+              citations: ["packages/control/src/runtime.ts:3387-3390,3411-3426"]
+            }
+          },
+          {
+            id: "c4", from: "aborting", to: "pending_restart",
+            label: "startRunLoop (raced)", tone: "working", curve: 14,
+            details: {
+              trigger: "startRunLoop(id) while existing.ac.signal.aborted === true",
+              summary: "Marks pendingRestarts.add(id) so the draining .finally() immediately starts a fresh coordinator.",
+              citations: ["packages/control/src/runtime.ts:3350-3354"]
+            }
+          },
+          {
+            id: "c5", from: "aborting", to: "idle",
+            label: ".finally() no pending", tone: "neutral", curve: 45, labelOffset: [-20, 12],
+            details: {
+              trigger: "runCoordinator promise settles with pendingRestarts empty",
+              summary: "Deletes activeRuns[runId] and returns to IDLE.",
+              citations: ["packages/control/src/runtime.ts:3375-3382"]
+            }
+          },
+          {
+            id: "c6", from: "pending_restart", to: "active",
+            label: ".finally() re-entry", tone: "good", curve: -14,
+            details: {
+              trigger: "!closed && pendingRestarts.delete(id) && run.status === 'running'",
+              summary: "Recursively invokes startRunLoop(id) with fresh epoch manifest, snapshot, and lane topology.",
+              citations: ["packages/control/src/runtime.ts:3376-3382"]
+            }
+          },
+          {
+            id: "c7", from: "active", to: "cutover",
+            label: "pre-attempt / post-drain", tone: "accent", curve: -12,
+            details: {
+              trigger: "judgeEpoch | judgeContractDigest | laneTopologyKey mismatch",
+              summary: "Each lane sets needsCoordinatorRestart = true and breaks cleanly.",
+              citations: ["packages/control/src/runtime.ts:3050-3059,3110-3121"]
+            }
+          },
+          {
+            id: "c8", from: "cutover", to: "pending_restart",
+            label: "needsCoordinatorRestart", tone: "working", curve: 16,
+            details: {
+              trigger: "All lanes exit cleanly with !signal.aborted && !closed",
+              summary: "Coordinator finally() cleans up judge snapshot and calls pendingRestarts.add(runId).",
+              citations: ["packages/control/src/runtime.ts:3334-3345"]
+            }
+          },
+          {
+            id: "c9", from: "apply_now", to: "active",
+            label: "cancel turn & retry", tone: "working", dashed: true, curve: 12,
+            details: {
+              trigger: "run.config_updated / run.campaign_updated (applyMode: 'apply_now')",
+              summary: "Aborts controllers in activeWorkerTurns; lane rolls back claimedAttempts, calls recovery.recordSwitch(), and starts next turn on new config.",
+              risks: ["F6: Shared runTurnControllers breaks per-lane cancellation isolation."],
+              citations: ["packages/control/src/runtime.ts:2003-2007,3251-3254,3427-3432"]
+            }
+          },
+          {
+            id: "c10", from: "active", to: "rec_primary",
+            label: "lane trial error", tone: "needs", dashed: true,
+            details: {
+              trigger: "runWorkerTrial / harness throws",
+              summary: "classifyTrialError walks err/cause/errors[] up to depth 6 and updates per-lane recovery tracker.",
+              citations: ["packages/control/src/engine/recovery.ts:180-211"]
+            }
+          },
+          {
+            id: "c11", from: "rec_primary", to: "rec_primary",
+            label: "10s->30s->90s backoff", tone: "working", selfLoop: "bottom",
+            details: {
+              trigger: "transientStreak 1..3 (< maxTransientErrors=4)",
+              summary: "Sleeps with exponential backoff (+-20% jitter) registered in activeWorkerTurns.",
+              citations: ["packages/control/src/engine/recovery.ts:35-42", "packages/control/src/runtime.ts:3241-3249"]
+            }
+          },
+          {
+            id: "c12", from: "rec_primary", to: "rec_fallback",
+            label: "4th transient -> failover", tone: "working",
+            details: {
+              trigger: "transientStreak === 4 && distinct fallback configured",
+              summary: "Switches usingFallback = true, resets transientStreak = 0, emits control.model_fallback.",
+              risks: ["F14: Reset to primary on coordinator restart."],
+              citations: ["packages/control/src/engine/recovery.ts:355-410"]
+            }
+          },
+          {
+            id: "c13", from: "rec_fallback", to: "rec_block",
+            label: "4th fallback transient", tone: "wrong",
+            details: {
+              trigger: "Already usingFallback or no fallback configured",
+              summary: "Returns action: 'pause' (reason: 'transient_model_error') -> blockRun.",
+              citations: ["packages/control/src/engine/recovery.ts:380-415"]
+            }
+          },
+          {
+            id: "c14", from: "rec_primary", to: "rec_block",
+            label: "hard auth / 404 / 3x other", tone: "wrong", curve: -36, labelOffset: [0, -8],
+            details: {
+              trigger: "401/403/404/400 or otherStreak >= 3",
+              summary: "Immediately escalates to blockRun (opens Need + pauses run).",
+              citations: ["packages/control/src/engine/recovery.ts:180-211,416-432"]
+            }
+          },
+          {
+            id: "c15", from: "idle", to: "shutdown",
+            label: "close()", tone: "wrong", dashed: true,
+            details: {
+              trigger: "SIGTERM / server.close()",
+              summary: "Latches closed = true, drains activeRuns, activeBootstraps, pendingJobs, and pendingResumes.",
+              citations: ["packages/control/src/runtime.ts:3931-3970"]
+            }
+          }
+        ],
+        initialSelection: { type: "node", id: "active" }
+      };
+
+      var COORDINATOR_STEPPER = {
+        title: "Coordinator Hazard Trace: Multi-Lane Wipe, Dead Lane & Restart Loss",
+        subtitle: "Steps through F6, F7, and F14 inside a 2-machine runCoordinator",
+        steps: [
+          {
+            shortTitle: "2-Lane Boot",
+            title: "Coordinator spawns lane-1 and lane-2 sharing one runTurnControllers Set",
+            subsystem: "runtime.ts",
+            transition: "IDLE -> ACTIVE (2 lanes)",
+            event: "run.created",
+            tone: "good",
+            body: "With two attached machines, laneTopologyKey(run) returns '2:m1,m2'. runCoordinator spawns Promise.all([runLaneLoop('lane-1','m1'), runLaneLoop('lane-2','m2')]). Both lanes register their worker LLM AbortControllers into the SAME runTurnControllers Set at runtime.ts:2003.",
+            codeLabel: "Coordinator Closure",
+            snapshot: "coordinatorEpoch: 1\ninitialTopologyKey: '2:m1,m2'\nactiveRuns.has(runId): true\nrunTurnControllers: Set [ac_lane1, ac_lane2]\nactiveWorkerTurns[runId]: Set [ac_lane1, ac_lane2]",
+            citations: ["packages/control/src/runtime.ts:1961-1966,2003-2007,3322-3333"]
+          },
+          {
+            shortTitle: "Cross-Lane Wipe (F6)",
+            title: "lane-1 finishes its turn and wipes lane-2's AbortController",
+            subsystem: "runtime.ts -> scheduler.ts",
+            transition: "onTurnDone(runId)",
+            event: "turn_done",
+            tone: "wrong",
+            body: "When lane-1 completes its LLM turn, scheduler.ts:862 invokes onTurnDone(runId). runtime.ts:2004-2007 loops over ALL entries in runTurnControllers, removes them from activeWorkerTurns, and clears the Set — silently untracking lane-2's still-running LLM turn.",
+            risk: "F6 (High): An operator issuing models.lanes.lane-2 with applyMode: 'apply_now' now calls abortActiveWorkerTurn(runId) on an empty set, failing to cancel lane-2's turn.",
+            codeLabel: "Corrupted Tracking State",
+            snapshot: "lane-1: measuring on m1\nlane-2: STILL STREAMING LLM turn (ac_lane2)\nrunTurnControllers: Set []         // WIPED!\nactiveWorkerTurns[runId]: Set []   // lane-2 ORPHANED",
+            citations: ["packages/control/src/runtime.ts:2003-2007,2107-2113", "packages/control/src/engine/scheduler.ts:862"]
+          },
+          {
+            shortTitle: "Lane-1 Pauses (F7)",
+            title: "lane-1 hits build_loop (5 identical invalid builds) and exits its loop",
+            subsystem: "Core -> runtime.ts",
+            transition: "lane-1: active -> paused",
+            event: "job.finished",
+            tone: "needs",
+            body: "lane-1 trips build_loop; Core marks lanes['lane-1'].status = 'paused' and opens a build_loop Need. runLaneLoop('lane-1') observes the paused lane at runtime.ts:3047 and breaks out, while lane-2 continues running inside Promise.all (keeping activeRuns[runId] alive).",
+            codeLabel: "Half-Alive Coordinator",
+            snapshot: "run.status: 'running'\nlanes['lane-1'].status: 'paused'   // loop EXITED\nlanes['lane-2'].status: 'active'   // loop RUNNING\nactiveRuns.has(runId): true        // still occupied",
+            citations: ["packages/control/src/runtime.ts:3047,3322-3333", "packages/core/src/machine/reduce.ts:104-109"]
+          },
+          {
+            shortTitle: "Need Resolved -> No-Op",
+            title: "Operator resolves build_loop Need, but lane-1 stays permanently dead",
+            subsystem: "runtime.ts:onEffect",
+            transition: "need.resolved -> startRunLoop (NO-OP)",
+            event: "need.resolved",
+            tone: "wrong",
+            body: "Operator resolves the build_loop Need. Reducer marks lanes['lane-1'].status = 'active'. runtime.ts:3439 calls startRunLoop(runId), which checks activeRuns.get(runId), sees an unaborted coordinator (lane-2), and returns immediately without respawning lane-1.",
+            risk: "F7 (High): Multi-lane runs silently lose 50% throughput until the entire run is manually paused and resumed or restarted by an epoch/topology edit.",
+            codeLabel: "No-Op Guard (runtime.ts:3350)",
+            snapshot: "const existing = activeRuns.get(runId);\nif (existing) {\n  if (existing.ac.signal.aborted) pendingRestarts.add(runId);\n  return; // <-- lane-1 NEVER respawned!\n}",
+            citations: ["packages/control/src/runtime.ts:3350-3354,3433-3441"]
+          },
+          {
+            shortTitle: "Epoch Restart & RAM Loss (F14)",
+            title: "Tier 3 edit restarts coordinator, resetting fallback, duration & A/A flags",
+            subsystem: "runtime.ts -> recovery.ts",
+            transition: "needsCoordinatorRestart -> fresh coordinator",
+            event: "run.campaign_updated",
+            tone: "needs",
+            body: "A Tier 3 edit bumps judgeEpoch (1 -> 2) and sets calibrateAARuns[runId] = 2. lane-2 detects the epoch mismatch, exits, and pendingRestarts launches a new coordinator. Inside the new coordinator: lane-2's recovery.usingFallback is wiped (snapping back to the failing primary model), startedAt resets to Date.now() (forgetting elapsed maxDurationMs), and calibrateAARuns is deleted BEFORE the first A/A leg finishes.",
+            risk: "F14 (Medium): If the first A/A leg fails transiently or Control restarts, calibrateAARuns is gone and maxDurationMs restarts from zero.",
+            codeLabel: "Lost In-Memory State",
+            snapshot: "recovery.usingFallback: true -> false (snapped to primary)\nstartedAt: reset to Date.now()        (maxDurationMs reset)\ncalibrateAARuns.delete(runId)         (deleted at line 2808)\nRunSteeringRegistry.#pendingByRun     (lost on process restart)",
+            citations: ["packages/control/src/runtime.ts:1128,2808,3013,3044,3075"]
+          }
+        ]
+      };
+
+      var RAM_REGISTRY = [
+        { name: "activeRuns", loc: "runtime.ts:1107", scope: "process", risk: "high", cleared: "startRunLoop .finally() (3375), close() (3957)", note: "Map<runId, { ac, done }>. Guards single coordinator per run; blocks multi-lane paused-lane revival (F7)." },
+        { name: "pendingRestarts", loc: "runtime.ts:1127", scope: "process", risk: "low", cleared: "startRunLoop (3355), .finally() (3378), stopRunLoop (3388), close() (3935)", note: "Set<runId> of deferred restart flags for clean epoch/topology cutover and raced stop->start." },
+        { name: "activeWorkerTurns", loc: "runtime.ts:1108", scope: "process", risk: "high", cleared: "unregisterWorkerTurn (1117-1123), close() (3947)", note: "Map<runId, Set<AbortController>> tracking active LLM turns & backoff sleeps for apply_now cancellation." },
+        { name: "runTurnControllers", loc: "runtime.ts:2003", scope: "coordinator", risk: "high", cleared: "onTurnDone (2004-2007) after ANY lane finishes", note: "Shared Set across all lanes of a coordinator — any lane finishing wipes every other lane's controller (F6)." },
+        { name: "calibrateAARuns", loc: "runtime.ts:1128", scope: "process", risk: "medium", cleared: "Consumed pre-leg (2808), completed/closed (3418,3421), close() (3936)", note: "Map<runId, judgeEpoch>. Lost on Control restart or transient leg failure; can leak if disp() throws (F14)." },
+        { name: "activeBootstraps", loc: "runtime.ts:1737", scope: "process", risk: "low", cleared: "startBootstrapLoop .finally() (1901), close() (3958)", note: "Map<runId, ActiveRun> for running Teacher Bootstrap sessions; rebuilt on boot by autoResumeRuns." },
+        { name: "pendingBootstrapRestarts", loc: "runtime.ts:1738", scope: "process", risk: "low", cleared: "startBootstrapLoop (1891), .finally() (1904), stopBootstrapLoop (1915), close() (3937)", note: "Deferred retry queue when runs.retry_bootstrap arrives while a bootstrap session is still aborting." },
+        { name: "pendingJobs", loc: "runtime.ts:1106", scope: "process", risk: "medium", cleared: "handleJobResult (1527), abort/timeout (1668,1675), close() (3950)", note: "Map<jobId, PendingJob> awaiting NATS job results. Abort sends cancelJob over NATS; orphaned jobs after crash stay running without clock.tick (F3)." },
+        { name: "campaignRepos", loc: "runtime.ts:1129", scope: "process", risk: "medium", cleared: "Never evicted; warmed at boot (3908-3921) & resolveRepo (1706,1727)", note: "Caches bare-mirror paths & remoteUrl; campaigns.create does not populate it, breaking immediate git-sync.sync_now (F16)." },
+        { name: "selfTestJobs / probedMachines / hbWaiters", loc: "runtime.ts:1130-1135", scope: "process", risk: "low", cleared: "Probe result/timeout (1215,1533), drain wake (1646), close() (3939,3941)", note: "Tracks runner wall self-test probes and waitForDevicesDrained heartbeat waiters." },
+        { name: "pendingResumes", loc: "runtime.ts:3392", scope: "process", risk: "low", cleared: ".finally() (3464), close() awaits all (3961-3962)", note: "Set<Promise> tracking async run.status_changed('running') dispatches triggered by need.resolved." },
+        { name: "RunSteeringRegistry", loc: "runtime.ts:1158 / scheduler.ts:150-350", scope: "process", risk: "medium", cleared: "completed/closed (3419,3424), close() (3960)", note: "Live session handles + queued steering inputs (max 32/run). Queued steers lost on restart (F14); targeted laneId:'advisor' can steer advisors (F17)." },
+        { name: "BootstrapLogBuffer / RunLiveBuffer", loc: "runtime.ts:1157,1736", scope: "process", risk: "medium", cleared: "closed (3422-3423), bootstrap retry (1907,3405), close() (3959)", note: "In-memory ring buffers for SSE replay. bootstrapLogBuffer leaks on confirmed/completed (F17)." },
+        { name: "recovery (TrialRecoveryTracker)", loc: "runtime.ts:3044 / recovery.ts:290-432", scope: "lane", risk: "medium", cleared: "Lost on lane exit or coordinator restart", note: "Holds transientStreak, otherStreak, usingFallback, failedOverFrom; lost on coordinator restart (F14)." },
+        { name: "closed", loc: "runtime.ts:1137", scope: "process", risk: "low", cleared: "Monotonic latch (set true in close() at 3934)", note: "Prevents restarts, blockRun, and markCompletedOnce from firing while process is shutting down." }
+      ];
+
+      /* ====================================================================
+         2. Goal Mode: State Graph & Sequence
+         ==================================================================== */
+      var GOAL_GRAPH = {
+        title: "Goal Mode End-to-End State & Gate Flow",
+        subtitle: "runtime.ts · scheduler.ts · worktree.ts · judge.ts · reduce.ts",
+        viewBox: [0, 0, 940, 450],
+        groups: [
+          { id: "gg-work", label: "1. Control Worker Turn & Walls", x: 14, y: 14, w: 290, h: 420 },
+          { id: "gg-exec", label: "2. Single Shared-Workspace Job & Gates", x: 322, y: 14, w: 300, h: 420 },
+          { id: "gg-promo", label: "3. Judge, Inline Auditor & Completion", x: 640, y: 14, w: 286, h: 420 }
+        ],
+        nodes: [
+          {
+            id: "g_base",
+            label: "baseRef Selection",
+            sublabel: "champ ?? epochBase ?? HEAD",
+            x: 34, y: 54, w: 250, h: 52,
+            tone: "neutral",
+            details: {
+              summary: "Selects baseRef = attempts[champId]?.commitRef ?? postDrainRun.epochBaseCommitRef ?? 'HEAD' and verifies verified statistical judge + eligible machine.",
+              citations: ["packages/control/src/runtime.ts:3132-3137", "packages/control/src/engine/scheduler.ts:1299-1302"]
+            }
+          },
+          {
+            id: "g_turn",
+            label: "Worker Turn & Prompts",
+            sublabel: "buildWorkerPrompts + KB + steers",
+            x: 34, y: 150, w: 250, h: 58,
+            tone: "working",
+            badge: "jailed zone",
+            details: {
+              summary: "Creates detached git worktree, enforces realpath Snapshot Separation Wall (FORBIDDEN if overlapping), creates Control wall zone (512MB/256MB/30s), builds instructions with remote runner feedback, editable_paths, ScopedDirectives, and kbBriefForRole. Streams turn via RunSteeringRegistry.",
+              invariants: [
+                "Tool-time assertEditableToolPath blocks null bytes, root escapes, .git/.thermite, symlink escapes, paths outside editable_paths, and runtime.dockerfile.",
+                "abortedBySwitch records usage, destroys worktree, rolls back claimedAttempts."
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:471-655,792-1017"]
+            }
+          },
+          {
+            id: "g_diff",
+            label: "Worktree Diff & Commit",
+            sublabel: "editable_paths + Dockerfile wall",
+            x: 34, y: 266, w: 250, h: 58,
+            tone: "good",
+            badge: "anti-tamper",
+            details: {
+              summary: "validateAndDiffWorktree verifies .git pointer is a regular file pointing to external commondir, enumerates git status --porcelain=v1 -z -uall, re-validates every file & symlink component against editable_paths and isPathBlockedByRuntime, commits to shared bare mirror, and dispatches attempt.submitted.",
+              citations: ["packages/control/src/walls/worktree.ts:76-161", "packages/control/src/engine/scheduler.ts:1018-1037"]
+            }
+          },
+          {
+            id: "g_abort_turn",
+            label: "Rollback / Retry",
+            sublabel: "abortedBySwitch | empty diff",
+            x: 34, y: 368, w: 250, h: 48,
+            tone: "needs",
+            shape: "dashed",
+            details: {
+              summary: "abortedBySwitch discards worktree and loops cleanly; empty diff or path violation throws VALIDATION_ERROR; stopReason error/cancelled feeds recovery tracker.",
+              citations: ["packages/control/src/engine/scheduler.ts:987-1017"]
+            }
+          },
+          {
+            id: "g_job",
+            label: "Shared-Workspace Job",
+            sublabel: "build -> check -> goals[]",
+            x: 344, y: 54, w: 256, h: 58,
+            tone: "working",
+            badge: "single job",
+            details: {
+              summary: "Builds ordered steps: optional build -> optional check -> goals[]. Sets singleGoalCompat when 1 goal and no build/check. Issues scoped jobToken + artifactPrepToken, computes JobDispatchLimits, dispatches over NATS, awaits waitForJobResult + waitForDevicesDrained.",
+              risks: [
+                "F4 (Critical): server.ts:onJob dispatches job.finished before scheduler.ts:932, swallowing build_loop trigger_advisor(teacher) and storing unnormalized metrics in PG."
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:1317-1363", "packages/control/src/runtime.ts:2307-2483"]
+            }
+          },
+          {
+            id: "g_steps",
+            label: "stepResults & skipped",
+            sublabel: "vOk, tOk & Abort Guard",
+            x: 344, y: 158, w: 256, h: 60,
+            tone: "accent",
+            details: {
+              summary: "If build/check outcome !== 'ok', sets failedPre and vOk = 0. Maps each goal step: missing or outcome === 'skipped' sets vOk = 0, passed = false, jobOutcome = 'invalid'. Evaluates numeric thresholds (tOk). Caps goalChecks at 50 entries. Aborts early (verdict = undefined) on crash_infra / cancelled / timeout or paused run.",
+              risks: [
+                "F17: Multiple numeric goals overwrite primary metric with whichever numeric goal ran last.",
+                "F14: Early abort leaves status: 'submitted' orphan while live completedAttempts still increments."
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:1364-1528"]
+            }
+          },
+          {
+            id: "g_review",
+            label: "goal_review_panel",
+            sublabel: "Gated: vOk===1 && tOk===1",
+            x: 344, y: 266, w: 256, h: 58,
+            tone: "working",
+            badge: "optional LLM",
+            details: {
+              summary: "Invoked only if (reviewPanel || goals.some(g => g.review)) AND vOk === 1 AND tOk === 1. Calls deps.onAdvisor(role: 'reviewer', reason: 'goal_review_panel') directly and dispatches advisor.completed. Passes iff finding.kind in {'clean', 'note'}.",
+              risks: [
+                "F10 (High): Plain-text advisor prose (even rejecting the patch) falls back to finding.kind = 'note' in advisors.ts:543 and silently passes the review gate!"
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:1529-1573", "packages/control/src/engine/advisors.ts:541-545"]
+            }
+          },
+          {
+            id: "g_eval",
+            label: "evalGoal",
+            sublabel: "pass iff vOk & tOk & revOk",
+            x: 344, y: 368, w: 256, h: 48,
+            tone: "good",
+            details: {
+              summary: "Computes ok = (verifiersPassed === 1) && (thresholdsPassed === 1) && (!revReq || reviewPassed === 1). Returns { outcome: 'pass'|'fail', score: +ok, details: { goalChecks, metCount, totalCount, reviewStatus } }.",
+              citations: ["packages/control/src/engine/judge.ts:243-271"]
+            }
+          },
+          {
+            id: "g_audit",
+            label: "judgeAndPromote -> Auditor",
+            sublabel: "attempt.judged -> inline audit",
+            x: 662, y: 92, w: 242, h: 62,
+            tone: "needs",
+            badge: "inline depth<3",
+            details: {
+              summary: "Dispatches attempt.judged. On pass, reducer adds tid to run.pendingAudits and emits trigger_advisor(auditor). scheduler.ts:dispatch executes auditor inline BEFORE returning! finding.kind in {'defect','gaming'} marks attempt 'held' + opens audit_hold Need.",
+              risks: [
+                "F10 (High): Plain-text auditor failure falls back to 'note' -> non-blocking pass.",
+                "F3 (Critical): clock.tick never runs -> audit_timeout never fires if auditor hangs/crashes."
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:719-746,1058-1101", "packages/core/src/machine/reduce.ts:716-720"]
+            }
+          },
+          {
+            id: "g_held",
+            label: "HELD / Fail Loop",
+            sublabel: "audit_hold or outcome='fail'",
+            x: 662, y: 214, w: 242, h: 54,
+            tone: "needs",
+            details: {
+              summary: "If verdict is 'fail' or auditor placed an audit_hold Need (att.status === 'held' || pendingNeedId), attempt is not promoted; coordinator continues to next attempt (or pauses if held).",
+              citations: ["packages/control/src/engine/scheduler.ts:1080-1086", "packages/core/src/machine/breakers.ts:237-256"]
+            }
+          },
+          {
+            id: "g_done",
+            label: "Promoted -> goal_achieved",
+            sublabel: "markCompletedOnce + git-sync",
+            x: 662, y: 334, w: 242, h: 64,
+            tone: "wrong",
+            shape: "terminal",
+            badge: "F5 split-brain",
+            details: {
+              summary: "If !held, dispatches attempt.promoted (updating championAttemptId, firing strategist & git-sync), then runtime.ts:3203 calls markCompletedOnce('goal_achieved') and breaks out of the lane.",
+              risks: [
+                "F5 (High — Stale-Epoch Split-Brain): If a Tier 3 edit bumped judgeEpoch mid-attempt, reduce.ts:735 silently no-ops attempt.promoted, yet judgeAndPromote still returns promoted: true and runtime.ts:3203 COMPLETES THE RUN with no champion!"
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:1080-1100", "packages/core/src/machine/reduce.ts:734-735", "packages/control/src/runtime.ts:3203-3206"]
+            }
+          }
+        ],
+        edges: [
+          { id: "ge1", from: "g_base", to: "g_turn", label: "worktree + zone", tone: "working" },
+          { id: "ge2", from: "g_turn", to: "g_diff", label: "commit changes", tone: "good" },
+          { id: "ge3", from: "g_turn", to: "g_abort_turn", label: "switch / err", tone: "needs", dashed: true, curve: -65, labelOffset: [-34, 0] },
+          { id: "ge4", from: "g_diff", to: "g_abort_turn", label: "wall violation", tone: "wrong", dashed: true },
+          { id: "ge5", from: "g_diff", to: "g_job", label: "attempt.submitted", tone: "working", curve: -20 },
+          { id: "ge6", from: "g_job", to: "g_steps", label: "JobResultMessage", tone: "accent" },
+          { id: "ge7", from: "g_steps", to: "g_review", label: "vOk===1 && tOk===1", tone: "good" },
+          { id: "ge8", from: "g_steps", to: "g_eval", label: "no review / fail", tone: "neutral", curve: 72, labelOffset: [26, 0] },
+          { id: "ge9", from: "g_review", to: "g_eval", label: "reviewPassed", tone: "working" },
+          { id: "ge10", from: "g_eval", to: "g_audit", label: "attempt.judged", tone: "accent", curve: -18 },
+          { id: "ge11", from: "g_audit", to: "g_held", label: "fail | defect/gaming", tone: "needs" },
+          { id: "ge12", from: "g_audit", to: "g_done", label: "pass & !held -> promote", tone: "wrong", curve: 74, labelOffset: [22, 0] }
+        ],
+        initialSelection: { type: "node", id: "g_done" }
+      };
+
+      var GOAL_SEQUENCE = {
+        title: "Goal Mode Execution & Stale-Epoch Split-Brain Sequence",
+        subtitle: "Coordinator <-> Scheduler/Worktree <-> NATS/Runner <-> Advisor/Reducer <-> git-sync",
+        participants: [
+          { id: "coord", label: "Coordinator", sublabel: "runtime.ts", tone: "accent" },
+          { id: "sched", label: "Scheduler", sublabel: "scheduler.ts", tone: "working" },
+          { id: "runner", label: "Runner", sublabel: "NATS JOBS", tone: "neutral" },
+          { id: "core", label: "Reducer / Adv", sublabel: "reduce.ts", tone: "good" },
+          { id: "git", label: "git-sync", sublabel: "pluginHost", tone: "needs" }
+        ],
+        messages: [
+          {
+            id: "gs1", from: "coord", to: "sched", group: "Phase 1: Worker Turn & Patch Validation",
+            label: "runGoalAttempt(baseRef, goals, build, check)",
+            sublabel: "epoch = E, snapshotDir", tone: "accent",
+            details: {
+              plane: "In-Process",
+              summary: "Coordinator selects baseRef from championAttemptId or epochBaseCommitRef and launches a worker turn in an isolated worktree.",
+              guards: ["requireJudge(judgeId)", "isMachineEligible(machine)", "realpath snapshot separation"],
+              citations: ["packages/control/src/runtime.ts:3132-3170", "packages/control/src/engine/scheduler.ts:945-965"]
+            }
+          },
+          {
+            id: "gs2", from: "sched", to: "core",
+            label: "commitTrialChanges -> attempt.submitted",
+            sublabel: "editable_paths + Dockerfile wall OK", tone: "good",
+            details: {
+              plane: "ControlRecord PG",
+              summary: "Re-validates all modified/untracked files and symlinks via validateAndDiffWorktree, commits to bare mirror, and persists attempt.submitted with judgeEpoch: E.",
+              citations: ["packages/control/src/walls/worktree.ts:76-161", "packages/control/src/engine/scheduler.ts:1018-1037"]
+            }
+          },
+          {
+            id: "gs3", from: "sched", to: "runner", group: "Phase 2: Single Shared-Workspace Job",
+            label: "execJob(build -> check -> goals[])",
+            sublabel: "scoped jobToken + JobDispatchLimits", tone: "working",
+            details: {
+              plane: "NATS JetStream JOBS",
+              summary: "Dispatches a single experiment job executing build, check, and each goal command sequentially inside one shared runner workspace.",
+              citations: ["packages/control/src/engine/scheduler.ts:1327-1363", "packages/control/src/runtime.ts:2307-2483"]
+            }
+          },
+          {
+            id: "gs4", from: "runner", to: "core",
+            label: "JobResultMessage -> server.ts:onJob",
+            sublabel: "RACES ahead of handleJobResult (F4)", tone: "wrong", dashed: true,
+            details: {
+              plane: "NATS -> server.ts:431",
+              summary: "runtime.ts:1609 calls server.ts:onJob BEFORE handleJobResult, dispatching job.finished first.",
+              risks: ["F4 (Critical): Trips build_loop in Core and drops trigger_advisor(teacher); scheduler.ts:932 second dispatch is no-oped."],
+              citations: ["packages/control/src/runtime.ts:1608-1612", "packages/control/src/server.ts:431-454"]
+            }
+          },
+          {
+            id: "gs5", from: "runner", to: "sched",
+            label: "stepResults + waitForDevicesDrained",
+            sublabel: "vOk, tOk, skipped -> invalid", tone: "working",
+            details: {
+              plane: "In-Process",
+              summary: "Evaluates build/check pre-steps and every goal step. Skipped steps set vOk = 0, jobOutcome = 'invalid'. Aborts early on crash_infra / cancelled / timeout.",
+              citations: ["packages/control/src/engine/scheduler.ts:1364-1528"]
+            }
+          },
+          {
+            id: "gs6", from: "sched", to: "core", group: "Phase 3: Review Gate, Judge & Inline Auditor",
+            label: "goal_review_panel -> advisor.completed",
+            sublabel: "Only if reviewReq && vOk===1 && tOk===1", tone: "working",
+            details: {
+              plane: "Advisor Session",
+              summary: "Runs reviewer advisor only after deterministic checks pass. Passes if finding.kind in {'clean','note'}.",
+              risks: ["F10 (High): Malformed plain-text prose falls back to 'note' and passes."],
+              citations: ["packages/control/src/engine/scheduler.ts:1529-1573", "packages/control/src/engine/advisors.ts:541-545"]
+            }
+          },
+          {
+            id: "gs7", from: "sched", to: "core",
+            label: "evalGoal -> attempt.judged(pass)",
+            sublabel: "triggers inline auditor (depth < 3)", tone: "accent",
+            details: {
+              plane: "ControlRecord + Inline Advisor",
+              summary: "Reducer adds tid to pendingAudits and emits trigger_advisor(auditor). scheduler.ts:dispatch executes auditor inline before returning from dispatch.",
+              citations: ["packages/control/src/engine/scheduler.ts:719-746,1068-1079", "packages/core/src/machine/reduce.ts:716-720"]
+            }
+          },
+          {
+            id: "gs8", from: "sched", to: "core", group: "Phase 4: Promotion, Git-Sync & Completion",
+            label: "attempt.promoted (if !held)",
+            sublabel: "Reducer checks effectiveEpoch === run.judgeEpoch", tone: "wrong",
+            details: {
+              plane: "ControlRecord PG",
+              summary: "Dispatches attempt.promoted. If epoch still matches, updates championAttemptId and triggers strategist; if a Tier 3 edit bumped judgeEpoch mid-attempt, reducer silently returns noop(s).",
+              risks: ["F5 (High): judgeAndPromote already computed promoted = true before dispatch and ignores the reducer noop!"],
+              citations: ["packages/control/src/engine/scheduler.ts:1080-1100", "packages/core/src/machine/reduce.ts:734-735"]
+            }
+          },
+          {
+            id: "gs9", from: "sched", to: "git",
+            label: "pluginHost.emitEvent('attempt.promoted')",
+            sublabel: "syncChampion -> git.sync_finished", tone: "good",
+            details: {
+              plane: "PluginHost (scheduler.ts:722 only)",
+              summary: "Executes git-sync policy (none / push / tag / pr) and dispatches git.sync_finished.",
+              citations: ["packages/control/src/engine/scheduler.ts:722-723", "packages/control/src/plugins/git-sync/index.ts:509-511"]
+            }
+          },
+          {
+            id: "gs10", from: "sched", to: "coord",
+            label: "return { promoted: true } -> markCompletedOnce",
+            sublabel: "run.status_changed('completed', 'goal_achieved')", tone: "wrong", dashed: true,
+            details: {
+              plane: "Coordinator Exit",
+              summary: "runtime.ts:3203 marks the Goal run completed as soon as res.promoted is truthy, even if F5 caused the reducer to reject the stale-epoch promotion.",
+              citations: ["packages/control/src/runtime.ts:3203-3206"]
+            }
+          }
+        ],
+        initialSelection: "gs8"
+      };
+
+      /* ====================================================================
+         3. Hill-Climb Mode: State Graph & Sequence
+         ==================================================================== */
+      var HILL_GRAPH = {
+        title: "Hill-Climb Mode: A/A Calibration, AB/BA Interleaving & Verdicts",
+        subtitle: "runtime.ts · scheduler.ts · judge.ts · stats.ts · reduce.ts",
+        viewBox: [0, 0, 980, 460],
+        groups: [
+          { id: "hg-cal", label: "1. Calibration & Baseline", x: 14, y: 14, w: 214, h: 432 },
+          { id: "hg-meas", label: "2. Candidate & AB/BA Interleaving", x: 244, y: 14, w: 316, h: 432 },
+          { id: "hg-judge", label: "3. Statistical Judge & Advisor Outcomes", x: 576, y: 14, w: 390, h: 432 }
+        ],
+        nodes: [
+          {
+            id: "hc_boot_aa",
+            label: "Boot Judge A/A",
+            sublabel: "verifyJudge (fail-closed)",
+            x: 32, y: 54, w: 178, h: 58,
+            tone: "good",
+            badge: "startup gate",
+            details: {
+              summary: "registerDefaultJudge registers thermite-stat-judge (1.0.0) and executes calibrateAA() on 3 synthetic 4-sample blocks (alpha=0.05, maxFPR=0.10, maxNoiseFloor=0.25). Control boot aborts if !cal.ok.",
+              citations: ["packages/control/src/runtime.ts:263-267,3758-3767", "packages/control/src/engine/stats.ts:118-149"]
+            }
+          },
+          {
+            id: "hc_ep_base",
+            label: "Epoch Baseline / A/A",
+            sublabel: "12 legs (A/A) or 2 legs",
+            x: 32, y: 176, w: 178, h: 66,
+            tone: "working",
+            badge: "Tier 3 only",
+            details: {
+              summary: "Runs ONLY when run.epochBaseline.status === 'pending' for coordinatorEpoch. If calibrateAARuns matches, deletes flag and runs 3x2 pairs = 12 legs on baseCommitRef (runAACalibration); else 1 block = 2 legs. Runs hiddenCases, guards & noiseFloor > minEffect warnings (all non-blocking).",
+              risks: [
+                "F8 (High): On leg failure dispatches status: 'failed' + blockRun; on resume, status !== 'pending' skips baseline completely.",
+                "F15 (Medium): Baseline jobs bypass job.dispatched -> invisible to machine.activeJobs & infraCrashStreak.",
+                "F14 (Medium): calibrateAARuns deleted at line 2808 before leg 1 completes."
+              ],
+              citations: ["packages/control/src/runtime.ts:2672-3011"]
+            }
+          },
+          {
+            id: "hc_base_fail",
+            label: "Baseline Failed",
+            sublabel: "status='failed' + pause",
+            x: 32, y: 340, w: 178, h: 56,
+            tone: "wrong",
+            shape: "dashed",
+            details: {
+              summary: "Dispatches run.epoch_baseline_recorded { status: 'failed' } and pauses run. Resuming bypasses re-measurement (F8).",
+              citations: ["packages/control/src/runtime.ts:2832-2849"]
+            }
+          },
+          {
+            id: "hc_patch",
+            label: "Candidate Patch",
+            sublabel: "runWorkerTrial on baseRef",
+            x: 266, y: 54, w: 276, h: 58,
+            tone: "working",
+            details: {
+              summary: "Creates detached worktree on championAttemptId ?? epochBaseCommitRef ?? 'HEAD', runs worker turn with editable_paths & Dockerfile walls, commits candidateRef, and dispatches attempt.submitted.",
+              citations: ["packages/control/src/engine/scheduler.ts:1190-1202"]
+            }
+          },
+          {
+            id: "hc_abba",
+            label: "AB / BA Paired Blocks",
+            sublabel: "4 blocks = 8 legs + drain",
+            x: 266, y: 162, w: 276, h: 64,
+            tone: "accent",
+            badge: "interleaved",
+            details: {
+              summary: "scheduleInterleavedBlocks(4) alternates ['AB','BA','AB','BA']. Each leg checks assertDevicesDrained, executes kind:'measure', awaits waitForDevicesDrained, and runs normalizeMetrics(metrics, score.metric). Aborts early if any leg fails or lacks primary.",
+              citations: ["packages/control/src/engine/scheduler.ts:466-470,1102-1144", "packages/control/src/runtime.ts:623-673,2431-2432"]
+            }
+          },
+          {
+            id: "hc_heldout",
+            label: "Held-Out Cases & Pack",
+            sublabel: "hiddenCases + packMetrics",
+            x: 266, y: 276, w: 276, h: 62,
+            tone: "working",
+            details: {
+              summary: "Iterates snapshot.hiddenCases on candidateRef (role: 'held_out'); any failure sets heldOutOk = 0. packMetrics bundles b_0..b_k, c_0..c_k, averaged extras, direction_max, and min_effect.",
+              risks: [
+                "F12 (Medium): packMetrics never forwards score.equivalenceBand or Bonferroni looks."
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:696-711,1146-1180"]
+            }
+          },
+          {
+            id: "hc_stat",
+            label: "evalHillClimb",
+            sublabel: "heldOut -> guards -> t-CI",
+            x: 266, y: 374, w: 276, h: 54,
+            tone: "accent",
+            details: {
+              summary: "Checks heldOutOk === 0 -> regress, evaluateGuards -> regress, pairedLogRatios (>0) -> invalid on error, Student's t CI + Bonferroni + minEffect + equivalenceBand.",
+              citations: ["packages/control/src/engine/judge.ts:150-242", "packages/control/src/engine/stats.ts:74-112"]
+            }
+          },
+          {
+            id: "hc_improve",
+            label: "improve -> Auditor",
+            sublabel: "ciLow>0 & mean>=minE",
+            x: 592, y: 54, w: 174, h: 60,
+            tone: "good",
+            details: {
+              summary: "Statistically significant improvement meeting minEffect. Triggers inline auditor (candidate_audit) via reducer pendingAudits.",
+              citations: ["packages/control/src/engine/stats.ts:106-109", "packages/core/src/machine/reduce.ts:716-720"]
+            }
+          },
+          {
+            id: "hc_champ",
+            label: "Champion",
+            sublabel: "baseRef++ & git-sync",
+            x: 782, y: 54, w: 170, h: 60,
+            tone: "good",
+            badge: "strategist",
+            details: {
+              summary: "If auditor does not hold the attempt, dispatches attempt.promoted: updates championAttemptId (advancing baseRef for next attempt), triggers strategist (attempt_promoted), and invokes git-sync.",
+              risks: ["F5: Stale-epoch noop still emits promoted: true in KB & live events."],
+              citations: ["packages/control/src/engine/scheduler.ts:1080-1100", "packages/core/src/machine/reduce.ts:730-746"]
+            }
+          },
+          {
+            id: "hc_regress",
+            label: "regress -> Strategist",
+            sublabel: "heldOut | guard | ciHigh < 0",
+            x: 592, y: 186, w: 360, h: 58,
+            tone: "wrong",
+            details: {
+              summary: "Triggered by held-out failure, guard violation, or ciHigh < 0. Not promoted; reducer triggers strategist (attempt_regressed, subject to 60s advisorCooldownMs).",
+              citations: ["packages/control/src/engine/judge.ts:162-210", "packages/core/src/machine/reduce.ts:715-722"]
+            }
+          },
+          {
+            id: "hc_neutral",
+            label: "neutral",
+            sublabel: "equivalenceBand | inconclusive | n<2",
+            x: 592, y: 282, w: 360, h: 54,
+            tone: "neutral",
+            details: {
+              summary: "CI lies within [-eq, +eq] (within_equivalence_band) or straddles 0 / below minEffect (inconclusive), or n < 2. No advisor triggered, champion unchanged.",
+              citations: ["packages/control/src/engine/stats.ts:95-109"]
+            }
+          },
+          {
+            id: "hc_invalid",
+            label: "invalid",
+            sublabel: "empty | mismatch | <=0 | NaN",
+            x: 592, y: 374, w: 360, h: 54,
+            tone: "needs",
+            details: {
+              summary: "Empty/mismatched b_i/c_i arrays or non-positive/NaN primary values causing pairedLogRatios to throw. No advisor triggered; champion unchanged.",
+              citations: ["packages/control/src/engine/judge.ts:211-241"]
+            }
+          }
+        ],
+        edges: [
+          { id: "he1", from: "hc_boot_aa", to: "hc_ep_base", label: "if epochBaseline pending", tone: "working" },
+          { id: "he2", from: "hc_boot_aa", to: "hc_patch", label: "initial run (no pending base)", tone: "good", curve: -18 },
+          { id: "he3", from: "hc_ep_base", to: "hc_patch", label: "measured", tone: "good" },
+          { id: "he4", from: "hc_ep_base", to: "hc_base_fail", label: "leg err / fail", tone: "wrong" },
+          { id: "he5", from: "hc_base_fail", to: "hc_patch", label: "resume skips base (F8)", tone: "wrong", dashed: true, curve: 18 },
+          { id: "he6", from: "hc_patch", to: "hc_abba", label: "attempt.submitted", tone: "working" },
+          { id: "he7", from: "hc_abba", to: "hc_heldout", label: "8 legs OK", tone: "accent" },
+          { id: "he8", from: "hc_heldout", to: "hc_stat", label: "packMetrics", tone: "working" },
+          { id: "he9", from: "hc_stat", to: "hc_improve", label: "improve", tone: "good", curve: -22 },
+          { id: "he10", from: "hc_improve", to: "hc_champ", label: "!held", tone: "good" },
+          { id: "he11", from: "hc_stat", to: "hc_regress", label: "regress", tone: "wrong", curve: -8 },
+          { id: "he12", from: "hc_stat", to: "hc_neutral", label: "neutral", tone: "neutral" },
+          { id: "he13", from: "hc_stat", to: "hc_invalid", label: "invalid", tone: "needs" }
+        ],
+        initialSelection: { type: "node", id: "hc_stat" }
+      };
+
+      var HILL_SEQUENCE = {
+        title: "Hill-Climb Interleaved AB/BA Measurement & Promotion Sequence",
+        subtitle: "Coordinator <-> Scheduler <-> Runner (AB/BA + Held-Out) <-> Stat Judge <-> Reducer/Advisors",
+        participants: [
+          { id: "coord", label: "Coordinator", sublabel: "runtime.ts", tone: "accent" },
+          { id: "sched", label: "Scheduler", sublabel: "scheduler.ts", tone: "working" },
+          { id: "runner", label: "Runner", sublabel: "NATS JOBS", tone: "neutral" },
+          { id: "judge", label: "Stat Judge", sublabel: "judge/stats.ts", tone: "good" },
+          { id: "core", label: "Reducer / Adv", sublabel: "reduce.ts", tone: "needs" }
+        ],
+        messages: [
+          {
+            id: "hs1", from: "coord", to: "runner", group: "Phase 1: Optional Epoch Baseline (Tier 3 Only)",
+            label: "Epoch Baseline (2 legs or 12-leg A/A)",
+            sublabel: "Direct runJob (bypasses job.dispatched — F15)", tone: "needs", dashed: true,
+            details: {
+              plane: "NATS JOBS (untracked in state.jobs)",
+              summary: "When epochBaseline.status === 'pending', runs 12 legs if calibrateAARuns matches or 2 legs otherwise, plus hiddenCases and non-blocking guard/noise warnings.",
+              risks: ["F15: Invisible to machine.activeJobs and infraCrashStreak.", "F8: Failure sets status='failed' and is skipped on resume."],
+              citations: ["packages/control/src/runtime.ts:2672-3011"]
+            }
+          },
+          {
+            id: "hs2", from: "coord", to: "sched", group: "Phase 2: Worker Patch & Interleaved AB/BA",
+            label: "runHillClimbAttempt(baseRef, blocks=4)",
+            sublabel: "runWorkerTrial -> attempt.submitted", tone: "working",
+            details: {
+              plane: "Control Worktree",
+              summary: "Runs worker turn on current championAttemptId (or epochBaseCommitRef), validates walls, commits candidateRef, dispatches attempt.submitted.",
+              citations: ["packages/control/src/engine/scheduler.ts:1190-1202"]
+            }
+          },
+          {
+            id: "hs3", from: "sched", to: "runner",
+            label: "measureInterleaved: [AB, BA, AB, BA] (8 legs)",
+            sublabel: "assertDevicesDrained -> measure -> waitForDevicesDrained", tone: "accent",
+            details: {
+              plane: "NATS JetStream JOBS",
+              summary: "Executes alternating baseline/candidate legs with buildJobCommand template expansion and normalizeMetrics(score.metric). Aborts measurement early if any leg fails or omits primary.",
+              citations: ["packages/control/src/engine/scheduler.ts:1102-1144", "packages/control/src/runtime.ts:623-673"]
+            }
+          },
+          {
+            id: "hs4", from: "sched", to: "runner",
+            label: "Held-Out Cases (snapshot.hiddenCases)",
+            sublabel: "role: 'held_out' on candidateRef", tone: "working",
+            details: {
+              plane: "NATS JetStream JOBS",
+              summary: "Runs every hidden case on candidateRef; any non-ok outcome or passed === false sets heldOutOk = 0.",
+              citations: ["packages/control/src/engine/scheduler.ts:1146-1163"]
+            }
+          },
+          {
+            id: "hs5", from: "sched", to: "judge", group: "Phase 3: Statistical Verdict & Promotion",
+            label: "packMetrics -> evalHillClimb",
+            sublabel: "heldOut -> guards -> paired log-ratio -> Student t CI", tone: "good",
+            details: {
+              plane: "JudgePlugin",
+              summary: "Packs b_i/c_i, averaged extra metrics, heldOutOk, direction_max, and min_effect. Computes two-sided p-value (regIncBeta) and critical t (80-iteration bisection).",
+              risks: ["F12: equivalenceBand (0.01) and looks (1) are never forwarded from manifest."],
+              citations: ["packages/control/src/engine/scheduler.ts:696-711", "packages/control/src/engine/judge.ts:150-242", "packages/control/src/engine/stats.ts:74-112"]
+            }
+          },
+          {
+            id: "hs6", from: "sched", to: "core",
+            label: "attempt.judged(improve | regress | neutral | invalid)",
+            sublabel: "improve -> inline auditor | regress -> strategist", tone: "accent",
+            details: {
+              plane: "ControlRecord + Inline Advisor",
+              summary: "improve adds tid to pendingAudits and runs auditor synchronously inside dispatch; regress triggers strategist (60s cooldown); neutral/invalid trigger no advisor.",
+              citations: ["packages/control/src/engine/scheduler.ts:719-746,1220-1235", "packages/core/src/machine/reduce.ts:715-722"]
+            }
+          },
+          {
+            id: "hs7", from: "sched", to: "core",
+            label: "attempt.promoted (if improve && !held)",
+            sublabel: "championAttemptId = aid -> strategist + git-sync", tone: "good",
+            details: {
+              plane: "ControlRecord + PluginHost",
+              summary: "Advances championAttemptId (new baseRef for subsequent attempts), triggers strategist(attempt_promoted), and invokes git-sync via scheduler.ts:722.",
+              citations: ["packages/control/src/engine/scheduler.ts:722-723,1080-1100", "packages/core/src/machine/reduce.ts:730-746"]
+            }
+          }
+        ],
+        initialSelection: "hs5"
+      };
+
+      /* ====================================================================
+         4. Research Mode: State Graph
+         ==================================================================== */
+      var RESEARCH_GRAPH = {
+        title: "Research Mode: SSRF Seed Archive, Verbatim Quotes & Unreachable Oscillation",
+        subtitle: "runtime.ts:2117-2219 · research.ts · ssrf.ts · scheduler.ts:1596-1711 · breakers.ts:192-235",
+        viewBox: [0, 0, 940, 440],
+        groups: [
+          { id: "rg-seed", label: "1. Fast-Path & SSRF Seed Archival", x: 14, y: 14, w: 280, h: 412 },
+          { id: "rg-turn", label: "2. Research Turn & Quote Verification", x: 312, y: 14, w: 302, h: 412 },
+          { id: "rg-out", label: "3. Rounds, Breaker, Judge & KB", x: 632, y: 14, w: 294, h: 412 }
+        ],
+        nodes: [
+          {
+            id: "r_entry",
+            label: "devicePolicy === 'none'",
+            sublabel: "Bypasses runner / mirror / lanes",
+            x: 34, y: 54, w: 240, h: 56,
+            tone: "accent",
+            details: {
+              summary: "Coordinator takes the device-free research fast-path without runner machine selection, bare repo mirror, judge snapshot, or multi-lane loop.",
+              risks: ["F13: Never checks needsCoordinatorRestart on Tier 3 edits during execution."],
+              citations: ["packages/control/src/runtime.ts:2117-2132"]
+            }
+          },
+          {
+            id: "r_base",
+            label: "Pending Epoch Baseline",
+            sublabel: "fetchAndArchiveSeeds #1",
+            x: 34, y: 164, w: 240, h: 58,
+            tone: "needs",
+            shape: "dashed",
+            badge: "double fetch",
+            details: {
+              summary: "If epochBaseline.status === 'pending' for coordinatorEpoch, re-fetches all seeds and dispatches run.epoch_baseline_recorded ('measured' or 'failed' + blockRun).",
+              risks: ["F13 (Medium): Immediately afterward, runResearchSession fetches every seed a second time."],
+              citations: ["packages/control/src/runtime.ts:2133-2178"]
+            }
+          },
+          {
+            id: "r_ssrf",
+            label: "SSRF Wall & Archive",
+            sublabel: "DNS all-IP · 5 redirects · 512 KiB",
+            x: 34, y: 284, w: 240, h: 66,
+            tone: "good",
+            badge: "verified wall",
+            details: {
+              summary: "createSsrfSafeFetch blocks non-HTTP(S), localhost, private/reserved IPv4 & IPv6, checks dns.lookup({ all: true }), enforces manual redirects (max 5) stripping auth/cookie cross-origin, bounds body to 512 KiB / 15s, strips HTML, hashes to src_<sha256[0..12]>.",
+              citations: ["packages/control/src/walls/ssrf.ts:1-92", "packages/control/src/engine/research.ts:34-117"]
+            }
+          },
+          {
+            id: "r_turn",
+            label: "LLM Research Turn",
+            sublabel: "list/read_source + record_citation",
+            x: 334, y: 62, w: 258, h: 64,
+            tone: "working",
+            badge: "missing guards",
+            details: {
+              summary: "Allocates aid = <runId>:report (or :2, :3...). Provides list_sources, read_source, record_citation, and KB tools. Dispatches attempt.submitted (commitRef: '') and usage.recorded.",
+              risks: [
+                "F13 (Medium): Ignores turn.abortedBySwitch and stopReason === 'error' | 'cancelled' — a failed turn still submits, judges, and completes the run!",
+                "F13 (Medium): Omits campaignRevision, judgeEpoch, and judgeDigest provenance on submitted/judged."
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:656-679,1601-1638"]
+            }
+          },
+          {
+            id: "r_verify",
+            label: "Verbatim Quote Check",
+            sublabel: "len >= 8 & normWs substring",
+            x: 334, y: 186, w: 258, h: 60,
+            tone: "good",
+            details: {
+              summary: "verifyCitations combines tool-collected citations and rounds[].citations. verifyQuote collapses whitespace and requires quote.length >= 8 verbatim match inside archived source text; splits into verified[] and rejected[].",
+              citations: ["packages/control/src/engine/research.ts:118-139", "packages/control/src/engine/scheduler.ts:1639-1640"]
+            }
+          },
+          {
+            id: "r_round",
+            label: "Hardcoded Single Round",
+            sublabel: "hyp-1 · 'support' · 'medium'",
+            x: 334, y: 310, w: 258, h: 64,
+            tone: "wrong",
+            badge: "F12 bug",
+            details: {
+              summary: "runtime.ts:2182-2198 passes a single hardcoded round [{ hypothesisId: 'hyp-1', decision: 'support', certainty: 'medium' }] and never reads Tier-2 maxRounds.",
+              risks: [
+                "F12 (Medium): Hardcoded single round makes detectResearchOscillation (requires >= 3 rounds) unreachable in production."
+              ],
+              citations: ["packages/control/src/runtime.ts:2182-2198", "packages/control/src/engine/scheduler.ts:1641-1644"]
+            }
+          },
+          {
+            id: "r_osc",
+            label: "Oscillation Breaker",
+            sublabel: "stalled + research_oscillation",
+            x: 654, y: 62, w: 250, h: 60,
+            tone: "needs",
+            shape: "dashed",
+            badge: "unreachable",
+            details: {
+              summary: "Core breaker triggers when >= 3 rounds have non-ascending certainty rank and a repeating non-adjacent decision. Unreachable from runtime.ts due to single hardcoded round.",
+              citations: ["packages/core/src/machine/breakers.ts:192-235"]
+            }
+          },
+          {
+            id: "r_rev",
+            label: "Reviewer Advisor",
+            sublabel: "research_round_recorded (60s cd)",
+            x: 654, y: 174, w: 250, h: 58,
+            tone: "working",
+            details: {
+              summary: "Dispatched inline by scheduler.ts:dispatch when hypothesis does not stall (subject to 60s advisorCooldownMs).",
+              risks: ["F10: Plain-text fallback yields 'note'."],
+              citations: ["packages/core/src/machine/breakers.ts:224-233", "packages/control/src/engine/scheduler.ts:724-743"]
+            }
+          },
+          {
+            id: "r_report",
+            label: "Report -> evalResearch -> KB",
+            sublabel: "completed('research_completed')",
+            x: 654, y: 292, w: 250, h: 72,
+            tone: "good",
+            shape: "terminal",
+            badge: "no auditor",
+            details: {
+              summary: "synthesizeResearchReport formats Markdown; evalResearch passes iff verifiedQuotes >= 1 && fabricatedQuotes === 0 && sourcesArchived >= 1 (does NOT trigger auditor). onRecordResearch archives sources & report into KB, then runtime.ts marks run completed.",
+              citations: ["packages/control/src/engine/research.ts:140-157", "packages/control/src/engine/judge.ts:272-283", "packages/control/src/runtime.ts:2065-2097,2204-2212"]
+            }
+          }
+        ],
+        edges: [
+          { id: "re1", from: "r_entry", to: "r_base", label: "if pending baseline", tone: "needs", dashed: true },
+          { id: "re2", from: "r_entry", to: "r_ssrf", label: "direct", tone: "good", curve: -64, labelOffset: [-26, 0] },
+          { id: "re3", from: "r_base", to: "r_ssrf", label: "double fetch (F13)", tone: "wrong", dashed: true },
+          { id: "re4", from: "r_ssrf", to: "r_turn", label: "archived sources", tone: "working", curve: -18 },
+          { id: "re5", from: "r_turn", to: "r_verify", label: "collected citations", tone: "good" },
+          { id: "re6", from: "r_verify", to: "r_round", label: "research.round_recorded", tone: "wrong" },
+          { id: "re7", from: "r_round", to: "r_osc", label: ">=3 rounds (unreachable)", tone: "needs", dashed: true, curve: -22 },
+          { id: "re8", from: "r_round", to: "r_rev", label: "not stalled", tone: "working" },
+          { id: "re9", from: "r_rev", to: "r_report", label: "synthesize + judge + KB", tone: "good" }
+        ],
+        initialSelection: { type: "node", id: "r_round" }
+      };
+
+      /* ====================================================================
+         5. Teacher Bootstrap & Edit Tiers Graphs
+         ==================================================================== */
+      var BOOTSTRAP_GRAPH = {
+        title: "Teacher Bootstrap Lifecycle (bootstrap.ts + handlers.ts)",
+        subtitle: "activeBootstraps · pendingBootstrapRestarts · strict YAML gate",
+        viewBox: [0, 0, 960, 360],
+        nodes: [
+          {
+            id: "bs_start",
+            label: "runs.start",
+            sublabel: "needsTeacherBootstrap",
+            x: 20, y: 140, w: 186, h: 60,
+            tone: "accent",
+            details: {
+              summary: "Triggers when (runtime.bootstrap === true && supportsBootstrapRuntime), OR hill_climb has objective without run, OR goal has objective without goals/run. Dispatches run.created { initialStatus: 'bootstrapping', bootstrap: { status: 'running', attempt: 1 } }.",
+              citations: ["packages/core/src/campaign/yaml.ts:816-827", "packages/control/src/runtime.ts:3396-3398"]
+            }
+          },
+          {
+            id: "bs_boot",
+            label: "bootstrapping",
+            sublabel: "Teacher read-only turn",
+            x: 248, y: 140, w: 206, h: 64,
+            tone: "working",
+            badge: "activeBootstraps",
+            details: {
+              summary: "Mirrors repo into detached worktree + jailed wall zone; runs single read-only Teacher advisor session (list_files, read_file, propose_campaign_config, read-only KB & BootstrapExtension); renders complete YAML (stripping runtime.bootstrap/guidance, filtering runtime.dockerfile from editable_paths) and validates strictly.",
+              risks: ["F17: Explicit user device: cpu is indistinguishable from default 'cpu' and can be overridden by Teacher's proposed.device."],
+              citations: ["packages/control/src/engine/bootstrap.ts:252-441,563-639,931-1347"]
+            }
+          },
+          {
+            id: "bs_prop",
+            label: "awaiting_confirmation",
+            sublabel: "status = 'proposed'",
+            x: 502, y: 54, w: 204, h: 62,
+            tone: "good",
+            details: {
+              summary: "Entered via run.bootstrap_proposed. Operator reviews generated YAML, editable_paths warnings, and runtime mount plan, and may edit overrides before confirming or retrying.",
+              citations: ["packages/control/src/engine/bootstrap.ts:1328-1333"]
+            }
+          },
+          {
+            id: "bs_fail",
+            label: "awaiting_confirmation",
+            sublabel: "status = 'failed'",
+            x: 502, y: 234, w: 204, h: 62,
+            tone: "wrong",
+            details: {
+              summary: "Entered via run.bootstrap_failed on any non-abort error during Teacher session or strict YAML validation. Operator can retry with feedback or supply manual YAML to confirm.",
+              citations: ["packages/control/src/engine/bootstrap.ts:948-957"]
+            }
+          },
+          {
+            id: "bs_run",
+            label: "running",
+            sublabel: "stopBootstrap -> runLoop",
+            x: 752, y: 140, w: 184, h: 64,
+            tone: "good",
+            shape: "terminal",
+            badge: "rev +1",
+            details: {
+              summary: "runs.confirm_bootstrap merges optional yaml/runtime/patch overrides, rejects unresolved runtime.bootstrap: true, checks assertComputePool(checkHeadroomOnAttached: true), sets judgeContractDigest, resets advisorsPaused/infraCrashStreak, and starts coordinator.",
+              risks: ["F17: bootstrapLogBuffer is not cleared on bootstrap_confirmed (only on retry or closed)."],
+              citations: ["packages/control/src/door/handlers.ts:2779-2888", "packages/core/src/machine/reduce.ts:441-493", "packages/control/src/runtime.ts:3408-3410"]
+            }
+          }
+        ],
+        edges: [
+          { id: "be1", from: "bs_start", to: "bs_boot", label: "run.created", tone: "accent" },
+          { id: "be2", from: "bs_boot", to: "bs_prop", label: "run.bootstrap_proposed", tone: "good", curve: -16 },
+          { id: "be3", from: "bs_boot", to: "bs_fail", label: "run.bootstrap_failed", tone: "wrong", curve: 16 },
+          { id: "be4", from: "bs_prop", to: "bs_boot", label: "retry_bootstrap", tone: "needs", curve: -32, labelOffset: [0, -10] },
+          { id: "be5", from: "bs_fail", to: "bs_boot", label: "retry_bootstrap", tone: "needs", curve: 32, labelOffset: [0, 10] },
+          { id: "be6", from: "bs_boot", to: "bs_boot", label: "retry while active (pendingBootstrapRestarts)", tone: "working", selfLoop: "top" },
+          { id: "be7", from: "bs_prop", to: "bs_run", label: "confirm_bootstrap", tone: "good", curve: -12 },
+          { id: "be8", from: "bs_fail", to: "bs_run", label: "confirm (manual yaml)", tone: "working", dashed: true, curve: 12 }
+        ],
+        initialSelection: { type: "node", id: "bs_boot" }
+      };
+
+      var TIERS_GRAPH = {
+        title: "Campaign Edit Tiers 1–4 Classification & Epoch Cutover Flow",
+        subtitle: "handlers.ts:2226-2778 · diff.ts:98-276 · reduce.ts:271-381 · runtime.ts:2505-3011",
+        viewBox: [0, 0, 940, 410],
+        nodes: [
+          {
+            id: "t_in",
+            label: "runs.update_campaign",
+            sublabel: "64 KiB · secrets · rev",
+            x: 20, y: 166, w: 196, h: 64,
+            tone: "accent",
+            badge: "F11 race",
+            details: {
+              summary: "Rejects closed/completed/bootstrapping/awaiting_confirmation runs. Validates size, secrets/URL creds, expectedRevision, strict YAML, and runs classifyCampaignDiff.",
+              risks: ["F11 (High): expectedRevision check and kb.setRunScope run BEFORE serialized record.dispatch(), creating a non-atomic RMW race."],
+              citations: ["packages/control/src/door/handlers.ts:2226-2692"]
+            }
+          },
+          {
+            id: "t_4",
+            label: "Tier 4: Immutable",
+            sublabel: "VALIDATION_ERROR (400)",
+            x: 268, y: 26, w: 192, h: 54,
+            tone: "wrong",
+            shape: "terminal",
+            details: {
+              summary: "mode, repo, kit, knowledge.collectionId, campaignId, repoId, or base_ref (when attempts exist) are always rejected.",
+              citations: ["packages/core/src/campaign/diff.ts:98-140", "packages/control/src/door/handlers.ts:2387-2393"]
+            }
+          },
+          {
+            id: "t_1",
+            label: "Tier 1: Runtime",
+            sublabel: "models · resources · git",
+            x: 268, y: 110, w: 192, h: 58,
+            tone: "good",
+            details: {
+              summary: "Applies configPatch + campaignRevision + 1 with no epoch bump. apply_now aborts active worker turns; resources change triggers coordinator restart via laneTopologyKey.",
+              citations: ["packages/core/src/campaign/diff.ts:195-211", "packages/control/src/door/handlers.ts:2596-2657"]
+            }
+          },
+          {
+            id: "t_2",
+            label: "Tier 2: Scope",
+            sublabel: "hot-reload + recovery",
+            x: 268, y: 202, w: 192, h: 62,
+            tone: "working",
+            badge: "in-place",
+            details: {
+              summary: "Hot-reloaded by refreshManifest without coordinator restart. Supports resolveBlockingNeeds (build_loop -> override; no-attempt custom -> dismiss; excludes audit_hold/audit_timeout/approval) and resume: true.",
+              citations: ["packages/control/src/door/handlers.ts:256-262,2721-2752", "packages/control/src/runtime.ts:1951-1960"]
+            }
+          },
+          {
+            id: "t_3",
+            label: "Tier 3: Judge",
+            sublabel: "edit_judge + epoch++",
+            x: 268, y: 304, w: 192, h: 66,
+            tone: "needs",
+            badge: "audit row",
+            details: {
+              summary: "Requires runs:edit_judge and confirmComparabilityBreak if epochBumped. Writes thermite_audit row, archives champion to epochChampions, sets epochBaseline:'pending', resets build_loop lanes (VER-04), sets pendingArtifactSync on mount diff, and sets calibrateAARuns before dispatch.",
+              citations: ["packages/control/src/door/handlers.ts:2536-2710", "packages/core/src/machine/reduce.ts:290-379"]
+            }
+          },
+          {
+            id: "t_restart",
+            label: "Coordinator Restart",
+            sublabel: "epoch / digest mismatch",
+            x: 518, y: 304, w: 182, h: 66,
+            tone: "accent",
+            details: {
+              summary: "Lanes detect judgeEpoch or judgeContractDigest change, exit cleanly, clean up old snapshot, and re-enter via pendingRestarts.",
+              citations: ["packages/control/src/runtime.ts:3050-3059,3334-3345"]
+            }
+          },
+          {
+            id: "t_sync",
+            label: "Artifact Resync",
+            sublabel: "pendingArtifactSync",
+            x: 744, y: 202, w: 178, h: 62,
+            tone: "working",
+            badge: "F9 wipe",
+            details: {
+              summary: "If runtime mounts changed, runs prepare_runtime across attached machines before epoch baseline.",
+              risks: ["F9 (High): Any runtime_prepare_updated('ready') clears pendingArtifactSync regardless of epoch or machineId."],
+              citations: ["packages/control/src/runtime.ts:2505-2670", "packages/core/src/machine/reduce.ts:535-536"]
+            }
+          },
+          {
+            id: "t_base",
+            label: "Epoch Baseline",
+            sublabel: "2 / 12-leg A/A / seeds",
+            x: 744, y: 304, w: 178, h: 66,
+            tone: "good",
+            badge: "F8 skip",
+            details: {
+              summary: "Measures new epoch baseline on baseCommitRef (or re-fetches seeds in Research mode) and dispatches run.epoch_baseline_recorded.",
+              risks: ["F8 (High): If baseline fails (status: 'failed'), resuming skips re-measurement permanently."],
+              citations: ["packages/control/src/runtime.ts:2673-3011"]
+            }
+          }
+        ],
+        edges: [
+          { id: "te1", from: "t_in", to: "t_4", label: "immutable", tone: "wrong", curve: -18 },
+          { id: "te2", from: "t_in", to: "t_1", label: "runtimeFields", tone: "good" },
+          { id: "te3", from: "t_in", to: "t_2", label: "scopeFields", tone: "working" },
+          { id: "te4", from: "t_in", to: "t_3", label: "judgeFields", tone: "needs", curve: 18 },
+          { id: "te5", from: "t_1", to: "t_restart", label: "resources topology change", tone: "working", dashed: true, curve: -20 },
+          { id: "te6", from: "t_3", to: "t_restart", label: "epoch++ / digest", tone: "accent" },
+          { id: "te7", from: "t_restart", to: "t_sync", label: "if mounts diffed", tone: "working", curve: -12 },
+          { id: "te8", from: "t_sync", to: "t_base", label: "ready", tone: "good" },
+          { id: "te9", from: "t_restart", to: "t_base", label: "no mount diff", tone: "good" }
+        ],
+        initialSelection: { type: "node", id: "t_3" }
+      };
+
+      /* ====================================================================
+         6. Promotion & Git-Sync: State Graph & Filterable Table
+         ==================================================================== */
+      var PROMO_GRAPH = {
+        title: "Promotion, Audit Hold/Timeout, Manual Overrides & git-sync",
+        subtitle: "reduce.ts · breakers.ts · handlers.ts:3002-3028 · plugins/git-sync/*.ts",
+        viewBox: [0, 0, 960, 460],
+        groups: [
+          { id: "pg-att", label: "Attempt & Audit Lifecycle (Core)", x: 14, y: 14, w: 624, h: 432 },
+          { id: "pg-git", label: "git-sync Plugin (onChampion)", x: 656, y: 14, w: 290, h: 432 }
+        ],
+        nodes: [
+          {
+            id: "p_sub",
+            label: "submitted",
+            sublabel: "attempt.submitted",
+            x: 30, y: 54, w: 152, h: 52,
+            tone: "neutral",
+            details: {
+              summary: "Candidate committed to bare mirror and awaiting measurement/judging.",
+              citations: ["packages/core/src/machine/reduce.ts:650-667"]
+            }
+          },
+          {
+            id: "p_judged",
+            label: "judged + pending",
+            sublabel: "improve | goal pass",
+            x: 220, y: 54, w: 194, h: 56,
+            tone: "working",
+            details: {
+              summary: "attempt.judged adds aid to run.pendingAudits and emits trigger_advisor(auditor). Automatic path runs auditor inline inside scheduler.ts:dispatch.",
+              citations: ["packages/core/src/machine/reduce.ts:668-720"]
+            }
+          },
+          {
+            id: "p_held",
+            label: "held",
+            sublabel: "audit_hold | timeout",
+            x: 220, y: 204, w: 194, h: 60,
+            tone: "needs",
+            badge: "F3 timeout dead",
+            details: {
+              summary: "Entered when auditor emits defect/gaming (opens audit_hold Need) or when clock.tick >= deadlineAt with onAuditTimeout === 'need_owner' (opens audit_timeout Need).",
+              risks: ["F3 (Critical): clock.tick is never dispatched in production — audit_timeout never fires."],
+              citations: ["packages/core/src/machine/breakers.ts:237-299"]
+            }
+          },
+          {
+            id: "p_dec",
+            label: "declined",
+            sublabel: "reject / dismiss",
+            x: 30, y: 208, w: 152, h: 52,
+            tone: "wrong",
+            shape: "terminal",
+            details: {
+              summary: "Terminal attempt status when operator rejects or dismisses an audit_hold / audit_timeout Need.",
+              citations: ["packages/core/src/machine/reduce.ts:785-801"]
+            }
+          },
+          {
+            id: "p_rejudge",
+            label: "attempts.rejudge",
+            sublabel: "rejudge:<aid>:<seq>",
+            x: 30, y: 344, w: 164, h: 64,
+            tone: "wrong",
+            shape: "dashed",
+            badge: "CRITICAL F2",
+            details: {
+              summary: "Dispatches attempt.rejudge_requested. Reducer's scheduleRejudgeJob emits a bare dispatch_job missing command, steps, repoUrl, jobToken, runtime, and limits, ignoring device/resources, and nothing judges its result.",
+              risks: ["F2 (Critical): Bare rejudge:* JobSpec leaks straight onto NATS; engine.rejudgeAttempt is dead code."],
+              citations: ["packages/control/src/door/handlers.ts:3002-3007", "packages/core/src/machine/breakers.ts:113-133", "packages/control/src/runtime.ts:1602-1605"]
+            }
+          },
+          {
+            id: "p_inv",
+            label: "invalidated",
+            sublabel: "clears championId",
+            x: 226, y: 348, w: 182, h: 56,
+            tone: "wrong",
+            shape: "terminal",
+            badge: "F16 non-FF",
+            details: {
+              summary: "attempts.invalidate sets status = 'invalidated', clears pendingNeedId, and clears run.championAttemptId if it matched.",
+              risks: ["F16 (Medium): Promoting a sibling attempt afterward fails fast-forward-only git push on the same branch."],
+              citations: ["packages/control/src/door/handlers.ts:3008-3012", "packages/core/src/machine/reduce.ts:747-753"]
+            }
+          },
+          {
+            id: "p_promo",
+            label: "promoted",
+            sublabel: "championId = aid",
+            x: 458, y: 128, w: 162, h: 64,
+            tone: "good",
+            badge: "CRITICAL F1",
+            details: {
+              summary: "Updates championAttemptId, clears pendingAudits[aid], emits strategist & sync_git effects. Auto-promotion calls pluginHost.emitEvent('attempt.promoted') at scheduler.ts:722; manual promotions.approve calls record.dispatch directly and skips git-sync & strategist!",
+              risks: ["F1 (Critical): Manual promotions.approve NEVER triggers git-sync or post-promotion strategist."],
+              citations: ["packages/control/src/door/handlers.ts:3013-3028", "packages/control/src/engine/scheduler.ts:722-724", "packages/core/src/machine/reduce.ts:730-746"]
+            }
+          },
+          {
+            id: "g_none",
+            label: "onChampion: none",
+            sublabel: "local git update-ref only",
+            x: 678, y: 54, w: 246, h: 52,
+            tone: "neutral",
+            details: {
+              summary: "Updates refs/heads/<branch> locally in bare mirror and dispatches git.sync_finished { ok: true, ref }.",
+              citations: ["packages/control/src/plugins/git-sync/index.ts:412-425"]
+            }
+          },
+          {
+            id: "g_push",
+            label: "onChampion: push",
+            sublabel: "FF-only push + update-ref",
+            x: 678, y: 140, w: 246, h: 54,
+            tone: "good",
+            details: {
+              summary: "Fast-forward git push to resolved remote using scoped HTTPS extraHeader auth (allowedHosts-checked), then updates local ref.",
+              risks: ["F16: Non-FF push failure after invalidation; resolveBareRepoPath falls back to matmul-cpu.git on miss."],
+              citations: ["packages/control/src/plugins/git-sync/index.ts:426-440"]
+            }
+          },
+          {
+            id: "g_tag",
+            label: "onChampion: tag",
+            sublabel: "push branch + annotated tag",
+            x: 678, y: 228, w: 246, h: 54,
+            tone: "working",
+            details: {
+              summary: "Pushes branch + updates ref, then creates and pushes annotated tag thermite/<campaignId>/champ-<N+1>.",
+              risks: ["F16: Partial remote state if branch push succeeds and subsequent tag push fails."],
+              citations: ["packages/control/src/plugins/git-sync/index.ts:437-446"]
+            }
+          },
+          {
+            id: "g_pr",
+            label: "onChampion: pr",
+            sublabel: "GitHub / GitLab / Gitea PR/MR",
+            x: 678, y: 316, w: 246, h: 58,
+            tone: "accent",
+            details: {
+              summary: "Validates forge & token against allowedHosts before push; pushes branch + creates/updates PR/MR against gitPolicy.base || 'main' (manual redirects, scrubs all 4 forge secrets on error).",
+              citations: ["packages/control/src/plugins/git-sync/index.ts:447-478"]
+            }
+          },
+          {
+            id: "g_manual",
+            label: "sync_now / pull_bundle",
+            sublabel: "manual actions + incremental bundle",
+            x: 678, y: 394, w: 246, h: 42,
+            tone: "neutral",
+            details: {
+              summary: "git-sync.sync_now manually triggers syncChampion (workaround for F1); git-sync.pull_bundle creates verified full or sinceCommit..ref incremental git bundles confined inside bundlesDir.",
+              citations: ["packages/control/src/plugins/git-sync/index.ts:481-545", "packages/control/src/plugins/git-sync/pull.ts:124-183"]
+            }
+          }
+        ],
+        edges: [
+          { id: "pe1", from: "p_sub", to: "p_judged", label: "attempt.judged", tone: "working" },
+          { id: "pe2", from: "p_judged", to: "p_promo", label: "auto (!held)", tone: "good", curve: -18 },
+          { id: "pe3", from: "p_judged", to: "p_held", label: "defect/gaming | timeout", tone: "needs", curve: -16 },
+          { id: "pe4", from: "p_held", to: "p_judged", label: "needs.resolve(approve)", tone: "working", curve: -16 },
+          { id: "pe5", from: "p_held", to: "p_dec", label: "reject / dismiss", tone: "wrong" },
+          { id: "pe6", from: "p_judged", to: "p_promo", label: "promotions.approve (F1!)", tone: "wrong", dashed: true, curve: 26, labelOffset: [4, 10] },
+          { id: "pe7", from: "p_promo", to: "p_inv", label: "attempts.invalidate", tone: "wrong", curve: 14 },
+          { id: "pe8", from: "p_judged", to: "p_rejudge", label: "attempts.rejudge (F2)", tone: "wrong", dashed: true, curve: -22 },
+          { id: "pe9", from: "p_promo", to: "g_none", label: "auto only", tone: "neutral", curve: -10 },
+          { id: "pe10", from: "p_promo", to: "g_push", label: "auto only", tone: "good" },
+          { id: "pe11", from: "p_promo", to: "g_tag", label: "auto only", tone: "working" },
+          { id: "pe12", from: "p_promo", to: "g_pr", label: "auto only", tone: "accent", curve: 14 }
+        ],
+        initialSelection: { type: "node", id: "p_promo" }
+      };
+
+      var PROMO_GIT_ROWS = [
+        {
+          name: "Automatic Promotion (judgeAndPromote)",
+          cat: "promotion", status: "hazard",
+          guards: "verdict === 'improve'|'pass', !rejudgeOf, !held, reducer checks effectiveEpoch === run.judgeEpoch",
+          effect: "Updates championAttemptId, status='promoted', triggers strategist, emits pluginHost attempt.promoted -> git-sync.",
+          note: "Works on same-epoch; stale-epoch hits F5 split-brain.",
+          cites: ["packages/control/src/engine/scheduler.ts:722-724,1080-1100", "packages/core/src/machine/reduce.ts:730-746"]
+        },
+        {
+          name: "Auditor Hold (advisor.completed)",
+          cat: "promotion", status: "hazard",
+          guards: "ev.role === 'auditor' (VER-02), finding.kind in {'defect','gaming'}",
+          effect: "Clears pendingAudits[aid], marks attempt 'held', opens audit_hold Need, sets pendingNeedId.",
+          note: "Plain-text fallback becomes 'note' (fail-open F10).",
+          cites: ["packages/core/src/machine/breakers.ts:237-256", "packages/control/src/engine/advisors.ts:541-545"]
+        },
+        {
+          name: "Audit Timeout (clock.tick)",
+          cat: "promotion", status: "broken",
+          guards: "now >= pendingAudits[aid].deadlineAt; onAuditTimeout === 'need_owner' | 'proceed'",
+          effect: "Clears pendingAudits[aid]; if 'need_owner', opens synthetic audit_timeout Need & marks attempt 'held'.",
+          note: "CRITICAL F3: clock.tick is never dispatched in production.",
+          cites: ["packages/core/src/machine/reduce.ts:48-74", "packages/core/src/machine/breakers.ts:258-299"]
+        },
+        {
+          name: "needs.resolve (on held attempt)",
+          cat: "manual", status: "healthy",
+          guards: "Open Need referencing attemptId; PolicyGrant needs:write",
+          effect: "approve/override/resume -> attempt 'judged' (clears pendingNeedId, requires manual promotions.approve); reject/dismiss -> 'declined'.",
+          note: "Requires subsequent promotions.approve (which hits F1).",
+          cites: ["packages/core/src/machine/reduce.ts:785-801"]
+        },
+        {
+          name: "Manual promotions.approve",
+          cat: "manual", status: "broken",
+          guards: "Rejects held/invalidated/declined, pendingNeedId, or attEpoch !== runEpoch",
+          effect: "Dispatches attempt.promoted to ControlRecord -> updates championAttemptId in PG.",
+          note: "CRITICAL F1: Never calls pluginHost.emitEvent -> skips git-sync & strategist.",
+          cites: ["packages/control/src/door/handlers.ts:3013-3028", "packages/control/src/record/writer.ts:108-111"]
+        },
+        {
+          name: "Manual attempts.rejudge",
+          cat: "manual", status: "broken",
+          guards: "Attempt exists; PolicyGrant runs:write",
+          effect: "Dispatches attempt.rejudge_requested -> emits bare dispatch_job 'rejudge:<aid>:<seq>' onto NATS (or queues pendingRejudges).",
+          note: "CRITICAL F2: Unexecutable bare JobSpec; ignores device/resources; engine.rejudgeAttempt is dead code.",
+          cites: ["packages/control/src/door/handlers.ts:3002-3007", "packages/core/src/machine/breakers.ts:113-133", "packages/control/src/runtime.ts:1602-1605"]
+        },
+        {
+          name: "Manual attempts.invalidate",
+          cat: "manual", status: "hazard",
+          guards: "Attempt exists; PolicyGrant runs:write",
+          effect: "Sets status='invalidated', clears pendingNeedId, clears run.championAttemptId if matching.",
+          note: "F16: Subsequent sibling promotion breaks FF-only git push on same branch.",
+          cites: ["packages/control/src/door/handlers.ts:3008-3012", "packages/core/src/machine/reduce.ts:747-753"]
+        },
+        {
+          name: "git-sync · onChampion: 'none'",
+          cat: "gitsync", status: "healthy",
+          guards: "normalizeBranchRef; bare mirror resolved",
+          effect: "Local git update-ref refs/heads/<branch> <sha> -> dispatches git.sync_finished { ok: true, ref }.",
+          note: "Safe local ref update; note F16 matmul-cpu.git fallback on miss.",
+          cites: ["packages/control/src/plugins/git-sync/index.ts:412-425", "packages/control/src/runtime.ts:3770-3785"]
+        },
+        {
+          name: "git-sync · onChampion: 'push' | 'tag'",
+          cat: "gitsync", status: "hazard",
+          guards: "allowedHosts check; scoped HTTPS extraHeader (git_token or forge secret)",
+          effect: "FF-only git push + update-ref; 'tag' also creates & pushes annotated thermite/<campaignId>/champ-<N+1>.",
+          note: "F16: Non-FF push fails after invalidation; tag failure leaves partial remote branch push.",
+          cites: ["packages/control/src/plugins/git-sync/index.ts:125-148,426-446"]
+        },
+        {
+          name: "git-sync · onChampion: 'pr'",
+          cat: "gitsync", status: "healthy",
+          guards: "Forge (github/gitlab/gitea) in allowedHosts + forge token validated BEFORE push; manual redirects",
+          effect: "Pushes branch + creates/updates PR/MR against gitPolicy.base || 'main'; scrubs all 4 secrets on error.",
+          note: "Clean secret-scrubbing & pre-push token validation.",
+          cites: ["packages/control/src/plugins/git-sync/index.ts:447-478"]
+        },
+        {
+          name: "git-sync.sync_now & pull_bundle",
+          cat: "gitsync", status: "hazard",
+          guards: "Capabilities git-sync:write / git-sync:read; outputPath symlink-confined inside bundlesDir",
+          effect: "sync_now invokes syncChampion manually; pull_bundle builds & verifies full or sinceCommit..ref incremental bundle.",
+          note: "F16: getRemoteUrl misses newly created campaigns before resolveRepo runs.",
+          cites: ["packages/control/src/plugins/git-sync/index.ts:481-545", "packages/control/src/plugins/git-sync/pull.ts:124-183"]
+        }
+      ];
+
+      /* ====================================================================
+         7. All Modes & Coordinator Audit Findings (F1–F17 + Verified)
+         ==================================================================== */
+      var MODES_FINDINGS = [
+        {
+          id: "F1",
+          severity: "critical",
+          areas: ["promotion-git", "coordinator"],
+          title: "Manual promotions.approve Never Triggers git-sync or Post-Promotion Strategist",
+          failureMode: "pluginHost.emitEvent('attempt.promoted') is only called inside scheduler.ts:722 (auto-promotion). Manual promotions.approve calls record.dispatch directly; neither writer.ts nor runtime.ts:onEffect forwards attempt.promoted to pluginHost or executes sync_git / trigger_advisor(strategist) effects.",
+          trigger: "Approve any attempt via promotions.approve (including every attempt promoted after resolving an audit_hold or audit_timeout Need).",
+          fix: "Emit pluginHost.emitEvent('attempt.promoted') and execute trigger_advisor/sync_git effects uniformly from runtime.ts:onEffect (or a single effect dispatcher shared by writer/runtime) so manual and automatic promotions share one contract.",
+          citations: ["packages/control/src/door/handlers.ts:3025-3026", "packages/control/src/record/writer.ts:108-111", "packages/control/src/engine/scheduler.ts:722-724", "packages/control/src/plugins/git-sync/index.ts:509-511"]
+        },
+        {
+          id: "F2",
+          severity: "critical",
+          areas: ["promotion-git", "hill-climb", "goal"],
+          title: "attempts.rejudge Dispatches Unexecutable Bare JobSpec; engine.rejudgeAttempt Is Dead Code",
+          failureMode: "attempts.rejudge dispatches attempt.rejudge_requested; reducer's scheduleRejudgeJob emits a bare dispatch_job ('rejudge:<aid>:<seq>') missing command, steps, repoUrl, jobToken, runtime, env, and limits, bypassing runtime.ts:1603's 'job:' filter straight onto NATS, ignoring device/resources, with nothing judging results. engine.rejudgeAttempt is never called anywhere in production and hardcodes hill-climb measurement.",
+          trigger: "Invoke attempts.rejudge via REST, MCP, CLI, or UI on any attempt (e.g., to re-qualify an old-epoch attempt).",
+          fix: "Route attempt.rejudge_requested (and drained pendingRejudges) into a mode-aware rejudge coordinator honoring manifest.device/resources, building full JobSpecs with tokens, and running evalGoal/evalHillClimb; suppress bare reducer rejudge dispatches.",
+          citations: ["packages/control/src/door/handlers.ts:3002-3007", "packages/core/src/machine/breakers.ts:113-133", "packages/control/src/runtime.ts:1602-1605", "packages/control/src/engine/scheduler.ts:1240-1297"]
+        },
+        {
+          id: "F3",
+          severity: "critical",
+          areas: ["coordinator", "promotion-git"],
+          title: "clock.tick Is Never Dispatched in Production — Audit Timeouts, Heartbeat Expiry & Job Timeouts Are Inert",
+          failureMode: "Zero callers in packages/control/src/ ever dispatch { type: 'clock.tick', now }. evaluateAuditTimeouts never runs (leaving crashed/stalled pendingAudits wedged forever), machine.heartbeat_stale (30s) never fires, and reducer job timeouts never clear orphaned running jobs after restart.",
+          trigger: "Crash Control mid-audit, or kill a runner process without graceful offline event.",
+          fix: "Start a monotonic interval ticker in bootControlRuntime (cleared in close()) that dispatches { type: 'clock.tick', now: Date.now() } and persists synthetic need.opened rows.",
+          citations: ["packages/core/src/machine/reduce.ts:22,48-74", "packages/core/src/machine/breakers.ts:258-299"]
+        },
+        {
+          id: "F4",
+          severity: "critical",
+          areas: ["coordinator", "goal", "hill-climb"],
+          title: "build_loop Teacher Advisor Effect Is Silently Swallowed by Double job.finished Dispatch",
+          failureMode: "runtime.ts:1609 calls server.ts:onJob before handleJobResult. server.ts:onJob dispatches job.finished first, tripping build_loop on the 5th identical invalid build and emitting trigger_advisor(teacher) into a void (writer/runtime ignore it). scheduler.ts:932's second dispatch (which would run onAdvisor) hits reduce.ts:605 noop because job.status === 'finished'. Also persists unnormalized runner metrics in state.jobs.",
+          trigger: "Run 5 consecutive identical invalid builds on any Goal or Hill-Climb campaign.",
+          fix: "Normalize metrics before the single authoritative job.finished dispatch and execute trigger_advisor effects centrally in runtime.ts:onEffect instead of only inside scheduler.ts:dispatch.",
+          citations: ["packages/control/src/runtime.ts:1608-1612,2432", "packages/control/src/server.ts:431-454", "packages/control/src/engine/scheduler.ts:724,932-942", "packages/core/src/machine/reduce.ts:603-639"]
+        },
+        {
+          id: "F5",
+          severity: "high",
+          areas: ["goal", "hill-climb", "promotion-git"],
+          title: "Stale-Epoch Promotion Split-Brain: judgeAndPromote Reports promoted: true on Reducer No-Op",
+          failureMode: "If a Tier 3 edit bumps run.judgeEpoch while a lane is measuring/reviewing, judgeAndPromote computes promoted = true before dispatching attempt.promoted and ignores the reducer's stale-epoch noop (reduce.ts:735). Goal Mode immediately calls markCompletedOnce('goal_achieved'), closing the run with championAttemptId === undefined, while KB and live events claim promoted: true.",
+          trigger: "Apply a Tier 3 judge edit while a passing Goal Mode or improving Hill-Climb attempt is in-flight past waitForDevicesDrained.",
+          fix: "Re-read st().attempts[attemptId]?.status === 'promoted' (and st().runs[runId]?.championAttemptId === attemptId) AFTER dispatching attempt.promoted before returning promoted: true or calling markCompletedOnce.",
+          citations: ["packages/control/src/engine/scheduler.ts:1080-1100", "packages/core/src/machine/reduce.ts:734-735", "packages/control/src/runtime.ts:3203-3206"]
+        },
+        {
+          id: "F6",
+          severity: "high",
+          areas: ["coordinator"],
+          title: "Multi-Lane onTurnDone Wipes Other Lanes' Active Turn AbortControllers",
+          failureMode: "runTurnControllers is a single Set<AbortController> shared across all lanes of a coordinator. When any lane finishes its turn, onTurnDone unregisters every controller in the Set from activeWorkerTurns and clears it. Subsequent apply_now edits fail to cancel remaining lanes, while abortActiveWorkerTurn cancels ALL lanes even for single-lane model edits.",
+          trigger: "Run a >=2-machine campaign; let lane-1 finish a turn while lane-2 is still streaming, then issue an apply_now config update.",
+          fix: "Key activeWorkerTurns by (runId, laneId) and pass the specific controller/laneId to onTurnDone so each lane unregisters only its own controller and single-lane edits cancel only the targeted lane.",
+          citations: ["packages/control/src/runtime.ts:2003-2007,2107-2113", "packages/control/src/engine/scheduler.ts:862"]
+        },
+        {
+          id: "F7",
+          severity: "high",
+          areas: ["coordinator"],
+          title: "Multi-Lane Paused Lane Cannot Be Resumed Without Full Coordinator Restart",
+          failureMode: "When lane-1 hits build_loop and breaks out of runLaneLoop while lane-2 keeps running, activeRuns.has(runId) stays true. Resolving the build_loop Need marks lane-1 active and calls startRunLoop(runId), which sees an active coordinator and returns early as a no-op.",
+          trigger: "In a >=2-machine run, pause lane-1 via build_loop while lane-2 stays active, then resolve the build_loop Need.",
+          fix: "Track active lane promises per laneId inside activeRuns and respawn newly unpaused lanes on need.resolved / run.campaign_updated without requiring a full coordinator teardown.",
+          citations: ["packages/control/src/runtime.ts:3047,3350-3354,3439-3440", "packages/core/src/machine/reduce.ts:104-109"]
+        },
+        {
+          id: "F8",
+          severity: "high",
+          areas: ["bootstrap-tiers", "hill-climb", "coordinator"],
+          title: "Failed epochBaseline Is Silently Skipped on Resume",
+          failureMode: "When a Tier 3 epoch baseline fails, runCoordinator dispatches run.epoch_baseline_recorded with status: 'failed' and pauses the run via blockRun. On resume, runtime.ts:2676 only executes baseline measurement when status === 'pending', skipping the failed baseline and launching worker trials with no epoch baseline.",
+          trigger: "Transient runner failure during a Tier 3 epoch baseline, followed by operator resuming the run.",
+          fix: "Treat status === 'failed' (for current coordinatorEpoch) as retryable on resume (or reset epochBaseline.status back to 'pending' inside run.status_changed('running')).",
+          citations: ["packages/control/src/runtime.ts:2673-2678,2788-2804,2832-2849"]
+        },
+        {
+          id: "F9",
+          severity: "high",
+          areas: ["bootstrap-tiers", "coordinator"],
+          title: "pendingArtifactSync Prematurely Cleared by Any run.runtime_prepare_updated { status: 'ready' }",
+          failureMode: "reduce.ts:536 deletes run.pendingArtifactSync on any runtime_prepare_updated('ready') without checking judgeEpoch or machineId. Old-epoch jobs finishing during restart wipe the flag; in multi-machine runs, Machine 1's 'ready' wipes the flag before Machine 2 finishes, so a failure + resume skips Machine 2 completely; a second Tier 3 edit without mount changes pins pendingArtifactSync.judgeEpoch to the older epoch and skips it.",
+          trigger: "Edit runtime mounts on a multi-machine run (or while an old-epoch job emits stage=ready), or stack two Tier 3 edits.",
+          fix: "Track pendingArtifactSync per machineId and clear an entry only when machineId matches and prepare job epoch >= sync.judgeEpoch; preserve pendingArtifactSync across subsequent epoch bumps until all attached machines succeed.",
+          citations: ["packages/core/src/machine/reduce.ts:535-536", "packages/control/src/server.ts:496-543", "packages/control/src/runtime.ts:2505-2670"]
+        },
+        {
+          id: "F10",
+          severity: "high",
+          areas: ["goal", "hill-climb", "research", "promotion-git"],
+          title: "Fail-Open Plain-Text Fallback in Auditor & Reviewer (advisors.ts)",
+          failureMode: "When an auditor or reviewer fails to call submit_advisor_output and responds with plain non-JSON prose (even prose reporting benchmark gaming or a critical defect), advisors.ts:543 synthesizes finding = { kind: 'note', summary: txt }. Both goal_review_panel and evaluateAuditFinding treat 'note' as passing / non-blocking.",
+          trigger: "LLM model ignores tool schema during auditor or goal_review_panel turn and writes a plain-text rejection.",
+          fix: "Fail closed on unstructured auditor/reviewer output: retry once with strict tool enforcement, then emit finding.kind = 'defect' (or hold for owner review) rather than downgrading to 'note'.",
+          citations: ["packages/control/src/engine/advisors.ts:541-545", "packages/control/src/engine/scheduler.ts:1566", "packages/core/src/machine/breakers.ts:247"]
+        },
+        {
+          id: "F11",
+          severity: "high",
+          areas: ["bootstrap-tiers"],
+          title: "Non-Atomic Read-Modify-Write Race in runs.update_campaign",
+          failureMode: "runs.update_campaign checks expectedRevision !== prevRev, runs async DB/provider/KB queries, and mutates PG via kb.setRunScope BEFORE serialized record.dispatch(). Two concurrent calls with equal expectedRevision both pass, race on kb.setRunScope, and dispatch duplicate revision numbers (trusted by reduce.ts:283).",
+          trigger: "Send two concurrent PATCH/update_campaign requests carrying the same expectedRevision.",
+          fix: "Enforce expectedRevision inside the serialized ControlRecord reducer/writer lock (rejecting on mismatch with CONFLICT) and apply kb.setRunScope only after the event commits.",
+          citations: ["packages/control/src/door/handlers.ts:2242-2692", "packages/core/src/machine/reduce.ts:282-284"]
+        },
+        {
+          id: "F12",
+          severity: "medium",
+          areas: ["hill-climb", "research", "coordinator"],
+          title: "Parsed & Tier-Classified Config Fields Silently Ignored at Execution Time",
+          failureMode: "Four validated campaign knobs are ignored at runtime: (1) score.equivalenceBand is never passed to packMetrics/evalHillClimb (stuck at 0.01); (2) limits.maxSpendUsd is stored in caps but never checked; (3) Bonferroni looks is never packed (always looks = 1); (4) Research maxRounds is never read because runtime.ts hardcodes a single 'support' round on 'hyp-1', making detectResearchOscillation unreachable.",
+          trigger: "Configure score.equivalenceBand, limits.maxSpendUsd, or Research maxRounds in campaign YAML.",
+          fix: "Forward equivalenceBand and sequential look count through packMetrics, enforce maxSpendUsd against cumulative usage in the coordinator loop, and implement multi-round Research loops emitting model-chosen hypothesis decisions.",
+          citations: ["packages/control/src/runtime.ts:2182-2198,3175-3188", "packages/control/src/engine/scheduler.ts:696-711", "packages/control/src/engine/judge.ts:217-221", "packages/core/src/campaign/diff.ts:181-206"]
+        },
+        {
+          id: "F13",
+          severity: "medium",
+          areas: ["research"],
+          title: "Research Mode Missing Turn Error/Switch Guards, Epoch Provenance & Double Seed Fetch",
+          failureMode: "runResearchSession ignores turn.abortedBySwitch and stopReason === 'error' | 'cancelled' (still submitting, judging, and completing the run), omits campaignRevision/judgeEpoch/judgeDigest on attempt events, double-fetches all seeds when a pending epochBaseline ran first, and never checks needsCoordinatorRestart on Tier 3 edits.",
+          trigger: "Cancel/fail a Research turn, apply apply_now mid-turn, or trigger a Tier 3 Research epoch baseline.",
+          fix: "Mirror runWorkerTrial's switch/error handling and provenance stamping in runResearchSession, reuse archived baseline seeds instead of double-fetching, and check needsCoordinatorRestart between rounds.",
+          citations: ["packages/control/src/runtime.ts:2133-2218", "packages/control/src/engine/scheduler.ts:1596-1711"]
+        },
+        {
+          id: "F14",
+          severity: "medium",
+          areas: ["coordinator", "hill-climb"],
+          title: "In-Memory State Loss Across Control Restarts & Coordinator Restarts",
+          failureMode: "calibrateAARuns is lost on restart (and deleted pre-leg at line 2808); startedAt for maxDurationMs resets to Date.now() on every coordinator restart; live completedAttempts counts unjudged attempts while restart replay filters verdict !== undefined; per-lane recovery.usingFallback resets to primary on coordinator restart; queued RunSteeringRegistry steers are lost on Control restart.",
+          trigger: "Restart Control, pause/resume a run with maxDurationMs, or trigger a Tier 3 restart after model failover.",
+          fix: "Persist calibrateAA flag on epochBaseline, accumulate elapsedMs durably for maxDurationMs, align live completedAttempts with verdict !== undefined, and persist pending steers or surface explicit restart-cleared status.",
+          citations: ["packages/control/src/runtime.ts:1128,2808,3013,3025,3044,3075,3195", "packages/control/src/engine/scheduler.ts:152"]
+        },
+        {
+          id: "F15",
+          severity: "medium",
+          areas: ["coordinator", "bootstrap-tiers", "hill-climb"],
+          title: "Epoch Baseline & prepare_runtime Jobs Bypass ControlRecord Job Tracking",
+          failureMode: "Pre-baseline prepare_runtime and epoch-baseline jobs are dispatched via rawBus.dispatchJob / runJob without dispatching job.dispatched. state.jobs and machine.activeJobs do not reflect them (load balancing & artifact storage think runner is idle), server.ts:onJob no-ops their completion, and infraCrashStreak never counts baseline/resync infra crashes.",
+          trigger: "Run a Tier 3 artifact resync or epoch baseline while inspecting activeJobs or experiencing runner infra crashes.",
+          fix: "Dispatch job.dispatched (with explicit role/kind tags) for prepare_runtime and epoch-baseline jobs so machine.activeJobs and infraCrashStreak remain accurate.",
+          citations: ["packages/control/src/runtime.ts:2602,2729,2814,2928", "packages/control/src/server.ts:448,474-482", "packages/core/src/machine/reduce.ts:604-605"]
+        },
+        {
+          id: "F16",
+          severity: "medium",
+          areas: ["promotion-git"],
+          title: "git-sync Fallback Hazards & Non-Fast-Forward Push Failure After Invalidation",
+          failureMode: "(1) resolveBareRepoPath falls back to matmul-cpu.git on miss; (2) getRemoteUrl reads only in-memory campaignRepos (unpopulated by campaigns.create until resolveRepo); (3) fast-forward-only git push fails after invalidating a champion and promoting a sibling attempt; (4) tag mode pushes branch before creating/pushing tag, leaving partial remote state on tag failure.",
+          trigger: "Invoke git-sync.sync_now on a newly created campaign, or invalidate a promoted champion and promote a sibling attempt.",
+          fix: "Fail loudly instead of falling back to matmul-cpu.git, read remoteUrl from Postgres campaign record, use force-with-lease or epoch-scoped branches after invalidation, and push branch + tag atomically in one git push.",
+          citations: ["packages/control/src/runtime.ts:3770-3785", "packages/control/src/plugins/git-sync/index.ts:437-446"]
+        },
+        {
+          id: "F17",
+          severity: "medium",
+          areas: ["bootstrap-tiers", "goal", "hill-climb", "coordinator"],
+          title: "Subtle Edge Gaps Across Bootstrap, Goal, Judge & Multi-Lane Loops",
+          failureMode: "Seven subtle edge behaviors: (1) explicit user device: cpu overridden by Teacher's proposed.device; (2) Goal Mode overwrites primary metric with last numeric goal; (3) extractBlocks(cand, 'c') falls back to b_* keys if c_* absent; (4) multi-lane claimedAttempts early lane exit never revives on rollback; (5) 0-attempt Tier 3 edit skips restart if judgeContractDigest is undefined; (6) targeted terminal.input with laneId:'advisor' steers active advisor sessions; (7) bootstrapLogBuffer leaks on confirmed/completed.",
+          trigger: "Multi-goal numeric campaigns, explicit CPU bootstrap, targeted advisor steering, or multi-lane maxAttempts rollbacks.",
+          fix: "Track explicit device override flag, bind primary to explicit score.metric, remove b_* fallback for candidate blocks, clear bootstrapLogBuffer on confirmed/completed, and guard laneId:'advisor' in steering.",
+          citations: ["packages/control/src/engine/bootstrap.ts:261-263", "packages/control/src/engine/scheduler.ts:233-256,1411,1454", "packages/control/src/engine/judge.ts:138-149", "packages/control/src/runtime.ts:3052-3073,3408-3425"]
+        },
+        {
+          id: "VER-03",
+          severity: "verified",
+          areas: ["promotion-git", "goal", "hill-climb"],
+          title: "Verified Invariant: Core Reducer Promotion Epoch Fencing & Rejudge Stamp",
+          failureMode: "Confirmed sound at the Core reducer layer: attempt.promoted rejects stale-epoch attempts (effectiveEpoch !== run.judgeEpoch), while attempt.judged(rejudgeOf) stamps the verdict with current run.judgeEpoch so rejudged attempts become promotable.",
+          trigger: "Attempt submitted under epoch E, followed by Tier 3 edit bumping to epoch E+1.",
+          fix: "Reducer fence holds in reduce.ts:685-686,734-735. Pair with caller-side post-dispatch check in scheduler.ts to close F5.",
+          citations: ["packages/core/src/machine/reduce.ts:685-686,734-735"]
+        },
+        {
+          id: "VER-04",
+          severity: "verified",
+          areas: ["bootstrap-tiers", "coordinator"],
+          title: "Verified Invariant: Build-Field Tier 3 Edits Automatically Reset build_loop Lanes",
+          failureMode: "Confirmed sound: run.campaign_updated touching build, run, check, or goals* resets identicalInvalidStreak and lastInvalidHash and unpauses build_loop lanes automatically.",
+          trigger: "Tier 3 edit fixing a broken build, check, run, or goal command.",
+          fix: "Invariant holds cleanly in reduce.ts:314-344.",
+          citations: ["packages/core/src/machine/reduce.ts:314-344"]
+        }
+      ];
+
+      /* ====================================================================
+         Render Dynamic Tables & Finding Cards
+         ==================================================================== */
+      function renderRamTable() {
+        var tbody = document.getElementById("ram-registry-tbody");
+        if (!tbody) return;
+        var html = "";
+        for (var i = 0; i < RAM_REGISTRY.length; i++) {
+          var r = RAM_REGISTRY[i];
+          var riskTag = r.risk === "high"
+            ? '<span class="tag tag-high"><span class="dot dot-needs"></span>Hazard</span>'
+            : r.risk === "medium"
+              ? '<span class="tag tag-medium"><span class="dot dot-working"></span>Lost on Restart</span>'
+              : '<span class="tag tag-good"><span class="dot dot-ok"></span>Rebuilt / Safe</span>';
+          html +=
+            '<tr data-scope="' + esc(r.scope) + '" data-risk="' + esc(r.risk) + '">' +
+              '<td><code>' + esc(r.name) + '</code><div style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/control/src/' + esc(r.loc) + '">' + esc(r.loc) + "</button></div></td>" +
+              '<td><span class="tag tag-neutral">' + esc(r.scope) + "</span></td>" +
+              '<td style="font-size:12.5px;color:var(--soft);">' + esc(r.cleared) + "</td>" +
+              '<td style="font-size:12.5px;color:var(--soft);"><div style="margin-bottom:4px;">' + riskTag + "</div>" + esc(r.note) + "</td>" +
+            "</tr>";
+        }
+        tbody.innerHTML = html;
+      }
+
+      function renderPromoGitTable() {
+        var tbody = document.getElementById("promo-git-tbody");
+        if (!tbody) return;
+        var html = "";
+        for (var i = 0; i < PROMO_GIT_ROWS.length; i++) {
+          var r = PROMO_GIT_ROWS[i];
+          var catLabel = r.cat === "promotion" ? "Promotion & Audit" : r.cat === "manual" ? "Manual Action" : "git-sync";
+          var stTag = r.status === "broken"
+            ? '<span class="tag tag-critical"><span class="dot dot-wrong"></span>Critical / Broken</span>'
+            : r.status === "hazard"
+              ? '<span class="tag tag-high"><span class="dot dot-needs"></span>Hazard / Edge</span>'
+              : '<span class="tag tag-good"><span class="dot dot-ok"></span>Working</span>';
+          var cites = '<div class="cite-list" style="margin-top:6px;">';
+          for (var c = 0; c < r.cites.length; c++) {
+            cites += '<button type="button" class="cite-pill" data-cite="' + esc(r.cites[c]) + '">' + esc(r.cites[c].split("/").slice(-2).join("/")) + "</button>";
+          }
+          cites += "</div>";
+          html +=
+            '<tr data-category="' + esc(r.cat) + '" data-status="' + esc(r.status) + '">' +
+              "<td><strong>" + esc(r.name) + "</strong></td>" +
+              '<td><span class="tag tag-neutral">' + esc(catLabel) + "</span></td>" +
+              '<td style="font-size:12.5px;color:var(--soft);">' + esc(r.guards) + "</td>" +
+              '<td style="font-size:12.5px;color:var(--soft);">' + esc(r.effect) + "</td>" +
+              '<td><div style="margin-bottom:4px;">' + stTag + '</div><div style="font-size:12px;color:var(--soft);">' + esc(r.note) + "</div>" + cites + "</td>" +
+            "</tr>";
+        }
+        tbody.innerHTML = html;
+      }
+
+      function sevMeta(s) {
+        if (s === "critical") return { text: "Critical", tag: "tag-critical", dot: "dot-wrong" };
+        if (s === "high") return { text: "High", tag: "tag-high", dot: "dot-needs" };
+        if (s === "medium") return { text: "Medium", tag: "tag-medium", dot: "dot-working" };
+        return { text: "Verified", tag: "tag-verified", dot: "dot-ok" };
+      }
+
+      function areaLabel(a) {
+        if (a === "coordinator") return "Coordinator";
+        if (a === "goal") return "Goal";
+        if (a === "hill-climb") return "Hill-Climb";
+        if (a === "research") return "Research";
+        if (a === "bootstrap-tiers") return "Bootstrap & Tiers";
+        if (a === "promotion-git") return "Promotion & Git";
+        return a;
+      }
+
+      function renderFindings() {
+        var list = document.getElementById("modes-findings-list");
+        if (!list) return;
+        var html = "";
+        for (var i = 0; i < MODES_FINDINGS.length; i++) {
+          var f = MODES_FINDINGS[i];
+          var sev = sevMeta(f.severity);
+          var isVer = f.severity === "verified";
+          var areaTags = "";
+          for (var a = 0; a < f.areas.length; a++) {
+            areaTags += '<span class="tag tag-neutral">' + esc(areaLabel(f.areas[a])) + "</span>";
+          }
+          var cites = '<div class="cite-list">';
+          for (var c = 0; c < f.citations.length; c++) {
+            cites += '<button type="button" class="cite-pill" data-cite="' + esc(f.citations[c]) + '">' + esc(f.citations[c]) + "</button>";
+          }
+          cites += "</div>";
+          html +=
+            '<article class="finding-card" data-filter-item data-severity="' + esc(f.severity) + '" data-area="' + esc(f.areas.join(" ")) + '">' +
+              '<div class="finding-head">' +
+                '<div class="finding-head-left">' +
+                  '<span class="tag ' + sev.tag + '"><span class="dot ' + sev.dot + '"></span>' + sev.text + "</span>" +
+                  '<span class="finding-id">' + esc(f.id) + "</span>" +
+                  '<span class="finding-title">' + esc(f.title) + "</span>" +
+                "</div>" +
+                '<div class="finding-head-right">' + areaTags + "</div>" +
+              "</div>" +
+              '<div class="finding-body">' +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Verified Behavior" : "Failure Mode") + "</div><p>" + esc(f.failureMode) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Scope / Trigger" : "Trigger / Reproduction") + "</div><p>" + esc(f.trigger) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Verification Note" : "Recommended Fix") + "</div><p>" + esc(f.fix) + "</p></div>" +
+              "</div>" +
+              '<div class="finding-foot">' +
+                cites +
+                '<a class="btn btn-sm" href="index.html#risk-ledger">Master Ledger &rarr;</a>' +
+              "</div>" +
+            "</article>";
+        }
+        list.innerHTML = html;
+      }
+
+      document.addEventListener("DOMContentLoaded", function () {
+        renderRamTable();
+        renderPromoGitTable();
+        renderFindings();
+
+        var TD = window.ThermiteDiagrams;
+        TD.mountStateGraph("#coordinator-lifecycle-graph", COORDINATOR_GRAPH);
+        TD.mountStepper("#coordinator-restart-stepper", COORDINATOR_STEPPER);
+
+        TD.mountStateGraph("#goal-mode-graph", GOAL_GRAPH);
+        TD.mountSequence("#goal-mode-seq", GOAL_SEQUENCE);
+
+        TD.mountStateGraph("#hill-climb-graph", HILL_GRAPH);
+        TD.mountSequence("#hill-climb-seq", HILL_SEQUENCE);
+
+        TD.mountStateGraph("#research-mode-graph", RESEARCH_GRAPH);
+
+        TD.mountStateGraph("#bootstrap-graph", BOOTSTRAP_GRAPH);
+        TD.mountStateGraph("#edit-tiers-graph", TIERS_GRAPH);
+
+        TD.mountStateGraph("#promotion-git-graph", PROMO_GRAPH);
+
+        TD.initDeclarative();
+      });
+    })();
+  </script>
+</body>
+</html>

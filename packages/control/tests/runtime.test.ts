@@ -681,7 +681,31 @@ describe("Control production runtime (bootControlRuntime)", () => {
       await new Promise((r) => setTimeout(r, 50));
       assert.equal(rt.server.record.getState().machines[machineId]?.wallPassed, false);
 
-      // Next heartbeat issues a fresh self_test; answering with a genuine 64-hex wall proof flips wallPassed -> true
+      // MED-10: Valid 64-hex digest with WRONG selfTestNonce must be REJECTED!
+      await runnerPort.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      const probeJobWrongNonce = await runnerPort.pullJob(1_000);
+      assert.ok(probeJobWrongNonce && probeJobWrongNonce.job.kind === "self_test");
+      assert.match(probeJobWrongNonce.job.selfTestNonce ?? "", /^[0-9a-f]{32}$/);
+      await runnerPort.publishJobResult({
+        jobId: probeJobWrongNonce.job.jobId,
+        runId: probeJobWrongNonce.job.runId,
+        machineId,
+        outcome: "ok",
+        artifactsDigest: "b".repeat(64),
+        selfTestNonce: "wrong-nonce-value",
+      });
+      await probeJobWrongNonce.ack();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(
+        rt.server.record.getState().machines[machineId]?.wallPassed,
+        false,
+        "mismatched selfTestNonce must not flip wallPassed",
+      );
+
+      // Next heartbeat issues a fresh self_test; answering with a genuine 64-hex wall proof + matching selfTestNonce flips wallPassed -> true
       await runnerPort.publishHeartbeat({
         devices: [{ id: "cpu-0", drained: true }],
         activeJobs: [],
@@ -697,6 +721,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         machineId,
         outcome: "ok",
         artifactsDigest: validDigest,
+        selfTestNonce: probeJob2.job.selfTestNonce,
       });
       await probeJob2.ack();
       await waitFor(() => rt.server.record.getState().machines[machineId]?.wallPassed === true);
@@ -1566,6 +1591,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
           machineId,
           outcome: "ok",
           artifactsDigest: validDigest,
+          selfTestNonce: probe2.job.selfTestNonce,
         });
         await probe2.ack();
         await waitFor(() => rt.server.record.getState().machines[machineId]?.wallPassed === true);
@@ -1807,6 +1833,265 @@ describe("Control production runtime (bootControlRuntime)", () => {
       } finally {
         await runnerPort.close();
       }
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("MED-09: resolveBareRepoPath requires exact repoId (no matmul-cpu fallback) and persists remoteUrl from campaigns.create", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-med09-rt-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const rt = await bootControlRuntime({
+      dataDir: dir,
+      sql,
+      bus,
+      port: 0,
+      host: "127.0.0.1",
+      autoResumeRuns: false,
+      onLog: () => {},
+    });
+    const auth = ownerAuth();
+    try {
+      const { createMatmulSampleBareRepo } = await import("../src/campaigns/index.ts");
+      // Seed matmul-cpu.git so fallback bug would have matched it!
+      await createMatmulSampleBareRepo(join(dir, "repos"), "matmul-cpu");
+      // Create a brand new campaign with an unmirrored repoId + remoteUrl
+      const remoteUrl = "https://github.com/acme/custom-project.git";
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        {
+          name: "custom-project",
+          repoUrl: remoteUrl,
+          yaml: `name: custom-project\nmode: hill_climb\nrepo: ${remoteUrl}\nrun: ./bench\ngit: { on_champion: push }\n`,
+        },
+        auth,
+      );
+      const started = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId },
+        auth,
+      );
+      const runState = rt.server.record.getState().runs[started.runId];
+      assert.equal(
+        runState?.remoteUrl,
+        remoteUrl,
+        "run.created must persist remoteUrl on RunState",
+      );
+
+      // Submit + promote an attempt and call git-sync.sync_now: because custom-project.git does NOT exist,
+      // git-sync MUST NOT silently fall back to matmul-cpu.git!
+      await rt.server.record.dispatch({
+        type: "attempt.submitted",
+        runId: started.runId,
+        laneId: "lane-1",
+        attemptId: "att-missing-repo",
+        commitRef: "HEAD",
+        summary: "test",
+      });
+      const syncRes = (await rt.server.door.execute(
+        "git-sync.sync_now",
+        { runId: started.runId, attemptId: "att-missing-repo" },
+        auth,
+      )) as { ok: boolean; error?: string };
+      assert.equal(
+        syncRes.ok,
+        false,
+        "missing bare repo must fail instead of falling back to matmul-cpu.git",
+      );
+      assert.match(syncRes.error ?? "", /No bare repo/i);
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("HIGH-05 & MED-04: Goal manual promotions.approve after audit_hold runs sync_git AND completes run (goal_achieved); openNeed deduplicates per tag rather than suppressing distinct blockRun tags", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thermite-audit-fixes-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const rt = await bootControlRuntime({
+      dataDir: dir,
+      sql,
+      bus,
+      port: 0,
+      host: "127.0.0.1",
+      autoResumeRuns: false,
+      onLog: () => {},
+    });
+    const auth = ownerAuth();
+    try {
+      const { execFile } = await import("node:child_process");
+      const { promisify } = await import("node:util");
+      const execFileP = promisify(execFile);
+      const { createMatmulSampleBareRepo } = await import("../src/campaigns/index.ts");
+
+      // 1. HIGH-05 / Gate 5 #4: Goal audit_hold -> needs.resolve(approve) -> manual promotions.approve -> sync_git + completed(goal_achieved)
+      const remoteBare = join(dir, "remote-goal.git");
+      await execFileP("git", ["init", "--bare", remoteBare]);
+      const sample = await createMatmulSampleBareRepo(join(dir, "repos"), "goal-manual-promote");
+      await execFileP("git", [
+        "--git-dir",
+        sample.bareRepoPath,
+        "remote",
+        "add",
+        "origin",
+        remoteBare,
+      ]);
+      const headSha = (
+        await execFileP("git", ["--git-dir", sample.bareRepoPath, "rev-parse", "HEAD"])
+      ).stdout.trim();
+
+      const goalCmp = await rt.server.door.execute(
+        "campaigns.create",
+        {
+          name: "goal-manual-promote",
+          yaml: [
+            "name: goal-manual-promote",
+            "mode: goal",
+            "goals:",
+            '  - { id: g1, run: "true" }',
+            "git: { on_champion: push }",
+          ].join("\n"),
+        },
+        auth,
+      );
+      const goalRun = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: goalCmp.campaignId },
+        auth,
+      );
+      // Pause while seeding the held attempt so startRunLoop doesn't race on missing provider/machine
+      await rt.server.door.execute("runs.pause", { runId: goalRun.runId, reason: "setup" }, auth);
+      await rt.server.record.dispatch({
+        type: "attempt.submitted",
+        runId: goalRun.runId,
+        laneId: "lane-1",
+        attemptId: "att-goal-held",
+        commitRef: headSha,
+        summary: "passes all goals",
+      });
+      await rt.server.record.dispatch({
+        type: "attempt.judged",
+        runId: goalRun.runId,
+        attemptId: "att-goal-held",
+        judgePlugin: "thermite-stat-judge",
+        judgeVersion: "1.0.0",
+        verdict: { outcome: "pass", score: 1, metricDelta: 0, summary: "all goals met" },
+      });
+      await rt.server.record.dispatch({
+        type: "advisor.completed",
+        runId: goalRun.runId,
+        role: "auditor",
+        targetId: "att-goal-held",
+        finding: { kind: "defect", severity: "medium", summary: "manual review requested" },
+      });
+      assert.equal(rt.server.record.getState().attempts["att-goal-held"]?.status, "held");
+      const holdNeed = Object.values(rt.server.record.getState().needs).find(
+        (n) => n.runId === goalRun.runId && n.kind === "audit_hold" && n.status === "open",
+      );
+      assert.ok(holdNeed, "expected open audit_hold Need");
+
+      // Owner resolves audit_hold with "approve" -> held -> judged (does NOT auto-promote)
+      await rt.server.door.execute(
+        "needs.resolve",
+        { needId: holdNeed.needId, runId: goalRun.runId, resolution: "approve" },
+        auth,
+      );
+      assert.equal(rt.server.record.getState().attempts["att-goal-held"]?.status, "judged");
+
+      // Owner clicks manual Promote -> triggers sync_git AND completes Goal run with reason='goal_achieved'
+      await rt.server.door.execute(
+        "promotions.approve",
+        { runId: goalRun.runId, attemptId: "att-goal-held" },
+        auth,
+      );
+      await waitFor(
+        () =>
+          rt.server.record.getState().runs[goalRun.runId]?.status === "completed" &&
+          rt.server.record.getState().runs[goalRun.runId]?.lastGitSync?.ok === true,
+        4_000,
+      );
+      const events = await rt.server.record.listEvents(0);
+      const completedEv = events.find(
+        (e) =>
+          e.event.type === "run.status_changed" &&
+          e.event.runId === goalRun.runId &&
+          e.event.status === "completed",
+      );
+      assert.ok(completedEv && completedEv.event.type === "run.status_changed");
+      assert.equal(completedEv.event.reason, "goal_achieved");
+
+      // 2. MED-04: openNeed deduplicates per tag (not across distinct custom Need tags)
+      const cmp2 = await rt.server.door.execute(
+        "campaigns.create",
+        {
+          name: "matmul-cpu",
+          yaml: MATMUL_CPU_SAMPLE_YAML,
+        },
+        auth,
+      );
+      const run2 = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp2.campaignId },
+        auth,
+      );
+      // No provider configured -> blocks with custom Need tag "provider"
+      await waitFor(
+        () =>
+          rt.server.record.getState().runs[run2.runId]?.status === "paused" &&
+          Object.values(rt.server.record.getState().needs).some(
+            (n) =>
+              n.runId === run2.runId &&
+              n.kind === "custom" &&
+              n.status === "open" &&
+              n.needId.includes("_provider_"),
+          ),
+        3_000,
+      );
+      // Connect a provider and resume run WITHOUT closing the "provider" Need -> hits no_machine -> must open a distinct "_machine_" Need!
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_med04_tag",
+        kind: "ollama",
+        name: "Test Ollama",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+      await rt.server.door.execute("runs.resume", { runId: run2.runId, reason: "retry" }, auth);
+      await waitFor(
+        () =>
+          rt.server.record.getState().runs[run2.runId]?.status === "paused" &&
+          Object.values(rt.server.record.getState().needs).some(
+            (n) =>
+              n.runId === run2.runId &&
+              n.kind === "custom" &&
+              n.status === "open" &&
+              n.needId.includes("_machine_"),
+          ),
+        3_000,
+      );
+      const openCustomBefore = Object.values(rt.server.record.getState().needs).filter(
+        (n) => n.runId === run2.runId && n.kind === "custom" && n.status === "open",
+      );
+      assert.equal(openCustomBefore.length, 2, "distinct tags (provider, machine) must both open");
+
+      // Resuming again with still no machine must deduplicate the existing "_machine_" tag (stay at 2, not 3)
+      await rt.server.door.execute("runs.resume", { runId: run2.runId, reason: "retry2" }, auth);
+      await waitFor(() => rt.server.record.getState().runs[run2.runId]?.status === "paused", 3_000);
+      const openCustomAfter = Object.values(rt.server.record.getState().needs).filter(
+        (n) => n.runId === run2.runId && n.kind === "custom" && n.status === "open",
+      );
+      assert.equal(openCustomAfter.length, 2, "same-tag blockRun must deduplicate cleanly");
     } finally {
       await rt.close();
       await bus.close();

@@ -283,6 +283,7 @@ export function RunConfigSheet({
   const [seedsText, setSeedsText] = useState("");
   const [minEffectText, setMinEffectText] = useState("");
   const [eqBandText, setEqBandText] = useState("");
+  const [maxBlocksVal, setMaxBlocksVal] = useState<"4" | "6" | "8">("4");
   const [briefingText, setBriefingText] = useState("");
   const [limitsText, setLimitsText] = useState({
     timeoutMs: "",
@@ -328,6 +329,7 @@ export function RunConfigSheet({
     setSeedsText((m.seeds ?? []).join("\n"));
     setMinEffectText(m.score.minEffect !== undefined ? String(m.score.minEffect) : "");
     setEqBandText(m.score.equivalenceBand !== undefined ? String(m.score.equivalenceBand) : "");
+    setMaxBlocksVal(m.score.maxBlocks === 6 ? "6" : m.score.maxBlocks === 8 ? "8" : "4");
     setBriefingText(m.knowledge?.briefing?.map((b) => b.content).join("\n\n") ?? "");
     setLimitsText({
       timeoutMs: m.limits?.timeoutMs !== undefined ? String(m.limits.timeoutMs) : "",
@@ -1479,7 +1481,7 @@ export function RunConfigSheet({
                       )}
 
                       {activeMode === "hill_climb" && (
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                           <div className="flex flex-col gap-1.5">
                             <label
                               htmlFor={`${id}-mineff`}
@@ -1529,6 +1531,38 @@ export function RunConfigSheet({
                               }}
                               className="max-w-none font-mono text-base sm:text-xs"
                             />
+                          </div>
+                          <div className="flex flex-col gap-1.5">
+                            <label
+                              htmlFor={`${id}-maxblocks`}
+                              className="text-xs font-semibold text-foreground"
+                            >
+                              Max AB/BA blocks
+                            </label>
+                            <M.Select
+                              id={`${id}-maxblocks`}
+                              data-testid="run-config-max-blocks"
+                              value={maxBlocksVal}
+                              disabled={saving}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                if (raw !== "4" && raw !== "6" && raw !== "8") return;
+                                setMaxBlocksVal(raw);
+                                applyStructuredPatch(
+                                  {
+                                    score: {
+                                      maxBlocks: raw === "4" ? null : (Number(raw) as 6 | 8),
+                                    },
+                                  },
+                                  ["score"],
+                                );
+                              }}
+                              className="max-w-none [&_select]:text-base sm:[&_select]:text-xs"
+                            >
+                              <P.NativeSelectOption value="4">4 (default)</P.NativeSelectOption>
+                              <P.NativeSelectOption value="6">6 (2 looks)</P.NativeSelectOption>
+                              <P.NativeSelectOption value="8">8 (3 looks)</P.NativeSelectOption>
+                            </M.Select>
                           </div>
                         </div>
                       )}

@@ -932,6 +932,7 @@ describe("Core Artifact Staging System (Control M1)", () => {
               machineId,
               outcome: "ok",
               artifactsDigest: proof,
+              selfTestNonce: job.selfTestNonce,
               runtimeCapabilities: {
                 containerEngine: "podman",
                 artifactStorage: "container_volume",
@@ -1318,6 +1319,7 @@ describe("Core Artifact Staging System (Control M1)", () => {
               machineId,
               outcome: "ok",
               artifactsDigest: proof,
+              selfTestNonce: job.selfTestNonce,
               runtimeCapabilities: {
                 containerEngine: "podman",
                 artifactStorage: "container_volume",

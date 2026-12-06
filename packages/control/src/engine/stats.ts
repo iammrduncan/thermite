@@ -10,6 +10,12 @@ type PO1 = { outcome: PairedBlocksOutcome; n: number; mean: number; sd: number; 
 type PO2 = { tStat: number; df: number; pValue: number; ciLow: number; ciHigh: number };
 type PO3 = { pctDelta: number; alphaAdjusted: number; reason: string };
 export type PairedBlocksResult = R<PO1 & PO2 & PO3>;
+export type Block2OffRampResult = R<{
+  stop: boolean;
+  outcome?: "regress" | "neutral";
+  reason: string;
+  result: PairedBlocksResult;
+}>;
 export type AABlock = R<{ a1: Nums; a2: Nums }>;
 type AO = { alpha?: number; maxFalsePositiveRate?: number; maxNoiseFloor?: number };
 export type AACalibrationOptions = R<AO & { minBlocks?: number }>;
@@ -109,6 +115,25 @@ export function evaluatePairedBlocks(input: PairedBlocksInput): PairedBlocksResu
   else if (ciLow >= -eq && ciHigh <= eq) [outcome, reason] = ["neutral", "within_equivalence_band"];
   const s = { outcome, n, mean, sd, se, tStat, df, pValue };
   return { ...s, ciLow, ciHigh, pctDelta, alphaAdjusted, reason };
+}
+export function computeHillClimbLooks(maxBlocks: number): number {
+  if (!Number.isFinite(maxBlocks) || maxBlocks <= 4) return 1;
+  return Math.max(1, Math.floor((Math.trunc(maxBlocks) - 2) / 2));
+}
+export function evaluateBlock2OffRamp(input: PairedBlocksInput): Block2OffRampResult {
+  const result = evaluatePairedBlocks({ ...input, looks: 1 });
+  if (result.n < 2) return { stop: false, reason: "insufficient_samples", result };
+  const ratios = pairedLogRatios(input.baseline, input.candidate, input.direction);
+  const [r0 = 0, r1 = 0] = ratios;
+  const minE = input.minEffect ?? 0.03;
+  const eq = input.equivalenceBand ?? 0.01;
+  if ((r0 < 0 && r1 < 0) || result.ciHigh < 0) {
+    return { stop: true, outcome: "regress", reason: "early_stop_block2_regress", result };
+  }
+  if (result.reason === "within_equivalence_band" || (r0 <= eq && r1 <= eq && result.mean < minE)) {
+    return { stop: true, outcome: "neutral", reason: "early_stop_block2_futile", result };
+  }
+  return { stop: false, reason: "continue", result };
 }
 const median = (xs: Nums) => {
   const s = [...xs].sort((a, b) => a - b);

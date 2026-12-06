@@ -1340,6 +1340,7 @@ test("bootControlRuntime: libfx onLiveEvent returns emitRawLive promise so final
         "name: live-flush-research",
         "mode: research",
         "topic: Flush test",
+        "max_rounds: 1",
         "questions:",
         "  - Does turn_end flush before stream close?",
       ].join("\n"),

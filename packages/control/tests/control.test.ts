@@ -201,6 +201,7 @@ test("MED-07: restart durability of run.startedAt/maxDurationMs, calibrateAA (aa
             machineId: mid,
             outcome: "ok",
             artifactsDigest: digest,
+            selfTestNonce: payload.selfTestNonce,
           });
         }, 5);
         return res;
@@ -341,6 +342,7 @@ test("MED-07: restart durability of run.startedAt/maxDurationMs, calibrateAA (aa
             machineId: mid,
             outcome: "ok",
             artifactsDigest: digest,
+            selfTestNonce: payload.selfTestNonce,
           });
         }, 5);
         return res;

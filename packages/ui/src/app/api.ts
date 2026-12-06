@@ -290,7 +290,14 @@ export type ConfigureLocalHostResult = Readonly<{
   requestId: S;
   devices: readonly S[] | null;
 }>;
-export type LiveMessage = { id: number; seq?: number; subject: S; data: unknown; at: S };
+export type LiveMessage = {
+  id: number;
+  entryId?: S;
+  seq?: number;
+  subject: S;
+  data: unknown;
+  at: S;
+};
 export type LiveStatus = "connecting" | "open" | "error";
 export type RunLiveSnapshotEntry = Readonly<{
   seq: number;
@@ -539,12 +546,22 @@ export const getBootstrapLog = async (runId: S): Promise<BootstrapLogResult> => 
   const res = await createAppClient().call("runs.bootstrap_log", { runId });
   return {
     runId: res.runId,
-    entries: res.entries.map((entry, idx) => ({
-      id: typeof entry.id === "number" && Number.isFinite(entry.id) ? entry.id : idx + 1,
-      subject: typeof entry.subject === "string" ? entry.subject : "live",
-      data: entry.data,
-      at: normalizeIsoTimestamp(entry.at),
-    })),
+    entries: res.entries.map((entry, idx) => {
+      const numericId =
+        typeof entry.id === "number" && Number.isFinite(entry.id) ? entry.id : idx + 1;
+      const seq =
+        typeof entry.seq === "number" && Number.isFinite(entry.seq) ? entry.seq : undefined;
+      const rawEntryId = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : "";
+      const entryId = rawEntryId || `srv:${numericId}`;
+      return {
+        id: numericId,
+        entryId,
+        ...(seq !== undefined ? { seq } : {}),
+        subject: typeof entry.subject === "string" ? entry.subject : "live",
+        data: entry.data,
+        at: normalizeIsoTimestamp(entry.at),
+      };
+    }),
   };
 };
 export const getKbItem = (itemId: S | number) =>
@@ -623,6 +640,7 @@ export function subscribeRunLive(
     const raw = (ev as MessageEvent<S>).data;
     try {
       const p = JSON.parse(raw) as {
+        id?: unknown;
         seq?: unknown;
         subject?: unknown;
         data?: unknown;
@@ -638,8 +656,15 @@ export function subscribeRunLive(
           : typeof dataObj?.liveSeq === "number" && Number.isFinite(dataObj.liveSeq)
             ? dataObj.liveSeq
             : undefined;
+      const entryId =
+        typeof p.id === "string" && p.id.trim()
+          ? p.id.trim()
+          : typeof dataObj?.entryId === "string" && dataObj.entryId.trim()
+            ? dataObj.entryId.trim()
+            : undefined;
       onEvent({
         id: ++liveSeq,
+        ...(entryId ? { entryId } : {}),
         ...(seq !== undefined ? { seq } : {}),
         subject: typeof p.subject === "string" ? p.subject : "live",
         data: p.data,

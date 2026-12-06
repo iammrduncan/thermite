@@ -6,6 +6,7 @@ import {
   LockIcon,
   MoreHorizontalIcon,
   PauseCircleIcon,
+  PlayCircleIcon,
   PowerOffIcon,
   RefreshCwIcon,
 } from "lucide-react";
@@ -19,6 +20,7 @@ import {
   formatDeviceProbeSummary,
   formatMachineCapacityLines,
   formatMachineStatusLabel,
+  getMachineDrainToggleAction,
   isMachineDegraded,
   MachineDegradedCallout,
   machineLifecycleConfirmCopy,
@@ -173,14 +175,24 @@ export function MachineDetailView({
     }
   };
 
-  const executeLifecycle = async (action: "machines.drain" | "machines.retire") => {
+  const executeLifecycle = async (
+    action: "machines.drain" | "machines.undrain" | "machines.retire",
+  ) => {
     if (!machine || actionBusy) return;
     setActionBusy(true);
     setActErr("");
     setNotice("");
     try {
       await client.call(action, { machineId: machine.machineId });
-      setNotice(action === "machines.drain" ? "Machine draining." : "Machine retired.");
+      setNotice(
+        action === "machines.drain"
+          ? "Machine draining."
+          : action === "machines.undrain"
+            ? machine.degraded
+              ? "Machine undrained — run Reverify to clear degraded status."
+              : "Machine undrained."
+            : "Machine retired.",
+      );
       await view.refresh();
     } catch (e) {
       setActErr(Api.errMsg(e));
@@ -289,7 +301,14 @@ export function MachineDetailView({
   const availableArtifactsCount = artifacts.filter((a) => a.available).length;
 
   const lifecycleLines: M.MenuLine[] = [];
-  if (!actionBusy && machine.status !== "draining" && machine.status !== "retired") {
+  const drainToggle = getMachineDrainToggleAction(machine);
+  if (!actionBusy && drainToggle === "machines.undrain") {
+    lifecycleLines.push({
+      label: "Undrain machine",
+      icon: PlayCircleIcon,
+      onChoose: () => void executeLifecycle("machines.undrain"),
+    });
+  } else if (!actionBusy && drainToggle === "machines.drain") {
     lifecycleLines.push({
       label: "Drain machine",
       icon: PauseCircleIcon,
@@ -353,6 +372,22 @@ export function MachineDetailView({
       ),
     },
   ];
+  if (machine.degradedReason) {
+    wallFacts.push({
+      label: "Degraded reason",
+      value: <span className="text-xs text-wrong">{machine.degradedReason}</span>,
+    });
+  }
+  if ((machine.infraCrashStreak ?? 0) > 0) {
+    wallFacts.push({
+      label: "Infra crash streak",
+      value: (
+        <span className="font-mono text-xs text-wrong tabular-nums">
+          {machine.infraCrashStreak}
+        </span>
+      ),
+    });
+  }
   if (deviceProbes.length > 0) {
     wallFacts.push({
       label: "Device probes",
@@ -460,10 +495,16 @@ export function MachineDetailView({
             label="Execution wall"
             value={
               <M.Status
-                tone={machine.wallPassed ? "good" : hasDegradedIssue ? "wrong" : "needs"}
+                tone={hasDegradedIssue ? "wrong" : machine.wallPassed ? "good" : "needs"}
                 className="text-[15px] font-semibold"
               >
-                {machine.wallPassed ? "Verified" : hasDegradedIssue ? "Probe failed" : "Unverified"}
+                {hasDegradedIssue
+                  ? machine.degraded && machine.wallPassed
+                    ? "Degraded"
+                    : "Probe failed"
+                  : machine.wallPassed
+                    ? "Verified"
+                    : "Unverified"}
               </M.Status>
             }
             delta={
@@ -691,12 +732,14 @@ export function MachineDetailView({
                 Identity &amp; Wall Proof
               </h2>
               <span className="font-mono text-[11.5px] text-quiet">
-                {machine.wallPassed
-                  ? heartbeatAge
-                    ? `verified · heartbeat ${heartbeatAge}`
-                    : "verified"
-                  : hasDegradedIssue
-                    ? "action required"
+                {hasDegradedIssue
+                  ? machine.degraded
+                    ? "degraded — reverify required"
+                    : "action required"
+                  : machine.wallPassed
+                    ? heartbeatAge
+                      ? `verified · heartbeat ${heartbeatAge}`
+                      : "verified"
                     : "pending verification"}
               </span>
             </div>

@@ -23,6 +23,7 @@ import {
   replay,
   resolveRunModelSpec,
   type ScopedDirective,
+  selectActiveDirectives,
   type UsageTotals,
 } from "../src/machine/index.ts";
 import type { ActorRef } from "../src/policy/index.ts";
@@ -3295,14 +3296,39 @@ test("HIGH-05: dismissing research_oscillation unstalls hypothesis and infra_pau
   const oscNeed = Object.values(s.needs).find((n) => n.kind === "research_oscillation");
   assert.ok(oscNeed);
 
-  // Resolving research_oscillation with "dismiss" must cleanly unstall hypothesis!
+  // Resolving research_oscillation with "dismiss" settles the hypothesis cleanly (HIGH-05 / MED-06)
   s = step(
     s,
     { type: "need.resolved", needId: oscNeed.needId, resolution: "dismiss", actor: OWNER },
     2_500,
   ).state;
-  assert.equal(s.runs["run-1"]?.hypotheses["hyp-d"]?.status, "active");
-  assert.equal(s.runs["run-1"]?.hypotheses["hyp-d"]?.resumedAtRound, 3);
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-d"]?.status, "settled");
+
+  // Resolving research_oscillation with "resume" returns hypothesis to active with resumedAtRound
+  let sRes = setupMachineAndRun({ config: { mode: "research", oscillationRounds: 3 } });
+  for (const [i, decision] of (["support", "refute", "support"] as const).entries()) {
+    sRes = step(
+      sRes,
+      {
+        type: "research.round_recorded",
+        runId: "run-1",
+        hypothesisId: "hyp-r",
+        decision,
+        certainty: "low",
+        summary: `r${i + 1}`,
+      },
+      2_000 + i * 100,
+    ).state;
+  }
+  const oscNeed2 = Object.values(sRes.needs).find((n) => n.kind === "research_oscillation");
+  assert.ok(oscNeed2);
+  sRes = step(
+    sRes,
+    { type: "need.resolved", needId: oscNeed2.needId, resolution: "resume", actor: OWNER },
+    2_500,
+  ).state;
+  assert.equal(sRes.runs["run-1"]?.hypotheses["hyp-r"]?.status, "active");
+  assert.equal(sRes.runs["run-1"]?.hypotheses["hyp-r"]?.resumedAtRound, 3);
 
   // Sibling blocking need guard: resolving infra_paused while a custom blocking need is still open keeps run paused.
   let s2 = setupMachineAndRun({ config: { infraCrashLimit: 1 } });
@@ -3950,4 +3976,361 @@ test("MED-07: RunState.startedAt, pendingAACalibrationEpoch, and persisted run.a
   // Replay reproduces byte-identical state.
   const replayed = replay(base2, log);
   assert.equal(JSON.stringify(replayed), JSON.stringify(s2));
+});
+
+test("MED-04: selectActiveDirectives and evaluatePlannerEpoch filter dismissed and expired directives", () => {
+  let s = setupMachineAndRun();
+  s = step(
+    s,
+    {
+      type: "advisor.completed",
+      runId: "run-1",
+      role: "strategist",
+      directives: [
+        { id: "d-keep", kind: "focus", instruction: "Keep vectorization", expiresAt: 10_000 },
+        { id: "d-dismiss", kind: "avoid", instruction: "Dismissed idea", expiresAt: 10_000 },
+        { id: "d-exp", kind: "constraint", instruction: "Expired idea", expiresAt: 1_500 },
+      ],
+    },
+    1_200,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "run.config_updated",
+      runId: "run-1",
+      patch: { dismissedDirectiveIds: ["d-dismiss"] },
+      actor: OWNER,
+    },
+    1_300,
+  ).state;
+
+  const run1 = s.runs["run-1"];
+  assert.ok(run1);
+  const active = selectActiveDirectives(run1, "lane-1", 2_000);
+  assert.deepEqual(
+    active.map((d) => d.id),
+    ["d-keep"],
+  );
+
+  const planRes = step(
+    s,
+    {
+      type: "planner.epoch_completed",
+      runId: "run-1",
+      epoch: 1,
+      valid: true,
+      assignments: [{ laneId: "lane-1", goal: "optimize" }],
+    },
+    2_000,
+  );
+  const turnEf = planRes.effects.find((ef) => ef.kind === "invoke_harness_turn");
+  assert.ok(turnEf && turnEf.kind === "invoke_harness_turn");
+  assert.deepEqual(
+    turnEf.directives.map((d) => d.id),
+    ["d-keep"],
+  );
+});
+
+test("MED-06: Breaker 5 detects flat stagnation per-hypothesis and wires HypothesisStatus='settled'", () => {
+  let s = setupMachineAndRun({ config: { mode: "research", oscillationRounds: 3 } });
+
+  // Increasing certainty on inconclusive does NOT stall
+  for (const [i, cert] of (["low", "medium", "high"] as const).entries()) {
+    s = step(
+      s,
+      {
+        type: "research.round_recorded",
+        runId: "run-1",
+        hypothesisId: "hyp-gain",
+        decision: "inconclusive",
+        certainty: cert,
+        summary: `g${i + 1}`,
+      },
+      2_000 + i * 100,
+    ).state;
+  }
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-gain"]?.status, "active");
+
+  // Flat stagnation: 3 consecutive identical 'inconclusive' rounds with no certainty gain stalls ONLY hyp-flat
+  for (let i = 0; i < 3; i += 1) {
+    s = step(
+      s,
+      {
+        type: "research.round_recorded",
+        runId: "run-1",
+        hypothesisId: "hyp-flat",
+        decision: "inconclusive",
+        certainty: "low",
+        summary: `flat-${i + 1}`,
+      },
+      3_000 + i * 100,
+    ).state;
+  }
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-flat"]?.status, "stalled");
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-gain"]?.status, "active");
+  const stagNeed = Object.values(s.needs).find(
+    (n) => n.kind === "research_oscillation" && n.scope.hypothesisId === "hyp-flat",
+  );
+  assert.ok(stagNeed, "flat stagnation must open research_oscillation Need scoped to hyp-flat");
+
+  // Settled transition via explicit settled: true
+  s = step(
+    s,
+    {
+      type: "research.round_recorded",
+      runId: "run-1",
+      hypothesisId: "hyp-gain",
+      decision: "support",
+      certainty: "high",
+      summary: "Confirmed with citations",
+      settled: true,
+    },
+    4_000,
+  ).state;
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-gain"]?.status, "settled");
+});
+
+test("MED-10: cancelling job force-finishes after grace, pool-wide degraded limit, unhashed invalid reset, rejudge pool match, pendingRejudges drain, planner.paused & wallDetail clear", () => {
+  // 1. Stuck cancelling job force-finishes on clock.tick after 30s grace, clearing activeJobs and replaying identically
+  let s = setupMachineAndRun();
+  const base0 = s;
+  const log: ReplayEntry[] = [];
+  const push = (ev: DomainEvent, now: number) => {
+    const res = step(s, ev, now);
+    s = res.state;
+    const pg = res.effects.find((ef) => ef.kind === "persist_pg");
+    if (pg) {
+      for (const se of pg.events) log.push({ seq: se.seq, event: se.event, now: se.at });
+    }
+    return res;
+  };
+  push(
+    {
+      type: "job.dispatched",
+      jobId: "j-stuck",
+      runId: "run-1",
+      laneId: "lane-1",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      kind: "measure",
+      deadlineAt: 5_000,
+    },
+    2_000,
+  );
+  push({ type: "clock.tick", now: 5_000 }, 5_000);
+  assert.equal(s.jobs["j-stuck"]?.status, "cancelling");
+  assert.equal(s.jobs["j-stuck"]?.cancelEmittedAt, 5_000);
+  assert.ok(s.machines.m1?.activeJobs.includes("j-stuck"));
+
+  // Before 30s grace -> still cancelling
+  push({ type: "clock.tick", now: 34_999 }, 34_999);
+  assert.equal(s.jobs["j-stuck"]?.status, "cancelling");
+
+  // At 5_000 + 30_000 -> force-finished & removed from m1.activeJobs & persisted for replay
+  push({ type: "clock.tick", now: 35_000 }, 35_000);
+  assert.equal(s.jobs["j-stuck"]?.status, "finished");
+  assert.equal(s.jobs["j-stuck"]?.outcome, "cancelled");
+  assert.equal(s.machines.m1?.activeJobs.includes("j-stuck"), false);
+  const replayed = replay(base0, log);
+  assert.equal(replayed.jobs["j-stuck"]?.status, "finished");
+  assert.equal(replayed.jobs["j-stuck"]?.outcome, "cancelled");
+  assert.equal(replayed.machines.m1?.activeJobs.includes("j-stuck"), false);
+
+  // 2. Pool-wide infraCrashLimit = 3 for m.degraded (run with infraCrashLimit: 1 pauses run without degrading shared machine on crash #1)
+  let sDeg = setupMachineAndRun({ config: { infraCrashLimit: 1 } });
+  sDeg = step(
+    sDeg,
+    {
+      type: "job.dispatched",
+      jobId: "j-deg1",
+      runId: "run-1",
+      laneId: "lane-1",
+      machineId: "m1",
+      deviceIds: ["gpu0"],
+      kind: "measure",
+      deadlineAt: 9_000,
+    },
+    2_000,
+  ).state;
+  sDeg = step(
+    sDeg,
+    { type: "job.finished", jobId: "j-deg1", machineId: "m1", outcome: "crash_infra" },
+    2_100,
+  ).state;
+  assert.equal(sDeg.runs["run-1"]?.status, "paused");
+  assert.equal(sDeg.machines.m1?.degraded, false, "1 crash must not degrade shared machine");
+
+  // 3. Unhashed invalid jobs do not collide or accumulate identicalInvalidStreak
+  let sInv = setupMachineAndRun({ config: { identicalBuildLimit: 2 } });
+  for (let i = 1; i <= 3; i += 1) {
+    sInv = step(
+      sInv,
+      {
+        type: "job.dispatched",
+        jobId: `j-inv-${i}`,
+        runId: "run-1",
+        laneId: "lane-1",
+        machineId: "m1",
+        deviceIds: ["gpu0"],
+        kind: "build",
+        deadlineAt: 9_000,
+      },
+      2_000 + i * 100,
+    ).state;
+    sInv = step(
+      sInv,
+      { type: "job.finished", jobId: `j-inv-${i}`, machineId: "m1", outcome: "invalid" },
+      2_050 + i * 100,
+    ).state;
+  }
+  assert.equal(sInv.runs["run-1"]?.lanes["lane-1"]?.identicalInvalidStreak, 0);
+  assert.equal(sInv.runs["run-1"]?.lanes["lane-1"]?.status, "active");
+
+  // 4. scheduleRejudgeJob honors devicePool & pinned deviceIds, and pendingRejudges drains on run resume & heartbeat recovery
+  let sRej = createInitialState();
+  sRej = step(
+    sRej,
+    {
+      type: "machine.enrolled",
+      machineId: "m-cpu",
+      devices: [{ id: "cpu-0", kind: "cpu", name: "CPU (8 cores)" }],
+      wallPlugin: "wall-c",
+      wallVersion: "1.0.0",
+    },
+    1_000,
+  ).state;
+  sRej = step(
+    sRej,
+    { type: "machine.wall_checked", machineId: "m-cpu", passed: true, proofDigest: "ok-cpu" },
+    1_010,
+  ).state;
+  sRej = step(
+    sRej,
+    {
+      type: "machine.enrolled",
+      machineId: "m-cuda",
+      devices: [
+        { id: "gpu-0", kind: "cuda", name: "GPU 0" },
+        { id: "gpu-1", kind: "cuda", name: "GPU 1" },
+      ],
+      wallPlugin: "wall-c",
+      wallVersion: "1.0.0",
+    },
+    1_020,
+  ).state;
+  sRej = step(
+    sRej,
+    { type: "machine.wall_checked", machineId: "m-cuda", passed: true, proofDigest: "ok-cuda" },
+    1_030,
+  ).state;
+  sRej = step(
+    sRej,
+    {
+      type: "run.created",
+      runId: "r-cuda",
+      campaignId: "c-cuda",
+      mode: "hill_climb",
+      devicePool: "cuda",
+      config: {
+        mode: "hill_climb",
+        live: false,
+        gitPolicy: { onChampion: "none" },
+        resources: { machines: [{ machineId: "m-cuda", deviceIds: ["gpu-1"], gpuCount: 1 }] },
+      },
+    },
+    1_040,
+  ).state;
+  sRej = step(
+    sRej,
+    {
+      type: "attempt.submitted",
+      runId: "r-cuda",
+      laneId: "lane-1",
+      attemptId: "a-cuda",
+      commitRef: "sha-cuda",
+      summary: "cuda attempt",
+    },
+    1_050,
+  ).state;
+  const rejRes = step(
+    sRej,
+    {
+      type: "attempt.rejudge_requested",
+      runId: "r-cuda",
+      attemptId: "a-cuda",
+      reason: "verify",
+      actor: OWNER,
+    },
+    1_060,
+  );
+  const rejEf = rejRes.effects.find((ef) => ef.kind === "dispatch_job");
+  assert.ok(rejEf && rejEf.kind === "dispatch_job");
+  assert.equal(rejEf.machineId, "m-cuda");
+  assert.deepEqual(rejEf.job.deviceIds, ["gpu-1"]);
+
+  // Queue pending rejudge while m-cuda is offline; heartbeat bringing m-cuda online drains it
+  let sDrain = step(
+    sRej,
+    { type: "machine.status_changed", machineId: "m-cuda", status: "offline" },
+    1_070,
+  ).state;
+  sDrain = step(
+    sDrain,
+    {
+      type: "attempt.rejudge_requested",
+      runId: "r-cuda",
+      attemptId: "a-cuda",
+      reason: "queued",
+      actor: OWNER,
+    },
+    1_080,
+  ).state;
+  assert.deepEqual(sDrain.runs["r-cuda"]?.pendingRejudges, ["a-cuda"]);
+  const hbDrain = step(
+    sDrain,
+    { type: "machine.heartbeat", machineId: "m-cuda", devices: [], activeJobs: [] },
+    1_090,
+  );
+  assert.deepEqual(hbDrain.state.runs["r-cuda"]?.pendingRejudges, []);
+  assert.ok(hbDrain.effects.some((ef) => ef.kind === "dispatch_job" && ef.machineId === "m-cuda"));
+
+  // 5. Editing planner model clears planner.paused & passing wall_checked clears stale wallDetail
+  let sPlan = setupMachineAndRun({ config: { plannerInvalidEpochLimit: 1 } });
+  sPlan = step(
+    sPlan,
+    { type: "planner.epoch_completed", runId: "run-1", epoch: 1, valid: false, error: "bad json" },
+    2_000,
+  ).state;
+  assert.equal(sPlan.runs["run-1"]?.planner.paused, true);
+  sPlan = step(
+    sPlan,
+    {
+      type: "run.config_updated",
+      runId: "run-1",
+      patch: { plannerModel: "new-planner" },
+      actor: OWNER,
+    },
+    2_100,
+  ).state;
+  assert.equal(sPlan.runs["run-1"]?.planner.paused, false);
+
+  sPlan = step(
+    sPlan,
+    {
+      type: "machine.wall_checked",
+      machineId: "m1",
+      passed: false,
+      proofDigest: "fail-1",
+      detail: "old failure detail",
+    },
+    2_200,
+  ).state;
+  assert.equal(sPlan.machines.m1?.wallDetail, "old failure detail");
+  sPlan = step(
+    sPlan,
+    { type: "machine.wall_checked", machineId: "m1", passed: true, proofDigest: "pass-2" },
+    2_300,
+  ).state;
+  assert.equal(sPlan.machines.m1?.wallDetail, undefined);
 });

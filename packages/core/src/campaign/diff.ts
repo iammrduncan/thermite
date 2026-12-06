@@ -187,6 +187,12 @@ const RULES: readonly FieldRule[] = [
     (m) => m.score.equivalenceBand ?? null,
     "Updates statistical equivalence band.",
   ],
+  [
+    "score.maxBlocks",
+    "scope",
+    (m) => m.score.maxBlocks ?? 4,
+    "Updates maximum interleaved evaluation blocks.",
+  ],
   // Tier 1 — hot runtime config
   ["models", "runtime", effModels, "Updates model selection."],
   ["resources", "runtime", (m) => m.resources ?? null, "Updates compute allocation."],

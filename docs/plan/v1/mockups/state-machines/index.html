@@ -1,0 +1,1808 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Thermite v1 · State Machine &amp; Architecture Audit Suite</title>
+  <link rel="stylesheet" href="shared.css" />
+  <script src="shared.js"></script>
+</head>
+<body data-page="index">
+  <header data-shell-nav></header>
+
+  <div class="page-shell">
+    <aside class="toc-sidebar" data-shell-toc aria-label="On this page"></aside>
+
+    <main class="page-main">
+      <nav class="toc-mobile" data-shell-toc-mobile aria-label="Jump to section"></nav>
+
+      <header class="page-header">
+        <h1>Thermite v1 State Machine &amp; Architecture Audit</h1>
+        <p class="page-lead">
+          Cross-system technical inventory of every explicit and implicit state machine across
+          <code>@thermite/core</code>, <code>@thermite/control</code>, NATS JetStream,
+          <code>@thermite/runner</code>, plugins, and <code>@thermite/ui</code>, paired with a
+          deduplicated, severity-ranked architectural risk ledger grounded in exact source citations.
+        </p>
+        <div class="page-meta-row">
+          <span class="page-meta-item"><span class="dot dot-accent"></span>Branch: v1 (cleanroom)</span>
+          <span class="page-meta-item"><span class="dot dot-wrong"></span>5 Critical &middot; 14 High &middot; 10 Medium</span>
+          <span class="page-meta-item"><span class="dot dot-ok"></span>6 Verified Invariants</span>
+          <span class="page-meta-item"><span class="dot dot-working"></span>4 Deep-Dive Subpages</span>
+        </div>
+      </header>
+
+      <div class="kpi-grid" aria-label="Audit summary metrics">
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-ok"></span>Explicit Machines</div>
+          <div class="kpi-value">18</div>
+          <div class="kpi-sub">13 Core + 5 Control / Runner / Policy</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-needs"></span>Implicit Machines</div>
+          <div class="kpi-value">14</div>
+          <div class="kpi-sub">In-memory loops, buffers, queues, UI</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-working"></span>DomainEvents</div>
+          <div class="kpi-value">29</div>
+          <div class="kpi-sub">27 persisted PG + 2 ephemeral</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-accent"></span>Core Effects</div>
+          <div class="kpi-value">8</div>
+          <div class="kpi-sub">5 wired in writer.ts &middot; 3 dropped/dead</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-neutral"></span>NATS Subjects</div>
+          <div class="kpi-value">13</div>
+          <div class="kpi-sub">3 JetStream streams + Core NATS</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-wrong"></span>Critical Findings</div>
+          <div class="kpi-value tone-wrong">5</div>
+          <div class="kpi-sub">14 High &middot; 10 Medium &middot; 6 Verified</div>
+        </div>
+      </div>
+
+      <!-- SECTION 1: Deep-Dive Navigation -->
+      <section class="section" id="subpages" data-toc-label="Deep-Dive Pages">
+        <div class="section-head">
+          <h2>Architecture Deep-Dive Pages</h2>
+        </div>
+        <p class="section-desc">
+          Each subsystem audit has a dedicated interactive page with clickable state graphs,
+          sequence diagrams, exact transition tables, and targeted trace steppers.
+        </p>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-accent"></span>Core Reducer &amp; Breakers</span>
+              <a class="btn btn-sm" href="core-reducer.html">Open page &rarr;</a>
+            </div>
+            <div class="card-body">
+              <p>Sans-I/O <code>reduce()</code> transitions across all 13 core sub-states, the 29-event catalog, 8 effects, Breakers 1&ndash;7, single-writer PG persistence, replay determinism, and <code>PolicyGrant</code> gating.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-working"></span>Modes, Judging &amp; Loops</span>
+              <a class="btn btn-sm" href="modes.html">Open page &rarr;</a>
+            </div>
+            <div class="card-body">
+              <p>Implicit coordinator lifecycle (<code>activeRuns</code> / <code>pendingRestarts</code>), Goal / Hill-Climb / Research end-to-end flows, AB/BA statistical judging, Teacher bootstrap, Tier 1&ndash;4 campaign edits, and <code>git-sync</code>.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-ok"></span>Control &lt;-&gt; NATS &lt;-&gt; Runner</span>
+              <a class="btn btn-sm" href="control-runner.html">Open page &rarr;</a>
+            </div>
+            <div class="card-body">
+              <p>JetStream streams (<code>EVENTS</code>, <code>JOBS</code>, <code>LIVE</code>), NKey principal isolation, WSS <code>/nats</code> proxy, runner enrollment &amp; <code>selfTest()</code>, job execution &amp; <code>-pgid</code> kills, and <code>machinelearning-models</code> staging.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-needs"></span>Advisors, Needs &amp; UI</span>
+              <a class="btn btn-sm" href="advisors-needs-ui.html">Open page &rarr;</a>
+            </div>
+            <div class="card-body">
+              <p>Advisor roles, 5-level model resolution, 8&times;5 <code>NeedKind &times; NeedResolution</code> matrix, Directives lifecycle, <code>RunLiveBuffer</code> &amp; SSE reconnect replay, <code>agentThreadReducer</code>, and <code>RunView</code> routing.</p>
+            </div>
+          </div>
+
+          <div class="card" style="grid-column: 1 / -1;">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-ok"></span>Zero-Dependency Effect-Inspired Remediation Plan</span>
+              <a class="btn btn-sm" href="remediation-plan.html">Open plan &rarr;</a>
+            </div>
+            <div class="card-body">
+              <p>Architecture decision notes on what we borrow from Effect-TS without adding a dependency (exhaustive <code>executeEffect</code> router, 60-line <code>TaskScope</code> structured concurrency, injectable <code>Clock</code> + <code>clock.tick</code> + JetStream <code>working()</code> leases, and explicit <code>RunCoordinatorSlot</code> state), plus a complete P0&ndash;P3 roadmap mapping all 29 active findings to target files and regression tests.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2: Interactive Master System Topology -->
+      <section class="section" id="topology" data-toc-label="System Topology">
+        <div class="section-head">
+          <h2>Interactive Master System Topology</h2>
+        </div>
+        <p class="section-desc">
+          Click any subsystem box or boundary arrow to inspect its explicit &amp; implicit state
+          machines, transport/persistence contracts, cross-system failure hazards, and source
+          citations. Dashed edges mark ephemeral, in-memory, or unwired boundaries.
+        </p>
+        <div id="master-topology-graph"></div>
+      </section>
+
+      <!-- SECTION 3: Cross-System Failure Trace Stepper -->
+      <section class="section" id="trace-scenario" data-toc-label="Failure Trace">
+        <div class="section-head">
+          <h2>Cross-System Failure Trace: Unwired Effects &amp; Stale Recovery</h2>
+        </div>
+        <p class="section-desc">
+          Walk through a concrete 6-step execution trace showing how three critical audit findings
+          (<code>CRIT-01</code>, <code>CRIT-03</code>, and <code>HIGH-03</code>) compound across
+          Runner, NATS, Control Record, Coordinator, and UI during a live campaign.
+        </p>
+        <div id="master-failure-stepper"></div>
+      </section>
+
+      <!-- SECTION 4: Explicit vs Implicit State Machines Master Matrix -->
+      <section class="section" id="state-matrix" data-toc-label="State Machine Matrix">
+        <div class="section-head">
+          <h2>Explicit vs. Implicit State Machines Master Matrix</h2>
+        </div>
+        <p class="section-desc">
+          Complete index of all 32 state machines audited across Thermite v1. Filter by explicit vs.
+          implicit definition, subsystem ownership, or persistence/replay behavior.
+        </p>
+
+        <div id="sm-matrix-container" data-filter-table>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Search machine name, states, file path, or storage..." aria-label="Search state machines" />
+            <div class="chip-group" data-filter-group="kind" role="group" aria-label="Filter by definition kind">
+              <span class="chip-group-label">Kind</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (32)</button>
+              <button type="button" class="chip-btn" data-filter-value="explicit" aria-pressed="false">Explicit (18)</button>
+              <button type="button" class="chip-btn" data-filter-value="implicit" aria-pressed="false">Implicit (14)</button>
+            </div>
+            <div class="chip-group" data-filter-group="subsystem" role="group" aria-label="Filter by subsystem">
+              <span class="chip-group-label">Subsystem</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="core" aria-pressed="false">Core</button>
+              <button type="button" class="chip-btn" data-filter-value="control" aria-pressed="false">Control</button>
+              <button type="button" class="chip-btn" data-filter-value="runner" aria-pressed="false">Runner</button>
+              <button type="button" class="chip-btn" data-filter-value="plugins" aria-pressed="false">Plugins</button>
+              <button type="button" class="chip-btn" data-filter-value="ui" aria-pressed="false">UI</button>
+            </div>
+            <div class="chip-group" data-filter-group="persistence" role="group" aria-label="Filter by persistence">
+              <span class="chip-group-label">Replay</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="persisted" aria-pressed="false">Persisted</button>
+              <button type="button" class="chip-btn" data-filter-value="ephemeral" aria-pressed="false">Ephemeral / RAM</button>
+            </div>
+            <span class="filter-count" data-table-count></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>State Machine</th>
+                  <th>Kind</th>
+                  <th>Subsystem</th>
+                  <th>States / Shape</th>
+                  <th>Storage &amp; Persistence / Replay</th>
+                  <th>Deep Dive</th>
+                </tr>
+              </thead>
+              <tbody id="sm-matrix-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 5: Cross-System Audit Findings & Risk Ledger -->
+      <section class="section" id="risk-ledger" data-toc-label="Risk Ledger">
+        <div class="section-head">
+          <h2>Cross-System Audit Findings &amp; Risk Ledger</h2>
+        </div>
+        <p class="section-desc">
+          Deduplicated ledger consolidating every Critical, High, and Medium finding across all four
+          subsystem audits, plus 6 Verified Invariants (including recent fixes
+          <code>378cead6</code> and <code>923b939f</code>). Click any <code>file:line</code> pill to
+          copy the exact citation.
+        </p>
+
+        <div id="risk-ledger-container" data-filter-list>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Filter findings by ID, title, symbol, file, or failure mode..." aria-label="Search audit findings" />
+            <div class="chip-group" data-filter-group="severity" role="group" aria-label="Filter by severity">
+              <span class="chip-group-label">Severity</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (35)</button>
+              <button type="button" class="chip-btn" data-filter-value="critical" aria-pressed="false"><span class="dot dot-wrong"></span>Critical (5)</button>
+              <button type="button" class="chip-btn" data-filter-value="high" aria-pressed="false"><span class="dot dot-needs"></span>High (14)</button>
+              <button type="button" class="chip-btn" data-filter-value="medium" aria-pressed="false"><span class="dot dot-working"></span>Medium (10)</button>
+              <button type="button" class="chip-btn" data-filter-value="verified" aria-pressed="false"><span class="dot dot-ok"></span>Verified (6)</button>
+            </div>
+            <div class="chip-group" data-filter-group="subsystem" role="group" aria-label="Filter by subsystem">
+              <span class="chip-group-label">Area</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="core" aria-pressed="false">Core</button>
+              <button type="button" class="chip-btn" data-filter-value="modes" aria-pressed="false">Modes &amp; Loops</button>
+              <button type="button" class="chip-btn" data-filter-value="wire" aria-pressed="false">Control &lt;-&gt; Runner</button>
+              <button type="button" class="chip-btn" data-filter-value="advisors-ui" aria-pressed="false">Advisors &amp; UI</button>
+            </div>
+            <span class="filter-count" data-list-count></span>
+          </div>
+
+          <div class="finding-list" id="risk-ledger-list"></div>
+          <div class="empty-state-box" data-filter-empty style="display:none;">
+            No audit findings match the active severity, subsystem, or search filter. Reset a filter chip to view the full ledger.
+          </div>
+        </div>
+      </section>
+
+      <footer data-shell-footer></footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      function esc(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      /* ====================================================================
+         1. Master System Topology Spec
+         ==================================================================== */
+      var TOPOLOGY_SPEC = {
+        title: "Thermite v1 Cross-System State Topology",
+        subtitle: "Click any subsystem node or boundary edge to inspect ownership, contracts & risks",
+        viewBox: [0, 0, 1020, 492],
+        groups: [
+          { id: "grp-client", label: "Browser Client", x: 16, y: 14, w: 232, h: 170 },
+          { id: "grp-control", label: "Central Control Process (thermite-control)", x: 268, y: 14, w: 468, h: 320 },
+          { id: "grp-storage", label: "Durable Storage & Git", x: 16, y: 204, w: 232, h: 270 },
+          { id: "grp-mesh", label: "Messaging & Hardware Pool", x: 756, y: 14, w: 248, h: 460 }
+        ],
+        nodes: [
+          {
+            id: "ui",
+            label: "UI (@thermite/ui)",
+            sublabel: "React 19 + EventSource",
+            x: 28, y: 54, w: 208, h: 66,
+            tone: "working",
+            badge: "3 implicit",
+            details: {
+              summary: "Thin operator UI talking to Control via @thermite/core/client (ThermiteClient) and SSE /v1/runs/:runId/live.",
+              storage: "React state + agentThreadReducer + 15s sidebar sync",
+              machines: [
+                "RunView 3-way screen router (BootstrapView / RuntimePreparingView / Workbench)",
+                "StepFlow stage projection (4-step bootstrap, 3/4-step runtime prepare)",
+                "agentThreadReducer (turn segments, streaming -> waiting -> done/interrupted)",
+                "EventSource reconnect & polling lifecycles"
+              ],
+              risks: [
+                "HIGH-04: Normal RunView has zero polling and zero domain-event refresh while SSE stays healthy.",
+                "MED-03: In-place coalesced liveSeq causes duplicate turns on SSE reconnect; dual EventSource during runtime prepare."
+              ],
+              citations: [
+                "packages/ui/src/app/RunView.tsx:1781-1825",
+                "packages/ui/src/app/agentThreadReducer.ts:850-864",
+                "packages/ui/src/app/BootstrapView.tsx:394-457"
+              ],
+              links: [{ label: "Advisors, Needs & UI ->", href: "advisors-needs-ui.html" }]
+            }
+          },
+          {
+            id: "door",
+            label: "Door (REST / MCP / SSE)",
+            sublabel: "59 Actions + PolicyGrant",
+            x: 284, y: 50, w: 212, h: 66,
+            tone: "accent",
+            badge: "auth gate",
+            details: {
+              summary: "Single action surface serving REST /v1/*, policy-filtered MCP /mcp, SSE live streams, and bounded owner-session credential routes.",
+              storage: "RunLiveBuffer (25 turns / 256 KiB / 64 runs) + BootstrapLogBuffer",
+              machines: [
+                "PolicyGrant evaluator (viewer, operator, autonomous_delegate, owner + internal exclusion)",
+                "Campaign Edit Tiers 1-4 classifier (runtime / scope / judge / immutable)",
+                "SSE pending[] -> snapshot -> live drain protocol"
+              ],
+              risks: [
+                "CRIT-02: needs.resolve authorizes against caller-supplied runId instead of prev.runId.",
+                "CRIT-03: promotions.approve dispatches directly to record, skipping git-sync and strategist.",
+                "HIGH-13: runs.update_campaign expectedRevision check races outside single-writer serialization."
+              ],
+              citations: [
+                "packages/core/src/policy/evaluate.ts:10-76",
+                "packages/control/src/door/rest.ts:358-445",
+                "packages/control/src/door/handlers.ts:2242-3038"
+              ],
+              links: [
+                { label: "Core Policy & Actions ->", href: "core-reducer.html#policy-gating" },
+                { label: "SSE & Live Buffer ->", href: "advisors-needs-ui.html#sse-pipeline" }
+              ]
+            }
+          },
+          {
+            id: "record",
+            label: "Record & Core Reducer",
+            sublabel: "Single-Writer + 7 Breakers",
+            x: 284, y: 196, w: 212, h: 74,
+            tone: "good",
+            badge: "13 explicit",
+            details: {
+              summary: "Single-writer promise queue (writer.ts) running Sans-I/O reduce() over 29 DomainEvents, 7 Circuit Breakers, and 8 Effects.",
+              storage: "ControlState { seq, lastNow, runs, machines, jobs, attempts, needs }",
+              machines: [
+                "RunStatus, BootstrapStatus, LaneStatus, AttemptStatus, JobStatus, NeedStatus, MachineStatus",
+                "PlannerState, HypothesisStatus, RuntimePrepareStatus, PendingArtifactSyncState",
+                "JudgeEpoch / EpochBaselineStatus, PendingAudits / PendingRejudges / ActiveDirectives"
+              ],
+              risks: [
+                "CRIT-01: clock.tick is never dispatched in production Control.",
+                "CRIT-03: trigger_advisor, sync_git, and invoke_harness_turn are ignored by writer.ts & runtime.ts.",
+                "CRIT-05: Ephemeral heartbeat activeJobs breaks rejudge replay determinism; ON CONFLICT (seq) DO NOTHING drops skewed events.",
+                "HIGH-01: Terminal states (closed/completed runs, retired machines, promoted/invalidated attempts) lack immutability guards."
+              ],
+              citations: [
+                "packages/core/src/machine/reduce.ts:14-818",
+                "packages/core/src/machine/breakers.ts:23-299",
+                "packages/control/src/record/writer.ts:50-122"
+              ],
+              links: [{ label: "Core Reducer & Breakers ->", href: "core-reducer.html" }]
+            }
+          },
+          {
+            id: "coord",
+            label: "Coordinator & Advisors",
+            sublabel: "Modes, Judge & Recovery",
+            x: 520, y: 122, w: 204, h: 80,
+            tone: "needs",
+            badge: "8 implicit",
+            details: {
+              summary: "In-memory execution loops driving Goal, Hill-Climb (AB/BA), Research, Teacher Bootstrap, Recovery/Fallback, and inline Advisors (Auditor, Teacher+Combiner, Strategist, Reviewer).",
+              storage: "activeRuns, pendingRestarts, activeWorkerTurns, pendingJobs, RunSteeringRegistry",
+              machines: [
+                "Coordinator lifecycle (IDLE -> ACTIVE -> ABORTING -> RESTARTING)",
+                "TrialRecoveryTracker (primary -> backoff 10/30/90s -> failover -> pause)",
+                "Epoch cutover & laneTopologyKey restart latch",
+                "Advisor inline recursion (depth < 3) + 5-level model resolution"
+              ],
+              risks: [
+                "CRIT-04: engine.rejudgeAttempt is dead code; attempts.rejudge publishes bare unexecutable jobs.",
+                "HIGH-02: judgeAndPromote returns promoted: true when reducer rejects stale epoch, closing Goal runs falsely.",
+                "HIGH-06: Plain-text fallback in Auditor/Reviewer synthesizes passing kind: 'note'.",
+                "HIGH-11: Multi-lane onTurnDone wipes sibling AbortControllers; resolved paused lane never revives."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1106-3475",
+                "packages/control/src/engine/scheduler.ts:719-1711",
+                "packages/control/src/engine/advisors.ts:526-724"
+              ],
+              links: [
+                { label: "Modes, Judging & Loops ->", href: "modes.html" },
+                { label: "Advisors & Needs ->", href: "advisors-needs-ui.html" }
+              ]
+            }
+          },
+          {
+            id: "pg",
+            label: "Postgres 18 & Git-Sync",
+            sublabel: "Events, Projections, Mirrors",
+            x: 28, y: 248, w: 208, h: 80,
+            tone: "good",
+            badge: "durable",
+            details: {
+              summary: "Event log (thermite_events), 7 projection tables (thermite_projections), separate thermite_machines, isolated plugin_<slug> schemas, bare Git mirrors, Smart HTTP /git/<repoId>.git, and bundled git-sync plugin.",
+              storage: "PostgreSQL 18 + local bare Git mirrors",
+              machines: [
+                "Event-log replay (stored.seq > state.seq) + single-tx persistPg",
+                "GitSyncPolicy (none | push | tag | pr) against GitHub / GitLab / Gitea",
+                "ML model machine_models presence rows (warming | verified | error)"
+              ],
+              risks: [
+                "HIGH-08: thermite_machines mutated outside persistPg drifts from thermite_projections.",
+                "MED-09: Non-fast-forward push failure after attempt invalidation; remoteUrl cache miss on new campaigns."
+              ],
+              citations: [
+                "packages/control/src/record/migrations.ts:45-105",
+                "packages/control/src/git-http.ts:26-183",
+                "packages/control/src/plugins/git-sync/index.ts:412-545"
+              ],
+              links: [
+                { label: "PG Replay & Schema ->", href: "core-reducer.html#persistence" },
+                { label: "Git-Sync Flows ->", href: "modes.html#promotion-git" }
+              ]
+            }
+          },
+          {
+            id: "nats",
+            label: "NATS JetStream & Core",
+            sublabel: "EVENTS/JOBS/LIVE + /nats",
+            x: 776, y: 54, w: 208, h: 80,
+            tone: "working",
+            badge: "13 subjects",
+            details: {
+              summary: "Message fabric with 3 JetStream streams (EVENTS, JOBS workqueue, LIVE), Core NATS ephemeral hb/cancel/$SYS, Ed25519 NKey principal isolation, and Control WSS /nats proxy.",
+              storage: "JetStream file storage + dynamic/users.conf",
+              machines: [
+                "JOBS/runner-<id> pull consumer (max_deliver: 10, default 30s ack_wait)",
+                "JOBS/control-job-results durable consumer (no max_deliver, 0ms nak)",
+                "NKey hot-reload ($SYS.REQ.SERVER.<id>.RELOAD)"
+              ],
+              risks: [
+                "HIGH-09: 30s ack_wait expires on every job > 30s with no msg.working() heartbeat.",
+                "MED-01: Core NATS cancel drops across disconnects; poison-pill nak spin on control-job-results; unbounded WS proxy buffer."
+              ],
+              citations: [
+                "packages/core/src/bus/streams.ts:30-68",
+                "packages/control/src/bus/control-bus.ts:551-661",
+                "packages/control/src/ws-proxy.ts:23-92"
+              ],
+              links: [{ label: "Control <-> NATS <-> Runner ->", href: "control-runner.html" }]
+            }
+          },
+          {
+            id: "runner",
+            label: "Thin Runners & Walls",
+            sublabel: "worker.ts + Provisioner + ML",
+            x: 776, y: 278, w: 208, h: 86,
+            tone: "needs",
+            badge: "hardware",
+            details: {
+              summary: "Zero-PG, zero-model-key hardware daemon: Ed25519 NKey join/enroll, container/host walls with selfTest(), CPU/CUDA/Metal allocation, -pgid kills, and container_volume/CAS model staging.",
+              storage: "runner.nk, runner.json, dedup.json (1000), CAS index.json, RAM volumeMap",
+              machines: [
+                "Machine enrollment & wall selfTest verification",
+                "Single-threaded pull queue (runLoop) + completed dedup map",
+                "Runtime prepare (prepare_artifacts -> prepare_image -> ready/failed)",
+                "Storage target (container_volume vs runner_host CAS)"
+              ],
+              risks: [
+                "HIGH-07: createVolumeInventory is RAM-only; runner restart wipes PG verified presence & leaks OCI volumes.",
+                "HIGH-09: Single-threaded runLoop causes multi-GPU head-of-line blocking behind long jobs.",
+                "HIGH-10: machines.drain is irreversible; machines.retire leaves consumer & jobs behind."
+              ],
+              citations: [
+                "packages/runner/src/worker.ts:243-792",
+                "packages/runner/src/runtime-provisioner.ts:485-1756",
+                "plugins/machinelearning-models/src/volume-staging.ts:431-553"
+              ],
+              links: [{ label: "Runner & Artifact Staging ->", href: "control-runner.html#runner-lifecycle" }]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "ui-door",
+            from: "ui",
+            to: "door",
+            label: "REST / MCP",
+            tone: "working",
+            curve: -18,
+            labelOffset: [0, -10],
+            details: {
+              trigger: "ThermiteClient -> /v1/* & POST /mcp",
+              guards: ["PolicyGrant checkPolicyAccess", "Internal run_worker/run_advisor structural deny", "isOwnerSessionAuth for credential routes"],
+              risks: ["CRIT-02: needs.resolve checks policy against caller-supplied runId instead of prev.runId."],
+              citations: ["packages/core/src/policy/evaluate.ts:31-76", "packages/control/src/door/rest.ts:497-963"]
+            }
+          },
+          {
+            id: "door-ui",
+            from: "door",
+            to: "ui",
+            label: "SSE /live",
+            tone: "working",
+            dashed: true,
+            curve: -18,
+            labelOffset: [0, 12],
+            details: {
+              trigger: "GET /v1/runs/:runId/live (connected -> snapshot -> live -> 15s ping)",
+              guards: ["assertNotInternalCaller", "requirePolicy(runs:read)", "shouldEmitLive(liveSeq > snapshotLastSeq)"],
+              risks: [
+                "HIGH-04: Normal RunView never refreshes REST state on healthy SSE.",
+                "MED-03: In-place coalesced seq duplicates turns on reconnect; no Last-Event-ID support."
+              ],
+              citations: ["packages/control/src/door/rest.ts:358-445", "packages/ui/src/app/useRunLiveStream.ts:68-199"]
+            }
+          },
+          {
+            id: "door-record",
+            from: "door",
+            to: "record",
+            label: "record.dispatch()",
+            tone: "accent",
+            curve: -18,
+            labelOffset: [-34, 0],
+            details: {
+              trigger: "Action handlers mutate state through ControlRecord single-writer queue",
+              effects: ["persist_pg", "publish_nats", "dispatch_job", "cancel_job", "notify_live"],
+              risks: [
+                "CRIT-03: Direct record.dispatch from handlers.ts drops trigger_advisor and sync_git / pluginHost.emitEvent.",
+                "HIGH-13: runs.update_campaign checks expectedRevision outside the writer queue."
+              ],
+              citations: ["packages/control/src/door/handlers.ts:2242-3038", "packages/control/src/record/writer.ts:98-122"]
+            }
+          },
+          {
+            id: "record-coord",
+            from: "record",
+            to: "coord",
+            label: "onEffect(persist_pg)",
+            tone: "needs",
+            curve: 16,
+            labelOffset: [16, 12],
+            details: {
+              trigger: "writer.ts passes persist_pg to runtime.ts:onEffect",
+              mutations: ["startRunLoop / stopRunLoop", "startBootstrapLoop / stopBootstrapLoop", "abortActiveWorkerTurn(apply_now)", "auto-resume paused run on need.resolved"],
+              risks: [
+                "CRIT-03: runtime.ts:onEffect ignores trigger_advisor, sync_git, and invoke_harness_turn.",
+                "HIGH-05: Auto-resume checks resolution === approve || resume, omitting override."
+              ],
+              citations: ["packages/control/src/runtime.ts:3393-3475"]
+            }
+          },
+          {
+            id: "coord-record",
+            from: "coord",
+            to: "record",
+            label: "engine.dispatch()",
+            tone: "good",
+            curve: 16,
+            labelOffset: [-14, -14],
+            details: {
+              trigger: "scheduler.ts wraps record.dispatch to run pluginHost.emitEvent & inline onAdvisor (depth < 3)",
+              effects: ["persist_pg", "publish_nats", "trigger_advisor (inline)", "pluginHost.emitEvent (git-sync)"],
+              risks: [
+                "CRIT-03: Remote job.finished hits server.ts:onJob BEFORE scheduler.ts, swallowing build_loop Teacher.",
+                "HIGH-02: judgeAndPromote ignores stale-epoch noop on attempt.promoted."
+              ],
+              citations: ["packages/control/src/engine/scheduler.ts:719-746,1080-1100"]
+            }
+          },
+          {
+            id: "record-pg",
+            from: "record",
+            to: "pg",
+            label: "persist_pg (tx)",
+            tone: "good",
+            curve: 0,
+            labelOffset: [0, -10],
+            details: {
+              trigger: "Single sql.begin tx writes thermite_events + thermite_projections before state = res.state",
+              projections: ["runs", "lanes", "machines", "jobs", "attempts", "hypotheses", "needs"],
+              risks: [
+                "CRIT-05: ON CONFLICT (seq) DO NOTHING silently drops events on seq skew.",
+                "HIGH-08: thermite_machines is mutated outside persistPg, causing dual-storage drift."
+              ],
+              citations: ["packages/control/src/record/writer.ts:47-66,104-111", "packages/control/src/record/migrations.ts:45-105"]
+            }
+          },
+          {
+            id: "record-nats",
+            from: "coord",
+            to: "nats",
+            label: "JOBS dispatch / cancel",
+            tone: "working",
+            curve: -14,
+            labelOffset: [0, -10],
+            details: {
+              trigger: "runJob publishes enriched JobDispatchPayload via rawBus.dispatchJob; writer publishes EVENTS & LIVE",
+              effects: ["JOBS/runner-<id>", "EVENTS", "LIVE", "Core cancel"],
+              risks: [
+                "CRIT-04: rejudge:* bypasses job:* suppression and ships bare JobSpec to NATS.",
+                "MED-01: Core NATS cancel drops across brief runner disconnects."
+              ],
+              citations: ["packages/control/src/runtime.ts:1602-1605,2307-2483", "packages/control/src/bus/control-bus.ts:551-584"]
+            }
+          },
+          {
+            id: "nats-runner",
+            from: "nats",
+            to: "runner",
+            label: "pullJob / cancel",
+            tone: "working",
+            curve: -24,
+            labelOffset: [-40, 0],
+            details: {
+              trigger: "Runner pulls sequentially from JOBS/runner-<id> (5s expires) & subscribes to Core cancel",
+              guards: ["NKey Ed25519 subject ACLs", "dedup.json idempotency", "wall-container / wall-host"],
+              risks: [
+                "HIGH-09: Default 30s ack_wait expires during long jobs with no working() heartbeat; single-threaded runLoop blocks multi-GPU hosts."
+              ],
+              citations: ["packages/runner/src/nats.ts:236-284", "packages/runner/src/worker.ts:711-781"]
+            }
+          },
+          {
+            id: "runner-nats",
+            from: "runner",
+            to: "nats",
+            label: "hb / live / result",
+            tone: "needs",
+            dashed: true,
+            curve: -24,
+            labelOffset: [42, 0],
+            details: {
+              trigger: "5s Core heartbeat + pre-result hb, JetStream LIVE chunks, and JOBS job.result -> control-job-results",
+              risks: [
+                "CRIT-01: Missing clock.tick means lost heartbeats never transition machines to offline.",
+                "CRIT-03: server.ts:onJob ingests job.result before scheduler.ts, swallowing build_loop Teacher.",
+                "MED-01: control-job-results has no max_deliver and immediate nak() spin on parse/handler error."
+              ],
+              citations: ["packages/runner/src/nats.ts:255-265", "packages/control/src/server.ts:431-544"]
+            }
+          },
+          {
+            id: "runner-pg",
+            from: "runner",
+            to: "pg",
+            label: "Git Smart HTTP + ML Broker",
+            tone: "neutral",
+            dashed: true,
+            curve: 44,
+            labelOffset: [0, 12],
+            details: {
+              trigger: "Runner fetches commits via /git/<repoId>.git (Bearer thm_git_*) & stages HF weights via ML Broker (Bearer thm_ml_*)",
+              guards: ["Read-only git-upload-pack (403 on receive-pack)", "Scoped SHA-256 job/prep tokens", "SSRF private-IP blocklist + TRUSTED_HF_CDN_HOSTS"],
+              risks: [
+                "HIGH-08: Control restart wipes in-memory JobTokenStore & PrepTokenStore, failing active fetches with 401/403.",
+                "MED-02: Prewarm job uses 60s deadline, 15m prep token TTL, and 1h runner op timeout."
+              ],
+              citations: ["packages/control/src/git-http.ts:26-183", "plugins/machinelearning-models/src/broker.ts:60-178"]
+            }
+          }
+        ],
+        initialSelection: { type: "node", id: "record" }
+      };
+
+      /* ====================================================================
+         2. Cross-System Failure Trace Scenario
+         ==================================================================== */
+      var FAILURE_TRACE_STEPS = {
+        title: "Compounding Risk Trace: Remote Build Loop -> Infra Trap -> Manual Promotion",
+        subtitle: "6-step trace across Runner, NATS, ControlRecord, Coordinator, and UI",
+        steps: [
+          {
+            shortTitle: "5th Invalid Build",
+            subsystem: "Runner -> NATS -> server.ts",
+            transition: "lane: active -> paused (build_loop)",
+            event: "job.finished (invalid)",
+            tone: "wrong",
+            title: "Remote runner publishes 5th identical invalid build; Teacher effect is dropped",
+            body: "Runner publishes job.result to JOBS/control-job-results. Control's server.ts:onJob dispatches job.finished directly to record.dispatch() BEFORE waking scheduler.ts. Breaker 2 trips, pauses lane-1, opens build_loop Need, and emits trigger_advisor(teacher). Because writer.ts and runtime.ts:onEffect ignore trigger_advisor, the Teacher advisor never executes. When scheduler.ts later dispatches job.finished, reduce() hits noop(s).",
+            risk: "CRIT-03: Breaker 2 Teacher intervention is silently lost on every remote NATS runner job, and PG stores unnormalized runner metrics.",
+            codeLabel: "Effect Drop Path",
+            snapshot:
+              "1. NATS JOBS/control-job-results -> runtime.ts:1609\n" +
+              "2. server.ts:448  -> record.dispatch(job.finished)\n" +
+              "3. breakers.ts:104 -> lane.status = 'paused', emit trigger_advisor('teacher')\n" +
+              "4. writer.ts:68   -> forwardBusEffect ignores 'trigger_advisor'\n" +
+              "5. runtime.ts:3394 -> onEffect returns early (kind !== 'persist_pg')\n" +
+              "6. scheduler.ts:932 -> record.dispatch(job.finished) => noop(s)",
+            citations: [
+              "packages/control/src/server.ts:444-454",
+              "packages/core/src/machine/breakers.ts:91-109",
+              "packages/control/src/engine/scheduler.ts:724,932-942"
+            ]
+          },
+          {
+            shortTitle: "3x Infra Crash",
+            subsystem: "Core Breakers -> PG",
+            transition: "run: running -> paused; m.degraded = true",
+            event: "job.finished (crash_infra)",
+            tone: "wrong",
+            title: "Three infra crashes degrade the machine and pause the run",
+            body: "Three consecutive crash_infra outcomes increment run.infraCrashStreak and machine.infraCrashStreak to infraCrashLimit (3). Breaker 1 sets machine.degraded = true, pauses the run (advisorsPaused = true), and opens a synthetic infra_paused Need. However, REST mapM() never serializes machine.degraded to the UI.",
+            risk: "HIGH-03: ComputeView and MachineDetailView still display the degraded runner with a green 'online' + 'Wall verified' status.",
+            codeLabel: "ControlState vs API Projection",
+            snapshot:
+              "// ControlState.machines['m_gpu1']\n" +
+              "{ status: 'online', wallPassed: true, degraded: true, infraCrashStreak: 3 }\n\n" +
+              "// GET /v1/machines (handlers.ts:783-808)\n" +
+              "{ id: 'm_gpu1', status: 'online', wallPassed: true /* degraded omitted! */ }",
+            citations: [
+              "packages/core/src/machine/breakers.ts:66-86",
+              "packages/control/src/door/handlers.ts:783-808",
+              "packages/ui/src/app/ComputeView.tsx:1044-1047"
+            ]
+          },
+          {
+            shortTitle: "Operator Approves Need",
+            subsystem: "Door -> Record -> Coordinator",
+            transition: "paused -> running -> paused (no_machine)",
+            event: "need.resolved (infra_paused)",
+            tone: "needs",
+            title: "Resolving infra_paused immediately re-pauses the run in a deadlock loop",
+            body: "Operator clicks Approve on infra_paused. reduce.ts:98-103 sets run.status = 'running' and resets run.infraCrashStreak = 0, but leaves machine.degraded = true. runtime.ts:3439 restarts runCoordinator, selectMachineForDevice skips the degraded machine (isMachineEligible === false), and blockRun immediately pauses the run again with reason 'no_machine'.",
+            risk: "HIGH-03: Without running machines.reverify (hidden behind the green UI status), resolving infra_paused loops straight back into a paused run.",
+            codeLabel: "Immediate Re-Pause Loop",
+            snapshot:
+              "need.resolved(infra_paused, 'approve')\n" +
+              "  -> run.status = 'running'  (machine.degraded STILL true)\n" +
+              "  -> runtime.ts:3439 startRunLoop(runId)\n" +
+              "  -> isMachineEligible(m_gpu1) === false\n" +
+              "  -> blockRun(runId, 'machine', 'no_machine') -> run.status = 'paused'",
+            citations: [
+              "packages/core/src/machine/reduce.ts:98-103",
+              "packages/core/src/machine/state.ts:158-159",
+              "packages/control/src/runtime.ts:3439-3440"
+            ]
+          },
+          {
+            shortTitle: "RunView Frozen",
+            subsystem: "SSE -> RunView UI",
+            transition: "UI stale vs Sidebar (15s poll)",
+            event: "Healthy SSE stream",
+            tone: "needs",
+            title: "RunView stays frozen while the sidebar drifts ahead",
+            body: "While the SSE EventSource remains connected without dropping, normal RunView has zero periodic polling and does not trigger view.refresh() on persisted domain events. Even control.blocked live messages are ignored by detectConfigError while the stale run.status object still reads 'running'.",
+            risk: "HIGH-04: Sidebar updates every 15s (showing Paused/Needs), while RunView's header, KPIs, attempts table, and banners stay frozen until manual reload or SSE disconnect.",
+            codeLabel: "RunView Sync Asymmetry",
+            snapshot:
+              "App.tsx:360     -> sidebar syncs every 15,000ms (visible tab)\n" +
+              "RunView.tsx:1814 -> view.refresh() ONLY wired to onReconnect!\n" +
+              "RunView.tsx:232  -> detectModelError skips while stale run.status === 'running'",
+            citations: [
+              "packages/ui/src/app/RunView.tsx:232,1781-1825",
+              "packages/ui/src/app/useRunLiveStream.ts:108-132",
+              "packages/ui/src/App.tsx:360-362"
+            ]
+          },
+          {
+            shortTitle: "Runner Disconnects",
+            subsystem: "NATS -> ControlRecord",
+            transition: "machine stays 'online' indefinitely",
+            event: "clock.tick (NEVER DISPATCHED)",
+            tone: "wrong",
+            title: "Partitioned runner never flips offline and pending audits never time out",
+            body: "Suppose a runner crashes mid-job or an auditor hangs. Core defines DEFAULT_HEARTBEAT_TIMEOUT_MS = 30s and evaluateAuditTimeouts (300s) inside reduceClockTick, but zero timers in packages/control/src/ ever dispatch clock.tick. The dead runner stays status: 'online' and keeps receiving new dispatches until 10-minute job timeouts fire.",
+            risk: "CRIT-01: All four clock.tick subsystems (heartbeat expiry, audit_timeout, reducer job cancellation, directive TTL pruning) are dead code in production.",
+            codeLabel: "Unwired Clock Subsystems",
+            snapshot:
+              "grep 'clock.tick' packages/control/src/  => 0 matches!\n" +
+              "Dead in prod:\n" +
+              "  - machine online -> offline (> 30s without hb)\n" +
+              "  - pendingAudits timeout -> audit_timeout Need\n" +
+              "  - job.deadlineAt -> cancel_job effect\n" +
+              "  - activeDirectives expiresAt pruning",
+            citations: [
+              "packages/core/src/machine/reduce.ts:48-74",
+              "packages/core/src/machine/breakers.ts:258-299",
+              "packages/control/src/engine/advisors.ts:460"
+            ]
+          },
+          {
+            shortTitle: "Manual Promotion",
+            subsystem: "Door -> Record -> git-sync",
+            transition: "judged -> promoted (NO git-sync)",
+            event: "promotions.approve",
+            tone: "wrong",
+            title: "Owner resolves audit_hold and manually promotes champion — Git push silently skipped",
+            body: "After approving an audit_hold Need (which only transitions held -> judged), the operator invokes promotions.approve. handlers.ts:3026 calls record.dispatch(attempt.promoted) directly. Reducer updates championAttemptId and emits sync_git + trigger_advisor(strategist). Neither writer.ts nor runtime.ts executes those effects or calls pluginHost.emitEvent('attempt.promoted'), so git-sync never pushes, tags, or opens a PR.",
+            risk: "CRIT-03: Every manually approved promotion diverges between Postgres (new champion) and the remote Git forge until git-sync.sync_now is invoked manually.",
+            codeLabel: "Auto vs Manual Promotion Divergence",
+            snapshot:
+              "Auto promotion:   scheduler.ts:723 -> pluginHost.emitEvent('attempt.promoted') -> git-sync runs\n" +
+              "Manual promotion: handlers.ts:3026 -> record.dispatch(attempt.promoted)\n" +
+              "                  writer.ts        -> ignores sync_git & trigger_advisor\n" +
+              "                  runtime.ts       -> does NOT emit attempt.promoted to pluginHost!",
+            citations: [
+              "packages/control/src/door/handlers.ts:3025-3026",
+              "packages/control/src/plugins/git-sync/index.ts:509-511",
+              "packages/core/src/machine/reduce.ts:730-746"
+            ]
+          }
+        ]
+      };
+
+      /* ====================================================================
+         3. Master Matrix Data (18 Explicit + 14 Implicit = 32 State Machines)
+         ==================================================================== */
+      var STATE_MACHINES = [
+        // --- 18 Explicit ---
+        {
+          name: "RunStatus",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "bootstrapping | awaiting_confirmation | running | paused | completed | closed",
+          storage: "ControlState.runs[id].status -> thermite_events & projections(runs)",
+          replay: "Persisted & replayed. Risk: closed/completed can be resurrected.",
+          cite: "packages/core/src/machine/types.ts:4-10",
+          href: "core-reducer.html#run-status"
+        },
+        {
+          name: "BootstrapStatus (RunBootstrapState)",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "running | proposed | failed | confirmed (+ free-form stage string)",
+          storage: "RunState.bootstrap -> projections(runs)",
+          replay: "Persisted via run.bootstrap_* events.",
+          cite: "packages/core/src/machine/types.ts:11,388-403",
+          href: "modes.html#bootstrap-tiers"
+        },
+        {
+          name: "LaneStatus",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "active | paused (+ pauseReason, lastInvalidHash, identicalInvalidStreak)",
+          storage: "RunState.lanes[laneId] -> projections(lanes)",
+          replay: "Persisted. Multi-lane resume does not revive exited lane loop.",
+          cite: "packages/core/src/machine/state.ts:5,22-23",
+          href: "core-reducer.html#breakers"
+        },
+        {
+          name: "AttemptStatus",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "submitted | judged | held | promoted | declined | invalidated",
+          storage: "ControlState.attempts[id] -> projections(attempts)",
+          replay: "Persisted. Late audit/timeout can flip promoted/invalidated to held.",
+          cite: "packages/core/src/machine/state.ts:9-10,94-109",
+          href: "core-reducer.html#attempt-lifecycle"
+        },
+        {
+          name: "JobStatus & JobOutcome",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "JobStatus: running | cancelling | finished; Outcome: ok | invalid | crash_infra | timeout | cancelled (+ skipped step)",
+          storage: "ControlState.jobs[id] -> projections(jobs)",
+          replay: "Dispatched/finished persisted; clock.tick cancelling is ephemeral.",
+          cite: "packages/core/src/machine/state.ts:7,77-92",
+          href: "core-reducer.html#job-machine"
+        },
+        {
+          name: "NeedStatus & NeedKind",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "open | resolved across 8 kinds (infra_paused, build_loop, planner_failed, research_oscillation, audit_hold, audit_timeout, approval, custom)",
+          storage: "ControlState.needs[id] -> projections(needs)",
+          replay: "Persisted (+ synthetic breaker needs skipped via seq > state.seq).",
+          cite: "packages/core/src/machine/types.ts:69-71",
+          href: "advisors-needs-ui.html#needs-matrix"
+        },
+        {
+          name: "MachineStatus (+ wallPassed, degraded)",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "online | draining | offline | retired; eligible iff online && wallPassed && !degraded",
+          storage: "ControlState.machines[id] + separate thermite_machines table",
+          replay: "Enroll/wall/status persisted; offline/online heartbeat flips ephemeral.",
+          cite: "packages/core/src/machine/state.ts:58-76,158-159",
+          href: "control-runner.html#runner-lifecycle"
+        },
+        {
+          name: "PlannerState",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "primary -> fallback (usedFallback) -> paused (invalidEpochStreak >= 2)",
+          storage: "RunState.planner -> projections(runs)",
+          replay: "Persisted; planner.epoch_completed currently unused in Control.",
+          cite: "packages/core/src/machine/state.ts:24-26",
+          href: "core-reducer.html#breakers"
+        },
+        {
+          name: "HypothesisStatus",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "active | stalled | settled (UNREACHABLE in reducer)",
+          storage: "RunState.hypotheses[id] -> projections(hypotheses)",
+          replay: "Persisted. Dismissed oscillation leaves hypothesis stalled forever.",
+          cite: "packages/core/src/machine/state.ts:6,27-28",
+          href: "modes.html#research-mode"
+        },
+        {
+          name: "RuntimePrepareStatus & Stage",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "preparing | ready | failed across prepare_artifacts, prepare_image, allocate_device*, verify_wall*, ready (*never emitted)",
+          storage: "RunState.runtimePrepare -> projections(runs)",
+          replay: "Persisted via 2s-throttled run.runtime_prepare_updated.",
+          cite: "packages/core/src/machine/types.ts:26-32",
+          href: "control-runner.html#runtime-prepare"
+        },
+        {
+          name: "PendingArtifactSyncState",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "undefined (synced) | { judgeEpoch, mountsDigest, delta[] }",
+          storage: "RunState.pendingArtifactSync -> projections(runs)",
+          replay: "Persisted; prematurely cleared by any status:'ready' prepare event.",
+          cite: "packages/core/src/machine/types.ts:41,237-251",
+          href: "control-runner.html#runtime-prepare"
+        },
+        {
+          name: "JudgeEpoch & EpochBaselineStatus",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "campaignRevision (cap 50), judgeEpoch (1+), baseline: pending | measured | failed",
+          storage: "RunState.{judgeEpoch,epochChampions,epochBaseline,campaignRevisions}",
+          replay: "Persisted. Failed baseline is skipped on resume.",
+          cite: "packages/core/src/machine/types.ts:62-65,285-308",
+          href: "modes.html#bootstrap-tiers"
+        },
+        {
+          name: "PendingAudits / Rejudges / Directives",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "pendingAudits[aid], pendingRejudges[], activeDirectives[] (avoid | focus | constraint)",
+          storage: "RunState.{pendingAudits,pendingRejudges,activeDirectives} + config.dismissedDirectiveIds",
+          replay: "Persisted; onAuditTimeout:'proceed' cleanup is in-memory only.",
+          cite: "packages/core/src/machine/state.ts:21,31-32",
+          href: "advisors-needs-ui.html#directives"
+        },
+        {
+          name: "CampaignEditTier",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "none | runtime (Tier 1) | scope (Tier 2) | judge (Tier 3) | immutable (Tier 4)",
+          storage: "Computed by classifyCampaignDiff -> recorded in campaignRevisions",
+          replay: "Deterministic diff classification; Tier 3 bumps epoch & requires confirmComparabilityBreak.",
+          cite: "packages/core/src/campaign/diff.ts:98-211",
+          href: "modes.html#bootstrap-tiers"
+        },
+        {
+          name: "TrialRecoveryTracker",
+          kind: "explicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "primary -> backoff (10s/30s/90s, streaks 1..3) -> failover (usingFallback) -> pause",
+          storage: "Per-lane closure in runLaneLoop (recovery.ts)",
+          replay: "Lost on lane exit / coordinator restart (snaps back to primary).",
+          cite: "packages/control/src/engine/recovery.ts:290-432",
+          href: "modes.html#coordinator-loops"
+        },
+        {
+          name: "ArtifactStorageTarget & ML Presence",
+          kind: "explicit",
+          subsystem: "plugins",
+          persistence: "persisted",
+          states: "Storage: container_volume | runner_host; PG machine_models: warming | verified | error",
+          storage: "runner.json (target) + plugin_machinelearning_models.machine_models",
+          replay: "Target persisted; PG presence wiped on restart in container_volume mode; warming rows stick on error.",
+          cite: "plugins/machinelearning-models/src/store.ts:545-568",
+          href: "control-runner.html#runtime-prepare"
+        },
+        {
+          name: "GitSyncPolicy",
+          kind: "explicit",
+          subsystem: "plugins",
+          persistence: "persisted",
+          states: "onChampion: none | push | tag | pr (GitHub / GitLab / Gitea)",
+          storage: "RunState.config.gitPolicy -> git.sync_finished events",
+          replay: "Triggered only via scheduler pluginHost.emitEvent; skipped on manual promotions.approve.",
+          cite: "packages/control/src/plugins/git-sync/index.ts:412-545",
+          href: "modes.html#promotion-git"
+        },
+        {
+          name: "PolicyGrant Profiles",
+          kind: "explicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "viewer | operator | autonomous_delegate | owner + structural deny for run_worker / run_advisor",
+          storage: "thermite_grants / session auth -> checkPolicyAccess()",
+          replay: "Evaluated on every Door action. Gap: needs.resolve checks caller runId.",
+          cite: "packages/core/src/policy/profiles.ts:3-19",
+          href: "core-reducer.html#policy-gating"
+        },
+
+        // --- 14 Implicit ---
+        {
+          name: "Coordinator Lifecycle (activeRuns + pendingRestarts)",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "IDLE -> ACTIVE -> ABORTING -> RESTARTING (deferred via .finally())",
+          storage: "RAM Maps/Sets in bootControlRuntime",
+          replay: "Rebuilt on startup via autoResumeRuns for status === 'running'.",
+          cite: "packages/control/src/runtime.ts:1107,1127,3348-3390",
+          href: "modes.html#coordinator-loops"
+        },
+        {
+          name: "Bootstrap Loop Lifecycle (activeBootstraps)",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "IDLE -> RUNNING -> ABORTING -> RETRYING (pendingBootstrapRestarts)",
+          storage: "RAM activeBootstraps + pendingBootstrapRestarts",
+          replay: "Rebuilt on startup for status === 'bootstrapping'.",
+          cite: "packages/control/src/runtime.ts:1737-1738,1890-1918",
+          href: "modes.html#bootstrap-tiers"
+        },
+        {
+          name: "Active Worker Turn Tracking (runTurnControllers)",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "registered AbortControllers per runId (shared set across all lanes)",
+          storage: "RAM activeWorkerTurns + runTurnControllers",
+          replay: "Not persisted. Bug: onTurnDone clears sibling lanes' controllers.",
+          cite: "packages/control/src/runtime.ts:1108,2003-2007",
+          href: "modes.html#coordinator-loops"
+        },
+        {
+          name: "Epoch Cutover & Lane Topology Latch",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "needsCoordinatorRestart boolean triggered by epoch / digest / laneTopologyKey drift",
+          storage: "Closure inside runCoordinator",
+          replay: "Not persisted; skipped if judgeContractDigest undefined on 0-attempt Tier 3 edit.",
+          cite: "packages/control/src/runtime.ts:1949-1966,3050-3059",
+          href: "modes.html#coordinator-loops"
+        },
+        {
+          name: "Pending Job Waiters & Self-Test Tracker",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "pendingJobs, selfTestJobs (20s timer), probedMachines, hbWaiters (6s drain wait)",
+          storage: "RAM Maps/Sets in bootControlRuntime",
+          replay: "Lost on Control restart, orphaning active runner jobs under new jobEpoch.",
+          cite: "packages/control/src/runtime.ts:1106,1130-1135,1629-1657",
+          href: "control-runner.html#job-sequence"
+        },
+        {
+          name: "Ephemeral Wire Tokens & A/A Calibration Flags",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "JobTokenStore (thm_git_*), PrepTokenStore (thm_ml_*), calibrateAARuns",
+          storage: "RAM Maps in git-http.ts, broker.ts, runtime.ts",
+          replay: "Lost on Control restart -> active runner fetches fail 401/403.",
+          cite: "packages/control/src/git-http.ts:44",
+          href: "control-runner.html#job-sequence"
+        },
+        {
+          name: "RunSteeringRegistry",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "live sessions + queued steers (max 32/run) + knownLanes",
+          storage: "RAM private fields in scheduler.ts",
+          replay: "Queued steers lost on Control restart; targeting 'advisor' can steer active advisor.",
+          cite: "packages/control/src/engine/scheduler.ts:150-350",
+          href: "advisors-needs-ui.html#advisors"
+        },
+        {
+          name: "RunLiveBuffer, BootstrapLogBuffer & prepareThrottle",
+          kind: "implicit",
+          subsystem: "control",
+          persistence: "ephemeral",
+          states: "LRU 64 runs, 25 turns / 256 KiB per run; 500 bootstrap log rows; 2s per-run throttle",
+          storage: "RAM ring buffers in live-buffer.ts, bootstrap.ts, server.ts",
+          replay: "Not persisted. In-place delta coalescing mutates seq; prepareThrottle clobbers multi-machine state.",
+          cite: "packages/control/src/engine/live-buffer.ts:4-304",
+          href: "advisors-needs-ui.html#sse-pipeline"
+        },
+        {
+          name: "Runner Pull Queue, Dedup Map & Device Allocator",
+          kind: "implicit",
+          subsystem: "runner",
+          persistence: "ephemeral",
+          states: "Serial pullJob -> processOne (concurrency=1), active Map, completed Map, createAllocationTracker(1)",
+          storage: "RAM + atomic dedup.json (last 1,000 entries)",
+          replay: "completed survives via dedup.json (grows unbounded in RAM); allocations reset on restart.",
+          cite: "packages/runner/src/worker.ts:243-259,711-764",
+          href: "control-runner.html#job-sequence"
+        },
+        {
+          name: "createVolumeInventory (OCI Volume Cache)",
+          kind: "implicit",
+          subsystem: "plugins",
+          persistence: "ephemeral",
+          states: "RAM Map<slug, volumeMeta> (never enumerates existing podman/docker volumes)",
+          storage: "RAM only in volume-staging.ts",
+          replay: "100% lost on runner restart -> wipes PG presence & leaks OCI volumes.",
+          cite: "plugins/machinelearning-models/src/volume-staging.ts:431-553",
+          href: "control-runner.html#runtime-prepare"
+        },
+        {
+          name: "RunView 3-Way Screen Router & StepFlow",
+          kind: "implicit",
+          subsystem: "ui",
+          persistence: "ephemeral",
+          states: "BootstrapView (Screen 2/3) | RuntimePreparingView | Normal Workbench + StepFlow stage index",
+          storage: "Derived React render state in RunView.tsx & BootstrapView.tsx",
+          replay: "Derived from REST snapshot; skipped bootstrap stages stay 'pending'.",
+          cite: "packages/ui/src/app/RunView.tsx:3085-3094,3529-3565",
+          href: "advisors-needs-ui.html#ui-machines"
+        },
+        {
+          name: "agentThreadReducer",
+          kind: "implicit",
+          subsystem: "ui",
+          persistence: "ephemeral",
+          states: "streaming | waiting | done | cancelled | error | interrupted (100 turns / 2000 events / 64 KiB cap)",
+          storage: "Client memory (useRunLiveStore)",
+          replay: "Hydrated from SSE snapshot. Bug: coalesced seq duplicates turns; advisor.completed dedup collision.",
+          cite: "packages/ui/src/app/agentThreadReducer.ts:218-2179",
+          href: "advisors-needs-ui.html#ui-machines"
+        },
+        {
+          name: "UI EventSource & Polling Sync",
+          kind: "implicit",
+          subsystem: "ui",
+          persistence: "ephemeral",
+          states: "Sidebar 15s poll, Bootstrap 5s poll, RuntimePrep 4s poll + duplicate SSE, RunView 0s poll",
+          storage: "React effects in App.tsx, RunView.tsx, BootstrapView.tsx",
+          replay: "Normal RunView freezes during healthy SSE; BootstrapView resets unsaved edits on refresh.",
+          cite: "packages/ui/src/app/useRunLiveStream.ts:68-199",
+          href: "advisors-needs-ui.html#ui-machines"
+        },
+        {
+          name: "Core Implicit Sub-States (4 Compound Patterns)",
+          kind: "implicit",
+          subsystem: "core",
+          persistence: "persisted",
+          states: "bootstrap.stage (untyped), lane.pauseReason (string-matched), Machine 16-combo eligibility, 4-field Attempt audit state",
+          storage: "Spread across ControlState fields without unified algebraic types",
+          replay: "Persisted fields can drift out of sync across promoted/invalidated/audit transitions.",
+          cite: "packages/core/src/machine/state.ts:21-76",
+          href: "core-reducer.html#findings"
+        }
+      ];
+
+      /* ====================================================================
+         4. Cross-System Deduplicated Audit Findings & Risk Ledger (35 entries)
+         ==================================================================== */
+      var FINDINGS = [
+        // --- CRITICAL (5) ---
+        {
+          id: "CRIT-01",
+          severity: "critical",
+          subsystems: ["core", "modes", "wire", "advisors-ui"],
+          title: "clock.tick Is Never Dispatched in Production Control",
+          failureMode: "All four time-driven subsystems in reduceClockTick are inert in live thermite-control: dead runners never flip online -> offline (30s timeout dead), pendingAudits never expire (audit_timeout unreachable and advisors.ts never enforces ef.deadlineAt), reducer job deadline cancellation never fires, and activeDirectives TTL pruning never runs.",
+          trigger: "Zero callers across packages/control/src/ ever dispatch { type: 'clock.tick', now }. Any network-partitioned runner keeps receiving dispatches until 10-minute job timeouts fail, and any crashed/hung auditor wedges pendingAudits permanently.",
+          fix: "Start a single interval timer (e.g., 5s) inside bootControlRuntime that dispatches { type: 'clock.tick', now: Date.now() } (guarded by closed latch), enforce AbortSignal.timeout on advisor turns from ef.deadlineAt, and guard evaluateAuditTimeouts to active runs only.",
+          citations: [
+            "packages/core/src/machine/reduce.ts:48-74",
+            "packages/core/src/machine/breakers.ts:258-299",
+            "packages/control/src/engine/advisors.ts:460"
+          ],
+          page: "core-reducer.html#findings"
+        },
+        {
+          id: "CRIT-02",
+          severity: "critical",
+          subsystems: ["advisors-ui", "core"],
+          title: "needs.resolve Cross-Run Policy Scope Bypass via Caller-Supplied runId",
+          failureMode: "A PolicyGrant restricted to runIds: ['run-A'] with needs:resolve can resolve an open Need belonging to 'run-B' and trigger runtime auto-resume on 'run-A'. Additionally, campaign-scoped grants cannot call needs.resolve or needs.list at all.",
+          trigger: "autoScope extracts caller-supplied runId from input; evaluatePolicy authorizes against 'run-A'. handlers.ts:3032-3037 loads needs[needId] without checking runId === prev.runId or re-evaluating evalRunPolicy against prev.runId / prevRun.campaignId.",
+          fix: "Resolve prev = st().needs[needId] first, reject if caller runId is provided and mismatches prev.runId, enforce evalRunPolicy(auth, 'needs:resolve', prevRun) against prev.runId and prevRun.campaignId, and derive runtime.ts:3435 strictly from prev.runId.",
+          citations: [
+            "packages/core/src/api/actions.ts:1242,1496-1508,1614",
+            "packages/core/src/policy/evaluate.ts:66-72",
+            "packages/control/src/door/handlers.ts:3032-3038",
+            "packages/control/src/runtime.ts:3433-3436"
+          ],
+          page: "advisors-needs-ui.html#findings"
+        },
+        {
+          id: "CRIT-03",
+          severity: "critical",
+          subsystems: ["core", "modes", "wire"],
+          title: "Core Effects Dropped on Direct record.dispatch (trigger_advisor, sync_git, invoke_harness_turn)",
+          failureMode: "(1) Manual promotions.approve bypasses scheduler.ts, so git-sync (pluginHost.emitEvent) and post-promotion strategist never run — manual promotions silently skip Git push/tag/PR. (2) Remote NATS job.finished hits server.ts:onJob before scheduler.ts, tripping Breaker 2 and discarding trigger_advisor(teacher) while storing unnormalized metrics. (3) sync_git and invoke_harness_turn have zero effect consumers anywhere in Control.",
+          trigger: "writer.ts:forwardBusEffect only handles publish_nats, dispatch_job, cancel_job, and notify_live; runtime.ts:onEffect exits early unless ef.kind === 'persist_pg'. Only scheduler.ts:722-743 executes pluginHost.emitEvent and trigger_advisor.",
+          fix: "Centralize pluginHost.emitEvent and non-bus effect routing (trigger_advisor, sync_git) inside ControlRecord's single onEffect pipeline (or a dedicated effect executor in runtime.ts), remove duplicate job.finished dispatch in scheduler.ts, and normalize metrics before persisting job.finished.",
+          citations: [
+            "packages/core/src/machine/effects.ts:11-14",
+            "packages/control/src/record/writer.ts:68-87,108-111",
+            "packages/control/src/runtime.ts:1608-1612,3393-3470",
+            "packages/control/src/server.ts:431-454",
+            "packages/control/src/door/handlers.ts:3025-3026",
+            "packages/control/src/plugins/git-sync/index.ts:509"
+          ],
+          page: "core-reducer.html#effects"
+        },
+        {
+          id: "CRIT-04",
+          severity: "critical",
+          subsystems: ["core", "modes", "wire"],
+          title: "attempts.rejudge Dispatches Unexecutable Bare Jobs; engine.rejudgeAttempt Is Dead Code",
+          failureMode: "Calling attempts.rejudge publishes a bare JobSpec (jobId 'rejudge:<aid>:<seq>') with no command, steps, repoUrl, jobToken, runtime, or limits onto any globally eligible machine (ignoring GPU/device pool). The runner executes default ['true'] without fetching Git and returns a spurious 'ok' without ever invoking judge.evaluate or attempt.judged.",
+          trigger: "handlers.ts:3002 dispatches attempt.rejudge_requested -> scheduleRejudgeJob emits dispatch_job('rejudge:...'). runtime.ts:1603 only suppresses 'job:*' IDs, so 'rejudge:*' leaks straight onto NATS. engine.rejudgeAttempt (scheduler.ts:1240) is never wired and hardcodes hill-climb measurement.",
+          fix: "Suppress bare reducer dispatch_job for 'rejudge:*' (or make attempt.rejudge_requested enqueue only), wire a mode-aware Control rejudge executor (respecting device pool, resources, and Goal/Hill-Climb/Research judging) via onEffect, and pass full enriched JobDispatchPayload.",
+          citations: [
+            "packages/control/src/door/handlers.ts:3002-3007",
+            "packages/core/src/machine/breakers.ts:113-133",
+            "packages/control/src/runtime.ts:1602-1605",
+            "packages/control/src/engine/scheduler.ts:1240-1297",
+            "packages/runner/src/worker.ts:682"
+          ],
+          page: "modes.html#promotion-git"
+        },
+        {
+          id: "CRIT-05",
+          severity: "critical",
+          subsystems: ["core"],
+          title: "Replay Determinism Break & Silent Event Loss via ON CONFLICT (seq) DO NOTHING",
+          failureMode: "(1) Ephemeral machine.heartbeat mutates m.activeJobs in RAM, altering selectEligibleMachine during scheduleRejudgeJob; on PG replay without heartbeats, a different machineId is chosen and persisted job.finished silently no-ops, leaving a zombie running job. (2) Sequence gaps combined with ON CONFLICT (seq) DO NOTHING silently drop new events in PG while mutating projections. (3) Core replay() double-replays persisted synthetic need.opened rows, shifting all seq numbers.",
+          trigger: "Any rejudge scheduled across 2+ machines with heartbeat load skew, any seq gap during startup replay (writer.ts:96), or calling core replay(initial, storedEvents) directly on a log containing breaker-generated needs.",
+          fix: "Persist explicit job.dispatched (with chosen machineId) for rejudges instead of synthesizing JobState from volatile activeJobs; remove ON CONFLICT (seq) DO NOTHING so seq collisions fail loud; unify replay() and writer.ts replay logic with explicit synthetic-event skip rules.",
+          citations: [
+            "packages/control/src/record/writer.ts:50-52,94-97",
+            "packages/core/src/machine/reduce.ts:14-18,27-45,605",
+            "packages/core/src/machine/state.ts:181-184",
+            "packages/core/src/machine/breakers.ts:116-132"
+          ],
+          page: "core-reducer.html#persistence"
+        },
+
+        // --- HIGH (14) ---
+        {
+          id: "HIGH-01",
+          severity: "high",
+          subsystems: ["core"],
+          title: "Terminal States Can Be Resurrected & Mutated (Runs, Machines, Attempts)",
+          failureMode: "closed/completed runs can be flipped back to running/paused by run.status_changed, late job.finished(crash_infra), or late need.resolved(infra_paused). retired machines can be resurrected via machine.status_changed/enrolled. Late auditor findings/timeouts flip promoted champions or invalidated attempts to held while championAttemptId still points to them. attempt.promoted permits unjudged 'submitted' attempts.",
+          trigger: "Missing terminal-state guards in reduce.ts and breakers.ts when late in-flight jobs, advisors, or operator actions arrive after completion, retirement, promotion, or invalidation.",
+          fix: "Enforce strict terminal immutability in reduce.ts: forbid transitions out of closed/completed runs and retired machines; guard evaluateAuditFinding, evaluateAuditTimeouts, and need.opened to status === 'judged'; require status === 'judged' on attempt.promoted.",
+          citations: [
+            "packages/core/src/machine/reduce.ts:98-103,235-266,544-556,582-587,732-736,773-777",
+            "packages/core/src/machine/breakers.ts:75,248-255,287-289"
+          ],
+          page: "core-reducer.html#run-status"
+        },
+        {
+          id: "HIGH-02",
+          severity: "high",
+          subsystems: ["modes", "core"],
+          title: "Stale-Epoch Promotion Split-Brain Completes Goal Runs Falsely",
+          failureMode: "When a Tier 3 edit bumps judgeEpoch while an attempt is in measurement/review, judgeAndPromote computes promoted = true before dispatching attempt.promoted and ignores the reducer's stale-epoch noop(s). In Goal Mode, runtime.ts:3203 immediately marks the run completed ('goal_achieved') with no champion promoted and writes promoted: true to KB/live.",
+          trigger: "Submit Tier 3 judge edit (epoch bump) while a Goal or Hill-Climb attempt is past runWorkerTrial and inside execJob / goal_review_panel.",
+          fix: "Re-read st().attempts[attemptId]?.status === 'promoted' after dispatch(attempt.promoted) before setting promoted = true, emitting live events, recording KB verdicts, or calling markCompletedOnce('goal_achieved').",
+          citations: [
+            "packages/control/src/engine/scheduler.ts:1080-1100",
+            "packages/core/src/machine/reduce.ts:734-735",
+            "packages/control/src/runtime.ts:3203-3206"
+          ],
+          page: "modes.html#goal-mode"
+        },
+        {
+          id: "HIGH-03",
+          severity: "high",
+          subsystems: ["advisors-ui", "core", "wire"],
+          title: "infra_paused Recovery Trap & Hidden machine.degraded Status",
+          failureMode: "Resolving an infra_paused Need resumes the run without clearing machine.degraded. The restarted coordinator immediately skips the degraded runner and re-pauses the run ('no_machine'). Because mapM() never exposes degraded over REST, ComputeView and MachineDetailView show the runner as green 'online' + 'Wall verified'.",
+          trigger: "3 consecutive crash_infra failures on a runner -> infra_paused Need -> operator clicks Approve without knowing the machine needs machines.reverify.",
+          fix: "Expose degraded and infraCrashStreak in mapM() and Machine UI views with a direct Reverify CTA; surface degraded machine IDs in the infra_paused Need summary and warn before resuming.",
+          citations: [
+            "packages/core/src/machine/breakers.ts:66-86",
+            "packages/core/src/machine/reduce.ts:98-103,560-567",
+            "packages/control/src/door/handlers.ts:783-808",
+            "packages/ui/src/app/ComputeView.tsx:1044-1047",
+            "packages/ui/src/app/MachineDetailView.tsx:276-279"
+          ],
+          page: "advisors-needs-ui.html#needs-matrix"
+        },
+        {
+          id: "HIGH-04",
+          severity: "high",
+          subsystems: ["advisors-ui"],
+          title: "Normal RunView Has Zero Polling & Zero Domain-Event Refresh on Healthy SSE",
+          failureMode: "While SSE stays healthy during normal execution, RunView's header status, KPIs, attempts table, champion indicator, directives list, breakers, and model/config error banners never refresh automatically — drifting indefinitely behind the 15s-polled App sidebar.",
+          trigger: "Open any running campaign in RunView (!isBootstrapMode && !isRuntimePreparing). Let attempts finish, needs open, or the run pause/complete without dropping the SSE connection.",
+          fix: "Trigger a debounced (e.g., 500ms-1s) view.refresh() in useRunLiveStream whenever persisted domain events (attempt.*, need.*, run.status_changed, run.campaign_updated, control.blocked/completed) arrive over SSE, plus a low-frequency visible-tab safety poll.",
+          citations: [
+            "packages/ui/src/app/RunView.tsx:232,1781-1825",
+            "packages/ui/src/app/useRunLiveStream.ts:108-132",
+            "packages/ui/src/app/run-config-errors.ts:150"
+          ],
+          page: "advisors-needs-ui.html#ui-machines"
+        },
+        {
+          id: "HIGH-05",
+          severity: "high",
+          subsystems: ["advisors-ui", "core"],
+          title: "Need Resolution Asymmetries (override No-Resume, Goal audit_hold Unpromotable, Permanent Research Stall)",
+          failureMode: "(1) runtime.ts:3443 omits 'override' from auto-resume despite Core treating it as releasing. (2) infra_paused bypasses hasRemainingOpen and restarts runs with other open Needs. (3) Approving audit_hold only sets status='judged', and Goal Mode hides the Promote button in RunView. (4) Dismissing research_oscillation permanently stalls the hypothesis. (5) RunView labels audit_hold 'Blocked' while HomeView labels all Needs 'Non-blocking'.",
+          trigger: "Resolve a paused run's Need via 'override', approve an audit_hold in Goal Mode, or dismiss a research_oscillation Need.",
+          fix: "Align runtime.ts:3443 with Core's rel set (approve | override | resume); gate infra_paused auto-resume on zero remaining blocking needs; expose Promote for judged non-champion Goal attempts; allow runs.resume or a dedicated action to un-stall hypotheses; classify blocking vs non-blocking Needs consistently across HomeView and RunView.",
+          citations: [
+            "packages/core/src/machine/reduce.ts:96-120,238-254,785-800",
+            "packages/control/src/runtime.ts:3433-3468",
+            "packages/ui/src/app/RunView.tsx:1084-1089,2169,3643-3665",
+            "packages/ui/src/app/HomeView.tsx:269"
+          ],
+          page: "advisors-needs-ui.html#needs-matrix"
+        },
+        {
+          id: "HIGH-06",
+          severity: "high",
+          subsystems: ["modes", "advisors-ui"],
+          title: "Fail-Open Plain-Text Fallback in Auditor & Reviewer Advisors",
+          failureMode: "When an auditor or reviewer LLM skips submit_advisor_output and responds in plain text (even prose reporting benchmark gaming or critical defects), advisors.ts:543 synthesizes finding = { kind: 'note', summary }, which both goal_review_panel and evaluateAuditFinding treat as passing/non-blocking.",
+          trigger: "Auditor or goal_review_panel LLM returns plain prose without tool call or valid JSON.",
+          fix: "Fail closed on unparsed auditor/reviewer output: retry once with a tool-use reminder or synthesize an explicit defect/audit_hold (or reviewStatus: 'failed') instead of silently promoting via kind: 'note'.",
+          citations: [
+            "packages/control/src/engine/advisors.ts:541-545",
+            "packages/control/src/engine/scheduler.ts:1566",
+            "packages/core/src/machine/breakers.ts:247"
+          ],
+          page: "advisors-needs-ui.html#advisors"
+        },
+        {
+          id: "HIGH-07",
+          severity: "high",
+          subsystems: ["wire"],
+          title: "createVolumeInventory Is Purely In-Memory — Lost on Runner Restart",
+          failureMode: "After a runner restarts in default container_volume mode, heartbeats report 0 volumes -> Control calls removeStaleMachinePresence, wiping all verified machine_models rows from PG; ml.models.prune cannot see pre-restart volumes (unbounded disk leak); and next job loses fast-path cache.",
+          trigger: "Restart thermite-runner daemon on any container-wall host with staged ML models.",
+          fix: "Hydrate createVolumeInventory at startup by inspecting existing OCI volumes labelled com.usethermite.artifact.provider=machinelearning-models (or persist an atomic volume-index.json reconciled against podman/docker volume ls).",
+          citations: [
+            "plugins/machinelearning-models/src/volume-staging.ts:431-553",
+            "plugins/machinelearning-models/src/runner-adapter.ts:166,193-198,460-479",
+            "plugins/machinelearning-models/src/index.ts:214",
+            "plugins/machinelearning-models/src/store.ts:545-568"
+          ],
+          page: "control-runner.html#runtime-prepare"
+        },
+        {
+          id: "HIGH-08",
+          severity: "high",
+          subsystems: ["wire", "core"],
+          title: "Control Restart Orphans In-Flight Jobs, Invalidates Wire Tokens & Drifts Machine Tables",
+          failureMode: "Restarting Control wipes pendingJobs, JobTokenStore (thm_git_*), and PrepTokenStore (thm_ml_*), causing active runner fetches to fail 401/403 (crash_infra). autoResumeRuns spawns a new jobEpoch queueing behind orphaned runner jobs. Cancelling jobs stay zombie forever if a runner dies, and thermite_machines drifts from thermite_projections.",
+          trigger: "Restart thermite-control while any runner is fetching a repo commit, downloading HF weights, or executing a job.",
+          fix: "Persist short-lived scoped tokens (or HMAC-stateless signed tokens with Control master key), reconcile in-flight ControlState.jobs on startup (cancel or re-attach waiters), enforce a cancelling timeout reaper, and project thermite_machines solely from ControlRecord.",
+          citations: [
+            "packages/control/src/runtime.ts:1106,1130,2267,3923-3928",
+            "packages/control/src/git-http.ts:44",
+            "plugins/machinelearning-models/src/broker.ts:63",
+            "packages/core/src/machine/reduce.ts:27-74,257-264",
+            "packages/control/src/record/migrations.ts:63-65"
+          ],
+          page: "control-runner.html#job-sequence"
+        },
+        {
+          id: "HIGH-09",
+          severity: "high",
+          subsystems: ["wire"],
+          title: "Single-Threaded Runner runLoop + Default 30s JetStream ack_wait Without working() Acks",
+          failureMode: "(1) Multi-GPU runners execute strictly 1 job at a time; maintenance jobs (self_test 15s, set_storage_target 30s, prune_cache 60s) queue behind long experiments and time out. (2) Every job > 30s silently expires JetStream ack_wait with no msg.working() heartbeat, causing stale redeliveries up to max_deliver: 10.",
+          trigger: "Run any experiment, image build, or model download exceeding 30s, or dispatch reverify/prune while a job is running.",
+          fix: "Send periodic msg.working() heartbeats (e.g., every 15s) while a job executes, set explicit ack_wait >= 60s, separate control-plane maintenance jobs onto a dedicated priority subject/consumer, and allow concurrent per-device-slot execution.",
+          citations: [
+            "packages/control/src/bus/control-bus.ts:551-559",
+            "packages/runner/src/nats.ts:236-254",
+            "packages/runner/src/worker.ts:711-764"
+          ],
+          page: "control-runner.html#nats-topology"
+        },
+        {
+          id: "HIGH-10",
+          severity: "high",
+          subsystems: ["wire"],
+          title: "machines.drain Is Irreversible; machines.retire & machines.enroll Leak State",
+          failureMode: "(1) No machines.undrain action exists; neither heartbeat nor machines.reverify transitions draining -> online. (2) machines.retire removes the NKey but never deletes JetStream JOBS/runner-<id> or cancels active jobs. (3) machines.enroll burns the one-time join token before NATS sync, losing the token on transient NATS errors.",
+          trigger: "Drain a machine for maintenance, retire a busy machine, or enroll while NATS reload fails transiently.",
+          fix: "Add machines.undrain (or machines.set_status) action; delete JOBS/runner-<id> and emit cancel_job on retire; consume join token only after NATS consumer + reload succeed (or revert consumed_at on rollback).",
+          citations: [
+            "packages/core/src/api/actions.ts:1615-1658",
+            "packages/control/src/door/handlers.ts:1174-1181,3119-3142,3265-3266",
+            "packages/core/src/machine/reduce.ts:30,564,582-587"
+          ],
+          page: "control-runner.html#runner-lifecycle"
+        },
+        {
+          id: "HIGH-11",
+          severity: "high",
+          subsystems: ["modes"],
+          title: "Multi-Lane Coordinator Races (onTurnDone Wipes Sibling Turns & Paused Lane Never Revives)",
+          failureMode: "(1) Shared runTurnControllers clears ALL lanes' AbortControllers whenever ANY single lane finishes a turn, breaking apply_now on sibling lanes (and apply_now aborts all lanes even for single-lane model edits). (2) Resolving a build_loop Need on lane-1 while lane-2 is still running calls startRunLoop, which no-ops because activeRuns.has(runId) is still true — leaving lane-1 dead until full restart.",
+          trigger: "Run a multi-machine (multi-lane) campaign and either finish a turn on lane-1 before applying an apply_now config edit, or pause lane-1 via build_loop and resolve its Need.",
+          fix: "Track active AbortControllers keyed by (runId, laneId) instead of a shared Set; either wait on a lane-wakeup signal inside runLaneLoop instead of breaking out, or spawn/respawn individual lane tasks on lane unpause.",
+          citations: [
+            "packages/control/src/runtime.ts:2003-2007,2107-2113,3047,3350-3354,3439-3440",
+            "packages/control/src/engine/scheduler.ts:862",
+            "packages/core/src/machine/reduce.ts:104-109"
+          ],
+          page: "modes.html#coordinator-loops"
+        },
+        {
+          id: "HIGH-12",
+          severity: "high",
+          subsystems: ["modes", "wire", "core"],
+          title: "pendingArtifactSync Prematurely Cleared & Failed epochBaseline Skipped on Resume",
+          failureMode: "(1) Any run.runtime_prepare_updated(status: 'ready') unconditionally clears pendingArtifactSync — an old-epoch job or Machine 1 of N wipes it before remaining machines sync. prepareThrottle keys only by runId, clobbering concurrent multi-machine progress. (2) A failed epochBaseline (status: 'failed') is skipped on resume (checks status === 'pending'), starting worker trials without a baseline.",
+          trigger: "Edit runtime.mounts in a multi-machine run (or with an in-flight old-epoch job), or resume a run whose epoch baseline failed.",
+          fix: "Fence pendingArtifactSync clearing by matching judgeEpoch + mountsDigest + all target machineIds; key prepareThrottle by (runId, machineId); treat epochBaseline.status === 'failed' as retry-required on resume.",
+          citations: [
+            "packages/core/src/machine/reduce.ts:535-536",
+            "packages/control/src/server.ts:429,496-544",
+            "packages/control/src/runtime.ts:2505-2678,2788-2849"
+          ],
+          page: "modes.html#bootstrap-tiers"
+        },
+        {
+          id: "HIGH-13",
+          severity: "high",
+          subsystems: ["modes", "core"],
+          title: "Non-Atomic runs.update_campaign Race & Unchecked Duplicate Creation Events",
+          failureMode: "Concurrent runs.update_campaign requests with the same expectedRevision both pass the check before async DB/KB work and dispatch duplicate revision numbers. In Core, run.created, attempt.submitted, need.opened, and machine.enrolled do not guard existing IDs, silently overwriting state, wiping activeJobs, or double-counting usage.",
+          trigger: "Two overlapping PATCH/POST campaign edits, or duplicate replay/dispatch of creation events.",
+          fix: "Enforce expectedRevision inside reduce.ts (inside the single-writer queue) and run KB scope updates post-commit; add existence guards (noop on duplicate ID) to run.created, attempt.submitted, need.opened, and machine.enrolled.",
+          citations: [
+            "packages/control/src/door/handlers.ts:2242-2692",
+            "packages/core/src/machine/reduce.ts:190-234,282-284,544-556,640-667,767-784"
+          ],
+          page: "core-reducer.html#findings"
+        },
+        {
+          id: "HIGH-14",
+          severity: "high",
+          subsystems: ["core"],
+          title: "Orphaned Open Needs, Unpersisted audit_timeout 'proceed' & Duplicate audit_hold",
+          failureMode: "(1) run.status_changed('running') and run.campaign_updated unpause lanes/planner without resolving prior open Needs, causing hasOpenNeed to suppress new Needs on re-trip. (2) Breaker 6 lacks hasOpenNeed dedup, so duplicate defect audits overwrite attempt.pendingNeedId and orphan the first Need. (3) evaluateAuditTimeouts runs on closed runs and omits persist_pg when onAuditTimeout === 'proceed' (resurrecting expired audits on restart).",
+          trigger: "Resume a paused run directly without resolving Needs, emit two defect findings for one attempt, or restart Control after an onAuditTimeout: 'proceed' expiry.",
+          fix: "Auto-resolve superseded infra_paused/build_loop/planner_failed Needs on direct resume/campaign fix; deduplicate audit_hold via hasOpenNeed; guard evaluateAuditTimeouts to running runs and persist a clean audit-expired event on 'proceed'.",
+          citations: [
+            "packages/core/src/machine/reduce.ts:238-254,318-344,796",
+            "packages/core/src/machine/breakers.ts:29-32,253,264-298"
+          ],
+          page: "core-reducer.html#breakers"
+        },
+
+        // --- MEDIUM (10) ---
+        {
+          id: "MED-01",
+          severity: "medium",
+          subsystems: ["wire"],
+          title: "Core NATS cancel Loss, Poison-Pill control-job-results Spin & Unbounded WS Proxy Buffer",
+          failureMode: "Core NATS t.machine.<id>.cancel drops silently during transient runner reconnects; control-job-results lacks max_deliver and calls immediate msg.nak() with 0ms backoff on parse/handler error; ws-proxy buffers client frames in an unbounded array while upstream is CONNECTING.",
+          trigger: "Brief WSS proxy drop during cancel, malformed job.result payload, or stalled upstream NATS WS port.",
+          fix: "Add max_deliver + exponential nak delay (plus dead-letter log) on control-job-results; bound ws-proxy pending queue (close 1008/1013 on cap); reconcile cancelled job IDs on runner heartbeat/reconnect.",
+          citations: [
+            "packages/control/src/bus/control-bus.ts:576-620",
+            "packages/runner/src/nats.ts:266-284",
+            "packages/control/src/ws-proxy.ts:41-51"
+          ],
+          page: "control-runner.html#nats-topology"
+        },
+        {
+          id: "MED-02",
+          severity: "medium",
+          subsystems: ["wire"],
+          title: "Timeout & TTL Mismatches Across Control, Runner, prepare_runtime & artifact_op",
+          failureMode: "prepareTimeoutMs (10m) is not clamped to job.deadlineAt (can leave 1ms for command); opts.jobTimeoutMs diverges from payload.deadlineAt; prewarm conflicts across 60s deadlineAt, 15m prep token TTL, and 1h op timeout; post-timeout waitForDevicesDrained silently returns after 6s while still undrained.",
+          trigger: "Large container build/model prewarm (>15m) or timed-out GPU job taking >6s to tear down.",
+          fix: "Clamp prepareTimeoutMs to remaining deadlineAt, align prewarm deadline/token TTL/op timeout from one budget, and verify drained === true before scheduling the next trial on the same device.",
+          citations: [
+            "packages/control/src/runtime.ts:1353,1672-1678,2377,2431",
+            "packages/runner/src/worker.ts:450-532",
+            "packages/runner/src/runtime-provisioner.ts:1134-1137",
+            "plugins/machinelearning-models/src/broker.ts:23"
+          ],
+          page: "control-runner.html#job-sequence"
+        },
+        {
+          id: "MED-03",
+          severity: "medium",
+          subsystems: ["advisors-ui"],
+          title: "SSE Reconnect Turn Duplication, Bootstrap ID Collision, Phantom Lane & Dual EventSource",
+          failureMode: "(1) In-place delta coalescing updates seq in RunLiveBuffer -> SSE reconnect marks turn interrupted then replays coalesced entry as a duplicate turn. (2) BootstrapView deduplicates server #seq against client ++liveSeq. (3) Bootstrap harness events lack sessionId and aren't cleared on confirm, creating a phantom 'Agent' lane. (4) RunView and RuntimePreparingView open two concurrent SSE streams (and RuntimePreparingView duplicates logs on reconnect). (5) BootstrapView resets unsaved user edits on any proposal object refresh.",
+          trigger: "Drop and reconnect SSE mid-turn, confirm bootstrap into running, or trigger a parent refresh during awaiting_confirmation.",
+          fix: "Preserve immutable seq (or turn-segment ID) in RunLiveBuffer; namespace BootstrapLogBuffer IDs separately from client liveSeq; clear runLiveBuffer on bootstrap_confirmed; share one EventSource in RunView; key BootstrapView edit reset on proposal version/attempt instead of object identity.",
+          citations: [
+            "packages/control/src/engine/live-buffer.ts:163-177,246-267",
+            "packages/ui/src/app/agentThreadReducer.ts:850-864,1541-1557",
+            "packages/ui/src/app/BootstrapView.tsx:394-445",
+            "packages/ui/src/app/RunView.tsx:662-698,1818-1825"
+          ],
+          page: "advisors-needs-ui.html#sse-pipeline"
+        },
+        {
+          id: "MED-04",
+          severity: "medium",
+          subsystems: ["advisors-ui", "modes"],
+          title: "Directives Leakage, Prompt-Only AVOID, advisor.completed Dedup Collision & Model Inheritance",
+          failureMode: "(1) Dismissed/expired directives stay in activeDirectives and are read by advisors.ts and planner. (2) Operator directives impersonate strategist and double-render in LiveTrace. (3) AVOID pathPattern/condition have zero tool-level enforcement. (4) Live summary and persisted advisor.completed collide on sem:advisor.completed:<role>:<tid>:<bucket>, suppressing finding/directive text. (5) teachers[0] silently overrides auditor/strategist/reviewer models; goal_review_panel bypasses cooldown & config auditTimeoutMs.",
+          trigger: "Dismiss a directive while advisors are active, add an AVOID directive, complete any advisor turn while watching LiveTrace, or configure teachers[0].",
+          fix: "Filter dismissedDirectiveIds + expiresAt everywhere (or emit a real directive.removed event); add distinct operator directive event; enforce AVOID pathPattern in assertEditableToolPath if mechanical; merge live/persisted advisor.completed fields instead of suppressing; inherit non-teacher advisors from roles.advisor.",
+          citations: [
+            "packages/control/src/door/run-data.ts:496-520",
+            "packages/control/src/engine/advisors.ts:361-366,548-555",
+            "packages/control/src/engine/scheduler.ts:471-498,552-655,1546-1565",
+            "packages/core/src/machine/state.ts:259-263",
+            "packages/ui/src/app/agentThreadReducer.ts:1623-1625"
+          ],
+          page: "advisors-needs-ui.html#directives"
+        },
+        {
+          id: "MED-05",
+          severity: "medium",
+          subsystems: ["modes"],
+          title: "Parsed & Tier-Classified Config Fields Silently Ignored at Execution Time",
+          failureMode: "score.equivalenceBand (Tier 2), limits.maxSpendUsd (Tier 1), Bonferroni looks, and Research maxRounds (Tier 2) are parsed, validated, and diff-classified, but never wired into runtime.ts / packMetrics / evalHillClimb. Research mode hardcodes a single 'support' round on 'hyp-1', making oscillation detection unreachable.",
+          trigger: "Configure any of these four fields in campaign YAML or update them via runs.update_campaign.",
+          fix: "Forward equivalenceBand and sequential looks into packMetrics/evalHillClimb; enforce caps.maxSpendUsd before launching worker/advisor turns; loop Research sessions up to maxRounds with real model-produced hypothesis decisions.",
+          citations: [
+            "packages/control/src/campaigns/yaml.ts:485,537",
+            "packages/core/src/campaign/diff.ts:181-206",
+            "packages/control/src/runtime.ts:2182-2198,3175-3188",
+            "packages/control/src/engine/scheduler.ts:696-711",
+            "packages/control/src/engine/judge.ts:217-221"
+          ],
+          page: "modes.html#hill-climb"
+        },
+        {
+          id: "MED-06",
+          severity: "medium",
+          subsystems: ["modes"],
+          title: "Research Mode Missing Turn Error/Switch Guards, Epoch Provenance & Double Seed Fetch",
+          failureMode: "runResearchSession ignores turn.abortedBySwitch and turnEnd.stopReason === 'error'|'cancelled' (still submitting/completing on failed turns), omits campaignRevision/judgeEpoch/judgeDigest on attempt events, fetches all seeds twice when epochBaseline is pending, and ignores needsCoordinatorRestart.",
+          trigger: "Trigger an apply_now switch, provider error, or pending epoch baseline during a Research run.",
+          fix: "Mirror runWorkerTrial's abortedBySwitch/error handling, attach epoch provenance to research attempt events, pass archived seeds from epoch baseline into runResearchSession, and check needsCoordinatorRestart.",
+          citations: [
+            "packages/control/src/runtime.ts:2133-2218",
+            "packages/control/src/engine/scheduler.ts:1596-1711"
+          ],
+          page: "modes.html#research-mode"
+        },
+        {
+          id: "MED-07",
+          severity: "medium",
+          subsystems: ["modes"],
+          title: "In-Memory Coordinator State Loss Across Control & Coordinator Restarts",
+          failureMode: "calibrateAARuns (deleted before first leg), maxDurationMs startedAt (reset every restart), live vs restart completedAttempts count (unjudged attempts diverge), per-lane recovery.usingFallback, and RunSteeringRegistry.#pendingByRun are all lost on restart.",
+          trigger: "Pause/resume, Tier 3 edit, lane topology change, or Control restart during an active campaign.",
+          fix: "Persist calibrateAARuns on epochBaseline, compute maxDurationMs from cumulative active runtime or run.createdAt, align completedAttempts filter with persisted judged attempts, and persist pending steers/fallback flags if durable recovery is required.",
+          citations: [
+            "packages/control/src/runtime.ts:1128,2808,3013-3075,3195",
+            "packages/control/src/engine/scheduler.ts:152"
+          ],
+          page: "modes.html#coordinator-loops"
+        },
+        {
+          id: "MED-08",
+          severity: "medium",
+          subsystems: ["wire", "modes"],
+          title: "Ghost Pre-Baseline/Baseline Jobs, Double Progress Emission & Stuck 'warming' ML Rows",
+          failureMode: "(1) Pre-baseline prepare_runtime and epoch-baseline jobs bypass job.dispatched -> invisible to state.jobs, activeJobs, and infraCrashStreak breakers. (2) runner-adapter emits duplicate [prepare_runtime] chunks via both onProgress and onLine; Control onJobLive splits raw chunks without line reassembly. (3) Failed prewarm jobs leave PG machine_models rows stuck in status='warming' forever.",
+          trigger: "Run a Tier 3 mount resync, epoch baseline, or failing ml.models.prewarm job.",
+          fix: "Dispatch job.dispatched for pre-baseline/baseline jobs; emit [prepare_runtime] via a single callback with line-buffered parsing in server.ts; update machine_models to 'error' on failed prewarm job.finished.",
+          citations: [
+            "packages/control/src/runtime.ts:2585-2612,2729,2814",
+            "plugins/machinelearning-models/src/runner-adapter.ts:405-423",
+            "plugins/machinelearning-models/src/actions.ts:399,542",
+            "plugins/machinelearning-models/src/store.ts:552,560",
+            "packages/control/src/server.ts:496"
+          ],
+          page: "control-runner.html#runtime-prepare"
+        },
+        {
+          id: "MED-09",
+          severity: "medium",
+          subsystems: ["modes"],
+          title: "git-sync Hazards (Fallback Repo, remoteUrl Cache Miss, Non-FF Push, Partial Tag)",
+          failureMode: "resolveBareRepoPath falls back to matmul-cpu.git on miss; getRemoteUrl misses newly created campaigns before resolveRepo runs; fast-forward-only git push fails after attempt invalidation + sibling promotion; tag mode leaves branch pushed if tag creation/push fails.",
+          trigger: "Call git-sync.sync_now on a fresh campaign, or invalidate a champion and promote a sibling attempt on the same branch.",
+          fix: "Fail loudly instead of falling back to matmul-cpu.git; resolve remoteUrl from Postgres campaign record; use force-with-lease or epoch-scoped branch after invalidation; atomically push branch + tag in a single git push invocation.",
+          citations: [
+            "packages/control/src/runtime.ts:3770-3785",
+            "packages/control/src/plugins/git-sync/index.ts:437-446"
+          ],
+          page: "modes.html#promotion-git"
+        },
+        {
+          id: "MED-10",
+          severity: "medium",
+          subsystems: ["core", "wire", "modes"],
+          title: "Core Reducer Asymmetries & Runner/Container Hardening Edges",
+          failureMode: "Unreachable HypothesisStatus:'settled'; pendingRejudges not drained on resume/heartbeat; cross-run infraCrashLimit blast radius degrades shared runners; unhashed invalid errors collide on '__unhashed_invalid__'; git-fetch uses single-PID kill instead of -pgid; self_test nonce not cryptographically checked; staging helper container lacks --memory/--pids-limit; multi-step /tmp lost between container steps; partial post-PG effect failure has no retry/outbox; worker completed Map grows unbounded in RAM.",
+          trigger: "Long-uptime runner daemons, multi-tenant shared machine pools with low infraCrashLimit, or transient NATS failure after PG commit.",
+          fix: "Remove or wire HypothesisStatus:'settled'; use runner-level infraCrashLimit; switch git-fetch to spawnInProcessGroup; add resource caps to volume-staging helper; cap in-memory completed Map to 1,000 entries; introduce transactional outbox for post-PG NATS publish.",
+          citations: [
+            "packages/core/src/machine/state.ts:6",
+            "packages/core/src/machine/breakers.ts:69-70,98",
+            "packages/control/src/record/writer.ts:104-111",
+            "packages/runner/src/git-fetch.ts:19",
+            "packages/runner/src/runtime-provisioner.ts:541-556",
+            "packages/runner/src/worker.ts:253-259"
+          ],
+          page: "core-reducer.html#findings"
+        },
+
+        // --- VERIFIED INVARIANTS & RECENT FIXES (6) ---
+        {
+          id: "VER-01",
+          severity: "verified",
+          subsystems: ["core"],
+          title: "Verified Fix (378cead6): run.status_changed('running') Unpauses Lanes & Planner",
+          failureMode: "Confirmed sound: transitioning a run to 'running' unpauses every paused lane (clearing pauseReason, identicalInvalidStreak, lastInvalidHash), clears planner.paused & invalidEpochStreak, and resets advisorsPaused & infraCrashStreak.",
+          trigger: "Dispatched via runs.resume or Need auto-resume.",
+          fix: "Invariant holds in reduce.ts:238-254. (Companion gap: auto-resolve stale Needs per HIGH-14 and revive multi-lane loops per HIGH-11.)",
+          citations: ["packages/core/src/machine/reduce.ts:238-254"],
+          page: "core-reducer.html#run-status"
+        },
+        {
+          id: "VER-02",
+          severity: "verified",
+          subsystems: ["core", "advisors-ui"],
+          title: "Verified Fix (923b939f): evaluateAuditFinding Strictly Guards ev.role === 'auditor'",
+          failureMode: "Confirmed sound: Goal reviewer, teacher, and strategist completions cannot clear pendingAudits or place audit_hold Needs on attempts.",
+          trigger: "Any advisor.completed event with role !== 'auditor'.",
+          fix: "Invariant holds in breakers.ts:241.",
+          citations: ["packages/core/src/machine/breakers.ts:241"],
+          page: "advisors-needs-ui.html#advisors"
+        },
+        {
+          id: "VER-03",
+          severity: "verified",
+          subsystems: ["core", "modes"],
+          title: "Verified Invariant: Promotion Epoch Fencing & Rejudge Epoch Stamp",
+          failureMode: "Confirmed sound at Core reducer layer: attempt.promoted rejects stale-epoch attempts (effectiveEpoch !== run.judgeEpoch), while attempt.judged(rejudgeOf) stamps the verdict with current run.judgeEpoch so rejudged attempts become promotable.",
+          trigger: "Attempt submitted under epoch E, followed by Tier 3 edit bumping to epoch E+1.",
+          fix: "Reducer fence holds in reduce.ts:685-686,734-735. (Fix caller-side split-brain in scheduler.ts per HIGH-02.)",
+          citations: ["packages/core/src/machine/reduce.ts:685-686,734-735"],
+          page: "core-reducer.html#attempt-lifecycle"
+        },
+        {
+          id: "VER-04",
+          severity: "verified",
+          subsystems: ["core", "modes"],
+          title: "Verified Invariant: Build-Field Campaign Edits Reset build_loop Lanes",
+          failureMode: "Confirmed sound: run.campaign_updated touching build, run, check, or goals* resets identicalInvalidStreak/lastInvalidHash and unpauses build_loop lanes automatically.",
+          trigger: "Tier 3 edit fixing a broken build/check/goal command.",
+          fix: "Invariant holds in reduce.ts:314-344.",
+          citations: ["packages/core/src/machine/reduce.ts:314-344"],
+          page: "modes.html#bootstrap-tiers"
+        },
+        {
+          id: "VER-05",
+          severity: "verified",
+          subsystems: ["core", "advisors-ui"],
+          title: "Verified Invariant: Structural Exclusion of Internal Principals (run_worker / run_advisor)",
+          failureMode: "Confirmed sound: checkPolicyAccess checks BOTH callerKind and grant.principalKind against ['run_worker', 'run_advisor'], denying Door/REST/MCP/plugin/broker access with 403 FORBIDDEN regardless of grant capabilities.",
+          trigger: "Any Door, SSE, or ML Broker request carrying an internal worker/advisor principal.",
+          fix: "Invariant holds across policy/evaluate.ts, rest.ts, and broker.ts.",
+          citations: [
+            "packages/core/src/policy/evaluate.ts:10-11,48-49",
+            "plugins/machinelearning-models/src/broker.ts:413-430"
+          ],
+          page: "core-reducer.html#policy-gating"
+        },
+        {
+          id: "VER-06",
+          severity: "verified",
+          subsystems: ["core"],
+          title: "Verified Invariant: audit_timeout Replay Consistency via Synthetic need.opened",
+          failureMode: "Confirmed sound: because clock.tick is ephemeral, persisting its synthetic need.opened(audit_timeout) row replays deterministically through case 'need.opened' (stored.seq > state.seq), clearing pendingAudits[aid] and holding the attempt.",
+          trigger: "Replay of thermite_events containing an audit_timeout synthetic need row.",
+          fix: "Replay consistency holds in reduce.ts:779-782 and writer.ts:96 once clock.tick is wired (CRIT-01).",
+          citations: [
+            "packages/core/src/machine/reduce.ts:779-782",
+            "packages/control/src/record/writer.ts:96"
+          ],
+          page: "core-reducer.html#persistence"
+        }
+      ];
+
+      /* ====================================================================
+         5. Render Matrix & Risk Ledger before Declarative Filter Binding
+         ==================================================================== */
+      function renderMatrix() {
+        var tbody = document.getElementById("sm-matrix-tbody");
+        if (!tbody) return;
+        var html = "";
+        for (var i = 0; i < STATE_MACHINES.length; i++) {
+          var sm = STATE_MACHINES[i];
+          var kindTag = sm.kind === "explicit"
+            ? '<span class="tag tag-good"><span class="dot dot-ok"></span>Explicit</span>'
+            : '<span class="tag tag-needs"><span class="dot dot-needs"></span>Implicit</span>';
+          var persTag = sm.persistence === "persisted"
+            ? '<span class="tag tag-working">Persisted</span>'
+            : '<span class="tag tag-neutral">Ephemeral / RAM</span>';
+          html +=
+            '<tr data-kind="' + esc(sm.kind) + '" data-subsystem="' + esc(sm.subsystem) + '" data-persistence="' + esc(sm.persistence) + '">' +
+              '<td><strong>' + esc(sm.name) + '</strong><div style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="' + esc(sm.cite) + '">' + esc(sm.cite) + "</button></div></td>" +
+              "<td>" + kindTag + "</td>" +
+              '<td><span class="tag tag-neutral">' + esc(sm.subsystem) + "</span></td>" +
+              '<td style="min-width:200px;font-family:var(--mono-font);font-size:11.5px;color:var(--soft);">' + esc(sm.states) + "</td>" +
+              '<td style="min-width:210px;"><div style="margin-bottom:4px;">' + persTag + '</div><div style="font-size:12px;color:var(--soft);">' + esc(sm.storage) + " &mdash; " + esc(sm.replay) + "</div></td>" +
+              '<td><a class="btn btn-sm" href="' + esc(sm.href) + '">Inspect &rarr;</a></td>' +
+            "</tr>";
+        }
+        tbody.innerHTML = html;
+      }
+
+      function sevLabel(s) {
+        if (s === "critical") return { text: "Critical", tag: "tag-critical", dot: "dot-wrong" };
+        if (s === "high") return { text: "High", tag: "tag-high", dot: "dot-needs" };
+        if (s === "medium") return { text: "Medium", tag: "tag-medium", dot: "dot-working" };
+        return { text: "Verified", tag: "tag-verified", dot: "dot-ok" };
+      }
+
+      function subLabel(s) {
+        if (s === "core") return "Core";
+        if (s === "modes") return "Modes & Loops";
+        if (s === "wire") return "Control <-> Runner";
+        if (s === "advisors-ui") return "Advisors & UI";
+        return s;
+      }
+
+      function renderFindings() {
+        var list = document.getElementById("risk-ledger-list");
+        if (!list) return;
+        var html = "";
+        for (var i = 0; i < FINDINGS.length; i++) {
+          var f = FINDINGS[i];
+          var sev = sevLabel(f.severity);
+          var subTags = "";
+          for (var s = 0; s < f.subsystems.length; s++) {
+            subTags += '<span class="tag tag-neutral">' + esc(subLabel(f.subsystems[s])) + "</span>";
+          }
+          var cites = '<div class="cite-list">';
+          for (var c = 0; c < f.citations.length; c++) {
+            cites += '<button type="button" class="cite-pill" data-cite="' + esc(f.citations[c]) + '">' + esc(f.citations[c]) + "</button>";
+          }
+          cites += "</div>";
+
+          var isVer = f.severity === "verified";
+          html +=
+            '<article class="finding-card" data-filter-item data-severity="' + esc(f.severity) + '" data-subsystem="' + esc(f.subsystems.join(" ")) + '">' +
+              '<div class="finding-head">' +
+                '<div class="finding-head-left">' +
+                  '<span class="tag ' + sev.tag + '"><span class="dot ' + sev.dot + '"></span>' + sev.text + "</span>" +
+                  '<span class="finding-id">' + esc(f.id) + "</span>" +
+                  '<span class="finding-title">' + esc(f.title) + "</span>" +
+                "</div>" +
+                '<div class="finding-head-right">' + subTags + "</div>" +
+              "</div>" +
+              '<div class="finding-body">' +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Verified Behavior" : "Failure Mode") + "</div><p>" + esc(f.failureMode) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Trigger / Scope" : "Trigger / Reproduction Path") + "</div><p>" + esc(f.trigger) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Verification Note" : "Recommended Architectural Fix") + "</div><p>" + esc(f.fix) + "</p></div>" +
+              "</div>" +
+              '<div class="finding-foot">' +
+                cites +
+                '<a class="btn btn-sm" href="' + esc(f.page) + '">Deep Dive &rarr;</a>' +
+              "</div>" +
+            "</article>";
+        }
+        list.innerHTML = html;
+      }
+
+      document.addEventListener("DOMContentLoaded", function () {
+        renderMatrix();
+        renderFindings();
+        window.ThermiteDiagrams.mountStateGraph("#master-topology-graph", TOPOLOGY_SPEC);
+        window.ThermiteDiagrams.mountStepper("#master-failure-stepper", FAILURE_TRACE_STEPS);
+        window.ThermiteDiagrams.initDeclarative();
+      });
+    })();
+  </script>
+</body>
+</html>

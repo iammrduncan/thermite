@@ -1875,4 +1875,171 @@ objective: Pass the correctness verifier and bring matmul latency <= 50 ms
       await sql.end();
     }
   });
+
+  test("MED-04 & MED-03: buildRunSummaryContext filters dismissed/expired directives and bootstrap harness events include sessionId & role='teacher'", async () => {
+    const sql = await createTestPgSql();
+    try {
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql, now: () => 2_000 });
+      const runId = "run-med04-dir";
+      await record.dispatch({
+        type: "run.created",
+        runId,
+        campaignId: "cmp-med04",
+        mode: "hill_climb",
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          dismissedDirectiveIds: ["d-dismissed"],
+        },
+      });
+      await record.dispatch({
+        type: "advisor.completed",
+        runId,
+        role: "strategist",
+        directives: [
+          { id: "d-active", kind: "focus", instruction: "Keep SIMD tiling", expiresAt: 10_000 },
+          {
+            id: "d-dismissed",
+            kind: "avoid",
+            instruction: "SECRET_DISMISSED_TEXT",
+            expiresAt: 10_000,
+          },
+          {
+            id: "d-expired",
+            kind: "constraint",
+            instruction: "EXPIRED_DIRECTIVE_TEXT",
+            expiresAt: 1_500,
+          },
+        ],
+      });
+
+      let seenPrompt = "";
+      const harness = makeScriptedHarness(async function* (spec, prompt) {
+        seenPrompt = prompt;
+        const submit = spec.tools.find((t) => t.name === "submit_advisor_output");
+        if (submit) {
+          await submit.execute(
+            { finding: { kind: "clean", summary: "ok" } },
+            { signal: new AbortController().signal, callId: "c1" },
+          );
+        }
+        yield { type: "turn_end", stopReason: "end_turn" };
+      });
+      const runner = createAdvisorRunner({
+        harness,
+        resolveModel: async () => ({
+          config: makeModelConfig("audit-m", "openai"),
+          provenance: { providerId: "openai", modelId: "audit-m", harness: "stub" },
+        }),
+        dispatch: (ev) => record.dispatch(ev),
+        now: () => 2_000,
+      });
+      await runner.runAdvisor(
+        {
+          kind: "trigger_advisor",
+          runId,
+          role: "auditor",
+          targetId: "att-1",
+          reason: "check",
+          deadlineAt: 5_000,
+        },
+        record.getState(),
+      );
+      assert.ok(
+        seenPrompt.includes("Keep SIMD tiling"),
+        "active directive must appear in advisor prompt",
+      );
+      assert.ok(
+        !seenPrompt.includes("SECRET_DISMISSED_TEXT"),
+        "dismissed directive must be excluded from advisor prompt",
+      );
+      assert.ok(
+        !seenPrompt.includes("EXPIRED_DIRECTIVE_TEXT"),
+        "expired directive must be excluded from advisor prompt",
+      );
+
+      // MED-03: bootstrap harness events carry sessionId and role="teacher"
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-med03-boot-"));
+      try {
+        const sampleRepo = await createMatmulSampleBareRepo(
+          path.join(tmp, "mirrors"),
+          "matmul-cpu",
+        );
+        const worktrees = createWorktreeManager({
+          mirrorsDir: path.join(tmp, "mirrors"),
+          worktreesDir: path.join(tmp, "wt"),
+        });
+        const wall = createWallToolsPlugin();
+        const yaml = `name: boot-med03\nmode: hill_climb\nrepo: ${sampleRepo.bareRepoPath}\ndevice: cpu\nobjective: Speed up matmul\n`;
+        const mf = parseCampaignYaml(yaml).manifest;
+        assert.ok(mf);
+        await record.dispatch({
+          type: "run.created",
+          runId: "run-med03-boot",
+          campaignId: "cmp-med03",
+          mode: "hill_climb",
+          initialStatus: "bootstrapping",
+          bootstrap: {
+            status: "running",
+            objective: mf.objective,
+            repoUrl: sampleRepo.bareRepoPath,
+            attempt: 1,
+            startedAt: 2_000,
+            updatedAt: 2_000,
+          },
+          config: manifestToRunConfig(mf),
+        });
+        const harnessEvents: Record<string, unknown>[] = [];
+        const bootHarness = makeScriptedHarness(async function* (spec) {
+          const prop = spec.tools.find((t) => t.name === "propose_campaign_config");
+          if (prop) {
+            await prop.execute(
+              {
+                run: "node bench.mjs",
+                score: { metric: "time_ms", direction: "min", min_effect: 0.03 },
+                summary: "Propose matmul bench",
+                rationale: "Optimize matmul loop",
+              },
+              { signal: new AbortController().signal, callId: "p1" },
+            );
+          }
+          yield { type: "text_delta", delta: "Done." };
+          yield { type: "turn_end", stopReason: "end_turn" };
+        });
+        const bootRes = await runTeacherBootstrap(
+          {
+            record,
+            harness: bootHarness,
+            wall,
+            worktrees,
+            scratchRoot: path.join(tmp, "scratch"),
+            getCampaignYaml: async () => ({ yaml, repoUrl: sampleRepo.bareRepoPath }),
+            resolveModel: async () => ({
+              config: makeModelConfig("t1", "openai"),
+              provenance: { providerId: "openai", modelId: "t1", harness: "stub" },
+            }),
+            publishLive: (_rid, data, channel) => {
+              if (channel === "harness") harnessEvents.push(data);
+            },
+          },
+          "run-med03-boot",
+        );
+        assert.equal(bootRes.ok, true, bootRes.ok ? "" : bootRes.error);
+        assert.ok(harnessEvents.length > 0, "expected bootstrap harness events");
+        for (const ev of harnessEvents) {
+          assert.equal(ev.role, "teacher", "bootstrap harness event must carry role='teacher'");
+          assert.ok(
+            typeof ev.sessionId === "string" && ev.sessionId.startsWith("boot-"),
+            "bootstrap harness event must carry boot-* sessionId",
+          );
+        }
+      } finally {
+        await fs.rm(tmp, { recursive: true, force: true });
+      }
+    } finally {
+      await sql.end();
+    }
+  });
 });

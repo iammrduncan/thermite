@@ -239,6 +239,7 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
               machineId,
               outcome: "ok",
               artifactsDigest: proof,
+              selfTestNonce: job.selfTestNonce,
               runtimeCapabilities: {
                 containerEngine: "podman",
                 artifactStorage: "container_volume",
@@ -523,6 +524,7 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
               machineId,
               outcome: "ok",
               artifactsDigest: proof,
+              selfTestNonce: job.selfTestNonce,
             });
             return;
           }
@@ -677,6 +679,7 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
               machineId,
               outcome: "ok",
               artifactsDigest: proof,
+              selfTestNonce: job.selfTestNonce,
             });
           } else {
             await port.publishJobResult({

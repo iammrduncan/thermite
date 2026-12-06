@@ -17,6 +17,7 @@ import * as Api from "./api.ts";
 import {
   applyProposalEditsToYaml,
   buildConfirmBootstrapPayload,
+  mergeBootstrapLogEntries,
   type ProposalEditDraft,
   proposalToDraft,
 } from "./bootstrap-helpers.ts";
@@ -400,19 +401,20 @@ export function BootstrapView({
   // Hydrate persisted/buffered bootstrap log + subscribe to live SSE while bootstrapping
   useEffect(() => {
     let active = true;
+    let openedOnce = false;
     refreshedOnReadyRef.current = false;
     setEntries([]);
 
-    void Api.getBootstrapLog(run.runId)
-      .then((res) => {
-        if (!active) return;
-        setEntries((prev) => {
-          const seen = new Set(res.entries.map((e) => e.id));
-          const tail = prev.filter((e) => !seen.has(e.id));
-          return [...res.entries, ...tail];
-        });
-      })
-      .catch(() => undefined);
+    const hydrateFromServer = () => {
+      void Api.getBootstrapLog(run.runId)
+        .then((res) => {
+          if (!active) return;
+          setEntries((prev) => mergeBootstrapLogEntries(prev, res.entries, "server"));
+        })
+        .catch(() => undefined);
+    };
+
+    hydrateFromServer();
 
     if (!isBootstrapping)
       return () => {
@@ -423,7 +425,7 @@ export function BootstrapView({
       run.runId,
       (m) => {
         if (!active) return;
-        setEntries((prev) => [...prev, m]);
+        setEntries((prev) => mergeBootstrapLogEntries(prev, [m], "live"));
         const obj =
           m.data && typeof m.data === "object" ? (m.data as Record<string, unknown>) : null;
         const t = (obj && typeof obj.type === "string" ? obj.type : "") || "";
@@ -441,7 +443,14 @@ export function BootstrapView({
           }
         }
       },
-      setLiveStatus,
+      (status) => {
+        if (!active) return;
+        setLiveStatus(status);
+        if (status === "open") {
+          if (openedOnce) hydrateFromServer();
+          openedOnce = true;
+        }
+      },
     );
 
     // Fallback poll so UI never stalls if SSE drops during transition

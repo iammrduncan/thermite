@@ -73,6 +73,7 @@ export type NeedKind = NK1 | NK2;
 type RankMap = Readonly<Record<Certainty, number>>;
 export const CERTAINTY_RANK: RankMap = { low: 0, medium: 1, high: 2, verified: 3 };
 export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
+export const DEFAULT_CANCEL_GRACE_MS = 30_000;
 export const DEFAULT_PREWARM_TIMEOUT_MS = 3_600_000;
 export const DEFAULT_ARTIFACT_OP_TIMEOUT_MS = 60_000;
 export const PREP_TOKEN_GRACE_MS = 60_000;
@@ -435,6 +436,7 @@ type Cfg5 = {
   resources?: ResourceAllocation;
   models?: RunModelConfig;
   kb?: RunKbConfig;
+  dismissedDirectiveIds?: Strs;
 };
 export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4 & Cfg5>;
 export type RunConfigPatch = Omit<Partial<RunConfig>, "models"> &

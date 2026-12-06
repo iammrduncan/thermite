@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Certainty, ResearchDecision } from "@thermite/core/machine";
+import type { Certainty, ResearchDecision, RunConfig } from "@thermite/core/machine";
 import { createSsrfSafeFetch, type ResolveHost } from "../walls/index.ts";
 
 type R<T> = Readonly<T>;
@@ -17,6 +17,62 @@ export type ResearchReportRound = R<Rnd1 & { certainty: Certainty; summary: stri
 type Rep1 = { topic: string; questions: readonly string[]; sources: readonly ArchivedSource[] };
 type Rep2 = { verifiedQuotes: readonly VerifiedCitation[]; rounds: readonly ResearchReportRound[] };
 export type ResearchReportInput = R<Rep1 & Rep2>;
+export type ResearchLanePlan = R<{
+  laneId: string;
+  hypothesisId: string;
+  question: string;
+  stance?: string;
+  modelKey?: string;
+}>;
+
+const ADVERSARIAL_STANCES = [
+  "Primary investigation (advocate): build the strongest evidence-backed case using verbatim primary quotes.",
+  "Skeptical counter-evidence & edge cases (skeptic): actively search archived sources for contradictions, caveats, and failure modes.",
+  "Alternative framing & synthesis check: test competing explanations and boundary conditions from the archived evidence.",
+] as const;
+
+export function planResearchLanes(
+  manifest: R<{ topic?: string; name?: string; questions?: readonly string[] }>,
+  runConfig?: RunConfig,
+): readonly ResearchLanePlan[] {
+  const topic = manifest.topic?.trim() || manifest.name?.trim() || "Research topic";
+  const questions = (manifest.questions ?? []).map((q) => q.trim()).filter(Boolean);
+  const configuredLaneKeys = Object.keys(runConfig?.models?.lanes ?? {}).filter(
+    (k) => k !== "synthesis",
+  );
+  if (questions.length >= 2) {
+    return questions.map((question, i) => {
+      const hypothesisId = `hyp-${i + 1}`;
+      const modelKey = configuredLaneKeys.includes(hypothesisId)
+        ? hypothesisId
+        : configuredLaneKeys[i];
+      return {
+        laneId: hypothesisId,
+        hypothesisId,
+        question,
+        ...(modelKey ? { modelKey } : {}),
+      };
+    });
+  }
+  const singleQuestion = questions[0] ?? topic;
+  if (configuredLaneKeys.length >= 2) {
+    return configuredLaneKeys.map((key, i) => ({
+      laneId: key,
+      hypothesisId: key,
+      question: singleQuestion,
+      stance: ADVERSARIAL_STANCES[i % ADVERSARIAL_STANCES.length],
+      modelKey: key,
+    }));
+  }
+  return [
+    {
+      laneId: "hyp-1",
+      hypothesisId: "hyp-1",
+      question: singleQuestion,
+      ...(configuredLaneKeys[0] ? { modelKey: configuredLaneKeys[0] } : {}),
+    },
+  ];
+}
 
 const E_PAIRS: readonly [string, string][] = [
   ["&amp;", "&"],

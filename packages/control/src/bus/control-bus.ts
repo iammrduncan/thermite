@@ -78,6 +78,7 @@ export type JobDispatchPayload = JobSpec &
     pruneAll?: boolean;
     pruneScope?: "images" | "artifacts" | "all";
     artifactOp?: MachineArtifactOpSpec;
+    selfTestNonce?: string;
   }>;
 export type JobResultMessage = R<{
   jobId: string;
@@ -98,6 +99,7 @@ export type JobResultMessage = R<{
   runtimeCapabilities?: MachineRuntimeCapabilities;
   artifacts?: readonly MachineArtifactInfo[];
   artifactOpData?: R<Record<string, unknown>>;
+  selfTestNonce?: string;
 }>;
 export type MachineHeartbeatMessage = R<{
   machineId: string;

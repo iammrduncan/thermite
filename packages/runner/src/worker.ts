@@ -452,7 +452,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         lastDeviceProbes = proof.deviceProbes ?? [];
         const meta = await collectRuntimeMeta(lastDeviceProbes);
         await opts.onWallChecked?.(proof);
-        const nonce = job.env?.THERMITE_SELF_TEST_NONCE?.trim() ?? "";
+        const nonce = job.selfTestNonce?.trim() || job.env?.THERMITE_SELF_TEST_NONCE?.trim() || "";
         const artifactsDigest = nonce ? sha256(`${proof.proofDigest}:${nonce}`) : proof.proofDigest;
         const outcome: M.JobOutcome = proof.passed ? "ok" : "invalid";
         const err = proof.passed ? {} : { errorHash: sha256(proof.detail), error: proof.detail };
@@ -463,6 +463,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           outcome,
           ...err,
           artifactsDigest,
+          ...(nonce ? { selfTestNonce: nonce } : {}),
           ...(lastDeviceProbes.length ? { deviceProbes: lastDeviceProbes } : {}),
           runtimeCapabilities: meta.runtimeCapabilities,
           ...(meta.artifacts.length ? { artifacts: meta.artifacts } : {}),

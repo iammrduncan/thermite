@@ -375,3 +375,83 @@ export function extractAttemptStepResults(
   }
   return [];
 }
+
+/**
+ * Computes a namespaced dedup key for a bootstrap log entry so server-buffered IDs
+ * (`srv:<id>` or `boot:<runId>:<seq>`) never collide with client `liveSeq` (`live:<id>`).
+ */
+export function bootstrapLogEntryKey(entry: Api.LiveMessage, origin: "server" | "live"): string {
+  if (entry.entryId?.trim()) return entry.entryId.trim();
+  return origin === "server" ? `srv:${entry.id}` : `live:${entry.id}`;
+}
+
+function bootstrapLogDedupKeys(entry: Api.LiveMessage, origin: "server" | "live"): string[] {
+  const keys = [bootstrapLogEntryKey(entry, origin)];
+  if (typeof entry.seq === "number" && Number.isFinite(entry.seq) && entry.seq > 0) {
+    keys.push(`seq:${entry.seq}`);
+  }
+  return keys;
+}
+
+/**
+ * Merges incoming server-hydrated or live SSE bootstrap log entries without numeric ID
+ * collisions or duplicate rows across SSE reconnects (MED-03).
+ */
+export function mergeBootstrapLogEntries(
+  prev: readonly Api.LiveMessage[],
+  incoming: readonly Api.LiveMessage[],
+  origin: "server" | "live",
+): Api.LiveMessage[] {
+  if (incoming.length === 0) return [...prev];
+  const normalize = (m: Api.LiveMessage, src: "server" | "live"): Api.LiveMessage => {
+    const key = bootstrapLogEntryKey(m, src);
+    return m.entryId === key ? m : { ...m, entryId: key };
+  };
+
+  if (origin === "server") {
+    const seen = new Set<string>();
+    const serverEntries: Api.LiveMessage[] = [];
+    for (const raw of incoming) {
+      const norm = normalize(raw, "server");
+      const keys = bootstrapLogDedupKeys(norm, "server");
+      if (keys.some((k) => seen.has(k))) continue;
+      for (const k of keys) seen.add(k);
+      serverEntries.push(norm);
+    }
+    const tail: Api.LiveMessage[] = [];
+    for (const existing of prev) {
+      const existingOrigin =
+        existing.entryId &&
+        (existing.entryId.startsWith("srv:") || existing.entryId.startsWith("boot:"))
+          ? "server"
+          : "live";
+      const norm = normalize(existing, existingOrigin);
+      const keys = bootstrapLogDedupKeys(norm, existingOrigin);
+      if (keys.some((k) => seen.has(k))) continue;
+      for (const k of keys) seen.add(k);
+      tail.push(norm);
+    }
+    return [...serverEntries, ...tail];
+  }
+
+  const seen = new Set<string>();
+  const out: Api.LiveMessage[] = [];
+  for (const existing of prev) {
+    const existingOrigin =
+      existing.entryId &&
+      (existing.entryId.startsWith("srv:") || existing.entryId.startsWith("boot:"))
+        ? "server"
+        : "live";
+    const norm = normalize(existing, existingOrigin);
+    for (const k of bootstrapLogDedupKeys(norm, existingOrigin)) seen.add(k);
+    out.push(norm);
+  }
+  for (const raw of incoming) {
+    const norm = normalize(raw, "live");
+    const keys = bootstrapLogDedupKeys(norm, "live");
+    if (keys.some((k) => seen.has(k))) continue;
+    for (const k of keys) seen.add(k);
+    out.push(norm);
+  }
+  return out;
+}

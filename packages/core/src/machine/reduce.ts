@@ -3,7 +3,11 @@ import { buildEventPublishEffect, type Effect, liveEffect, type ReduceResult } f
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
-import { DEFAULT_HEARTBEAT_TIMEOUT_MS, MAX_CAMPAIGN_REVISIONS } from "./types.ts";
+import {
+  DEFAULT_CANCEL_GRACE_MS,
+  DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  MAX_CAMPAIGN_REVISIONS,
+} from "./types.ts";
 
 const BUILD_EVAL_FIELDS = new Set(["build", "run", "check", "goals"]);
 const SYSTEM_ACTOR = { principalId: "system", principalKind: "system" as const };
@@ -53,16 +57,83 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
       : {}),
     ...(ev.artifacts !== undefined ? { artifacts: ev.artifacts } : {}),
   };
+  const hbLive = liveEffect(`machine.${m.machineId}`, { ...ev, status });
+  const cameOnline = m.status === "offline" && status === "online";
+  if (cameOnline && S.isMachineEligible(upd)) {
+    let seq = s.seq;
+    const ctx: B.BreakerCtx = { state: s, now, nextSeq: () => (seq += 1) };
+    const drained = applyMachineUpdate(ctx, upd);
+    if (drained.synJobs.length > 0) {
+      const next: S.ControlState = {
+        ...drained.state,
+        seq,
+        lastNow: Math.max(s.lastNow, now),
+      };
+      const stored: StoredEvent[] = [];
+      const pubs: Effect[] = [];
+      for (const item of drained.synJobs) {
+        const stEv: StoredEvent = { seq: item.seq, at: now, event: item.event };
+        stored.push(stEv);
+        pubs.push(buildEventPublishEffect(stEv, item.job.runId));
+      }
+      const projections = S.diffProjections(s, next);
+      const pg: Effect = { kind: "persist_pg", events: stored, projections };
+      return { state: next, effects: [pg, ...pubs, ...drained.effects, hbLive] };
+    }
+  }
   const next = { ...S.mergeState(s, { m: upd }), lastNow: Math.max(s.lastNow, now) };
-  return { state: next, effects: [liveEffect(`machine.${m.machineId}`, { ...ev, status })] };
+  return { state: next, effects: [hbLive] };
 }
 
 type TickEv = Extract<DomainEvent, { readonly type: "clock.tick" }>;
 function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
   const t = ev.now;
-  let { jobs, machines, runs } = s;
+  let { seq, jobs, machines, runs } = s;
   const effects: Effect[] = [];
+  const tickStored: StoredEvent[] = [];
+  const tickPubs: Effect[] = [];
   for (const j of Object.values(s.jobs)) {
+    if (
+      j.status === "cancelling" &&
+      j.cancelEmittedAt !== undefined &&
+      t >= j.cancelEmittedAt + DEFAULT_CANCEL_GRACE_MS
+    ) {
+      seq += 1;
+      const finEv: PersistedDomainEvent = {
+        type: "job.finished",
+        jobId: j.jobId,
+        machineId: j.machineId,
+        runId: j.runId,
+        outcome: "cancelled",
+        error: "cancel_grace_expired",
+      };
+      const stEv: StoredEvent = { seq, at: t, event: finEv };
+      tickStored.push(stEv);
+      tickPubs.push(buildEventPublishEffect(stEv, j.runId));
+      jobs = S.put(jobs, j.jobId, {
+        ...j,
+        status: "finished",
+        outcome: "cancelled",
+        error: "cancel_grace_expired",
+      });
+      const mCur = machines[j.machineId];
+      if (mCur?.activeJobs.includes(j.jobId)) {
+        machines = S.put(machines, j.machineId, {
+          ...mCur,
+          activeJobs: mCur.activeJobs.filter((id) => id !== j.jobId),
+        });
+      }
+      const d = {
+        type: "job.cancel_grace_finished",
+        jobId: j.jobId,
+        machineId: j.machineId,
+        outcome: "cancelled",
+      };
+      effects.push(
+        liveEffect(`run.${j.runId}.job`, d, j.runId, S.isPublicLiveRun(s.runs[j.runId])),
+      );
+      continue;
+    }
     if (j.status !== "running" || j.cancelEmittedAt !== undefined || t < j.deadlineAt) continue;
     jobs = S.put(jobs, j.jobId, { ...j, status: "cancelling", cancelEmittedAt: t });
     const d = { type: "job.timeout", jobId: j.jobId, machineId: j.machineId };
@@ -70,7 +141,7 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
     effects.push(liveEffect(`run.${j.runId}.job`, d, j.runId, S.isPublicLiveRun(s.runs[j.runId])));
   }
   if (!ev.skipHeartbeatExpiry) {
-    for (const m of Object.values(s.machines)) {
+    for (const m of Object.values(machines)) {
       const lastSeen = m.lastHeartbeatAt ?? m.enrolledAt;
       if (m.status !== "online" || t - lastSeen <= DEFAULT_HEARTBEAT_TIMEOUT_MS) continue;
       machines = S.put(machines, m.machineId, { ...m, status: "offline" });
@@ -83,9 +154,17 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
     if (active.length !== r.activeDirectives.length)
       runs = S.put(runs, r.runId, { ...r, activeDirectives: active });
   }
-  const base = { ...s, lastNow: Math.max(s.lastNow, t), jobs, machines, runs };
+  const base = { ...s, seq, lastNow: Math.max(s.lastNow, t), jobs, machines, runs };
   const aud = B.evaluateAuditTimeouts(base, t);
-  return { state: aud.state, effects: [...effects, ...aud.effects] };
+  if (!tickStored.length) {
+    return { state: aud.state, effects: [...effects, ...aud.effects] };
+  }
+  const audPg = aud.effects.find((ef) => ef.kind === "persist_pg");
+  const audRest = aud.effects.filter((ef) => ef.kind !== "persist_pg");
+  const allStored = [...tickStored, ...(audPg ? audPg.events : [])];
+  const projections = S.diffProjections(s, aud.state);
+  const pg: Effect = { kind: "persist_pg", events: allStored, projections };
+  return { state: aud.state, effects: [pg, ...tickPubs, ...effects, ...audRest] };
 }
 
 function applyMachineUpdate(ctx: B.BreakerCtx, m: S.MachineState) {
@@ -144,6 +223,7 @@ function resolveNeedRun(
   s: S.ControlState,
   run: S.RunState,
   prev: S.NeedState,
+  resolution: T.NeedResolution,
   now: number,
 ): S.RunState | undefined {
   if (S.isTerminalRun(run)) return undefined;
@@ -177,7 +257,10 @@ function resolveNeedRun(
   if (kind === "research_oscillation" && scope.hypothesisId) {
     const h = run.hypotheses[scope.hypothesisId];
     if (!h) return undefined;
-    const res: S.HypothesisState = { ...h, status: "active", resumedAtRound: h.history.length };
+    const res: S.HypothesisState =
+      resolution === "dismiss"
+        ? { ...h, status: "settled" }
+        : { ...h, status: "active", resumedAtRound: h.history.length };
     return { ...run, hypotheses: S.put(run.hypotheses, h.hypothesisId, res) };
   }
   return undefined;
@@ -208,7 +291,7 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
     mp?.roles?.planner !== undefined;
   const activeModel = updP ? S.resolveRunModelSpec(config, "planner").modelId : undefined;
   const planner = updP
-    ? { ...run.planner, activeModel, usedFallback: false, invalidEpochStreak: 0 }
+    ? { ...run.planner, activeModel, paused: false, usedFallback: false, invalidEpochStreak: 0 }
     : run.planner;
   return { ...run, mode: run.mode, config, planner };
 }
@@ -309,6 +392,8 @@ function reducePersisted(
           ? { judgeContractDigest: e.judgeContractDigest }
           : {}),
         ...(e.repoId !== undefined ? { repoId: e.repoId } : {}),
+        ...(e.remoteUrl !== undefined ? { remoteUrl: e.remoteUrl } : {}),
+        ...(e.devicePool !== undefined ? { devicePool: e.devicePool } : {}),
         ...(initRevs ? { campaignRevisions: initRevs } : {}),
       };
       return fin("status", { p: { r: { ...a, ...b, ...c, ...d } } });
@@ -353,6 +438,22 @@ function reducePersisted(
         );
       }
       const extra: Effect[] = [];
+      const synJobs: B.SyntheticJob[] = [];
+      if (e.status === "running" && !replayingPersisted && nextRun.pendingRejudges.length > 0) {
+        for (const aid of nextRun.pendingRejudges) {
+          const a = draft.attempts[aid];
+          const r = draft.runs[e.runId];
+          if (!a || !r) continue;
+          const res = B.scheduleRejudgeJob(
+            { ...ctx, state: draft },
+            { run: r, a, reason: "pending_rejudge_drained" },
+          );
+          if (!res.job || !res.machine || !res.effect) break;
+          draft = S.mergeState(draft, { r: res.run, m: res.machine, j: res.job });
+          extra.push(res.effect);
+          if (res.syntheticJob) synJobs.push(res.syntheticJob);
+        }
+      }
       if (S.isTerminalRunStatus(e.status)) {
         const reason = `run_${e.status}`;
         for (const j of Object.values(s.jobs)) {
@@ -361,7 +462,7 @@ function reducePersisted(
           extra.push({ kind: "cancel_job", machineId: j.machineId, jobId: j.jobId, reason });
         }
       }
-      return fin("status", { draft, extra });
+      return fin("status", { draft, extra, ...(synJobs.length ? { synJobs } : {}) });
     }
     case "run.config_updated": {
       if (!run) return noop(s);
@@ -744,8 +845,8 @@ function reducePersisted(
     case "machine.wall_checked": {
       const m = s.machines[e.machineId];
       if (!m) return noop(s);
-      const { degradedReason: _dropDegReason, ...mWithoutDegradedReason } = m;
-      const baseMachine = e.passed ? mWithoutDegradedReason : m;
+      const { degradedReason: _dropDegReason, wallDetail: _dropWallDetail, ...mClean } = m;
+      const baseMachine = e.passed ? mClean : m;
       const recovered = e.passed
         ? {
             degraded: false,
@@ -981,7 +1082,10 @@ function reducePersisted(
       const { [e.attemptId]: _dropAudit, ...pendingAudits } = run.pendingAudits;
       const inv: S.AttemptState = { ...a, pendingNeedId: undefined, status: "invalidated" };
       return fin("attempt", {
-        p: { r: { ...run, championAttemptId: champ, pendingAudits }, a: inv },
+        p: {
+          r: { ...run, championAttemptId: champ, pendingAudits, hasInvalidatedAttempt: true },
+          a: inv,
+        },
       });
     }
     case "planner.epoch_completed":
@@ -1046,7 +1150,7 @@ function reducePersisted(
         att && att.pendingNeedId === prev.needId
           ? { ...att, pendingNeedId: undefined, status: st }
           : undefined;
-      const r = nr && unstall ? resolveNeedRun(s, nr, prev, now) : undefined;
+      const r = nr && unstall ? resolveNeedRun(s, nr, prev, resolution, now) : undefined;
       return fin("need", { p: { n, a, r }, rid: prev.runId });
     }
     case "git.sync_finished": {

@@ -19,7 +19,12 @@ import {
   STATISTICAL_JUDGE_ID,
 } from "./judge.ts";
 import * as Res from "./research.ts";
-import type { ScoreDirection } from "./stats.ts";
+import {
+  computeHillClimbLooks,
+  evaluateBlock2OffRamp,
+  evaluatePairedBlocks,
+  type ScoreDirection,
+} from "./stats.ts";
 
 type R<T> = Readonly<T>;
 type Strs = readonly string[];
@@ -235,7 +240,10 @@ export class RunSteeringRegistry {
 
     const activeAll = this.listActiveSessions(input.runId);
     if (targetLane !== undefined) {
-      const targets = activeAll.filter((s) => s.laneId === targetLane);
+      const targets = activeAll.filter((s) => s.role !== "advisor" && s.laneId === targetLane);
+      if (targetLane === "advisor" && targets.length === 0) {
+        return { delivery: "queued", liveCount: 0, queued: false };
+      }
       let deliveredAny = false;
       let liveCount = 0;
       for (const entry of targets) {
@@ -422,9 +430,15 @@ type TrialBase = TB1 &
     specOverride?: M.ModelSpec;
     runtime?: M.CampaignRuntimeSpec;
   };
-type MS1 = { snapshotDir: string; direction?: ScoreDirection; minEffect?: number };
+type MS1 = {
+  snapshotDir: string;
+  direction?: ScoreDirection;
+  minEffect?: number;
+  equivalenceBand?: number;
+};
 type MSpec = MS1 & {
   blocks?: number;
+  maxBlocks?: number;
   heldOutCases?: Strs;
   guards?: readonly M.GuardMetric[];
   secondaryMetrics?: readonly M.MetricSpec[];
@@ -451,8 +465,49 @@ type RP2 = { summary: string; citations?: readonly Res.ResearchCitation[] };
 export type ResearchRoundPlan = R<RP1 & RP2>;
 type RS1 = { runId: string; topic: string; questions: Strs; seeds: Strs; instructions: string };
 type RS2 = { prompt: string; rounds: readonly ResearchRoundPlan[] };
-type RS3 = { fetchOptions?: Res.FetchSeedsOptions; attemptId?: string; laneId?: string };
-export type ResearchSessionRequest = R<RS1 & RS2 & RS3 & { judgeId?: string }>;
+type RS3 = {
+  fetchOptions?: Res.FetchSeedsOptions;
+  preArchivedSeeds?: R<{
+    archived: readonly Res.ArchivedSource[];
+    blocked: readonly Res.BlockedSeed[];
+  }>;
+  attemptId?: string;
+  laneId?: string;
+  turnSignal?: AbortSignal;
+  runSignal?: AbortSignal;
+  specOverride?: M.ModelSpec;
+};
+export type ResearchSessionRequest = R<RS1 & RS2 & RS3 & EpochProv & { judgeId?: string }>;
+export type ResearchLaneRequest = R<
+  {
+    runId: string;
+    topic: string;
+    lane: Res.ResearchLanePlan;
+    archived: readonly Res.ArchivedSource[];
+    instructions: string;
+    maxRounds?: number;
+    turnSignal?: AbortSignal;
+    runSignal?: AbortSignal;
+    specOverride?: M.ModelSpec;
+    shouldStop?: () => Promise<boolean> | boolean;
+  } & EpochProv
+>;
+export type ResearchSynthesisRequest = R<
+  {
+    runId: string;
+    topic: string;
+    questions: Strs;
+    archived: readonly Res.ArchivedSource[];
+    blocked: readonly Res.BlockedSeed[];
+    citations: readonly Res.ResearchCitation[];
+    instructions?: string;
+    attemptId?: string;
+    turnSignal?: AbortSignal;
+    runSignal?: AbortSignal;
+    specOverride?: M.ModelSpec;
+    judgeId?: string;
+  } & EpochProv
+>;
 type M1 = { runId: string; attemptId: string; laneId: string; machineId: string; deviceIds: Strs };
 type MeasureOpts = M1 & MSpec & { baselineRef: string; candidateRef: string; rejudgeOf?: string };
 type TR1 = MR1 & { sid: string; instr: string; prompt: string; ws?: string };
@@ -705,12 +760,101 @@ function buildResearchTools(sources: readonly Res.ArchivedSource[], out: Res.Res
   ];
   return defs.map(mkTool);
 }
+const RESEARCH_DECISIONS = new Set<M.ResearchDecision>([
+  "support",
+  "refute",
+  "inconclusive",
+  "pivot",
+  "continue",
+]);
+const RESEARCH_CERTAINTIES = new Set<M.Certainty>(["low", "medium", "high", "verified"]);
+type CapturedHypothesisRound = R<{
+  decision: M.ResearchDecision;
+  certainty: M.Certainty;
+  summary: string;
+  settled?: boolean;
+}>;
+function parseHypothesisRoundPayload(raw: unknown): CapturedHypothesisRound | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Obj;
+  const dec = str(o.decision).trim();
+  const cert = str(o.certainty).trim();
+  const summary = str(o.summary).trim();
+  if (
+    !RESEARCH_DECISIONS.has(dec as M.ResearchDecision) ||
+    !RESEARCH_CERTAINTIES.has(cert as M.Certainty) ||
+    !summary
+  ) {
+    return null;
+  }
+  return {
+    decision: dec as M.ResearchDecision,
+    certainty: cert as M.Certainty,
+    summary: summary.slice(0, 1_000),
+    ...(o.settled === true ? { settled: true } : {}),
+  };
+}
+function parseHypothesisRoundFromText(text: string): CapturedHypothesisRound | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const cand = fenced?.[1]?.trim() || trimmed;
+  try {
+    return parseHypothesisRoundPayload(JSON.parse(cand));
+  } catch {
+    return null;
+  }
+}
+function buildRecordHypothesisRoundTool(
+  onCapture: (round: CapturedHypothesisRound) => void,
+): P.HarnessTool {
+  return {
+    name: "record_hypothesis_round",
+    description:
+      "Record the structured outcome of this research round (decision, certainty, summary, and optional settled=true once the hypothesis is converged).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        decision: {
+          type: "string",
+          enum: ["support", "refute", "inconclusive", "pivot", "continue"],
+        },
+        certainty: {
+          type: "string",
+          enum: ["low", "medium", "high", "verified"],
+        },
+        summary: { type: "string" },
+        settled: { type: "boolean" },
+      },
+      required: ["decision", "certainty", "summary"],
+    },
+    idempotent: true,
+    writes: true,
+    async execute(input) {
+      const parsed = parseHypothesisRoundPayload(input);
+      if (!parsed) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          "record_hypothesis_round requires valid decision, certainty, and non-empty summary.",
+        );
+      }
+      onCapture(parsed);
+      return { ok: true, ...parsed };
+    },
+  };
+}
 const RESERVED_METRIC_KEYS = new Set([
   "primary",
   "heldOutOk",
   "direction_max",
   "min_effect",
+  "equivalence_band",
   "looks",
+  "min_blocks_to_promote",
+  "max_blocks",
+  "early_stopped_at_block",
+  "early_stop_regress",
+  "early_stop_futile",
 ]);
 const BLOCK_KEY_RE = /^[bc]_\d+$/;
 function avgBuckets(buckets: Map<string, number[]>): Record<string, number> {
@@ -721,6 +865,13 @@ function avgBuckets(buckets: Map<string, number[]>): Record<string, number> {
   }
   return out;
 }
+type PackSeqMeta = R<{
+  looks?: number;
+  minBlocksToPromote?: number;
+  maxBlocks?: number;
+  earlyStoppedAtBlock?: number;
+  earlyStopOutcome?: "regress" | "neutral";
+}>;
 function packMetrics(
   b: number[],
   c: number[],
@@ -728,11 +879,21 @@ function packMetrics(
   o: R<MS1>,
   baseExtras?: R<Record<string, number>>,
   candExtras?: R<Record<string, number>>,
+  seqMeta?: PackSeqMeta,
 ) {
   const baselineMetrics: Record<string, number> = { ...baseExtras, primary: avg(b) };
   const candidateMetrics: Record<string, number> = { ...candExtras, primary: avg(c), heldOutOk };
   if (o.direction === "max") candidateMetrics.direction_max = 1;
   if (o.minEffect !== undefined) candidateMetrics.min_effect = o.minEffect;
+  if (o.equivalenceBand !== undefined) candidateMetrics.equivalence_band = o.equivalenceBand;
+  if (seqMeta?.looks !== undefined) candidateMetrics.looks = seqMeta.looks;
+  if (seqMeta?.minBlocksToPromote !== undefined)
+    candidateMetrics.min_blocks_to_promote = seqMeta.minBlocksToPromote;
+  if (seqMeta?.maxBlocks !== undefined) candidateMetrics.max_blocks = seqMeta.maxBlocks;
+  if (seqMeta?.earlyStoppedAtBlock !== undefined)
+    candidateMetrics.early_stopped_at_block = seqMeta.earlyStoppedAtBlock;
+  if (seqMeta?.earlyStopOutcome === "regress") candidateMetrics.early_stop_regress = 1;
+  else if (seqMeta?.earlyStopOutcome === "neutral") candidateMetrics.early_stop_futile = 1;
   for (let i = 0; i < b.length; i += 1) baselineMetrics[`b_${i}`] = b[i] ?? 0;
   for (let i = 0; i < c.length; i += 1) candidateMetrics[`c_${i}`] = c[i] ?? 0;
   return { baselineMetrics, candidateMetrics };
@@ -1153,15 +1314,23 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   }
   async function measureInterleaved(opts: MeasureOpts) {
     const { runId, attemptId, laneId, machineId, deviceIds, snapshotDir, rejudgeOf } = opts;
-    const schedule = scheduleInterleavedBlocks(opts.blocks ?? 4);
+    const legacyFixed =
+      opts.maxBlocks === undefined && opts.blocks !== undefined && opts.blocks < 4;
+    const targetMaxBlocks = legacyFixed
+      ? (opts.blocks ?? 4)
+      : Math.max(4, opts.maxBlocks ?? opts.blocks ?? 4);
+    const looks = legacyFixed ? 1 : computeHillClimbLooks(targetMaxBlocks);
+    const schedule: BlockOrder[] = [];
     const [bVals, cVals]: [number[], number[]] = [[], []];
     const baseExtraBuckets = new Map<string, number[]>();
     const candExtraBuckets = new Map<string, number[]>();
     let runtimeImageDigest: string | undefined;
     let runtimeCacheHit: boolean | undefined;
     const jBase = { runId, attemptId, laneId, deviceIds, kind: "measure" as const, rejudgeOf };
-    for (let i = 0; i < schedule.length; i += 1) {
-      const blockOrder = schedule[i] ?? "AB";
+
+    const runSingleBlock = async (blockIndex: number): Promise<M.JobOutcome | null> => {
+      const blockOrder: BlockOrder = blockIndex % 2 === 0 ? "AB" : "BA";
+      schedule.push(blockOrder);
       const legs: readonly ("baseline" | "candidate")[] =
         blockOrder === "AB" ? ["baseline", "candidate"] : ["candidate", "baseline"];
       for (const role of legs) {
@@ -1171,7 +1340,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           snapshotDir,
           commitRef,
           blockOrder,
-          blockIndex: i,
+          blockIndex,
           role,
           rejudgeOf,
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
@@ -1181,8 +1350,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           runtimeImageDigest = res.runtimeImageDigest;
           if (res.runtimeCacheHit !== undefined) runtimeCacheHit = res.runtimeCacheHit;
         }
-        if (res.outcome !== "ok" || res.metrics?.primary === undefined)
-          return { ok: false as const, schedule, outcome: res.outcome };
+        if (res.outcome !== "ok" || res.metrics?.primary === undefined) return res.outcome;
         (role === "baseline" ? bVals : cVals).push(res.metrics.primary);
         if (res.metrics.extra) {
           const buckets = role === "baseline" ? baseExtraBuckets : candExtraBuckets;
@@ -1191,6 +1359,77 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             const list = buckets.get(k);
             if (list) list.push(v);
             else buckets.set(k, [v]);
+          }
+        }
+      }
+      return null;
+    };
+
+    if (legacyFixed) {
+      for (let i = 0; i < targetMaxBlocks; i += 1) {
+        const failOutcome = await runSingleBlock(i);
+        if (failOutcome !== null) return { ok: false as const, schedule, outcome: failOutcome };
+      }
+    } else {
+      // Checkpoint 1: Blocks 1-2 (AB, BA — 4 legs) futility/regression off-ramp (never promotes at Block 2)
+      for (let i = 0; i < 2; i += 1) {
+        const failOutcome = await runSingleBlock(i);
+        if (failOutcome !== null) return { ok: false as const, schedule, outcome: failOutcome };
+      }
+      const offRamp = evaluateBlock2OffRamp({
+        baseline: bVals,
+        candidate: cVals,
+        direction: opts.direction ?? "min",
+        minEffect: opts.minEffect,
+        equivalenceBand: opts.equivalenceBand,
+      });
+      if (offRamp.stop && offRamp.outcome) {
+        const packed = packMetrics(
+          bVals,
+          cVals,
+          1,
+          opts,
+          avgBuckets(baseExtraBuckets),
+          avgBuckets(candExtraBuckets),
+          {
+            looks,
+            minBlocksToPromote: 4,
+            maxBlocks: targetMaxBlocks,
+            earlyStoppedAtBlock: 2,
+            earlyStopOutcome: offRamp.outcome,
+          },
+        );
+        return {
+          ok: true as const,
+          schedule,
+          ...packed,
+          heldOutOk: 1,
+          ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+          ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
+        };
+      }
+      // Checkpoints 2+: Balanced pairs (Block 4, then +2 up to maxBlocks ONLY when inconclusive)
+      while (bVals.length < targetMaxBlocks) {
+        const nextPairEnd = Math.min(targetMaxBlocks, bVals.length + 2);
+        for (let i = bVals.length; i < nextPairEnd; i += 1) {
+          const failOutcome = await runSingleBlock(i);
+          if (failOutcome !== null) return { ok: false as const, schedule, outcome: failOutcome };
+        }
+        if (bVals.length < targetMaxBlocks) {
+          const interim = evaluatePairedBlocks({
+            baseline: bVals,
+            candidate: cVals,
+            direction: opts.direction ?? "min",
+            minEffect: opts.minEffect,
+            equivalenceBand: opts.equivalenceBand,
+            looks,
+          });
+          if (
+            interim.outcome === "improve" ||
+            interim.outcome === "regress" ||
+            interim.reason === "within_equivalence_band"
+          ) {
+            break;
           }
         }
       }
@@ -1220,6 +1459,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       opts,
       avgBuckets(baseExtraBuckets),
       avgBuckets(candExtraBuckets),
+      legacyFixed
+        ? undefined
+        : {
+            looks,
+            minBlocksToPromote: 4,
+            maxBlocks: targetMaxBlocks,
+          },
     );
     return {
       ok: true as const,
@@ -1294,7 +1540,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const prev = st().attempts[attemptId];
     if (!prev || prev.runId !== runId)
       throw new ThermiteError("NOT_FOUND", `Attempt "${attemptId}" not found`);
-    const targetM = M.selectEligibleMachine(st());
+    const targetM = M.selectEligibleMachine(st(), st().runs[runId]);
     if (!targetM) throw conflict("No eligible machine to run rejudge job");
     assertDevicesDrained(
       st(),
@@ -1741,7 +1987,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             ...tail,
           };
         }
-        const dl = now() + M.DEFAULT_BREAKER_CONFIG.auditTimeoutMs;
+        const dl = now() + M.resolveBreakerConfig(revRun.config).auditTimeoutMs;
         const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
         const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
         const out = deps.onAdvisor ? await deps.onAdvisor({ ...ef, ...e2 }, st()) : null;
@@ -1791,11 +2037,305 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       await wt.destroy();
     }
   }
+  async function runResearchLane(req: ResearchLaneRequest) {
+    const { runId, topic, lane, archived, maxRounds } = req;
+    const collected: Res.ResearchCitation[] = [];
+    const allEvents: P.HarnessEvent[] = [];
+    let roundsRun = 0;
+    let stoppedByBudget = false;
+    while (!req.runSignal?.aborted && !req.turnSignal?.aborted) {
+      const curRun = st().runs[runId];
+      if (curRun?.status !== "running") break;
+      const curHyp = curRun.hypotheses[lane.hypothesisId];
+      if (curHyp?.status === "stalled" || curHyp?.status === "settled") break;
+      if (maxRounds !== undefined && (curHyp?.history.length ?? 0) >= maxRounds) break;
+      if (req.shouldStop && (await req.shouldStop())) {
+        stoppedByBudget = true;
+        break;
+      }
+      const roundIdx = (curHyp?.history.length ?? 0) + 1;
+      let captured: CapturedHypothesisRound | null = null;
+      const roundTool = buildRecordHypothesisRoundTool((r) => {
+        captured = r;
+      });
+      const kbCtx: EngineKbContext = {
+        run: curRun,
+        role: "research",
+        laneId: lane.laneId,
+        attemptId: `${runId}:${lane.hypothesisId}:r${roundIdx}`,
+      };
+      const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
+      const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+      const baseInstr = buildTurnInstructions(req.instructions, curRun, lane.laneId, now());
+      const stanceBlock = lane.stance ? `\n\nAssigned Perspective:\n${lane.stance}` : "";
+      const instr = `${baseInstr.trimEnd()}${stanceBlock}${kbBrief ? `\n\n${kbBrief}` : ""}`;
+      const priorSummary = curHyp?.history.length
+        ? `\n\nPrevious rounds for ${lane.hypothesisId}:\n${curHyp.history
+            .slice(-5)
+            .map((h, i) => `- Round ${i + 1}: ${h.decision} (${h.certainty}) — ${h.summary}`)
+            .join("\n")}`
+        : "";
+      const prompt = `Topic: ${topic}\nQuestion (${lane.hypothesisId}, round ${roundIdx}): ${lane.question}${priorSummary}\n\nUse list_sources/read_source/record_citation to gather verbatim evidence, then call record_hypothesis_round with your decision, certainty, summary, and settled=true once converged.`;
+      const turn = await runTurn({
+        runId,
+        attemptId: `${runId}:${lane.hypothesisId}:r${roundIdx}`,
+        laneId: lane.laneId,
+        sid: safeSid(runId, lane.laneId, `r${roundIdx}`),
+        role: "research",
+        instr,
+        prompt,
+        tools: [...buildResearchTools(archived, collected), roundTool, ...kbTools],
+        turnSignal: req.turnSignal,
+        runSignal: req.runSignal,
+        ...(req.specOverride ? { specOverride: req.specOverride } : {}),
+      });
+      allEvents.push(...turn.events);
+      await recordUsage({
+        runId,
+        laneId: lane.laneId,
+        role: "research",
+        model: turn.provenance,
+        usage: turn.usage,
+      });
+      if (turn.abortedBySwitch) {
+        continue;
+      }
+      if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
+        throw new ThermiteError(
+          "INTERNAL",
+          turn.turnEnd.error
+            ? `Research turn failed: ${turn.turnEnd.error}`
+            : `Research turn stopped (${turn.turnEnd.stopReason})`,
+          { model: turn.provenance },
+        );
+      }
+      const parsed: CapturedHypothesisRound = captured ??
+        parseHypothesisRoundFromText(turn.text) ?? {
+          decision: "inconclusive",
+          certainty: "low",
+          summary:
+            turn.text.trim().slice(0, 400) || `Round ${roundIdx} produced no structured decision`,
+        };
+      const willReachMax = maxRounds !== undefined && roundIdx >= maxRounds;
+      await dispatch({
+        type: "research.round_recorded",
+        runId,
+        hypothesisId: lane.hypothesisId,
+        decision: parsed.decision,
+        certainty: parsed.certainty,
+        summary: parsed.summary,
+        ...(parsed.settled || willReachMax ? { settled: true } : {}),
+      });
+      roundsRun += 1;
+      const postHyp = st().runs[runId]?.hypotheses[lane.hypothesisId];
+      if (postHyp?.status === "stalled" || postHyp?.status === "settled") break;
+    }
+    const finalStatus = st().runs[runId]?.hypotheses[lane.hypothesisId]?.status ?? "active";
+    return {
+      hypothesisId: lane.hypothesisId,
+      laneId: lane.laneId,
+      status: finalStatus,
+      roundsRun,
+      citations: collected,
+      harnessEvents: allEvents,
+      stoppedByBudget,
+    };
+  }
+  async function runResearchSynthesis(req: ResearchSynthesisRequest) {
+    const judge = requireJudge(req.judgeId);
+    const { runId, topic, questions, archived, blocked } = req;
+    const run = requireActiveRun(runId);
+    const baseAid = `${runId}:report`;
+    let aid = req.attemptId ?? baseAid;
+    if (!req.attemptId && st().attempts[aid]) {
+      let n = 2;
+      while (st().attempts[`${baseAid}:${n}`]) n += 1;
+      aid = `${baseAid}:${n}`;
+    }
+    const laneId = "synthesis";
+    const synthesisCitations: Res.ResearchCitation[] = [];
+    const kbCtx: EngineKbContext = { run, role: "research", laneId, attemptId: aid };
+    const kbBrief = (await deps.kbBriefForRole?.(kbCtx))?.trim();
+    const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
+    const baseInstr = buildTurnInstructions(
+      req.instructions ??
+        `Synthesize verified findings across all research hypotheses for "${topic}" using verbatim quotes from archived sources.`,
+      run,
+      laneId,
+      now(),
+    );
+    const instr = kbBrief ? `${baseInstr.trimEnd()}\n\n${kbBrief}` : baseInstr;
+    const hypSummaryLines = Object.values(run.hypotheses).map((h) => {
+      const last = h.history.at(-1);
+      return `- ${h.hypothesisId} (${h.status}): ${last ? `${last.decision}/${last.certainty} — ${last.summary}` : "no rounds"}`;
+    });
+    const prompt = [
+      `Synthesize the final research report for "${topic}".`,
+      `Questions:\n${questions.map((q) => `- ${q}`).join("\n")}`,
+      ...(hypSummaryLines.length ? [`Hypotheses:\n${hypSummaryLines.join("\n")}`] : []),
+      `Recorded lane citations: ${req.citations.length}. Use record_citation to add any additional verbatim quotes needed for the final report.`,
+    ].join("\n\n");
+    const turn = await runTurn({
+      runId,
+      attemptId: aid,
+      laneId,
+      sid: safeSid(runId, "synthesis"),
+      role: "research",
+      instr,
+      prompt,
+      tools: [...buildResearchTools(archived, synthesisCitations), ...kbTools],
+      turnSignal: req.turnSignal,
+      runSignal: req.runSignal,
+      ...(req.specOverride ? { specOverride: req.specOverride } : {}),
+    });
+    if (turn.abortedBySwitch) {
+      await recordUsage({
+        runId,
+        attemptId: aid,
+        laneId,
+        role: "research",
+        model: turn.provenance,
+        usage: turn.usage,
+      });
+      return {
+        abortedBySwitch: true as const,
+        attemptId: aid,
+        archived,
+        blocked,
+        verifiedCitations: [] as Res.VerifiedCitation[],
+        rejectedCitations: [] as Res.RejectedCitation[],
+        report: "",
+        verdict: undefined as M.Verdict | undefined,
+        harnessEvents: turn.events,
+      };
+    }
+    if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
+      await recordUsage({
+        runId,
+        attemptId: aid,
+        laneId,
+        role: "research",
+        model: turn.provenance,
+        usage: turn.usage,
+      });
+      throw new ThermiteError(
+        "INTERNAL",
+        turn.turnEnd.error
+          ? `Research synthesis turn failed: ${turn.turnEnd.error}`
+          : `Research synthesis turn stopped (${turn.turnEnd.stopReason})`,
+        { model: turn.provenance },
+      );
+    }
+    const curRun = st().runs[runId];
+    const campaignRevision = req.campaignRevision ?? curRun?.campaignRevision;
+    const judgeEpoch = req.judgeEpoch ?? curRun?.judgeEpoch;
+    const judgeDigest = req.judgeDigest ?? curRun?.judgeContractDigest;
+    await dispatch({
+      type: "attempt.submitted",
+      runId,
+      laneId,
+      attemptId: aid,
+      commitRef: "",
+      summary: `Research synthesis: ${topic}`.slice(0, 200),
+      model: turn.provenance,
+      ...(campaignRevision !== undefined ? { campaignRevision } : {}),
+      ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
+    });
+    await recordUsage({
+      runId,
+      attemptId: aid,
+      laneId,
+      role: "research",
+      model: turn.provenance,
+      usage: turn.usage,
+    });
+    const allClaims = [...req.citations, ...synthesisCitations];
+    const { verified, rejected } = Res.verifyCitations(archived, allClaims);
+    const reportRounds = Object.values(st().runs[runId]?.hypotheses ?? {}).map((h) => {
+      const last = h.history[h.history.length - 1];
+      const [decision, certainty] = [last?.decision ?? "inconclusive", last?.certainty ?? "low"];
+      const r1 = { hypothesisId: h.hypothesisId, status: h.status, decision, certainty };
+      return { ...r1, summary: last?.summary ?? "" };
+    });
+    const repIn = { topic, questions, sources: archived, verifiedQuotes: verified };
+    const report = Res.synthesizeResearchReport({ ...repIn, rounds: reportRounds });
+    const [vq, fq, sa] = [verified.length, rejected.length, archived.length];
+    const cm = { verifiedQuotes: vq, fabricatedQuotes: fq, sourcesArchived: sa };
+    const researchDetails: ResearchVerdictDetails = {
+      topic: topic.slice(0, 200),
+      reportRef: `report:${aid}`,
+      archived: archived.slice(0, 40).map((s) => ({
+        sourceId: s.sourceId,
+        title: (s.title || s.url).slice(0, 200),
+        url: s.url.slice(0, 500),
+        sha256Short: s.sha256.slice(0, 12),
+        bytes: s.bytes,
+      })),
+      blocked: blocked
+        .slice(0, 40)
+        .map((b) => ({ url: b.url.slice(0, 500), reason: b.reason.slice(0, 200) })),
+      verifiedCitations: verified.slice(0, 20).map((c) => ({
+        sourceId: c.sourceId,
+        title: (c.title || c.url).slice(0, 200),
+        url: c.url.slice(0, 500),
+        quote: c.quote.slice(0, 300),
+        ...(c.claim ? { claim: c.claim.slice(0, 200) } : {}),
+      })),
+      rejectedCitations: rejected.slice(0, 20).map((c) => ({
+        sourceId: c.sourceId,
+        quote: c.quote.slice(0, 300),
+        reason: c.reason.slice(0, 200),
+      })),
+    };
+    const { verdict, judgePlugin, judgeVersion } = await judge.evaluate({
+      runId,
+      attemptId: aid,
+      mode: "research",
+      candidateMetrics: cm,
+      researchDetails,
+    } as JCtx);
+    await dispatch({
+      type: "attempt.judged",
+      runId,
+      attemptId: aid,
+      verdict,
+      judgePlugin,
+      judgeVersion,
+      ...(campaignRevision !== undefined ? { campaignRevision } : {}),
+      ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
+      ...(judgeDigest !== undefined ? { judgeDigest } : {}),
+    });
+    if (deps.onRecordResearch) {
+      await Promise.resolve(
+        deps.onRecordResearch({
+          runId,
+          attemptId: aid,
+          topic,
+          archived,
+          verifiedCitations: verified,
+          report,
+          verdict,
+        }),
+      ).catch(() => undefined);
+    }
+    return {
+      abortedBySwitch: false as const,
+      archived,
+      blocked,
+      verifiedCitations: verified,
+      rejectedCitations: rejected,
+      attemptId: aid,
+      report,
+      verdict,
+      harnessEvents: turn.events,
+    };
+  }
   async function runResearchSession(req: ResearchSessionRequest) {
     const judge = requireJudge(req.judgeId);
     const { runId, topic, questions, seeds, rounds } = req;
     const run = requireActiveRun(runId);
-    const { archived, blocked } = await Res.fetchAndArchiveSeeds(seeds, req.fetchOptions);
+    const { archived, blocked } =
+      req.preArchivedSeeds ?? (await Res.fetchAndArchiveSeeds(seeds, req.fetchOptions));
     const collected: Res.ResearchCitation[] = [];
     const baseAid = `${runId}:report`;
     let aid = req.attemptId ?? baseAid;
@@ -1816,7 +2356,52 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       ...t1,
       ...t2,
       tools: [...buildResearchTools(archived, collected), ...kbTools],
+      turnSignal: req.turnSignal,
+      runSignal: req.runSignal,
+      ...(req.specOverride ? { specOverride: req.specOverride } : {}),
     });
+    if (turn.abortedBySwitch) {
+      await recordUsage({
+        runId,
+        attemptId: aid,
+        laneId,
+        role: "research",
+        model: turn.provenance,
+        usage: turn.usage,
+      });
+      return {
+        abortedBySwitch: true as const,
+        archived,
+        blocked,
+        verifiedCitations: [] as Res.VerifiedCitation[],
+        rejectedCitations: [] as Res.RejectedCitation[],
+        attemptId: aid,
+        report: "",
+        verdict: { outcome: "invalid", summary: "aborted_by_switch" } as M.Verdict,
+        harnessEvents: turn.events,
+      };
+    }
+    if (turn.turnEnd?.stopReason === "error" || turn.turnEnd?.stopReason === "cancelled") {
+      await recordUsage({
+        runId,
+        attemptId: aid,
+        laneId,
+        role: "research",
+        model: turn.provenance,
+        usage: turn.usage,
+      });
+      throw new ThermiteError(
+        "INTERNAL",
+        turn.turnEnd.error
+          ? `Research turn failed: ${turn.turnEnd.error}`
+          : `Research turn stopped (${turn.turnEnd.stopReason})`,
+        { model: turn.provenance },
+      );
+    }
+    const curRun = st().runs[runId];
+    const campaignRevision = req.campaignRevision ?? curRun?.campaignRevision;
+    const judgeEpoch = req.judgeEpoch ?? curRun?.judgeEpoch;
+    const judgeDigest = req.judgeDigest ?? curRun?.judgeContractDigest;
     await dispatch({
       type: "attempt.submitted",
       runId,
@@ -1825,6 +2410,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       commitRef: "",
       summary: `Research synthesis: ${topic}`.slice(0, 200),
       model: turn.provenance,
+      ...(campaignRevision !== undefined ? { campaignRevision } : {}),
+      ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
     });
     await recordUsage({
       runId,
@@ -1890,6 +2477,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       verdict,
       judgePlugin,
       judgeVersion,
+      ...(campaignRevision !== undefined ? { campaignRevision } : {}),
+      ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
+      ...(judgeDigest !== undefined ? { judgeDigest } : {}),
     });
     if (deps.onRecordResearch) {
       await Promise.resolve(
@@ -1913,6 +2503,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     rejudgeAttempt,
     executeRejudgeJob,
     runGoalAttempt,
+    runResearchLane,
+    runResearchSynthesis,
     runResearchSession,
   };
 }

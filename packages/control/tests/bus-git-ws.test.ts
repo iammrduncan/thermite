@@ -615,7 +615,8 @@ test("HIGH-08: stateless HKDF thm_git_v2 tokens survive fresh store restart and 
 
   assert.equal(store2.validate(tok, "demo"), true, "token must survive restart");
   assert.equal(store2.validate(tok, "other-repo"), false, "wrong repo must fail");
-  assert.equal(store2.validate(`${tok.slice(0, -1)}X`, "demo"), false, "tampered sig must fail");
+  const tamperedTok = `${tok.slice(0, -6)}${tok.at(-6) === "A" ? "B" : "A"}${tok.slice(-5)}`;
+  assert.equal(store2.validate(tamperedTok, "demo"), false, "tampered sig must fail");
 
   // Immediate post-job revocation across restart via ControlState.jobs[jobId].status === "finished".
   finished.add("j-restart-1");

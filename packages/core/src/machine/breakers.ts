@@ -2,7 +2,7 @@ import { buildEventPublishEffect, type Effect, liveEffect } from "./effects.ts";
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
-import { CERTAINTY_RANK } from "./types.ts";
+import { CERTAINTY_RANK, DEFAULT_BREAKER_CONFIG } from "./types.ts";
 
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
 type JobDispEv = Extract<PersistedDomainEvent, { readonly type: "job.dispatched" }>;
@@ -67,7 +67,7 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
   };
   if (ev.outcome === "crash_infra") {
     const ms = m.infraCrashStreak + 1;
-    const deg = ms >= cfg.infraCrashLimit;
+    const deg = ms >= DEFAULT_BREAKER_CONFIG.infraCrashLimit;
     const errDetail = S.sanitizeJobError(ev.error, 160);
     const errSuffix = errDetail
       ? `: ${errDetail}`
@@ -107,15 +107,20 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
       if (!existed || lane.identicalInvalidStreak || lane.lastInvalidHash !== undefined)
         putL({ ...lane, lastInvalidHash: undefined, identicalInvalidStreak: 0 });
     } else {
-      const h = ev.errorHash?.trim() || "__unhashed_invalid__";
-      const n = lane.lastInvalidHash === h ? lane.identicalInvalidStreak + 1 : 1;
-      const trip = n >= cfg.identicalBuildLimit;
-      const upd: S.LaneState = { ...lane, lastInvalidHash: h, identicalInvalidStreak: n };
-      putL(trip ? { ...upd, status: "paused", pauseReason: "build_loop" } : upd);
-      if (trip) {
-        const summary = `Lane ${lid} paused: ${n} identical builds (${h})`;
-        addNeed(ctx, needs, { runId, kind: "build_loop", scope: { laneId: lid }, summary });
-        run = pushAdvisor(run, { role: "teacher", reason: "build_loop", now, tid: lid }, effects);
+      const h = ev.errorHash?.trim();
+      if (!h) {
+        if (!existed || lane.identicalInvalidStreak || lane.lastInvalidHash !== undefined)
+          putL({ ...lane, lastInvalidHash: undefined, identicalInvalidStreak: 0 });
+      } else {
+        const n = lane.lastInvalidHash === h ? lane.identicalInvalidStreak + 1 : 1;
+        const trip = n >= cfg.identicalBuildLimit;
+        const upd: S.LaneState = { ...lane, lastInvalidHash: h, identicalInvalidStreak: n };
+        putL(trip ? { ...upd, status: "paused", pauseReason: "build_loop" } : upd);
+        if (trip) {
+          const summary = `Lane ${lid} paused: ${n} identical builds (${h})`;
+          addNeed(ctx, needs, { runId, kind: "build_loop", scope: { laneId: lid }, summary });
+          run = pushAdvisor(run, { role: "teacher", reason: "build_loop", now, tid: lid }, effects);
+        }
       }
     }
   }
@@ -131,7 +136,22 @@ export function scheduleRejudgeJob(ctx: BreakerCtx, i: RejIn) {
   }
   const jobSeq = ctx.nextSeq();
   const jobId = `rejudge:${a.attemptId}:${jobSeq}`;
-  const deviceIds = m.devices.map((d) => d.id);
+  const slice =
+    S.getAllocationForMachine(run.config.resources, m.machineId) ??
+    (!run.config.resources?.machines?.length ? run.config.resources : undefined);
+  const explicitIds = slice && "deviceIds" in slice ? slice.deviceIds : undefined;
+  const pool = run.devicePool;
+  let deviceIds: readonly string[];
+  if (explicitIds?.length) {
+    deviceIds = [...explicitIds];
+  } else if (pool && S.isGpuDevicePool(pool)) {
+    const matched = m.devices.filter((d) => S.deviceMatchesPool(d, pool)).map((d) => d.id);
+    const limit =
+      slice?.gpuCount !== undefined && slice.gpuCount > 0 ? slice.gpuCount : matched.length;
+    deviceIds = matched.slice(0, limit);
+  } else {
+    deviceIds = m.devices.map((d) => d.id);
+  }
   const deadlineAt = ctx.now + S.resolveBreakerConfig(run.config).defaultJobTimeoutMs;
   const { attemptId, laneId, commitRef } = a;
   const s1 = { jobId, runId: run.runId, attemptId, laneId, deviceIds, kind: "measure" as const };
@@ -224,6 +244,17 @@ export function detectResearchOscillation(hist: readonly T.ResearchRoundEntry[],
     seen.add(e.decision);
     prev = e.decision;
   }
+  const first = tail[0];
+  const last = tail[tail.length - 1];
+  if (
+    first &&
+    last &&
+    (first.decision === "inconclusive" || first.decision === "continue") &&
+    tail.every((e) => e.decision === first.decision) &&
+    rk(last.certainty) <= rk(first.certainty)
+  ) {
+    return `stagnation: ${tail.map((x) => `${x.decision}(${x.certainty})`).join(" -> ")}`;
+  }
   return null;
 }
 
@@ -237,7 +268,15 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
   const win = S.resolveBreakerConfig(run.config).oscillationRounds;
   const trace = detectResearchOscillation(slice, win);
   const stalled = trace !== null || prev?.status === "stalled";
-  const status: S.HypothesisStatus = stalled ? "stalled" : (prev?.status ?? "active");
+  const settledNow =
+    !stalled &&
+    (ev.settled === true ||
+      (certainty === "verified" && (decision === "support" || decision === "refute")));
+  const status: S.HypothesisStatus = stalled
+    ? "stalled"
+    : settledNow || prev?.status === "settled"
+      ? "settled"
+      : "active";
   const rAt = prev?.resumedAtRound;
   const hyp: S.HypothesisState = { hypothesisId: hid, status, resumedAtRound: rAt, history };
   const needs: SyntheticNeed[] = [];

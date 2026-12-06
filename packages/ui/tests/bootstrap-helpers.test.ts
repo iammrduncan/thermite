@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type * as Api from "../src/app/api.ts";
 import {
+  mergeBootstrapLogEntries,
   runtimePrepareFailureKey,
   shouldShowRuntimePrepareScreen,
 } from "../src/app/bootstrap-helpers.ts";
@@ -110,5 +111,63 @@ describe("shouldShowRuntimePrepareScreen — Issue #124 Preparing Machine failur
       ),
       true,
     );
+  });
+});
+
+describe("BootstrapView namespaced log ID dedup & reconnect hydration (MED-03)", () => {
+  it("namespaces server IDs separately from client liveSeq and deduplicates cleanly on reconnect", () => {
+    // Client receives live SSE frame #1 (liveSeq=1) before initial getBootstrapLog resolves
+    const live1: Api.LiveMessage = {
+      id: 1,
+      subject: "t.live.r1.bootstrap",
+      data: { type: "bootstrap.stage", stage: "proposing", message: "Drafting YAML" },
+      at: "2026-12-06T05:00:05.000Z",
+    };
+    const afterLive = mergeBootstrapLogEntries([], [live1], "live");
+    assert.equal(afterLive.length, 1);
+
+    // Server BootstrapLogBuffer returns numeric id: 1 (different event!) and id: 2
+    const srv1: Api.LiveMessage = {
+      id: 1,
+      subject: "t.live.r1.bootstrap",
+      data: { type: "bootstrap.stage", stage: "mirroring", message: "Mirroring repo" },
+      at: "2026-12-06T05:00:01.000Z",
+    };
+    const srv2: Api.LiveMessage = {
+      id: 2,
+      subject: "t.live.r1.bootstrap",
+      data: { type: "bootstrap.stage", stage: "inspecting", message: "Inspecting repo" },
+      at: "2026-12-06T05:00:02.000Z",
+    };
+    const afterHydrate = mergeBootstrapLogEntries(afterLive, [srv1, srv2], "server");
+    assert.equal(
+      afterHydrate.length,
+      3,
+      "server id=1 must NOT collide with or drop client live id=1",
+    );
+
+    // Reconnect re-hydrates server log with srv1, srv2, plus missed srv3 (namespaced boot:r1:3)
+    const srv3: Api.LiveMessage = {
+      id: 3,
+      entryId: "boot:r1:3",
+      seq: 3,
+      subject: "t.live.r1.bootstrap",
+      data: { type: "text_delta", delta: "Done inspecting" },
+      at: "2026-12-06T05:00:06.000Z",
+    };
+    const afterReconnect = mergeBootstrapLogEntries(afterHydrate, [srv1, srv2, srv3], "server");
+    assert.equal(afterReconnect.length, 4, "reconnect must deduplicate srv1/srv2 and append srv3");
+
+    // Duplicate live delivery carrying same server seq/entryId is also deduplicated
+    const dupLive3: Api.LiveMessage = {
+      id: 99,
+      entryId: "boot:r1:3",
+      seq: 3,
+      subject: "t.live.r1.bootstrap",
+      data: { type: "text_delta", delta: "Done inspecting" },
+      at: "2026-12-06T05:00:06.000Z",
+    };
+    const afterDupLive = mergeBootstrapLogEntries(afterReconnect, [dupLive3], "live");
+    assert.equal(afterDupLive.length, 4, "live frame matching server boot:r1:3 must deduplicate");
   });
 });

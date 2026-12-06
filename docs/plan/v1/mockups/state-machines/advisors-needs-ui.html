@@ -1,0 +1,2411 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Thermite v1 · Advisors, Needs &amp; UI State Machines</title>
+  <link rel="stylesheet" href="shared.css" />
+  <script src="shared.js"></script>
+</head>
+<body data-page="advisors">
+  <header data-shell-nav></header>
+
+  <div class="page-shell">
+    <aside class="toc-sidebar" data-shell-toc aria-label="On this page"></aside>
+
+    <main class="page-main">
+      <nav class="toc-mobile" data-shell-toc-mobile aria-label="Jump to section"></nav>
+
+      <header class="page-header">
+        <h1>Advisors, Needs &amp; UI State Machines</h1>
+        <p class="page-lead">
+          Deep-dive architecture &amp; state-machine audit covering Thermite's six advisor/agent
+          roles, 5-level model resolution chain, complete <code>8 &times; 5</code>
+          <code>NeedKind &times; NeedResolution</code> matrix, <code>ScopedDirective</code>
+          lifecycle, <code>RunLiveBuffer</code> &amp; SSE streaming pipeline, and implicit
+          <code>@thermite/ui</code> routing &amp; thread-reducer state machines.
+        </p>
+        <div class="page-meta-row">
+          <span class="page-meta-item"><span class="dot dot-accent"></span>Packages: core · control · ui</span>
+          <span class="page-meta-item"><span class="dot dot-wrong"></span>2 Critical · 4 High · 2 Medium</span>
+          <span class="page-meta-item"><span class="dot dot-ok"></span>2 Verified Invariants (923b939f · Policy)</span>
+          <span class="page-meta-item"><span class="dot dot-working"></span>4 Graphs · 1 Sequence · 1 Stepper</span>
+        </div>
+      </header>
+
+      <div class="kpi-grid" aria-label="Subsystem audit metrics">
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-accent"></span>Advisor Roles</div>
+          <div class="kpi-value">4 + 2</div>
+          <div class="kpi-sub">auditor, reviewer, strategist, teacher + combiner / worker</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-needs"></span>Need Matrix</div>
+          <div class="kpi-value">8 &times; 5</div>
+          <div class="kpi-sub">8 NeedKinds &times; 5 NeedResolutions (40 transitions)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-working"></span>Live Buffer Cap</div>
+          <div class="kpi-value">25 / 256K</div>
+          <div class="kpi-sub">25 turns · 256 KiB/run · 64 LRU runs</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-ok"></span>UI Thread Cap</div>
+          <div class="kpi-value">100 / 2K</div>
+          <div class="kpi-sub">100 turns · 2000 events · 64 KiB text (HEAD)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-wrong"></span>Critical Risks</div>
+          <div class="kpi-value tone-wrong">2</div>
+          <div class="kpi-sub">CRIT-01 dead clock.tick · CRIT-02 scope bypass</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-needs"></span>High / Medium</div>
+          <div class="kpi-value tone-needs">4 / 2</div>
+          <div class="kpi-sub">HIGH-03..06 · MED-03..04 · +2 Verified</div>
+        </div>
+      </div>
+
+      <!-- ==================================================================
+           SECTION 1: ADVISOR ARCHITECTURE & STATE MACHINE (#advisors)
+           ================================================================== -->
+      <section class="section" id="advisors" data-toc-label="Advisors &amp; Roles">
+        <div class="section-head">
+          <h2>1. Advisor Roles, Execution Graph &amp; Model Precedence</h2>
+        </div>
+        <p class="section-desc">
+          Thermite defines four core <code>AdvisorRole</code> values (<code>auditor</code>,
+          <code>teacher</code>, <code>strategist</code>, <code>reviewer</code>) plus a synthetic
+          <code>combiner</code> role inside multi-teacher fan-out, contrasted against
+          <code>worker</code>. Click any node or transition below to inspect inline
+          <code>scheduler.dispatch()</code> execution (<code>depth &lt; 3</code>), cooldown vs.
+          <code>pendingAudits</code> deduplication, 3-tier output parsing, and the verified
+          <code>role === "auditor"</code> <code>audit_hold</code> boundary.
+        </p>
+
+        <div id="advisor-state-graph"></div>
+
+        <div class="grid-2" style="margin-top:14px;margin-bottom:16px;">
+          <div class="callout callout-good">
+            <span class="dot dot-ok callout-dot"></span>
+            <div class="callout-body">
+              <div class="callout-title">Verified Boundary (VER-02 · Fix 923b939f): Only <code>auditor</code> Can Hold Attempts</div>
+              <p>
+                <code>evaluateAuditFinding()</code> strictly enforces
+                <code>if (ev.role !== "auditor") return { run }</code>. Goal <code>reviewer</code>,
+                <code>teacher</code>, and <code>strategist</code> completions can never clear
+                <code>pendingAudits</code> or open an <code>audit_hold</code> Need.
+              </p>
+              <div style="margin-top:6px;">
+                <button type="button" class="cite-pill" data-cite="packages/core/src/machine/breakers.ts:241">packages/core/src/machine/breakers.ts:241</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout callout-wrong">
+            <span class="dot dot-wrong callout-dot"></span>
+            <div class="callout-body">
+              <div class="callout-title">Audit Hazard (HIGH-06): Fail-Open Plain-Text Fallback in Auditor &amp; Reviewer</div>
+              <p>
+                If an <code>auditor</code> or <code>reviewer</code> skips
+                <code>submit_advisor_output</code> and returns prose (even reporting benchmark
+                gaming or a severe defect), <code>advisors.ts:543</code> synthesizes
+                <code>{ kind: "note", summary }</code>, which both <code>evaluateAuditFinding</code>
+                and <code>goal_review_panel</code> treat as passing / non-blocking.
+              </p>
+              <div style="margin-top:6px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/advisors.ts:541-545">packages/control/src/engine/advisors.ts:541-545</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:1566">packages/control/src/engine/scheduler.ts:1566</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="Advisor architecture details">
+            <button type="button" class="tab-btn active" data-tab-btn="adv-roles" role="tab" aria-selected="true">Role Taxonomy (6 Roles)</button>
+            <button type="button" class="tab-btn" data-tab-btn="adv-models" role="tab" aria-selected="false">5-Level Model Precedence</button>
+            <button type="button" class="tab-btn" data-tab-btn="adv-parsing" role="tab" aria-selected="false">3-Tier Output Parsing &amp; Dedup</button>
+          </div>
+
+          <div class="tab-panel active" data-tab-panel="adv-roles">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Role</th>
+                    <th>Exact Trigger Points</th>
+                    <th>Cooldown &amp; Dedupe Rules</th>
+                    <th><code>audit_hold</code>?</th>
+                    <th>KB Read / Write Permissions</th>
+                    <th>Session Role / Lane</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Worker</strong><div style="margin-top:4px;"><span class="tag tag-neutral">agent</span></div></td>
+                    <td><code>planner.epoch_completed</code> or <code>runLaneLoop</code> &rarr; <code>runWorkerTrial</code><div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/core/src/machine/breakers.ts:153-166">breakers.ts:153-166</button><button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:945-1057">scheduler.ts:945-1057</button></div></td>
+                    <td>Lane-loop governed; skips if <code>lane.status === "paused"</code> or <code>run.status !== "running"</code>.</td>
+                    <td><span class="tag tag-neutral">No</span></td>
+                    <td><strong>Read + Write</strong> (<code>slot: worker:&lt;laneId&gt;</code>). Reads all non-transcript items; writes <code>note|finding|decision|doc</code>.</td>
+                    <td><code>role: "worker"</code><br /><code>laneId: &lt;laneId&gt;</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Auditor</strong><div style="margin-top:4px;"><span class="tag tag-good">AdvisorRole</span></div></td>
+                    <td><code>attempt.judged</code> when <code>outcome === "improve"</code> OR (<code>mode === "goal"</code> &amp;&amp; <code>outcome === "pass"</code>), reason <code>candidate_audit</code>.<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/core/src/machine/reduce.ts:716-720">reduce.ts:716-720</button></div></td>
+                    <td><strong>Bypasses <code>advisorCooldownMs</code>!</strong> Deduplicated strictly per-attempt via <code>run.pendingAudits[targetId]</code>. Blocked if <code>advisorsPaused</code> or non-running.<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/core/src/machine/breakers.ts:35-47">breakers.ts:35-47</button></div></td>
+                    <td><span class="tag tag-good"><span class="dot dot-ok"></span>YES (ONLY)</span><div style="font-size:11.5px;color:var(--soft);margin-top:3px;">Clears <code>pendingAudits[tid]</code>; holds attempt on <code>defect|gaming</code>.</div></td>
+                    <td><strong>Read-Only + Worker-Isolated</strong> (<code>READ_ONLY_ROLES</code>). Only <code>kb_search</code>, <code>kb_read</code>; filters out <code>slot === "worker" || slot.startsWith("worker:")</code>.<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/control/src/engine/kb-bridge.ts:68,187,236,389">kb-bridge.ts:68,187,236,389</button></div></td>
+                    <td><code>role: "advisor"</code><br /><code>laneId: "advisor"</code><br /><code>attemptId: targetId</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Reviewer</strong><div style="margin-top:4px;"><span class="tag tag-working">AdvisorRole</span></div></td>
+                    <td>1) <code>research.round_recorded</code> when <code>!stalled &amp;&amp; trace === null</code> (<code>research_round_recorded</code>).<br />2) <code>runGoalAttempt</code> when <code>reviewPanel || goals.some(g =&gt; g.review)</code> &amp;&amp; <code>vOk === 1 &amp;&amp; tOk === 1</code> (<code>goal_review_panel</code>).<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/core/src/machine/breakers.ts:229-232">breakers.ts:229-232</button><button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:1529-1568">scheduler.ts:1529-1568</button></div></td>
+                    <td>1) Research path uses <code>pushAdvisor</code> &rarr; enforces <code>advisorCooldownMs</code> (60s).<br />2) Goal review panel <strong>bypasses <code>pushAdvisor</code> &amp; cooldown</strong>, invoking <code>deps.onAdvisor</code> directly with hardcoded <code>300_000ms</code> timeout (MED-04).</td>
+                    <td><span class="tag tag-neutral">No</span><div style="font-size:11.5px;color:var(--soft);margin-top:3px;">Feeds <code>reviewPassed = +(kind in {clean, note})</code> into Goal Judge metrics.</div></td>
+                    <td><strong>Read-Only + Worker-Isolated</strong>. Identical isolation to Auditor (<code>kb_search</code> / <code>kb_read</code> only; worker notes hidden).</td>
+                    <td><code>role: "advisor"</code><br /><code>laneId: "advisor"</code><br /><code>attemptId: targetId</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Strategist</strong><div style="margin-top:4px;"><span class="tag tag-accent">AdvisorRole</span></div></td>
+                    <td>1) <code>attempt.judged</code> when <code>outcome === "regress"</code> (<code>attempt_regressed</code>).<br />2) <code>attempt.promoted</code> (<code>attempt_promoted</code>).<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/core/src/machine/reduce.ts:717-720,743-744">reduce.ts:717-720,743-744</button></div></td>
+                    <td>Enforces <code>advisorCooldownMs</code> (60s) via <code>run.advisorLastAt["strategist"]</code>. Note: manual <code>promotions.approve</code> skips <code>scheduler.ts</code> and drops strategist (CRIT-03).</td>
+                    <td><span class="tag tag-neutral">No</span><div style="font-size:11.5px;color:var(--soft);margin-top:3px;">Emits <code>activeDirectives</code> only.</div></td>
+                    <td><strong>Read + Write</strong> (<code>slot: advisor:strategist</code>). Full read (incl. worker notes, excl. transcripts) + <code>kb_write</code>.<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/control/src/engine/kb-bridge.ts:88">kb-bridge.ts:88</button></div></td>
+                    <td><code>role: "advisor"</code><br /><code>laneId: "advisor"</code><br /><code>attemptId: targetId</code></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Teacher</strong><div style="margin-top:4px;"><span class="tag tag-needs">AdvisorRole</span></div></td>
+                    <td>1) <code>job.finished("invalid")</code> when <code>identicalInvalidStreak &gt;= 5</code> (<code>build_loop</code>).<br />2) Standalone <code>runTeacherBootstrap</code> on <code>bootstrapping</code> / <code>bootstrap_retry</code>.<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/core/src/machine/breakers.ts:98-107">breakers.ts:98-107</button><button type="button" class="cite-pill" data-cite="packages/control/src/engine/bootstrap.ts:931-1347">bootstrap.ts:931-1347</button></div></td>
+                    <td>1) Build-loop enforces <code>advisorCooldownMs</code>; fans out across <code>resolveTeacherModelSpecs</code> via <code>Promise.allSettled</code>.<br />2) Bootstrap has no cooldown; uses Teacher #1 only.</td>
+                    <td><span class="tag tag-neutral">No</span><div style="font-size:11.5px;color:var(--soft);margin-top:3px;">Emits <code>activeDirectives</code> or <code>BootstrapProposal</code>.</div></td>
+                    <td>1) Round: <strong>Read + Write</strong> (<code>slot: advisor:teacher</code>).<br />2) Bootstrap: <strong>Read-Only</strong> (<code>!t.writes</code>), still sees worker notes.<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/control/src/engine/bootstrap.ts:1116-1117">bootstrap.ts:1116-1117</button></div></td>
+                    <td><code>role: "advisor"</code><br /><code>laneId: "advisor"</code><br />(boot: <code>boot-&lt;run&gt;-&lt;n&gt;</code>)</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Combiner</strong><div style="margin-top:4px;"><span class="tag tag-neutral">synthetic</span></div></td>
+                    <td>Inside <code>runTeacherRound</code> ONLY when <code>combinerSpec !== null &amp;&amp; succeeded.length &gt;= 2</code>.<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/control/src/engine/advisors.ts:662-724">advisors.ts:662-724</button></div></td>
+                    <td>Shares parent Teacher round trigger; no independent cooldown. If combiner throws, falls back to <code>allTeacherDirectives</code>.</td>
+                    <td><span class="tag tag-neutral">No</span><div style="font-size:11.5px;color:var(--soft);margin-top:3px;">Stamps <code>sourceRole: "teacher"</code>, <code>idPrefix: "comb"</code>.</div></td>
+                    <td><strong>Read + Write</strong>! <code>runtime.ts:1740-1741</code> maps <code>combiner || advisor</code> &rarr; <code>KbBridgeRole = "teacher"</code> (<code>kb_write</code> enabled).<div class="cite-list" style="margin-top:4px;"><button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:1740-1741">runtime.ts:1740-1741</button></div></td>
+                    <td><code>role: "advisor"</code><br /><code>laneId: "advisor"</code><br /><code>tag: teacher-combiner</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="adv-models">
+            <div class="callout callout-needs" style="margin-bottom:12px;">
+              <span class="dot dot-needs callout-dot"></span>
+              <div class="callout-body">
+                <div class="callout-title">Implicit Inheritance Coupling (MED-04): <code>teachers[0]</code> Overrides Other Advisor Roles</div>
+                <p>
+                  <code>resolveAdvisorModelSpec()</code> merges <code>models.advisors.&lt;role&gt;</code> on top of
+                  <code>teachers[0]</code> instead of <code>roles.advisor</code>. Configuring a custom
+                  <code>teachers[0]</code> model silently alters <code>auditor</code>, <code>strategist</code>,
+                  and <code>reviewer</code> unless each is explicitly overridden. When <code>switchedProvider(b, o)</code>
+                  detects a provider change, <code>mergeSpec</code> drops inherited <code>providerId</code>,
+                  <code>providerKind</code>, and <code>modelId</code> while preserving <code>effort</code>.
+                </p>
+                <div style="margin-top:6px;">
+                  <button type="button" class="cite-pill" data-cite="packages/core/src/machine/state.ts:209-263">packages/core/src/machine/state.ts:209-263</button>
+                  <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:688-751">packages/control/src/runtime.ts:688-751</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Precedence</th>
+                    <th>Config / Runtime Source</th>
+                    <th>Applies To</th>
+                    <th>Merge / Fallback Semantics</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="tag tag-accent">Level 1 (Highest)</span></td>
+                    <td><code>models.advisors.&lt;role&gt;</code><br /><code>models.advisors.combiner</code><br /><code>models.advisors.teachers[i]</code> (<code>i &ge; 1</code>)</td>
+                    <td><code>auditor</code>, <code>strategist</code>, <code>reviewer</code>, <code>combiner</code>, <code>teacher[1..N]</code></td>
+                    <td><code>combiner</code> active only when <code>teachers.length &ge; 2 &amp;&amp; combinerEnabled !== false</code> (<code>state.ts:253-257</code>). <code>teachers[i]</code> merges over <code>teachers[0]</code> (<code>state.ts:250</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-needs">Level 2 (Anchor)</span></td>
+                    <td><code>run.config.models.advisors.teachers[0]</code></td>
+                    <td>ALL advisors (<code>teacher[0]</code>, <code>auditor</code>, <code>strategist</code>, <code>reviewer</code>, <code>combiner</code>)</td>
+                    <td>Shared anchor layer (<code>state.ts:249,260</code>). Silently leaks <code>teachers[0]</code> provider/model into non-teacher advisors unless Level 1 overrides it.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-working">Level 3</span></td>
+                    <td><code>run.config.models.roles.advisor</code></td>
+                    <td>All advisor roles</td>
+                    <td>Role-wide advisor default (<code>state.ts:246</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-neutral">Level 4</span></td>
+                    <td><code>run.config.models.default</code></td>
+                    <td>All advisor &amp; non-advisor roles</td>
+                    <td>Run-wide default spec (<code>state.ts:246</code>). (For comparison, Worker/Planner/Research use <code>models.lanes[laneId]</code> &gt; <code>models.roles[role]</code> / <code>fallback</code> &gt; <code>models.default</code>.)</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-neutral">Level 5 (Runtime)</span></td>
+                    <td><code>resolveAttemptModel()</code> in Control runtime</td>
+                    <td>All LLM turns</td>
+                    <td><strong>Provider:</strong> <code>spec.providerId</code> &rarr; <code>spec.providerKind</code> (workspace default preferred) &rarr; workspace default &rarr; <code>enabled[0]</code>.<br /><strong>Model ID:</strong> <code>spec.modelId</code> &rarr; <code>defaultModel</code> &rarr; <code>model</code> &rarr; <code>modelIds[0]</code> &rarr; live <code>modelCache[0]</code> &rarr; catalog <code>defaultModels[0]</code> &rarr; throws <code>modelBlock("no_model")</code>.<br /><strong>Effort:</strong> <code>spec.effort</code> &rarr; <code>provider.config.defaultEffort</code> (<code>"default"</code> &rarr; <code>undefined</code>).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="adv-parsing">
+            <div class="table-wrap" style="margin-bottom:12px;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Tier</th>
+                    <th>Single Advisor (<code>auditor</code> / <code>reviewer</code> / <code>strategist</code>)</th>
+                    <th>Teacher Member (<code>teacher[i]</code>)</th>
+                    <th>Teacher Combiner (<code>combiner</code>)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="tag tag-good">1. Tool Call</span></td>
+                    <td><code>submit_advisor_output</code> (<code>advisors.ts:251</code>). <code>auditor</code>/<code>reviewer</code> require <code>finding: { kind, summary }</code>; <code>strategist</code> schema omits <code>finding</code> (though <code>execute</code> still parses it if supplied).</td>
+                    <td><code>submit_advisor_output</code> (<code>advisors.ts:602</code>), <code>idPrefix = "t&lt;i+1&gt;"</code>. Captures <code>directives</code> + <code>summary</code> (drops <code>finding</code>).</td>
+                    <td><code>submit_combined_directives</code> (<code>advisors.ts:302</code>), <code>idPrefix = "comb"</code>, <code>sourceRole = "teacher"</code>. Captures <code>directives</code>, <code>coveredIds</code>, <code>summary</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-working">2. JSON Fallback</span></td>
+                    <td>If tool skipped: <code>tryParseJsonObject(turn.text)</code> strips single fenced <code>```json</code> block or raw object, parsing <code>finding</code>, <code>directives</code>, <code>summary</code>.</td>
+                    <td>Same <code>tryParseJsonObject</code>; parses <code>directives</code> + <code>summary</code>.</td>
+                    <td>Same <code>tryParseJsonObject</code>; parses <code>directives</code>, <code>coveredIds</code>, <code>summary</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-wrong">3. Text Fallback</span></td>
+                    <td><strong><code>auditor</code> / <code>reviewer</code>:</strong> synthesizes <code>{ kind: "note", summary: text.slice(0,500) }</code> &mdash; <strong>FAIL-OPEN (HIGH-06)</strong>.<br /><code>strategist</code>: none (<code>directives = []</code>).</td>
+                    <td><code>summary = turn.text.trim().slice(0,500)</code>, <code>directives = []</code>.</td>
+                    <td>None (<code>combDirectives = []</code>, <code>coveredIds = []</code>) &rarr; <code>preserveOmittedDirectives</code> retains 100% of <code>allTeacherDirectives</code>!</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title"><span class="dot dot-working"></span>Directive Extraction &amp; Idea-Signature Deduplication</span>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/advisors.ts:98-190">packages/control/src/engine/advisors.ts:98-190</button>
+              </div>
+              <div class="card-body">
+                <p>
+                  <strong><code>parseDirectives()</code>:</strong> accepts <code>instruction ?? text ?? title</code>; missing/invalid <code>kind</code> defaults to <code>"focus"</code>; missing <code>id</code> hashes to <code>${idPrefix}-${idx+1}-${sha256(instruction).slice(0,8)}</code>; accepts both camelCase (<code>laneId</code>, <code>pathPattern</code>) and snake_case (<code>lane_id</code>, <code>path_pattern</code>), plus <code>condition</code>. <code>expiresAt</code> is never populated.
+                </p>
+                <p>
+                  <strong><code>directiveIdeaSignature(text)</code> &amp; <code>dedupeDirectives()</code>:</strong> lowercases, strips non-alphanumerics, drops 21 English <code>STOP_WORDS</code>, deduplicates &amp; sorts tokens. <code>dedupeDirectives</code> keeps first occurrence by <code>d.id</code> OR non-empty idea signature. <code>preserveOmittedDirectives(combined, teacherDirectives, coveredIds)</code> appends any teacher directive not covered by ID or signature so a combiner cannot silently drop teacher ideas.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 2: NEEDS x RESOLUTIONS MATRIX (#needs-matrix)
+           ================================================================== -->
+      <section class="section" id="needs-matrix" data-toc-label="Needs &times; Resolutions">
+        <div class="section-head">
+          <h2>2. Needs &times; Resolutions Matrix &amp; Recovery Traps</h2>
+        </div>
+        <p class="section-desc">
+          Core defines <strong>8</strong> exact <code>NeedKind</code> values
+          (<code>packages/core/src/machine/types.ts:69-71</code>:
+          <code>infra_paused</code>, <code>build_loop</code> <em>[colloquial: lane_paused]</em>,
+          <code>planner_failed</code> <em>[colloquial: planner_paused]</em>,
+          <code>research_oscillation</code>, <code>audit_hold</code>, <code>audit_timeout</code>,
+          <code>approval</code>, <code>custom</code>) and <strong>5</strong>
+          <code>NeedResolution</code> values (<code>approve</code>, <code>resume</code>,
+          <code>override</code>, <code>decline</code>, <code>dismiss</code>). Note that UI checks
+          for a non-existent <code>kind === "model_error"</code> (<code>run-breakers.ts:285</code>,
+          <code>RunView.tsx:205</code>); runtime model errors actually emit <code>kind: "custom"</code>.
+        </p>
+
+        <div class="grid-2" style="margin-bottom:14px;">
+          <div class="callout callout-wrong">
+            <span class="dot dot-wrong callout-dot"></span>
+            <div class="callout-body">
+              <div class="callout-title">CRITICAL (CRIT-02): Cross-Run <code>needs.resolve</code> PolicyGrant Scope Bypass</div>
+              <p>
+                <code>needs.resolve</code> accepts an optional caller-supplied <code>runId</code>.
+                <code>autoScope</code> authorizes against that caller-supplied <code>runId</code>,
+                but <code>handlers.ts:3032-3037</code> resolves <code>st().needs[needId]</code>
+                without verifying <code>runId === prev.runId</code>! A token scoped solely to
+                <code>runIds: ["run-A"]</code> can resolve a Need on <code>run-B</code> AND wake
+                <code>run-A</code> via <code>runtime.ts:3435</code> (<code>ev.runId ?? need.runId</code>).
+                Campaign-scoped grants cannot call <code>needs.resolve</code> or <code>needs.list</code> at all.
+              </p>
+              <div class="cite-list" style="margin-top:6px;">
+                <button type="button" class="cite-pill" data-cite="packages/core/src/api/actions.ts:1242,1496-1508">actions.ts:1242,1496-1508</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/door/handlers.ts:3032-3038">handlers.ts:3032-3038</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:3433-3436">runtime.ts:3433-3436</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout callout-needs">
+            <span class="dot dot-needs callout-dot"></span>
+            <div class="callout-body">
+              <div class="callout-title">HIGH (HIGH-03 &amp; HIGH-05): Hidden <code>machine.degraded</code> Trap &amp; Missing <code>override</code> Auto-Resume</div>
+              <p>
+                1) Resolving <code>infra_paused</code> sets <code>run.status="running"</code> in
+                <code>reduce.ts:102</code> without clearing <code>machine.degraded</code> &mdash;
+                the restarted coordinator immediately skips the runner and re-pauses (<code>no_machine</code>),
+                while <code>mapM()</code> hides <code>degraded</code> so UI shows a green runner.<br />
+                2) <code>runtime.ts:3443</code> auto-resumes paused runs ONLY on
+                <code>approve || resume</code>, omitting <code>override</code> even though
+                <code>reduce.ts:789</code> marks <code>override</code> as releasing (<code>rel = true</code>).
+              </p>
+              <div class="cite-list" style="margin-top:6px;">
+                <button type="button" class="cite-pill" data-cite="packages/core/src/machine/reduce.ts:98-103,785-800">reduce.ts:98-103,785-800</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:3433-3468">runtime.ts:3433-3468</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/door/handlers.ts:783-808">handlers.ts:783-808</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="needs-state-graph" style="margin-bottom:16px;"></div>
+
+        <!-- Filterable 8x5 Needs x Resolutions Matrix -->
+        <div id="needs-matrix-container" data-filter-table>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Search NeedKind (e.g. infra_paused, build_loop, lane_paused, audit_hold, override, degraded)..." aria-label="Search needs matrix" />
+            <div class="chip-group" data-filter-group="category" role="group" aria-label="Filter by Need category">
+              <span class="chip-group-label">Category</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (8)</button>
+              <button type="button" class="chip-btn" data-filter-value="run-blocking" aria-pressed="false">Run-Pausing</button>
+              <button type="button" class="chip-btn" data-filter-value="scoped-pause" aria-pressed="false">Lane / Planner / Hyp</button>
+              <button type="button" class="chip-btn" data-filter-value="audit-approval" aria-pressed="false">Audit / Approval</button>
+            </div>
+            <div class="chip-group" data-filter-group="hazard" role="group" aria-label="Filter by audit hazard">
+              <span class="chip-group-label">Hazard</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="override-gap" aria-pressed="false">override No-Resume</button>
+              <button type="button" class="chip-btn" data-filter-value="dead-or-trap" aria-pressed="false">Trap / Dead / Stall</button>
+            </div>
+            <span class="filter-count" data-table-count></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th><code>NeedKind</code> &amp; Origin</th>
+                  <th>Scope &amp; Open Effects</th>
+                  <th><code>approve</code> / <code>resume</code> (<code>rel=true</code>)</th>
+                  <th><code>override</code> (<code>rel=true</code>)</th>
+                  <th><code>decline</code> / <code>dismiss</code> (<code>rel=false</code>)</th>
+                  <th><code>machine.degraded</code> &amp; UI Surface</th>
+                </tr>
+              </thead>
+              <tbody id="needs-matrix-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px;">
+          <div class="card-head">
+            <span class="card-title"><span class="dot dot-needs"></span>5-Resolution Summary &amp; UI Control Asymmetry</span>
+            <div class="cite-list">
+              <button type="button" class="cite-pill" data-cite="packages/ui/src/app/HomeView.tsx:329-351">HomeView.tsx:329-351</button>
+              <button type="button" class="cite-pill" data-cite="packages/ui/src/app/RunView.tsx:2584,3016,3643-3665">RunView.tsx:2584,3016,3643-3665</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th><code>NeedResolution</code></th>
+                    <th>Core Reducer Bucket (<code>reduce.ts:789</code>)</th>
+                    <th><code>runtime.ts:3443</code> Paused-Run Auto-Resume</th>
+                    <th>Held Attempt Effect</th>
+                    <th>Exposed in UI <code>NeedCard</code>?</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>approve</code></td>
+                    <td><span class="tag tag-good">rel = true (Release)</span></td>
+                    <td><span class="tag tag-good">Yes</span> (when 0 open needs remain)</td>
+                    <td><code>"held" &rarr; "judged"</code> (no auto-promote)</td>
+                    <td><span class="tag tag-good">Yes</span> (<code>HomeView</code> &amp; <code>RunView</code>)</td>
+                  </tr>
+                  <tr>
+                    <td><code>resume</code></td>
+                    <td><span class="tag tag-good">rel = true (Release)</span></td>
+                    <td><span class="tag tag-good">Yes</span> (when 0 open needs remain)</td>
+                    <td><code>"held" &rarr; "judged"</code> (no auto-promote)</td>
+                    <td><span class="tag tag-needs">Banner-only</span> (programmatic on <code>modelError</code> Save &amp; Resume)</td>
+                  </tr>
+                  <tr>
+                    <td><code>override</code></td>
+                    <td><span class="tag tag-good">rel = true (Release)</span></td>
+                    <td><span class="tag tag-wrong">NO &mdash; OMITTED!</span> (except <code>infra_paused</code> via <code>reduce.ts:102</code>)</td>
+                    <td><code>"held" &rarr; "judged"</code> (no auto-promote)</td>
+                    <td><span class="tag tag-neutral">No</span> (API/CLI &amp; <code>runs.update_campaign</code> only)</td>
+                  </tr>
+                  <tr>
+                    <td><code>decline</code></td>
+                    <td><span class="tag tag-wrong">rel = false (Reject)</span></td>
+                    <td><span class="tag tag-neutral">No</span> (run / lane / planner stay paused)</td>
+                    <td><code>"held" &rarr; "declined"</code></td>
+                    <td><span class="tag tag-good">Yes</span> (<code>HomeView</code> &amp; <code>RunView</code>)</td>
+                  </tr>
+                  <tr>
+                    <td><code>dismiss</code></td>
+                    <td><span class="tag tag-wrong">rel = false (Reject)</span></td>
+                    <td><span class="tag tag-neutral">No</span> (<code>research_oscillation</code> stays permanently stalled)</td>
+                    <td><code>"held" &rarr; "declined"</code> (same as <code>decline</code>!)</td>
+                    <td><span class="tag tag-good">Yes</span> (<code>HomeView</code> &amp; <code>RunView</code>)</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 3: DIRECTIVES LIFECYCLE (#directives)
+           ================================================================== -->
+      <section class="section" id="directives" data-toc-label="Directives Lifecycle">
+        <div class="section-head">
+          <h2>3. <code>ScopedDirective</code> Lifecycle, Tombstones &amp; Prompt-Only <code>AVOID</code></h2>
+        </div>
+        <p class="section-desc">
+          Directives steer worker and research turns across <code>avoid</code>, <code>focus</code>,
+          and <code>constraint</code> kinds with optional <code>laneId</code>,
+          <code>pathPattern</code>, and <code>condition</code> metadata. Click nodes and edges
+          below to trace creation (advisor vs. operator), merge/dedupe, dead <code>clock.tick</code>
+          pruning, tombstone removal leakage into advisors &amp; planner, and prompt-only
+          <code>AVOID</code> enforcement.
+        </p>
+
+        <div id="directives-state-graph"></div>
+
+        <div class="grid-3" style="margin-top:14px;">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-wrong"></span>Scoping &amp; Prompt-Only <code>AVOID</code></span>
+              <span class="tag tag-medium">MED-04</span>
+            </div>
+            <div class="card-body">
+              <p>
+                <strong><code>laneId</code></strong> is mechanically filtered in
+                <code>selectActiveDirectives()</code> (<code>!d.laneId || d.laneId === laneId</code>).
+              </p>
+              <p>
+                <strong><code>pathPattern</code> &amp; <code>condition</code></strong> are NEVER
+                mechanically evaluated. <code>buildTurnInstructions()</code> formats them strictly
+                as system-prompt lines (<code>- [AVOID (path=..., when=...)] ...</code>).
+                <code>assertEditableToolPath()</code> checks only <code>editable_paths</code> and
+                <code>runtime.dockerfile</code> &mdash; workers can freely edit paths named in an
+                <code>AVOID</code> directive.
+              </p>
+              <p style="font-size:12.5px;color:var(--muted-foreground);">
+                UI gap: <code>SteerPanel</code> has no inputs for <code>pathPattern</code> or
+                <code>condition</code>, and <code>condition</code> is never rendered anywhere in
+                <code>RunView</code>.
+              </p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/core/src/machine/state.ts:187-190">state.ts:187-190</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/scheduler.ts:471-498,589-597">scheduler.ts:471-498,589-597</button>
+                <button type="button" class="cite-pill" data-cite="packages/ui/src/app/RunView.tsx:1362-1444">RunView.tsx:1362-1444</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-needs"></span>Tombstone Removal &amp; Advisor Leak</span>
+              <span class="tag tag-medium">MED-04</span>
+            </div>
+            <div class="card-body">
+              <p>
+                <code>runs.directives_mutate(action: "remove")</code> does <strong>NOT</strong>
+                delete from <code>run.activeDirectives</code>. It appends the ID to
+                <code>run.config.dismissedDirectiveIds</code> via nested
+                <code>door.execute("runs.update_config", ...)</code> (permitted by
+                <code>z.looseObject</code>), emitting two <code>thermite_audit</code> rows.
+              </p>
+              <p>
+                <strong>Leakage:</strong> <code>advisors.ts:361-366</code>
+                (<code>buildRunSummaryContext</code>) iterates raw <code>run.activeDirectives</code>
+                without filtering <code>dismissedDirectiveIds</code> OR <code>expiresAt</code>, and
+                <code>breakers.ts:163</code> (<code>evaluatePlannerEpoch</code>) skips
+                <code>dismissedDirectiveIds</code> &mdash; allowing advisors to re-read and re-emit
+                dismissed directives in a feedback loop.
+              </p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/control/src/door/run-data.ts:512-520">run-data.ts:512-520</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/engine/advisors.ts:361-366">advisors.ts:361-366</button>
+                <button type="button" class="cite-pill" data-cite="packages/core/src/machine/breakers.ts:163">breakers.ts:163</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-wrong"></span>Dead Expiry &amp; Strategist Impersonation</span>
+              <span class="tag tag-critical">CRIT-01</span>
+            </div>
+            <div class="card-body">
+              <p>
+                <strong>Dead <code>clock.tick</code> pruning:</strong>
+                <code>reduceClockTick()</code> prunes <code>d.expiresAt &lt;= t</code>, but
+                <code>clock.tick</code> is never dispatched in production Control. Furthermore,
+                neither <code>parseDirectives()</code> nor operator
+                <code>runs.directives_mutate</code> even sets <code>expiresAt</code>.
+              </p>
+              <p>
+                <strong>Operator impersonation:</strong> manual <code>action: "add"</code>
+                generates random <code>dir_&lt;hex&gt;</code> (no dedupe) and dispatches
+                <code>advisor.completed</code> with <code>role: "strategist"</code>,
+                <code>targetId: "owner"</code>. Because <code>RunView.tsx:2083-2092</code> also
+                calls <code>liveStore.appendLocal(delivery: "rule")</code>, one manual rule
+                double-renders in <code>LiveTracePanel</code>.
+              </p>
+              <div class="cite-list" style="margin-top:8px;">
+                <button type="button" class="cite-pill" data-cite="packages/core/src/machine/reduce.ts:66-70">reduce.ts:66-70</button>
+                <button type="button" class="cite-pill" data-cite="packages/control/src/door/run-data.ts:475-511">run-data.ts:475-511</button>
+                <button type="button" class="cite-pill" data-cite="packages/ui/src/app/RunView.tsx:2078-2092">RunView.tsx:2078-2092</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 4: LIVE SSE & RunLiveBuffer PIPELINE (#sse-pipeline)
+           ================================================================== -->
+      <section class="section" id="sse-pipeline" data-toc-label="SSE &amp; RunLiveBuffer">
+        <div class="section-head">
+          <h2>4. Live SSE &amp; <code>RunLiveBuffer</code> Streaming Pipeline</h2>
+        </div>
+        <p class="section-desc">
+          Six live producers converge on <code>emitRawLive()</code> &rarr;
+          <code>RunLiveBuffer</code> &rarr; NATS publish &rarr; SSE
+          <code>GET /v1/runs/:runId/live</code> &rarr; browser <code>EventSource</code> consumers.
+          Step through the 11-message wire sequence below to inspect race-free subscription ordering,
+          in-place delta coalescing, reconnect turn duplication, and the
+          <code>BootstrapLogBuffer</code> ID-space mismatch.
+        </p>
+
+        <div id="sse-sequence"></div>
+
+        <div class="grid-2" style="margin-top:14px;">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-working"></span><code>RunLiveBuffer</code> Bounds, Coalescing &amp; Eviction Spec</span>
+              <button type="button" class="cite-pill" data-cite="packages/control/src/engine/live-buffer.ts:4-6,120-304">live-buffer.ts:4-6,120-304</button>
+            </div>
+            <div class="card-body">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Parameter / Rule</th>
+                      <th>Exact Value / Behavior</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Capacity Defaults</strong></td>
+                      <td><code>maxTurnsPerRun = 25</code> · <code>maxBytesPerRun = 256 KiB</code> · <code>maxRuns = 64</code> (Map delete+reinsert LRU).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Explicit Clear</strong></td>
+                      <td>Cleared ONLY on <code>run.status_changed("closed")</code> (<code>runtime.ts:3423</code>) &mdash; <strong>NOT</strong> on <code>"completed"</code> or <code>"bootstrap_confirmed"</code> (causes phantom <code>"Agent"</code> lane!).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Delta Coalescing</strong></td>
+                      <td>Applies only to <code>text_delta</code> / <code>reasoning_delta</code>. Back-scan stops immediately if any <code>sessionId === null</code> entry intervenes (<code>live-buffer.ts:166</code>). Mutates <code>target.entry.seq = newSeq</code> <strong>in-place</strong> (breaks monotonic <code>bucket.items</code> ordering &amp; causes reconnect duplicate turns!).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Truncation Direction</strong></td>
+                      <td>Server <code>fitDeltaEntry</code> (&gt;256 KiB) preserves <strong>TAIL</strong> (<code>…tailUtf8</code>); UI <code>agentThreadReducer</code> (&gt;64 KiB) preserves <strong>HEAD</strong>. Oversized non-delta entries become <code>{ type, sessionId?, truncated: true }</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Turn Grouping</strong></td>
+                      <td>Session events join <code>activeTurnBySession[sessionId]</code> until <code>turn_end</code>. Each <code>.live.terminal</code> steer allocates a <strong>full <code>turnGroup</code></strong> (<code>live-buffer.ts:281-284</code>). Evicts oldest turn first, then oldest item if <code>bytes &gt; 256 KiB</code>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>SSE Framing</strong></td>
+                      <td><code>subscribeLive</code> before <code>getSnapshot</code>; <code>pending[]</code> hard-capped at <code>512</code> (silent drop); frames: <code>connected</code> &rarr; <code>snapshot</code> &rarr; <code>live</code> (<code>liveSeq &gt; snapshotLastSeq</code>) &rarr; <code>15s : ping</code>. Zero <code>id:</code> / <code>Last-Event-ID</code> support.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-needs"></span>UI <code>EventSource</code> Consumers &amp; Reconnect Hazards</span>
+              <button type="button" class="cite-pill" data-cite="packages/ui/src/app/api.ts:581-654">api.ts:581-654</button>
+            </div>
+            <div class="card-body">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Consumer</th>
+                      <th>Active Guard</th>
+                      <th><code>onSnapshot</code> &amp; Flush</th>
+                      <th>Reconnect / Dedup Hazard</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong><code>RunView</code></strong><div style="font-size:11.5px;color:var(--muted-foreground);"><code>useRunLiveStore</code></div></td>
+                      <td><code>!isBootstrapMode &amp;&amp; Boolean(runId)</code><br /><em>Stays active during <code>isRuntimePreparing</code>!</em></td>
+                      <td><strong>Yes</strong> (<code>applyLiveSnapshot</code>). Queues live frames; flushes via <code>rAF</code> (50ms fallback when <code>document.hidden</code>).</td>
+                      <td><code>reduceLiveReconnect</code> marks open turns <code>"interrupted"</code>, then snapshot replays in-place coalesced <code>seq</code> &rarr; <strong>duplicate turn</strong> (MED-03).</td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>RuntimePreparingView</code></strong><div style="font-size:11.5px;color:var(--muted-foreground);"><code>RunView.tsx:662</code></div></td>
+                      <td>While <code>isRuntimePreparing</code> is true</td>
+                      <td><strong>Yes</strong> (appends <code>.job</code> lines to 200-line cap directly via <code>setLogLines</code>).</td>
+                      <td><strong>Dual <code>EventSource</code></strong> concurrent with parent <code>RunView</code>; re-appends entire <code>.job</code> snapshot <strong>without dedup</strong> on reconnect!</td>
+                    </tr>
+                    <tr>
+                      <td><strong><code>BootstrapView</code></strong><div style="font-size:11.5px;color:var(--muted-foreground);"><code>BootstrapView.tsx:401</code></div></td>
+                      <td>While <code>run.status === "bootstrapping"</code></td>
+                      <td><strong>NO</strong> (<code>onSnapshot</code> omitted). Hydrates once from <code>GET /bootstrap/log</code> (<code>BootstrapLogBuffer</code>, 500 cap).</td>
+                      <td><strong>ID-space collision:</strong> compares server <code>BootstrapLogBuffer.#seq</code> vs. client <code>api.ts:580</code> <code>++liveSeq</code> &rarr; dropped or duplicated logs (MED-03).</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 5: UI IMPLICIT STATE MACHINES (#ui-machines)
+           ================================================================== -->
+      <section class="section" id="ui-machines" data-toc-label="UI State Machines">
+        <div class="section-head">
+          <h2>5. UI Projection, Screen Routing &amp; <code>agentThreadReducer</code> State Machines</h2>
+        </div>
+        <p class="section-desc">
+          <code>@thermite/ui</code> maintains three tightly coupled implicit state machines:
+          the 3-way exclusive screen router (<code>BootstrapView</code> vs.
+          <code>RuntimePreparingView</code> vs. normal <code>RunView</code> workbench), the
+          <code>StepFlow</code> stage mappers, and <code>agentThreadReducer</code>'s live/domain
+          event classification engine. Click any state below, then step through the 6-step drift
+          &amp; suppression trace.
+        </p>
+
+        <div id="ui-routing-graph" style="margin-bottom:16px;"></div>
+
+        <div id="ui-drift-stepper" style="margin-bottom:16px;"></div>
+
+        <div data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="UI state machine breakdowns">
+            <button type="button" class="tab-btn active" data-tab-btn="ui-reducer" role="tab" aria-selected="true"><code>agentThreadReducer</code> Classification (7 Stages)</button>
+            <button type="button" class="tab-btn" data-tab-btn="ui-stepflow" role="tab" aria-selected="false"><code>StepFlow</code> Stage Mappers</button>
+            <button type="button" class="tab-btn" data-tab-btn="ui-polling" role="tab" aria-selected="false">Polling vs. SSE Sync &amp; Stale Drift</button>
+          </div>
+
+          <div class="tab-panel active" data-tab-panel="ui-reducer">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Order</th>
+                    <th>Event Category</th>
+                    <th>Classification &amp; Mutation Rules</th>
+                    <th>Dedup / Edge Cases</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="tag tag-neutral">1</span></td>
+                    <td><strong>Live Dedup Gate</strong></td>
+                    <td><code>liveDedupKey()</code> keys by <code>seq:&lt;msg.seq&gt;</code> &rarr; <code>seq:&lt;data.liveSeq&gt;</code> &rarr; <code>id:&lt;msg.id&gt;</code> &rarr; <code>ev:&lt;data.eventId&gt;</code> &rarr; (snapshot only) <code>snap:&lt;subject|at|type|sessionId|callId|attemptId|body64&gt;</code>.</td>
+                    <td>Fails when <code>RunLiveBuffer</code> mutates <code>seq</code> in-place on coalesced deltas (<code>agentThreadReducer.ts:850-864</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-working">2</span></td>
+                    <td><strong><code>HARNESS_TYPES</code></strong><div style="font-size:11.5px;color:var(--muted-foreground);">8 event types</div></td>
+                    <td><code>text_delta</code>, <code>reasoning_delta</code>, <code>tool_start</code>, <code>tool_end</code>, <code>model_usage</code>, <code>compacted</code>, <code>provider_wait</code>, <code>turn_end</code>. <code>getOrCreateTurn</code> reuses <code>activeTurnBySession[sid]</code> unless <code>hasInterveningVisibleTurn</code> seals the prior segment <code>"done"</code>. Replaces <code>source:"domain"</code> placeholder turn in place by <code>attemptId</code>.</td>
+                    <td><code>provider_wait</code> &rarr; <code>"waiting"</code>; deltas/tools &rarr; <code>"streaming"</code>; <code>turn_end</code> marks open tools <code>interrupted:true</code> and sets <code>done|cancelled|error</code>. Text/reasoning capped at 64 KiB (HEAD); tool previews 16 KiB.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-accent">3</span></td>
+                    <td><strong>Operator Terminal / Steer</strong></td>
+                    <td><code>channel === "terminal"</code> or <code>evType === "terminal.input"</code> &rarr; pushes <code>kind: "operator"</code> turn (<code>laneKey: laneId ?? "*"</code>, <code>delivery: "live" | "queued" | "rule"</code>).</td>
+                    <td>Broadcast <code>laneKey: "*"</code> appears in every single-lane view (<code>isTurnVisibleInLane</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-needs">4</span></td>
+                    <td><strong><code>control.*</code> Lifecycle</strong></td>
+                    <td><code>control.started</code>, <code>control.blocked</code>, <code>control.attempt_switched</code>, <code>control.attempt_done</code>, <code>control.trial_error</code>, <code>control.completed</code>, <code>control.model_fallback</code>, <code>control.error</code> &rarr; <code>emitMilestone(laneKey ?? "*")</code>.</td>
+                    <td><code>onControlBlocked</code> appends to <code>blockedLiveMsgs</code>, which <code>detectModelError</code> / <code>detectConfigError</code> ignore while stale <code>run.status === "running"</code> (HIGH-04)!</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-working">5</span></td>
+                    <td><strong><code>advisor.started</code></strong></td>
+                    <td>Emits <code>milestone</code> on <code>laneKey: "advisor"</code>.</td>
+                    <td>Sorted at priority 3 in <code>selectLanes</code> (<code>planner:0 &rarr; lane-N:1 &rarr; other:2 &rarr; advisor:3 &rarr; control:4</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-wrong">6</span></td>
+                    <td><strong><code>PERSISTED_DOMAIN_TYPES</code></strong></td>
+                    <td>Routed through <code>domainSemKey()</code> (2000ms buckets with &plusmn;250ms boundary guard) to <code>applyDomainEvent()</code>: <code>attempt.submitted</code> (domain turn if no live turn), <code>advisor.completed</code> (agent turn if <code>finding</code>/<code>directives</code> else milestone), <code>planner.epoch_completed</code> (planner turn), judge/promote/need/status (milestones).</td>
+                    <td><strong>Collision (MED-04):</strong> <code>advisors.ts:548-555</code> live summary &amp; <code>record/writer.ts</code> full domain <code>advisor.completed</code> share <code>sem:advisor.completed:&lt;role&gt;:&lt;tid&gt;:&lt;2s&gt;</code> &mdash; live summary wins and suppresses full finding &amp; directives!</td>
+                  </tr>
+                  <tr>
+                    <td><span class="tag tag-neutral">7</span></td>
+                    <td><strong>Bootstrap / KB / <code>.job</code> / Fallback</strong></td>
+                    <td><code>bootstrap.*</code>, <code>kb.*</code>, runner <code>.job</code> live chunks, and unknown payloads all emit <code>milestone</code> turns.</td>
+                    <td>Bootstrap harness events lacking <code>sessionId</code>/<code>role</code> fall through to phantom <code>"Agent"</code> lane (<code>fallback:agent</code>) if not cleared on confirm (MED-03).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="ui-stepflow">
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-working"></span>Bootstrap <code>StepFlow</code> (4 Fixed Stages)</span>
+                  <button type="button" class="cite-pill" data-cite="packages/ui/src/app/BootstrapView.tsx:42-91,630-684">BootstrapView.tsx:42-91,630-684</button>
+                </div>
+                <div class="card-body">
+                  <p><code>mirroring</code> &rarr; <code>inspecting</code> &rarr; <code>proposing</code> &rarr; <code>validating</code></p>
+                  <p>
+                    <strong>Stage Triggers:</strong> driven by <code>bootstrap.stage</code> events,
+                    <code>tool_start</code> (<code>list_files</code>/<code>read_file</code> &rarr;
+                    <code>inspecting</code>, <code>propose_campaign_config</code> &rarr;
+                    <code>proposing</code>), and <code>bootstrap.ready</code> /
+                    <code>run.bootstrap_proposed</code> &rarr; <code>validating</code>.
+                  </p>
+                  <p>
+                    <strong>Quirk:</strong> prior steps render <code>"done"</code> ONLY if recorded
+                    in <code>stream.seenStages</code> AND <code>idx &lt; activeIdx</code>. If
+                    <code>bootstrap.stage</code> jumps from <code>mirroring</code> straight to
+                    <code>validating</code> without a <code>proposing</code> tool call,
+                    <code>proposing</code> stays stuck in <code>"pending"</code> instead of
+                    <code>"done"</code>.
+                  </p>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-accent"></span>Runtime Prepare <code>StepFlow</code> (3 or 4 Stages)</span>
+                  <button type="button" class="cite-pill" data-cite="packages/ui/src/app/RunView.tsx:552-563,711-838">RunView.tsx:552-563,711-838</button>
+                </div>
+                <div class="card-body">
+                  <p><code>[prepare_artifacts]</code> &rarr; <code>prepare_image</code> &rarr; <code>allocate_device</code> &rarr; <code>verify_wall</code></p>
+                  <p>
+                    <strong>Dynamic Stage 0:</strong> <code>prepare_artifacts</code> is prepended
+                    when <code>stage === "prepare_artifacts" || prepArtifacts.length &gt; 0 || mounts.length &gt; 0</code>.
+                    <code>stageIdx</code> shifts <code>prepare_image</code>, <code>allocate_device</code>,
+                    and <code>verify_wall | ready</code> accordingly.
+                  </p>
+                  <p>
+                    <strong>Status Mapping:</strong> <code>stage === "ready"</code> marks all
+                    <code>"done"</code>; otherwise <code>idx &lt; stageIdx &rarr; "done"</code>,
+                    <code>idx === stageIdx &rarr; isPrepFailed ? "failed" : "active"</code>,
+                    <code>idx &gt; stageIdx &rarr; "pending"</code>. Note:
+                    <code>shouldShowRuntimePrepareScreen</code> also checks non-core statuses
+                    <code>"pulling" | "building"</code> (<code>bootstrap-helpers.ts:287-308</code>).
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="ui-polling">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>UI Surface</th>
+                    <th>Refresh Mechanism</th>
+                    <th>Polling Interval</th>
+                    <th>SSE-Driven Refresh?</th>
+                    <th>Known Stale / Drift States</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong><code>App.tsx</code> Sidebar</strong></td>
+                    <td><code>syncSidebar()</code> (<code>runs.list</code>, <code>machines.list</code>, <code>needs.list</code>)</td>
+                    <td><strong>15s</strong> when tab visible + route change + <code>thermite:runs-changed</code></td>
+                    <td><span class="tag tag-neutral">No</span></td>
+                    <td>Up to 15s lag; visibly diverges from frozen <code>RunView</code> during active campaigns.</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>HomeView</code></strong></td>
+                    <td><code>useAsync</code> once on mount + after <code>needs.resolve</code></td>
+                    <td><strong>None</strong> (<code>HomeView.tsx:42-60</code>)</td>
+                    <td><span class="tag tag-neutral">No</span></td>
+                    <td>Frozen until navigating away/back or resolving a Need. Labels all Needs <code>"Non-blocking"</code> (<code>HomeView.tsx:269</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>BootstrapView</code></strong></td>
+                    <td><code>getBootstrapLog</code> once + <code>onRefresh()</code></td>
+                    <td><strong>5s</strong> while <code>bootstrapping</code>; <strong>None</strong> while <code>awaiting_confirmation</code></td>
+                    <td><span class="tag tag-good">Yes</span> (once on <code>bootstrap.ready</code> / <code>bootstrap.error</code>)</td>
+                    <td><code>useEffect(..., [proposal, run.mode])</code> resets <code>edits</code> &amp; <code>rawYaml</code> on any new <code>proposal</code> reference &rarr; <strong>wipes unsaved user edits</strong> (<code>BootstrapView.tsx:394-398</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>RuntimePreparingView</code></strong></td>
+                    <td><code>onRefresh()</code></td>
+                    <td><strong>4s</strong> (<code>RunView.tsx:688-691</code>)</td>
+                    <td><span class="tag tag-good">Yes</span> (1s throttled on <code>run.runtime_prepare_updated</code> / <code>[prepare_runtime]</code>)</td>
+                    <td>Concurrent duplicate <code>EventSource</code> with parent <code>RunView</code>; duplicates <code>.job</code> logs on reconnect.</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Normal <code>RunView</code></strong></td>
+                    <td><code>useAsync</code> on <code>runId</code> + user actions</td>
+                    <td><span class="tag tag-wrong">NONE!</span></td>
+                    <td><span class="tag tag-wrong">Reconnect-only</span> (<code>useRunLiveStream.ts:129</code>)</td>
+                    <td><strong>Severe drift (HIGH-04):</strong> while SSE stays healthy, <code>run.status</code>, <code>attempts</code>, <code>openNeeds</code>, <code>directives</code>, <code>usage</code>, <code>breakers</code>, <code>championAttemptId</code>, and error banners stay completely frozen.</td>
+                  </tr>
+                  <tr>
+                    <td><strong><code>ComputeView</code> / <code>MachineDetailView</code></strong></td>
+                    <td><code>useAsync</code> on mount; <code>ReverifyButton</code> polls during active reverify</td>
+                    <td><strong>None</strong> (outside reverify)</td>
+                    <td><span class="tag tag-neutral">No</span></td>
+                    <td><code>machine.degraded</code> never exposed by <code>mapM()</code> &rarr; degraded machines show green <code>"online"</code> + <code>"Wall verified"</code> (HIGH-03).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 6: AUDIT FINDINGS & VERIFIED INVARIANTS (#findings)
+           ================================================================== -->
+      <section class="section" id="findings" data-toc-label="Audit Findings">
+        <div class="section-head">
+          <h2>6. Advisors, Needs, SSE &amp; UI Audit Findings &amp; Verified Invariants</h2>
+        </div>
+        <p class="section-desc">
+          Filterable ledger of every Critical, High, and Medium finding plus Verified Invariants
+          spanning Advisors, Needs/Policy, Directives, Live SSE Streaming, and UI State Machines.
+          Finding IDs map directly to the master ledger in
+          <a href="index.html#risk-ledger">Overview &amp; Risk Ledger</a>. Click any
+          <code>file:line</code> pill to copy the exact source citation.
+        </p>
+
+        <div id="advisors-findings-container" data-filter-list>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Filter findings by ID, symbol, file path, or failure mode..." aria-label="Search advisors and UI findings" />
+            <div class="chip-group" data-filter-group="severity" role="group" aria-label="Filter by severity">
+              <span class="chip-group-label">Severity</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (10)</button>
+              <button type="button" class="chip-btn" data-filter-value="critical" aria-pressed="false"><span class="dot dot-wrong"></span>Critical (2)</button>
+              <button type="button" class="chip-btn" data-filter-value="high" aria-pressed="false"><span class="dot dot-needs"></span>High (4)</button>
+              <button type="button" class="chip-btn" data-filter-value="medium" aria-pressed="false"><span class="dot dot-working"></span>Medium (2)</button>
+              <button type="button" class="chip-btn" data-filter-value="verified" aria-pressed="false"><span class="dot dot-ok"></span>Verified (2)</button>
+            </div>
+            <div class="chip-group" data-filter-group="area" role="group" aria-label="Filter by area">
+              <span class="chip-group-label">Area</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="advisors" aria-pressed="false">Advisors</button>
+              <button type="button" class="chip-btn" data-filter-value="needs" aria-pressed="false">Needs &amp; Policy</button>
+              <button type="button" class="chip-btn" data-filter-value="directives" aria-pressed="false">Directives</button>
+              <button type="button" class="chip-btn" data-filter-value="sse" aria-pressed="false">SSE &amp; Buffer</button>
+              <button type="button" class="chip-btn" data-filter-value="ui" aria-pressed="false">UI &amp; Routing</button>
+            </div>
+            <span class="filter-count" data-list-count></span>
+          </div>
+
+          <div class="finding-list" id="advisors-findings-list"></div>
+          <div class="empty-state-box" data-filter-empty style="display:none;">
+            No findings match the current filter combination. Clear the search query or select "All" to view all entries.
+          </div>
+        </div>
+      </section>
+
+      <footer data-shell-footer></footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      function esc(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      /* ====================================================================
+         1. Interactive State Graph: Advisor Execution & Feedback (#advisors)
+         ==================================================================== */
+      var ADVISOR_GRAPH = {
+        title: "Advisor Trigger, Fan-Out, Output Parsing & Audit Boundary",
+        subtitle: "Core pushAdvisor() -> scheduler.ts inline exec (depth < 3) -> advisors.ts -> evaluateAuditFinding()",
+        viewBox: [0, 0, 950, 424],
+        groups: [
+          { id: "g-core-trig", label: "Core Trigger & Dedupe (breakers.ts)", x: 10, y: 12, w: 416, h: 400 },
+          { id: "g-ctrl-exec", label: "Control Exec (advisors.ts)", x: 440, y: 12, w: 222, h: 400 },
+          { id: "g-core-eval", label: "Core Reduction & Audit Gate", x: 676, y: 12, w: 262, h: 400 }
+        ],
+        nodes: [
+          {
+            id: "trigger_check", label: "pushAdvisor()", sublabel: "status & pause gate",
+            x: 26, y: 132, w: 168, h: 54, tone: "accent", badge: "core",
+            details: {
+              summary: "Invoked by Core reducer on attempt.judged (improve/pass -> auditor, regress -> strategist), attempt.promoted (strategist), job.finished invalid streak >= 5 (teacher), and research.round_recorded (reviewer).",
+              storage: "packages/core/src/machine/breakers.ts",
+              invariants: [
+                "Checks run.status === 'running' && !run.advisorsPaused before considering dedupe or cooldown.",
+                "Goal review panel (scheduler.ts:1547) bypasses pushAdvisor() entirely and calls deps.onAdvisor directly."
+              ],
+              citations: [
+                "packages/core/src/machine/breakers.ts:35-55",
+                "packages/core/src/machine/reduce.ts:716-720,743-744"
+              ]
+            }
+          },
+          {
+            id: "skipped", label: "Skipped / Suppressed", sublabel: "paused | cooldown | dup",
+            x: 26, y: 292, w: 168, h: 52, tone: "neutral", shape: "dashed", badge: "noop",
+            details: {
+              summary: "Advisor invocation is suppressed without emitting trigger_advisor.",
+              invariants: [
+                "Auditor skips ONLY if run.pendingAudits[targetId] is already set (bypasses advisorCooldownMs).",
+                "Non-auditor roles (strategist, teacher, research reviewer) skip if now - advisorLastAt[role] < advisorCooldownMs (default 60,000 ms)."
+              ],
+              risks: [
+                "CRIT-01: If an auditor turn throws or hangs, pendingAudits[targetId] is never cleared because clock.tick never runs in production, blocking future audits on that attempt."
+              ],
+              citations: ["packages/core/src/machine/breakers.ts:35-51"]
+            }
+          },
+          {
+            id: "emit_effect", label: "trigger_advisor", sublabel: "inline depth < 3",
+            x: 236, y: 132, w: 174, h: 54, tone: "working", badge: "effect",
+            details: {
+              summary: "Core pushes trigger_advisor effect, updates advisorLastAt[role], and records pendingAudits[targetId] (for auditor). Executed inline/synchronously inside createCampaignEngine.dispatch() when depth < 3.",
+              storage: "packages/control/src/engine/scheduler.ts:724-743",
+              risks: [
+                "CRIT-03: Direct record.dispatch() calls (e.g., manual promotions.approve or remote NATS server.ts:onJob job.finished) bypass scheduler.ts and drop trigger_advisor effects silently!"
+              ],
+              citations: [
+                "packages/control/src/engine/scheduler.ts:724-743",
+                "packages/control/src/record/writer.ts:68-87"
+              ]
+            }
+          },
+          {
+            id: "teacher_fanout", label: "Teacher Fan-Out", sublabel: "Promise.allSettled",
+            x: 236, y: 256, w: 174, h: 54, tone: "working", badge: "parallel",
+            details: {
+              summary: "runTeacherRound fans out across all resolved teacher specs in parallel using Promise.allSettled, tagging each member with idPrefix 't1', 't2', ... and KB slot advisor:teacher (Read+Write).",
+              storage: "packages/control/src/engine/advisors.ts:594-639",
+              invariants: [
+                "All teacher sessions register in RunSteeringRegistry with role:'advisor', laneId:'advisor' (excluded from all-lanes steer broadcasts)."
+              ],
+              citations: ["packages/control/src/engine/advisors.ts:594-639"]
+            }
+          },
+          {
+            id: "all_failed", label: "All Teachers Failed", sublabel: "throws INTERNAL",
+            x: 236, y: 344, w: 174, h: 48, tone: "wrong", shape: "terminal", badge: "error",
+            details: {
+              summary: "When succeeded.length === 0 across the Promise.allSettled teacher fan-out, runTeacherRound throws an INTERNAL error and no advisor.completed event is dispatched.",
+              citations: ["packages/control/src/engine/advisors.ts:640-645"]
+            }
+          },
+          {
+            id: "single_advisor", label: "Single Advisor Turn", sublabel: "auditor|reviewer|strat",
+            x: 458, y: 52, w: 186, h: 52, tone: "working", badge: "llm",
+            details: {
+              summary: "Runs one harness turn with role-specific KB tools (auditor & reviewer are Read-Only and worker-note isolated; strategist has Read+Write).",
+              storage: "packages/control/src/engine/advisors.ts:440-555",
+              risks: [
+                "CRIT-01: advisors.ts:460 never passes an AbortSignal timeout derived from ef.deadlineAt.",
+                "MED-04: resolveAdvisorModelSpec inherits teachers[0] before roles.advisor."
+              ],
+              citations: [
+                "packages/control/src/engine/advisors.ts:440-555",
+                "packages/control/src/engine/kb-bridge.ts:68,187,236"
+              ]
+            }
+          },
+          {
+            id: "output_parse", label: "3-Tier Output Parse", sublabel: "tool -> JSON -> text",
+            x: 458, y: 156, w: 186, h: 56, tone: "needs", badge: "fallback",
+            details: {
+              summary: "Extracts structured finding + directives from (1) submit_advisor_output / submit_combined_directives tool call, (2) tryParseJsonObject(turn.text), or (3) plain-text fallback.",
+              invariants: [
+                "Directives deduplicated by d.id and stop-word-stripped directiveIdeaSignature(text)."
+              ],
+              risks: [
+                "HIGH-06: Plain-text fallback on auditor & reviewer synthesizes { kind: 'note', summary } — failing OPEN even when the LLM reported benchmark gaming or defects in prose!"
+              ],
+              citations: [
+                "packages/control/src/engine/advisors.ts:98-190,526-546"
+              ]
+            }
+          },
+          {
+            id: "combiner_exec", label: "Combiner Synthesis", sublabel: "preserveOmitted()",
+            x: 458, y: 266, w: 186, h: 54, tone: "working", badge: "synthetic",
+            details: {
+              summary: "Invoked when combinerSpec !== null && succeeded.length >= 2. Synthesizes combined directives (idPrefix:'comb', sourceRole:'teacher') and calls preserveOmittedDirectives() so uncovered teacher ideas are retained. Falls back to allTeacherDirectives if combiner throws.",
+              invariants: [
+                "runtime.ts:1740-1741 maps role:'combiner' to KbBridgeRole:'teacher' (Read + Write)."
+              ],
+              citations: [
+                "packages/control/src/engine/advisors.ts:125-151,662-724",
+                "packages/control/src/runtime.ts:1740-1741"
+              ]
+            }
+          },
+          {
+            id: "reduce_completed", label: "advisor.completed", sublabel: "mergeDirectives()",
+            x: 696, y: 52, w: 222, h: 54, tone: "working", badge: "event",
+            details: {
+              summary: "Dispatched at depth + 1 into Core reducer. Merges incoming directives into run.activeDirectives keyed by d.id, pruning expired entries during merge.",
+              storage: "packages/core/src/machine/reduce.ts:758-765",
+              risks: [
+                "MED-04: advisors.ts:548-555 also publishes a lightweight live summary right before persisted advisor.completed — both collide in UI agentThreadReducer on sem:advisor.completed:<role>:<tid>:<2s>."
+              ],
+              citations: [
+                "packages/core/src/machine/reduce.ts:758-765",
+                "packages/control/src/engine/advisors.ts:548-555"
+              ]
+            }
+          },
+          {
+            id: "audit_eval", label: "evaluateAuditFinding()", sublabel: "role === 'auditor' gate",
+            x: 696, y: 158, w: 222, h: 54, tone: "good", badge: "verified",
+            details: {
+              summary: "Verified Fix (923b939f / VER-02): strictly checks if (ev.role !== 'auditor') return { run }. Clears run.pendingAudits[targetId] only for auditor completions.",
+              storage: "packages/core/src/machine/breakers.ts:237-256",
+              invariants: [
+                "Non-auditor roles (reviewer, strategist, teacher) cannot clear pendingAudits or place attempts on hold."
+              ],
+              citations: ["packages/core/src/machine/breakers.ts:237-256"]
+            }
+          },
+          {
+            id: "audit_hold", label: "Open audit_hold", sublabel: "attempt.status = 'held'",
+            x: 696, y: 258, w: 222, h: 52, tone: "needs", badge: "need",
+            details: {
+              summary: "Triggered ONLY when role === 'auditor' and finding.kind is 'defect' or 'gaming'. Sets attempt.status = 'held', attempt.pendingNeedId = needId, and emits synthetic need.opened(audit_hold).",
+              risks: [
+                "HIGH-01: Does not verify attempt is still 'judged' — a late auditor finding can flip an already promoted champion to 'held'.",
+                "HIGH-05: Approving audit_hold restores status='judged' without promoting, and Goal Mode UI hides the Promote button."
+              ],
+              citations: [
+                "packages/core/src/machine/breakers.ts:247-255",
+                "packages/core/src/machine/reduce.ts:772-777"
+              ]
+            }
+          },
+          {
+            id: "done_clean", label: "Complete (No Hold)", sublabel: "non-auditor | clean|note",
+            x: 696, y: 344, w: 222, h: 48, tone: "good", shape: "terminal", badge: "done",
+            details: {
+              summary: "Advisor round finishes without blocking attempt promotion. Any extracted directives remain in run.activeDirectives.",
+              risks: [
+                "HIGH-06: Plain-text auditor/reviewer prose lands here via synthetic kind:'note' instead of failing closed."
+              ],
+              citations: ["packages/core/src/machine/breakers.ts:241-247"]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "ae1", from: "trigger_check", to: "skipped", label: "paused / cooldown / dup", tone: "neutral", dashed: true,
+            details: {
+              trigger: "pushAdvisor() early return",
+              guards: ["run.status !== 'running' || run.advisorsPaused", "auditor: Boolean(pendingAudits[tid])", "non-auditor: now - advisorLastAt[role] < advisorCooldownMs"],
+              citations: ["packages/core/src/machine/breakers.ts:35-51"]
+            }
+          },
+          {
+            id: "ae2", from: "trigger_check", to: "emit_effect", label: "emit effect", tone: "working",
+            details: {
+              trigger: "pushAdvisor() accepted",
+              mutations: ["run.advisorLastAt[role] = now", "if auditor: run.pendingAudits[targetId] = { startedAt, deadlineAt }"],
+              effects: ["trigger_advisor"],
+              citations: ["packages/core/src/machine/breakers.ts:42-55"]
+            }
+          },
+          {
+            id: "ae3", from: "emit_effect", to: "single_advisor", label: "role != teacher", tone: "working", labelOffset: [-6, -12],
+            details: {
+              trigger: "scheduler.ts:727 -> deps.onAdvisor",
+              guards: ["depth < 3", "ef.role !== 'teacher'"],
+              citations: ["packages/control/src/engine/scheduler.ts:724-730", "packages/control/src/engine/advisors.ts:440"]
+            }
+          },
+          {
+            id: "ae4", from: "emit_effect", to: "teacher_fanout", label: "role == teacher", tone: "working",
+            details: {
+              trigger: "runTeacherRound()",
+              guards: ["depth < 3", "ef.role === 'teacher'"],
+              citations: ["packages/control/src/engine/advisors.ts:594-639"]
+            }
+          },
+          {
+            id: "ae5", from: "teacher_fanout", to: "all_failed", label: "succeeded == 0", tone: "wrong",
+            details: {
+              trigger: "All teacher promises rejected",
+              guards: ["succeeded.length === 0"],
+              citations: ["packages/control/src/engine/advisors.ts:640-645"]
+            }
+          },
+          {
+            id: "ae6", from: "teacher_fanout", to: "combiner_exec", label: "combiner && >=2", tone: "working",
+            details: {
+              trigger: "Multi-teacher synthesis",
+              guards: ["combinerSpec !== null", "succeeded.length >= 2"],
+              citations: ["packages/control/src/engine/advisors.ts:662-668"]
+            }
+          },
+          {
+            id: "ae7", from: "teacher_fanout", to: "output_parse", label: "1 teacher / skip", tone: "neutral", labelOffset: [-8, -10],
+            details: {
+              trigger: "Single teacher or combiner disabled",
+              guards: ["succeeded.length === 1 || combinerSpec === null"],
+              citations: ["packages/control/src/engine/advisors.ts:647-661"]
+            }
+          },
+          {
+            id: "ae8", from: "single_advisor", to: "output_parse", label: "turn complete", tone: "working",
+            details: {
+              trigger: "Single advisor LLM turn returned",
+              citations: ["packages/control/src/engine/advisors.ts:526-546"]
+            }
+          },
+          {
+            id: "ae9", from: "combiner_exec", to: "output_parse", label: "merged / fallback", tone: "working",
+            details: {
+              trigger: "Combiner output + preserveOmittedDirectives()",
+              mutations: ["On combiner throw: falls back to allTeacherDirectives"],
+              citations: ["packages/control/src/engine/advisors.ts:696-724"]
+            }
+          },
+          {
+            id: "ae10", from: "output_parse", to: "reduce_completed", label: "dispatch(depth+1)", tone: "accent", labelOffset: [0, -10],
+            details: {
+              trigger: "advisor.completed",
+              effects: ["persist_pg", "publish_nats", "notify_live"],
+              projections: ["runs", "directives"],
+              citations: ["packages/control/src/engine/scheduler.ts:730", "packages/core/src/machine/reduce.ts:758-765"]
+            }
+          },
+          {
+            id: "ae11", from: "reduce_completed", to: "audit_eval", label: "evaluateAuditFinding", tone: "good",
+            details: {
+              trigger: "Core reducer post-merge audit evaluation",
+              citations: ["packages/core/src/machine/reduce.ts:762-764"]
+            }
+          },
+          {
+            id: "ae12", from: "audit_eval", to: "audit_hold", label: "auditor + defect|gaming", tone: "needs",
+            details: {
+              trigger: "Audit finding flags defect or gaming",
+              guards: ["ev.role === 'auditor'", "finding.kind === 'defect' || finding.kind === 'gaming'"],
+              mutations: ["delete pendingAudits[tid]", "attempt.status = 'held'", "attempt.pendingNeedId = needId"],
+              effects: ["persist_pg(need.opened)", "publish_nats", "notify_live"],
+              citations: ["packages/core/src/machine/breakers.ts:241-255"]
+            }
+          },
+          {
+            id: "ae13", from: "audit_eval", to: "done_clean", label: "clean / note / other", tone: "good", curve: -95, labelOffset: [22, 0],
+            details: {
+              trigger: "Non-auditor OR auditor finding is clean/note",
+              guards: ["ev.role !== 'auditor' || finding.kind in {'clean', 'note'}"],
+              risks: ["HIGH-06: Unstructured auditor prose hits this branch via synthetic kind:'note'."],
+              citations: ["packages/core/src/machine/breakers.ts:241-247"]
+            }
+          }
+        ],
+        initialSelection: { type: "node", id: "audit_eval" }
+      };
+
+      /* ====================================================================
+         2. Interactive State Graph: Needs & Resolution Asymmetries (#needs-matrix)
+         ==================================================================== */
+      var NEEDS_GRAPH = {
+        title: "Need Resolution State Machine & Runtime Asymmetries",
+        subtitle: "PolicyGrant Gate -> reduce.ts (rel bucket) -> runtime.ts:3433 auto-resume & traps",
+        viewBox: [0, 0, 940, 444],
+        groups: [
+          { id: "g-need-core", label: "Door & Core Reducer (reduce.ts:96-120, 785-800)", x: 10, y: 12, w: 438, h: 420 },
+          { id: "g-need-rt", label: "Runtime Post-Resolve & Asymmetry Traps (runtime.ts:3433-3468)", x: 462, y: 12, w: 466, h: 420 }
+        ],
+        nodes: [
+          {
+            id: "scope_bypass", label: "CRIT-02: Caller runId", sublabel: "PolicyGrant bypass",
+            x: 28, y: 316, w: 170, h: 62, tone: "wrong", shape: "dashed", badge: "critical",
+            details: {
+              summary: "needs.resolve authorizes against caller-supplied input.runId instead of st().needs[needId].runId. A grant scoped to run-A can resolve a Need on run-B and wake run-A.",
+              storage: "packages/control/src/door/handlers.ts:3032-3038",
+              risks: [
+                "CRIT-02: Cross-run authorization bypass + wrong-run wake via runtime.ts:3435 (ev.runId ?? need.runId).",
+                "Campaign-scoped grants cannot call needs.resolve or needs.list because neither schema accepts campaignId."
+              ],
+              citations: [
+                "packages/core/src/api/actions.ts:1242,1496-1508",
+                "packages/core/src/policy/evaluate.ts:66-72",
+                "packages/control/src/door/handlers.ts:3032-3038",
+                "packages/control/src/runtime.ts:3433-3436"
+              ]
+            }
+          },
+          {
+            id: "need_open", label: "Open Need", sublabel: "8 NeedKinds",
+            x: 28, y: 162, w: 170, h: 58, tone: "needs", badge: "explicit",
+            details: {
+              summary: "Open Need in state.needs[needId]. Opening may pause run (infra_paused, custom via blockRun), pause lane (build_loop), pause planner (planner_failed), stall hypothesis (research_oscillation), or hold attempt (audit_hold, audit_timeout, approval).",
+              storage: "ControlState.needs[needId]",
+              invariants: [
+                "UI NeedCard exposes ONLY Dismiss, Decline, Approve (override/resume omitted from NeedCard).",
+                "RunView marks any openNeed as 'Blocked' even for non-blocking audit_hold; HomeView calls all Needs 'Non-blocking'."
+              ],
+              citations: [
+                "packages/core/src/machine/types.ts:69-71",
+                "packages/core/src/machine/reduce.ts:766-783"
+              ]
+            }
+          },
+          {
+            id: "rel_true", label: "Release (rel = true)", sublabel: "approve | resume | override",
+            x: 248, y: 74, w: 184, h: 56, tone: "good", badge: "reduce",
+            details: {
+              summary: "Core reducer treats approve, resume, and override identically as release resolutions: unpauses scoped lane/planner/hypothesis, resets crash/build streaks, or restores held attempt to 'judged'. For infra_paused ONLY, sets run.status='running' directly inside reduce.ts:102.",
+              storage: "packages/core/src/machine/reduce.ts:96-120,785-800",
+              citations: ["packages/core/src/machine/reduce.ts:96-120,785-800"]
+            }
+          },
+          {
+            id: "rel_false", label: "Reject (rel = false)", sublabel: "decline | dismiss",
+            x: 248, y: 296, w: 184, h: 56, tone: "wrong", badge: "reduce",
+            details: {
+              summary: "Marks Need resolved without releasing paused run/lane/planner/hypothesis. For held attempts (audit_hold, audit_timeout, approval), BOTH decline and dismiss set attempt.status = 'declined'.",
+              storage: "packages/core/src/machine/reduce.ts:785-800",
+              citations: ["packages/core/src/machine/reduce.ts:785-800"]
+            }
+          },
+          {
+            id: "auto_resume", label: "Run Auto-Resumed", sublabel: "startRunLoop(runId)",
+            x: 482, y: 42, w: 190, h: 54, tone: "good", badge: "runtime",
+            details: {
+              summary: "If run.status === 'running' calls startRunLoop(runId). Else if paused AND resolution is 'approve' or 'resume' AND 0 open needs remain, dispatches run.status_changed('running') (unpausing all lanes, planner, advisorsPaused=false) and restarts loop.",
+              risks: [
+                "HIGH-05: infra_paused sets run.status='running' directly in reduce.ts:102, bypassing runtime.ts:3446's hasRemainingOpen guard and restarting even when other blocking Needs remain open."
+              ],
+              citations: ["packages/control/src/runtime.ts:3433-3468"]
+            }
+          },
+          {
+            id: "infra_trap", label: "degraded Re-Pause Loop", sublabel: "no_machine (HIGH-03)",
+            x: 716, y: 42, w: 196, h: 56, tone: "wrong", shape: "dashed", badge: "trap",
+            details: {
+              summary: "Resolving infra_paused never clears machine.degraded. Restarted coordinator skips the degraded runner -> blockRun('no_machine') re-pauses the run immediately. Because mapM() hides degraded, ComputeView displays green 'online' + 'Wall verified'.",
+              risks: [
+                "HIGH-03: Only machine.wall_checked(passed:true) (machines.reverify) or machine.status_changed('online') clears degraded."
+              ],
+              citations: [
+                "packages/core/src/machine/reduce.ts:98-103,560-567",
+                "packages/control/src/door/handlers.ts:783-808"
+              ]
+            }
+          },
+          {
+            id: "override_stuck", label: "Paused Run Stuck", sublabel: "override omitted!",
+            x: 482, y: 118, w: 190, h: 52, tone: "needs", shape: "dashed", badge: "asymmetry",
+            details: {
+              summary: "runtime.ts:3443 checks ev.resolution === 'approve' || ev.resolution === 'resume' — omitting 'override'! Resolving a paused run's custom/build_loop/planner_failed/research_oscillation Need via 'override' closes the Need while leaving run.status === 'paused'.",
+              risks: ["HIGH-05: Direct mismatch between reduce.ts:789 (rel=true) and runtime.ts:3443."],
+              citations: ["packages/control/src/runtime.ts:3441-3446"]
+            }
+          },
+          {
+            id: "attempt_judged", label: "Attempt = 'judged'", sublabel: "no auto-promote",
+            x: 482, y: 192, w: 190, h: 50, tone: "working", badge: "held",
+            details: {
+              summary: "Releasing audit_hold, audit_timeout, or approval clears pendingNeedId and sets attempt.status = 'judged', but does NOT auto-promote the attempt.",
+              citations: ["packages/core/src/machine/reduce.ts:794-798"]
+            }
+          },
+          {
+            id: "goal_unpromotable", label: "Goal UI Unpromotable", sublabel: "Promote hidden",
+            x: 716, y: 192, w: 196, h: 52, tone: "needs", shape: "dashed", badge: "ui gap",
+            details: {
+              summary: "RunView.tsx:1085 only renders the 'Promote champion' button when run.mode === 'hill_climb'. In Goal Mode, operators have no UI button to promote an approved held attempt.",
+              citations: ["packages/ui/src/app/RunView.tsx:1084-1089"]
+            }
+          },
+          {
+            id: "attempt_declined", label: "Attempt = 'declined'", sublabel: "decline OR dismiss",
+            x: 482, y: 266, w: 190, h: 48, tone: "wrong", shape: "terminal", badge: "declined",
+            details: {
+              summary: "For audit_hold, audit_timeout, and approval Needs with an attemptId, BOTH decline and dismiss permanently mark the attempt 'declined'.",
+              citations: ["packages/core/src/machine/reduce.ts:794-798"]
+            }
+          },
+          {
+            id: "perm_stalled", label: "Hypothesis Perm-Stalled", sublabel: "no recovery path",
+            x: 482, y: 326, w: 190, h: 48, tone: "wrong", shape: "terminal", badge: "deadlock",
+            details: {
+              summary: "Declining or dismissing research_oscillation leaves hyp.status === 'stalled' forever. scheduler.ts:1642 skips stalled hypotheses permanently and runs.resume does NOT un-stall them.",
+              citations: [
+                "packages/core/src/machine/reduce.ts:113-118,238-254",
+                "packages/control/src/engine/scheduler.ts:1642"
+              ]
+            }
+          },
+          {
+            id: "stays_paused", label: "Remains Paused", sublabel: "needs manual resume",
+            x: 482, y: 384, w: 430, h: 40, tone: "neutral", badge: "paused",
+            details: {
+              summary: "Declining/dismissing infra_paused, build_loop, planner_failed, or custom leaves run/lane/planner paused until manual runs.resume (or Tier-2/3 build edit for build_loop).",
+              citations: ["packages/core/src/machine/reduce.ts:238-254,318-344"]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "ne0", from: "scope_bypass", to: "need_open", label: "CRIT-02: wrong runId", tone: "wrong", dashed: true,
+            details: {
+              trigger: "needs.resolve({ needId: runB_need, runId: 'run-A' })",
+              risks: ["Passes PolicyGrant on run-A, mutates run-B's Need, wakes run-A in runtime.ts:3435."],
+              citations: ["packages/control/src/door/handlers.ts:3032-3038"]
+            }
+          },
+          {
+            id: "ne1", from: "need_open", to: "rel_true", label: "approve|resume|override", tone: "good", labelOffset: [-6, -10],
+            details: {
+              trigger: "need.resolved (rel = true)",
+              citations: ["packages/core/src/machine/reduce.ts:789"]
+            }
+          },
+          {
+            id: "ne2", from: "need_open", to: "rel_false", label: "decline | dismiss", tone: "wrong", labelOffset: [-6, 10],
+            details: {
+              trigger: "need.resolved (rel = false)",
+              citations: ["packages/core/src/machine/reduce.ts:789"]
+            }
+          },
+          {
+            id: "ne3", from: "rel_true", to: "auto_resume", label: "approve|resume (0 open)", tone: "good", labelOffset: [0, -10],
+            details: {
+              trigger: "runtime.ts:3439-3467",
+              guards: ["run.status === 'running' OR (paused && resolution in {approve,resume} && !hasRemainingOpen)"],
+              citations: ["packages/control/src/runtime.ts:3439-3467"]
+            }
+          },
+          {
+            id: "ne4", from: "auto_resume", to: "infra_trap", label: "degraded=true", tone: "wrong", dashed: true,
+            details: {
+              trigger: "infra_paused resumed with degraded runner",
+              risks: ["selectMachineForDevice skips degraded runner -> immediate blockRun('no_machine')."],
+              citations: ["packages/core/src/machine/breakers.ts:66-86", "packages/control/src/door/handlers.ts:783-808"]
+            }
+          },
+          {
+            id: "ne5", from: "rel_true", to: "override_stuck", label: "override on paused", tone: "needs", dashed: true,
+            details: {
+              trigger: "override resolution on non-infra_paused paused run",
+              risks: ["runtime.ts:3443 skips auto-resume; run stays paused with 0 open needs."],
+              citations: ["packages/control/src/runtime.ts:3443"]
+            }
+          },
+          {
+            id: "ne6", from: "rel_true", to: "attempt_judged", label: "audit / approval", tone: "working", labelOffset: [-8, 8],
+            details: {
+              trigger: "audit_hold | audit_timeout | approval released",
+              mutations: ["attempt.status = 'judged'", "attempt.pendingNeedId = undefined"],
+              citations: ["packages/core/src/machine/reduce.ts:794-798"]
+            }
+          },
+          {
+            id: "ne7", from: "attempt_judged", to: "goal_unpromotable", label: "mode == 'goal'", tone: "needs", dashed: true,
+            details: {
+              trigger: "Goal mode approved held attempt in RunView",
+              risks: ["Promote button gated on run.mode === 'hill_climb' (RunView.tsx:1085)."],
+              citations: ["packages/ui/src/app/RunView.tsx:1084-1089"]
+            }
+          },
+          {
+            id: "ne8", from: "rel_false", to: "attempt_declined", label: "audit / approval", tone: "wrong", labelOffset: [0, -8],
+            details: {
+              trigger: "decline or dismiss on held attempt",
+              mutations: ["attempt.status = 'declined'", "attempt.pendingNeedId = undefined"],
+              citations: ["packages/core/src/machine/reduce.ts:794-798"]
+            }
+          },
+          {
+            id: "ne9", from: "rel_false", to: "perm_stalled", label: "research_oscillation", tone: "wrong",
+            details: {
+              trigger: "decline or dismiss on research_oscillation",
+              risks: ["Hypothesis remains 'stalled' permanently; runs.resume does not clear it."],
+              citations: ["packages/control/src/engine/scheduler.ts:1642"]
+            }
+          },
+          {
+            id: "ne10", from: "rel_false", to: "stays_paused", label: "infra/build/planner/custom", tone: "neutral", labelOffset: [-12, 10],
+            details: {
+              trigger: "decline or dismiss on pause-inducing Need",
+              citations: ["packages/core/src/machine/reduce.ts:96-120"]
+            }
+          }
+        ],
+        initialSelection: { type: "node", id: "scope_bypass" }
+      };
+
+      /* ====================================================================
+         3. Needs x Resolutions Matrix Rows (8 NeedKinds)
+         ==================================================================== */
+      var NEEDS_ROWS = [
+        {
+          kind: "infra_paused",
+          alias: "",
+          category: "run-blocking",
+          hazard: "dead-or-trap",
+          origin: "packages/core/src/machine/breakers.ts:66-86",
+          scopeOpen: "scope: { laneId? }. Sets run.status='paused', advisorsPaused=true, lane.status='paused', machine.degraded=true (if streak >= limit).",
+          approveResume: "reduce.ts:98-103 sets run.status='running', advisorsPaused=false, infraCrashStreak=0, scoped lane='active'. runtime.ts:3439 calls startRunLoop (even if other Needs remain open!).",
+          override: "Same reducer effect as approve/resume (run.status='running' directly in reduce.ts:102 -> startRunLoop DOES fire).",
+          declineDismiss: "Need marked resolved only. run.status stays 'paused', advisorsPaused stays true, lane stays 'paused' until manual runs.resume.",
+          degradedUi: "machine.degraded NEVER CLEARED by any Need resolution (only wall_checked(true) or status_changed('online')). Hidden from mapM() -> green UI runner -> no_machine re-pause trap (HIGH-03). Shown in Home & RunView NeedCard."
+        },
+        {
+          kind: "build_loop",
+          alias: "colloquial: lane_paused",
+          category: "scoped-pause",
+          hazard: "override-gap",
+          origin: "packages/core/src/machine/breakers.ts:91-109",
+          scopeOpen: "scope: { laneId }. Sets lane.status='paused', pauseReason='build_loop', triggers teacher advisor. Does NOT pause run.",
+          approveResume: "reduce.ts:104-110 unpauses scoped lane ('active'), clears pauseReason, lastInvalidHash, identicalInvalidStreak=0. Auto-resumes paused run if 0 open needs remain.",
+          override: "Unpauses lane & resets streak. If run was paused, runtime.ts:3443 OMITS 'override' -> run stays 'paused'! (runs.update_campaign uses 'override' at handlers.ts:2728).",
+          declineDismiss: "Need marked resolved. Lane stays 'paused' (pauseReason='build_loop') until manual runs.resume or Tier-2/3 build/eval edit (reduce.ts:318-344).",
+          degradedUi: "Unchanged. Suppressed from RunView visibleNeeds NeedCard list (RunView.tsx:2462) and routed to red config-error-banner ('Edit build & eval'). Shown as NeedCard in HomeView."
+        },
+        {
+          kind: "planner_failed",
+          alias: "colloquial: planner_paused",
+          category: "scoped-pause",
+          hazard: "override-gap",
+          origin: "packages/core/src/machine/breakers.ts:181-185",
+          scopeOpen: "scope: {}. Sets run.planner.paused=true (after fallback exhausted). Does NOT pause run.",
+          approveResume: "reduce.ts:111-112 sets planner.paused=false, invalidEpochStreak=0. Auto-resumes paused run if 0 open needs remain.",
+          override: "Clears planner.paused & streak. Does NOT auto-resume if run was paused (runtime.ts:3443 omits 'override').",
+          declineDismiss: "Need marked resolved. planner.paused stays true until manual runs.resume (reduce.ts:250-252).",
+          degradedUi: "Unchanged. Shown in Home inbox & Run Summary NeedCard. Breakers pill: Tripped / Planner paused (run-breakers.ts:259-269)."
+        },
+        {
+          kind: "research_oscillation",
+          alias: "",
+          category: "scoped-pause",
+          hazard: "override-gap dead-or-trap",
+          origin: "packages/core/src/machine/breakers.ts:210-235",
+          scopeOpen: "scope: { hypothesisId }. Sets hyp.status='stalled'. Does NOT pause run.",
+          approveResume: "reduce.ts:113-118 sets hyp.status='active', resumedAtRound=history.length. Auto-resumes paused run if 0 open needs remain.",
+          override: "Reactivates hypothesis & sets resumedAtRound. Does NOT auto-resume if run was paused.",
+          declineDismiss: "Need marked resolved. Hypothesis remains PERMANENTLY 'stalled' (scheduler.ts:1642 skips forever; runs.resume does NOT un-stall hypotheses!).",
+          degradedUi: "Unchanged. Shown in Home inbox & Run Summary NeedCard. Breakers pill: Tripped / Research stalled (run-breakers.ts:272-282)."
+        },
+        {
+          kind: "audit_hold",
+          alias: "",
+          category: "audit-approval",
+          hazard: "override-gap dead-or-trap",
+          origin: "packages/core/src/machine/breakers.ts:237-256",
+          scopeOpen: "scope: { attemptId }. Sets attempt.status='held', pendingNeedId=needId. Non-blocking on run/lanes.",
+          approveResume: "reduce.ts:794-798 sets attempt.status='judged', clears pendingNeedId. Does NOT auto-promote attempt! Auto-resumes paused run if 0 open needs.",
+          override: "Sets attempt.status='judged', clears pendingNeedId. Does NOT auto-promote or auto-resume paused run.",
+          declineDismiss: "BOTH decline AND dismiss set attempt.status='declined' & clear pendingNeedId!",
+          degradedUi: "Unchanged. Shown in Home & RunView NeedCard. Breakers pill: Held. RunView header falsely says 'Blocked' while running (RunView.tsx:2169); Goal Mode hides Promote button (RunView.tsx:1085)."
+        },
+        {
+          kind: "audit_timeout",
+          alias: "dead in prod (CRIT-01)",
+          category: "audit-approval",
+          hazard: "override-gap dead-or-trap",
+          origin: "packages/core/src/machine/breakers.ts:258-299",
+          scopeOpen: "scope: { attemptId }. Clears pendingAudits[attemptId]; sets attempt.status='held', pendingNeedId=needId. Unreachable in prod (requires clock.tick!).",
+          approveResume: "Identical to audit_hold: attempt.status='judged', pendingNeedId=undefined (no auto-promote).",
+          override: "Identical to audit_hold: attempt.status='judged' (no auto-promote, no auto-resume).",
+          declineDismiss: "Identical to audit_hold: BOTH decline and dismiss set attempt.status='declined'.",
+          degradedUi: "Unchanged. Identical UI rendering to audit_hold. Never auto-resolved by runs.update_campaign (handlers.ts:258)."
+        },
+        {
+          kind: "approval",
+          alias: "external / plugin kind",
+          category: "audit-approval",
+          hazard: "override-gap",
+          origin: "packages/core/src/machine/reduce.ts:772-777",
+          scopeOpen: "scope: { attemptId? }. If attemptId present: sets attempt.status='held', pendingNeedId=needId. Not emitted by core engine.",
+          approveResume: "If attemptId matches pendingNeedId: attempt.status='judged', pendingNeedId=undefined. Auto-resumes paused run if 0 open needs.",
+          override: "Same reducer effect; no auto-resume if run was paused.",
+          declineDismiss: "If attemptId matches pendingNeedId: BOTH decline and dismiss set attempt.status='declined'.",
+          degradedUi: "Unchanged. Shown in Home inbox & Run Summary NeedCard. Excluded from isEligibleConfigBlockerNeed (handlers.ts:258)."
+        },
+        {
+          kind: "custom",
+          alias: "blockRun / model_error",
+          category: "run-blocking",
+          hazard: "override-gap dead-or-trap",
+          origin: "packages/control/src/runtime.ts:1178-1207",
+          scopeOpen: "scope: {} (always empty). blockRun follows with run.status_changed('paused'). Deduped by (runId,'custom',{}) — 2nd failure silently drops new summary (MED-04)!",
+          approveResume: "resolveNeedRun returns undefined. If run paused & 0 open needs -> runtime.ts:3441 dispatches run.status_changed('running') (unpausing run, lanes, planner, advisors).",
+          override: "resolveNeedRun returns undefined. runtime.ts:3443 SKIPS auto-resume -> Need closes while run stays 'paused'!",
+          declineDismiss: "Need marked resolved. Run stays 'paused' (runs.update_campaign uses 'dismiss' then explicitly resumes separately).",
+          degradedUi: "Unchanged. Routed to model-error-banner or config-error-banner and filtered out of RunView visibleNeeds. Shown as generic NeedCard in HomeView."
+        }
+      ];
+
+      function renderNeedsMatrix() {
+        var tbody = document.getElementById("needs-matrix-tbody");
+        if (!tbody) return;
+        var html = "";
+        for (var i = 0; i < NEEDS_ROWS.length; i++) {
+          var r = NEEDS_ROWS[i];
+          html +=
+            '<tr data-category="' + esc(r.category) + '" data-hazard="' + esc(r.hazard) + '">' +
+              '<td><code>' + esc(r.kind) + "</code>" +
+                (r.alias ? '<div style="margin-top:3px;"><span class="tag tag-neutral">' + esc(r.alias) + "</span></div>" : "") +
+                '<div style="margin-top:5px;"><button type="button" class="cite-pill" data-cite="' + esc(r.origin) + '">' + esc(r.origin.split("/").pop()) + "</button></div>" +
+              "</td>" +
+              '<td style="min-width:170px;font-size:12.5px;color:var(--soft);">' + esc(r.scopeOpen) + "</td>" +
+              '<td style="min-width:175px;font-size:12.5px;">' + esc(r.approveResume) + "</td>" +
+              '<td style="min-width:165px;font-size:12.5px;color:var(--soft);">' + esc(r.override) + "</td>" +
+              '<td style="min-width:165px;font-size:12.5px;color:var(--soft);">' + esc(r.declineDismiss) + "</td>" +
+              '<td style="min-width:185px;font-size:12.5px;color:var(--soft);">' + esc(r.degradedUi) + "</td>" +
+            "</tr>";
+        }
+        tbody.innerHTML = html;
+      }
+
+      /* ====================================================================
+         4. Interactive State Graph: Directives Lifecycle (#directives)
+         ==================================================================== */
+      var DIRECTIVES_GRAPH = {
+        title: "ScopedDirective Creation, Merge, Tombstone Removal & Leakage",
+        subtitle: "advisors.ts / run-data.ts -> state.ts:mergeDirectives -> scheduler.ts & advisor/planner leaks",
+        viewBox: [0, 0, 940, 396],
+        groups: [
+          { id: "g-dir-src", label: "Creation Paths", x: 10, y: 12, w: 232, h: 372 },
+          { id: "g-dir-core", label: "Core State & Removal", x: 258, y: 12, w: 300, h: 372 },
+          { id: "g-dir-use", label: "Consumption & Enforcement", x: 574, y: 12, w: 356, h: 372 }
+        ],
+        nodes: [
+          {
+            id: "advisor_create", label: "Advisor Output", sublabel: "parseDirectives + dedupe",
+            x: 28, y: 66, w: 196, h: 56, tone: "working", badge: "advisors.ts",
+            details: {
+              summary: "Parsed from submit_advisor_output / submit_combined_directives or JSON fallback. Generates deterministic idPrefix-idx-sha256(8) IDs and deduplicates by ID + stop-word-stripped idea signature.",
+              invariants: [
+                "sourceRole set to advisor role ('teacher' for combiner).",
+                "expiresAt is NEVER populated by parseDirectives()."
+              ],
+              citations: ["packages/control/src/engine/advisors.ts:98-190,547,716"]
+            }
+          },
+          {
+            id: "operator_create", label: "Operator API / UI", sublabel: "runs.directives_mutate",
+            x: 28, y: 244, w: 196, h: 60, tone: "needs", badge: "run-data.ts",
+            details: {
+              summary: "Schema accepts action:'add' (kind, instruction 1..2000 chars, optional laneId/pathPattern/condition — no expiresAt) or action:'remove'. Generates random dir_<6B-hex> ID with no dedupe.",
+              risks: [
+                "MED-04: Impersonates strategist by dispatching advisor.completed(role:'strategist', targetId:'owner').",
+                "RunView.tsx:2083-2092 also appends a local operator 'rule' turn -> double-renders in LiveTracePanel."
+              ],
+              citations: [
+                "packages/control/src/door/run-data.ts:26-39,475-526",
+                "packages/ui/src/app/RunView.tsx:2078-2092"
+              ]
+            }
+          },
+          {
+            id: "dead_clock_prune", label: "reduceClockTick()", sublabel: "DEAD in prod (CRIT-01)",
+            x: 280, y: 42, w: 256, h: 52, tone: "wrong", shape: "dashed", badge: "dead",
+            details: {
+              summary: "Core implements proactive expiry pruning (d.expiresAt <= t) inside reduceClockTick, but clock.tick is never dispatched in production Control.",
+              citations: ["packages/core/src/machine/reduce.ts:66-70"]
+            }
+          },
+          {
+            id: "merge_directives", label: "run.activeDirectives[]", sublabel: "mergeDirectives() by id",
+            x: 280, y: 150, w: 256, h: 58, tone: "accent", badge: "core state",
+            details: {
+              summary: "Keyed strictly by d.id in a Map; filters expired items (expiresAt <= now) during merge and overwrites only on exact ID match. Dismissed directives are NEVER removed from this array.",
+              storage: "ControlState.runs[runId].activeDirectives",
+              citations: ["packages/core/src/machine/state.ts:192-200"]
+            }
+          },
+          {
+            id: "tombstone_cfg", label: "dismissedDirectiveIds[]", sublabel: "tombstone in run.config",
+            x: 280, y: 292, w: 256, h: 58, tone: "needs", shape: "dashed", badge: "tombstone",
+            details: {
+              summary: "action:'remove' appends directiveId to run.config.dismissedDirectiveIds via nested door.execute('runs.update_config') (permitted by z.looseObject). Emits two thermite_audit rows and grows monotonically.",
+              storage: "ControlState.runs[runId].config.dismissedDirectiveIds",
+              citations: [
+                "packages/control/src/door/run-data.ts:512-520",
+                "packages/core/src/api/actions.ts:1060"
+              ]
+            }
+          },
+          {
+            id: "worker_prompt", label: "buildTurnInstructions()", sublabel: "worker & research prompt",
+            x: 598, y: 54, w: 308, h: 56, tone: "good", badge: "filtered",
+            details: {
+              summary: "Filters selectActiveDirectives(run, laneId, now) against run.config.dismissedDirectiveIds. Mechanically filters laneId and lazy expiresAt; formats pathPattern & condition as prompt annotations only.",
+              citations: [
+                "packages/control/src/engine/scheduler.ts:471-498",
+                "packages/core/src/machine/state.ts:187-190"
+              ]
+            }
+          },
+          {
+            id: "tool_zone", label: "buildZoneTools / Edit", sublabel: "ZERO AVOID enforcement",
+            x: 598, y: 158, w: 308, h: 56, tone: "wrong", shape: "dashed", badge: "prompt-only",
+            details: {
+              summary: "assertEditableToolPath() checks ONLY campaign editable_paths and runtime.dockerfile. kind:'avoid' and pathPattern carry zero mechanical enforcement at tool execution or commitTrialChanges.",
+              risks: ["MED-04: Workers can freely edit files matching an AVOID pathPattern whenever editable_paths permits it."],
+              citations: ["packages/control/src/engine/scheduler.ts:552-655"]
+            }
+          },
+          {
+            id: "advisor_planner_read", label: "Advisors & Planner Read", sublabel: "sees dismissed & expired!",
+            x: 598, y: 274, w: 308, h: 62, tone: "wrong", shape: "dashed", badge: "leak",
+            details: {
+              summary: "advisors.ts:361-366 (buildRunSummaryContext) reads raw run.activeDirectives WITHOUT filtering dismissedDirectiveIds or expiresAt. breakers.ts:163 (evaluatePlannerEpoch) skips dismissedDirectiveIds.",
+              risks: [
+                "MED-04: Advisors can read operator-dismissed directives and re-emit them under new IDs in a feedback loop."
+              ],
+              citations: [
+                "packages/control/src/engine/advisors.ts:361-366",
+                "packages/core/src/machine/breakers.ts:163"
+              ]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "de1", from: "advisor_create", to: "merge_directives", label: "advisor.completed", tone: "working",
+            details: { trigger: "Advisor round completed", citations: ["packages/core/src/machine/reduce.ts:761"] }
+          },
+          {
+            id: "de2", from: "operator_create", to: "merge_directives", label: "impersonates strategist", tone: "needs",
+            details: {
+              trigger: "runs.directives_mutate(action:'add')",
+              mutations: ["Dispatches advisor.completed(role:'strategist', targetId:'owner')"],
+              citations: ["packages/control/src/door/run-data.ts:505-511"]
+            }
+          },
+          {
+            id: "de3", from: "operator_create", to: "tombstone_cfg", label: "action:'remove'", tone: "needs",
+            details: {
+              trigger: "Nested runs.update_config",
+              mutations: ["Appends directiveId to config.dismissedDirectiveIds"],
+              citations: ["packages/control/src/door/run-data.ts:512-520"]
+            }
+          },
+          {
+            id: "de4", from: "dead_clock_prune", to: "merge_directives", label: "never runs (CRIT-01)", tone: "wrong", dashed: true,
+            details: {
+              trigger: "clock.tick (unwired)",
+              risks: ["Zero callers dispatch clock.tick in production Control."],
+              citations: ["packages/core/src/machine/reduce.ts:66-70"]
+            }
+          },
+          {
+            id: "de5", from: "merge_directives", to: "worker_prompt", label: "laneId + !dismissed", tone: "good", labelOffset: [-6, -12],
+            details: {
+              trigger: "runWorkerTrial / runResearchSession",
+              guards: ["!d.laneId || d.laneId === laneId", "!dismissedDirectiveIds.includes(d.id)"],
+              citations: ["packages/control/src/engine/scheduler.ts:486-497"]
+            }
+          },
+          {
+            id: "de6", from: "worker_prompt", to: "tool_zone", label: "AVOID not checked", tone: "wrong", dashed: true,
+            details: {
+              trigger: "Worker edits file via zone tools",
+              risks: ["assertEditableToolPath ignores activeDirectives."],
+              citations: ["packages/control/src/engine/scheduler.ts:589-597"]
+            }
+          },
+          {
+            id: "de7", from: "merge_directives", to: "advisor_planner_read", label: "unfiltered raw read", tone: "wrong", dashed: true, labelOffset: [-4, 12],
+            details: {
+              trigger: "buildRunSummaryContext / evaluatePlannerEpoch",
+              risks: ["Dismissed (and for advisors, expired) directives leak back into LLM context."],
+              citations: ["packages/control/src/engine/advisors.ts:361-366", "packages/core/src/machine/breakers.ts:163"]
+            }
+          },
+          {
+            id: "de8", from: "tombstone_cfg", to: "advisor_planner_read", label: "ignored by advisors!", tone: "wrong", dashed: true,
+            details: {
+              trigger: "Missing dismissedDirectiveIds filter",
+              citations: ["packages/control/src/engine/advisors.ts:361-366"]
+            }
+          }
+        ],
+        initialSelection: { type: "node", id: "tombstone_cfg" }
+      };
+
+      /* ====================================================================
+         5. Interactive Sequence Diagram: Live SSE & RunLiveBuffer (#sse-pipeline)
+         ==================================================================== */
+      var SSE_SEQUENCE = {
+        title: "Live Streaming Pipeline: Producers -> RunLiveBuffer -> NATS -> SSE -> UI EventSource",
+        subtitle: "Includes race-free handshake, in-place delta coalescing, reconnect turn duplication & Bootstrap ID collision",
+        participants: [
+          { id: "prod", label: "Producers", sublabel: "6 emitters", tone: "accent" },
+          { id: "buf", label: "RunLiveBuffer", sublabel: "25t / 256K / 64r", tone: "working" },
+          { id: "nats", label: "NATS Bus", sublabel: "t.run.*.live.*", tone: "neutral" },
+          { id: "sse", label: "SSE Endpoint", sublabel: "rest.ts:358-445", tone: "good" },
+          { id: "runview", label: "RunView UI", sublabel: "useRunLiveStore", tone: "needs" },
+          { id: "prepboot", label: "Prep / Boot UI", sublabel: "Prep & BootView", tone: "wrong" }
+        ],
+        messages: [
+          {
+            id: "s1", group: "Phase 1: Live Publish & In-Memory Buffer Coalescing",
+            from: "prod", to: "buf", label: "emitRawLive(subject, payload)", sublabel: "recordSubject() -> #seq", tone: "working",
+            details: {
+              subject: "t.run.<runId>.live.<channel>",
+              plane: "Control RAM",
+              summary: "Six producers (publishLive, HarnessPlugin wrapper, ControlRecord notify_live, server.ts onJobLive, terminal.input, runTeacherBootstrap) enter emitRawLive(). RunLiveBuffer matches /^t.run.([^.]+).live.([^.]+)$/, rejects runId='global', skips t.live.*, assigns monotonic #seq, and attaches liveSeq to plain objects.",
+              guards: ["runId !== 'global'", "Regex match on t.run.<id>.live.<chan>"],
+              effects: ["LRU touch on #runs (max 64)"],
+              citations: ["packages/control/src/runtime.ts:1159-1174", "packages/control/src/engine/live-buffer.ts:120-142"]
+            }
+          },
+          {
+            id: "s2",
+            from: "buf", to: "buf", label: "In-place delta coalescing", sublabel: "target.entry.seq = newSeq", tone: "wrong", dashed: true,
+            details: {
+              plane: "Buffer Mutation",
+              summary: "For text_delta / reasoning_delta, back-scans bucket.items (stopping immediately if any sessionId===null entry intervenes). On match, concatenates delta and mutates target.entry.seq = newSeq IN-PLACE; trims >256 KiB deltas to UTF-8 safe TAIL.",
+              risks: [
+                "MED-03: In-place seq mutation breaks monotonic seq order in bucket.items across interleaved sessions and causes duplicate turns on SSE reconnect!",
+                "Truncation mismatch: server preserves TAIL (>256 KiB) while UI agentThreadReducer preserves HEAD (>64 KiB)."
+              ],
+              citations: ["packages/control/src/engine/live-buffer.ts:85-91,144-178,245-267"]
+            }
+          },
+          {
+            id: "s3",
+            from: "buf", to: "nats", label: "rawBus.publishLive()", sublabel: "wirePayload + liveSeq", tone: "working",
+            details: {
+              subject: "t.run.<runId>.live.<channel>",
+              plane: "NATS Publish",
+              summary: "Publishes wirePayload (with attached liveSeq) onto NATS. In bootstrap mode, bootstrap.ts:938 ALSO writes to a separate BootstrapLogBuffer (max 500 entries, independent #seq counter).",
+              citations: ["packages/control/src/bus/control-bus.ts:582-584", "packages/control/src/engine/bootstrap.ts:56-107,936-939"]
+            }
+          },
+          {
+            id: "s4", group: "Phase 2: Race-Free SSE Subscription & Snapshot Handshake",
+            from: "runview", to: "sse", label: "GET /v1/runs/:runId/live", sublabel: "EventSource open", tone: "good",
+            details: {
+              plane: "HTTP SSE Auth",
+              summary: "Blocks internal callers (assertNotInternalCaller), enforces requirePolicy(req, 'runs:read', { runId }), and validates runId via assertSubjectToken (does NOT check whether runId exists in ControlState).",
+              guards: ["!isInternalCaller", "PolicyGrant runs:read on runId", "assertSubjectToken(runId)"],
+              citations: ["packages/control/src/door/rest.ts:358-375,640,926-931"]
+            }
+          },
+          {
+            id: "s5",
+            from: "sse", to: "nats", label: "subscribeLive('t.run.<id>.live.*')", sublabel: "buffers pending[] (cap 512)", tone: "working",
+            details: {
+              subject: "t.run.<safeId>.live.*",
+              plane: "Core NATS Sub",
+              summary: "Subscribes BEFORE reading RunLiveBuffer snapshot so no messages are lost in the gap. While !ready, incoming messages queue in pending[] (hard cap 512 — messages beyond 512 are silently dropped).",
+              risks: ["High-burst runs exceeding 512 live messages during snapshot serialization silently drop messages."],
+              citations: ["packages/control/src/door/rest.ts:408-416", "packages/control/src/bus/control-bus.ts:616"]
+            }
+          },
+          {
+            id: "s6",
+            from: "sse", to: "buf", label: "liveBuffer.getSnapshot(runId)", sublabel: "captures snapshotLastSeq", tone: "working",
+            details: {
+              plane: "Control RAM",
+              summary: "Captures RunLiveSnapshot and snapshotLastSeq = snapshot?.lastSeq ?? 0. No Last-Event-ID support — every reconnect sends the full buffered snapshot.",
+              citations: ["packages/control/src/door/rest.ts:417-420"]
+            }
+          },
+          {
+            id: "s7",
+            from: "sse", to: "runview", label: "connected -> snapshot -> live", sublabel: "15s : ping keepalive", tone: "good",
+            details: {
+              plane: "SSE Wire Framing",
+              summary: "Flushes 200 SSE headers, writes event:connected, writes event:snapshot (even if empty), drains pending[] skipping liveSeq <= snapshotLastSeq, then streams live frames with 15s : ping keepalive.",
+              payload: "event: connected\ndata: {\"runId\":\"...\"}\n\nevent: snapshot\ndata: {\"lastSeq\":42,\"entries\":[...]}\n\nevent: live\ndata: {\"subject\":\"...\",\"data\":{\"liveSeq\":43,...}}",
+              citations: ["packages/control/src/door/rest.ts:421-445"]
+            }
+          },
+          {
+            id: "s8", group: "Phase 3: UI Buffering & Concurrent EventSource Consumers",
+            from: "runview", to: "runview", label: "rAF batch flush (50ms hidden)", sublabel: "agentThreadReducer", tone: "working",
+            details: {
+              plane: "React Store",
+              summary: "useRunLiveStore queues live frames and flushes via requestAnimationFrame (or 50ms setTimeout when document.hidden). Runs ONLY when !isBootstrapMode && Boolean(runId).",
+              risks: ["HIGH-04: Normal RunView never triggers REST view.refresh() on persisted domain events arriving here."],
+              citations: ["packages/ui/src/app/useRunLiveStream.ts:68-76,150-199"]
+            }
+          },
+          {
+            id: "s9",
+            from: "prepboot", to: "sse", label: "2nd EventSource (Prep) / Boot SSE", sublabel: "dual stream or no snapshot", tone: "needs", dashed: true,
+            details: {
+              plane: "UI Lifecycle",
+              summary: "While isRuntimePreparing is true, RuntimePreparingView opens a SECOND concurrent EventSource alongside parent RunView! While bootstrapping, BootstrapView opens SSE without onSnapshot and hydrates once from GET /bootstrap/log.",
+              risks: [
+                "MED-03: Two concurrent EventSource connections during runtime prepare; RuntimePreparingView appends .job snapshot lines without dedup.",
+                "MED-03: runLiveBuffer is not cleared on bootstrap_confirmed -> bootstrap harness events without sessionId replay into RunView as a phantom 'Agent' lane."
+              ],
+              citations: ["packages/ui/src/app/RunView.tsx:662-698,1818-1825", "packages/ui/src/app/BootstrapView.tsx:401-457"]
+            }
+          },
+          {
+            id: "s10", group: "Phase 4: Reconnect Replay & ID-Space Hazards",
+            from: "sse", to: "runview", label: "Reconnect -> full snapshot", sublabel: "DUPLICATE TURN hazard", tone: "wrong", dashed: true,
+            details: {
+              plane: "Reconnect Drift",
+              summary: "On SSE reconnect (hasOpenedOnce === true), RunView calls reduceLiveReconnect (marking open turns 'interrupted' and clearing activeTurnBySession) + view.refresh(). Server then replays event:snapshot containing the in-place coalesced entry with a newer seq not in seenLiveKeys -> applySnapshot creates a DUPLICATE turn right after the interrupted turn!",
+              risks: ["MED-03: Reconnect mid-stream visually splits & duplicates the entire in-flight agent turn."],
+              citations: ["packages/ui/src/app/useRunLiveStream.ts:124-135", "packages/ui/src/app/agentThreadReducer.ts:850-864,1541-1557,2041-2084"]
+            }
+          },
+          {
+            id: "s11",
+            from: "sse", to: "prepboot", label: "Prep dup logs / Boot ID clash", sublabel: "server #seq vs client ++liveSeq", tone: "wrong", dashed: true,
+            details: {
+              plane: "Dedup Mismatch",
+              summary: "RuntimePreparingView re-appends every .job snapshot entry to logLines on reconnect with zero dedup. BootstrapView deduplicates server BootstrapLogBuffer.#seq against client api.ts:580 ++liveSeq — dropping live events on ID collision or duplicating logs on subsequent runs.",
+              citations: ["packages/ui/src/app/RunView.tsx:662-682", "packages/ui/src/app/BootstrapView.tsx:406-445", "packages/ui/src/app/api.ts:580"]
+            }
+          }
+        ],
+        initialSelection: "s2"
+      };
+
+      /* ====================================================================
+         6. Interactive State Graph: UI Routing & Thread Reducer (#ui-machines)
+         ==================================================================== */
+      var UI_ROUTING_GRAPH = {
+        title: "RunView 3-Way Exclusive Screen Router & agentThreadReducer Turn States",
+        subtitle: "RunView.tsx:1801-3565 · bootstrap-helpers.ts:287-308 · agentThreadReducer.ts:773-1494",
+        viewBox: [0, 0, 960, 416],
+        groups: [
+          { id: "g-ui-router", label: "RunView 3-Way Screen Router (Exclusive Priority)", x: 10, y: 12, w: 458, h: 392 },
+          { id: "g-ui-thread", label: "agentThreadReducer Turn State Machine", x: 484, y: 12, w: 466, h: 392 }
+        ],
+        nodes: [
+          {
+            id: "boot_s2", label: "Bootstrap Screen 2", sublabel: "status === 'bootstrapping'",
+            x: 30, y: 56, w: 188, h: 54, tone: "working", badge: "Priority 1A",
+            details: {
+              summary: "Live Teacher thinking log, 4-stage StepFlow (mirroring -> inspecting -> proposing -> validating), 5s view.refresh() poll, and SSE without onSnapshot.",
+              storage: "packages/ui/src/app/BootstrapView.tsx:567-722",
+              risks: ["MED-03: BootstrapView deduplicates server BootstrapLogBuffer.#seq against client ++liveSeq."],
+              citations: ["packages/ui/src/app/BootstrapView.tsx:401-457,567-722"]
+            }
+          },
+          {
+            id: "boot_s3", label: "Bootstrap Screen 3", sublabel: "awaiting_confirmation",
+            x: 260, y: 56, w: 188, h: 54, tone: "needs", badge: "Priority 1B",
+            details: {
+              summary: "Editable campaign proposal form / raw YAML editor with Confirm & Retry actions. No SSE stream and no polling.",
+              storage: "packages/ui/src/app/BootstrapView.tsx:725-1068",
+              risks: ["MED-03: useEffect(..., [proposal, run.mode]) wipes unsaved user edits whenever any parent refresh produces a new proposal object reference."],
+              citations: ["packages/ui/src/app/BootstrapView.tsx:394-398,725-1068"]
+            }
+          },
+          {
+            id: "prep_screen", label: "RuntimePreparingView", sublabel: "runtimePrepare guard",
+            x: 30, y: 194, w: 188, h: 58, tone: "working", badge: "Priority 2",
+            details: {
+              summary: "Shown when !isBootstrapMode AND all 3 hold: (1) run.status === 'running', (2) runtimePrepare.status in {'preparing','pulling','building'} (core enum is preparing|ready|failed), (3) attemptsCount === 0 OR latestAttemptEpoch < judgeEpoch (Tier 3 re-prepare).",
+              storage: "packages/ui/src/app/bootstrap-helpers.ts:287-308",
+              risks: ["MED-03: Holds a 2nd EventSource concurrent with parent RunView and duplicates .job logs on reconnect."],
+              citations: ["packages/ui/src/app/bootstrap-helpers.ts:287-308", "packages/ui/src/app/RunView.tsx:662-698,3550-3561"]
+            }
+          },
+          {
+            id: "workbench", label: "Normal RunView", sublabel: "5 tabs + BesidePanel",
+            x: 260, y: 194, w: 188, h: 58, tone: "good", badge: "Priority 3",
+            details: {
+              summary: "Full workbench: tabs summary, live, attempts (hidden if hasRepository===false), results, journal; BesidePanel inspector tabs trace (hidden on live), diff, steer (hidden on live).",
+              storage: "packages/ui/src/app/RunView.tsx:1801-3565",
+              risks: [
+                "HIGH-04: Zero polling and zero domain-event refresh while SSE stays healthy.",
+                "HIGH-05: Header shows 'Blocked' whenever openNeeds.length > 0 — even for non-blocking audit_hold."
+              ],
+              citations: ["packages/ui/src/app/RunView.tsx:1781-1825,2169,3085-3094"]
+            }
+          },
+          {
+            id: "stale_drift", label: "Frozen / Stale UI State", sublabel: "0 polls · stale run.status",
+            x: 102, y: 320, w: 274, h: 54, tone: "wrong", shape: "dashed", badge: "HIGH-04",
+            details: {
+              summary: "While SSE remains connected, RunView's header, KPIs, attempts, directives, champion, and model/config error banners never update. onControlBlocked appends to blockedLiveMsgs, which detectModelError & detectConfigError ignore while stale run.status === 'running'.",
+              citations: [
+                "packages/ui/src/app/RunView.tsx:232,1781-1825",
+                "packages/ui/src/app/run-config-errors.ts:150"
+              ]
+            }
+          },
+          {
+            id: "t_streaming", label: "turn: 'streaming'", sublabel: "activeTurnBySession[sid]",
+            x: 506, y: 56, w: 184, h: 54, tone: "working", badge: "live",
+            details: {
+              summary: "Active turn accumulating text_delta, reasoning_delta (64 KiB HEAD cap), tool_start/tool_end (16 KiB preview), and model_usage. Replaces domain placeholder turns in place by attemptId.",
+              storage: "agentThreadReducer.ts:773-848,897-1181",
+              citations: ["packages/ui/src/app/agentThreadReducer.ts:773-848,897-1181"]
+            }
+          },
+          {
+            id: "t_waiting", label: "turn: 'waiting'", sublabel: "provider_wait",
+            x: 744, y: 56, w: 184, h: 54, tone: "needs", badge: "backoff",
+            details: {
+              summary: "Entered on provider_wait harness event; transitions back to 'streaming' on next delta or tool event.",
+              citations: ["packages/ui/src/app/agentThreadReducer.ts:1100-1140"]
+            }
+          },
+          {
+            id: "t_done", label: "done / cancel / err", sublabel: "turn_end / intervening",
+            x: 506, y: 196, w: 184, h: 54, tone: "good", shape: "terminal", badge: "sealed",
+            details: {
+              summary: "turn_end closes all open tools as interrupted:true, sets final status, and deletes activeTurnBySession[sid]. Also sealed 'done' if hasInterveningVisibleTurn detects another turn on the same laneKey.",
+              citations: ["packages/ui/src/app/agentThreadReducer.ts:724-750,1141-1181"]
+            }
+          },
+          {
+            id: "t_interrupted", label: "turn: 'interrupted'", sublabel: "reduceLiveReconnect",
+            x: 744, y: 196, w: 184, h: 54, tone: "wrong", shape: "dashed", badge: "reconnect",
+            details: {
+              summary: "On SSE reconnect (hasOpenedOnce), reduceLiveReconnect marks every open turn 'interrupted' and clears activeTurnBySession — right before event:snapshot replays in-place coalesced deltas as a duplicate turn!",
+              citations: ["packages/ui/src/app/agentThreadReducer.ts:2041-2084"]
+            }
+          },
+          {
+            id: "sem_clash", label: "2s Semantic Dedup Suppression", sublabel: "advisor.completed lost",
+            x: 554, y: 320, w: 326, h: 54, tone: "needs", shape: "dashed", badge: "MED-04",
+            details: {
+              summary: "domainSemKey() hashes advisor.completed to sem:advisor.completed:<role>:<targetId>:<2s-bucket>. The thin live summary from advisors.ts:548-555 arrives first and suppresses the full persisted domain event containing finding text & directives!",
+              citations: [
+                "packages/ui/src/app/agentThreadReducer.ts:1581-1650",
+                "packages/control/src/engine/advisors.ts:548-555"
+              ]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "ue1", from: "boot_s2", to: "boot_s3", label: "bootstrap_proposed", tone: "working", curve: -14, labelOffset: [0, -10],
+            details: { trigger: "bootstrap.ready / 5s poll", citations: ["packages/ui/src/app/BootstrapView.tsx:430-450"] }
+          },
+          {
+            id: "ue2", from: "boot_s3", to: "boot_s2", label: "bootstrap_retry", tone: "needs", curve: -14, labelOffset: [0, 10],
+            details: { trigger: "User clicks Retry", citations: ["packages/control/src/runtime.ts:3396-3407"] }
+          },
+          {
+            id: "ue3", from: "boot_s3", to: "prep_screen", label: "confirm + preparing", tone: "working", labelOffset: [-26, -6],
+            details: { trigger: "run.bootstrap_confirmed -> runtimePrepare='preparing'", citations: ["packages/ui/src/app/bootstrap-helpers.ts:287-308"] }
+          },
+          {
+            id: "ue4", from: "boot_s3", to: "workbench", label: "confirm + ready", tone: "good",
+            details: {
+              trigger: "run.bootstrap_confirmed (no prepare)",
+              risks: ["MED-03: runLiveBuffer not cleared -> phantom 'Agent' lane appears in workbench."],
+              citations: ["packages/control/src/runtime.ts:3408-3410"]
+            }
+          },
+          {
+            id: "ue5", from: "prep_screen", to: "workbench", label: "prepare ready", tone: "good", curve: -16, labelOffset: [0, -10],
+            details: { trigger: "runtimePrepare.status === 'ready'", citations: ["packages/ui/src/app/bootstrap-helpers.ts:294"] }
+          },
+          {
+            id: "ue6", from: "workbench", to: "prep_screen", label: "Tier 3 epoch bump", tone: "working", curve: -16, labelOffset: [0, 10],
+            details: { trigger: "latestAttemptEpoch < run.judgeEpoch && preparing", citations: ["packages/ui/src/app/bootstrap-helpers.ts:302-306"] }
+          },
+          {
+            id: "ue7", from: "workbench", to: "stale_drift", label: "healthy SSE (no poll)", tone: "wrong", dashed: true,
+            details: {
+              trigger: "Normal execution without SSE disconnect",
+              risks: ["HIGH-04: Zero REST refresh until manual reload or SSE drop."],
+              citations: ["packages/ui/src/app/RunView.tsx:1781-1825"]
+            }
+          },
+          {
+            id: "ue8", from: "t_streaming", to: "t_waiting", label: "provider_wait", tone: "needs", curve: -14, labelOffset: [0, -10],
+            details: { trigger: "Harness provider_wait event", citations: ["packages/ui/src/app/agentThreadReducer.ts:1100-1120"] }
+          },
+          {
+            id: "ue9", from: "t_waiting", to: "t_streaming", label: "delta / tool_*", tone: "working", curve: -14, labelOffset: [0, 10],
+            details: { trigger: "Resumed model streaming", citations: ["packages/ui/src/app/agentThreadReducer.ts:950-1050"] }
+          },
+          {
+            id: "ue10", from: "t_streaming", to: "t_done", label: "turn_end / split", tone: "good",
+            details: { trigger: "turn_end or hasInterveningVisibleTurn", citations: ["packages/ui/src/app/agentThreadReducer.ts:724-750,1141-1181"] }
+          },
+          {
+            id: "ue11", from: "t_streaming", to: "t_interrupted", label: "SSE reconnect", tone: "wrong", curve: -14, labelOffset: [16, -6],
+            details: { trigger: "reduceLiveReconnect on hasOpenedOnce", citations: ["packages/ui/src/app/useRunLiveStream.ts:124-135"] }
+          },
+          {
+            id: "ue12", from: "t_interrupted", to: "t_streaming", label: "snapshot dup turn", tone: "wrong", dashed: true, curve: -14, labelOffset: [-20, 10],
+            details: {
+              trigger: "Coalesced seq replayed by event:snapshot",
+              risks: ["MED-03: Creates a duplicate streaming turn containing the full coalesced text."],
+              citations: ["packages/control/src/engine/live-buffer.ts:254", "packages/ui/src/app/agentThreadReducer.ts:1541-1557"]
+            }
+          },
+          {
+            id: "ue13", from: "t_done", to: "sem_clash", label: "live summary wins 2s key", tone: "needs", dashed: true,
+            details: {
+              trigger: "advisor.completed live vs persisted domain event",
+              risks: ["MED-04: Suppresses full finding & directives from domain event."],
+              citations: ["packages/ui/src/app/agentThreadReducer.ts:1623-1625"]
+            }
+          }
+        ],
+        initialSelection: { type: "node", id: "workbench" }
+      };
+
+      /* ====================================================================
+         7. Interactive Trace Stepper: Live Drift & Event Suppression (#ui-machines)
+         ==================================================================== */
+      var UI_DRIFT_STEPPER = {
+        title: "End-to-End UI & SSE Drift Trace (6 Steps)",
+        subtitle: "How RunLiveBuffer, dual EventSource, 2s semantic dedup, and zero-poll RunView compound during a live run",
+        steps: [
+          {
+            shortTitle: "Bootstrap Confirm",
+            title: "Bootstrap Confirms -> Phantom 'Agent' Lane Appears",
+            subsystem: "Control -> RunLiveBuffer -> RunView",
+            transition: "awaiting_confirmation -> running",
+            event: "run.bootstrap_confirmed",
+            tone: "needs",
+            body: "During bootstrap, runTeacherBootstrap publishes raw harness events to t.run.<id>.live.harness without sessionId or role. When the owner confirms the proposal, runtime.ts:3408-3410 does NOT clear RunLiveBuffer (cleared only on 'closed'). Normal RunView connects, receives event:snapshot, and renders bootstrap Teacher output inside a phantom 'Agent' lane (sessionId: 'fallback:agent').",
+            risk: "MED-03: Stale bootstrap output leaks permanently into the live run trace until evicted by the 25-turn cap.",
+            codeLabel: "RunLiveBuffer Snapshot Entry",
+            snapshot: "subject: 't.run.r1.live.harness'\ndata: { type: 'text_delta', delta: 'Inspecting repo...' }\n// missing sessionId & role -> fallback:agent",
+            citations: ["packages/control/src/engine/bootstrap.ts:1196-1208", "packages/control/src/runtime.ts:3408-3410"]
+          },
+          {
+            shortTitle: "Dual EventSource",
+            title: "Runtime Prepare Opens Two Concurrent SSE Connections",
+            subsystem: "RunView + RuntimePreparingView",
+            transition: "isRuntimePreparing === true",
+            event: "GET /v1/runs/:id/live (x2)",
+            tone: "working",
+            body: "RunView mounts useRunLiveStore whenever !isBootstrapMode (ignoring isRuntimePreparing), while child RuntimePreparingView opens its own EventSource to read .job lines for the 3-or-4-stage StepFlow. On any reconnect, RuntimePreparingView appends the entire .job snapshot to logLines without deduplication.",
+            risk: "MED-03: Double SSE load per viewer during prepare + duplicate build/prepare log lines after any transient network drop.",
+            codeLabel: "Concurrent Hooks in RunView.tsx",
+            snapshot: "// Parent RunView (line 1818):\nuseRunLiveStore(runId, { enabled: !isBootstrapMode })\n\n// Child RuntimePreparingView (line 662):\nopenRunLiveStream(runId, { onSnapshot: appendJobLines }) // no dedup",
+            citations: ["packages/ui/src/app/RunView.tsx:662-698,1818-1825"]
+          },
+          {
+            shortTitle: "2s Dedup Clash",
+            title: "Advisor Completes -> Live Summary Suppresses Rich Domain Event",
+            subsystem: "advisors.ts -> record/writer.ts -> agentThreadReducer",
+            transition: "advisor.completed (x2 within 2000ms)",
+            event: "sem:advisor.completed:<role>:<tid>:<bucket>",
+            tone: "needs",
+            body: "advisors.ts:548-555 publishes a lightweight live summary ({ type: 'advisor.completed', role, targetId, directiveCount, findingKind }) right before scheduler.ts:730 dispatches the persisted domain event containing the full finding.summary and directives[]. Both hash to the identical 2-second semantic bucket key in domainSemKey(), so the thin summary wins and drops the full domain event.",
+            risk: "MED-04: Operators watching LiveTrace see a bare milestone with no finding explanation or directive instructions.",
+            codeLabel: "domainSemKey Collision",
+            snapshot: "1) Live summary  -> key 'sem:advisor.completed:auditor:a12:851240' [KEPT -> milestone]\n2) Domain event  -> key 'sem:advisor.completed:auditor:a12:851240' [DROPPED!]\n   (lost: finding.summary + directives[])",
+            citations: ["packages/control/src/engine/advisors.ts:548-555", "packages/ui/src/app/agentThreadReducer.ts:1623-1625"]
+          },
+          {
+            shortTitle: "Reconnect Dup Turn",
+            title: "SSE Drops Mid-Turn -> In-Place Coalesced seq Duplicates Turn",
+            subsystem: "RunLiveBuffer -> SSE -> useRunLiveStream",
+            transition: "streaming -> interrupted + duplicate streaming",
+            event: "event: snapshot (post-reconnect)",
+            tone: "wrong",
+            body: "While a worker streams tokens, RunLiveBuffer coalesces text_delta in-place and overwrites target.entry.seq = newSeq. When SSE reconnects, handleSseStatusChange calls reduceLiveReconnect (marking the active turn 'interrupted' and clearing activeTurnBySession). The incoming snapshot carries the coalesced entry with a newer seq absent from seenLiveKeys, creating a brand-new duplicate turn with the full turn text.",
+            risk: "MED-03: Every mid-turn SSE blip leaves an 'interrupted' stub followed immediately by a duplicated copy of the same agent turn.",
+            codeLabel: "Thread State After Reconnect",
+            snapshot: "turns[n-1]: { id: 't_1', status: 'interrupted', text: 'First 12KB...' }\nturns[n]:   { id: 't_2', status: 'streaming',   text: 'First 12KB... + new tokens' }\n// liveDedupKey('seq:98') missed prior 'seq:84'",
+            citations: ["packages/control/src/engine/live-buffer.ts:245-267", "packages/ui/src/app/agentThreadReducer.ts:850-864,2041-2084"]
+          },
+          {
+            shortTitle: "Zero-Poll Drift",
+            title: "Run Pauses Over Healthy SSE -> RunView Freezes While Sidebar Updates",
+            subsystem: "Control -> SSE -> RunView vs App Sidebar",
+            transition: "Control: paused | RunView: stale 'running'",
+            event: "control.blocked + need.opened",
+            tone: "wrong",
+            body: "A model or infra failure emits control.blocked and pauses the run in Control. Because normal RunView has ZERO polling and refreshes REST data ONLY on SSE reconnect, run.status stays 'running' in React state. onControlBlocked appends to blockedLiveMsgs, but detectModelError (RunView.tsx:232) and detectConfigError (run-config-errors.ts:150) return null while run.status === 'running'.",
+            risk: "HIGH-04: App.tsx's 15s sidebar poll shows the run as Paused with an open Need, while RunView's header, KPIs, attempts table, directives, and banners remain frozen indefinitely.",
+            codeLabel: "Split State Across Two React Views",
+            snapshot: "App Sidebar (15s poll):  status = 'paused', openNeeds = 1\nRunView (healthy SSE):   status = 'running', openNeeds = 0\n  detectModelError()  -> null (guarded by run.status !== 'running')\n  detectConfigError() -> null (guarded by run.status !== 'running')",
+            citations: ["packages/ui/src/app/RunView.tsx:232,1781-1825", "packages/ui/src/app/useRunLiveStream.ts:108-132", "packages/ui/src/app/App.tsx:360-362"]
+          },
+          {
+            shortTitle: "Blocked Label Clash",
+            title: "Non-Blocking audit_hold Labeled 'Blocked' in RunView vs 'Non-blocking' in HomeView",
+            subsystem: "RunView vs HomeView",
+            transition: "openNeeds.length > 0 while running",
+            event: "need.opened(audit_hold)",
+            tone: "needs",
+            body: "After manual reload (or reconnect), an open non-blocking audit_hold Need appears. RunView.tsx:2169 sets isBlocked = openNeeds.length > 0 and stamps the header and ops rail as 'Blocked' even while lanes are actively running. Conversely, HomeView.tsx:269 labels every inbox Need 'Non-blocking' — even run-pausing infra_paused and custom Needs.",
+            risk: "HIGH-05: Conflicting blocking semantics across views mislead operators on whether compute is actually halted.",
+            codeLabel: "Conflicting UI Predicates",
+            snapshot: "// RunView.tsx:2169 (false positive on audit_hold):\nconst isBlocked = openNeeds.length > 0;\n\n// HomeView.tsx:269 (false negative on infra_paused / custom):\n<span>Non-blocking</span>",
+            citations: ["packages/ui/src/app/RunView.tsx:2169,3121", "packages/ui/src/app/HomeView.tsx:269"]
+          }
+        ]
+      };
+
+      /* ====================================================================
+         8. Advisors / Needs / SSE / UI Findings & Verified Invariants (#findings)
+         ==================================================================== */
+      var FINDINGS = [
+        {
+          id: "CRIT-02",
+          severity: "critical",
+          areas: ["needs"],
+          title: "needs.resolve Cross-Run PolicyGrant Scope Bypass via Caller-Supplied runId",
+          failureMode: "A PolicyGrant restricted to runIds:['run-A'] with needs:resolve can resolve an open Need belonging to 'run-B' and trigger runtime auto-resume on 'run-A'. Additionally, campaign-scoped grants cannot call needs.resolve or needs.list at all because neither schema accepts campaignId.",
+          trigger: "autoScope extracts caller-supplied runId from input; evaluatePolicy authorizes against 'run-A'. handlers.ts:3032-3037 loads st().needs[needId] without checking runId === prev.runId or re-evaluating evalRunPolicy against prev.runId / prevRun.campaignId. runtime.ts:3435 then uses ev.runId ?? need.runId.",
+          fix: "Look up prev = st().needs[needId] first, reject if caller runId is provided and mismatches prev.runId, authorize evalRunPolicy(auth, 'needs:resolve', prevRun) against prev.runId and prevRun.campaignId, and derive runtime.ts:3435 strictly from prev.runId.",
+          citations: [
+            "packages/core/src/api/actions.ts:1242,1496-1508,1614",
+            "packages/core/src/policy/evaluate.ts:66-72",
+            "packages/control/src/door/handlers.ts:3032-3038",
+            "packages/core/src/machine/reduce.ts:785-800",
+            "packages/control/src/runtime.ts:3433-3436"
+          ]
+        },
+        {
+          id: "CRIT-01",
+          severity: "critical",
+          areas: ["advisors", "directives", "needs"],
+          title: "clock.tick Is Never Dispatched in Production Control (Dead audit_timeout & Directive Expiry)",
+          failureMode: "All four subsystems inside reduceClockTick() never execute in live thermite-control: audit_timeout Needs are unreachable, advisors.ts:460 never enforces ef.deadlineAt via AbortSignal, thrown auditor turns leave pendingAudits[attemptId] wedged permanently, and activeDirectives expiresAt pruning (reduce.ts:66-70) never runs.",
+          trigger: "Zero timers or callers across packages/control/src/ ever dispatch { type: 'clock.tick', now }. Neither parseDirectives nor runs.directives_mutate populates expiresAt.",
+          fix: "Run a single periodic clock.tick timer in bootControlRuntime, attach AbortSignal.timeout from ef.deadlineAt to advisor turns, clear pendingAudits on auditor failure, and wire expiresAt if directive TTLs are required.",
+          citations: [
+            "packages/core/src/machine/reduce.ts:48-74",
+            "packages/core/src/machine/breakers.ts:258-299",
+            "packages/control/src/engine/advisors.ts:460",
+            "packages/control/src/engine/scheduler.ts:727"
+          ]
+        },
+        {
+          id: "HIGH-03",
+          severity: "high",
+          areas: ["needs", "ui"],
+          title: "infra_paused Recovery Trap & Hidden machine.degraded Status",
+          failureMode: "3 consecutive crash_infra failures set machine.degraded = true, pause the run, and open infra_paused. Resolving infra_paused resumes the run (reduce.ts:102) WITHOUT clearing machine.degraded. The restarted coordinator skips the degraded runner and immediately calls blockRun('no_machine'), re-pausing the run. Meanwhile mapM() omits degraded, so ComputeView and MachineDetailView show a healthy green runner.",
+          trigger: "Resolve an infra_paused Need via Approve/Override/Resume without first running machines.reverify (hidden behind the green 'online' + 'Wall verified' badges).",
+          fix: "Expose degraded and infraCrashStreak in mapM() and Machine views with a Reverify CTA; list degraded machine IDs in the infra_paused Need summary and warn operators before resuming.",
+          citations: [
+            "packages/core/src/machine/breakers.ts:66-86",
+            "packages/core/src/machine/reduce.ts:98-103,560-567,585",
+            "packages/control/src/door/handlers.ts:783-808",
+            "packages/ui/src/app/ComputeView.tsx:1044-1047",
+            "packages/ui/src/app/MachineDetailView.tsx:276-279"
+          ]
+        },
+        {
+          id: "HIGH-04",
+          severity: "high",
+          areas: ["ui", "sse"],
+          title: "Normal RunView Has Zero Polling & Zero Domain-Event Refresh on Healthy SSE",
+          failureMode: "Once past bootstrap and runtime prepare, RunView never polls view.refresh() and refreshes REST state ONLY on SSE disconnect+reconnect or user button clicks. Even onControlBlocked only populates blockedLiveMsgs, which detectModelError and detectConfigError ignore while stale run.status === 'running'.",
+          trigger: "Keep a running campaign open in normal RunView while attempts complete, champions promote, Needs open, or the run pauses over a healthy SSE connection.",
+          fix: "Trigger a debounced view.refresh() in useRunLiveStream whenever persisted domain events (attempt.*, need.*, run.status_changed, run.campaign_updated, control.blocked/completed) arrive on SSE, plus a low-frequency visible-tab safety poll.",
+          citations: [
+            "packages/ui/src/app/RunView.tsx:232,1781-1825",
+            "packages/ui/src/app/useRunLiveStream.ts:108-132",
+            "packages/ui/src/app/run-config-errors.ts:150"
+          ]
+        },
+        {
+          id: "HIGH-05",
+          severity: "high",
+          areas: ["needs", "ui"],
+          title: "Need Resolution Asymmetries (override No-Resume, Goal audit_hold Unpromotable, Permanent Stall)",
+          failureMode: "(1) runtime.ts:3443 omits 'override' from paused-run auto-resume despite reduce.ts:789 treating it as releasing. (2) infra_paused sets run.status='running' directly in reduce.ts:102, bypassing hasRemainingOpen. (3) Approving audit_hold only sets status='judged', and Goal Mode hides the Promote button in RunView. (4) Both decline and dismiss decline held attempts. (5) Dismissing research_oscillation permanently stalls the hypothesis. (6) RunView labels audit_hold 'Blocked' while HomeView calls all Needs 'Non-blocking'.",
+          trigger: "Resolve a paused run's Need via 'override', approve a Goal Mode audit_hold, or dismiss a research_oscillation Need.",
+          fix: "Include 'override' in runtime.ts:3443, gate infra_paused auto-resume on zero remaining blocking needs, expose Promote for judged Goal attempts, add hypothesis un-stall recovery, and unify blocking Need classification across HomeView and RunView.",
+          citations: [
+            "packages/core/src/machine/reduce.ts:96-120,238-254,785-800",
+            "packages/control/src/runtime.ts:3433-3468",
+            "packages/ui/src/app/RunView.tsx:1084-1089,2169,3643-3665",
+            "packages/ui/src/app/HomeView.tsx:269"
+          ]
+        },
+        {
+          id: "HIGH-06",
+          severity: "high",
+          areas: ["advisors"],
+          title: "Fail-Open Plain-Text Fallback in Auditor & Reviewer Advisors",
+          failureMode: "When an auditor or reviewer LLM skips submit_advisor_output and outputs prose (even prose describing benchmark gaming or critical defects), advisors.ts:543 synthesizes finding = { kind: 'note', summary }, which both evaluateAuditFinding and goal_review_panel treat as passing / non-blocking.",
+          trigger: "Auditor or Goal reviewer returns plain text without invoking submit_advisor_output or returning a parseable JSON object.",
+          fix: "Fail closed on unparsed auditor/reviewer responses: retry once with an explicit tool-use prompt or open an audit_hold / fail the review instead of synthesizing kind:'note'.",
+          citations: [
+            "packages/control/src/engine/advisors.ts:541-545",
+            "packages/control/src/engine/scheduler.ts:1566",
+            "packages/core/src/machine/breakers.ts:247"
+          ]
+        },
+        {
+          id: "MED-03",
+          severity: "medium",
+          areas: ["sse", "ui"],
+          title: "SSE Reconnect Turn Duplication, Bootstrap ID Collision, Phantom Lane & Dual EventSource",
+          failureMode: "(1) In-place delta coalescing mutates target.entry.seq -> SSE reconnect marks turn 'interrupted' then replays coalesced entry as a duplicate turn. (2) Server preserves TAIL (>256 KiB) while UI preserves HEAD (>64 KiB). (3) BootstrapView deduplicates server BootstrapLogBuffer.#seq against client ++liveSeq. (4) Un-cleared bootstrap harness events create a phantom 'Agent' lane in RunView. (5) Dual EventSource during runtime prepare + un-deduped .job snapshot replay. (6) BootstrapView wipes unsaved user edits whenever proposal object reference changes.",
+          trigger: "Drop & reconnect SSE mid-turn, confirm bootstrap into running, prepare runtime with reconnect, or trigger a parent refresh during awaiting_confirmation.",
+          fix: "Keep immutable seq or turn-segment IDs in RunLiveBuffer, namespace BootstrapLogBuffer IDs separately from client liveSeq, clear runLiveBuffer on bootstrap_confirmed, share one EventSource in RunView, and key BootstrapView draft resets on proposal version rather than object identity.",
+          citations: [
+            "packages/control/src/engine/live-buffer.ts:85-91,163-177,246-267",
+            "packages/control/src/runtime.ts:3408-3410",
+            "packages/ui/src/app/agentThreadReducer.ts:850-864,1541-1557,2041-2084",
+            "packages/ui/src/app/BootstrapView.tsx:394-445",
+            "packages/ui/src/app/RunView.tsx:662-698,1818-1825"
+          ]
+        },
+        {
+          id: "MED-04",
+          severity: "medium",
+          areas: ["directives", "advisors", "ui"],
+          title: "Directives Leakage, Prompt-Only AVOID, advisor.completed Dedup Clash & Model Inheritance",
+          failureMode: "(1) Dismissed/expired directives stay in activeDirectives and are read by advisors.ts and planner. (2) Operator directives impersonate strategist and double-render in LiveTrace. (3) AVOID pathPattern/condition have zero tool-level enforcement; SteerPanel omits inputs for both. (4) Live summary & persisted advisor.completed collide on sem:advisor.completed:<role>:<tid>:<2s>, dropping full finding & directives. (5) teachers[0] silently overrides auditor/strategist/reviewer models; goal_review_panel bypasses cooldown & config auditTimeoutMs. (6) blockRun custom Need dedupe silently drops a 2nd failure's summary.",
+          trigger: "Dismiss a directive while advisors run, add an AVOID rule, complete any advisor turn while viewing LiveTrace, configure teachers[0], or hit two consecutive custom failures.",
+          fix: "Filter dismissedDirectiveIds + expiresAt everywhere (or emit a real directive.removed event), distinguish operator directives from strategist, enforce AVOID pathPattern mechanically if intended, merge live/persisted advisor.completed payloads, inherit non-teacher advisors from roles.advisor, and key custom Needs by failure category.",
+          citations: [
+            "packages/control/src/door/run-data.ts:496-520",
+            "packages/control/src/engine/advisors.ts:361-366,548-555",
+            "packages/control/src/engine/scheduler.ts:471-498,552-655,1546-1565",
+            "packages/core/src/machine/state.ts:259-263",
+            "packages/ui/src/app/agentThreadReducer.ts:1623-1625",
+            "packages/control/src/runtime.ts:1182"
+          ]
+        },
+        {
+          id: "VER-02",
+          severity: "verified",
+          areas: ["advisors", "needs"],
+          title: "Verified Fix (923b939f): evaluateAuditFinding Strictly Guards ev.role === 'auditor'",
+          failureMode: "Confirmed sound: Goal reviewer, teacher, combiner, and strategist completions cannot clear run.pendingAudits or open audit_hold Needs on attempts.",
+          trigger: "Any advisor.completed event where ev.role !== 'auditor'.",
+          fix: "Invariant holds in breakers.ts:241 (`if (ev.role !== 'auditor') return { run }`). Additionally, auditor and reviewer KB bridges enforce READ_ONLY_ROLES and strip worker notes across search, read, and briefs.",
+          citations: [
+            "packages/core/src/machine/breakers.ts:241",
+            "packages/control/src/engine/kb-bridge.ts:68,142,187,236,389"
+          ]
+        },
+        {
+          id: "VER-05",
+          severity: "verified",
+          areas: ["needs", "sse", "advisors"],
+          title: "Verified Invariant: Structural Exclusion of Internal Principals (run_worker / run_advisor)",
+          failureMode: "Confirmed sound: checkPolicyAccess and assertNotInternalCaller structurally deny internal run_worker and run_advisor principals across Door actions, REST routes, MCP, and SSE /v1/runs/:runId/live with 403 FORBIDDEN regardless of grant.",
+          trigger: "Any Door, REST, MCP, or SSE live request carrying a run_worker or run_advisor caller/grant principal.",
+          fix: "Invariant holds in policy/evaluate.ts:10-11,48-49 and rest.ts:640,926-931.",
+          citations: [
+            "packages/core/src/policy/evaluate.ts:10-11,48-49",
+            "packages/control/src/door/rest.ts:640,926-931"
+          ]
+        }
+      ];
+
+      function severityLabel(sev) {
+        if (sev === "critical") return "Critical";
+        if (sev === "high") return "High";
+        if (sev === "medium") return "Medium";
+        return "Verified";
+      }
+
+      function severityDot(sev) {
+        if (sev === "critical") return "dot-wrong";
+        if (sev === "high") return "dot-needs";
+        if (sev === "medium") return "dot-working";
+        return "dot-ok";
+      }
+
+      function renderFindings() {
+        var list = document.getElementById("advisors-findings-list");
+        if (!list) return;
+        var html = "";
+        for (var i = 0; i < FINDINGS.length; i++) {
+          var f = FINDINGS[i];
+          var areaTags = "";
+          for (var a = 0; a < f.areas.length; a++) {
+            areaTags += '<span class="tag tag-neutral">' + esc(f.areas[a]) + "</span>";
+          }
+          var cites = '<div class="cite-list">';
+          for (var c = 0; c < f.citations.length; c++) {
+            cites += '<button type="button" class="cite-pill" data-cite="' + esc(f.citations[c]) + '" title="Copy citation">' + esc(f.citations[c]) + "</button>";
+          }
+          cites += "</div>";
+
+          html +=
+            '<article class="finding-card" data-filter-item data-severity="' + esc(f.severity) + '" data-area="' + esc(f.areas.join(" ")) + '">' +
+              '<div class="finding-head">' +
+                '<div class="finding-head-left">' +
+                  '<span class="tag tag-' + esc(f.severity) + '"><span class="dot ' + severityDot(f.severity) + '"></span>' + severityLabel(f.severity) + "</span>" +
+                  '<span class="finding-id">' + esc(f.id) + "</span>" +
+                  '<span class="finding-title">' + esc(f.title) + "</span>" +
+                "</div>" +
+                '<div class="finding-head-right">' + areaTags + "</div>" +
+              "</div>" +
+              '<div class="finding-body">' +
+                '<div class="finding-col"><div class="finding-col-label">' + (f.severity === "verified" ? "Verified Property" : "Failure Mode / Risk") + "</div><p>" + esc(f.failureMode) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (f.severity === "verified" ? "Scope / Path" : "Trigger / Mechanism") + "</div><p>" + esc(f.trigger) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (f.severity === "verified" ? "Verification Notes" : "Recommended Fix") + "</div><p>" + esc(f.fix) + "</p></div>" +
+              "</div>" +
+              '<div class="finding-foot">' +
+                cites +
+                '<a class="btn btn-sm" href="index.html#risk-ledger">Master Ledger &rarr;</a>' +
+              "</div>" +
+            "</article>";
+        }
+        list.innerHTML = html;
+      }
+
+      document.addEventListener("DOMContentLoaded", function () {
+        renderNeedsMatrix();
+        renderFindings();
+
+        if (window.ThermiteDiagrams) {
+          window.ThermiteDiagrams.mountStateGraph("#advisor-state-graph", ADVISOR_GRAPH);
+          window.ThermiteDiagrams.mountStateGraph("#needs-state-graph", NEEDS_GRAPH);
+          window.ThermiteDiagrams.mountStateGraph("#directives-state-graph", DIRECTIVES_GRAPH);
+          window.ThermiteDiagrams.mountSequence("#sse-sequence", SSE_SEQUENCE);
+          window.ThermiteDiagrams.mountStateGraph("#ui-routing-graph", UI_ROUTING_GRAPH);
+          window.ThermiteDiagrams.mountStepper("#ui-drift-stepper", UI_DRIFT_STEPPER);
+          window.ThermiteDiagrams.initDeclarative();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

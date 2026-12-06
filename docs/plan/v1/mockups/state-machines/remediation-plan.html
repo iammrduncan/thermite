@@ -1,0 +1,1087 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Thermite v1 · Zero-Dependency Effect-Inspired Remediation Plan</title>
+  <link rel="stylesheet" href="shared.css" />
+  <script src="shared.js"></script>
+</head>
+<body data-page="plan">
+  <header data-shell-nav></header>
+
+  <div class="page-shell">
+    <aside class="toc-sidebar" data-shell-toc aria-label="On this page"></aside>
+
+    <main class="page-main">
+      <nav class="toc-mobile" data-shell-toc-mobile aria-label="Jump to section"></nav>
+
+      <header class="page-header">
+        <h1>Zero-Dependency Effect-Inspired Architecture &amp; Remediation Plan</h1>
+        <p class="page-lead">
+          Architectural decision notes and phased remediation roadmap for all 29 active audit
+          findings: adopting the highest-leverage ideas from Effect-TS (exhaustive effect execution,
+          structured concurrency scopes, injectable clocks/leases, and explicit state unions) in
+          ~180 lines of plain ESM TypeScript with <strong>zero new npm dependencies</strong>.
+        </p>
+        <div class="page-meta-row">
+          <span class="page-meta-item"><span class="dot dot-ok"></span>0 new dependencies (`@thermite/core` stays Zod-only)</span>
+          <span class="page-meta-item"><span class="dot dot-accent"></span>4 Effect-TS patterns distilled to plain TS</span>
+          <span class="page-meta-item"><span class="dot dot-wrong"></span>5 Critical · 14 High · 10 Medium findings mapped</span>
+        </div>
+      </header>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-ok"></span>New npm Deps</div>
+          <div class="kpi-value">0</div>
+          <div class="kpi-sub">Standard Node 22 ESM + Zod</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-accent"></span>Borrowed Patterns</div>
+          <div class="kpi-value">4</div>
+          <div class="kpi-sub">Router · Scope · Clock · Unions</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-working"></span>Core Helper Budget</div>
+          <div class="kpi-value">~180</div>
+          <div class="kpi-sub">LOC of zero-dep runtime primitives</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-wrong"></span>Findings Addressed</div>
+          <div class="kpi-value">29 / 29</div>
+          <div class="kpi-sub">Phased P0 &rarr; P1 &rarr; P2 &rarr; P3</div>
+        </div>
+      </div>
+
+      <!-- SECTION 1: Decision Record -->
+      <section class="section" id="decision-record" data-toc-label="Decision Notes">
+        <div class="section-head">
+          <h2>Architectural Decision Notes: What We Borrow vs. What We Skip</h2>
+        </div>
+        <p class="section-desc">
+          Why we are <strong>not</strong> adding <code>effect</code> as a dependency, and why
+          extracting four specific architectural primitives solves the real failure modes exposed in
+          our audit without imposing a framework rewrite or raising the bar for open-source
+          contributors and plugin authors.
+        </p>
+
+        <div class="callout callout-good">
+          <span class="dot dot-ok callout-dot"></span>
+          <div class="callout-body">
+            <div class="callout-title">Core Diagnosis from the 35-Item State-Machine Audit</div>
+            <code>@thermite/core</code> already uses an Elm / Sans-I/O pure reducer
+            (<code>reduce(state, event, now) =&gt; { state, effects }</code>). The majority of our
+            Critical &amp; High bugs were <em>not</em> caused by missing monadic combinators — they
+            were caused by (1) split effect executors silently dropping 3 of 8 <code>Effect</code>
+            variants, (2) 14 scattered RAM <code>Map</code>/<code>Set</code> flags standing in for
+            an explicit coordinator state machine, (3) an unwired <code>clock.tick</code> timer and
+            missing JetStream lease heartbeats, and (4) RAM-only state wiped on restart.
+          </div>
+        </div>
+
+        <div class="callout callout-working" style="margin-top: 14px;">
+          <span class="dot dot-working callout-dot"></span>
+          <div class="callout-body">
+            <div class="callout-title">Hill-Climb Sequential Off-Ramp Note (Owner Decision)</div>
+            Keep <strong>4 blocks minimum to promote</strong> (<code>AB, BA, AB, BA</code>; smallest balanced count past the Student's <em>t</em> cliff), add a <strong>futility/regression off-ramp after every 2 balanced blocks</strong> (Block 2 drops obvious regressions/flat patches early with <em>zero</em> false-positive penalty since Block 2 never promotes, keeping <code>looks = 1</code> at Block 4), and expose an optional <strong>Advanced <code>maxBlocks</code></strong> setting (default <code>4</code>, even steps <code>4 / 6 / 8</code>) that extends only <em>inconclusive</em> candidates by +2 balanced blocks with Bonferroni <code>looks = (maxBlocks - 2) / 2</code> correction.
+          </div>
+        </div>
+
+        <div class="callout callout-working" style="margin-top: 10px;">
+          <span class="dot dot-working callout-dot"></span>
+          <div class="callout-body">
+            <div class="callout-title">Multi-Lane Parallel Research Note (Owner Decision)</div>
+            Replace Research Mode's single-session fast-path with <strong>parallel hypothesis/question lanes</strong> (each lane owns a child <code>TaskScope</code> and independent <code>HypothesisState</code>, optionally assigned different models via <code>models.lanes</code> or adversarial stances to <strong>break groupthink</strong>). Lanes share the SSRF-checked source archive / KB, run real multi-round <code>support | refute | inconclusive</code> loops up to <code>maxRounds</code> so Breaker 5 freezes only an oscillating hypothesis while siblings continue, and converge in a final verbatim-citation synthesis pass.
+          </div>
+        </div>
+
+        <div class="callout callout-good" style="margin-top: 10px;">
+          <span class="dot dot-ok callout-dot"></span>
+          <div class="callout-body">
+            <div class="callout-title">Execution Sequence: Runs Immediately After <code>feedback-issue-124.md</code></div>
+            <strong>Phase <code>feedback-issue-124.md</code> builds first</strong> and already absorbs the UI/SSE/prepare-stage portions of <code>HIGH-04</code> (throttled <code>RunView</code> refresh on domain SSE events), <code>HIGH-12</code> / <code>MED-08</code> (holding <code>prepare_runtime</code> <code>stage=ready</code> at <code>verify_wall</code> without prematurely clearing <code>pendingArtifactSync</code>), <code>MED-03</code> (monotonic <code>RunLiveBuffer</code> <code>seq</code> + disabling dual <code>EventSource</code> during prepare + bootstrap turn isolation), and <code>MED-04</code> (live vs. persisted <code>advisor.completed</code> dedup). This plan then executes P0&ndash;P3 cleanly on top with zero merge churn.
+          </div>
+        </div>
+
+        <div class="table-wrap" style="margin-top: 16px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Effect-TS Concept</th>
+                <th>Decision</th>
+                <th>Thermite Zero-Dep Equivalent</th>
+                <th>Audit Findings Eliminated</th>
+                <th>Engineering Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Typed Effects Interpreter</strong></td>
+                <td><span class="tag tag-good">Adopt (Plain TS)</span></td>
+                <td>Single exhaustive <code>executeEffect(ef: Effect)</code> with <code>assertNever(ef)</code> bound to <code>ControlRecord</code></td>
+                <td><code>CRIT-03</code>, <code>CRIT-04</code>, <code>MED-09</code></td>
+                <td>Closes split between <code>writer.ts</code>, <code>runtime.ts:onEffect</code>, and <code>scheduler.ts</code>; every caller (REST, MCP, NATS, scheduler) gets identical <code>git-sync</code> and advisor dispatch.</td>
+              </tr>
+              <tr>
+                <td><strong>Structured Fibers &amp; <code>Scope</code></strong></td>
+                <td><span class="tag tag-good">Adopt (Plain TS)</span></td>
+                <td><code>TaskScope</code> (~55 LOC over <code>AbortController</code> + child registry + <code>Promise.allSettled</code>)</td>
+                <td><code>HIGH-11</code>, <code>MED-07</code>, <code>CRIT-01</code></td>
+                <td>Parent run scope owns per-lane child scopes + <code>clock.tick</code> loop + shutdown drain. Killing or switching an epoch aborts every child cleanly without wiping sibling lanes.</td>
+              </tr>
+              <tr>
+                <td><strong><code>Clock</code> &amp; <code>Schedule</code></strong></td>
+                <td><span class="tag tag-good">Adopt (Plain TS)</span></td>
+                <td>Injectable <code>Clock</code> interface + 5s scoped <code>clock.tick</code> loop + runner <code>withWorkingLease()</code></td>
+                <td><code>CRIT-01</code>, <code>HIGH-09</code>, <code>MED-02</code></td>
+                <td>Activates offline heartbeat transitions, <code>audit_timeout</code>, reducer job deadlines, directive TTL pruning, and JetStream <code>msg.working()</code> keepalives — testable with deterministic fake clocks.</td>
+              </tr>
+              <tr>
+                <td><strong>Explicit State &amp; Typed Results</strong></td>
+                <td><span class="tag tag-good">Adopt (Plain TS)</span></td>
+                <td><code>RunCoordinatorSlot</code> discriminated union + <code>{ ok: true, value } | { ok: false, error }</code> on boundary calls</td>
+                <td><code>HIGH-02</code>, <code>HIGH-06</code>, <code>HIGH-11</code>, <code>HIGH-12</code></td>
+                <td>Makes coordinator transitions, fail-closed advisor parsing, and promotion return contracts compiler-checked instead of boolean-flag guesswork.</td>
+              </tr>
+              <tr>
+                <td><strong><code>effect/Schema</code></strong></td>
+                <td><span class="tag tag-neutral">Skip</span></td>
+                <td>Keep <strong>Zod</strong> (already the sole dep in <code>@thermite/core</code>)</td>
+                <td>&mdash;</td>
+                <td><code>CORE_ACTIONS</code> (59 actions), OpenAPI, MCP JSON Schema, CLI flags, and <code>ThermiteClient</code> all derive from Zod. Replacing Zod adds huge churn for zero functional gain.</td>
+              </tr>
+              <tr>
+                <td><strong><code>Effect.gen</code> / <code>yield*</code> Runtime</strong></td>
+                <td><span class="tag tag-neutral">Skip</span></td>
+                <td>Keep native Node 22 <code>async</code> / <code>await</code> + <code>AbortSignal</code></td>
+                <td>&mdash;</td>
+                <td>Preserves readable stack traces during live NATS/Podman/GPU debugging and keeps <code>PluginApi</code> idiomatic for outside contributors.</td>
+              </tr>
+              <tr>
+                <td><strong><code>Layer</code> / <code>Context.Tag</code> DI</strong></td>
+                <td><span class="tag tag-neutral">Skip</span></td>
+                <td>Keep explicit dependency objects (<code>deps: { record, bus, clock, scope }</code>)</td>
+                <td>&mdash;</td>
+                <td>Already clean and explicit across Control tests and in-process PGlite harnesses; avoids container boilerplate.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 2: Exhaustive Effect Router -->
+      <section class="section" id="effect-router" data-toc-label="Effect Router">
+        <div class="section-head">
+          <h2>Target Pattern 1: Single Exhaustive <code>executeEffect</code> Router</h2>
+        </div>
+        <p class="section-desc">
+          Today, <code>writer.ts</code> only handles <code>persist_pg</code>, <code>publish_nats</code>,
+          <code>dispatch_job</code>, <code>cancel_job</code>, and <code>notify_live</code> —
+          silently dropping <code>trigger_advisor</code>, <code>sync_git</code>, and
+          <code>invoke_harness_turn</code> unless the caller happened to go through
+          <code>scheduler.ts:724</code>. Consolidating all 8 <code>Effect</code> kinds behind one
+          compiler-exhaustive router eliminates split-brain execution across Door, NATS, and Scheduler.
+        </p>
+        <div id="target-router-graph"></div>
+      </section>
+
+      <!-- SECTION 3: Explicit Coordinator Slot -->
+      <section class="section" id="coordinator-slot" data-toc-label="Coordinator Slot">
+        <div class="section-head">
+          <h2>Target Pattern 2: Explicit <code>RunCoordinatorSlot</code> &amp; Scoped Lanes</h2>
+        </div>
+        <p class="section-desc">
+          Replaces the scattered RAM collections in <code>packages/control/src/runtime.ts</code>
+          (<code>activeRuns</code>, <code>pendingRestarts</code>, <code>runTurnControllers</code>,
+          <code>pendingBootstrapRestarts</code>) with one explicit state union per run, nested
+          <code>TaskScope</code> per lane, and persisted restart checkpoints for A/A calibration and
+          runner volume inventories.
+        </p>
+        <div id="coordinator-slot-graph"></div>
+      </section>
+
+      <!-- SECTION 4: Clock & JetStream Leases -->
+      <section class="section" id="clock-leases" data-toc-label="Clock &amp; Leases">
+        <div class="section-head">
+          <h2>Target Pattern 3: Injectable <code>Clock</code>, <code>clock.tick</code> &amp; JetStream Leases</h2>
+        </div>
+        <p class="section-desc">
+          Two lightweight scoped loops — a 5-second <code>clock.tick</code> loop on Control's root
+          <code>TaskScope</code> and a 10-second <code>msg.working()</code> lease loop inside the
+          Runner's job scope — fix dead timeouts, stale runner detection, directive TTL pruning, and
+          30-second JetStream redelivery storms.
+        </p>
+        <div id="clock-lease-sequence"></div>
+      </section>
+
+      <!-- SECTION 5: Zero-Dep TypeScript Blueprints -->
+      <section class="section" id="blueprints" data-toc-label="TS Blueprints">
+        <div class="section-head">
+          <h2>Zero-Dependency TypeScript Blueprints (~180 LOC Total)</h2>
+        </div>
+        <p class="section-desc">
+          Concrete implementation sketches for the four runtime primitives. All four compile under
+          Node 22 <code>--experimental-strip-types</code> with zero external imports and preserve
+          <code>packages/core</code> Sans-I/O purity.
+        </p>
+
+        <div data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="Blueprint tabs">
+            <button type="button" class="tab-btn active" data-tab-btn="bp-scope" role="tab" aria-selected="true">1. TaskScope (~55 LOC)</button>
+            <button type="button" class="tab-btn" data-tab-btn="bp-router" role="tab" aria-selected="false">2. Exhaustive executeEffect</button>
+            <button type="button" class="tab-btn" data-tab-btn="bp-slot" role="tab" aria-selected="false">3. RunCoordinatorSlot</button>
+            <button type="button" class="tab-btn" data-tab-btn="bp-clock" role="tab" aria-selected="false">4. Clock &amp; working() Lease</button>
+          </div>
+
+          <div class="tab-panel active" data-tab-panel="bp-scope">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title"><span class="dot dot-accent"></span>packages/control/src/lib/task-scope.ts (Proposed)</span>
+                <span class="tag tag-good">Replaces ad-hoc AbortController maps</span>
+              </div>
+              <div class="card-body">
+                <p>Structured concurrency in plain TypeScript: every background loop, lane worker, advisor turn, or timer registers on a parent scope. Calling <code>scope.close(reason)</code> aborts all nested scopes and awaits full settlement — zero leaked fibers, zero sibling-lane controller clobbering (<code>HIGH-11</code>).</p>
+<pre class="code-block">export interface TaskScope {
+  readonly signal: AbortSignal;
+  fork(label: string): TaskScope;
+  spawn(label: string, fn: (signal: AbortSignal) =&gt; Promise&lt;void&gt;): Promise&lt;void&gt;;
+  interval(label: string, ms: number, fn: (signal: AbortSignal) =&gt; Promise&lt;void&gt;): void;
+  close(reason?: string): Promise&lt;void&gt;;
+}
+
+export function createTaskScope(parent?: AbortSignal): TaskScope {
+  const ac = new AbortController();
+  const children = new Set&lt;TaskScope&gt;();
+  const tasks = new Set&lt;Promise&lt;void&gt;&gt;();
+  const onParentAbort = () =&gt; ac.abort(parent?.reason ?? "parent_aborted");
+  if (parent) {
+    if (parent.aborted) onParentAbort();
+    else parent.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  return {
+    signal: ac.signal,
+    fork(_label) {
+      const child = createTaskScope(ac.signal);
+      children.add(child);
+      return child;
+    },
+    spawn(_label, fn) {
+      if (ac.signal.aborted) return Promise.resolve();
+      const p = Promise.resolve()
+        .then(() =&gt; fn(ac.signal))
+        .finally(() =&gt; tasks.delete(p));
+      tasks.add(p);
+      return p;
+    },
+    interval(label, ms, fn) {
+      this.spawn(label, async (sig) =&gt; {
+        while (!sig.aborted) {
+          await sleepAbortable(ms, sig);
+          if (sig.aborted) break;
+          await fn(sig);
+        }
+      });
+    },
+    async close(reason = "scope_closed") {
+      if (!ac.signal.aborted) ac.abort(reason);
+      parent?.removeEventListener("abort", onParentAbort);
+      await Promise.allSettled([...children].map((c) =&gt; c.close(reason)));
+      await Promise.allSettled([...tasks]);
+      children.clear();
+    },
+  };
+}</pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="bp-router">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title"><span class="dot dot-accent"></span>packages/control/src/record/effect-router.ts (Proposed)</span>
+                <span class="tag tag-critical">Eliminates CRIT-03 &amp; CRIT-04</span>
+              </div>
+              <div class="card-body">
+                <p>One authoritative interpreter invoked by <code>createControlRecord</code> after <code>persistPg</code> succeeds. TypeScript's <code>assertNever(ef)</code> guarantees that adding a 9th <code>Effect</code> kind fails <code>npm run typecheck</code> until wired everywhere — eliminating dropped <code>sync_git</code> on manual <code>promotions.approve</code> and dropped Breaker 2 <code>teacher</code> triggers.</p>
+<pre class="code-block">function assertNever(x: never): never {
+  throw new Error(`Unhandled Effect kind: ${JSON.stringify(x)}`);
+}
+
+export function createEffectRouter(deps: EffectRouterDeps) {
+  return async function executeEffect(ef: Effect, state: ControlState): Promise&lt;void&gt; {
+    switch (ef.kind) {
+      case "persist_pg":
+        return; // Already committed atomically before post-commit effects fire
+      case "publish_nats":
+        return deps.bus.publishEvent(ef.subject, ef.payload, {
+          msgId: ef.msgId,
+          headers: ef.headers,
+        });
+      case "dispatch_job":
+        // Single enrichment gate: rejects/hydrates bare rejudge specs (CRIT-04)
+        return deps.jobs.dispatchEnriched(ef.machineId, ef.job, state);
+      case "cancel_job":
+        return deps.bus.cancelJob(ef.machineId, ef.jobId, ef.reason);
+      case "notify_live":
+        return deps.live.publish(ef);
+      case "trigger_advisor":
+        // Always runs under run's TaskScope with AbortSignal.timeout(ef.deadlineAt - now)
+        return deps.advisors.enqueue(ef, state);
+      case "sync_git":
+        // Fires identically for auto-promote AND manual promotions.approve (CRIT-03)
+        return deps.gitSync.enqueue(ef, state);
+      case "invoke_harness_turn":
+        return deps.harness.enqueue(ef, state);
+      default:
+        return assertNever(ef);
+    }
+  };
+}</pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="bp-slot">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title"><span class="dot dot-accent"></span>packages/control/src/runtime.ts — RunCoordinatorSlot (Proposed)</span>
+                <span class="tag tag-high">Eliminates HIGH-11 &amp; MED-07</span>
+              </div>
+              <div class="card-body">
+                <p>Replaces separate <code>activeRuns</code>, <code>pendingRestarts</code>, and shared <code>runTurnControllers</code> maps with a single discriminated state machine per run. Each lane owns its own child <code>TaskScope</code> so finishing one lane turn never wipes a sibling lane's abort handle, and resolving a lane's <code>build_loop</code> need respawns ONLY that paused lane.</p>
+<pre class="code-block">export type RunCoordinatorSlot =
+  | { phase: "idle" }
+  | {
+      phase: "running";
+      epoch: number;
+      topologyKey: string;
+      runScope: TaskScope;
+      lanes: Map&lt;string, { laneScope: TaskScope; activeTurn?: AbortController }&gt;;
+      restartQueued: boolean;
+    }
+  | {
+      phase: "draining";
+      runScope: TaskScope;
+      restartAfterDrain: boolean;
+      done: Promise&lt;void&gt;;
+    };
+
+// Restart-durable state moves out of RAM Maps into persisted RunState / PG:
+// 1. RunState.aaCalibratedEpoch?: number       (replaces RAM calibrateAARuns Set)
+// 2. RunState.startedAt?: number               (replaces RAM startedAt for maxDurationMs)
+// 3. Runner startup scans `podman volume ls --filter label=thermite.managed=true`
+//    to rebuild volume inventory instead of starting empty (HIGH-07)</pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="bp-clock">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title"><span class="dot dot-accent"></span>Clock Loop (Control) + JetStream working() Lease (Runner)</span>
+                <span class="tag tag-critical">Eliminates CRIT-01 &amp; HIGH-09</span>
+              </div>
+              <div class="card-body">
+                <p>Control runs one 5-second <code>clock.tick</code> interval on its root <code>TaskScope</code> (with restart grace window so enrolled runners don't flap <code>offline</code> on tick #1). On the Runner side, wrapping job execution in <code>withWorkingLease(msg, scope)</code> calls <code>msg.working()</code> every 10s so long CUDA/Zig builds never trigger JetStream's 30s redelivery timer.</p>
+<pre class="code-block">// Control (packages/control/src/runtime.ts)
+export interface Clock { now(): number; }
+
+const bootGraceUntil = clock.now() + DEFAULT_HEARTBEAT_TIMEOUT_MS;
+rootScope.interval("control-clock-tick", 5_000, async () =&gt; {
+  const now = clock.now();
+  if (now &lt; bootGraceUntil) return; // Avoid restart flap (HIGH-08)
+  await record.dispatch({ type: "clock.tick", now });
+});
+
+// Runner (packages/runner/src/worker.ts)
+async function withWorkingLease&lt;T&gt;(
+  msg: JsMsg,
+  jobScope: TaskScope,
+  run: (signal: AbortSignal) =&gt; Promise&lt;T&gt;,
+): Promise&lt;T&gt; {
+  const lease = jobScope.fork("js-working-lease");
+  lease.interval("js-working", 10_000, async () =&gt; { msg.working(); });
+  try {
+    return await run(jobScope.signal);
+  } finally {
+    await lease.close("job_settled");
+  }
+}</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 6: Before vs After Walkthrough -->
+      <section class="section" id="before-after" data-toc-label="Before vs. After">
+        <div class="section-head">
+          <h2>Before vs. After: How the 4 Primitives Close Our Worst Failure Cascades</h2>
+        </div>
+        <p class="section-desc">
+          Step through five real production hazards from the audit ledger and compare today's
+          implicit behavior against the post-remediation zero-dependency contract.
+        </p>
+        <div id="before-after-stepper"></div>
+      </section>
+
+      <!-- SECTION 7: Complete P0-P3 Remediation Roadmap -->
+      <section class="section" id="remediation-matrix" data-toc-label="P0-P3 Roadmap">
+        <div class="section-head">
+          <h2>Complete Phased Remediation Roadmap (All 29 Active Findings)</h2>
+        </div>
+        <p class="section-desc">
+          Every Critical (5), High (14), and Medium (10) finding from the
+          <a href="index.html#risk-ledger">Master Risk Ledger</a> mapped to an execution phase,
+          borrowed pattern, exact target file(s), and required regression test. Filter by phase,
+          severity, or pattern.
+        </p>
+
+        <div id="roadmap-table-wrap" data-filter-table>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Search finding ID, title, file path, or pattern..." aria-label="Search remediation roadmap" />
+            <div class="chip-group" data-filter-group="phase" role="group" aria-label="Filter by phase">
+              <span class="chip-group-label">Phase</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (29)</button>
+              <button type="button" class="chip-btn" data-filter-value="p0" aria-pressed="false">P0 Security &amp; Silent Drops (6)</button>
+              <button type="button" class="chip-btn" data-filter-value="p1" aria-pressed="false">P1 State &amp; Durability (9)</button>
+              <button type="button" class="chip-btn" data-filter-value="p2" aria-pressed="false">P2 Wire &amp; Runner (7)</button>
+              <button type="button" class="chip-btn" data-filter-value="p3" aria-pressed="false">P3 Modes, Advisors &amp; UI (7)</button>
+            </div>
+            <div class="chip-group" data-filter-group="severity" role="group" aria-label="Filter by severity">
+              <span class="chip-group-label">Severity</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="critical" aria-pressed="false">Critical (5)</button>
+              <button type="button" class="chip-btn" data-filter-value="high" aria-pressed="false">High (14)</button>
+              <button type="button" class="chip-btn" data-filter-value="medium" aria-pressed="false">Medium (10)</button>
+            </div>
+            <div class="chip-group" data-filter-group="pattern" role="group" aria-label="Filter by pattern">
+              <span class="chip-group-label">Pattern</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="router" aria-pressed="false">Effect Router</button>
+              <button type="button" class="chip-btn" data-filter-value="scope" aria-pressed="false">TaskScope</button>
+              <button type="button" class="chip-btn" data-filter-value="clock" aria-pressed="false">Clock &amp; Lease</button>
+              <button type="button" class="chip-btn" data-filter-value="durable" aria-pressed="false">Durable State</button>
+              <button type="button" class="chip-btn" data-filter-value="guard" aria-pressed="false">Reducer / Guard</button>
+            </div>
+            <span class="filter-count" data-table-count></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Phase</th>
+                  <th>Severity</th>
+                  <th>Finding &amp; Fix Summary</th>
+                  <th>Pattern</th>
+                  <th>Target Files</th>
+                  <th>Verification Test</th>
+                </tr>
+              </thead>
+              <tbody id="roadmap-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <footer data-shell-footer></footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      /* --------------------------------------------------------------------
+         1. Target Pattern 1: Exhaustive executeEffect Router Graph
+         -------------------------------------------------------------------- */
+      var ROUTER_SPEC = {
+        title: "Unified Post-Commit Exhaustive Effect Router (Zero-Dep)",
+        subtitle: "Single writer -> reduce() -> persistPg() -> executeEffect(ef: never) -> TaskScope",
+        viewBox: [0, 0, 1020, 460],
+        groups: [
+          { id: "g-entry", label: "Ingress (Single Path)", x: 14, y: 18, w: 224, h: 424 },
+          { id: "g-core", label: "Record & Core Reducer", x: 256, y: 18, w: 256, h: 424 },
+          { id: "g-exec", label: "Exhaustive Effect Router", x: 530, y: 18, w: 476, h: 424 }
+        ],
+        nodes: [
+          {
+            id: "door", label: "Door REST / MCP", sublabel: "PolicyGrant + runId check",
+            x: 30, y: 66, w: 192, h: 56, tone: "accent", badge: "CRIT-02",
+            details: {
+              summary: "All operator actions (including promotions.approve, attempts.rejudge, needs.resolve) verify scope against persisted entity runId before calling record.dispatch().",
+              invariants: ["needs.resolve verifies caller runId === need.runId", "No handler bypasses executeEffect"],
+              citations: ["packages/control/src/door/handlers.ts:3020-3048", "packages/core/src/api/actions.ts:1235-1255"]
+            }
+          },
+          {
+            id: "nats-in", label: "NATS / Runner Ingress", sublabel: "job.finished & heartbeat",
+            x: 30, y: 186, w: 192, h: 56, tone: "working", badge: "CRIT-03",
+            details: {
+              summary: "Single ingestion point for remote job.finished results (normalizing metrics once) so scheduler.ts never races server.ts:onJob and Breaker 2 teacher effects never vanish.",
+              invariants: ["One job.finished dispatch per jobId", "Normalized metrics stored once in ControlState"],
+              citations: ["packages/control/src/server.ts:440-465", "packages/control/src/engine/scheduler.ts:905-930"]
+            }
+          },
+          {
+            id: "clock-in", label: "Control Clock Loop", sublabel: "5s clock.tick (TaskScope)",
+            x: 30, y: 312, w: 192, h: 56, tone: "good", badge: "CRIT-01",
+            details: {
+              summary: "Scoped 5-second interval dispatches { type: 'clock.tick', now } after startup grace window, activating heartbeat timeouts, audit_timeout, job deadlines, and directive expiry.",
+              invariants: ["Respects boot grace window (no restart flap)", "Stops cleanly on rootScope.close()"],
+              citations: ["packages/control/src/runtime.ts:3840-3870", "packages/core/src/machine/reduce.ts:200-233"]
+            }
+          },
+          {
+            id: "record", label: "Single-Writer Record", sublabel: "Serialized tail + reduce()",
+            x: 274, y: 118, w: 220, h: 64, tone: "accent", badge: "Sans-I/O",
+            details: {
+              summary: "Applies pure reduce(state, event, now) under strict serial queue, guards terminal states, and checks seq monotonicity before persisting.",
+              invariants: ["Fail-loud on PG seq conflict (CRIT-05)", "No resurrection of closed/completed runs or retired machines (HIGH-01)"],
+              citations: ["packages/control/src/record/writer.ts:89-128", "packages/core/src/machine/reduce.ts:14-60"]
+            }
+          },
+          {
+            id: "pg", label: "PostgreSQL 18 Commit", sublabel: "events + diffProjections",
+            x: 274, y: 276, w: 220, h: 64, tone: "good", badge: "atomic",
+            details: {
+              summary: "Atomic transaction writes thermite_events + thermite_projections (including audit_timeout 'proceed' markers and persisted epoch/calibration fields) before post-commit effects run.",
+              invariants: ["Post-commit effects fire ONLY after SQL COMMIT", "Replay reconstructs identical ControlState"],
+              citations: ["packages/control/src/record/writer.ts:45-67"]
+            }
+          },
+          {
+            id: "router", label: "executeEffect(ef)", sublabel: "assertNever(ef) switch",
+            x: 548, y: 196, w: 196, h: 64, tone: "accent", badge: "8 / 8 wired",
+            details: {
+              summary: "Single compiler-exhaustive router handling every non-PG Effect kind returned by reduce(). Impossible for any caller to silently drop sync_git or trigger_advisor.",
+              invariants: ["Compiler rejects unhandled Effect kinds", "All async side effects spawn inside run/root TaskScope"],
+              citations: ["packages/core/src/machine/effects.ts:16-45", "packages/control/src/record/writer.ts:68-115"]
+            }
+          },
+          {
+            id: "ef-bus", label: "NATS & Enriched Jobs", sublabel: "publish · dispatch · cancel",
+            x: 786, y: 60, w: 204, h: 56, tone: "working", badge: "CRIT-04",
+            details: {
+              summary: "Hydrates rejudge jobs via engine.rejudgeAttempt (repoUrl, jobToken, runtime, command, devices) before JetStream publish; never emits bare 'rejudge:*' JobSpecs.",
+              citations: ["packages/control/src/runtime.ts:2307-2483", "packages/control/src/engine/scheduler.ts:1600-1695"]
+            }
+          },
+          {
+            id: "ef-adv", label: "Advisor & Harness", sublabel: "trigger_advisor · turn",
+            x: 786, y: 156, w: 204, h: 56, tone: "needs", badge: "HIGH-06",
+            details: {
+              summary: "Runs auditor, strategist, teacher, and reviewer inside run TaskScope with AbortSignal.timeout(deadlineAt - now) and fail-closed schema parsing (never defaults to clean 'note').",
+              citations: ["packages/control/src/engine/advisors.ts:455-568"]
+            }
+          },
+          {
+            id: "ef-git", label: "Git-Sync Plugin", sublabel: "sync_git (push / pr)",
+            x: 786, y: 252, w: 204, h: 56, tone: "good", badge: "CRIT-03",
+            details: {
+              summary: "Triggered uniformly on attempt.promoted whether promotion came from scheduler.ts OR manual promotions.approve. Verifies repoId match and handles non-FF pushes explicitly.",
+              citations: ["packages/control/src/plugins/git-sync/index.ts:1-140"]
+            }
+          },
+          {
+            id: "ef-live", label: "Live SSE & Refresh", sublabel: "notify_live + domain ping",
+            x: 786, y: 348, w: 204, h: 56, tone: "neutral", badge: "HIGH-04",
+            details: {
+              summary: "Publishes RunLiveBuffer deltas AND lightweight domain-change ticks so normal RunView refreshes run.status, attempts, needs, and KPIs without manual page reload.",
+              citations: ["packages/control/src/engine/live-buffer.ts:1-120", "packages/ui/src/app/RunView.tsx:3080-3160"]
+            }
+          }
+        ],
+        edges: [
+          { id: "r1", from: "door", to: "record", label: "dispatch", tone: "accent", details: { trigger: "REST / MCP Action", summary: "Validated action dispatches DomainEvent to single writer." } },
+          { id: "r2", from: "nats-in", to: "record", label: "job.finished", tone: "working", details: { trigger: "Runner JobResult", summary: "Normalized once before reducing; no dual-dispatch race." } },
+          { id: "r3", from: "clock-in", to: "record", label: "clock.tick", tone: "good", details: { trigger: "5s interval", summary: "Drives heartbeat staleness, audit_timeout, job deadlines, directive TTL." } },
+          { id: "r4", from: "record", to: "pg", label: "persist_pg", tone: "good", details: { trigger: "Effect: persist_pg", summary: "Atomic SQL tx commits events + projections; fails loud on seq skew." } },
+          { id: "r5", from: "pg", to: "router", label: "post-commit", tone: "accent", details: { trigger: "SQL COMMIT ok", summary: "Hands all non-PG effects to single exhaustive executeEffect(ef)." } },
+          { id: "r6", from: "router", to: "ef-bus", label: "bus / job", tone: "working", details: { trigger: "publish_nats | dispatch_job | cancel_job", summary: "Enriches rejudge jobs before publishing to JetStream JOBS." } },
+          { id: "r7", from: "router", to: "ef-adv", label: "advisor / turn", tone: "needs", details: { trigger: "trigger_advisor | invoke_harness_turn", summary: "Deadline-bounded advisor execution under run TaskScope." } },
+          { id: "r8", from: "router", to: "ef-git", label: "sync_git", tone: "good", details: { trigger: "Effect: sync_git", summary: "Runs on BOTH auto-promote and manual promotions.approve." } },
+          { id: "r9", from: "router", to: "ef-live", label: "notify_live", tone: "neutral", details: { trigger: "Effect: notify_live", summary: "Streams live deltas and domain-change notifications to RunView." } }
+        ],
+        initialSelection: { type: "node", id: "router" }
+      };
+
+      /* --------------------------------------------------------------------
+         2. Target Pattern 2: Explicit RunCoordinatorSlot State Machine
+         -------------------------------------------------------------------- */
+      var SLOT_SPEC = {
+        title: "Explicit RunCoordinatorSlot & Per-Lane TaskScope Lifecycle",
+        subtitle: "Replaces activeRuns + pendingRestarts + shared runTurnControllers Maps in runtime.ts",
+        viewBox: [0, 0, 980, 390],
+        groups: [
+          { id: "g-slot", label: "RunCoordinatorSlot (1 per runId)", x: 14, y: 18, w: 690, h: 354 },
+          { id: "g-lanes", label: "Nested Child Scopes", x: 722, y: 18, w: 244, h: 354 }
+        ],
+        nodes: [
+          {
+            id: "idle", label: "idle", sublabel: "no active runScope",
+            x: 34, y: 158, w: 148, h: 56, tone: "neutral",
+            details: {
+              summary: "Run is paused, awaiting_confirmation, completed, or closed. Zero timers, zero child tasks, zero leaked AbortControllers.",
+              citations: ["packages/control/src/runtime.ts:3270-3320"]
+            }
+          },
+          {
+            id: "preparing", label: "preparing", sublabel: "runtime + baseline + A/A",
+            x: 242, y: 74, w: 196, h: 58, tone: "working", badge: "HIGH-12",
+            details: {
+              summary: "Verifies pendingArtifactSync for the CURRENT epoch, measures epochBaseline (retrying failed baselines on resume), and checks persisted aaCalibratedEpoch before spawning lanes.",
+              invariants: ["Failed epochBaseline retries instead of skipping", "Only matching-epoch ready clears pendingArtifactSync"],
+              citations: ["packages/control/src/runtime.ts:2850-2960"]
+            }
+          },
+          {
+            id: "running", label: "running_lanes", sublabel: "per-lane child TaskScopes",
+            x: 492, y: 158, w: 194, h: 58, tone: "good", badge: "HIGH-11",
+            details: {
+              summary: "Each active lane runs in its own laneScope forked from runScope. Sibling turns cannot clear each other's AbortController, and resolving a build_loop need revives that lane directly without tearing down healthy siblings.",
+              citations: ["packages/control/src/runtime.ts:3030-3130"]
+            }
+          },
+          {
+            id: "draining", label: "draining", sublabel: "epoch / topology switch",
+            x: 242, y: 258, w: 196, h: 58, tone: "needs", badge: "apply_now",
+            details: {
+              summary: "Triggered by Tier 3 judge edits, lane topology changes, or apply_now model switches. Aborts runScope, awaits Promise.allSettled on all child laneScopes, then re-enters preparing if restartAfterDrain is true.",
+              citations: ["packages/control/src/runtime.ts:3035-3050"]
+            }
+          },
+          {
+            id: "lane1", label: "lane-1 TaskScope", sublabel: "own turn AbortController",
+            x: 742, y: 76, w: 204, h: 56, tone: "good",
+            details: {
+              summary: "Isolated child scope for lane-1. Finishing turn #N clears ONLY lane-1's activeTurn reference, leaving lane-2's apply_now abort handle intact."
+            }
+          },
+          {
+            id: "lane2", label: "lane-2 TaskScope", sublabel: "independent revive on need",
+            x: 742, y: 168, w: 204, h: 56, tone: "good",
+            details: {
+              summary: "If lane-2 pauses on Breaker 2 (build_loop), lane-1 keeps working. When the operator resolves lane-2's need (resume OR override), ensureLaneSpawned(runId, 'lane-2') spawns a fresh child scope immediately."
+            }
+          },
+          {
+            id: "adv-scope", label: "advisor TaskScope", sublabel: "deadline-bounded turns",
+            x: 742, y: 260, w: 204, h: 56, tone: "working",
+            details: {
+              summary: "Forked per advisor invocation with AbortSignal.any([runScope.signal, AbortSignal.timeout(deadlineMs)]). Guaranteed teardown on run pause/close or audit timeout."
+            }
+          }
+        ],
+        edges: [
+          { id: "s1", from: "idle", to: "preparing", label: "start / autoResume", tone: "accent", details: { trigger: "run.status === 'running'", summary: "Creates root runScope and enters preparing phase." } },
+          { id: "s2", from: "preparing", to: "running", label: "baseline + A/A ok", tone: "good", details: { trigger: "Epoch ready", summary: "Spawns one child laneScope per active lane." } },
+          { id: "s3", from: "running", to: "draining", label: "epoch / topology / pause", tone: "needs", details: { trigger: "Tier 3 edit or pause", summary: "Aborts runScope and awaits child laneScopes." } },
+          { id: "s4", from: "draining", to: "preparing", label: "restartAfterDrain", tone: "working", curve: -22, details: { trigger: "Drain settled + running", summary: "Cleanly restarts coordinator on new epoch/topology." } },
+          { id: "s5", from: "draining", to: "idle", label: "paused / closed", tone: "neutral", details: { trigger: "Drain settled + !running", summary: "Slot returns to idle with zero leaked resources." } },
+          { id: "s6", from: "preparing", to: "draining", label: "abort / pause", tone: "wrong", curve: 18, details: { trigger: "Pause during prepare", summary: "Cancels in-flight prepare/baseline cleanly." } },
+          { id: "s7", from: "running", to: "lane1", label: "fork", tone: "good", dashed: true, details: { trigger: "runScope.fork('lane-1')", summary: "Structured child scope bound to parent runScope." } },
+          { id: "s8", from: "running", to: "lane2", label: "fork / revive", tone: "good", dashed: true, details: { trigger: "need.resolved(lane_paused)", summary: "Revives paused sibling lane without disturbing lane-1." } },
+          { id: "s9", from: "running", to: "adv-scope", label: "fork + timeout", tone: "working", dashed: true, details: { trigger: "executeEffect(trigger_advisor)", summary: "Enforces ef.deadlineAt via AbortSignal.timeout." } }
+        ],
+        initialSelection: { type: "node", id: "running" }
+      };
+
+      /* --------------------------------------------------------------------
+         3. Target Pattern 3: Clock & JetStream Working Lease Sequence
+         -------------------------------------------------------------------- */
+      var CLOCK_SEQ = {
+        title: "Scoped clock.tick & Runner JetStream msg.working() Lease Flow",
+        subtitle: "Fixes CRIT-01 (dead clock.tick), HIGH-08 (restart flap), and HIGH-09 (30s ack_wait redelivery)",
+        participants: [
+          { id: "clk", label: "Control Clock", sublabel: "5s TaskScope", tone: "good" },
+          { id: "rec", label: "Record / Core", sublabel: "reduceClockTick", tone: "accent" },
+          { id: "js", label: "NATS JetStream", sublabel: "JOBS stream", tone: "working" },
+          { id: "run", label: "Runner Worker", sublabel: "withWorkingLease", tone: "needs" }
+        ],
+        messages: [
+          {
+            id: "c1", from: "clk", to: "rec", group: "Phase 1: Boot Grace & Heartbeat Liveness",
+            label: "skip tick during 30s boot grace", sublabel: "now < bootGraceUntil", tone: "neutral", dashed: true,
+            details: {
+              summary: "Prevents all enrolled runners from falsely flapping online -> offline on the first tick after Control restarts (HIGH-08) while runners reconnect their 5s heartbeat.",
+              citations: ["packages/core/src/machine/reduce.ts:200-233"]
+            }
+          },
+          {
+            id: "c2", from: "clk", to: "rec",
+            label: "dispatch({ type: 'clock.tick', now })", sublabel: "every 5s via rootScope", tone: "good",
+            details: {
+              summary: "Fires reduceClockTick: flips stale runners offline (>30s without heartbeat), cancels overdue jobs, evaluates pendingAudits against auditTimeoutMs, and prunes expired activeDirectives.",
+              citations: ["packages/core/src/machine/breakers.ts:255-296", "packages/control/src/runtime.ts:3845-3865"]
+            }
+          },
+          {
+            id: "c3", from: "rec", to: "js", group: "Phase 2: Long-Running GPU Job With Lease Keepalive",
+            label: "js.publish(job.dispatch)", sublabel: "ack_wait=60s · max_deliver=3", tone: "working",
+            details: {
+              summary: "Explicit consumer ack_wait + bounded max_deliver prevents infinite poison-pill nak() spin loops (MED-01).",
+              citations: ["packages/control/src/bus/control-bus.ts:150-240"]
+            }
+          },
+          {
+            id: "c4", from: "js", to: "run",
+            label: "deliver JetStream job msg", sublabel: "concurrent lane / ctrl slot", tone: "working",
+            details: {
+              summary: "Separates fast control/self_test/artifact_op messages from long experiment jobs so maintenance never head-of-line blocks behind a 60m CUDA run (HIGH-09).",
+              citations: ["packages/runner/src/worker.ts:190-260"]
+            }
+          },
+          {
+            id: "c5", from: "run", to: "js",
+            label: "msg.working() heartbeat", sublabel: "every 10s while executing", tone: "good",
+            details: {
+              summary: "Scoped lease interval extends JetStream ack deadline for the full duration of long builds/benchmarks without premature redelivery.",
+              citations: ["packages/runner/src/worker.ts:210-290"]
+            }
+          },
+          {
+            id: "c6", from: "run", to: "js",
+            label: "publish job.result + msg.ack()", sublabel: "lease.close('job_settled')", tone: "good",
+            details: {
+              summary: "Finally block closes lease scope immediately before acknowledging the JetStream job message."
+            }
+          },
+          {
+            id: "c7", from: "rec", to: "js", group: "Phase 3: Stuck Audit or Dead Runner Escalation",
+            label: "audit_timeout / cancel_job", sublabel: "persisted on BOTH actions", tone: "wrong",
+            details: {
+              summary: "If an advisor exceeds ef.deadlineAt, AbortSignal.timeout aborts the LLM call and clock.tick persists either audit_timeout need_owner OR a persisted audit_timeout_proceed marker so restart replay cannot resurrect it (HIGH-14).",
+              citations: ["packages/core/src/machine/breakers.ts:255-296", "packages/control/src/engine/advisors.ts:455-510"]
+            }
+          }
+        ],
+        initialSelection: "c2"
+      };
+
+      /* --------------------------------------------------------------------
+         4. Before vs After Walkthrough Stepper
+         -------------------------------------------------------------------- */
+      var BEFORE_AFTER = {
+        title: "Before vs. After: Closing 5 High-Impact Failure Cascades",
+        subtitle: "Compare current implicit behavior against the zero-dependency Effect-inspired contract",
+        steps: [
+          {
+            shortTitle: "1. Manual Promote",
+            title: "Manual promotions.approve Now Triggers git-sync & Strategist (CRIT-03)",
+            subsystem: "Door -> Record -> Effect Router",
+            transition: "split execution -> single executeEffect()",
+            event: "attempt.promoted",
+            tone: "good",
+            body: "BEFORE: door/handlers.ts dispatched attempt.promoted directly to record.dispatch(), so writer.ts dropped sync_git and trigger_advisor(strategist) — manual approvals never pushed to GitHub. AFTER: ControlRecord runs every post-commit effect through the exhaustive executeEffect(ef) router, so manual approvals and automatic promotions execute the exact same git-sync + strategist path.",
+            codeLabel: "Invariant",
+            snapshot: "Door promotions.approve -> record.dispatch(attempt.promoted)\n  -> persist_pg (commit)\n  -> executeEffect(sync_git)        [WIRED]\n  -> executeEffect(trigger_advisor) [WIRED]",
+            citations: ["packages/control/src/door/handlers.ts:3020-3030", "packages/control/src/record/writer.ts:68-115"]
+          },
+          {
+            shortTitle: "2. Breaker 2 Race",
+            title: "Remote job.finished No Longer Swallows Teacher Advisor (CRIT-03)",
+            subsystem: "NATS -> Server -> Record -> Effect Router",
+            transition: "dual dispatch race -> single ingestion + router",
+            event: "job.finished",
+            tone: "good",
+            body: "BEFORE: server.ts:onJob dispatched job.finished to record before scheduler.ts:execJob finished awaiting it; server.ts ignored the resulting Breaker 2 trigger_advisor(teacher) effect, and scheduler.ts's second dispatch was a silent no-op. AFTER: server.ts normalizes metrics once, dispatches job.finished once, and the exhaustive executeEffect router automatically invokes the teacher advisor on Breaker 2 trip.",
+            codeLabel: "Invariant",
+            snapshot: "Runner job.result -> server.ts:onJob (normalize once)\n  -> record.dispatch(job.finished)\n  -> Breaker 2 trips (5 identical invalid builds)\n  -> executeEffect(trigger_advisor: teacher) [NEVER DROPPED]",
+            citations: ["packages/control/src/server.ts:440-465", "packages/control/src/engine/scheduler.ts:905-930"]
+          },
+          {
+            shortTitle: "3. Cross-Run Need",
+            title: "needs.resolve Enforces Scope Against Persisted need.runId (CRIT-02)",
+            subsystem: "Door PolicyGrant -> handlers.ts",
+            transition: "caller runId trust -> persisted entity lookup",
+            event: "need.resolved",
+            tone: "good",
+            body: "BEFORE: actions.ts extracted policy scope from optional input.runId, letting a token scoped to run-A resolve a need belonging to run-B (and waking run-A's loop). AFTER: Door resolves the target need first, rejects if input.runId && input.runId !== need.runId (400/403), evaluates PolicyGrant strictly against need.runId, and runtime auto-resume honors both 'resume' and 'override' (HIGH-05).",
+            codeLabel: "Guard",
+            snapshot: "const need = state.needs[input.needId];\nif (input.runId && input.runId !== need.runId) throw FORBIDDEN;\ncheckGrant(grant, 'needs:resolve', { runId: need.runId });",
+            citations: ["packages/core/src/api/actions.ts:1238-1248", "packages/control/src/door/handlers.ts:3032-3048"]
+          },
+          {
+            shortTitle: "4. Degraded Trap",
+            title: "infra_paused Recovery & Visible machine.degraded State (HIGH-03)",
+            subsystem: "Core -> Door -> UI ComputeView",
+            transition: "hidden degraded flag -> visible status + clear path",
+            event: "need.resolved(infra_paused)",
+            tone: "good",
+            body: "BEFORE: machines.list/get omitted machine.degraded, so ComputeView showed a degraded runner as green/online while resolving infra_paused resumed the run straight into an immediate no_machine re-pause. AFTER: machines.list/get expose degraded + degradedReason, UI badges degraded runners with a 1-click Reverify action, and machines.undrain reverses machines.drain cleanly (HIGH-10).",
+            codeLabel: "Projection",
+            snapshot: "MachineDetail: { status: 'online', degraded: true, wallPassed: true }\nUI: amber dot 'Degraded (3 infra crashes)' + [Reverify Wall] button",
+            citations: ["packages/control/src/door/handlers.ts:783-808", "packages/core/src/machine/reduce.ts:785-815"]
+          },
+          {
+            shortTitle: "5. Clock & Leases",
+            title: "Live clock.tick + Runner msg.working() Eliminate Silent Wedges (CRIT-01 / HIGH-09)",
+            subsystem: "Control TaskScope <-> JetStream <-> Runner",
+            transition: "dead timer + 30s redelivery -> live tick + 10s lease",
+            event: "clock.tick + msg.working()",
+            tone: "good",
+            body: "BEFORE: clock.tick was never dispatched in production (dead runners stayed 'online' forever; hung auditors never timed out), while long GPU builds hit JetStream's 30s default ack_wait without msg.working() keepalives. AFTER: Control's root TaskScope ticks every 5s (after 30s boot grace), advisor turns enforce AbortSignal.timeout(deadlineAt), and Runner extends JetStream leases every 10s.",
+            codeLabel: "Loops",
+            snapshot: "Control rootScope: clock.tick every 5s (grace 30s)\nRunner jobScope:   msg.working() every 10s (ack_wait 60s, max_deliver 3)",
+            citations: ["packages/core/src/machine/breakers.ts:255-296", "packages/runner/src/worker.ts:190-260"]
+          }
+        ]
+      };
+
+      /* --------------------------------------------------------------------
+         5. Complete Phased Remediation Roadmap (All 29 Active Findings)
+         -------------------------------------------------------------------- */
+      var ROADMAP = [
+        // --- P0: Security & Silent Effect Drops (6) ---
+        {
+          id: "CRIT-02", phase: "p0", phaseLabel: "P0", severity: "critical", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "needs.resolve cross-run PolicyGrant scope bypass",
+          fix: "Resolve target need before policy check; reject mismatched input.runId; scope grant strictly to need.runId.",
+          files: ["packages/core/src/api/actions.ts", "packages/control/src/door/handlers.ts"],
+          test: "api-parity-security.test.ts: cross-run token gets 403 on needs.resolve"
+        },
+        {
+          id: "CRIT-03", phase: "p0", phaseLabel: "P0", severity: "critical", pattern: "router", patternLabel: "Effect Router",
+          title: "Core effects silently dropped (trigger_advisor, sync_git, invoke_harness_turn)",
+          fix: "Wire single exhaustive executeEffect(ef: never) on ControlRecord; remove dual job.finished race in server.ts vs scheduler.ts.",
+          files: ["packages/control/src/record/writer.ts", "packages/control/src/runtime.ts", "packages/control/src/server.ts", "packages/control/src/door/handlers.ts"],
+          test: "engine-e2e.test.ts: manual promotions.approve fires git-sync + strategist; remote job.finished fires Breaker 2 teacher"
+        },
+        {
+          id: "CRIT-04", phase: "p0", phaseLabel: "P0", severity: "critical", pattern: "router", patternLabel: "Effect Router",
+          title: "attempts.rejudge dispatches bare unexecutable JobSpec",
+          fix: "Route attempt.rejudge_requested through engine.rejudgeAttempt to hydrate repoUrl, jobToken, runtime, command, and devices.",
+          files: ["packages/control/src/runtime.ts", "packages/control/src/engine/scheduler.ts", "packages/core/src/machine/breakers.ts"],
+          test: "engine-e2e.test.ts: REST attempts.rejudge dispatches hydrated job with valid token + runtime"
+        },
+        {
+          id: "CRIT-01", phase: "p0", phaseLabel: "P0", severity: "critical", pattern: "clock", patternLabel: "Clock & Lease",
+          title: "clock.tick never dispatched in production Control",
+          fix: "Run 5s clock.tick loop on root TaskScope (with 30s boot grace); enforce AbortSignal.timeout(ef.deadlineAt) in advisors.ts.",
+          files: ["packages/control/src/runtime.ts", "packages/control/src/engine/advisors.ts", "packages/core/src/machine/breakers.ts"],
+          test: "infra-recovery.test.ts: stale runner flips offline; stuck auditor hits audit_timeout"
+        },
+        {
+          id: "CRIT-05", phase: "p0", phaseLabel: "P0", severity: "critical", pattern: "durable", patternLabel: "Durable State",
+          title: "Replay determinism break & silent event loss on seq conflict",
+          fix: "Persist job.dispatched for rejudge jobs (no ephemeral activeJobs tie-break in replay); replace ON CONFLICT (seq) DO NOTHING with fail-loud conflict error.",
+          files: ["packages/control/src/record/writer.ts", "packages/core/src/machine/reduce.ts", "packages/core/src/machine/breakers.ts"],
+          test: "machine.test.ts + control.test.ts: replay parity & seq-skew throws loudly"
+        },
+        {
+          id: "HIGH-06", phase: "p0", phaseLabel: "P0", severity: "high", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Fail-open plain-text fallback in Auditor & Reviewer advisors",
+          fix: "Return structured parse-failure / retry or fail-closed finding instead of defaulting unparseable auditor/reviewer text to benign kind:'note'.",
+          files: ["packages/control/src/engine/advisors.ts"],
+          test: "engine-e2e.test.ts: malformed auditor/reviewer output never auto-passes review or clears audit"
+        },
+
+        // --- P1: State Integrity, Coordinator Scopes & Durability (9) ---
+        {
+          id: "HIGH-01", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Terminal states can be resurrected or mutated (runs, machines, attempts)",
+          fix: "Guard closed/completed runs, retired machines, and promoted/invalidated attempts against late events; reject promoting unjudged or pending-audit attempts.",
+          files: ["packages/core/src/machine/reduce.ts", "packages/core/src/machine/breakers.ts"],
+          test: "machine.test.ts: terminal-state immutability & late-event no-op matrix"
+        },
+        {
+          id: "HIGH-02", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Stale-epoch promotion split-brain completes Goal runs falsely",
+          fix: "Have judgeAndPromote inspect post-dispatch state (attempt.status === 'promoted' && championAttemptId === attemptId) before returning promoted: true.",
+          files: ["packages/control/src/engine/scheduler.ts", "packages/control/src/runtime.ts"],
+          test: "run-campaign-edit.test.ts: stale-epoch goal pass does not call markCompletedOnce('goal_achieved')"
+        },
+        {
+          id: "HIGH-03", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "infra_paused recovery trap & hidden machine.degraded status",
+          fix: "Expose degraded + degradedReason in machines.list/get; show degraded badge + Reverify CTA in UI; optionally reverify or warn before resuming into no_machine.",
+          files: ["packages/control/src/door/handlers.ts", "packages/core/src/api/actions.ts", "packages/ui/src/app/MachineDetailView.tsx"],
+          test: "infra-recovery.test.ts + api-parity-security.test.ts: degraded exposed in API & cleared on reverify"
+        },
+        {
+          id: "HIGH-05", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Need resolution asymmetries (override no-resume, goal audit_hold unpromotable, research stall)",
+          fix: "Include 'override' in runtime.ts auto-resume; allow manual Promote button on judged goal attempts; let dismiss/resume unstall research hypotheses cleanly.",
+          files: ["packages/control/src/runtime.ts", "packages/core/src/machine/reduce.ts", "packages/ui/src/app/RunView.tsx"],
+          test: "machine.test.ts + run-campaign-edit.test.ts: full 8x5 NeedKind x NeedResolution matrix"
+        },
+        {
+          id: "HIGH-11", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "scope", patternLabel: "TaskScope",
+          title: "Multi-lane coordinator races (onTurnDone wipes sibling turns; paused lane never revives)",
+          fix: "Adopt RunCoordinatorSlot + per-lane child TaskScopes; store activeTurn per laneId; spawn revived lane directly on need.resolved(lane_paused).",
+          files: ["packages/control/src/runtime.ts"],
+          test: "engine-e2e.test.ts: 2-lane apply_now abort isolation + single-lane build_loop recovery"
+        },
+        {
+          id: "HIGH-12", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "pendingArtifactSync prematurely cleared & failed epochBaseline skipped on resume",
+          fix: "Tag runtime_prepare_updated with judgeEpoch + require all targeted machines ready before clearing pendingArtifactSync; retry failed epochBaseline on resume.",
+          files: ["packages/core/src/machine/reduce.ts", "packages/control/src/runtime.ts"],
+          test: "campaign-runtime-walls.test.ts: stale prepare event does not clear pendingArtifactSync; failed baseline retries"
+        },
+        {
+          id: "HIGH-13", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "durable", patternLabel: "Durable State",
+          title: "Non-atomic runs.update_campaign race & unchecked duplicate creation events",
+          fix: "Serialize campaign revision updates under Record/SQL lock (compare-and-swap expectedRevision); guard duplicate run.created / attempt.submitted / need.opened.",
+          files: ["packages/control/src/door/handlers.ts", "packages/core/src/machine/reduce.ts"],
+          test: "run-campaign-edit.test.ts + machine.test.ts: concurrent edit CAS + duplicate ID no-op"
+        },
+        {
+          id: "HIGH-14", phase: "p1", phaseLabel: "P1", severity: "high", pattern: "durable", patternLabel: "Durable State",
+          title: "Orphaned open Needs, unpersisted audit_timeout 'proceed' & duplicate audit_hold",
+          fix: "Persist audit_timeout_proceed event so replay stays consistent; auto-resolve superseded breaker Needs on direct unpause; dedup audit_hold via hasOpenNeed.",
+          files: ["packages/core/src/machine/breakers.ts", "packages/core/src/machine/reduce.ts"],
+          test: "machine.test.ts: audit_timeout proceed survives replay; duplicate audit_hold suppressed"
+        },
+        {
+          id: "MED-07", phase: "p1", phaseLabel: "P1", severity: "medium", pattern: "durable", patternLabel: "Durable State",
+          title: "In-memory coordinator state lost across Control & coordinator restarts",
+          fix: "Persist aaCalibratedEpoch and run.startedAt in RunState/PG; preserve queued operator steers across epoch restarts.",
+          files: ["packages/core/src/machine/state.ts", "packages/core/src/machine/reduce.ts", "packages/control/src/runtime.ts"],
+          test: "control.test.ts: maxDurationMs & A/A calibration survive Control restart"
+        },
+
+        // --- P2: Wire, Runner & Artifact Resilience (7) ---
+        {
+          id: "HIGH-07", phase: "p2", phaseLabel: "P2", severity: "high", pattern: "durable", patternLabel: "Durable State",
+          title: "createVolumeInventory is purely in-memory — wiped on runner restart",
+          fix: "Rebuild OCI volume inventory on runner startup via `podman/docker volume ls --filter label=thermite.managed=true` + volume inspect metadata.",
+          files: ["plugins/machinelearning-models/src/volume-staging.ts", "plugins/machinelearning-models/src/runner-adapter.ts"],
+          test: "plugins/machinelearning-models/tests/*.test.ts: restart re-discovers staged volumes"
+        },
+        {
+          id: "HIGH-08", phase: "p2", phaseLabel: "P2", severity: "high", pattern: "durable", patternLabel: "Durable State",
+          title: "Control restart orphans in-flight jobs, invalidates wire tokens & drifts machine tables",
+          fix: "Reconcile active jobs against first runner heartbeats on startup (cancel unknown orphans or re-attach); derive wire tokens via HMAC with sealed key so restart doesn't break active fetches; unify machine projection reads.",
+          files: ["packages/control/src/runtime.ts", "packages/control/src/record/writer.ts", "packages/control/src/door/handlers.ts"],
+          test: "control.test.ts: restart reconciles running jobs & keeps valid HMAC job tokens working"
+        },
+        {
+          id: "HIGH-09", phase: "p2", phaseLabel: "P2", severity: "high", pattern: "clock", patternLabel: "Clock & Lease",
+          title: "Single-threaded runner runLoop + default 30s JetStream ack_wait without working() acks",
+          fix: "Add withWorkingLease() (10s msg.working(), 60s ack_wait, bounded max_deliver); split control/maintenance lane (self_test, artifact_op) from experiment job lane.",
+          files: ["packages/runner/src/worker.ts", "packages/control/src/bus/control-bus.ts"],
+          test: "packages/runner/tests/*.test.ts: self_test runs concurrently while experiment job holds lease"
+        },
+        {
+          id: "HIGH-10", phase: "p2", phaseLabel: "P2", severity: "high", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "machines.drain is irreversible; machines.retire & machines.enroll leak state",
+          fix: "Add machines.undrain action (CORE_ACTIONS); delete JetStream consumer runner-<id> and cancel active jobs on retire; burn join token only after NATS config write succeeds.",
+          files: ["packages/core/src/api/actions.ts", "packages/core/src/machine/reduce.ts", "packages/control/src/runtime.ts"],
+          test: "api-parity-security.test.ts: drain -> undrain round-trip; retire cleans consumer"
+        },
+        {
+          id: "MED-01", phase: "p2", phaseLabel: "P2", severity: "medium", pattern: "clock", patternLabel: "Clock & Lease",
+          title: "Core NATS cancel loss, poison-pill control-job-results spin & unbounded WS proxy buffer",
+          fix: "Mirror active cancellations on heartbeat response; set max_deliver + dead-letter log on control-job-results; bound ws-proxy.ts pending buffer with backpressure close.",
+          files: ["packages/control/src/bus/control-bus.ts", "packages/control/src/ws-proxy.ts", "packages/runner/src/worker.ts"],
+          test: "packages/control/tests/*.test.ts: poison-pill stops after max_deliver; WS proxy bounds queue"
+        },
+        {
+          id: "MED-02", phase: "p2", phaseLabel: "P2", severity: "medium", pattern: "clock", patternLabel: "Clock & Lease",
+          title: "Timeout & TTL mismatches across Control, Runner, prepare_runtime & artifact_op",
+          fix: "Derive prewarm/artifact_op token TTL, Control wait deadline, and Runner timeout from one shared deadline constant.",
+          files: ["packages/control/src/runtime.ts", "plugins/machinelearning-models/src/index.ts", "packages/runner/src/runtime-provisioner.ts"],
+          test: "plugins/machinelearning-models/tests/*.test.ts: prewarm deadline >= runner op & token TTL"
+        },
+        {
+          id: "MED-08", phase: "p2", phaseLabel: "P2", severity: "medium", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Ghost pre-baseline/baseline jobs, double progress emission & stuck 'warming' ML rows",
+          fix: "Deduplicate [prepare_runtime] stage transitions in runner-provisioner; clear stuck 'warming' ML presence rows when prewarm fails or times out.",
+          files: ["packages/runner/src/runtime-provisioner.ts", "plugins/machinelearning-models/src/index.ts"],
+          test: "campaign-runtime-walls.test.ts: no duplicate ready events; failed prewarm clears warming state"
+        },
+
+        // --- P3: Modes, Advisors, Git-Sync & UI Freshness (7) ---
+        {
+          id: "HIGH-04", phase: "p3", phaseLabel: "P3", severity: "high", pattern: "router", patternLabel: "Effect Router",
+          title: "Normal RunView has zero polling & zero domain-event refresh on healthy SSE",
+          fix: "Emit lightweight domain-changed SSE ticks (run/attempt/need/directive/lane updates) and throttle view.refresh() in RunView (including onControlBlocked).",
+          files: ["packages/control/src/door/rest.ts", "packages/ui/src/app/RunView.tsx"],
+          test: "packages/ui/tests/agent-thread-reducer.test.ts + Playwright live RunView refresh check"
+        },
+        {
+          id: "MED-03", phase: "p3", phaseLabel: "P3", severity: "medium", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "SSE reconnect turn duplication, Bootstrap ID collision, phantom lane & dual EventSource",
+          fix: "Use monotonic append-only sequence IDs in RunLiveBuffer (no in-place seq mutation on coalesce); namespace BootstrapLogBuffer IDs; reset bootstrap thread cleanly on confirm.",
+          files: ["packages/control/src/engine/live-buffer.ts", "packages/ui/src/app/agentThreadReducer.ts", "packages/ui/src/app/BootstrapView.tsx"],
+          test: "packages/ui/tests/agent-thread-reducer.test.ts: reconnect replay produces 0 duplicate turns"
+        },
+        {
+          id: "MED-04", phase: "p3", phaseLabel: "P3", severity: "medium", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Directives leakage, prompt-only AVOID, advisor.completed dedup collision & model inheritance",
+          fix: "Filter dismissed/expired directives in advisors.ts and planner effects; distinguish live vs persisted advisor.completed keys in agentThreadReducer.",
+          files: ["packages/control/src/engine/advisors.ts", "packages/core/src/machine/breakers.ts", "packages/ui/src/app/agentThreadReducer.ts"],
+          test: "packages/ui/tests/agent-thread-reducer.test.ts + engine-e2e.test.ts"
+        },
+        {
+          id: "MED-05", phase: "p3", phaseLabel: "P3", severity: "medium", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Parsed & tier-classified config fields silently ignored (equivalenceBand, looks, maxSpendUsd, maxRounds)",
+          fix: "Wire score.equivalenceBand + 2-block futility off-ramp (min 4 blocks to promote, optional Advanced maxBlocks 6/8 with Bonferroni looks) into scheduler/stats, enforce limits.maxSpendUsd, and enforce research maxRounds.",
+          files: ["packages/control/src/engine/judge.ts", "packages/control/src/engine/scheduler.ts", "packages/control/src/runtime.ts", "packages/control/src/engine/research.ts"],
+          test: "engine-e2e.test.ts: 2-block futility off-ramp drops regressions early; min 4 blocks to promote; optional maxBlocks=6 extends inconclusive with looks=2; maxSpendUsd stops run"
+        },
+        {
+          id: "MED-06", phase: "p3", phaseLabel: "P3", severity: "medium", pattern: "scope", patternLabel: "TaskScope",
+          title: "Research mode single-lane bottleneck, hardcoded 'support' round, missing abort guards & double seed fetch",
+          fix: "Fan Research out into parallel per-hypothesis/question child TaskScope lanes (supporting per-lane models to break groupthink), run multi-round support|refute|inconclusive decisions up to maxRounds so Breaker 5 works per-hypothesis, cache archived seeds, honor AbortSignal, and run final multi-lane synthesis.",
+          files: ["packages/control/src/engine/research.ts", "packages/control/src/runtime.ts"],
+          test: "engine-e2e.test.ts: parallel research lanes run concurrently, Breaker 5 freezes only oscillating hypothesis, final synthesis merges verified quotes"
+        },
+        {
+          id: "MED-09", phase: "p3", phaseLabel: "P3", severity: "medium", pattern: "router", patternLabel: "Effect Router",
+          title: "git-sync hazards (fallback repo, remoteUrl cache miss, non-FF push, partial tag)",
+          fix: "Require exact repoId lookup (never fall back to unrelated repo); persist remoteUrl in RunState; surface non-FF push errors cleanly without partial tag drift.",
+          files: ["packages/control/src/plugins/git-sync/index.ts", "packages/control/src/runtime.ts"],
+          test: "engine-e2e.test.ts: git-sync rejects mismatched repo & reports non-FF cleanly"
+        },
+        {
+          id: "MED-10", phase: "p3", phaseLabel: "P3", severity: "medium", pattern: "guard", patternLabel: "Reducer / Guard",
+          title: "Core reducer asymmetries & runner/container hardening edges",
+          fix: "Add cancelling-job force-finish deadline, remove unreachable HypothesisStatus 'settled' (or wire settlement transition), verify self_test nonce, and enforce device pool matching on rejudge.",
+          files: ["packages/core/src/machine/reduce.ts", "packages/core/src/machine/state.ts", "packages/runner/src/wall/container.ts"],
+          test: "machine.test.ts: cancelling job deadline + self_test nonce verification"
+        }
+      ];
+
+      function renderRoadmap() {
+        var tbody = document.getElementById("roadmap-tbody");
+        if (!tbody) return;
+        var html = ROADMAP.map(function (r) {
+          var sevClass = r.severity === "critical" ? "tag-critical" : r.severity === "high" ? "tag-high" : "tag-medium";
+          var phaseClass = r.phase === "p0" ? "tag-wrong" : r.phase === "p1" ? "tag-needs" : r.phase === "p2" ? "tag-working" : "tag-accent";
+          var cites = r.files.map(function (f) {
+            return '<button type="button" class="cite-pill" data-cite="' + f + '">' + f + "</button>";
+          }).join(" ");
+          return (
+            '<tr data-phase="' + r.phase + '" data-severity="' + r.severity + '" data-pattern="' + r.pattern + '">' +
+              '<td><a href="index.html#risk-ledger"><code>' + r.id + "</code></a></td>" +
+              '<td><span class="tag ' + phaseClass + '">' + r.phaseLabel + "</span></td>" +
+              '<td><span class="tag ' + sevClass + '">' + r.severity + "</span></td>" +
+              '<td><strong>' + r.title + "</strong><br /><span class=\"muted\">" + r.fix + "</span></td>" +
+              '<td><span class="tag tag-neutral">' + r.patternLabel + "</span></td>" +
+              '<td><div class="cite-list">' + cites + "</div></td>" +
+              '<td><span class="muted">' + r.test + "</span></td>" +
+            "</tr>"
+          );
+        }).join("");
+        tbody.innerHTML = html;
+      }
+
+      document.addEventListener("DOMContentLoaded", function () {
+        renderRoadmap();
+        window.ThermiteDiagrams.mountStateGraph("#target-router-graph", ROUTER_SPEC);
+        window.ThermiteDiagrams.mountStateGraph("#coordinator-slot-graph", SLOT_SPEC);
+        window.ThermiteDiagrams.mountSequence("#clock-lease-sequence", CLOCK_SEQ);
+        window.ThermiteDiagrams.mountStepper("#before-after-stepper", BEFORE_AFTER);
+        window.ThermiteDiagrams.initDeclarative();
+      });
+    })();
+  </script>
+</body>
+</html>

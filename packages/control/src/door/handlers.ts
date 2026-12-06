@@ -2112,6 +2112,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         yamlSha256: initialYamlSha256,
         judgeContractDigest: initialJudgeDigest,
         repoId: pinnedRepoId,
+        ...(repoUrl ? { remoteUrl: repoUrl } : {}),
+        ...(mf?.device ? { devicePool: mf.device } : {}),
         actor,
         ...(needsBootstrap ? { initialStatus, bootstrap } : {}),
       });

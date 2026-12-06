@@ -217,6 +217,60 @@ describe("Campaign runtime draft & YAML round-trip", () => {
     assert.equal(rtInput?.mounts?.length, 1);
     assert.equal(rtInput?.mounts?.[0]?.provider, "artifact-s3");
   });
+
+  it("round-trips optional Hill-Climb score.maxBlocks (4 | 6 | 8) while omitting default 4 (MED-05)", () => {
+    const draftDefault = {
+      ...INITIAL_DRAFT,
+      mode: "hill_climb" as const,
+      name: "hc-default",
+      run: "node bench.mjs",
+      metric: "time_ms",
+      direction: "min" as const,
+    };
+    const yamlDefault = buildStructuredYaml(draftDefault);
+    assert.match(yamlDefault, /^score: \{ metric: time_ms, direction: min \}$/m);
+    assert.doesNotMatch(yamlDefault, /maxBlocks|max_blocks/);
+
+    const parsedDefault = parseYamlToStructured(yamlDefault, INITIAL_DRAFT);
+    assert.equal(parsedDefault.maxBlocks, 4);
+
+    // Explicitly selecting 6 or 8 emits maxBlocks and round-trips cleanly through Core YAML parser
+    const draft6 = { ...draftDefault, maxBlocks: 6 as const };
+    const yaml6 = buildStructuredYaml(draft6);
+    assert.match(yaml6, /^score: \{ metric: time_ms, direction: min, maxBlocks: 6 \}$/m);
+    const parsedCore6 = parseCampaignYaml(yaml6);
+    assert.equal(parsedCore6.valid, true, parsedCore6.errors.join("; "));
+    assert.equal(parsedCore6.manifest?.score.maxBlocks, 6);
+    const parsed6 = parseYamlToStructured(yaml6, INITIAL_DRAFT);
+    assert.equal(parsed6.maxBlocks, 6);
+
+    // Block YAML snake_case alias max_blocks: 8 also parses cleanly through Core & UI
+    const blockYaml8 = [
+      "name: hc-eight",
+      "mode: hill_climb",
+      "run: node bench.mjs",
+      "score:",
+      "  metric: tok_s",
+      "  direction: max",
+      "  max_blocks: 8",
+    ].join("\n");
+    const parsedCore8 = parseCampaignYaml(blockYaml8);
+    assert.equal(parsedCore8.valid, true, parsedCore8.errors.join("; "));
+    assert.equal(parsedCore8.manifest?.score.maxBlocks, 8);
+    const parsed8 = parseYamlToStructured(blockYaml8, INITIAL_DRAFT);
+    assert.equal(parsed8.maxBlocks, 8);
+    assert.equal(parsed8.metric, "tok_s");
+    assert.equal(parsed8.direction, "max");
+
+    // Non-hill_climb modes never emit maxBlocks even if draft had 8
+    const goalDraft = {
+      ...draftDefault,
+      mode: "goal" as const,
+      maxBlocks: 8 as const,
+    };
+    const goalYaml = buildStructuredYaml(goalDraft);
+    assert.doesNotMatch(goalYaml, /maxBlocks|max_blocks/);
+  });
 });
 
 describe("Bootstrap helpers runtime extraction & confirm payload", () => {

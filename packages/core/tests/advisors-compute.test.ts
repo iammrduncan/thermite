@@ -18,6 +18,7 @@ import {
   reduce,
   resolveAdvisorModelSpec,
   resolveCombinerModelSpec,
+  resolveRunModelSpec,
   resolveTeacherModelSpecs,
   validateComputePoolMatch,
 } from "../src/machine/index.ts";
@@ -206,22 +207,68 @@ describe("advisor model resolution & patching", () => {
     ]);
     // Combiner auto-enables on teacher[0] when >= 2 teachers
     assert.deepEqual(resolveCombinerModelSpec(cfgMulti), teachers[0]);
-    // Same-provider override inherits teacher[0] provider
+    // MED-04: auditor, reviewer, and strategist inherit roles.advisor (not teachers[0])
     assert.deepEqual(resolveAdvisorModelSpec(cfgMulti, "auditor"), {
-      providerId: "p-gem",
-      providerKind: "google",
+      providerId: "p-oai",
+      providerKind: "openai",
       modelId: "gemini-2.5-flash",
-      effort: "high",
+      effort: "medium",
     });
-    // Cross-provider override drops teacher[0] providerId/providerKind, keeps effort
+    // Cross-provider override drops roles.advisor providerId/providerKind, keeps default effort
     assert.deepEqual(resolveAdvisorModelSpec(cfgMulti, "reviewer"), {
       providerId: "p-anth",
       providerKind: "anthropic",
       modelId: "claude-opus",
+      effort: "medium",
+    });
+    // Unspecified role inherits roles.advisor (not teachers[0])
+    assert.deepEqual(resolveAdvisorModelSpec(cfgMulti, "strategist"), {
+      providerId: "p-oai",
+      providerKind: "openai",
+      modelId: "gpt-4.1",
+      effort: "medium",
+    });
+  });
+
+  it("MED-06: resolveRunModelSpec applies models.lanes overrides for role='research'", () => {
+    const cfg = baseConfig({
+      mode: "research",
+      models: {
+        default: { providerId: "p-oai", providerKind: "openai", modelId: "gpt-4.1", effort: "low" },
+        roles: {
+          research: { modelId: "o3", effort: "medium" },
+        },
+        lanes: {
+          "hyp-1": { providerId: "p-anth", providerKind: "anthropic", modelId: "claude-opus" },
+          "hyp-2": { modelId: "o3-mini", effort: "high" },
+          synthesis: { providerId: "p-gem", providerKind: "google", modelId: "gemini-2.5-pro" },
+        },
+      },
+    });
+    assert.deepEqual(resolveRunModelSpec(cfg, "research", "hyp-1"), {
+      providerId: "p-anth",
+      providerKind: "anthropic",
+      modelId: "claude-opus",
+      effort: "medium",
+    });
+    assert.deepEqual(resolveRunModelSpec(cfg, "research", "hyp-2"), {
+      providerId: "p-oai",
+      providerKind: "openai",
+      modelId: "o3-mini",
       effort: "high",
     });
-    // Unspecified role inherits teacher[0]
-    assert.deepEqual(resolveAdvisorModelSpec(cfgMulti, "strategist"), teachers[0]);
+    assert.deepEqual(resolveRunModelSpec(cfg, "research", "synthesis"), {
+      providerId: "p-gem",
+      providerKind: "google",
+      modelId: "gemini-2.5-pro",
+      effort: "medium",
+    });
+    assert.deepEqual(resolveRunModelSpec(cfg, "research", "hyp-unmapped"), {
+      providerId: "p-oai",
+      providerKind: "openai",
+      modelId: "o3",
+      effort: "medium",
+    });
   });
 
   it("handles combiner auto-enable, explicit override, and explicit disable", () => {

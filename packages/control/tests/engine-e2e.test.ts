@@ -37,6 +37,7 @@ import {
   evaluateThreshold,
   fetchAndArchiveSeeds,
   pairedLogRatios,
+  RunSteeringRegistry,
   registerDefaultJudge,
   runAACalibration,
   STATISTICAL_JUDGE_ID,
@@ -1071,11 +1072,11 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       });
       assert.equal(cleanVerdict.verdict.outcome, "pass");
 
-      // 3-round oscillation breaker froze ONLY hyp-osc while hyp-healthy reached "verified"
+      // 3-round oscillation breaker froze ONLY hyp-osc while hyp-healthy reached "verified" -> "settled"
       const hyps = record.getState().runs["run-res"]?.hypotheses;
       assert.equal(hyps?.["hyp-osc"]?.status, "stalled");
       assert.equal(hyps?.["hyp-osc"]?.history.length, 3);
-      assert.equal(hyps?.["hyp-healthy"]?.status, "active");
+      assert.equal(hyps?.["hyp-healthy"]?.status, "settled");
       assert.equal(hyps?.["hyp-healthy"]?.history.at(-1)?.certainty, "verified");
       assert.ok(
         Object.values(record.getState().needs).some(
@@ -1355,15 +1356,15 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
     assert.equal(mixedEval.verdict.outcome, "improve");
     assert.equal(mixedEval.verdict.metrics?.extra?.n, 4);
 
-    const fallbackEval = await statJudge.evaluate({
+    // MED-10: extractBlocks(cand, "c") MUST NOT fall back to b_* keys when c_* is absent
+    const noFallbackEval = await statJudge.evaluate({
       runId: "r-fb",
       attemptId: "a-fb",
       mode: "hill_climb",
       baselineMetrics: { b_0: 10.0, b_1: 10.1, b_2: 9.9, b_3: 10.0 },
       candidateMetrics: { b_0: 5.0, b_1: 5.1, b_2: 4.9, b_3: 5.0 },
     });
-    assert.equal(fallbackEval.verdict.outcome, "improve");
-    assert.equal(fallbackEval.verdict.metrics?.extra?.n, 4);
+    assert.equal(noFallbackEval.verdict.outcome, "invalid");
 
     // #5a: fetchAndArchiveSeeds aborts stalled headers AND stalled streaming body via timeoutMs
     const resolveDoc = async () => ["203.0.113.20"];
@@ -2626,6 +2627,7 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;
@@ -2820,6 +2822,939 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         "direct runs.resume reviving lane-1 must NOT abort or restart healthy sibling lane-2",
       );
       await rt.server.door.execute("runs.close", { runId: runB.runId, reason: "test_done" }, auth);
+    } finally {
+      await rt.close();
+      await rawBus.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("MED-05, MED-04 & MED-10: Hill-Climb Block-2 off-ramp, maxBlocks (4/6), equivalenceBand, min_blocks_to_promote, goal_review_panel auditTimeoutMs & advisor steer exclusion", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-med05-"));
+    try {
+      const mirrorsDir = path.join(tmp, "repos");
+      const worktreesDir = path.join(tmp, "wt");
+      const bareRepo = await createMatmulSampleBareRepo(mirrorsDir, "matmul-cpu");
+      const worktrees = createWorktreeManager({ mirrorsDir, worktreesDir });
+      const manifest = parseCampaignYaml(MATMUL_CPU_SAMPLE_YAML).manifest;
+      assert.ok(manifest);
+      const snapshot = await createJudgeSnapshot(manifest, {
+        snapshotRoot: path.join(tmp, "snaps"),
+        repoBarePath: bareRepo.bareRepoPath,
+        judgeFiles: MATMUL_CPU_JUDGE_FILES,
+      });
+      const sql = await createTestPgSql();
+      await migrateControlDb(sql);
+      const record = await createControlRecord({ sql, now: () => 1_000 });
+      try {
+        const pluginHost = createHost();
+        await registerDefaultJudge(pluginHost, {
+          aaBlocks: [
+            { a1: [10, 10], a2: [10, 10] },
+            { a1: [10, 10], a2: [10, 10] },
+            { a1: [10, 10], a2: [10, 10] },
+          ],
+        });
+        await record.dispatch({
+          type: "machine.enrolled",
+          machineId: "m1",
+          devices: [{ id: "cpu0", kind: "cpu", name: "CPU" }],
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+        });
+        await record.dispatch({
+          type: "machine.wall_checked",
+          machineId: "m1",
+          passed: true,
+          proofDigest: "ok-1",
+        });
+        await record.dispatch({
+          type: "run.created",
+          runId: "r-hc",
+          campaignId: "c-hc",
+          mode: "hill_climb",
+          config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+        });
+
+        const mkMockHarness = (): HarnessPlugin => ({
+          id: "mock",
+          name: "Mock Harness",
+          version: "1.0.0",
+          capabilities: {
+            tools: "host_fn",
+            steering: "live",
+            durableResume: false,
+            interactiveTerminal: false,
+            compactionControl: "native_only",
+            supportsResearch: false,
+          },
+          supportsAuth: () => true,
+          async openSession(spec) {
+            return {
+              sessionId: spec.sessionId,
+              async *runTurn() {
+                const wr = spec.tools.find((t) => t.name === "write_file");
+                if (wr) {
+                  await wr.execute(
+                    {
+                      path: "kernel.mjs",
+                      content: `// edit ${spec.attemptId}\nexport const x = 1;\n`,
+                    },
+                    { callId: "w1", signal: new AbortController().signal },
+                  );
+                }
+                yield { type: "text_delta", delta: `edited ${spec.attemptId}` } as HarnessEvent;
+                yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
+              },
+              async steer() {
+                return { id: "st-1", mode: "live" as const };
+              },
+              async cancel() {},
+              async close() {},
+            };
+          },
+        });
+        const wall = createWallToolsPlugin();
+        const modelConfig = {
+          model: { id: "m-test", providerId: "p-test" },
+          provider: {
+            id: "p-test",
+            kind: "openai" as const,
+            authKind: "api_key" as const,
+            apiShape: "openai_chat" as const,
+            baseUrl: "http://127.0.0.1:9",
+          },
+          credentials: async () => ({ apiKey: "test" }),
+        };
+
+        // 1. Regressing candidate stops at Block 2 (4 measure legs) and skips held-out cases
+        let legs = 0;
+        let heldOutRan = 0;
+        const engReg = createCampaignEngine({
+          record,
+          pluginHost,
+          harness: mkMockHarness(),
+          wall,
+          worktrees,
+          modelConfig,
+          scratchRoot: path.join(tmp, "scratch"),
+          runJob: async (_job, ctx) => {
+            if (ctx.role === "held_out") {
+              heldOutRan += 1;
+              return { outcome: "ok", passed: true };
+            }
+            legs += 1;
+            return {
+              outcome: "ok",
+              metrics: { primary: ctx.role === "baseline" ? 10.0 : 12.0 },
+            };
+          },
+        });
+        const regRes = await engReg.runHillClimbAttempt({
+          runId: "r-hc",
+          laneId: "lane-1",
+          attemptId: "att-reg",
+          repoId: "matmul-cpu",
+          machineId: "m1",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          instructions: "opt",
+          prompt: "opt",
+          direction: "min",
+          minEffect: 0.03,
+          maxBlocks: 4,
+          heldOutCases: ["h1"],
+        });
+        assert.equal(legs, 4, "regressing candidate must exit after Block 2 (4 legs)");
+        assert.equal(heldOutRan, 0, "Block-2 early stop must skip held-out cases");
+        assert.equal(regRes.blockSchedule.length, 2);
+        assert.equal(regRes.verdict?.outcome, "regress");
+        assert.equal(regRes.verdict?.metrics?.extra?.earlyStoppedAtBlock, 2);
+        assert.equal(regRes.promoted, false);
+
+        // 2. Flat futile patch stops at Block 2 (4 legs, neutral)
+        legs = 0;
+        heldOutRan = 0;
+        const engFlat = createCampaignEngine({
+          record,
+          pluginHost,
+          harness: mkMockHarness(),
+          wall,
+          worktrees,
+          modelConfig,
+          scratchRoot: path.join(tmp, "scratch"),
+          runJob: async (_job, ctx) => {
+            if (ctx.role === "held_out") {
+              heldOutRan += 1;
+              return { outcome: "ok", passed: true };
+            }
+            legs += 1;
+            return { outcome: "ok", metrics: { primary: 10.0 } };
+          },
+        });
+        const flatRes = await engFlat.runHillClimbAttempt({
+          runId: "r-hc",
+          laneId: "lane-1",
+          attemptId: "att-flat",
+          repoId: "matmul-cpu",
+          machineId: "m1",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          instructions: "opt",
+          prompt: "opt",
+          direction: "min",
+          minEffect: 0.03,
+          maxBlocks: 4,
+          heldOutCases: ["h1"],
+        });
+        assert.equal(legs, 4, "flat candidate must exit after Block 2 (4 legs)");
+        assert.equal(heldOutRan, 0);
+        assert.equal(flatRes.blockSchedule.length, 2);
+        assert.equal(flatRes.verdict?.outcome, "neutral");
+        assert.equal(flatRes.verdict?.metrics?.extra?.earlyStoppedAtBlock, 2);
+
+        // 3. Improving candidate runs 4 blocks with looks=1 (alphaAdjusted=0.05), runs held-out, and promotes
+        legs = 0;
+        heldOutRan = 0;
+        const engWin = createCampaignEngine({
+          record,
+          pluginHost,
+          harness: mkMockHarness(),
+          wall,
+          worktrees,
+          modelConfig,
+          scratchRoot: path.join(tmp, "scratch"),
+          onAdvisor: async () => ({ finding: { kind: "clean", summary: "verified clean" } }),
+          runJob: async (_job, ctx) => {
+            if (ctx.role === "held_out") {
+              heldOutRan += 1;
+              return { outcome: "ok", passed: true };
+            }
+            legs += 1;
+            return {
+              outcome: "ok",
+              metrics: { primary: ctx.role === "baseline" ? 10.0 : 8.5 },
+            };
+          },
+        });
+        const winRes = await engWin.runHillClimbAttempt({
+          runId: "r-hc",
+          laneId: "lane-1",
+          attemptId: "att-win",
+          repoId: "matmul-cpu",
+          machineId: "m1",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          instructions: "opt",
+          prompt: "opt",
+          direction: "min",
+          minEffect: 0.03,
+          maxBlocks: 4,
+          heldOutCases: ["h1"],
+        });
+        assert.equal(legs, 8, "improving candidate runs 4 blocks (8 legs)");
+        assert.equal(heldOutRan, 1);
+        assert.equal(winRes.blockSchedule.length, 4);
+        assert.equal(winRes.verdict?.outcome, "improve");
+        assert.equal(winRes.verdict?.metrics?.extra?.looks, 1);
+        assert.equal(winRes.verdict?.metrics?.extra?.alphaAdjusted, 0.05);
+        assert.equal(winRes.promoted, true);
+
+        // 4. maxBlocks=6 extends inconclusive Block 4 to Block 6 with looks=2 (alphaAdjusted=0.025)
+        // Block ratios: [0.005, 0.12, 0.005, 0.12] has wide SE at n=4 (inconclusive under alphaAdjusted=0.025),
+        // then blocks 5-6 tighten it to significant improvement at n=6!
+        const candSeries6 = [9.95, 8.85, 9.95, 8.85, 9.2, 9.2];
+        let blkIdx = 0;
+        const engExt = createCampaignEngine({
+          record,
+          pluginHost,
+          harness: mkMockHarness(),
+          wall,
+          worktrees,
+          modelConfig,
+          scratchRoot: path.join(tmp, "scratch"),
+          runJob: async (_job, ctx) => {
+            if (ctx.role === "held_out") return { outcome: "ok", passed: true };
+            const idx = ctx.blockIndex ?? blkIdx;
+            blkIdx = idx;
+            return {
+              outcome: "ok",
+              metrics: { primary: ctx.role === "baseline" ? 10.0 : (candSeries6[idx] ?? 9.2) },
+            };
+          },
+        });
+        const extRes = await engExt.runHillClimbAttempt({
+          runId: "r-hc",
+          laneId: "lane-1",
+          attemptId: "att-ext6",
+          repoId: "matmul-cpu",
+          machineId: "m1",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          instructions: "opt",
+          prompt: "opt",
+          direction: "min",
+          minEffect: 0.03,
+          maxBlocks: 6,
+        });
+        assert.equal(extRes.blockSchedule.length, 6, "inconclusive Block 4 must extend to Block 6");
+        assert.equal(extRes.verdict?.metrics?.extra?.looks, 2);
+        assert.equal(extRes.verdict?.metrics?.extra?.alphaAdjusted, 0.025);
+        assert.equal(extRes.verdict?.metrics?.extra?.blocksExecuted, 6);
+        assert.equal(extRes.verdict?.metrics?.extra?.maxBlocks, 6);
+
+        // 5. score.equivalenceBand=0.05 classifies a 3% improvement as neutral (within_equivalence_band)
+        const engEq = createCampaignEngine({
+          record,
+          pluginHost,
+          harness: mkMockHarness(),
+          wall,
+          worktrees,
+          modelConfig,
+          scratchRoot: path.join(tmp, "scratch"),
+          runJob: async (_job, ctx) => ({
+            outcome: "ok",
+            metrics: { primary: ctx.role === "baseline" ? 10.0 : 9.75 },
+          }),
+        });
+        const eqRes = await engEq.runHillClimbAttempt({
+          runId: "r-hc",
+          laneId: "lane-1",
+          attemptId: "att-eq",
+          repoId: "matmul-cpu",
+          machineId: "m1",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          instructions: "opt",
+          prompt: "opt",
+          direction: "min",
+          minEffect: 0.05,
+          equivalenceBand: 0.05,
+          maxBlocks: 4,
+        });
+        assert.equal(eqRes.verdict?.outcome, "neutral");
+        assert.equal(eqRes.promoted, false);
+
+        // 6. Defense-in-depth min_blocks_to_promote=4 refuses to promote n=2 even if ciLow > 0
+        const statJudge = createStatisticalJudgePlugin();
+        const defEval = await statJudge.evaluate({
+          runId: "r-hc",
+          attemptId: "att-n2",
+          mode: "hill_climb",
+          baselineMetrics: { b_0: 10.0, b_1: 10.0 },
+          candidateMetrics: { c_0: 5.0, c_1: 5.0, min_blocks_to_promote: 4 },
+        });
+        assert.equal(defEval.verdict.outcome, "neutral");
+
+        // 7. MED-04: goal_review_panel honors custom run.config.auditTimeoutMs
+        await record.dispatch({
+          type: "run.created",
+          runId: "r-goal-to",
+          campaignId: "c-goal-to",
+          mode: "goal",
+          config: {
+            mode: "goal",
+            live: false,
+            gitPolicy: { onChampion: "none" },
+            auditTimeoutMs: 12_345,
+          },
+        });
+        let seenReviewerDeadline = 0;
+        const engGoal = createCampaignEngine({
+          record,
+          pluginHost,
+          harness: mkMockHarness(),
+          wall,
+          worktrees,
+          modelConfig,
+          now: () => 50_000,
+          scratchRoot: path.join(tmp, "scratch"),
+          runJob: async () => ({ outcome: "ok", passed: true }),
+          onAdvisor: async (ef) => {
+            if (ef.role === "reviewer") seenReviewerDeadline = ef.deadlineAt;
+            return { finding: { kind: "clean", summary: "looks good" } };
+          },
+        });
+        await engGoal.runGoalAttempt({
+          runId: "r-goal-to",
+          laneId: "lane-1",
+          attemptId: "att-g-to",
+          repoId: "matmul-cpu",
+          machineId: "m1",
+          deviceIds: ["cpu0"],
+          snapshotDir: snapshot.dir,
+          instructions: "goal",
+          prompt: "goal",
+          goals: [{ id: "g1", run: "true", review: true }],
+          reviewPanel: true,
+        });
+        assert.equal(
+          seenReviewerDeadline,
+          50_000 + 12_345,
+          "goal_review_panel must use run.config.auditTimeoutMs",
+        );
+
+        // 8. MED-10: RunSteeringRegistry.steer NEVER steers role="advisor" sessions even when laneId="advisor"
+        const steering = new RunSteeringRegistry();
+        let advisorSteered = false;
+        steering.registerSession({
+          runId: "r-steer",
+          sessionId: "s-adv",
+          laneId: "advisor",
+          role: "advisor",
+          session: {
+            sessionId: "s-adv",
+            async *runTurn() {},
+            async steer() {
+              advisorSteered = true;
+              return { id: "st-adv", mode: "live" as const };
+            },
+            async cancel() {},
+            async close() {},
+          },
+        });
+        const steerRes = await steering.steer({
+          runId: "r-steer",
+          laneId: "advisor",
+          data: "override audit",
+          actor: "owner",
+          runStatus: "running",
+        });
+        assert.equal(
+          advisorSteered,
+          false,
+          "steering with laneId='advisor' must never steer advisor sessions",
+        );
+        assert.equal(steerRes.liveCount, 0);
+      } finally {
+        await sql.end();
+        await snapshot.cleanup();
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("MED-05: limits.maxSpendUsd completes run cleanly with reason='max_spend_reached' once usage.costUsd reaches budget", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-spend-"));
+    const sql = await createTestPgSql();
+    const rawBus = createTestBus();
+    let turns = 0;
+    const harness: HarnessPlugin = {
+      id: "mock-spend",
+      name: "Mock Spend",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "live",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: false,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn() {
+            turns += 1;
+            const wr = spec.tools.find((t) => t.name === "write_file");
+            if (wr) {
+              await wr.execute(
+                {
+                  path: "kernel.mjs",
+                  content: `// spend turn ${turns}\nexport const v = ${turns};\n`,
+                },
+                { callId: "w-sp", signal: new AbortController().signal },
+              );
+            }
+            yield {
+              type: "model_usage",
+              usage: { tokensIn: 1_000, tokensOut: 500, costUsd: 0.6, calls: 1 },
+            } as HarnessEvent;
+            yield { type: "text_delta", delta: `turn ${turns}` } as HarnessEvent;
+            yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
+          },
+          async steer() {
+            return { id: "st-sp", mode: "live" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+    const rt = await bootControlRuntime({
+      sql,
+      bus: rawBus,
+      dataDir: tmp,
+      host: "127.0.0.1",
+      port: 0,
+      harness,
+      trialPollMs: 10,
+      hillClimbBlocks: 1,
+      onLog: () => {},
+    });
+    const auth = {
+      principalId: "owner-e2e",
+      grant: createGrantFromProfile({
+        id: "g-spend-owner",
+        label: "owner",
+        profile: "owner",
+        grantedBy: "test",
+        principalKind: "owner_session",
+      }),
+      nowMs: Date.now(),
+    };
+    try {
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_spend",
+        kind: "ollama",
+        name: "Test Ollama Spend",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "model-spend", modelIds: ["model-spend"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+      const ports = new Map<string, ReturnType<typeof rawBus.createRunnerPort>>();
+      const rawDispatch = rawBus.dispatchJob.bind(rawBus);
+      rawBus.dispatchJob = async (machineId: string, payload: JobDispatchPayload, opts) => {
+        const res = await rawDispatch(machineId, payload, opts);
+        const port = ports.get(machineId);
+        if (!port) return res;
+        if (payload.kind === "self_test") {
+          setImmediate(() => {
+            void port.publishJobResult({
+              jobId: payload.jobId,
+              runId: payload.runId,
+              machineId,
+              outcome: "ok",
+              artifactsDigest: "a".repeat(64),
+              ...(payload.selfTestNonce ? { selfTestNonce: payload.selfTestNonce } : {}),
+            });
+          });
+          return res;
+        }
+        setImmediate(() => {
+          void port.publishJobResult({
+            jobId: payload.jobId,
+            runId: payload.runId,
+            machineId,
+            outcome: "ok",
+            metrics: { primary: 10.0 },
+          });
+        });
+        return res;
+      };
+      const tok = await rt.server.door.execute("machines.token_create", { label: "m-sp" }, auth);
+      const enr = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          publicKey: createUser().getPublicKey(),
+          name: "m-spend",
+          devices: [
+            {
+              id: "cpu-0",
+              kind: "cpu",
+              name: "CPU (4 cores)",
+              cpuCores: 4,
+              memoryBytes: 8 * 1024 ** 3,
+              capabilities: ["cpu"],
+            },
+          ],
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+        },
+        auth,
+      );
+      const port = rawBus.createRunnerPort(enr.machineId);
+      ports.set(enr.machineId, port);
+      await port.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+      });
+      const wallDeadline = Date.now() + 2_000;
+      while (Date.now() < wallDeadline) {
+        if (rt.server.record.getState().machines[enr.machineId]?.wallPassed) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const yaml = `${MATMUL_CPU_SAMPLE_YAML}\nlimits: { max_spend_usd: 0.5 }\n`;
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml },
+        auth,
+      );
+      const started = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId },
+        auth,
+      );
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        if (rt.server.record.getState().runs[started.runId]?.status === "completed") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(
+        rt.server.record.getState().runs[started.runId]?.status,
+        "completed",
+        "run must complete once usage.costUsd ($0.60) >= maxSpendUsd ($0.50)",
+      );
+      assert.equal(turns, 1, "must stop immediately after 1 turn exceeding $0.50 budget");
+    } finally {
+      await rt.close();
+      await rawBus.close();
+      await sql.end();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("MED-06: Multi-Lane Parallel Research — planResearchLanes, single-fetch seeds, concurrent models.lanes, Breaker 5 per-hypothesis isolation, dismiss -> synthesis with epoch provenance & error guard", async () => {
+    const { planResearchLanes } = await import("../src/engine/research.ts");
+    // 1. planResearchLanes: 2 questions -> 2 lanes
+    const multiQ = planResearchLanes(
+      {
+        topic: "KV Cache Compression",
+        questions: ["Does INT4 hold perplexity?", "What is latency gain?"],
+      },
+      { mode: "research", live: false, gitPolicy: { onChampion: "none" } },
+    );
+    assert.equal(multiQ.length, 2);
+    assert.equal(multiQ[0]?.hypothesisId, "hyp-1");
+    assert.equal(multiQ[1]?.hypothesisId, "hyp-2");
+
+    // 2. planResearchLanes: 1 question + >=2 models.lanes -> adversarial multi-perspective stances
+    const advLanes = planResearchLanes(
+      { topic: "FlashAttention-3", questions: ["Is FP8 stable on long context?"] },
+      {
+        mode: "research",
+        live: false,
+        gitPolicy: { onChampion: "none" },
+        models: {
+          lanes: {
+            advocate: { modelId: "m-adv" },
+            skeptic: { modelId: "m-skep" },
+            synthesis: { modelId: "m-synth" },
+          },
+        },
+      },
+    );
+    assert.equal(advLanes.length, 2);
+    assert.deepEqual(
+      advLanes.map((l) => l.laneId),
+      ["advocate", "skeptic"],
+    );
+    assert.ok(
+      advLanes[0]?.stance && advLanes[1]?.stance && advLanes[0].stance !== advLanes[1].stance,
+    );
+
+    // 3. planResearchLanes: single question + single lane -> 1 lane without overhead
+    const singleL = planResearchLanes(
+      { topic: "Simple topic", questions: ["Q1?"] },
+      { mode: "research", live: false, gitPolicy: { onChampion: "none" } },
+    );
+    assert.equal(singleL.length, 1);
+    assert.equal(singleL[0]?.hypothesisId, "hyp-1");
+
+    // 4. Live E2E Multi-Lane Parallel Research in bootControlRuntime
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-med06-"));
+    const sql = await createTestPgSql();
+    const rawBus = createTestBus();
+    let seedFetchCount = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("https://research.example.test/paper")) {
+        seedFetchCount += 1;
+        return new Response(
+          "<html><head><title>KV Paper</title></head><body>INT4 quantization preserves 99.4% accuracy on long context benchmarks while reducing HBM bandwidth by 3.2x.</body></html>",
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      if (url.includes("/models")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "model-default" },
+              { id: "model-h1" },
+              { id: "model-h2" },
+              { id: "model-synth" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const seenModelsByLane = new Map<string, string>();
+    const laneRounds = new Map<string, number>();
+    let activeParallel = 0;
+    let maxConcurrent = 0;
+    let synthesisRan = false;
+    let failResearchTurn = false;
+    let releaseBarrier: (() => void) | null = null;
+    const barrierP = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const harness: HarnessPlugin = {
+      id: "mock-research-multi",
+      name: "Mock Research Multi",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "live",
+        durableResume: false,
+        interactiveTerminal: false,
+        compactionControl: "native_only",
+        supportsResearch: true,
+      },
+      supportsAuth: () => true,
+      async openSession(spec) {
+        return {
+          sessionId: spec.sessionId,
+          async *runTurn() {
+            const lane = spec.laneId ?? "unknown";
+            seenModelsByLane.set(lane, spec.model.id);
+            if (failResearchTurn) {
+              yield {
+                type: "turn_end",
+                stopReason: "error",
+                error: "synthetic llm outage",
+              } as HarnessEvent;
+              return;
+            }
+            if (lane === "synthesis") {
+              synthesisRan = true;
+              yield { type: "text_delta", delta: "Final synthesis complete." } as HarnessEvent;
+              yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
+              return;
+            }
+            const round = (laneRounds.get(lane) ?? 0) + 1;
+            laneRounds.set(lane, round);
+            activeParallel += 1;
+            if (activeParallel > maxConcurrent) maxConcurrent = activeParallel;
+            if (activeParallel >= 2) releaseBarrier?.();
+            if (round === 1) {
+              await Promise.race([barrierP, new Promise((r) => setTimeout(r, 300))]);
+            }
+            try {
+              const listTool = spec.tools.find((t) => t.name === "list_sources");
+              const citeTool = spec.tools.find((t) => t.name === "record_citation");
+              const roundTool = spec.tools.find((t) => t.name === "record_hypothesis_round");
+              assert.ok(roundTool, "research lane must provide record_hypothesis_round tool");
+              const sources = listTool
+                ? ((await listTool.execute(
+                    {},
+                    { callId: "ls-1", signal: new AbortController().signal },
+                  )) as Array<{
+                    sourceId: string;
+                  }>)
+                : [];
+              const sid = sources[0]?.sourceId ?? "";
+              if (lane === "hyp-1") {
+                // Oscillate support -> refute -> support to trip Breaker 5 on hyp-1 ONLY
+                const dec = round === 2 ? "refute" : "support";
+                await roundTool.execute(
+                  { decision: dec, certainty: "low", summary: `hyp-1 round ${round}` },
+                  { callId: `r1-${round}`, signal: new AbortController().signal },
+                );
+              } else if (lane === "hyp-2") {
+                if (citeTool && sid) {
+                  await citeTool.execute(
+                    {
+                      sourceId: sid,
+                      quote:
+                        "INT4 quantization preserves 99.4% accuracy on long context benchmarks",
+                      claim: "INT4 retains accuracy",
+                    },
+                    { callId: `c2-${round}`, signal: new AbortController().signal },
+                  );
+                }
+                await roundTool.execute(
+                  {
+                    decision: "support",
+                    certainty: "high",
+                    summary: "Verified accuracy retention from primary source",
+                    settled: true,
+                  },
+                  { callId: `r2-${round}`, signal: new AbortController().signal },
+                );
+              }
+              yield { type: "text_delta", delta: `${lane} r${round}` } as HarnessEvent;
+              yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
+            } finally {
+              activeParallel -= 1;
+            }
+          },
+          async steer() {
+            return { id: "st-res", mode: "live" as const };
+          },
+          async cancel() {},
+          async close() {},
+        };
+      },
+    };
+
+    const rt = await bootControlRuntime({
+      sql,
+      bus: rawBus,
+      dataDir: tmp,
+      host: "127.0.0.1",
+      port: 0,
+      harness,
+      fetch: mockFetch,
+      resolveHost: async () => ["203.0.113.20"],
+      trialPollMs: 10,
+      onLog: () => {},
+    });
+    const auth = {
+      principalId: "owner-res",
+      grant: createGrantFromProfile({
+        id: "g-res-owner",
+        label: "owner",
+        profile: "owner",
+        grantedBy: "test",
+        principalKind: "owner_session",
+      }),
+      nowMs: Date.now(),
+    };
+    try {
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_res",
+        kind: "ollama",
+        name: "Test Ollama Res",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: {
+          defaultModel: "model-default",
+          modelIds: ["model-default", "model-h1", "model-h2", "model-synth"],
+        },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+
+      const resYaml = [
+        "name: kv-cache-research",
+        "mode: research",
+        "topic: KV Cache Compression",
+        "questions:",
+        '  - "Does INT4 preserve long-context accuracy?"',
+        '  - "Does INT4 reduce HBM bandwidth?"',
+        "seeds:",
+        '  - "https://research.example.test/paper"',
+        "models:",
+        "  lanes:",
+        '    hyp-1: { modelId: "model-h1" }',
+        '    hyp-2: { modelId: "model-h2" }',
+        '    synthesis: { modelId: "model-synth" }',
+      ].join("\n");
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "kv-cache-research", yaml: resYaml },
+        auth,
+      );
+      const started = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId },
+        auth,
+      );
+
+      // Wait for hyp-1 to stall via Breaker 5 while hyp-2 settles!
+      const waitUntil = async (fn: () => boolean, timeoutMs = 5_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (fn()) return;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const r = rt.server.record.getState().runs[started.runId];
+        const needs = Object.values(rt.server.record.getState().needs).filter(
+          (n) => n.runId === started.runId,
+        );
+        throw new Error(
+          `Timed out waiting for condition after ${timeoutMs}ms: status=${r?.status}, hyps=${JSON.stringify(r?.hypotheses)}, needs=${JSON.stringify(needs)}, seedFetchCount=${seedFetchCount}, lanes=${JSON.stringify([...laneRounds.entries()])}`,
+        );
+      };
+      await waitUntil(() => {
+        const r = rt.server.record.getState().runs[started.runId];
+        return (
+          r?.hypotheses["hyp-1"]?.status === "stalled" &&
+          r?.hypotheses["hyp-2"]?.status === "settled"
+        );
+      });
+
+      assert.equal(
+        seedFetchCount,
+        1,
+        "seed URL must be fetched exactly ONCE across all lanes/rounds",
+      );
+      assert.ok(
+        maxConcurrent >= 2,
+        `expected concurrent lane execution, got maxConcurrent=${maxConcurrent}`,
+      );
+      assert.equal(seenModelsByLane.get("hyp-1"), "model-h1");
+      assert.equal(seenModelsByLane.get("hyp-2"), "model-h2");
+      assert.equal(
+        rt.server.record.getState().runs[started.runId]?.status,
+        "running",
+        "run must stay running while hyp-1 has an open research_oscillation Need",
+      );
+      assert.equal(synthesisRan, false, "synthesis must wait until stalled hyp-1 is resolved");
+
+      // Dismiss hyp-1's oscillation Need -> hyp-1 settles -> synthesis runs & completes run with epoch provenance!
+      const oscNeed = Object.values(rt.server.record.getState().needs).find(
+        (n) =>
+          n.runId === started.runId &&
+          n.kind === "research_oscillation" &&
+          n.scope.hypothesisId === "hyp-1" &&
+          n.status === "open",
+      );
+      assert.ok(oscNeed, "expected open research_oscillation Need for hyp-1");
+      await rt.server.door.execute(
+        "needs.resolve",
+        { needId: oscNeed.needId, runId: started.runId, resolution: "dismiss" },
+        auth,
+      );
+      await waitUntil(
+        () => rt.server.record.getState().runs[started.runId]?.status === "completed",
+        5_000,
+      );
+      assert.equal(
+        synthesisRan,
+        true,
+        "dismissing stalled hyp-1 must trigger final synthesis pass",
+      );
+      assert.equal(seenModelsByLane.get("synthesis"), "model-synth");
+      assert.equal(seedFetchCount, 1, "synthesis after dismiss must reuse cached epoch seeds");
+
+      const reportAtt = Object.values(rt.server.record.getState().attempts).find(
+        (a) => a.runId === started.runId,
+      );
+      assert.ok(reportAtt, "expected synthesized research report attempt");
+      assert.equal(reportAtt.verdict?.outcome, "pass");
+      assert.equal(reportAtt.campaignRevision, 0);
+      assert.equal(reportAtt.judgeEpoch, 1);
+      assert.ok(reportAtt.verdicts.at(-1)?.judgeDigest, "attempt.judged must stamp judgeDigest");
+
+      // Error turn guard: errored research turn must NOT complete the run
+      failResearchTurn = true;
+      const errRun = await rt.server.door.execute(
+        "runs.start",
+        { campaignId: cmp.campaignId },
+        auth,
+      );
+      await new Promise((r) => setTimeout(r, 250));
+      assert.notEqual(
+        rt.server.record.getState().runs[errRun.runId]?.status,
+        "completed",
+        "research turn returning stopReason='error' must never mark run completed",
+      );
+      await rt.server.door.execute("runs.close", { runId: errRun.runId, reason: "cleanup" }, auth);
     } finally {
       await rt.close();
       await rawBus.close();

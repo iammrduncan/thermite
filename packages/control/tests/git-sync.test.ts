@@ -2054,3 +2054,174 @@ test("Goal 10 audit regressions: C1 host allowlist/SSRF, H4 scrub-before-slice, 
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("MED-09: git-sync --force-with-lease ONLY on Thermite-owned branch after attempts.invalidate, never on custom branches, and atomic tag push", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-gitsync-med09-"));
+  const addSiblingCommit = async (
+    workDir: string,
+    mirrorBare: string,
+    baseSha: string,
+    ref: string,
+    content: string,
+    msg: string,
+  ): Promise<string> => {
+    await runGit(["reset", "--hard", baseSha], workDir);
+    await fs.writeFile(path.join(workDir, "kernel.c"), content, "utf8");
+    await runGit(["add", "kernel.c"], workDir);
+    await runGit(["commit", "-m", msg], workDir);
+    const sha = await runGit(["rev-parse", "HEAD"], workDir);
+    await runGit(["push", mirrorBare, `${sha}:refs/heads/${ref}`], workDir);
+    return sha;
+  };
+  try {
+    const fix = await setupGitFixture(dir);
+    const shaA = await addSiblingCommit(
+      fix.workDir,
+      fix.mirrorBare,
+      fix.baseSha,
+      "sib-a",
+      "int a = 1;\n",
+      "champ A",
+    );
+    const shaB = await addSiblingCommit(
+      fix.workDir,
+      fix.mirrorBare,
+      fix.baseSha,
+      "sib-b",
+      "int b = 2;\n",
+      "champ B",
+    );
+
+    // 1. Thermite-owned default branch WITHOUT attempts.invalidate refuses non-FF force-push
+    const hNoInv = await createHarness({
+      mirrorBare: fix.mirrorBare,
+      gitPolicy: { onChampion: "push" },
+    });
+    try {
+      await hNoInv.promote("att-a", shaA, "champ A", -0.1);
+      assert.equal(hNoInv.record.getState().runs[hNoInv.runId]?.lastGitSync?.ok, true);
+      await hNoInv.promote("att-b-noinv", shaB, "champ B", -0.2);
+      const syncFail = hNoInv.record.getState().runs[hNoInv.runId]?.lastGitSync;
+      assert.equal(syncFail?.ok, false, "non-FF push without prior invalidation must fail closed");
+    } finally {
+      await hNoInv.sql.end();
+    }
+
+    // 2. Thermite-owned branch WITH attempts.invalidate recovers cleanly via --force-with-lease (including atomic tag push!)
+    await fs.mkdir(path.join(dir, "case2"), { recursive: true });
+    const fix2 = await setupGitFixture(path.join(dir, "case2"));
+    const shaA2 = await addSiblingCommit(
+      fix2.workDir,
+      fix2.mirrorBare,
+      fix2.baseSha,
+      "sib-a2",
+      "int a = 1;\n",
+      "champ A2",
+    );
+    const shaB2 = await addSiblingCommit(
+      fix2.workDir,
+      fix2.mirrorBare,
+      fix2.baseSha,
+      "sib-b2",
+      "int b = 2;\n",
+      "champ B2",
+    );
+    const hInv = await createHarness({
+      mirrorBare: fix2.mirrorBare,
+      gitPolicy: { onChampion: "tag" },
+    });
+    try {
+      await hInv.promote("att-a2", shaA2, "champ A2", -0.1);
+      assert.equal(hInv.record.getState().runs[hInv.runId]?.lastGitSync?.ok, true);
+      await hInv.record.dispatch({
+        type: "attempt.invalidated",
+        runId: hInv.runId,
+        attemptId: "att-a2",
+        reason: "flaky measurement",
+        actor: ACTOR,
+      });
+      assert.equal(hInv.record.getState().runs[hInv.runId]?.hasInvalidatedAttempt, true);
+      await hInv.promote("att-b2", shaB2, "champ B2", -0.2);
+      const syncOk = hInv.record.getState().runs[hInv.runId]?.lastGitSync;
+      assert.equal(syncOk?.ok, true, `expected force-with-lease recovery, got: ${syncOk?.error}`);
+      const remoteHead = (
+        await runGit([
+          "--git-dir",
+          fix2.originBare,
+          "rev-parse",
+          `refs/heads/thermite/${hInv.campaignId}/${hInv.runId}`,
+        ])
+      ).trim();
+      assert.equal(remoteHead, shaB2);
+      const remoteTag = (
+        await runGit([
+          "--git-dir",
+          fix2.originBare,
+          "rev-parse",
+          `refs/tags/thermite/${hInv.campaignId}/champ-2^{commit}`,
+        ])
+      ).trim();
+      assert.equal(remoteTag, shaB2);
+    } finally {
+      await hInv.sql.end();
+    }
+
+    // 3. Custom user branch (e.g. "thermite/champion") NEVER force-pushes even after attempts.invalidate,
+    //    and in mode="tag" leaves ZERO dangling local or remote tags on non-FF failure!
+    await fs.mkdir(path.join(dir, "case3"), { recursive: true });
+    const fix3 = await setupGitFixture(path.join(dir, "case3"));
+    const shaA3 = await addSiblingCommit(
+      fix3.workDir,
+      fix3.mirrorBare,
+      fix3.baseSha,
+      "sib-a3",
+      "int a = 1;\n",
+      "champ A3",
+    );
+    const shaB3 = await addSiblingCommit(
+      fix3.workDir,
+      fix3.mirrorBare,
+      fix3.baseSha,
+      "sib-b3",
+      "int b = 2;\n",
+      "champ B3",
+    );
+    const hCustom = await createHarness({
+      mirrorBare: fix3.mirrorBare,
+      gitPolicy: { onChampion: "tag", branch: "thermite/champion" },
+    });
+    try {
+      await hCustom.promote("att-a3", shaA3, "champ A3", -0.1);
+      assert.equal(hCustom.record.getState().runs[hCustom.runId]?.lastGitSync?.ok, true);
+      await hCustom.record.dispatch({
+        type: "attempt.invalidated",
+        runId: hCustom.runId,
+        attemptId: "att-a3",
+        reason: "bad bench",
+        actor: ACTOR,
+      });
+      await hCustom.promote("att-b3", shaB3, "champ B3", -0.2);
+      const syncRefused = hCustom.record.getState().runs[hCustom.runId]?.lastGitSync;
+      assert.equal(syncRefused?.ok, false, "custom user branch must NEVER be force-pushed");
+      assert.match(syncRefused?.error ?? "", /non-fast-forward|non_fast_forward|rejected|custom/i);
+      const localTags = (await runGit(["--git-dir", fix3.mirrorBare, "tag", "-l"]))
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      assert.equal(
+        localTags.length,
+        1,
+        `failed atomic tag push must leave zero dangling local tags (got: ${localTags.join(", ")})`,
+      );
+      const remoteTags = (await runGit(["--git-dir", fix3.originBare, "tag", "-l"]))
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      assert.equal(remoteTags.length, 1, "failed atomic tag push must leave zero remote tag drift");
+    } finally {
+      await hCustom.sql.end();
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

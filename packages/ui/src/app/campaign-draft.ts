@@ -10,6 +10,7 @@ import {
 export type CampaignMode = "hill_climb" | "goal" | "research";
 export type GitSyncMode = "push" | "pr" | "tag" | "none";
 export type GoalDirection = Api.MetricDirection;
+export type HillClimbMaxBlocks = 4 | 6 | 8;
 export type RuntimeMode = "default" | "oci" | "dockerfile" | "inline";
 
 export type RuntimeMountDraft = {
@@ -76,6 +77,7 @@ export type StructuredDraft = {
   check: string;
   metric: string;
   direction: GoalDirection;
+  maxBlocks: HillClimbMaxBlocks;
   secondaryMetrics: MetricDraft[];
   tertiaryMetrics: MetricDraft[];
   guards: GuardDraft[];
@@ -155,6 +157,7 @@ export const INITIAL_DRAFT: StructuredDraft = {
   check: "",
   metric: "time_ms",
   direction: "min",
+  maxBlocks: 4,
   secondaryMetrics: [],
   tertiaryMetrics: [],
   guards: [],
@@ -672,6 +675,7 @@ export function parseYamlToStructured(
     build: "",
     run: "",
     check: "",
+    maxBlocks: 4,
     secondaryMetrics: [],
     tertiaryMetrics: [],
     guards: [],
@@ -724,6 +728,9 @@ export function parseYamlToStructured(
           const v = unquoteYaml(trimmed.slice(idx + 1));
           if (k === "metric" && v) next.metric = v;
           if (k === "direction" && (v === "min" || v === "max")) next.direction = v;
+          if ((k === "maxBlocks" || k === "max_blocks") && (v === "4" || v === "6" || v === "8")) {
+            next.maxBlocks = Number(v) as HillClimbMaxBlocks;
+          }
         }
       } else if (section === "git") {
         const idx = trimmed.indexOf(":");
@@ -833,6 +840,10 @@ export function parseYamlToStructured(
         const map = parseFlowMapEntries(valRaw.slice(1, -1));
         if (map.metric) next.metric = map.metric;
         if (map.direction === "min" || map.direction === "max") next.direction = map.direction;
+        const mb = map.maxBlocks ?? map.max_blocks;
+        if (mb === "4" || mb === "6" || mb === "8") {
+          next.maxBlocks = Number(mb) as HillClimbMaxBlocks;
+        }
       } else {
         section = "score";
       }
@@ -967,7 +978,13 @@ export function buildStructuredYaml(
     }
     const metric = d.metric.trim() || "time_ms";
     if (!omitCommandsForBootstrap) {
-      lines.push(`score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction} }`);
+      const maxBlocksPart =
+        d.mode === "hill_climb" && (d.maxBlocks === 6 || d.maxBlocks === 8)
+          ? `, maxBlocks: ${d.maxBlocks}`
+          : "";
+      lines.push(
+        `score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction}${maxBlocksPart} }`,
+      );
     }
     const secFlows = d.secondaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
     if (secFlows.length > 0) {

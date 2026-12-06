@@ -122,6 +122,16 @@ The bundled `nats` observability and stream-tuning plugin (`packages/control/src
 
 Existing credited works above and below also informed this phase (zero code copied beyond the pinned `@nats-io/*` clients and `nats:2.15.1-alpine` image already listed): **`nats-server`** & **[NATS Docs](https://docs.nats.io)** (`$SYS.REQ.SERVER.<id>.{VARZ,JSZ,CONNZ,SUBSZ}` envelopes, HTTP `:8222` monitoring, `$JS.API` stream update/purge semantics, and `max_payload` ceilings), **`nats.js`** (`@nats-io/{jetstream,nats-core,transport-node}`), and **`nkeys.js`** (`@nats-io/nkeys`).
 
+### Thermite v1 State-Machine Hardening, Zero-Dependency Concurrency & Parallel Modes (Prior Art Studied)
+
+Thermite v1's zero-dependency structured concurrency (`TaskScope` + `Clock`), compiler-exhaustive `executeEffect(ef: never)` router, explicit coordinator state unions, Hill-Climb 2-block off-ramp, and Multi-Lane Parallel Research (`packages/{core,control,runner,ui}`, `plugins/machinelearning-models`) drew on the following public work (studied for architectural patterns only; zero code copied, zero npm dependency adopted):
+
+| Work | By | Licence | How Thermite v1 draws on it |
+| --- | --- | --- | --- |
+| [`Effect-TS`](https://github.com/Effect-TS/effect) | Effect-TS contributors | MIT | Studied-only architectural inspiration for typed exhaustive effect interpreters (`executeEffect(ef: never)`), structured fiber scopes (`TaskScope`), injectable `Clock`/lease scheduling, and explicit discriminated-union coordinator slots — implemented from scratch in ~180 LOC of plain ESM TypeScript with zero code copied and zero npm dependency adopted. |
+
+Existing credited works below also informed this phase (zero code copied): **Georges, Buytaert & Eeckhout (OOPSLA 2007)** (added under Measurement and statistics below), **Mytkowicz et al. (ASPLOS 2009)**, **Kalibera & Jones (ISMM 2013)**, **Lakens et al. (AMPPS 2018)**, **Johari et al. (KDD 2017)**, **Lan & DeMets (Biometrika 1983)**, **Stateless Language Agents**, **CORAL**, **STORM**, and **GRADE**.
+
 ## Research behind the design
 
 ### Papers Thermite adopts from
@@ -150,6 +160,7 @@ The judge's verdicts rest on paired, interleaved blocks timed on log ratios, Stu
 | [Discrete Sequential Boundaries for Clinical Trials](https://doi.org/10.1093/biomet/70.3.659) (1983), Biometrika | Lan, DeMets | © Biometrika Trust | The same, group-sequential tests |
 | [The Optimizer's Curse: Skepticism and Postdecision Surprise in Decision Analysis](https://doi.org/10.1287/mnsc.1050.0451) (2006), Management Science | Smith, Winkler | © INFORMS | Why a screened win is confirmed on fresh data before it counts |
 | [Winner's Curse: Bias Estimation for Total Effects of Features in Online Controlled Experiments](https://doi.org/10.1145/3219819.3219905) (KDD 2018) | Lee, Shen | © ACM | The same |
+| [Statistically Rigorous Java Performance Evaluation](https://doi.org/10.1145/1297027.1297033) (OOPSLA 2007) | Georges, Buytaert, Eeckhout | © ACM | Paired confidence intervals and Student's t critical-value behavior at small sample sizes (`df = 1` vs `df = 3`), backing `minBlocks = 4` to promote while allowing a 2-block futility/regression off-ramp and optional extended `score.maxBlocks` |
 | [Rigorous Benchmarking in Reasonable Time](https://doi.org/10.1145/2464157.2464160) (ISMM 2013) | Kalibera, Jones | © ACM | Repeats as separate processes, interleaved, and the noise of a machine measured, not assumed |
 | [Scientific Benchmarking of Parallel Computing Systems: Twelve Ways to Tell the Masses when Reporting Performance Results](https://doi.org/10.1145/2807591.2807644) (SC'15) | Hoefler, Belli | © ACM | The same |
 | [Robust Benchmarking in Noisy Environments](https://arxiv.org/abs/1608.04295) (2016) | Chen, Revels | arXiv non-exclusive licence | The same |

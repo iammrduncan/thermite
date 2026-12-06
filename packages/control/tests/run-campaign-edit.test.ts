@@ -737,6 +737,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;
@@ -1048,6 +1049,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;
@@ -1327,6 +1329,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;
@@ -1507,6 +1510,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;
@@ -1772,6 +1776,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;
@@ -1955,6 +1960,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;

@@ -35,6 +35,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { shouldTriggerRunRefresh } from "./agentThreadReducer.ts";
 import * as Api from "./api.ts";
 import { BootstrapView } from "./BootstrapView.tsx";
 import {
@@ -323,7 +324,7 @@ function readRunResources(run: Api.RunDetail): Api.ResourceAllocation | null {
   };
 }
 
-function attemptVisual(
+export function attemptVisual(
   a: Api.AttemptSummary,
   championAttemptId?: string,
   mode?: string,
@@ -331,6 +332,15 @@ function attemptVisual(
   const isHill = !mode || mode === "hill_climb";
   if (isHill && championAttemptId && a.attemptId === championAttemptId) {
     return { tone: "good", label: "Champion", chartStatus: "promoted" };
+  }
+  if (a.status === "held") {
+    return { tone: "needs", label: "Held", chartStatus: "held" };
+  }
+  if (a.status === "invalidated") {
+    return { tone: "wrong", label: "Invalidated", chartStatus: "invalid" };
+  }
+  if (a.status === "declined") {
+    return { tone: "none", label: "Declined", chartStatus: "neutral" };
   }
   if (mode === "goal") {
     if (a.promoted || a.status === "promoted" || a.verdictOutcome === "pass") {
@@ -343,10 +353,7 @@ function attemptVisual(
   if (a.promoted || a.status === "promoted") {
     return { tone: "good", label: "Promoted", chartStatus: "promoted" };
   }
-  if (a.status === "held") {
-    return { tone: "needs", label: "Held", chartStatus: "held" };
-  }
-  if (a.status === "invalidated" || a.verdictOutcome === "invalid") {
+  if (a.verdictOutcome === "invalid") {
     return { tone: "wrong", label: "Invalid", chartStatus: "invalid" };
   }
   if (
@@ -623,11 +630,79 @@ function isPrepareBlockingNeed(need: Api.NeedSummary): boolean {
   );
 }
 
-const LIVE_REFRESH_EVENT_KINDS = new Set(
-  "need.opened need.resolved run.status_changed attempt.submitted attempt.judged attempt.promoted attempt.invalidated control.blocked control.completed run.runtime_prepare_updated run.campaign_updated".split(
-    " ",
-  ),
-);
+const NON_BLOCKING_NEED_KINDS: ReadonlySet<string> = new Set([
+  "audit_hold",
+  "audit_timeout",
+  "low_confidence",
+  "research_oscillation",
+]);
+
+/**
+ * Classifies run header status when open Needs exist so non-blocking review Needs
+ * (`audit_hold`, `audit_timeout`, `research_oscillation`) on an active running run
+ * surface as calm "Running · Needs review" rather than falsely labelling it "Blocked" (HIGH-05).
+ */
+export function classifyRunNeedStatus(
+  runStatus: string | undefined,
+  openNeeds: readonly Pick<Api.NeedSummary, "kind">[],
+): { isBlocked: boolean; needsReview: boolean; label: string; tone: M.Tone } {
+  const activeStatus = runStatus ?? "";
+  const isTerminal = activeStatus === "closed" || activeStatus === "completed";
+  if (isTerminal || openNeeds.length === 0) {
+    return {
+      isBlocked: false,
+      needsReview: false,
+      label: capitalizeStatus(activeStatus),
+      tone: Api.runTone(activeStatus),
+    };
+  }
+  const hasBlockingNeed = openNeeds.some((n) => !NON_BLOCKING_NEED_KINDS.has(n.kind));
+  if (activeStatus === "running" && !hasBlockingNeed) {
+    return {
+      isBlocked: false,
+      needsReview: true,
+      label: "Running · Needs review",
+      tone: "needs",
+    };
+  }
+  return {
+    isBlocked: true,
+    needsReview: false,
+    label: "Blocked",
+    tone: "needs",
+  };
+}
+
+/**
+ * Eligibility predicate for the manual Promote CTA in AttemptDiffPanel (HIGH-05 / Gate 5 #4).
+ * Enables manual promotion on judged Hill-Climb and passing Goal attempts (including those
+ * approved out of `audit_hold`).
+ */
+export function canManuallyPromoteAttempt(
+  run: Pick<Api.RunDetail, "mode" | "status" | "championAttemptId" | "judgeEpoch">,
+  attempt: Pick<
+    Api.AttemptRow,
+    "attemptId" | "status" | "promoted" | "verdictOutcome" | "judgeEpoch"
+  >,
+  busy = false,
+): boolean {
+  if (busy) return false;
+  if (run.mode !== "hill_climb" && run.mode !== "goal") return false;
+  if (run.status === "closed" || run.status === "completed") return false;
+  if (attempt.promoted || attempt.attemptId === run.championAttemptId) return false;
+  if (attempt.status !== "judged") return false;
+  if (
+    attempt.judgeEpoch !== undefined &&
+    run.judgeEpoch !== undefined &&
+    attempt.judgeEpoch !== run.judgeEpoch
+  ) {
+    return false;
+  }
+  if (run.mode === "goal" && attempt.verdictOutcome && attempt.verdictOutcome !== "pass") {
+    return false;
+  }
+  return true;
+}
 
 const PREPARE_STAGE_FAIL_LABEL: Readonly<Record<string, string>> = {
   prepare_artifacts: "Artifact sync failed",
@@ -1334,12 +1409,7 @@ function AttemptDiffPanel({
     );
   }
   const vis = attemptVisual(attempt, run.championAttemptId, run.mode);
-  const canPromote =
-    run.mode === "hill_climb" &&
-    !busy &&
-    !attempt.promoted &&
-    attempt.attemptId !== run.championAttemptId &&
-    !["held", "invalidated", "declined"].includes(attempt.status);
+  const canPromote = canManuallyPromoteAttempt(run, attempt, busy);
   const diff = diffEntry?.data;
   const usageCompact = formatUsageCompact(attempt.usage);
   const stepResults = events ? extractAttemptStepResults(events, attempt.attemptId) : [];
@@ -1542,8 +1612,13 @@ function AttemptDiffPanel({
           Invalidate
         </M.Act>
         {canPromote && (
-          <M.Act look="main" onClick={() => onPromote(attempt)} className="h-7.5 px-2.5 text-xs">
-            Promote champion
+          <M.Act
+            look="main"
+            data-testid="btn-promote-attempt"
+            onClick={() => onPromote(attempt)}
+            className="h-7.5 px-2.5 text-xs"
+          >
+            {run.mode === "goal" ? "Promote" : "Promote champion"}
           </M.Act>
         )}
       </div>
@@ -2080,7 +2155,7 @@ export function RunView({
   const scheduleLiveRefresh = useCallback(() => {
     const tr = liveRefreshRef.current;
     const elapsed = Date.now() - tr.lastAt;
-    if (elapsed >= 1000) {
+    if (elapsed >= 500) {
       tr.lastAt = Date.now();
       void viewRefreshRef.current();
     } else if (tr.timer === null) {
@@ -2088,7 +2163,7 @@ export function RunView({
         tr.timer = null;
         tr.lastAt = Date.now();
         void viewRefreshRef.current();
-      }, 1000 - elapsed);
+      }, 500 - elapsed);
     }
   }, []);
 
@@ -2129,7 +2204,7 @@ export function RunView({
         if (!ev || ev.subject.startsWith("domain.")) continue;
         if (seen.has(ev.id)) break;
         seen.add(ev.id);
-        if (LIVE_REFRESH_EVENT_KINDS.has(ev.kind)) refresh = true;
+        if (shouldTriggerRunRefresh(ev)) refresh = true;
       }
       if (seen.size > 2500) seen = new Set(liveIds());
       if (refresh) scheduleLiveRefresh();
@@ -2486,7 +2561,11 @@ export function RunView({
       .finally(() => setRemovingDirId(""));
   };
 
-  const isBlocked = openNeeds.length > 0 && run?.status !== "closed" && run?.status !== "completed";
+  const needStatus = useMemo(
+    () => classifyRunNeedStatus(run?.status, openNeeds),
+    [run?.status, openNeeds],
+  );
+  const isBlocked = needStatus.isBlocked;
   const hasRepository = run?.hasRepository !== false;
   const effectiveTab: RunTab = !hasRepository && tab === "attempts" ? "summary" : tab;
   useEffect(() => {
@@ -2526,11 +2605,14 @@ export function RunView({
   const knownLanes = useMemo(() => {
     const set = new Set<string>();
     for (const l of run?.lanes ?? []) set.add(l.laneId);
+    for (const h of run?.research?.hypotheses ?? []) {
+      if (h.hypothesisId) set.add(h.hypothesisId);
+    }
     for (const a of chronologicalAttempts) {
       if (a.laneId) set.add(a.laneId);
     }
     return [...set];
-  }, [run?.lanes, chronologicalAttempts]);
+  }, [run?.lanes, run?.research?.hypotheses, chronologicalAttempts]);
 
   const steerLog = useMemo<SteerLogEntry[]>(() => {
     const fromEvents: SteerLogEntry[] = [];
@@ -3481,8 +3563,8 @@ export function RunView({
                   </M.Status>
                 )
               ) : (
-                <M.Status tone={isBlocked ? "needs" : Api.runTone(run.status)}>
-                  {isBlocked ? "Blocked" : capitalizeStatus(run.status)}
+                <M.Status tone={needStatus.tone} data-testid="run-header-status">
+                  {needStatus.label}
                 </M.Status>
               )}
               <span

@@ -563,3 +563,38 @@ test("MED-02: worker clamps runtime prepareTimeoutMs and artifact_op timeoutMs t
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("MED-10: self_test echoes selfTestNonce on JobResultMessage", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-worker-nonce-"));
+  try {
+    let published: Record<string, unknown> | undefined;
+    const bus = {
+      ...createNoopBus(),
+      async publishJobResult(res: Record<string, unknown>) {
+        published = res;
+      },
+    } as RunnerBus;
+    const worker = createRunnerWorker({
+      machineId: "m-nonce-1",
+      bus,
+      wall: createHostTestWallPlugin(),
+      devicePlugins: [],
+      workRoot: join(dir, "work"),
+    });
+    await worker.processOne({
+      job: {
+        jobId: "self_test:m-nonce-1:abc",
+        runId: "system",
+        kind: "self_test",
+        deviceIds: [],
+        deadlineAt: Date.now() + 10_000,
+        selfTestNonce: "0123456789abcdef0123456789abcdef",
+      },
+      ack: async () => {},
+    });
+    assert.equal(published?.outcome, "ok");
+    assert.equal(published?.selfTestNonce, "0123456789abcdef0123456789abcdef");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

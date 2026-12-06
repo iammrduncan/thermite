@@ -304,6 +304,45 @@ describe("4-tier classifyCampaignDiff & canonicalizeJudgeContract", () => {
     const tiersRes = getCampaignFieldTiers("research", 0);
     assert.ok(tiersRes.scopeFields.includes("device"));
     assert.ok(tiersRes.judgeFields.includes("base_ref"));
+    assert.ok(tiersHc.scopeFields.includes("score.maxBlocks"));
+  });
+
+  it("MED-05: parses score.maxBlocks (4 | 6 | 8, alias max_blocks), rejects invalid values, and classifies as Tier 2 scope", () => {
+    const p6 = parseCampaignYaml(
+      "name: hc-blocks\nmode: hill_climb\nrun: ./bench\nscore: { metric: time_s, direction: min, min_effect: 0.03, max_blocks: 6 }\n",
+    );
+    assert.equal(p6.valid, true, p6.errors.join("; "));
+    assert.equal(p6.manifest?.score.maxBlocks, 6);
+
+    const p8 = parseCampaignYaml(
+      "name: hc-blocks\nmode: hill_climb\nrun: ./bench\nscore: { metric: time_s, direction: min, maxBlocks: 8 }\n",
+    );
+    assert.equal(p8.valid, true, p8.errors.join("; "));
+    assert.equal(p8.manifest?.score.maxBlocks, 8);
+
+    for (const bad of [2, 3, 5, 7, 10]) {
+      const pBad = parseCampaignYaml(
+        `name: hc-bad\nmode: hill_climb\nrun: ./bench\nscore: { metric: time_s, direction: min, max_blocks: ${bad} }\n`,
+      );
+      assert.equal(pBad.valid, false, `expected max_blocks=${bad} to fail validation`);
+    }
+
+    const base = mustParse(BASE_YAML);
+    assert.equal(base.score.maxBlocks, undefined);
+    const patched6 = applyCampaignManifestPatch(base, { score: { maxBlocks: 6 } });
+    assert.equal(patched6.score.maxBlocks, 6);
+    const diff6 = classifyCampaignDiff(base, patched6, { attemptsCount: 3, hasChampion: true });
+    assert.equal(diff6.tier, "scope");
+    assert.equal(diff6.epochBumped, false);
+    assert.deepEqual(diff6.scopeFields, ["score.maxBlocks"]);
+
+    // Explicit 4 matches default undefined without epoch bump or diff noise
+    const patched4 = applyCampaignManifestPatch(base, { score: { maxBlocks: 4 } });
+    assert.equal(classifyCampaignDiff(base, patched4, { attemptsCount: 1 }).tier, "none");
+
+    // Round-trip render preserves score.maxBlocks
+    const rendered = renderCampaignYaml(patched6);
+    assert.equal(mustParse(rendered).score.maxBlocks, 6);
   });
 });
 

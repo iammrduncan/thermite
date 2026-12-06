@@ -1394,6 +1394,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;
@@ -1612,6 +1613,7 @@ test.describe("Campaign Runtime Environments, Device Walls & Shared-Workspace Go
               machineId: mid,
               outcome: "ok",
               artifactsDigest: digest,
+              selfTestNonce: payload.selfTestNonce,
             });
           }, 5);
           return res;

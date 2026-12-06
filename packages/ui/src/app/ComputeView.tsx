@@ -8,6 +8,7 @@ import {
   HelpCircleIcon,
   MoreHorizontalIcon,
   PauseCircleIcon,
+  PlayCircleIcon,
   PlusIcon,
   PowerOffIcon,
   RefreshCwIcon,
@@ -308,6 +309,7 @@ export function extractRemediationCommand(
   failingProbes: readonly Api.MachineDeviceProbe[],
 ): string | null {
   const candidates = [
+    machine.degradedReason,
     machine.wallDetail,
     ...failingProbes.map((p) => p.detail),
     ...failingProbes.flatMap((p) => Object.values(p.probes ?? {})),
@@ -347,14 +349,21 @@ export function summarizeMachineDevicesInline(
 
 export function isMachineDegraded(machine: Api.MachineSummary): boolean {
   if (machine.status === "retired") return false;
-  if ("degraded" in machine && (machine as { degraded?: boolean }).degraded) {
-    return true;
-  }
+  if (machine.degraded) return true;
   const failingProbes = (machine.deviceProbes ?? []).filter((p) => !p.ok);
   return (
     failingProbes.length > 0 ||
     (!machine.wallPassed && Boolean(machine.wallDetail || machine.lastHeartbeatAt))
   );
+}
+
+export type MachineDrainToggleAction = "machines.drain" | "machines.undrain" | null;
+
+export function getMachineDrainToggleAction(
+  machine: Pick<Api.MachineSummary, "status">,
+): MachineDrainToggleAction {
+  if (machine.status === "retired") return null;
+  return machine.status === "draining" ? "machines.undrain" : "machines.drain";
 }
 
 export function getMachineAbnormalStatus(
@@ -456,7 +465,7 @@ export function machineLifecycleConfirmCopy(
     text:
       activeJobs > 0
         ? `Draining stops new jobs from scheduling on ${machine.name} while letting its ${activeJobs} active ${activeJobs === 1 ? "job" : "jobs"} finish.`
-        : `Draining marks ${machine.name} unavailable for new runs until it is brought back online or re-enrolled.`,
+        : `Draining marks ${machine.name} unavailable for new runs until you undrain it.`,
     keep: "Cancel",
     lose: "Drain machine",
   };
@@ -484,15 +493,26 @@ export function MachineDegradedCallout({
   reverifyTestId?: string;
 }) {
   const fixCmd = extractRemediationCommand(machine, failingProbes);
+  const crashStreak = machine.infraCrashStreak ?? 0;
+  const eyebrow =
+    failingProbes.length > 0
+      ? `${failingProbes.length} device ${failingProbes.length === 1 ? "probe" : "probes"} failed`
+      : machine.degraded
+        ? crashStreak > 0
+          ? `Machine degraded (${crashStreak} consecutive infra ${crashStreak === 1 ? "crash" : "crashes"})`
+          : "Machine degraded"
+        : "Wall verification failed";
+  const showWallDetail = Boolean(
+    !machine.wallPassed && machine.wallDetail && machine.wallDetail !== machine.degradedReason,
+  );
+  const showFallback = Boolean(
+    machine.degraded && !machine.degradedReason && !showWallDetail && failingProbes.length === 0,
+  );
   return (
     <M.Callout
       tone="wrong"
       data-testid={testId}
-      eyebrow={
-        failingProbes.length > 0
-          ? `${failingProbes.length} device ${failingProbes.length === 1 ? "probe" : "probes"} failed`
-          : "Wall verification failed"
-      }
+      eyebrow={eyebrow}
       action={
         <div className="flex flex-wrap items-center gap-1.5">
           {fixCmd && (
@@ -532,13 +552,22 @@ export function MachineDegradedCallout({
       }
     >
       <div className="flex flex-col gap-1 text-xs text-wrong">
-        {!machine.wallPassed && machine.wallDetail && <div>{machine.wallDetail}</div>}
+        {machine.degradedReason && (
+          <div data-testid="machine-degraded-reason">{machine.degradedReason}</div>
+        )}
+        {showWallDetail && <div>{machine.wallDetail}</div>}
         {failingProbes.map((p) => (
           <div key={p.devicePluginId}>
             <strong className="font-mono font-semibold">{p.devicePluginId}:</strong>{" "}
             {formatDeviceProbeSummary(p)}
           </div>
         ))}
+        {showFallback && (
+          <div>
+            Machine quarantined after repeated infrastructure failures. Run Reverify to restore
+            scheduling.
+          </div>
+        )}
       </div>
     </M.Callout>
   );
@@ -658,10 +687,10 @@ export function WallStatusPopover({
           className="size-5 rounded-xs text-quiet hover:text-foreground"
         >
           {iconVariant === "shield" ? (
-            machine.wallPassed ? (
-              <ShieldCheckIcon className="size-3.5 text-good" aria-hidden="true" />
-            ) : degraded ? (
+            degraded ? (
               <ShieldAlertIcon className="size-3.5 text-wrong" aria-hidden="true" />
+            ) : machine.wallPassed ? (
+              <ShieldCheckIcon className="size-3.5 text-good" aria-hidden="true" />
             ) : (
               <ShieldAlertIcon className="size-3.5 text-needs" aria-hidden="true" />
             )
@@ -681,7 +710,17 @@ export function WallStatusPopover({
           </P.PopoverTitle>
         </P.PopoverHeader>
 
-        {machine.wallPassed ? (
+        {machine.degraded ? (
+          <M.Callout tone="wrong" eyebrow="Machine degraded" className="px-2.5 py-2">
+            <div className="flex flex-col gap-1 text-xs">
+              <p className="leading-relaxed text-wrong">
+                {machine.degradedReason ||
+                  "Machine quarantined after repeated infrastructure failures. Run Re-verify wall to restore scheduling."}
+              </p>
+              {heartbeatAge && <p className="text-quiet">Last heartbeat: {heartbeatAge}</p>}
+            </div>
+          </M.Callout>
+        ) : machine.wallPassed ? (
           <M.Callout tone="good" eyebrow="Wall self-test passed" className="px-2.5 py-2">
             <div className="flex flex-col gap-1 text-xs">
               {machine.wallProofDigest && (
@@ -876,13 +915,27 @@ export function ComputeView({
     );
   };
 
-  const executeAction = (machineId: string, action: "machines.drain" | "machines.retire") => {
+  const executeAction = (
+    machineId: string,
+    action: "machines.drain" | "machines.undrain" | "machines.retire",
+    machineDegraded = false,
+  ) => {
     setBusyId(machineId);
     setActErr("");
     void client
       .call(action, { machineId })
       .then(
-        () => view.reload(),
+        () => {
+          if (action === "machines.undrain") {
+            setMachineNotice((prev) => ({
+              ...prev,
+              [machineId]: machineDegraded
+                ? "Machine undrained — run Reverify to clear degraded status."
+                : "Machine undrained.",
+            }));
+          }
+          return view.reload();
+        },
         (e) => setActErr(Api.errMsg(e)),
       )
       .finally(() => setBusyId(""));
@@ -1242,7 +1295,14 @@ export function ComputeView({
                         onChoose: () => handlePruneCache(m.machineId),
                       });
                     }
-                    if (!busy && m.status !== "draining" && m.status !== "retired") {
+                    const drainToggle = getMachineDrainToggleAction(m);
+                    if (!busy && drainToggle === "machines.undrain") {
+                      menuLines.push({
+                        label: "Undrain",
+                        icon: PlayCircleIcon,
+                        onChoose: () => executeAction(m.machineId, "machines.undrain", degraded),
+                      });
+                    } else if (!busy && drainToggle === "machines.drain") {
                       menuLines.push({
                         label: "Drain",
                         icon: PauseCircleIcon,

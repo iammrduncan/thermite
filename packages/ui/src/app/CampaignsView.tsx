@@ -1025,6 +1025,7 @@ export function CampaignsView({
                       check={draft.check}
                       metric={draft.metric}
                       direction={draft.direction}
+                      maxBlocks={draft.maxBlocks}
                       disabled={busy !== null}
                       onChange={patchDraft}
                     />

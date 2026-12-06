@@ -479,19 +479,20 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
   );
 }
 
-function hypVis(h?: ResearchProgress["hypotheses"][number]): readonly [M.Tone, string] {
+export function describeResearchHypothesis(
+  h?: ResearchProgress["hypotheses"][number],
+): readonly [M.Tone, string] {
   if (!h) return ["none", "Open"];
   if (h.oscillating) return ["needs", "Oscillating"];
   if (h.status === "stalled") return ["needs", "Stalled"];
+  if (h.status === "settled") {
+    if (h.latestDecision === "support") return ["good", "Supported"];
+    if (h.latestDecision === "refute") return ["wrong", "Refuted"];
+    return ["good", "Settled"];
+  }
   if (h.latestDecision === "support") return ["good", "Supported"];
   if (h.latestDecision === "refute") return ["wrong", "Refuted"];
-  if (h.latestDecision === "inconclusive" || h.latestDecision === "pivot")
-    return ["needs", "Stalled"];
-  return h.status === "settled"
-    ? ["good", "Settled"]
-    : h.roundsCount > 0
-      ? ["working", "Investigating"]
-      : ["none", "Open"];
+  return h.roundsCount > 0 ? ["working", "Investigating"] : ["none", "Open"];
 }
 
 function ResearchSummaryMain({
@@ -534,11 +535,14 @@ function ResearchSummaryMain({
   const supported = res.hypotheses.filter(
     (h) => h.latestDecision === "support" && !h.oscillating && h.status !== "stalled",
   ).length;
+  const settledCount = res.hypotheses.filter((h) => h.status === "settled").length;
   const totalQ = Math.max(res.questions.length, res.hypotheses.length);
   const hypRows: LRow[] = Array.from({ length: totalQ }, (_, i) => {
     const h = res.hypotheses[i];
-    const [tone, label] = hypVis(h);
+    const [tone, label] = describeResearchHypothesis(h);
     const id = h?.hypothesisId ?? `q-${i + 1}`;
+    const qLabel =
+      res.questions[i] || (res.questions.length === 1 ? res.questions[0] : undefined) || id;
     const sub = h
       ? h.latestSummary || "No synthesis recorded yet."
       : "Queued — awaiting seed fetch and evidence synthesis.";
@@ -547,7 +551,7 @@ function ResearchSummaryMain({
       cells: (
         <>
           <M.Status tone={tone}>{label}</M.Status>
-          <Cell lead={id} t={res.questions[i] || id} sub={sub} />
+          <Cell lead={id} t={qLabel} sub={sub} />
           <CertaintyBars c={h?.latestCertainty} tone={tone} />
           <span className={`text-right ${MONO} text-quiet`}>
             {h && h.roundsCount > 0 ? `${h.roundsCount}r` : "—"}
@@ -593,6 +597,7 @@ function ResearchSummaryMain({
             <>
               <span className="text-[13px] font-semibold text-soft tabular-nums">
                 · {ev.verifiedQuotes} verified quotes · {ev.sourcesArchived} sources
+                {settledCount > 0 && settledCount !== supported ? ` · ${settledCount} settled` : ""}
               </span>
               {ev.rejectedQuotes > 0 && (
                 <span

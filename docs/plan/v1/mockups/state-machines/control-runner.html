@@ -1,0 +1,2451 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Thermite v1 · Control &lt;-&gt; NATS &lt;-&gt; Runner Wire &amp; Execution Audit</title>
+  <link rel="stylesheet" href="shared.css" />
+  <script src="shared.js"></script>
+</head>
+<body data-page="wire">
+  <header data-shell-nav></header>
+
+  <div class="page-shell">
+    <aside class="toc-sidebar" data-shell-toc aria-label="On this page"></aside>
+
+    <main class="page-main">
+      <nav class="toc-mobile" data-shell-toc-mobile aria-label="Jump to section"></nav>
+
+      <header class="page-header">
+        <h1>Control &lt;-&gt; NATS &lt;-&gt; Runner Wire &amp; Execution Audit</h1>
+        <p class="page-lead">
+          Deep-dive state-machine and wire-protocol audit covering NATS JetStream vs. Core NATS planes,
+          Ed25519 NKey principal isolation, WSS <code>/nats</code> proxying, runner enrollment &amp;
+          honest wall <code>selfTest()</code>, <code>prepare_runtime</code> &amp;
+          <code>machinelearning-models</code> artifact staging, multi-step job execution,
+          <code>-pgid</code> process-group termination, and Control restart orphan hazards.
+        </p>
+        <div class="page-meta-row">
+          <span class="page-meta-item"><span class="dot dot-accent"></span>Scope: Control &lt;-&gt; NATS &lt;-&gt; Runner &lt;-&gt; ML Artifacts</span>
+          <span class="page-meta-item"><span class="dot dot-ok"></span>13 NATS Subjects &middot; 3 JetStream Streams &middot; 6 NKey Principals</span>
+          <span class="page-meta-item"><span class="dot dot-wrong"></span>1 Critical &middot; 5 High &middot; 4 Medium Wire Findings</span>
+          <span class="page-meta-item"><span class="dot dot-working"></span>All file:line pills click-to-copy</span>
+        </div>
+      </header>
+
+      <div class="kpi-grid" aria-label="Wire audit summary metrics">
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-working"></span>NATS Subjects</div>
+          <div class="kpi-value">13</div>
+          <div class="kpi-sub">10 JetStream (3 streams) + 2 Core + 1 $SYS</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-accent"></span>NKey Principals</div>
+          <div class="kpi-value">6</div>
+          <div class="kpi-sub">THERMITE (5 roles) + SYS (system reload)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-ok"></span>Machine States</div>
+          <div class="kpi-value">5</div>
+          <div class="kpi-sub">online, offline, draining, retired + degraded flag</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-needs"></span>Runner Concurrency</div>
+          <div class="kpi-value tone-needs">1</div>
+          <div class="kpi-sub">Single-threaded runLoop + 30s default ack_wait</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-wrong"></span>Critical / High</div>
+          <div class="kpi-value tone-wrong">1 / 5</div>
+          <div class="kpi-sub">Dead clock.tick, RAM volume wipe, orphan jobs</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span class="dot dot-neutral"></span>Max Job Payload</div>
+          <div class="kpi-value">1 MiB</div>
+          <div class="kpi-sub">Control &gt;= 1,048,576 vs Runner &gt; 1,048,576</div>
+        </div>
+      </div>
+
+      <!-- ==================================================================
+           SECTION 1: #nats-topology
+           ================================================================== -->
+      <section class="section" id="nats-topology" data-toc-label="NATS Topology">
+        <div class="section-head">
+          <h2>NATS Plane Topology, Streams &amp; Subject Catalog</h2>
+          <span class="tag tag-working"><span class="dot dot-working"></span>Prefix t.* &middot; 3 Streams + Core + $SYS</span>
+        </div>
+        <p class="section-desc">
+          Thermite splits wire traffic across three JetStream streams (<code>EVENTS</code>,
+          <code>JOBS</code>, <code>LIVE</code>), two ephemeral Core NATS channels
+          (<code>hb</code>, <code>cancel</code>), and the <code>$SYS</code> hot-reload plane.
+          Every interpolated token is validated by <code>assertSubjectToken</code>
+          (<code>/[\s.*&gt;/$\p{Cc}]/u</code>). Click any plane node or edge to inspect stream retention,
+          NKey ACLs, WSS proxying, and consumer failure modes.
+        </p>
+
+        <div id="nats-topology-graph"></div>
+
+        <div class="grid-2" style="margin-top:14px;">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-working"></span>JetStream Stream Retention &amp; Limits</span>
+              <button type="button" class="cite-pill" data-cite="packages/core/src/bus/streams.ts:30-64">streams.ts:30-64</button>
+            </div>
+            <div class="table-wrap" style="border:none;border-radius:0;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Stream</th>
+                    <th>Retention / Discard</th>
+                    <th>Limits &amp; Dedup</th>
+                    <th>Flags</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>EVENTS</code></td>
+                    <td><code>limits</code> / <code>new</code> (file)</td>
+                    <td>age: unlimited, bytes: unlimited, dedup: <code>120s</code></td>
+                    <td><code>s2</code>, <code>allow_direct</code>, <code>allow_atomic</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>JOBS</code></td>
+                    <td><code>workqueue</code> / <code>new</code> (per-subj)</td>
+                    <td>age: <code>7d</code>, <code>256</code> msgs/subj, <code>1 MiB</code> max, dedup: <code>7d</code></td>
+                    <td><code>none</code> &middot; pull consumers</td>
+                  </tr>
+                  <tr>
+                    <td><code>LIVE</code></td>
+                    <td><code>limits</code> / <code>old</code> (file)</td>
+                    <td>age: <code>1h</code>, <code>256 MiB</code>, <code>1000</code>/subj, dedup: <code>120s</code></td>
+                    <td><code>none</code> &middot; Core sub read!</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-accent"></span>NKey Account &amp; Principal Isolation</span>
+              <button type="button" class="cite-pill" data-cite="packages/core/src/bus/principals.ts:28-104">principals.ts:28-104</button>
+            </div>
+            <div class="table-wrap" style="border:none;border-radius:0;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Principal (Account)</th>
+                    <th>Publish Allow / Deny</th>
+                    <th>Subscribe / Inbox</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>control</code> (THERMITE)</td>
+                    <td>Allow <code>&gt;</code> &middot; Deny <code>$JS.API.STREAM.DELETE.EVENTS</code></td>
+                    <td><code>&gt;</code> (default inbox)</td>
+                  </tr>
+                  <tr>
+                    <td><code>runner:&lt;id&gt;</code> (THERMITE)</td>
+                    <td>Own <code>hb</code>, <code>job.result</code>, <code>job.*.live</code>, <code>JOBS.runner-&lt;id&gt;</code> pull/ack</td>
+                    <td><code>_INBOX.m.&lt;id&gt;.&gt;</code>, own <code>cancel</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>live-reader</code> (THERMITE)</td>
+                    <td><code>live_only</code> denies <code>&gt;</code>; <code>replay</code> allows <code>LIVE.&lt;c&gt;</code> pull/ack</td>
+                    <td><code>t.live.&gt;</code> or <code>_INBOX.live.&lt;c&gt;.&gt;</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>backup</code> (THERMITE)</td>
+                    <td><code>$JS.API.STREAM.{INFO,MSG.GET,SNAPSHOT,RESTORE}.EVENTS</code></td>
+                    <td><code>_INBOX.backup.&gt;</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>system</code> (SYS, no JS)</td>
+                    <td><code>$SYS.REQ.SERVER.*.{RELOAD,VARZ,CONNZ,JSZ,SUBSZ}</code></td>
+                    <td><code>_INBOX.&gt;</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-needs" style="margin-top:14px;">
+          <span class="dot dot-needs callout-dot"></span>
+          <div class="callout-body">
+            <div class="callout-title">Key Transport Asymmetry: JetStream Write vs. Core NATS Read on LIVE, plus Unbounded WSS Proxy Buffer</div>
+            <code>publishLive</code> writes via <code>js.publish</code> into <code>LIVE</code>, but
+            <code>ControlBus.subscribeLive</code> reads via Core NATS <code>nc.subscribe(pat)</code>
+            (no JetStream replay; SSE instead replays Control's in-memory <code>RunLiveBuffer</code>).
+            Meanwhile, <code>ws-proxy.ts:41-51</code> intercepts HTTP upgrades on <code>/nats</code> (relying on
+            NATS Ed25519 NKey handshake with no HTTP auth) and buffers client frames in an unbounded
+            <code>pending[]</code> array while upstream <code>ws://...:9222</code> is <code>CONNECTING</code>.
+          </div>
+        </div>
+
+        <h3 style="font-size:15px;margin:20px 0 10px;">Complete 13-Subject Wire Matrix</h3>
+        <div id="nats-subjects-table" data-filter-table>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Filter by subject, stream, publisher, subscriber, msgId, or risk..." aria-label="Search NATS subjects" />
+            <div class="chip-group" data-filter-group="plane" role="group" aria-label="Filter by transport plane">
+              <span class="chip-group-label">Plane</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (13)</button>
+              <button type="button" class="chip-btn" data-filter-value="jetstream" aria-pressed="false">JetStream (10)</button>
+              <button type="button" class="chip-btn" data-filter-value="core" aria-pressed="false">Core NATS (2)</button>
+              <button type="button" class="chip-btn" data-filter-value="sys" aria-pressed="false">$SYS (1)</button>
+            </div>
+            <div class="chip-group" data-filter-group="stream" role="group" aria-label="Filter by stream">
+              <span class="chip-group-label">Stream</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="events" aria-pressed="false">EVENTS</button>
+              <button type="button" class="chip-btn" data-filter-value="jobs" aria-pressed="false">JOBS</button>
+              <button type="button" class="chip-btn" data-filter-value="live" aria-pressed="false">LIVE</button>
+              <button type="button" class="chip-btn" data-filter-value="ephemeral" aria-pressed="false">None</button>
+            </div>
+            <span class="filter-count" data-table-count></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Subject Pattern</th>
+                  <th>Plane &amp; Stream</th>
+                  <th>Publisher &rarr; Subscriber</th>
+                  <th>msgId Dedup &amp; Headers</th>
+                  <th>Consumer Durability &amp; ack_wait / nak Risks</th>
+                  <th>Citations</th>
+                </tr>
+              </thead>
+              <tbody id="nats-subjects-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 2: #runner-lifecycle
+           ================================================================== -->
+      <section class="section" id="runner-lifecycle" data-toc-label="Runner Lifecycle">
+        <div class="section-head">
+          <h2>Machine &amp; Runner Lifecycle, Enrollment &amp; Wall Self-Test</h2>
+          <span class="tag tag-wrong"><span class="dot dot-wrong"></span>CRIT-01 Dead clock.tick &middot; HIGH-10 Irreversible drain</span>
+        </div>
+        <p class="section-desc">
+          A machine is eligible for scheduling only when
+          <code>m.status === "online" &amp;&amp; m.wallPassed &amp;&amp; !m.degraded</code>
+          (<code>packages/core/src/machine/state.ts:158-159</code>). Click nodes and transitions below
+          to trace join/pair enrollment, honest wall <code>selfTest()</code> verification,
+          <code>machines.reverify</code>, and the three lifecycle gaps: dead <code>clock.tick</code>
+          offline detection, irreversible <code>draining</code>, and leaked JetStream consumers on
+          <code>retire</code>.
+        </p>
+
+        <div id="runner-lifecycle-graph"></div>
+
+        <div style="margin-top:16px;" id="runner-enroll-sequence"></div>
+
+        <div class="grid-2" style="margin-top:16px;">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-ok"></span>Wall &amp; Device selfTest() Verification Matrix</span>
+              <button type="button" class="cite-pill" data-cite="packages/runner/src/wall/container.ts:257-470">wall/container.ts:257-470</button>
+            </div>
+            <div class="table-wrap" style="border:none;border-radius:0;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Probe Layer</th>
+                    <th><code>wall-container</code> (boundary: container)</th>
+                    <th><code>wall-host</code> (boundary: app)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Engine / Image</strong></td>
+                    <td>Probes <code>podman</code> then <code>docker</code> (5s); inspects/pulls <code>alpine:3.20</code> (60s)</td>
+                    <td>Always available (no OCI runtime required)</td>
+                  </tr>
+                  <tr>
+                    <td><code>secret_read</code>, <code>state_write</code>, <code>sibling_read</code></td>
+                    <td>Runs inside container (<code>sh -c</code>, 3s each) against temp host files; requires <code>"blocked"</code></td>
+                    <td>Tests JS <code>jailPath</code> (<code>workspace_jail: "blocked"</code>); marks host probes <code>"unisolated_host"</code> in <code>skipped</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>network_egress</code></td>
+                    <td>Attempts TCP connect to ephemeral <code>127.0.0.1:&lt;port&gt;</code> inside <code>--network=none</code></td>
+                    <td>Marked <code>"unisolated_host"</code> in <code>skipped</code> + emits <code>UNISOLATED_HOST_WARNING</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>orphan_kill</code> &amp; <code>git</code></td>
+                    <td>Host <code>orphanProbe</code> (traps <code>SIGTERM</code>, verifies <code>-pgid</code> <code>SIGKILL</code> after 200ms+100ms) + <code>git --version</code> (5s)</td>
+                    <td>Identical host <code>orphanProbe</code> + <code>probeGitBinary</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>device-cuda</code></td>
+                    <td><code>nvidia-smi</code> + <code>/etc/cdi/nvidia.yaml</code> or <code>/var/run/cdi/nvidia.yaml</code> + <code>nvidia-ctk cdi list</code> has <code>nvidia.com/gpu=</code></td>
+                    <td><code>nvidia-smi</code> only (<code>ok: true</code>)</td>
+                  </tr>
+                  <tr>
+                    <td><code>device-metal</code> / <code>cpu</code></td>
+                    <td>Metal <strong>fails</strong> (<code>unsupported_in_container</code>); CPU passes (<code>cpu: "ok"</code>)</td>
+                    <td>Metal requires <code>darwin</code> + Apple Silicon probe (<code>sysctl</code> / <code>system_profiler</code>); CPU passes</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-needs"></span>Device Allocation, Drain Predicates &amp; Honesty Gaps</span>
+              <button type="button" class="cite-pill" data-cite="packages/runner/src/devices/device-cuda.ts:84-164">device-cuda.ts:84-164</button>
+            </div>
+            <div class="card-body">
+              <p><strong>Runner Mutual Exclusion:</strong> <code>createAllocationTracker(max=1)</code> (<code>device-cpu.ts:41-56</code>) enforces exclusive per-device allocation across CPU, CUDA, and Metal plugins.</p>
+              <ul class="insp-list" style="margin-bottom:10px;">
+                <li><strong>CPU drain:</strong> unallocated AND <code>loadavg[0] / cores &lt;= maxLoadPerCore</code> (default <code>1.0</code>) (<code>device-cpu.ts:83-88</code>).</li>
+                <li><strong>CUDA drain:</strong> unallocated AND <code>nvidia-smi --query-compute-apps</code> count <code>=== 0</code> AND <code>utilization.gpu &lt;= 15%</code> (<code>device-cuda.ts:84-95,155-164</code>).</li>
+                <li><strong>Metal drain:</strong> <code>darwin</code> AND unallocated (<code>device-metal.ts:62-66,102</code>).</li>
+              </ul>
+              <div class="callout callout-wrong" style="margin-bottom:8px;">
+                <span class="dot dot-wrong callout-dot"></span>
+                <div class="callout-body">
+                  <div class="callout-title">Control Drain Wait vs. Scheduler Conflict</div>
+                  <code>waitForDevicesDrained</code> (<code>runtime.ts:1629-1657</code>) waits at most <code>6,000 ms</code> on <code>hbWaiters</code> and <strong>silently returns even if <code>drained === false</code></strong>, causing the next attempt to fail with <code>CONFLICT</code> in <code>scheduler.ts:457-465</code> (<code>assertDevicesDrained</code>).
+                </div>
+              </div>
+              <div class="callout callout-needs">
+                <span class="dot dot-needs callout-dot"></span>
+                <div class="callout-body">
+                  <div class="callout-title">Unverified Self-Test Nonce &amp; Hidden Degraded Flag</div>
+                  Control sends <code>THERMITE_SELF_TEST_NONCE</code> (32-hex) and Runner returns <code>sha256(proofDigest:nonce)</code>, but Control only checks <code>/^[0-9a-f]{64}$/</code> != empty hashes (<code>runtime.ts:1534-1537</code>). Worse, <code>mapM()</code> omits <code>degraded</code> and <code>infraCrashStreak</code>, so degraded runners render green in Compute UI (<code>HIGH-03</code>).
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 3: #runtime-prepare
+           ================================================================== -->
+      <section class="section" id="runtime-prepare" data-toc-label="Runtime &amp; Artifacts">
+        <div class="section-head">
+          <h2>Runtime Preparation &amp; Artifact Staging (ML Models)</h2>
+          <span class="tag tag-needs"><span class="dot dot-needs"></span>HIGH-07 RAM Volume Wipe &middot; HIGH-12 Sync Clear Race</span>
+        </div>
+        <p class="section-desc">
+          Runtime preparation runs through two entry paths: explicit pre-baseline resync after a Tier 3
+          <code>runtime.mounts</code> edit (<code>pendingArtifactSync</code>) and implicit per-job
+          <code>provisioner.prepare()</code>. Inspect the stage graph and walk through the 6-step
+          <code>machinelearning-models</code> staging &amp; race trace below.
+        </p>
+
+        <div id="runtime-prepare-graph"></div>
+
+        <div style="margin-top:16px;" id="runtime-prepare-stepper"></div>
+
+        <div class="grid-2" style="margin-top:16px;">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-needs"></span>Path A: <code>container_volume</code> (Default on Container Wall)</span>
+              <button type="button" class="cite-pill" data-cite="plugins/machinelearning-models/src/volume-staging.ts:97-429">volume-staging.ts:97-429</button>
+            </div>
+            <div class="card-body">
+              <ul class="insp-list">
+                <li><strong>Fast path:</strong> checks in-memory <code>volumes.get(slug)</code>; acquires ref if digest matches (<strong>wiped on runner restart!</strong>).</li>
+                <li><strong>Gated pre-resolve:</strong> runner host pre-resolves HF URLs/inline blobs via Control <code>broker/resolve</code> (concurrency = <code>4</code>) before starting helper container so helper needs zero Control network access.</li>
+                <li><strong>Helper container:</strong> named volume <code>thermite-art-ml-&lt;digest16&gt;</code> staged by ephemeral <code>docker.io/library/node:22-alpine</code> (<code>--rm -i --cap-drop=ALL --security-opt=no-new-privileges</code>, zero host bind mounts, <strong>no <code>--memory</code>/<code>--pids-limit</code></strong>).</li>
+                <li><strong>Verification:</strong> checks <code>/stage/manifest.json</code> on resume, downloads up to <strong>4 shards in parallel</strong>, enforces HTTPS + <code>TRUSTED_HF_CDN_HOSTS</code> (max 6 redirects), streaming SHA-256 + exact size, <code>chmod 0o444</code>, atomic rename <code>.staging/&lt;i&gt;.part -&gt; /stage/&lt;rel&gt;</code>.</li>
+                <li><strong>Experiment mount:</strong> read-only <code>-v &lt;volumeName&gt;:&lt;target&gt;:ro</code> plus <code>HF_HUB_OFFLINE=1</code>, <code>TRANSFORMERS_OFFLINE=1</code>.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="dot dot-ok"></span>Path B: <code>runner_host</code> CAS (Forced on <code>wall-host</code>)</span>
+              <button type="button" class="cite-pill" data-cite="plugins/machinelearning-models/src/fetcher.ts:68-278">fetcher.ts:68-278</button>
+            </div>
+            <div class="card-body">
+              <ul class="insp-list">
+                <li><strong>Persistent cache:</strong> backed by atomic <code>index.json</code> via <code>cas.getSnapshot(slug)</code> and bounded <code>scanLocalModels</code> (max depth <code>4</code>, <code>5,000</code> entries, <code>200</code> artifacts, symlink-confined; detects HF <code>models--*</code> &amp; Ollama <code>manifests/</code>+<code>blobs/</code>).</li>
+                <li><strong>Disk guard:</strong> <code>statfs</code> requires <code>avail &gt;= totalBytes + minFreeDiskGb</code> (default <code>10 GiB</code>, <code>cas-cache.ts:245-258</code>).</li>
+                <li><strong>Sequential Range resume:</strong> skips existing <code>blobs/sha256/&lt;2&gt;/&lt;64&gt;</code>, supports HTTP <code>Range</code> resume on <code>&lt;staging&gt;/&lt;hash20&gt;.part</code> (validating <code>206</code> + <code>Content-Range</code> start &amp; re-hashing), re-resolves expired URLs once on 401/403, enforces SSRF <code>createSafeFetch</code>.</li>
+                <li><strong>Materialization:</strong> read-only snapshot under <code>snapshots/&lt;slug__&gt;/&lt;digest16&gt;/</code> via <strong>Reflink (<code>COPYFILE_FICLONE</code>) &rarr; Hardlink &rarr; Copy</strong>, locked <code>0o444</code>/<code>0o555</code>.</li>
+                <li><strong>Runtime switching:</strong> <code>machines.set_artifact_storage</code> dispatches synchronous <code>artifact_op(set_storage_target)</code> (30s timeout; rejects <code>FORBIDDEN</code> if locked or <code>CONFLICT</code> if <code>activeRefs.size &gt; 0</code>).</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 4: #job-sequence
+           ================================================================== -->
+      <section class="section" id="job-sequence" data-toc-label="Job Execution &amp; Walls">
+        <div class="section-head">
+          <h2>Job Execution, Wall Isolation, Live Streaming &amp; Cancellation</h2>
+          <span class="tag tag-wrong"><span class="dot dot-wrong"></span>HIGH-08 Restart Orphans &middot; HIGH-09 HOL Blocking</span>
+        </div>
+        <p class="section-desc">
+          End-to-end wire sequence from Control scheduler dispatch through dual-dispatch suppression,
+          single-threaded runner pull, read-only Git Smart HTTP fetch, isolated wall execution,
+          serialized live log streaming, breaker evaluation, cancellation, and Control restart failure
+          modes. Step through the sequence diagram and inspect the tabbed deep dives below.
+        </p>
+
+        <div id="job-exec-sequence"></div>
+
+        <div style="margin-top:18px;" data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="Job execution deep-dive tabs">
+            <button type="button" class="tab-btn active" data-tab-btn="tab-walls" role="tab" aria-selected="true">Container vs. Host Walls</button>
+            <button type="button" class="tab-btn" data-tab-btn="tab-steps" role="tab" aria-selected="false">Multi-Step &amp; -pgid Kills</button>
+            <button type="button" class="tab-btn" data-tab-btn="tab-git" role="tab" aria-selected="false">Git HTTP Mirror &amp; Wire Payloads</button>
+            <button type="button" class="tab-btn" data-tab-btn="tab-orphans" role="tab" aria-selected="false">Control Restart &amp; Cancel Hazards</button>
+          </div>
+
+          <!-- Tab 1: Container vs Host Walls -->
+          <div class="tab-panel active" data-tab-panel="tab-walls">
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-ok"></span>Podman / Docker Wall (<code>wall-container</code>)</span>
+                  <button type="button" class="cite-pill" data-cite="packages/runner/src/wall/container.ts:122-190">wall/container.ts:122-190</button>
+                </div>
+                <div class="card-body">
+                  <pre class="code-block" style="margin-bottom:10px;">podman|docker run --rm \
+  --name thermite-&lt;tag&gt;-&lt;8hex&gt; \
+  --network=none \
+  [--read-only]                  # OMITTED when CDI device (*=*) attached
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --pids-limit &lt;maxProcs|1024&gt; \
+  --memory &lt;memoryMb&gt;m [--cpus &lt;cpuCores&gt;] \
+  [--device &lt;dev&gt;] [--group-add &lt;grp&gt;] \
+  -w /workspace \
+  --tmpfs=/tmp:rw,&lt;exec|noexec&gt;,nosuid,size=&lt;tmpfsMb|512&gt;m \
+  -v &lt;ws&gt;:/workspace:rw [-v &lt;ro&gt;:&lt;target&gt;:ro...] \
+  [-e k=v...] &lt;image&gt; &lt;argv...&gt;</pre>
+                  <ul class="insp-list">
+                    <li><strong>CDI rootfs exception (<code>wall/container.ts:145-151</code>):</strong> Drops <code>--read-only</code> whenever a CDI device (<code>*=*</code>, e.g., <code>nvidia.com/gpu=0</code>) is present because <code>crun</code> mounts rootfs read-only before running <code>nvidia-cdi-hook</code> (<code>create-symlinks</code>, <code>update-ldcache</code>). Ephemeral overlay remains discarded via <code>--rm</code>, with <code>--network=none</code>, <code>--cap-drop=ALL</code>, and <code>:ro</code> artifact mounts intact.</li>
+                    <li><strong>Fresh container per step (<code>wall/container.ts:339-352</code>):</strong> Each step in <code>[build, check, goal*]</code> spawns a separate <code>run --rm</code>. Files written to <code>/tmp</code> or rootfs during <code>build</code> vanish before <code>check</code>/<code>goal</code>; only <code>/workspace</code> persists.</li>
+                    <li><strong>Force cleanup:</strong> On timeout/abort, after <code>-pgid</code> kill, invokes <code>[engine, "kill", containerName]</code> (5s timeout, <code>wall/container.ts:349-350</code>).</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-needs"></span>Host Wall (<code>wall-host</code>, <code>boundary: "app"</code>)</span>
+                  <button type="button" class="cite-pill" data-cite="packages/runner/src/wall/container.ts:86-109">wall/container.ts:86-109</button>
+                </div>
+                <div class="card-body">
+                  <ul class="insp-list" style="margin-bottom:10px;">
+                    <li><strong>Honest boundary disclosure:</strong> Reports <code>boundary: "app"</code> with explicit <code>"unisolated_host"</code> entries in <code>skipped</code> and emits <code>UNISOLATED_HOST_WARNING</code>. Never fabricates passing OS/network proofs.</li>
+                    <li><strong>Host <code>process.env</code> scrubbing:</strong> Retains only <code>PATH</code>, <code>LANG</code>, <code>LC_ALL</code>, <code>TERM</code>, pins <code>HOME</code> &amp; <code>TMPDIR</code> to isolated <code>scratchDir</code>, intersects <code>zoneAllowlist &cap; runnerAllowlist</code> while stripping any key matching <code>SECRET_HOST_ENV_RE</code>, then overlays job <code>env</code>.</li>
+                    <li><strong>Resource hint injection (<code>worker.ts:205-230</code>):</strong> <code>buildResourceEnv</code> injects <code>THERMITE_MEMORY_LIMIT_*</code>, <code>OMP_NUM_THREADS</code>, <code>OPENBLAS_NUM_THREADS</code>, etc.</li>
+                    <li><strong>Image build env scrubbing (<code>runtime-provisioner.ts:1656-1670</code>):</strong> Dockerfile builds run in a temp dir with <code>scrubbedBuildEnv</code> (<code>HOME=tmpDir</code>, <code>TMPDIR=tmpDir</code>), 64 KiB Dockerfile cap, and 2,048-file / 8 MiB context hash cap (<code>localhost/thermite-rt:&lt;sha16&gt;</code>).</li>
+                  </ul>
+                  <div class="callout callout-good">
+                    <span class="dot dot-ok callout-dot"></span>
+                    <div class="callout-body">
+                      <div class="callout-title">Verified Invariant: Zero Model Keys on Runner</div>
+                      Runners hold zero LLM provider credentials and zero Hugging Face tokens; <code>thm_git_*</code> and <code>thm_ml_*</code> tokens are ephemeral and job-scoped.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Multi-Step & -pgid Kills -->
+          <div class="tab-panel" data-tab-panel="tab-steps">
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-working"></span>Multi-Step <code>[build, check, goal*]</code> Outcome Matrix</span>
+                  <button type="button" class="cite-pill" data-cite="packages/runner/src/worker.ts:581-677">worker.ts:581-677</button>
+                </div>
+                <div class="table-wrap" style="border:none;border-radius:0;">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Step Outcome</th>
+                        <th>Step Kind</th>
+                        <th>Loop Action &amp; Remaining Steps</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td><span class="tag tag-good">ok</span></td>
+                        <td>Any</td>
+                        <td>Parses last-line JSON metrics (<code>parseLastLineMetrics</code>, <code>device-cpu.ts:26-40</code>); advances to next step.</td>
+                      </tr>
+                      <tr>
+                        <td><span class="tag tag-needs">invalid</span></td>
+                        <td><code>build</code> / <code>check</code></td>
+                        <td>Marks all remaining steps <code>outcome: "skipped"</code> (<code>"Skipped: build/check failed"</code>) and breaks.</td>
+                      </tr>
+                      <tr>
+                        <td><span class="tag tag-needs">invalid</span></td>
+                        <td><code>goal</code></td>
+                        <td>Records goal step failure and <strong>continues</strong> running remaining <code>goal</code> steps.</td>
+                      </tr>
+                      <tr>
+                        <td><span class="tag tag-wrong">timeout / cancelled / crash_infra</span></td>
+                        <td>Any</td>
+                        <td>Sets <code>abortedOutcome</code>, breaks immediately, and <strong>omits</strong> remaining steps from <code>stepResults</code>.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="card-body">
+                  <p style="font-size:12.5px;color:var(--soft);">
+                    Each step executes with <code>stepTimeoutMs = min(step.timeoutMs ?? remMs, max(1, deadlineAt - now()))</code> and prefixes live chunks with <code>[step:&lt;id&gt;] </code>.
+                    If <code>prepareTimeoutMs</code> (default 10m, unclamped!) exhausts <code>deadlineAt</code>, the command gets <code>1ms</code> (<code>worker.ts:532</code>).
+                  </p>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-accent"></span>Process-Group Termination (<code>spawnInProcessGroup</code>)</span>
+                  <button type="button" class="cite-pill" data-cite="packages/runner/src/pgid.ts:18-110">pgid.ts:18-110</button>
+                </div>
+                <div class="card-body">
+                  <ul class="insp-list" style="margin-bottom:10px;">
+                    <li><strong>POSIX process group:</strong> Spawns child with <code>detached: true</code> so child PID equals its PGID.</li>
+                    <li><strong>Output cap &amp; live streaming:</strong> Retains up to <code>256 KiB</code> of stdout/stderr in memory while forwarding every chunk live via <code>onChunk</code> (serialized onto NATS <code>t.machine.&lt;mid&gt;.job.&lt;jid&gt;.live</code>).</li>
+                    <li><strong>Escalating kill:</strong> On timeout or <code>AbortSignal</code>, sends <code>SIGTERM</code> to <code>-pid</code> (fallback <code>pid</code>), escalates to <code>SIGKILL</code> after <code>killGraceMs</code> (<code>250 ms</code>), and performs post-close liveness polling.</li>
+                    <li><strong>Host daemon safety:</strong> Systemd unit sets <code>KillMode=control-group</code>, <code>Restart=always</code>, <code>NoNewPrivileges=yes</code> (<code>service.ts:37-75</code>).</li>
+                  </ul>
+                  <div class="callout callout-needs">
+                    <span class="dot dot-needs callout-dot"></span>
+                    <div class="callout-body">
+                      <div class="callout-title">Edge Gap: <code>git-fetch.ts:19</code> Uses Single-PID Kill</div>
+                      <code>git-fetch.ts</code> calls <code>child.kill("SIGTERM")</code> rather than <code>spawnInProcessGroup</code>, which can orphan <code>git-remote-https</code> helper processes when a job is cancelled during repository fetch.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Git Smart HTTP Mirror & Wire Payloads -->
+          <div class="tab-panel" data-tab-panel="tab-git">
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-ok"></span>Read-Only Git Smart HTTP Mirror</span>
+                  <button type="button" class="cite-pill" data-cite="packages/control/src/git-http.ts:26-183">git-http.ts:26-183</button>
+                </div>
+                <div class="card-body">
+                  <ul class="insp-list" style="margin-bottom:10px;">
+                    <li><strong>Read-only enforcement:</strong> Any <code>git-receive-pack</code> request is rejected with <code>403</code>; runners can never push back to Control's bare mirror.</li>
+                    <li><strong>Scoped Bearer token:</strong> Control mints ephemeral <code>thm_git_*</code> stored SHA-256 hashed in RAM (<code>JobTokenStore</code>), bound to <code>repoId</code> + expiry.</li>
+                    <li><strong>Host rewrite (<code>worker.ts:90-113</code>):</strong> <code>resolveJobRepoUrl</code> rewrites loopback, wildcard, or single-label internal hosts in <code>repoUrl</code> to the runner's configured <code>controlUrl</code>.</li>
+                    <li><strong>Exact commit verification (<code>git-fetch.ts:11-53</code>):</strong> Runs <code>git init -q</code>, <code>git -c http.extraHeader="Authorization: Bearer &lt;jobToken&gt;" fetch --depth=1 --no-tags &lt;url&gt; &lt;commitRef&gt;</code>, <code>git checkout -q --detach FETCH_HEAD</code>, and asserts <code>rev-parse HEAD === commitRef</code> (40-hex).</li>
+                    <li><strong>Server upload-pack:</strong> Spawns <code>git -c uploadpack.allowReachableSHA1InWant=true -c uploadpack.allowAnySHA1InWant=true upload-pack --stateless-rpc</code> with gzip body support and <code>SIGTERM</code> on client disconnect.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-working"></span>Core Wire Payloads &amp; Limits</span>
+                  <button type="button" class="cite-pill" data-cite="packages/control/src/bus/control-bus.ts:67-109">control-bus.ts:67-109</button>
+                </div>
+                <div class="card-body">
+                  <pre class="code-block" style="margin-bottom:10px;">JobDispatchPayload:
+  { jobId, runId, attemptId?, laneId?, commitRef?, deviceIds,
+    kind, deadlineAt, goalId?, rejudgeOf?, reason?,
+    repoUrl?, jobToken?, command?, steps?, runtime?, env?,
+    limits?, maxCacheGb?, pruneAll?, pruneScope?, artifactOp? }
+
+JobResultMessage:
+  { jobId, runId?, machineId, outcome, exitCode?, signal?,
+    errorHash?, error?, errorCode?, metrics?, artifactsDigest?,
+    finishedAt?, runtimeImageDigest?, runtimeCacheHit?,
+    stepResults?, cacheReclaimedBytes?, deviceProbes?,
+    runtimeCapabilities?, artifacts?, artifactOpData? }
+
+MachineHeartbeatMessage (5s + pre-result):
+  { machineId, devices[], activeJobs[], at, transport?,
+    deviceProbes?, runtimeCapabilities?, artifacts[] (&lt;=200) }
+
+RunnerLiveChunk:   { jobId, machineId, stream, data, atMs, seq }
+RunnerCancelMsg:   { jobId, reason, at }</pre>
+                  <p style="font-size:12px;color:var(--muted-foreground);">
+                    <strong>Subtle mismatches:</strong> Control <code>encodeJobPayload</code> rejects <code>byteLength &gt;= 1_048_576</code> while Runner <code>encodeJson</code> rejects <code>&gt; 1_048_576</code>. Control's TS type <code>MachineHeartbeatMessage</code> omits <code>deviceProbes</code> (passed through by <code>server.ts:455</code>, ignored by <code>reduceHeartbeat</code>).
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 4: Control Restart & Cancel Hazards -->
+          <div class="tab-panel" data-tab-panel="tab-orphans">
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-wrong"></span>Unpersisted Control In-Memory Wire State</span>
+                  <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:1106-1130">runtime.ts:1106-1130</button>
+                </div>
+                <div class="table-wrap" style="border:none;border-radius:0;">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>In-Memory Structure</th>
+                        <th>File Location</th>
+                        <th>Effect of Control Restart Mid-Job</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td><code>pendingJobs</code></td>
+                        <td><code>runtime.ts:1106</code></td>
+                        <td>Waiter promises vanish; <code>autoResumeRuns</code> spawns a new <code>jobEpoch</code> while old job still runs on runner.</td>
+                      </tr>
+                      <tr>
+                        <td><code>selfTestJobs</code></td>
+                        <td><code>runtime.ts:1130</code></td>
+                        <td>20s probe timers lost; machine re-probed on next heartbeat.</td>
+                      </tr>
+                      <tr>
+                        <td><code>JobTokenStore</code> (<code>thm_git_*</code>)</td>
+                        <td><code>git-http.ts:44</code></td>
+                        <td>Active runner <code>git fetch</code> immediately fails HTTP <code>401/403</code> &rarr; <code>crash_infra</code> (risks tripping 3x degraded breaker).</td>
+                      </tr>
+                      <tr>
+                        <td><code>PrepTokenStore</code> (<code>thm_ml_*</code>)</td>
+                        <td><code>broker.ts:63</code></td>
+                        <td>Active HF broker manifest/resolve fails HTTP <code>401/403</code> mid-download.</td>
+                      </tr>
+                      <tr>
+                        <td><code>prepareThrottle</code></td>
+                        <td><code>server.ts:429</code></td>
+                        <td>Per-artifact progress merge state cleared (plus clobbered across machines in normal runs).</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-title"><span class="dot dot-needs"></span>Cancellation &amp; Timeout Divergence Hazards</span>
+                  <button type="button" class="cite-pill" data-cite="packages/control/src/runtime.ts:1659-1691">runtime.ts:1659-1691</button>
+                </div>
+                <div class="card-body">
+                  <ul class="insp-list">
+                    <li><strong>Ephemeral Core NATS cancel:</strong> <code>t.machine.&lt;id&gt;.cancel</code> drops silently if a runner is mid-WSS-reconnect; job holds the single-threaded <code>runLoop</code> and GPU until <code>deadlineAt</code>.</li>
+                    <li><strong><code>opts.jobTimeoutMs</code> vs. <code>payload.deadlineAt</code>:</strong> <code>runtime.ts:2377</code> sets Control's waiter timeout from <code>opts.jobTimeoutMs</code> while <code>payload.deadlineAt</code> stays at <code>scheduler.ts:889</code>'s <code>defaultJobTimeoutMs</code>.</li>
+                    <li><strong>3-way <code>prewarm</code> TTL conflict:</strong> Control sends <code>deadlineAt = now + 60s</code> (<code>runtime.ts:1353</code>), <code>PrepTokenStore</code> defaults to <code>15m</code> TTL (<code>broker.ts:23</code>), and Runner <code>runArtifactOp</code> grants <code>3,600,000 ms</code> (1h) while ignoring <code>job.deadlineAt</code> (<code>worker.ts:450-505</code>).</li>
+                    <li><strong>Runner RAM &amp; file locks:</strong> <code>dedup.json</code> trims to 1,000 entries on disk, but the in-memory <code>completed</code> Map grows without bound; <code>dedup.json</code>, <code>runtime-cache.json</code>, and <code>index.json</code> rely on atomic rename without lockfiles.</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           SECTION 5: #findings
+           ================================================================== -->
+      <section class="section" id="findings" data-toc-label="Wire Audit Findings">
+        <div class="section-head">
+          <h2>Wire &amp; Runner Audit Findings (F1&ndash;F10 + Verified Invariants)</h2>
+          <a class="btn btn-sm" href="index.html#risk-ledger">Full Cross-System Ledger &rarr;</a>
+        </div>
+        <p class="section-desc">
+          Complete inventory of all 10 Control &lt;-&gt; NATS &lt;-&gt; Runner &lt;-&gt; Artifact audit findings
+          cross-referenced with master Risk Ledger IDs, plus 4 verified wire security invariants.
+          Filter by severity or subsystem, or click any <code>file:line</code> pill to copy.
+        </p>
+
+        <div id="wire-findings-container" data-filter-list>
+          <div class="filter-bar">
+            <input type="search" class="search-input" data-table-search placeholder="Filter findings by F1-F10, CRIT/HIGH/MED ID, symbol, or file..." aria-label="Search wire audit findings" />
+            <div class="chip-group" data-filter-group="severity" role="group" aria-label="Filter by severity">
+              <span class="chip-group-label">Severity</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All (14)</button>
+              <button type="button" class="chip-btn" data-filter-value="critical" aria-pressed="false"><span class="dot dot-wrong"></span>Critical (1)</button>
+              <button type="button" class="chip-btn" data-filter-value="high" aria-pressed="false"><span class="dot dot-needs"></span>High (5)</button>
+              <button type="button" class="chip-btn" data-filter-value="medium" aria-pressed="false"><span class="dot dot-working"></span>Medium (4)</button>
+              <button type="button" class="chip-btn" data-filter-value="verified" aria-pressed="false"><span class="dot dot-ok"></span>Verified (4)</button>
+            </div>
+            <div class="chip-group" data-filter-group="area" role="group" aria-label="Filter by wire area">
+              <span class="chip-group-label">Area</span>
+              <button type="button" class="chip-btn active" data-filter-value="all" aria-pressed="true">All</button>
+              <button type="button" class="chip-btn" data-filter-value="nats" aria-pressed="false">NATS &amp; Bus</button>
+              <button type="button" class="chip-btn" data-filter-value="lifecycle" aria-pressed="false">Lifecycle</button>
+              <button type="button" class="chip-btn" data-filter-value="runtime" aria-pressed="false">Runtime &amp; ML</button>
+              <button type="button" class="chip-btn" data-filter-value="jobs" aria-pressed="false">Jobs &amp; Walls</button>
+            </div>
+            <span class="filter-count" data-list-count></span>
+          </div>
+
+          <div class="finding-list" id="wire-findings-list"></div>
+          <div class="empty-state-box" data-filter-empty style="display:none;">
+            No findings match the current filter. Reset severity, area, or search text to view all 14 entries.
+          </div>
+        </div>
+      </section>
+
+      <footer data-shell-footer></footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      function esc(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      /* ====================================================================
+         1. NATS Plane Topology Graph (#nats-topology-graph)
+         ==================================================================== */
+      var NATS_TOPOLOGY_SPEC = {
+        title: "NATS JetStream vs. Core NATS Plane Topology",
+        subtitle: "Click any plane, stream, consumer, or edge to inspect ACLs, retention & risks",
+        viewBox: [0, 0, 956, 466],
+        groups: [
+          { id: "grp-ctrl", label: "Control (control + system)", x: 14, y: 12, w: 228, h: 438 },
+          { id: "grp-nats", label: "NATS Server (THERMITE JetStream + SYS Account)", x: 262, y: 12, w: 432, h: 438 },
+          { id: "grp-edge", label: "Runners & Edge Principals", x: 714, y: 12, w: 228, h: 438 }
+        ],
+        nodes: [
+          {
+            id: "ctrl-runtime",
+            label: "Control Runtime",
+            sublabel: "control NKey · runtime.ts",
+            x: 30, y: 56, w: 196, h: 58,
+            tone: "accent",
+            badge: "THERMITE",
+            details: {
+              summary: "Dispatches enriched JobDispatchPayload via rawBus.dispatchJob (suppressing bare reducer job:* effects) and consumes job results from JOBS/control-job-results.",
+              storage: "pendingJobs, selfTestJobs (RAM) + control.nk (0o600)",
+              invariants: [
+                "control NKey allows publish '>' except $JS.API.STREAM.DELETE.EVENTS.",
+                "Boot retries NATS connect 30x (1s delay), reloads users.conf, provisions streams, and ensures runner-<id> consumers."
+              ],
+              risks: [
+                "HIGH-08: Control restart wipes pendingJobs, JobTokenStore, and PrepTokenStore.",
+                "CRIT-04 / F6: serverBus.dispatchJob only suppresses 'job:*', leaking bare 'rejudge:*' payloads onto JOBS."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:1004-1088",
+                "packages/control/src/runtime.ts:1602-1605",
+                "packages/core/src/bus/principals.ts:34-43"
+              ]
+            }
+          },
+          {
+            id: "ctrl-live",
+            label: "Live Bridge & SSE",
+            sublabel: "server.ts · RunLiveBuffer",
+            x: 30, y: 204, w: 196, h: 58,
+            tone: "working",
+            badge: "Core NATS sub",
+            details: {
+              summary: "Subscribes via Core NATS to t.machine.*.hb, t.machine.*.job.*.live, and t.run.<id>.live.* for SSE streaming and [prepare_runtime] progress parsing.",
+              storage: "RunLiveBuffer (RAM) + prepareThrottle (keyed by runId)",
+              invariants: [
+                "onJobLive forwards runner stdout/stderr chunks to t.run.<runId>.live.job and parses [prepare_runtime] lines.",
+                "SSE /v1/runs/:runId/live replays RunLiveBuffer instead of JetStream LIVE."
+              ],
+              risks: [
+                "MED-08 / F9: No line-reassembly buffer on chunk splits; prepareThrottle keys only by runId (clobbers multi-machine progress)."
+              ],
+              citations: [
+                "packages/control/src/server.ts:422-550",
+                "packages/control/src/bus/control-bus.ts:611-620",
+                "packages/control/src/door/rest.ts:373-410"
+              ]
+            }
+          },
+          {
+            id: "ctrl-sys",
+            label: "Record + $SYS + WSS",
+            sublabel: "writer.ts · ws-proxy.ts",
+            x: 30, y: 350, w: 196, h: 62,
+            tone: "good",
+            badge: "SYS + /nats",
+            details: {
+              summary: "ControlRecord publishes persisted DomainEvents to EVENTS; system NKey hot-reloads atomic users.conf; ws-proxy.ts bridges HTTP /nats upgrades to internal NATS WebSocket port.",
+              storage: "system.nk (0o600), dynamic/users.conf (0o644), PG thermite_events",
+              invariants: [
+                "writeNatsConfigAtomic rejects symlinks and uses temp + chmod + rename.",
+                "WSS /nats enforces no HTTP auth; NATS performs Ed25519 NKey challenge-response inside the WebSocket stream."
+              ],
+              risks: [
+                "MED-01 / F7: ws-proxy.ts buffers client frames into an unbounded pending[] array while upstream WS is CONNECTING."
+              ],
+              citations: [
+                "packages/control/src/bus/control-bus.ts:421-438,621-661",
+                "packages/control/src/ws-proxy.ts:23-92",
+                "packages/control/src/record/writer.ts:69-85"
+              ]
+            }
+          },
+          {
+            id: "js-jobs",
+            label: "JS: JOBS",
+            sublabel: "workqueue · 7d · 1 MiB",
+            x: 280, y: 56, w: 182, h: 58,
+            tone: "working",
+            badge: "2 subjects",
+            details: {
+              summary: "Workqueue stream carrying t.machine.<id>.job.dispatch and t.machine.<id>.job.result with 7-day duplicate_window and max_msgs_per_subject = 256.",
+              storage: "File storage, discard: new (per-subject), max_msg_size: 1_048_576",
+              invariants: [
+                "Dispatch msgId = <machineId>:<jobId>:dispatch; Result msgId = <machineId>:<jobId>:result.",
+                "Control rejects payload >= 1,048,576 bytes; Runner rejects > 1,048,576 bytes (1-byte off-by-one)."
+              ],
+              risks: [
+                "HIGH-09 / F4: Workqueue delivery blocks maintenance jobs behind long experiments on the same machine subject."
+              ],
+              citations: [
+                "packages/core/src/bus/streams.ts:43-53",
+                "packages/core/src/bus/subjects.ts:32-33,42-43",
+                "packages/control/src/bus/control-bus.ts:174-183"
+              ]
+            }
+          },
+          {
+            id: "js-consumers",
+            label: "JOBS Consumers",
+            sublabel: "runner-<id> · job-results",
+            x: 494, y: 56, w: 184, h: 58,
+            tone: "wrong",
+            shape: "dashed",
+            badge: "30s ack / 0ms nak",
+            details: {
+              summary: "Two durable Explicit-Ack consumers on JOBS: per-machine pull consumer runner-<machineId> (max_deliver: 10) and Control's shared control-job-results consumer.",
+              storage: "NATS JetStream durable consumer metadata",
+              invariants: [
+                "Runner pulls with clampPullExpiresMs(5000ms) and acks via msg.ackAck() only after publishing job.result.",
+                "On pull error, runner clears cached consumer handle and backs off 250ms..5000ms."
+              ],
+              risks: [
+                "HIGH-09 / F4: runner-<id> leaves ack_wait unset (30s default) and runner never sends msg.working() -> every job > 30s expires its ack window.",
+                "MED-01 / F7: control-job-results has no max_deliver and calls immediate msg.nak() with 0ms backoff on throw -> tight poison-pill spin.",
+                "HIGH-10 / F5: machines.retire never deletes JOBS/runner-<id> consumer."
+              ],
+              citations: [
+                "packages/control/src/bus/control-bus.ts:551-610",
+                "packages/runner/src/nats.ts:236-254"
+              ]
+            }
+          },
+          {
+            id: "js-live",
+            label: "JS: LIVE",
+            sublabel: "limits · 1h · 256 MiB",
+            x: 280, y: 204, w: 182, h: 58,
+            tone: "working",
+            badge: "4 subjects",
+            details: {
+              summary: "Ring-buffered JetStream stream (discard: old, 1h max_age, 256 MiB, 1000 msgs/subject) receiving live run/job/need chunks and public t.live.<runId>.<channel> fanout.",
+              storage: "File storage, duplicate_window: 120s (NATS default)",
+              invariants: [
+                "Subjects: t.run.*.live.*, t.machine.*.job.*.live, t.need.*.live, t.live.*.*",
+                "Published via js.publish, yet Control & SSE subscribe via Core NATS nc.subscribe (live-only, no JetStream replay)."
+              ],
+              citations: [
+                "packages/core/src/bus/streams.ts:55-63",
+                "packages/core/src/bus/subjects.ts:34-39",
+                "packages/control/src/bus/control-bus.ts:582-584,616-620"
+              ]
+            }
+          },
+          {
+            id: "core-ephem",
+            label: "Core NATS",
+            sublabel: "hb (5s) · cancel · live",
+            x: 494, y: 204, w: 184, h: 58,
+            tone: "needs",
+            shape: "dashed",
+            badge: "at-most-once",
+            details: {
+              summary: "Non-persisted Core NATS pub/sub plane carrying runner heartbeats (t.machine.<id>.hb), job cancellations (t.machine.<id>.cancel), and Control's live subscriptions.",
+              storage: "None (ephemeral; dropped if subscriber disconnected)",
+              invariants: [
+                "machine.heartbeat and clock.tick are explicitly excluded from EVENTS (eventToSubject returns null).",
+                "Runner emits heartbeat on start, every 5s (hbBusy-guarded), and synchronously before publishJobResult."
+              ],
+              risks: [
+                "MED-01 / F7: cancel sent while runner WSS proxy is reconnecting is lost forever; job keeps running until deadlineAt."
+              ],
+              citations: [
+                "packages/core/src/bus/streams.ts:67-68",
+                "packages/core/src/bus/subjects.ts:40-41,46",
+                "packages/runner/src/nats.ts:262-284"
+              ]
+            }
+          },
+          {
+            id: "sys-nkey",
+            label: "$SYS + NKey ACL",
+            sublabel: "users.conf · WS :9222",
+            x: 280, y: 350, w: 182, h: 62,
+            tone: "neutral",
+            badge: "6 principals",
+            details: {
+              summary: "SYS account (JetStream disabled) accepts $SYS.REQ.SERVER.<id>.RELOAD/VARZ/CONNZ/JSZ/SUBSZ to hot-reload dynamic/users.conf without dropping active connections.",
+              storage: "deploy/nats.conf includes ./dynamic/users.conf",
+              invariants: [
+                "Every non-retired machine gets a scoped runner:<id> NKey restricted to its own subjects and _INBOX.m.<id>.>.",
+                "Retiring a machine rewrites users.conf and triggers $SYS RELOAD to revoke NKey auth."
+              ],
+              citations: [
+                "deploy/nats.conf:12-19",
+                "packages/control/src/bus/nats-config.ts:52-90",
+                "packages/control/src/bus/control-bus.ts:482-521"
+              ]
+            }
+          },
+          {
+            id: "js-events",
+            label: "JS: EVENTS",
+            sublabel: "limits · s2 · unlimited",
+            x: 494, y: 350, w: 184, h: 62,
+            tone: "good",
+            badge: "4 subjects",
+            details: {
+              summary: "Durable event-bus mirror of persisted DomainEvents across run, attempt, need, and machine subjects, compressed with s2 and supporting direct get & atomic batching.",
+              storage: "File storage, discard: new, max_age: 0, max_bytes: -1",
+              invariants: [
+                "msgId = ev:<seq>:<event.type> with Thermite-Attempt, Thermite-Job, and Thermite-Need headers.",
+                "control NKey explicitly denies $JS.API.STREAM.DELETE.EVENTS."
+              ],
+              citations: [
+                "packages/core/src/bus/streams.ts:31-42",
+                "packages/core/src/machine/effects.ts:41-47",
+                "packages/core/src/bus/subjects.ts:4-8,26-31"
+              ]
+            }
+          },
+          {
+            id: "runner",
+            label: "thermite-runner",
+            sublabel: "runner:<id> · 1-thread loop",
+            x: 728, y: 56, w: 198, h: 58,
+            tone: "good",
+            badge: "TCP -> WSS",
+            details: {
+              summary: "Hardware-only daemon dialing via (1) plugin transportFactory, (2) preferWs + wsFallbackUrl, or (3) TCP/TLS with automatic fallback to Control WSS /nats.",
+              storage: "runner.nk (0o600), runner.json (0o600), dedup.json (0o600)",
+              invariants: [
+                "resolveRunnerWsFallbackUrl rewrites wildcard/loopback/single-label hosts to ws(s)://<controlUrl.host>/nats.",
+                "wsFactory wraps errors in a synthetic dead socket to avoid @nats-io/nats-core WsTransport.close() deadlock."
+              ],
+              risks: [
+                "HIGH-09 / F4: Serial runLoop processes 1 job at a time across all GPUs on the host."
+              ],
+              citations: [
+                "packages/runner/src/nats.ts:142-214",
+                "packages/runner/src/join.ts:85-118",
+                "packages/runner/src/worker.ts:711-764"
+              ]
+            }
+          },
+          {
+            id: "live-reader",
+            label: "Live / SSE Readers",
+            sublabel: "live-reader · t.live.>",
+            x: 728, y: 204, w: 198, h: 58,
+            tone: "working",
+            badge: "read-only",
+            details: {
+              summary: "Browser EventSource clients connected to /v1/runs/:runId/live and isolated NATS live-reader principals subscribed to t.live.> (live_only denies all publishes).",
+              storage: "Ephemeral stream cursor / RunLiveBuffer snapshot",
+              citations: [
+                "packages/core/src/bus/principals.ts:71-85",
+                "packages/control/src/bus/nats-config.ts:32",
+                "packages/control/src/door/rest.ts:373-410"
+              ]
+            }
+          },
+          {
+            id: "backup-role",
+            label: "Backup Principal",
+            sublabel: "EVENTS SNAPSHOT/RESTORE",
+            x: 728, y: 350, w: 198, h: 62,
+            tone: "neutral",
+            badge: "EVENTS only",
+            details: {
+              summary: "Least-privilege backup NKey scoped exclusively to $JS.API.STREAM.{INFO,MSG.GET,SNAPSHOT,RESTORE}.EVENTS and _INBOX.backup.>.",
+              storage: "External backup snapshots",
+              citations: [
+                "packages/core/src/bus/principals.ts:86-95"
+              ]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "ne1", from: "ctrl-runtime", to: "js-jobs", label: "job.dispatch", tone: "working", labelOffset: [0, -10],
+            details: {
+              trigger: "rawBus.dispatchJob(payload)",
+              summary: "Publishes JobDispatchPayload to t.machine.<id>.job.dispatch with 7d dedup msgId.",
+              guards: ["payload.byteLength < 1_048_576 (VALIDATION_ERROR)", "assertSubjectToken(machineId)"],
+              citations: ["packages/control/src/bus/control-bus.ts:570-575"]
+            }
+          },
+          {
+            id: "ne2", from: "js-jobs", to: "js-consumers", label: "workqueue", tone: "working", labelOffset: [0, -10],
+            details: {
+              trigger: "JOBS workqueue routing",
+              summary: "Routes each dispatch message to runner-<machineId> and each result to control-job-results.",
+              citations: ["packages/core/src/bus/streams.ts:43-53"]
+            }
+          },
+          {
+            id: "ne3", from: "js-consumers", to: "runner", label: "pull runner-<id>", tone: "wrong", dashed: true, labelOffset: [0, -10],
+            details: {
+              trigger: "consumer.next({ expires: 5000 })",
+              summary: "Runner pulls one job at a time from JOBS/runner-<machineId> with Explicit Ack.",
+              risks: ["HIGH-09 / F4: 30s default ack_wait with zero msg.working() heartbeats causes silent redelivery after 30s."],
+              citations: ["packages/runner/src/nats.ts:236-254", "packages/control/src/bus/control-bus.ts:551-559"]
+            }
+          },
+          {
+            id: "ne4", from: "runner", to: "js-jobs", label: "job.result (msgId dedup)", tone: "good", curve: -48, labelOffset: [0, -10],
+            details: {
+              trigger: "publishJobResult(res)",
+              summary: "Runner publishes JobResultMessage to t.machine.<id>.job.result with msgId = <mid>:<jid>:result before ackAck().",
+              citations: ["packages/runner/src/nats.ts:255-259"]
+            }
+          },
+          {
+            id: "ne5", from: "js-consumers", to: "ctrl-runtime", label: "control-job-results (0ms nak!)", tone: "wrong", dashed: true, curve: 54, labelOffset: [0, 12],
+            details: {
+              trigger: "consume() on JOBS/control-job-results",
+              summary: "Control consumes t.machine.*.job.result and calls msg.ack() on success or immediate msg.nak() on error.",
+              risks: ["MED-01 / F7: No max_deliver and 0ms nak backoff -> unbounded spin on poison message."],
+              citations: ["packages/control/src/bus/control-bus.ts:585-610"]
+            }
+          },
+          {
+            id: "ne6", from: "runner", to: "core-ephem", label: "hb (5s) / cancel / job.live", tone: "needs", dashed: true, labelOffset: [16, -6],
+            details: {
+              trigger: "publishHeartbeat / publishLive / subscribeCancel",
+              summary: "Runner sends 5s Core NATS heartbeats, listens on Core NATS cancel, and publishes job stdout/stderr chunks to LIVE.",
+              risks: ["MED-01 / F7: Core NATS cancel drops silently across brief runner reconnects."],
+              citations: ["packages/runner/src/nats.ts:260-284"]
+            }
+          },
+          {
+            id: "ne7", from: "core-ephem", to: "js-live", label: "Core sub (no JS replay)", tone: "needs", dashed: true, labelOffset: [0, -10],
+            details: {
+              trigger: "nc.subscribe(pattern)",
+              summary: "Control subscribes to LIVE subjects via Core NATS rather than JetStream consumers, receiving live-only frames.",
+              citations: ["packages/control/src/bus/control-bus.ts:582-584,616-620"]
+            }
+          },
+          {
+            id: "ne8", from: "ctrl-live", to: "js-live", label: "notify_live / forward", tone: "working", labelOffset: [0, -10],
+            details: {
+              trigger: "publishLive -> t.run.<id>.live.* & t.live.*",
+              summary: "Control publishes live run events and forwards job chunks; also pushes public channel messages when publishPublic === true.",
+              citations: ["packages/control/src/record/writer.ts:83-85", "packages/control/src/server.ts:467-544"]
+            }
+          },
+          {
+            id: "ne9", from: "core-ephem", to: "live-reader", label: "t.live.> / SSE", tone: "working", labelOffset: [0, -10],
+            details: {
+              trigger: "EventSource / live-reader sub",
+              summary: "Streams live updates to external live-reader principals and UI SSE listeners.",
+              citations: ["packages/core/src/bus/principals.ts:71-85"]
+            }
+          },
+          {
+            id: "ne10", from: "ctrl-sys", to: "sys-nkey", label: "$SYS RELOAD + WSS /nats", tone: "accent", labelOffset: [0, -10],
+            details: {
+              trigger: "reloadServer() / ws-proxy upgrade",
+              summary: "Hot-reloads dynamic/users.conf over $SYS account and proxies external WSS /nats upgrades to internal NATS WS listener.",
+              risks: ["MED-01 / F7: Unbounded ws-proxy pending[] frame buffer during upstream CONNECTING."],
+              citations: ["packages/control/src/bus/control-bus.ts:621-661", "packages/control/src/ws-proxy.ts:41-51"]
+            }
+          },
+          {
+            id: "ne11", from: "ctrl-sys", to: "js-events", label: "publish_nats (ev:seq)", tone: "good", curve: 46, labelOffset: [0, 12],
+            details: {
+              trigger: "ControlRecord -> publish_nats effect",
+              summary: "Publishes all 27 persisted DomainEvent kinds to EVENTS with ev:<seq>:<type> msgId and Thermite-* headers.",
+              citations: ["packages/control/src/record/writer.ts:69-75", "packages/core/src/machine/effects.ts:41-47"]
+            }
+          },
+          {
+            id: "ne12", from: "js-events", to: "backup-role", label: "EVENTS snapshot", tone: "neutral", dashed: true, labelOffset: [0, -10],
+            details: {
+              trigger: "backup principal JetStream API",
+              summary: "Read/snapshot/restore access restricted solely to EVENTS stream.",
+              citations: ["packages/core/src/bus/principals.ts:86-95"]
+            }
+          }
+        ],
+        initialSelection: { type: "node", id: "js-consumers" }
+      };
+
+      /* ====================================================================
+         2. All 13 NATS Subjects Table Data
+         ==================================================================== */
+      var NATS_SUBJECTS = [
+        {
+          subject: "t.run.<runId>.ev.<kind>",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "events",
+          streamLabel: "EVENTS",
+          pub: "Control (ControlRecord publish_nats)",
+          sub: "Durable/direct readers, backup",
+          dedup: "msgId: ev:<seq>:<type> · Headers: Thermite-Attempt, Thermite-Job, Thermite-Need",
+          risk: "limits / s2 / unlimited (120s dedup). control NKey denies STREAM.DELETE.EVENTS. Post-PG publish has no retry outbox (MED-10).",
+          cites: ["packages/core/src/bus/subjects.ts:26,51-61", "packages/control/src/record/writer.ts:69-75"]
+        },
+        {
+          subject: "t.run.<runId>.attempt.<stage>",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "events",
+          streamLabel: "EVENTS",
+          pub: "Control (attempt.* persisted events)",
+          sub: "Durable/direct readers",
+          dedup: "msgId: ev:<seq>:<type> · Header: Thermite-Attempt",
+          risk: "Mirrors submitted/judged/promoted/invalidated/rejudge_requested. Only published after PG commit.",
+          cites: ["packages/core/src/bus/subjects.ts:27-28,58-59", "packages/core/src/bus/streams.ts:33"]
+        },
+        {
+          subject: "t.run.<runId>.need.<state>",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "events",
+          streamLabel: "EVENTS",
+          pub: "Control (need.opened, need.resolved)",
+          sub: "Durable/direct readers",
+          dedup: "msgId: ev:<seq>:<type> · Headers: Thermite-Need, Thermite-Attempt",
+          risk: "Synthetic breaker needs (e.g., infra_paused, build_loop) publish here after PG commit.",
+          cites: ["packages/core/src/bus/subjects.ts:29,47-50", "packages/core/src/machine/effects.ts:41-47"]
+        },
+        {
+          subject: "t.machine.<machineId>.ev.<kind>",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "events",
+          streamLabel: "EVENTS",
+          pub: "Control (machine.* + run-less job.finished)",
+          sub: "Durable/direct readers",
+          dedup: "msgId: ev:<seq>:<type> · Header: Thermite-Job",
+          risk: "machine.heartbeat and clock.tick return null from eventToSubject and never enter EVENTS.",
+          cites: ["packages/core/src/bus/subjects.ts:30-31,46,55,62", "packages/core/src/machine/events.ts:37"]
+        },
+        {
+          subject: "t.machine.<machineId>.job.dispatch",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "jobs",
+          streamLabel: "JOBS",
+          pub: "Control (dispatchJob)",
+          sub: "Pull consumer JOBS/runner-<machineId>",
+          dedup: "msgId: <mid>:<jid>:dispatch (7d duplicate_window; returns { duplicate })",
+          risk: "HIGH-09: ack_wait unset (30s default), max_deliver: 10, no msg.working() -> jobs >30s expire ack window. HIGH-10: consumer leaked on retire. CRIT-04: bare rejudge:* leaks here.",
+          cites: ["packages/core/src/bus/subjects.ts:32,42-43", "packages/control/src/bus/control-bus.ts:551-575", "packages/runner/src/nats.ts:236-254"]
+        },
+        {
+          subject: "t.machine.<machineId>.job.result",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "jobs",
+          streamLabel: "JOBS",
+          pub: "Runner (publishJobResult)",
+          sub: "Durable consume JOBS/control-job-results (t.machine.*.job.result)",
+          dedup: "msgId: <mid>:<jid>:result (7d window); runner dedup.json caches last 1,000 results",
+          risk: "MED-01: No max_deliver and no ack_wait set; JSON.parse or handler error calls immediate msg.nak() with 0ms delay -> poison-pill spin.",
+          cites: ["packages/core/src/bus/subjects.ts:33", "packages/control/src/bus/control-bus.ts:585-610", "packages/runner/src/nats.ts:255-259"]
+        },
+        {
+          subject: "t.run.<runId>.live.<source>",
+          plane: "jetstream",
+          planeLabel: "JS Pub / Core Sub",
+          stream: "live",
+          streamLabel: "LIVE",
+          pub: "Control (publishLive / notify_live / onJobLive forward)",
+          sub: "SSE /v1/runs/:runId/live via Core NATS nc.subscribe('t.run.<id>.live.*')",
+          dedup: "None (120s stream default); LIVE ring 1h / 256 MiB / 1000 per subj",
+          risk: "Core NATS subscriber gets zero JetStream replay; reconnect replay relies strictly on Control's in-memory RunLiveBuffer.",
+          cites: ["packages/core/src/bus/subjects.ts:34-35", "packages/control/src/bus/control-bus.ts:582-584,616-620", "packages/control/src/door/rest.ts:410"]
+        },
+        {
+          subject: "t.machine.<machineId>.job.<jobId>.live",
+          plane: "jetstream",
+          planeLabel: "JS Pub / Core Sub",
+          stream: "live",
+          streamLabel: "LIVE",
+          pub: "Runner (publishLive serialized stdout/stderr chunks)",
+          sub: "Control onJobLive via Core NATS nc.subscribe('t.machine.*.job.*.live')",
+          dedup: "Per-chunk monotonic seq inside RunnerLiveChunk payload",
+          risk: "MED-08: Control splits raw chunks by \\r?\\n without line-reassembly buffer; ghost pre-baseline jobs depend on regex /^job:([^:]+):/ for runId attribution.",
+          cites: ["packages/core/src/bus/subjects.ts:36-37", "packages/runner/src/nats.ts:86-87,260-261", "packages/control/src/server.ts:467-548"]
+        },
+        {
+          subject: "t.need.<needId>.live",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "live",
+          streamLabel: "LIVE",
+          pub: "Reserved (needLiveSubject helper)",
+          sub: "Live subscribers",
+          dedup: "None (LIVE stream 1h / 256 MiB)",
+          risk: "Provisioned in LIVE stream subjects list; reserved for future per-need live updates.",
+          cites: ["packages/core/src/bus/subjects.ts:38", "packages/core/src/bus/streams.ts:56"]
+        },
+        {
+          subject: "t.live.<runId>.<channel>",
+          plane: "jetstream",
+          planeLabel: "JetStream",
+          stream: "live",
+          streamLabel: "LIVE",
+          pub: "Control (notify_live when publishPublic === true)",
+          sub: "live-reader NKey principal (t.live.>, or replay consumer LIVE.<c>)",
+          dedup: "None (LIVE stream 1h / 256 MiB)",
+          risk: "Isolated read-only fanout: live-reader (live_only) denies all publishes ('>').",
+          cites: ["packages/core/src/bus/subjects.ts:39", "packages/control/src/record/writer.ts:83-85", "packages/core/src/bus/principals.ts:75"]
+        },
+        {
+          subject: "t.machine.<machineId>.hb",
+          plane: "core",
+          planeLabel: "Core NATS",
+          stream: "ephemeral",
+          streamLabel: "None (ephemeral)",
+          pub: "Runner (publishHeartbeat: start, every 5s hbBusy-guarded, pre-result)",
+          sub: "Control nc.subscribe('t.machine.*.hb')",
+          dedup: "None (ephemeral; not persisted to PG or EVENTS)",
+          risk: "CRIT-01: 30s heartbeat timeout in reduceClockTick never runs in production. HIGH-07: 0-volume heartbeat after restart wipes PG machine_models.",
+          cites: ["packages/core/src/bus/subjects.ts:40,46", "packages/core/src/bus/streams.ts:67", "packages/runner/src/nats.ts:262-265"]
+        },
+        {
+          subject: "t.machine.<machineId>.cancel",
+          plane: "core",
+          planeLabel: "Core NATS",
+          stream: "ephemeral",
+          streamLabel: "None (ephemeral)",
+          pub: "Control (cancelJob on abort, timeout, run closed/completed)",
+          sub: "Runner nc.subscribe('t.machine.<id>.cancel')",
+          dedup: "None (at-most-once Core NATS pub/sub)",
+          risk: "MED-01: Dropped silently if runner disconnects briefly (e.g., WSS proxy reconnect). Runner holds device/queue until deadlineAt.",
+          cites: ["packages/core/src/bus/subjects.ts:41", "packages/core/src/bus/streams.ts:68", "packages/control/src/bus/control-bus.ts:576-581"]
+        },
+        {
+          subject: "$SYS.REQ.SERVER.<serverId>.<OP>",
+          plane: "sys",
+          planeLabel: "$SYS Req/Reply",
+          stream: "ephemeral",
+          streamLabel: "SYS account",
+          pub: "Control (system NKey connection)",
+          sub: "NATS Server (RELOAD, VARZ, CONNZ, JSZ, SUBSZ)",
+          dedup: "Request/Reply on _INBOX.>",
+          risk: "Best-effort reloadServer() on boot and runner enroll/retire; if NATS is transiently unreachable during enroll, join token is already burned (HIGH-10).",
+          cites: ["packages/core/src/bus/principals.ts:96-103", "packages/control/src/bus/control-bus.ts:482-521,621-653"]
+        }
+      ];
+
+      /* ====================================================================
+         3. Machine & Runner Lifecycle Graph (#runner-lifecycle-graph)
+         ==================================================================== */
+      var RUNNER_LIFECYCLE_SPEC = {
+        title: "Machine & Runner Lifecycle State Machine",
+        subtitle: "Eligibility: status === 'online' && wallPassed && !degraded (state.ts:158-159)",
+        viewBox: [0, 0, 900, 412],
+        nodes: [
+          {
+            id: "preflight",
+            label: "Preflight",
+            sublabel: "health + local selfTest",
+            x: 20, y: 162, w: 150, h: 56,
+            tone: "neutral",
+            shape: "pill",
+            badge: "join.ts",
+            details: {
+              summary: "Runner CLI checks GET /v1/health, non-destructive POST /v1/machines/preflight (peekJoinToken), probes allowed devicePlugins, and runs local wall selfTest() before creating keys or burning the token.",
+              storage: "Transient CLI process (no disk state written yet)",
+              invariants: [
+                "Fails cleanly before generating runner.nk or consuming thm_join_* if any device or wall probe fails."
+              ],
+              citations: [
+                "packages/runner/src/join.ts:142-162",
+                "packages/control/src/door/rest.ts:932-935",
+                "packages/control/src/auth/index.ts:252-258"
+              ]
+            }
+          },
+          {
+            id: "enrolled",
+            label: "Enrolled",
+            sublabel: "online · wallPassed=false",
+            x: 214, y: 162, w: 166, h: 56,
+            tone: "working",
+            badge: "ineligible",
+            details: {
+              summary: "Ed25519 NKey enrolled in thermite_machines with status='online', wall_passed=FALSE; runner-<id> JetStream consumer provisioned and users.conf hot-reloaded. Waits for Control-initiated self_test job.",
+              storage: "PG thermite_machines + ControlState.machines[id] + runner.nk (0o600)",
+              invariants: [
+                "Private NKey seed never leaves the runner host.",
+                "First heartbeat triggers probeMachineWall(machineId) guarded by probedMachines Set + 20s selfTestJobs timer."
+              ],
+              risks: [
+                "HIGH-10 / F5: consumeJoinToken runs BEFORE ensureRunnerConsumer/syncRunners; NATS errors roll back DB row but permanently burn the join token."
+              ],
+              citations: [
+                "packages/control/src/door/handlers.ts:3119-3142",
+                "packages/core/src/machine/reduce.ts:544-556",
+                "packages/control/src/runtime.ts:1209-1236"
+              ]
+            }
+          },
+          {
+            id: "online",
+            label: "Online & Eligible",
+            sublabel: "wallPassed=true · !degraded",
+            x: 430, y: 160, w: 170, h: 60,
+            tone: "good",
+            badge: "schedulable",
+            details: {
+              summary: "Active healthy runner passing isMachineEligible(m). Receives experiment, self_test, prune_cache, and artifact_op jobs over JOBS/runner-<id>.",
+              storage: "ControlState.machines[id] (telemetry/activeJobs ephemeral via 5s hb)",
+              invariants: [
+                "isMachineEligible(m) === (m.status === 'online' && m.wallPassed && !m.degraded).",
+                "Any non-crash_infra job outcome resets m.infraCrashStreak to 0 (does NOT clear m.degraded)."
+              ],
+              citations: [
+                "packages/core/src/machine/state.ts:158-159",
+                "packages/core/src/machine/reduce.ts:27-45,557-581"
+              ]
+            }
+          },
+          {
+            id: "degraded",
+            label: "Degraded",
+            sublabel: "status=online · degraded=true",
+            x: 430, y: 26, w: 170, h: 56,
+            tone: "needs",
+            badge: "hidden in REST!",
+            details: {
+              summary: "Breaker 1 sets m.degraded = true once infraCrashStreak >= infraCrashLimit (default 3) while keeping status === 'online'. Excluded from scheduling until machines.reverify passes.",
+              storage: "ControlState.machines[id].degraded (NOT exposed by mapM()!)",
+              risks: [
+                "HIGH-03: mapM() omits degraded & infraCrashStreak -> UI shows machine green 'online' + 'Wall verified'. Resolving infra_paused Need resumes the run without clearing degraded, causing instant re-pause ('no_machine')."
+              ],
+              citations: [
+                "packages/core/src/machine/breakers.ts:66-86",
+                "packages/control/src/door/handlers.ts:783-808"
+              ]
+            }
+          },
+          {
+            id: "offline",
+            label: "Offline",
+            sublabel: "hb > 30s (UNWIRED)",
+            x: 430, y: 312, w: 170, h: 56,
+            tone: "wrong",
+            shape: "dashed",
+            badge: "DEAD CODE",
+            details: {
+              summary: "Reducer state reached when clock.tick detects now - (lastHeartbeatAt ?? enrolledAt) > DEFAULT_HEARTBEAT_TIMEOUT_MS (30,000 ms). Unreachable in production.",
+              storage: "ControlState.machines[id].status = 'offline'",
+              risks: [
+                "CRIT-01 / F1: Zero callers in packages/control/src/ ever dispatch clock.tick! Dead runners stay 'online' forever and hang dispatches for 10-minute job timeouts."
+              ],
+              citations: [
+                "packages/core/src/machine/reduce.ts:59-65",
+                "packages/core/src/machine/types.ts:75"
+              ]
+            }
+          },
+          {
+            id: "draining",
+            label: "Draining",
+            sublabel: "no machines.undrain!",
+            x: 690, y: 74, w: 184, h: 58,
+            tone: "needs",
+            badge: "IRREVERSIBLE",
+            details: {
+              summary: "Operator-initiated drain via machines.drain. Excludes machine from new scheduling while letting current work finish.",
+              storage: "PG thermite_machines.status='draining' + ControlState.machines[id]",
+              risks: [
+                "HIGH-10 / F5: No machines.undrain / machines.online action exists. Neither machine.heartbeat nor machines.reverify can move draining -> online; the only exit is machines.retire."
+              ],
+              citations: [
+                "packages/core/src/api/actions.ts:1615-1658",
+                "packages/control/src/door/handlers.ts:1174-1181",
+                "packages/core/src/machine/reduce.ts:30,564,582-587"
+              ]
+            }
+          },
+          {
+            id: "retired",
+            label: "Retired",
+            sublabel: "NKey revoked · terminal",
+            x: 690, y: 274, w: 184, h: 60,
+            tone: "wrong",
+            shape: "terminal",
+            badge: "leaks consumer",
+            details: {
+              summary: "Updates thermite_machines.status='retired', dispatches machine.status_changed(retired), removes NKey from dynamic/users.conf, and reloads NATS via $SYS.",
+              storage: "PG thermite_machines.status='retired'",
+              risks: [
+                "HIGH-10 / F5: Never deletes JetStream JOBS/runner-<id> consumer (leaking pending workqueue messages) and never emits cancel_job for active jobs.",
+                "HIGH-01: Reducer lacks a terminal guard forbidding resurrection via machine.status_changed/enrolled."
+              ],
+              citations: [
+                "packages/control/src/door/handlers.ts:3265-3266",
+                "packages/core/src/machine/reduce.ts:582-587"
+              ]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "rl1", from: "preflight", to: "enrolled", label: "machines.enroll", tone: "working", labelOffset: [0, -12],
+            details: {
+              trigger: "POST /v1/machines/enroll",
+              summary: "Synthesizes temporary compute:manage grant via peekJoin, checks duplicate public_key, burns join token, inserts DB row, provisions JOBS/runner-<id>, and reloads NATS.",
+              guards: ["assertNKey(publicKey)", "public_key unique (409 CONFLICT)", "consumeJoinToken atomic WHERE consumed_at IS NULL"],
+              effects: ["persist_pg", "publish_nats"],
+              risks: ["HIGH-10 / F5: Token consumed before NATS sync; transient NATS failure burns token permanently."],
+              citations: ["packages/control/src/door/rest.ts:960-963", "packages/control/src/door/handlers.ts:3119-3142"]
+            }
+          },
+          {
+            id: "rl2", from: "enrolled", to: "online", label: "self_test ok", tone: "good", labelOffset: [0, -12],
+            details: {
+              trigger: "machine.wall_checked(passed=true)",
+              summary: "Control verifies self_test job returned outcome='ok' and non-empty 64-hex artifactsDigest, persists wall_passed=true, and unlocks scheduling.",
+              guards: ["outcome === 'ok'", "64-hex digest != EMPTY_SHA256 / EMPTY_EXEC_SHA256"],
+              risks: ["F10: THERMITE_SELF_TEST_NONCE is not cryptographically verified because Control lacks runner's raw proofDigest."],
+              citations: ["packages/control/src/runtime.ts:1530-1568", "packages/core/src/machine/reduce.ts:557-581"]
+            }
+          },
+          {
+            id: "rl3", from: "enrolled", to: "enrolled", label: "self_test fail -> retry hb", tone: "needs", dashed: true, selfLoop: "top", labelOffset: [0, -10],
+            details: {
+              trigger: "self_test fail / 20s timer expiry",
+              summary: "Clears machineId from probedMachines so the next 5s heartbeat automatically re-dispatches self_test.",
+              citations: ["packages/control/src/runtime.ts:1219-1236,1547-1568"]
+            }
+          },
+          {
+            id: "rl4", from: "online", to: "degraded", label: "crash_infra >= 3", tone: "wrong", curve: -40, labelOffset: [-42, 0],
+            details: {
+              trigger: "job.finished(crash_infra) -> Breaker 1",
+              summary: "Increments run.infraCrashStreak & m.infraCrashStreak; at >= infraCrashLimit (3), marks m.degraded = true, pauses lane/run, and opens infra_paused Need.",
+              mutations: ["m.degraded = true", "lane.status = 'paused'", "run.advisorsPaused = true"],
+              citations: ["packages/core/src/machine/breakers.ts:66-86"]
+            }
+          },
+          {
+            id: "rl5", from: "degraded", to: "online", label: "machines.reverify ok", tone: "good", curve: -40, labelOffset: [52, 0],
+            details: {
+              trigger: "machines.reverify -> self_test ok -> machine.wall_checked",
+              summary: "Cancels tracked selfTestJobs, clears probedMachines, runs fresh self_test, and resets degraded=false & infraCrashStreak=0.",
+              guards: ["machine.status !== 'retired'"],
+              citations: ["packages/control/src/runtime.ts:1237-1269", "packages/core/src/machine/reduce.ts:557-581"]
+            }
+          },
+          {
+            id: "rl6", from: "online", to: "offline", label: "clock.tick > 30s (DEAD)", tone: "wrong", dashed: true, curve: 40, labelOffset: [-52, 0],
+            details: {
+              trigger: "clock.tick (UNWIRED IN PROD)",
+              summary: "Intended transition when now - lastHeartbeatAt > 30,000 ms.",
+              risks: ["CRIT-01 / F1: clock.tick is never dispatched anywhere in packages/control/src/."],
+              citations: ["packages/core/src/machine/reduce.ts:59-65"]
+            }
+          },
+          {
+            id: "rl7", from: "offline", to: "online", label: "machine.heartbeat", tone: "good", curve: 40, labelOffset: [46, 0],
+            details: {
+              trigger: "machine.heartbeat (ephemeral)",
+              summary: "Restores status='offline' -> 'online', refreshes telemetry/activeJobs/artifacts, wakes hbWaiters, and emits pluginHost machine.heartbeat.",
+              citations: ["packages/core/src/machine/reduce.ts:27-45", "packages/control/src/server.ts:455-466"]
+            }
+          },
+          {
+            id: "rl8", from: "online", to: "draining", label: "machines.drain", tone: "needs", labelOffset: [-6, -12],
+            details: {
+              trigger: "machines.drain -> machine.status_changed(draining)",
+              summary: "Stops dispatching new jobs to this machine.",
+              risks: ["HIGH-10 / F5: Irreversible — no undrain action exists."],
+              citations: ["packages/control/src/door/handlers.ts:1174-1181"]
+            }
+          },
+          {
+            id: "rl9", from: "degraded", to: "draining", label: "drain", tone: "needs", labelOffset: [0, -10],
+            details: {
+              trigger: "machines.drain",
+              summary: "Drains a degraded machine before retirement.",
+              citations: ["packages/control/src/door/handlers.ts:1174-1181"]
+            }
+          },
+          {
+            id: "rl10", from: "draining", to: "retired", label: "machines.retire", tone: "wrong", labelOffset: [44, 0],
+            details: {
+              trigger: "machines.retire",
+              summary: "Revokes NKey from users.conf and reloads NATS.",
+              risks: ["HIGH-10 / F5: Does not delete JOBS/runner-<id> or cancel active jobs."],
+              citations: ["packages/control/src/door/handlers.ts:3265-3266"]
+            }
+          },
+          {
+            id: "rl11", from: "online", to: "retired", label: "machines.retire", tone: "wrong", labelOffset: [-12, 12],
+            details: {
+              trigger: "machines.retire",
+              summary: "Directly retires an online machine without draining.",
+              risks: ["HIGH-10 / F5: Active jobs are not cancelled and JOBS/runner-<id> consumer leaks."],
+              citations: ["packages/control/src/door/handlers.ts:3265-3266"]
+            }
+          },
+          {
+            id: "rl12", from: "offline", to: "retired", label: "retire", tone: "wrong", labelOffset: [8, 12],
+            details: {
+              trigger: "machines.retire",
+              summary: "Retires an offline machine and revokes its NKey.",
+              citations: ["packages/control/src/door/handlers.ts:3265-3266"]
+            }
+          }
+        ],
+        initialSelection: { type: "edge", id: "rl6" }
+      };
+
+      /* ====================================================================
+         4. Enrollment & Self-Test Sequence (#runner-enroll-sequence)
+         ==================================================================== */
+      var RUNNER_ENROLL_SEQ = {
+        title: "Enrollment, NKey Provisioning & Wall Self-Test Sequence",
+        subtitle: "thermite join -> Control Door -> NATS $SYS -> Runner Daemon",
+        participants: [
+          { id: "join", label: "Runner Daemon", sublabel: "join.ts / worker.ts", tone: "good" },
+          { id: "door", label: "Control Door", sublabel: "rest.ts / handlers.ts", tone: "accent" },
+          { id: "pg", label: "PostgreSQL", sublabel: "thermite_machines", tone: "neutral" },
+          { id: "nats", label: "NATS ($SYS + JOBS)", sublabel: "users.conf / consumers", tone: "working" }
+        ],
+        messages: [
+          {
+            id: "es1", from: "door", to: "pg", label: "machines.token_create", sublabel: "SHA-256(thm_join_<24B>), TTL 900s",
+            tone: "accent", group: "Phase 1: Token Mint & Non-Destructive Preflight",
+            details: {
+              plane: "Door -> PG",
+              summary: "Operator mints one-time join token (900s via Door, 300s via local mintLocalJoinToken).",
+              citations: ["packages/control/src/auth/index.ts:246-251", "packages/control/src/door/handlers.ts:3105-3118"]
+            }
+          },
+          {
+            id: "es2", from: "join", to: "door", label: "GET /v1/health + POST /v1/machines/preflight", sublabel: "peekJoinToken (non-destructive) + natsUrl/busCaPem",
+            tone: "working",
+            details: {
+              plane: "REST",
+              summary: "Validates token without consuming it and fetches NATS TCP/WSS URLs and optional CA PEM.",
+              citations: ["packages/runner/src/join.ts:142-154", "packages/control/src/door/rest.ts:932-935"]
+            }
+          },
+          {
+            id: "es3", from: "join", to: "join", label: "Local Device Probes + Wall selfTest() + createUser() NKey", sublabel: "writes runner.nk (0o600) only after probes pass",
+            tone: "good",
+            details: {
+              plane: "Runner Host",
+              summary: "Probes cpu/cuda/metal (including NVIDIA CDI YAML + nvidia-ctk cdi list on container wall) and runs active wall selfTest(). Generates Ed25519 NKey locally.",
+              citations: ["packages/runner/src/join.ts:155-169", "packages/runner/src/devices/device-cuda.ts:101-154"]
+            }
+          },
+          {
+            id: "es4", from: "join", to: "door", label: "POST /v1/machines/enroll", sublabel: "publicKey, devices, wallCapabilities, joinToken",
+            tone: "accent", group: "Phase 2: Cryptographic Enrollment & NATS Reload",
+            details: {
+              plane: "REST",
+              summary: "Synthesizes temporary compute:manage grant via peekJoin, checks duplicate NKey (409), assigns machineId = rnd('m').",
+              citations: ["packages/runner/src/join.ts:171-186", "packages/control/src/door/rest.ts:960-963"]
+            }
+          },
+          {
+            id: "es5", from: "door", to: "pg", label: "consumeJoinToken + INSERT thermite_machines", sublabel: "status='online', wall_passed=FALSE",
+            tone: "needs",
+            details: {
+              plane: "PG",
+              summary: "Atomically marks join token consumed and inserts the unverified machine row.",
+              risks: ["HIGH-10 / F5: Token is burned BEFORE NATS consumer creation and $SYS reload. If NATS fails, the DB row rolls back but the token stays consumed."],
+              citations: ["packages/control/src/door/handlers.ts:3124-3132"]
+            }
+          },
+          {
+            id: "es6", from: "door", to: "nats", label: "ensureRunnerConsumer + syncRunners ($SYS RELOAD)", sublabel: "JOBS/runner-<id> + atomic dynamic/users.conf",
+            tone: "working",
+            details: {
+              plane: "JetStream + $SYS",
+              summary: "Creates JOBS/runner-<id> pull consumer, writes users.conf (0o644) atomically, and issues $SYS.REQ.SERVER.<id>.RELOAD.",
+              citations: ["packages/control/src/bus/control-bus.ts:421-438,551-559,621-661"]
+            }
+          },
+          {
+            id: "es7", from: "join", to: "nats", label: "Core NATS publishHeartbeat (t.machine.<id>.hb)", sublabel: "devices, activeJobs, runtimeCapabilities, <=200 artifacts",
+            tone: "working", dashed: true, group: "Phase 3: Control-Verified Wall Proof & Reverify",
+            details: {
+              plane: "Core NATS",
+              summary: "Runner daemon connects via TCP/TLS or WSS /nats and sends initial + 5s heartbeats.",
+              citations: ["packages/runner/src/worker.ts:312-338,782-792"]
+            }
+          },
+          {
+            id: "es8", from: "door", to: "nats", label: "dispatchJob(kind: 'self_test', deadline: +15s)", sublabel: "env.THERMITE_SELF_TEST_NONCE = <32-hex>, 20s timer",
+            tone: "accent",
+            details: {
+              plane: "JetStream JOBS",
+              summary: "Triggered automatically on heartbeat while !wallPassed, or explicitly by machines.reverify.",
+              citations: ["packages/control/src/runtime.ts:1209-1269"]
+            }
+          },
+          {
+            id: "es9", from: "join", to: "nats", label: "job.result (artifactsDigest = sha256(proof:nonce))", sublabel: "Control checks 64-hex != EMPTY_SHA256 -> wall_checked(true)",
+            tone: "good",
+            details: {
+              plane: "JetStream JOBS",
+              summary: "Control updates thermite_machines.wall_passed = true and dispatches machine.wall_checked(passed=true), clearing degraded & infraCrashStreak.",
+              risks: ["F10: Control cannot cryptographically verify the nonce-bound digest without knowing the runner's raw proofDigest."],
+              citations: ["packages/runner/src/worker.ts:390-415", "packages/control/src/runtime.ts:1530-1568"]
+            }
+          }
+        ],
+        initialSelection: "es5"
+      };
+
+      /* ====================================================================
+         5. Runtime Preparation Graph (#runtime-prepare-graph)
+         ==================================================================== */
+      var RUNTIME_PREPARE_SPEC = {
+        title: "prepare_runtime & Artifact Staging State Machine",
+        subtitle: "Dual entry paths, container_volume vs. runner_host CAS, and unemitted stages",
+        viewBox: [0, 0, 940, 424],
+        groups: [
+          { id: "rp-entry", label: "Entry Paths", x: 14, y: 12, w: 186, h: 398 },
+          { id: "rp-stages", label: "Runner Provisioner & ML Storage Backends", x: 218, y: 12, w: 482, h: 398 },
+          { id: "rp-term", label: "Control Reduction", x: 718, y: 12, w: 208, h: 398 }
+        ],
+        nodes: [
+          {
+            id: "entry-resync",
+            label: "Pre-Baseline Resync",
+            sublabel: "pendingArtifactSync",
+            x: 28, y: 54, w: 158, h: 58,
+            tone: "needs",
+            shape: "dashed",
+            badge: "ghost job",
+            details: {
+              summary: "Triggered before epoch baseline when runs.update_campaign mutates runtime.mounts. Dispatches synthetic command=['true'] job sequentially per pinned machine via rawBus.dispatchJob.",
+              storage: "RunState.pendingArtifactSync (persisted) + synthetic rawBus job",
+              risks: [
+                "MED-08 / F9: Bypasses job.dispatched -> job.finished is a reducer noop (invisible to state.jobs and infraCrashStreak).",
+                "HIGH-12 / F9: Machine 1 of N emitting stage=ready clears pendingArtifactSync prematurely."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:2504-2670",
+                "packages/control/src/door/handlers.ts:2560-2567"
+              ]
+            }
+          },
+          {
+            id: "entry-job",
+            label: "Per-Job Prepare",
+            sublabel: "worker.ts -> provisioner",
+            x: 28, y: 200, w: 158, h: 58,
+            tone: "working",
+            badge: "implicit",
+            details: {
+              summary: "Every job carrying job.runtime runs provisioner.prepare() sequentially before device allocation and wall.createZone.",
+              storage: "Runner in-memory activeRefs + runtime-cache.json",
+              risks: [
+                "MED-02 / F8: prepareTimeoutMs (600s default) is not clamped to job.deadlineAt, potentially leaving 1ms for command execution."
+              ],
+              citations: [
+                "packages/runner/src/worker.ts:521-532",
+                "packages/runner/src/runtime-provisioner.ts:1313-1345"
+              ]
+            }
+          },
+          {
+            id: "st-artifacts",
+            label: "prepare_artifacts",
+            sublabel: "activeRefs · OFFLINE=1",
+            x: 238, y: 54, w: 184, h: 58,
+            tone: "working",
+            badge: "stage 1",
+            details: {
+              summary: "Validates mount targets against RUNTIME_MOUNT_PREFIXES + provider mountPrefixes (/models/), resolves providers, retains activeRefs to block pruning, injects HF_HUB_OFFLINE=1 & TRANSFORMERS_OFFLINE=1, and builds ReadOnlyMount[].",
+              storage: "provisioner.activeRefs (Set in RAM)",
+              citations: ["packages/runner/src/runtime-provisioner.ts:1337-1545"]
+            }
+          },
+          {
+            id: "st-image",
+            label: "prepare_image",
+            sublabel: "pull / build · LRU prune",
+            x: 492, y: 54, w: 188, h: 58,
+            tone: "working",
+            badge: "stage 2",
+            details: {
+              summary: "Skipped on wall-host (skipImage: true). Enforces imagePolicyMode allowlist & requireDigestPin (@sha256:...) on rt.image, or builds rt.dockerfile (64 KiB cap, 2,048-file / 8 MiB context hash) into localhost/thermite-rt:<sha16> with scrubbedBuildEnv, then runs LRU pruneImageCache().",
+              storage: "runtime-cache.json (atomic temp-rename, unlocked)",
+              citations: ["packages/runner/src/runtime-provisioner.ts:1557-1751"]
+            }
+          },
+          {
+            id: "st-vol",
+            label: "container_volume",
+            sublabel: "node:22-alpine · 4x shards",
+            x: 238, y: 198, w: 184, h: 62,
+            tone: "needs",
+            badge: "RAM inventory!",
+            details: {
+              summary: "Default on container wall. Stages into labelled OCI volume thermite-art-ml-<digest16> via ephemeral node:22-alpine helper downloading 4 shards in parallel with streaming SHA-256 verification and atomic .staging renames.",
+              storage: "createVolumeInventory volumes Map (RAM ONLY!) + OCI volume /stage/manifest.json",
+              risks: [
+                "HIGH-07 / F2: createVolumeInventory never enumerates existing OCI volumes on startup -> runner restart reports 0 volumes, wipes PG machine_models verified rows, and leaks volumes from prune.",
+                "F10: Helper container lacks --memory and --pids-limit caps."
+              ],
+              citations: [
+                "plugins/machinelearning-models/src/volume-staging.ts:97-553",
+                "packages/runner/src/runtime-provisioner.ts:500-589"
+              ]
+            }
+          },
+          {
+            id: "st-host",
+            label: "runner_host CAS",
+            sublabel: "index.json · seq Range",
+            x: 492, y: 198, w: 188, h: 62,
+            tone: "good",
+            badge: "persisted CAS",
+            details: {
+              summary: "Forced on wall-host. Persistent index.json + local model scanner (HF/Ollama), statfs free-disk check (10 GiB reserve), sequential Range-resumed verified downloads, and Reflink -> Hardlink -> Copy read-only snapshots.",
+              storage: "blobs/sha256/, snapshots/, index.json (unlocked atomic rename)",
+              citations: [
+                "plugins/machinelearning-models/src/cas-cache.ts:186-258",
+                "plugins/machinelearning-models/src/fetcher.ts:68-278",
+                "plugins/machinelearning-models/src/scanner.ts:189-394"
+              ]
+            }
+          },
+          {
+            id: "st-broker",
+            label: "Control HF Broker",
+            sublabel: "thm_ml_* · AES-256-GCM",
+            x: 238, y: 330, w: 184, h: 60,
+            tone: "accent",
+            badge: "hf_token sealed",
+            details: {
+              summary: "Mints job-scoped thm_ml_<48-hex> tokens (120 req/min, timingSafeEqual, default 15m TTL) for broker/manifest and broker/resolve (hop-0 manual redirect + TRUSTED_HF_CDN_HOSTS + SSRF private-IP blocklist; inline <= 32 MiB). Raw hf_token never leaves Control.",
+              storage: "Sealed hf_token in PG secrets; PrepTokenStore in Control RAM",
+              risks: [
+                "HIGH-08 / F3: Control restart wipes PrepTokenStore -> active downloads fail 401/403.",
+                "MED-02 / F8: 15m token TTL expires mid-download during 1h prewarm artifact_op."
+              ],
+              citations: [
+                "plugins/machinelearning-models/src/broker.ts:23-178,413-650",
+                "plugins/machinelearning-models/src/ssrf.ts:24-160"
+              ]
+            }
+          },
+          {
+            id: "st-unemitted",
+            label: "alloc / verify_wall",
+            sublabel: "parsed only (server.ts)",
+            x: 492, y: 330, w: 188, h: 60,
+            tone: "neutral",
+            shape: "dashed",
+            badge: "NEVER EMITTED",
+            details: {
+              summary: "Control's parsePrepareRuntimeLine explicitly recognizes stage=allocate_device and stage=verify_wall, but neither worker.ts nor runtime-provisioner.ts ever emits those stages.",
+              storage: "Dead parser branch in packages/control/src/server.ts:147-153",
+              citations: ["packages/control/src/server.ts:147-153"]
+            }
+          },
+          {
+            id: "st-ready",
+            label: "ready",
+            sublabel: "clears pendingArtifactSync",
+            x: 736, y: 54, w: 174, h: 58,
+            tone: "good",
+            badge: "terminal ok",
+            details: {
+              summary: "run.runtime_prepare_updated(status: 'ready') updates run.runtimePrepare, records latestRuntimeImageDigest, and unconditionally clears run.pendingArtifactSync.",
+              storage: "ControlState.runs[id].runtimePrepare",
+              risks: [
+                "HIGH-12 / F9: Any single machine or stale-epoch job reporting ready wipes pendingArtifactSync before remaining pinned machines finish syncing."
+              ],
+              citations: [
+                "packages/core/src/machine/reduce.ts:513-543",
+                "packages/control/src/runtime.ts:2434-2460"
+              ]
+            }
+          },
+          {
+            id: "st-failed",
+            label: "failed",
+            sublabel: "artifact_sync_failed",
+            x: 736, y: 200, w: 174, h: 58,
+            tone: "wrong",
+            shape: "terminal",
+            badge: "pauses run",
+            details: {
+              summary: "Missing provider, broker/download/hash error, image allowlist block, digest pin miss, or pull/build error transitions runtimePrepare to failed (pausing run during pre-baseline resync).",
+              storage: "ControlState.runs[id].runtimePrepare + PG machine_models",
+              risks: [
+                "MED-08 / F9: On failed ml.models.prewarm, machine_models rows stay stuck in status='warming' forever."
+              ],
+              citations: [
+                "packages/control/src/runtime.ts:2620-2645",
+                "plugins/machinelearning-models/src/store.ts:552-560"
+              ]
+            }
+          }
+        ],
+        edges: [
+          {
+            id: "rp1", from: "entry-resync", to: "st-artifacts", label: "rawBus job", tone: "needs", dashed: true, labelOffset: [0, -10],
+            details: { trigger: "pendingArtifactSync", summary: "Synthetic command=['true'] prepare_runtime job dispatched per pinned machine.", citations: ["packages/control/src/runtime.ts:2585-2612"] }
+          },
+          {
+            id: "rp2", from: "entry-job", to: "st-artifacts", label: "mounts", tone: "working", labelOffset: [-14, -8],
+            details: { trigger: "job.runtime.mounts.length > 0", summary: "Enters artifact staging before image preparation.", citations: ["packages/runner/src/runtime-provisioner.ts:1337"] }
+          },
+          {
+            id: "rp3", from: "entry-job", to: "st-image", label: "image only", tone: "working", curve: -26, labelOffset: [16, -12],
+            details: { trigger: "no mounts, image/dockerfile present", summary: "Skips artifact staging directly to image inspection/pull/build.", citations: ["packages/runner/src/runtime-provisioner.ts:1557"] }
+          },
+          {
+            id: "rp4", from: "st-artifacts", to: "st-image", label: "mounts staged", tone: "working", labelOffset: [0, -10],
+            details: { trigger: "all mounts verified", summary: "Proceeds to prepare_image (or fast-forwards to ready if wall-host / no image).", citations: ["packages/runner/src/runtime-provisioner.ts:1545-1560"] }
+          },
+          {
+            id: "rp5", from: "st-artifacts", to: "st-vol", label: "container wall", tone: "needs", curve: -24, labelOffset: [-42, 0],
+            details: { trigger: "storageTarget === 'container_volume'", summary: "Stages model into labelled Docker/Podman named volume.", citations: ["packages/runner/src/runtime-provisioner.ts:485-589"] }
+          },
+          {
+            id: "rp6", from: "st-vol", to: "st-artifacts", label: ":ro volume", tone: "good", curve: -24, labelOffset: [34, 0],
+            details: { trigger: "manifest verified", summary: "Returns { kind: 'volume', volumeName } for :ro container mount.", citations: ["plugins/machinelearning-models/src/runner-adapter.ts:459-480"] }
+          },
+          {
+            id: "rp7", from: "st-artifacts", to: "st-host", label: "runner_host", tone: "good", labelOffset: [12, -10],
+            details: { trigger: "storageTarget === 'runner_host'", summary: "Resolves or downloads into persistent host CAS snapshot.", citations: ["plugins/machinelearning-models/src/runner-adapter.ts:426-458"] }
+          },
+          {
+            id: "rp8", from: "st-vol", to: "st-broker", label: "pre-resolve (4x)", tone: "accent", labelOffset: [-46, 0],
+            details: { trigger: "gated model pre-resolve", summary: "Host calls broker/manifest + broker/resolve (4x concurrency) before launching helper container.", citations: ["plugins/machinelearning-models/src/runner-adapter.ts:585-637"] }
+          },
+          {
+            id: "rp9", from: "st-host", to: "st-broker", label: "manifest / resolve", tone: "accent", labelOffset: [16, 12],
+            details: { trigger: "CAS cache miss", summary: "Host fetcher uses thm_ml_* token against Control HF broker.", citations: ["plugins/machinelearning-models/src/runner-adapter.ts:691-788"] }
+          },
+          {
+            id: "rp10", from: "st-image", to: "st-ready", label: "cached / built", tone: "good", labelOffset: [0, -10],
+            details: { trigger: "[prepare_runtime] stage=ready", summary: "Emits live marker parsed by server.ts -> run.runtime_prepare_updated(ready).", citations: ["packages/control/src/server.ts:467-544"] }
+          },
+          {
+            id: "rp11", from: "st-image", to: "st-failed", label: "policy / pull err", tone: "wrong", labelOffset: [14, -10],
+            details: { trigger: "policy_blocked / digest_pin_required / pull fail", summary: "Fails preparation and surfaces error detail.", citations: ["packages/runner/src/runtime-provisioner.ts:1565-1750"] }
+          },
+          {
+            id: "rp12", from: "st-host", to: "st-failed", label: "broker / hash / disk", tone: "wrong", labelOffset: [0, -10],
+            details: { trigger: "statfs / SHA-256 / 401 error", summary: "Aborts staging on disk shortage, checksum mismatch, or revoked thm_ml_* token.", citations: ["plugins/machinelearning-models/src/fetcher.ts:68-278"] }
+          },
+          {
+            id: "rp13", from: "st-image", to: "st-unemitted", label: "unemitted", tone: "neutral", dashed: true, curve: -64, labelOffset: [42, 0],
+            details: { trigger: "parsePrepareRuntimeLine", summary: "Parser accepts allocate_device & verify_wall, but Runner never emits them.", citations: ["packages/control/src/server.ts:147-153"] }
+          }
+        ],
+        initialSelection: { type: "node", id: "st-vol" }
+      };
+
+      /* ====================================================================
+         6. Runtime Prepare & ML Staging Stepper (#runtime-prepare-stepper)
+         ==================================================================== */
+      var RUNTIME_PREPARE_STEPS = {
+        title: "Trace: ML Artifact Staging, Live Progress Parsing & Two Production Races",
+        subtitle: "Follow a multi-machine Tier 3 mount update through HF Broker, container_volume staging, and runner restart",
+        steps: [
+          {
+            shortTitle: "Mount Edit & Sync",
+            title: "Tier 3 runtime.mounts Edit Arms pendingArtifactSync & Ghost Job",
+            subsystem: "Control Door & Runtime",
+            transition: "campaign_updated -> preparing",
+            event: "run.runtime_prepare_updated",
+            tone: "needs",
+            body: "runs.update_campaign detects changed runtime.mounts and sets pendingArtifactSync on RunState. Before epoch baseline, Control dispatches run.runtime_prepare_updated(status: 'preparing', stage: 'prepare_artifacts') and sends a synthetic command=['true'] job (env THERMITE_JOB_ROLE='prepare_runtime') sequentially to each eligible pinned machine via rawBus.dispatchJob.",
+            risk: "MED-08 / F9: Bypassing job.dispatched creates a 'ghost' job — its job.finished is silently dropped as a noop in reduce.ts:605, so infra crashes never increment m.infraCrashStreak.",
+            codeLabel: "Synthetic Pre-Baseline Dispatch",
+            snapshot: "run.pendingArtifactSync = { mountsDigest, targetMachines: ['m-gpu1', 'm-gpu2'] }\nrawBus.dispatchJob({\n  jobId: 'job:<runId>:<seq>_<epoch>',\n  kind: 'experiment', laneId: 'prepare-runtime',\n  command: ['true'], env: { THERMITE_JOB_ROLE: 'prepare_runtime' }\n}) // NOTE: no job.dispatched event!",
+            citations: [
+              "packages/control/src/door/handlers.ts:2560-2567",
+              "packages/control/src/runtime.ts:2504-2612",
+              "packages/core/src/machine/reduce.ts:605"
+            ]
+          },
+          {
+            shortTitle: "HF Broker Token",
+            title: "Control Mints Job-Scoped thm_ml_* Token & Seals hf_token",
+            subsystem: "machinelearning-models Plugin",
+            transition: "registerArtifactPrepTokenProvider",
+            event: "POST broker/manifest & broker/resolve",
+            tone: "accent",
+            body: "Control seals the owner's Hugging Face token with AES-256-GCM; raw hf_* credentials never leave Control. For each job, PrepTokenStore mints thm_ml_<48-hex> bound to { jobId, machineId, artifactSlugs, commitShas } (timingSafeEqual, 120 req/min, default 15m TTL). broker/resolve executes hop-0 with redirect:'manual', validates 3xx Location against TRUSTED_HF_CDN_HOSTS + SSRF private-IP blocklist, and returns a pre-signed URL or <=32 MiB inline blob.",
+            risk: "HIGH-08 / F3 & MED-02 / F8: PrepTokenStore lives purely in RAM (wiped on Control restart -> 401/403). During 1h prewarm artifact_op, the 15m token TTL expires mid-download.",
+            codeLabel: "Broker Security Boundary",
+            snapshot: "Authorization: Bearer thm_ml_<48-hex>\nScope: { jobId, machineId, artifactSlugs, commitShas }\nBlocks: internal run_worker / run_advisor headers (403)\nResponse: { mode: 'redirect', url } | { mode: 'inline', contentBase64, sha256 }",
+            citations: [
+              "plugins/machinelearning-models/src/index.ts:158-187",
+              "plugins/machinelearning-models/src/broker.ts:60-178,413-650",
+              "plugins/machinelearning-models/src/ssrf.ts:24-160"
+            ]
+          },
+          {
+            shortTitle: "4-Way Volume Stage",
+            title: "container_volume Launches node:22-alpine 4-Shard Verifier",
+            subsystem: "Runner Provisioner + Volume Staging",
+            transition: "prepare_artifacts -> staged",
+            event: "thermite-art-ml-<digest16>",
+            tone: "working",
+            body: "For gated models, the runner host pre-resolves all file URLs via broker/resolve (concurrency = 4) before starting the helper container. It then creates named volume thermite-art-ml-<digest16> and runs ephemeral node:22-alpine (--rm -i --cap-drop=ALL --security-opt=no-new-privileges, zero host bind mounts). The helper skips verified files via /stage/manifest.json, downloads 4 shards in parallel with streaming SHA-256 + exact size checks, chmods 0o444, and atomically renames .staging/<i>.part -> /stage/<rel>.",
+            risk: "F10: The node:22-alpine staging helper has zero host mounts and drops all caps, but omits --memory and --pids-limit resource caps.",
+            codeLabel: "Helper Container Invocation",
+            snapshot: "podman run --rm -i --name thermite-stage-<8hex> \\\n  --cap-drop=ALL --security-opt=no-new-privileges \\\n  -v thermite-art-ml-<digest16>:/stage:rw -w /stage \\\n  docker.io/library/node:22-alpine node -e <helperScript>\n# stdin: resolved manifest JSON (zero host bind mounts)",
+            citations: [
+              "packages/runner/src/runtime-provisioner.ts:500-589",
+              "plugins/machinelearning-models/src/runner-adapter.ts:548-689",
+              "plugins/machinelearning-models/src/volume-staging.ts:97-429"
+            ]
+          },
+          {
+            shortTitle: "Live Line Parsing",
+            title: "[prepare_runtime] Progress Emitted Twice & Merged by runId Only",
+            subsystem: "Runner -> NATS LIVE -> Control server.ts",
+            transition: "job.*.live -> parsePrepareRuntimeLine",
+            event: "run.runtime_prepare_updated",
+            tone: "needs",
+            body: "The stager emits throttled (1.5s) [prepare_runtime] stage=prepare_artifacts ... lines onto job live output. Control's onJobLive subscribes to t.machine.*.job.*.live, resolves runId (via state.jobs or /^job:([^:]+):/ regex), forwards raw chunks to t.run.<runId>.live.job, splits by \\r?\\n, and merges per-artifact progress inside prepareThrottle (2,000 ms throttle, bypassed on status/stage transitions).",
+            risk: "MED-08 / F9: (1) runner-adapter calls BOTH onProgress AND onLine, emitting duplicate chunks on every tick. (2) server.ts:496 has no line-reassembly buffer across chunk splits. (3) prepareThrottle keys only by runId, clobbering concurrent multi-machine progress.",
+            codeLabel: "Wire Progress Line Format",
+            snapshot: "[prepare_runtime] stage=prepare_artifacts artifact=org/model \\\n  provider=machinelearning-models artifactStage=downloading \\\n  storageTarget=container_volume bytesDone=4294967296 \\\n  bytesTotal=8589934592 rateBps=184000000",
+            citations: [
+              "plugins/machinelearning-models/src/runner-adapter.ts:405-423",
+              "packages/runner/src/runtime-provisioner.ts:905-919",
+              "packages/control/src/server.ts:101-268,429,467-544"
+            ]
+          },
+          {
+            shortTitle: "Sync Clear Race",
+            title: "Machine 1 of N Emitting ready Prematurely Clears pendingArtifactSync",
+            subsystem: "Core Reducer",
+            transition: "preparing -> ready (premature!)",
+            event: "run.runtime_prepare_updated(ready)",
+            tone: "wrong",
+            body: "When the first pinned machine finishes staging and emits [prepare_runtime] stage=ready, server.ts bypasses the 2s throttle and dispatches run.runtime_prepare_updated(status: 'ready'). The reducer (reduce.ts:535-536) unconditionally clears run.pendingArtifactSync on any status === 'ready' without checking judgeEpoch, mountsDigest, or whether remaining machines finished.",
+            risk: "HIGH-12 / F9: Remaining pinned machines still lack the updated model mounts, yet RunState now claims artifact sync is complete.",
+            codeLabel: "Reducer Premature Clear (reduce.ts:535-536)",
+            snapshot: "case 'run.runtime_prepare_updated':\n  run.runtimePrepare = next;\n  if (ev.status === 'ready') {\n    delete run.pendingArtifactSync; // <-- unfenced!\n  }",
+            citations: [
+              "packages/core/src/machine/reduce.ts:513-543",
+              "packages/control/src/runtime.ts:2563-2642"
+            ]
+          },
+          {
+            shortTitle: "Runner Restart Wipe",
+            title: "createVolumeInventory RAM Wipe Deletes PG Presence & Leaks Volumes",
+            subsystem: "Runner + ML Models Store",
+            transition: "restart -> 0 volumes in hb",
+            event: "machine.heartbeat -> removeStaleMachinePresence",
+            tone: "wrong",
+            body: "Unlike runner_host CAS (index.json), createVolumeInventory stores volumes = new Map() solely in memory and never inspects labelled OCI volumes at startup. After a runner restarts, its heartbeat reports artifacts: []. Control's machine.heartbeat hook calls removeStaleMachinePresence, wiping every verified machine_models row from PostgreSQL (while preserving stuck status='warming' rows from failed prewarms!).",
+            risk: "HIGH-07 / F2 & MED-08 / F9: ml.models.prune cannot see pre-restart OCI volumes (unbounded disk leak), verified UI badges vanish, and failed prewarm rows stay stuck in 'warming' permanently.",
+            codeLabel: "Post-Restart Cascade",
+            snapshot: "1. Runner restarts -> createVolumeInventory() starts with Map(0)\n2. Heartbeat reports artifacts: []\n3. Control index.ts:214 -> removeStaleMachinePresence(machineId, [])\n   -> DELETE WHERE status <> 'warming' (wipes 'verified', leaves stuck 'warming'!)\n4. Pre-restart OCI volumes orphaned on disk; prune cannot enumerate them",
+            citations: [
+              "plugins/machinelearning-models/src/volume-staging.ts:431-553",
+              "plugins/machinelearning-models/src/index.ts:190-220",
+              "plugins/machinelearning-models/src/store.ts:545-568"
+            ]
+          }
+        ]
+      };
+
+      /* ====================================================================
+         7. Job Execution Sequence (#job-exec-sequence)
+         ==================================================================== */
+      var JOB_EXEC_SEQ = {
+        title: "End-to-End Job Dispatch, Execution, Live Streaming & Cancellation",
+        subtitle: "Control Scheduler -> ControlRecord -> Control Runtime -> NATS -> Runner Worker -> Git HTTP",
+        participants: [
+          { id: "sched", label: "Scheduler", sublabel: "scheduler.ts", tone: "working" },
+          { id: "rec", label: "ControlRecord", sublabel: "writer.ts / reduce", tone: "good" },
+          { id: "rt", label: "Control RT", sublabel: "runtime.ts", tone: "accent" },
+          { id: "nats", label: "NATS Bus", sublabel: "JOBS / LIVE / Core", tone: "working" },
+          { id: "run", label: "Runner", sublabel: "worker.ts (1x)", tone: "good" },
+          { id: "git", label: "Git HTTP", sublabel: "git-http.ts (RO)", tone: "neutral" }
+        ],
+        messages: [
+          {
+            id: "jm1", from: "sched", to: "rec", label: "dispatch(job.dispatched)", sublabel: "scopedRecord appends _<6-hex jobEpoch>",
+            tone: "good", group: "Phase 1: Dual-Dispatch Suppression & Token Minting",
+            details: {
+              plane: "Single-Writer PG + Core",
+              summary: "Scheduler records job.dispatched. scopedRecord suffixes job:* IDs with _<jobEpoch>. Reducer emits bare dispatch_job effect, which serverBus.dispatchJob suppresses for job:* when activeRuns.has(runId).",
+              risks: ["CRIT-04 / F6: serverBus.dispatchJob only suppresses 'job:*', so reducer-emitted 'rejudge:*' bare JobSpecs leak straight to NATS!"],
+              citations: ["packages/control/src/runtime.ts:1602-1605,2267-2279"]
+            }
+          },
+          {
+            id: "jm2", from: "sched", to: "rt", label: "runJob(jobSpec, ctx)", sublabel: "mint thm_git_* + thm_ml_*; register pendingJobs waiter",
+            tone: "accent",
+            details: {
+              plane: "Control RAM",
+              summary: "Enriches JobSpec with repoUrl, jobToken, command/steps, runtime (+ artifactPrepToken), env, limits, and registers waiter in RAM pendingJobs.",
+              risks: ["HIGH-08 / F3: pendingJobs, JobTokenStore, and PrepTokenStore are RAM-only and lost on Control restart."],
+              citations: ["packages/control/src/runtime.ts:2307-2380"]
+            }
+          },
+          {
+            id: "jm3", from: "rt", to: "nats", label: "js.publish(t.machine.<mid>.job.dispatch)", sublabel: "msgId = <mid>:<jid>:dispatch (7d dedup)",
+            tone: "working",
+            details: {
+              subject: "t.machine.<mid>.job.dispatch",
+              plane: "JetStream JOBS",
+              summary: "Publishes enriched JobDispatchPayload (validated < 1 MiB) into JOBS workqueue stream.",
+              citations: ["packages/control/src/bus/control-bus.ts:174-183,570-575"]
+            }
+          },
+          {
+            id: "jm4", from: "run", to: "nats", label: "pullJob() on JOBS/runner-<mid>", sublabel: "expires=5s · single-threaded runLoop",
+            tone: "wrong", group: "Phase 2: Runner Pull, Dedup & Read-Only Git Fetch",
+            details: {
+              subject: "JOBS/runner-<mid>",
+              plane: "JetStream JOBS Pull",
+              summary: "Runner pulls one message and awaits processOne(pulled) to completion. Checks completed Map (dedup.json) first to short-circuit redeliveries.",
+              risks: [
+                "HIGH-09 / F4: Head-of-line blocks multi-GPU runners & control-plane jobs (self_test 15s, set_storage_target 30s). No msg.working() -> 30s ack_wait expires on every long job."
+              ],
+              citations: ["packages/runner/src/worker.ts:711-764", "packages/runner/src/nats.ts:236-254"]
+            }
+          },
+          {
+            id: "jm5", from: "run", to: "git", label: "git fetch --depth=1 <commitRef>", sublabel: "Bearer thm_git_* · rev-parse HEAD === 40-hex",
+            tone: "good",
+            details: {
+              plane: "HTTP (Read-Only)",
+              summary: "resolveJobRepoUrl rewrites internal hosts to runner's controlUrl; Control git-http.ts enforces read-only (403 on git-receive-pack), validates SHA-256 token scoped to repoId, and streams upload-pack.",
+              risks: ["F10: git-fetch.ts:19 uses single-PID child.kill('SIGTERM') instead of -pgid kill."],
+              citations: ["packages/runner/src/git-fetch.ts:11-53", "packages/control/src/git-http.ts:26-183"]
+            }
+          },
+          {
+            id: "jm6", from: "run", to: "run", label: "prepare -> alloc -> exec", sublabel: "container / host wall",
+            tone: "working", group: "Phase 3: Wall Execution & Live Log Streaming",
+            details: {
+              plane: "Runner Execution Wall",
+              summary: "Stages artifacts & image, locks exclusive per-device slot via createAllocationTracker(1), and executes single command or multi-step [build, check, goal*] inside isolated wall.",
+              risks: [
+                "MED-02 / F8: prepareTimeoutMs (10m) not clamped to deadlineAt.",
+                "F10: CDI drops --read-only rootfs; each multi-step runs in a fresh --rm container (losing /tmp between steps)."
+              ],
+              citations: ["packages/runner/src/worker.ts:521-677", "packages/runner/src/wall/container.ts:122-190,336-353"]
+            }
+          },
+          {
+            id: "jm7", from: "run", to: "nats", label: "js.publish(t.machine.<mid>.job.<jid>.live)", sublabel: "serialized stdout/stderr chunks (256 KiB retained)",
+            tone: "working",
+            details: {
+              subject: "t.machine.<mid>.job.<jid>.live",
+              plane: "JetStream LIVE (pub) / Core NATS (sub)",
+              summary: "Streams live output chunks; Control onJobLive forwards to t.run.<runId>.live.job and parses [prepare_runtime] progress lines.",
+              citations: ["packages/runner/src/nats.ts:260-261", "packages/control/src/server.ts:467-548"]
+            }
+          },
+          {
+            id: "jm8", from: "run", to: "nats", label: "saveDedup -> publishHeartbeat -> job.result -> ackAck()", sublabel: "msgId = <mid>:<jid>:result · dedup.json (last 1,000)",
+            tone: "good", group: "Phase 4: Result Commit, Breakers & Device Drain",
+            details: {
+              subject: "t.machine.<mid>.job.result",
+              plane: "Core NATS (hb) + JetStream JOBS (result)",
+              summary: "Persists result to dedup.json (0o600), sends synchronous pre-result heartbeat (updating drained/activeJobs), publishes result with dedup msgId, then awaits msg.ackAck().",
+              citations: ["packages/runner/src/worker.ts:243-259", "packages/runner/src/runtime.ts:526-529", "packages/runner/src/nats.ts:255-259"]
+            }
+          },
+          {
+            id: "jm9", from: "nats", to: "rec", label: "JOBS/control-job-results -> record.dispatch(job.finished)", sublabel: "Breakers 1 & 2 evaluate crash_infra / invalid streaks",
+            tone: "accent",
+            details: {
+              subject: "JOBS/control-job-results",
+              plane: "JetStream -> ControlRecord",
+              summary: "Control consumes result, dispatches job.finished (evaluating crash_infra >= 3 degraded breaker and identicalInvalidStreak >= 5 build_loop breaker), resolves pendingJobs waiter, revokes thm_git_* & thm_ml_* tokens, and acks message.",
+              risks: ["CRIT-03: Remote job.finished hits server.ts:onJob before scheduler.ts, dropping trigger_advisor(teacher) effect and storing unnormalized metrics."],
+              citations: ["packages/control/src/server.ts:431-454", "packages/control/src/runtime.ts:1530-1595", "packages/core/src/machine/breakers.ts:66-110"]
+            }
+          },
+          {
+            id: "jm10", from: "rt", to: "sched", label: "waitForDevicesDrained(6s) -> return JobRunResult", sublabel: "silently returns after 6s even if drained === false!",
+            tone: "needs",
+            details: {
+              plane: "Control Runtime -> Scheduler",
+              summary: "Waits up to 6s on hbWaiters for devices to report drained !== false, then returns to scheduler (whose duplicate job.finished dispatch is normally a noop).",
+              risks: ["MED-02 / F8: Silent return while undrained causes next trial to hit assertDevicesDrained CONFLICT in scheduler.ts:457-465."],
+              citations: ["packages/control/src/runtime.ts:1629-1657", "packages/control/src/engine/scheduler.ts:457-465"]
+            }
+          },
+          {
+            id: "jm11", from: "rt", to: "run", label: "Core NATS cancel -> -pgid SIGTERM/SIGKILL + engine kill", sublabel: "t.machine.<mid>.cancel (250ms grace -> SIGKILL)",
+            tone: "wrong", dashed: true, group: "Phase 5: Cancellation & Timeout Abort Path",
+            details: {
+              subject: "t.machine.<mid>.cancel",
+              plane: "Core NATS (ephemeral)",
+              summary: "Sent on run abort, Control waiter timeout, or run completed/closed. Runner aborts active controller -> SIGTERM to -pid -> 250ms grace -> SIGKILL to -pid + [engine, 'kill', containerName].",
+              risks: ["MED-01 / F7: Dropped silently if runner is mid-reconnect. HIGH-08 / F3: Orphaned pre-restart jobs are never cancelled by Control after restart."],
+              citations: ["packages/control/src/runtime.ts:1659-1691", "packages/runner/src/pgid.ts:46-110", "packages/runner/src/wall/container.ts:349-350"]
+            }
+          }
+        ],
+        initialSelection: "jm4"
+      };
+
+      /* ====================================================================
+         8. Wire & Runner Audit Findings (10 Findings + 4 Verified Invariants)
+         ==================================================================== */
+      var WIRE_FINDINGS = [
+        {
+          id: "F1 · CRIT-01",
+          severity: "critical",
+          areas: ["lifecycle", "nats"],
+          title: "clock.tick Is Never Dispatched in Production Control",
+          col1: "reduceClockTick and evaluateAuditTimeouts exist in @thermite/core, but zero files in packages/control/src/ ever dispatch { type: 'clock.tick', now }. Dead or network-partitioned runners never transition online -> offline (30s timeout is dead code), so selectMachineForDevice keeps dispatching to dead runners until 10-minute job timeouts fire. Reducer deadlineAt cancellations, pendingAudits expiries, and activeDirectives TTL pruning never execute.",
+          col2: "Partition or hard-kill any online runner while a run is active, or restart Control while a job is marked running on a dead runner.",
+          col3: "Start a single interval timer (e.g., 5s) in bootControlRuntime dispatching { type: 'clock.tick', now: Date.now() } guarded by a closed latch, and reconcile orphaned running jobs on boot.",
+          cites: [
+            "packages/core/src/machine/reduce.ts:47-74",
+            "packages/core/src/machine/breakers.ts:258-299",
+            "packages/core/src/machine/types.ts:75"
+          ],
+          anchor: "#runner-lifecycle"
+        },
+        {
+          id: "F2 · HIGH-07",
+          severity: "high",
+          areas: ["runtime"],
+          title: "createVolumeInventory Is Purely In-Memory — Lost on Runner Restart",
+          col1: "Unlike runner_host CAS (index.json), createVolumeInventory stores volumes = new Map() solely in RAM and never enumerates existing OCI volumes labelled com.usethermite.artifact.provider=machinelearning-models. On runner restart, heartbeats report 0 volumes -> Control calls removeStaleMachinePresence, wiping all verified machine_models rows from PG; ml.models.prune cannot see pre-restart volumes (unbounded disk leak); and next job loses fast-path cache.",
+          col2: "Restart thermite-runner daemon on any container-wall host that has staged ML model volumes.",
+          col3: "Hydrate createVolumeInventory at runner boot via podman/docker volume ls --filter label=com.usethermite.artifact.provider=machinelearning-models (or persist an atomic volume-index.json reconciled against OCI).",
+          cites: [
+            "plugins/machinelearning-models/src/volume-staging.ts:431-553",
+            "plugins/machinelearning-models/src/runner-adapter.ts:166,193-198,460-479",
+            "plugins/machinelearning-models/src/index.ts:214",
+            "plugins/machinelearning-models/src/store.ts:545-568"
+          ],
+          anchor: "#runtime-prepare"
+        },
+        {
+          id: "F3 · HIGH-08",
+          severity: "high",
+          areas: ["jobs", "nats"],
+          title: "Control Restart Orphans In-Flight Jobs & Invalidates Ephemeral Wire Tokens",
+          col1: "pendingJobs, selfTestJobs, JobTokenStore (thm_git_*), PrepTokenStore (thm_ml_*), and prepareThrottle live strictly in Control RAM. Restarting Control mid-job immediately invalidates active Git and HF broker tokens -> runners fail HTTP 401/403 (crash_infra, risking 3x degraded breaker). autoResumeRuns spawns a fresh jobEpoch that queues behind orphaned pre-restart jobs while old job.finished messages still arrive asynchronously.",
+          col2: "Restart thermite-control while any runner is fetching a commit, downloading gated HF weights, or executing a job.",
+          col3: "Mint stateless HMAC-signed short-lived tokens (or persist scoped tokens), reconcile in-flight ControlState.jobs on startup (cancel or re-attach waiters), and add a cancelling-job reaper.",
+          cites: [
+            "packages/control/src/runtime.ts:1106,1130,2267,3923-3928",
+            "packages/control/src/git-http.ts:44",
+            "plugins/machinelearning-models/src/broker.ts:63",
+            "packages/control/src/server.ts:429"
+          ],
+          anchor: "#job-sequence"
+        },
+        {
+          id: "F4 · HIGH-09",
+          severity: "high",
+          areas: ["nats", "jobs"],
+          title: "Single-Threaded Runner runLoop + Default 30s JetStream ack_wait Without working() Acks",
+          col1: "(1) Multi-GPU runners execute strictly 1 job at a time; maintenance jobs (self_test 15s, set_storage_target 30s, prune_cache 60s) queue behind long experiments and time out. (2) JOBS/runner-<id> leaves ack_wait unset (30s NATS default) and runner never sends +WPI (msg.working()), so every job >30s silently expires its ack window and gets redelivered (up to max_deliver: 10) on restart or crash.",
+          col2: "Run any experiment, image build, or model download exceeding 30s, or call machines.reverify / set_artifact_storage while an experiment runs.",
+          col3: "Send periodic msg.working() heartbeats (e.g., every 15s) during job execution, set explicit ack_wait >= 60s, isolate control-plane maintenance onto a priority consumer, and allow per-device-slot concurrency.",
+          cites: [
+            "packages/control/src/bus/control-bus.ts:551-559",
+            "packages/runner/src/nats.ts:236-254",
+            "packages/runner/src/worker.ts:711-764"
+          ],
+          anchor: "#nats-topology"
+        },
+        {
+          id: "F5 · HIGH-10",
+          severity: "high",
+          areas: ["lifecycle", "nats"],
+          title: "machines.drain Is Irreversible; machines.retire & machines.enroll Leak State",
+          col1: "(1) No machines.undrain or machines.online action exists; neither heartbeat nor machines.reverify transitions draining -> online. (2) machines.retire revokes the NKey but never deletes JOBS/runner-<id> (leaving pending workqueue messages) and never emits cancel_job for active jobs. (3) machines.enroll consumes the one-time join token before ensureRunnerConsumer/syncRunners, permanently burning the token on transient NATS errors.",
+          col2: "Drain a machine for maintenance, retire a busy machine, or enroll while NATS is transiently unreachable.",
+          col3: "Add machines.undrain action; delete JOBS/runner-<id> and emit cancel_job on retire; consume join token only after NATS consumer + reload succeed (or un-consume on rollback).",
+          cites: [
+            "packages/core/src/api/actions.ts:1615-1658",
+            "packages/control/src/door/handlers.ts:1174-1181,3119-3142,3265-3266",
+            "packages/core/src/machine/reduce.ts:30,564,582-587"
+          ],
+          anchor: "#runner-lifecycle"
+        },
+        {
+          id: "F6 · CRIT-04",
+          severity: "high",
+          areas: ["jobs", "nats"],
+          title: "attempt.rejudge_requested Leaks Bare JobSpec Directly to Runner",
+          col1: "scheduleRejudgeJob emits dispatch_job with jobId 'rejudge:<aid>:<seq>' carrying zero repoUrl, jobToken, command, runtime, or limits. Because serverBus.dispatchJob only suppresses IDs starting with 'job:', this bare payload publishes straight onto JOBS! The runner executes default ['true'] without fetching Git and returns a spurious ok, racing with dead-code scheduler.ts:1265.",
+          col2: "Invoke attempts.rejudge on any run with an online eligible runner.",
+          col3: "Suppress bare reducer dispatch_job for 'rejudge:*' in serverBus.dispatchJob and wire a mode-aware enriched Control rejudge executor.",
+          cites: [
+            "packages/core/src/machine/breakers.ts:113-133",
+            "packages/control/src/runtime.ts:1602-1605",
+            "packages/control/src/engine/scheduler.ts:1252-1270",
+            "packages/runner/src/worker.ts:682"
+          ],
+          anchor: "#job-sequence"
+        },
+        {
+          id: "F7 · MED-01",
+          severity: "medium",
+          areas: ["nats"],
+          title: "Core NATS cancel Loss, Poison-Pill control-job-results Spin & Unbounded WS Proxy Buffer",
+          col1: "(1) Core NATS t.machine.<id>.cancel drops silently if a runner is mid-WSS-reconnect; job keeps running until deadlineAt. (2) control-job-results has no max_deliver and calls immediate msg.nak() with 0ms backoff on throw, creating a tight redelivery spin on malformed results. (3) ws-proxy.ts buffers client frames into an unbounded pending[] array while upstream WS is CONNECTING.",
+          col2: "Drop runner WSS briefly during cancel, inject a malformed job.result payload, or stall upstream NATS WS port :9222.",
+          col3: "Set max_deliver + exponential nak backoff + dead-letter logging on control-job-results; cap ws-proxy pending[] queue (close 1008/1013); reconcile cancelled job IDs on runner heartbeat.",
+          cites: [
+            "packages/control/src/bus/control-bus.ts:576-620",
+            "packages/runner/src/nats.ts:266-284",
+            "packages/control/src/ws-proxy.ts:41-51"
+          ],
+          anchor: "#nats-topology"
+        },
+        {
+          id: "F8 · MED-02",
+          severity: "medium",
+          areas: ["jobs", "runtime"],
+          title: "Timeout & TTL Mismatches Across Control, Runner, prepare_runtime & artifact_op",
+          col1: "(1) prepareTimeoutMs (600s default) is not clamped to job.deadlineAt, potentially leaving 1ms for command execution. (2) opts.jobTimeoutMs diverges from payload.deadlineAt. (3) artifact_op prewarm conflicts across 60s deadlineAt, 15m PrepTokenStore TTL, and 1h runner opTimeoutMs (ignoring deadlineAt). (4) Post-timeout waitForDevicesDrained silently returns after 6s even if drained === false, causing assertDevicesDrained CONFLICT on next trial.",
+          col2: "Run a >15m model prewarm, a slow Dockerfile build exceeding deadlineAt, or a timed-out GPU job taking >6s to release VRAM.",
+          col3: "Clamp prepareTimeoutMs to remaining deadlineAt, derive prewarm deadline/token TTL/op timeout from a single budget, and verify drained === true before re-scheduling.",
+          cites: [
+            "packages/control/src/runtime.ts:1353,1629-1678,2377,2431",
+            "packages/runner/src/worker.ts:450-532",
+            "packages/runner/src/runtime-provisioner.ts:1134-1137",
+            "plugins/machinelearning-models/src/broker.ts:23"
+          ],
+          anchor: "#job-sequence"
+        },
+        {
+          id: "F9 · HIGH-12 / MED-08",
+          severity: "medium",
+          areas: ["runtime"],
+          title: "prepare_runtime Implicit State Bugs: Premature Sync Clear, Double Progress & Stuck 'warming'",
+          col1: "(1) runner-adapter emits [prepare_runtime] via BOTH onProgress and onLine (duplicate wire chunks). (2) prepareThrottle keys only by runId (clobbers multi-machine runs) and Machine 1 emitting stage=ready unconditionally clears pendingArtifactSync. (3) Ghost pre-baseline jobs bypass job.dispatched. (4) Failed prewarm jobs leave PG machine_models rows stuck in 'warming' forever. (5) No line-reassembly buffer in onJobLive. (6) allocate_device & verify_wall are parsed but never emitted.",
+          col2: "Update runtime.mounts on a multi-machine run, fail an ml.models.prewarm job, or split a [prepare_runtime] line across two NATS chunks.",
+          col3: "Fence pendingArtifactSync clearing by epoch + mountsDigest + all target machineIds; key prepareThrottle by (runId, machineId); emit via one callback + line-buffered parser; mark failed prewarms 'error'.",
+          cites: [
+            "plugins/machinelearning-models/src/runner-adapter.ts:405-423",
+            "packages/control/src/server.ts:147-153,429,467-544",
+            "packages/core/src/machine/reduce.ts:535-536",
+            "plugins/machinelearning-models/src/store.ts:552-560"
+          ],
+          anchor: "#runtime-prepare"
+        },
+        {
+          id: "F10 · MED-10",
+          severity: "medium",
+          areas: ["jobs", "lifecycle"],
+          title: "Container Wall, Self-Test, Process Cleanup & File Lock Edge Cases",
+          col1: "(1) Multi-step jobs spawn a fresh container per step, losing /tmp between build and check/goal. (2) CDI drops --read-only rootfs for crun nvidia-cdi-hook. (3) node:22-alpine volume stager lacks --memory/--pids-limit. (4) Self-test nonce is not cryptographically verified by Control. (5) git-fetch.ts uses single-PID kill instead of -pgid. (6) Runner completed Map grows unbounded in RAM; dedup.json/runtime-cache.json/index.json lack lockfiles. (7) 1 MiB payload check off-by-one (>= vs >).",
+          col2: "Long-uptime runner daemons, cancelled git fetches, multi-step builds writing to /tmp, or concurrent daemons sharing a configDir.",
+          col3: "Switch git-fetch to spawnInProcessGroup, add --memory/--pids-limit to staging helper, cap RAM completed Map to 1,000 entries, align 1 MiB guard, and document /workspace persistence for multi-step jobs.",
+          cites: [
+            "packages/runner/src/wall/container.ts:145-151,339-352",
+            "packages/runner/src/runtime-provisioner.ts:541-556",
+            "packages/runner/src/git-fetch.ts:19",
+            "packages/runner/src/worker.ts:253-259,399-400"
+          ],
+          anchor: "#job-sequence"
+        },
+
+        // --- VERIFIED INVARIANTS (4) ---
+        {
+          id: "VER-W1",
+          severity: "verified",
+          areas: ["nats"],
+          title: "Verified Invariant: Strict NKey Account & Subject Isolation per Runner",
+          col1: "Every runner generates its own Ed25519 NKey locally (0o600; private seed never leaves the host) and receives a per-machine runner:<id> ACL scoped strictly to its own hb/result/live/cancel subjects, its own JOBS.runner-<id> consumer API, and _INBOX.m.<id>.>. control NKey explicitly denies $JS.API.STREAM.DELETE.EVENTS.",
+          col2: "Rendered by renderNatsUsersConfig and written atomically (rejecting symlinks) via writeNatsConfigAtomic.",
+          col3: "Confirmed sound across principals.ts, nats-config.ts, and control-bus.ts.",
+          cites: [
+            "packages/core/src/bus/principals.ts:28-104",
+            "packages/control/src/bus/nats-config.ts:52-90",
+            "packages/control/src/bus/control-bus.ts:421-438"
+          ],
+          anchor: "#nats-topology"
+        },
+        {
+          id: "VER-W2",
+          severity: "verified",
+          areas: ["runtime"],
+          title: "Verified Invariant: HF Token Sealing, Broker SSRF Guard & Internal Principal Exclusion",
+          col1: "Owner hf_token is sealed via AES-256-GCM and never leaves Control. Broker endpoints enforce Bearer thm_ml_* scope (timingSafeEqual, 120 req/min), explicitly reject internal run_worker/run_advisor headers, enforce TRUSTED_HF_CDN_HOSTS + SSRF private-IP blocklist across redirects, and verify streaming SHA-256 + exact size before atomic rename.",
+          col2: "Every gated/public model download in both container_volume and runner_host CAS modes.",
+          col3: "Confirmed sound across broker.ts, ssrf.ts, volume-staging.ts, and fetcher.ts.",
+          cites: [
+            "plugins/machinelearning-models/src/broker.ts:299-326,413-536",
+            "plugins/machinelearning-models/src/ssrf.ts:24-160",
+            "plugins/machinelearning-models/src/volume-staging.ts:97-360"
+          ],
+          anchor: "#runtime-prepare"
+        },
+        {
+          id: "VER-W3",
+          severity: "verified",
+          areas: ["lifecycle", "jobs"],
+          title: "Verified Invariant: Honest wall-host Reporting & Host Env Scrubbing",
+          col1: "wall-host reports boundary: 'app', marks secret_read/state_write/sibling_read/network_egress as 'unisolated_host' in skipped, emits UNISOLATED_HOST_WARNING, and scrubs host process.env (retaining only PATH/LANG/LC_ALL/TERM + filtered allowlist minus SECRET_HOST_ENV_RE). Never fabricates passing OS/network proofs.",
+          col2: "Any runner started with --wall host during join preflight, startup, and self_test jobs.",
+          col3: "Confirmed sound in wall/container.ts and worker.ts.",
+          cites: [
+            "packages/runner/src/wall/container.ts:86-109,279-287,433-470",
+            "packages/runner/src/worker.ts:133-139"
+          ],
+          anchor: "#runner-lifecycle"
+        },
+        {
+          id: "VER-W4",
+          severity: "verified",
+          areas: ["jobs"],
+          title: "Verified Invariant: Read-Only Git Smart HTTP Mirror & Exact Commit Verification",
+          col1: "Control git-http.ts rejects all git-receive-pack writes with 403, validates SHA-256 hashed thm_git_* tokens scoped to repoId + expiry, and kills upload-pack on client disconnect. Runner fetches --depth=1 --no-tags, checks out detached FETCH_HEAD, and verifies rev-parse HEAD matches the exact 40-hex commitRef.",
+          col2: "Every experiment job executing against Control's bare repository mirror.",
+          col3: "Confirmed sound in git-http.ts and git-fetch.ts.",
+          cites: [
+            "packages/control/src/git-http.ts:26-183",
+            "packages/runner/src/git-fetch.ts:11-53"
+          ],
+          anchor: "#job-sequence"
+        }
+      ];
+
+      /* ====================================================================
+         9. Render Tables & Findings Cards before Declarative Filter Binding
+         ==================================================================== */
+      function renderSubjectsTable() {
+        var tbody = document.getElementById("nats-subjects-tbody");
+        if (!tbody) return;
+        var html = "";
+        for (var i = 0; i < NATS_SUBJECTS.length; i++) {
+          var s = NATS_SUBJECTS[i];
+          var planeTag = s.plane === "jetstream"
+            ? '<span class="tag tag-working"><span class="dot dot-working"></span>' + esc(s.planeLabel) + "</span>"
+            : (s.plane === "core"
+              ? '<span class="tag tag-needs"><span class="dot dot-needs"></span>' + esc(s.planeLabel) + "</span>"
+              : '<span class="tag tag-neutral">' + esc(s.planeLabel) + "</span>");
+          var cites = '<div class="cite-list">';
+          for (var c = 0; c < s.cites.length; c++) {
+            cites += '<button type="button" class="cite-pill" data-cite="' + esc(s.cites[c]) + '">' + esc(s.cites[c]) + "</button>";
+          }
+          cites += "</div>";
+
+          html +=
+            '<tr data-plane="' + esc(s.plane) + '" data-stream="' + esc(s.stream) + '">' +
+              '<td style="min-width:210px;"><code>' + esc(s.subject) + "</code></td>" +
+              '<td style="min-width:130px;"><div>' + planeTag + '</div><div style="margin-top:4px;font-family:var(--mono-font);font-size:11.5px;color:var(--muted-foreground);">' + esc(s.streamLabel) + "</div></td>" +
+              '<td style="min-width:200px;font-size:12.5px;"><div><strong>Pub:</strong> ' + esc(s.pub) + '</div><div style="margin-top:3px;color:var(--soft);"><strong>Sub:</strong> ' + esc(s.sub) + "</div></td>" +
+              '<td style="min-width:190px;font-size:12px;color:var(--soft);">' + esc(s.dedup) + "</td>" +
+              '<td style="min-width:220px;font-size:12px;color:var(--soft);">' + esc(s.risk) + "</td>" +
+              '<td style="min-width:170px;">' + cites + "</td>" +
+            "</tr>";
+        }
+        tbody.innerHTML = html;
+      }
+
+      function sevMeta(s) {
+        if (s === "critical") return { text: "Critical", tag: "tag-critical", dot: "dot-wrong" };
+        if (s === "high") return { text: "High", tag: "tag-high", dot: "dot-needs" };
+        if (s === "medium") return { text: "Medium", tag: "tag-medium", dot: "dot-working" };
+        return { text: "Verified", tag: "tag-verified", dot: "dot-ok" };
+      }
+
+      function areaLabel(a) {
+        if (a === "nats") return "NATS & Bus";
+        if (a === "lifecycle") return "Lifecycle";
+        if (a === "runtime") return "Runtime & ML";
+        if (a === "jobs") return "Jobs & Walls";
+        return a;
+      }
+
+      function renderWireFindings() {
+        var list = document.getElementById("wire-findings-list");
+        if (!list) return;
+        var html = "";
+        for (var i = 0; i < WIRE_FINDINGS.length; i++) {
+          var f = WIRE_FINDINGS[i];
+          var sev = sevMeta(f.severity);
+          var areaTags = "";
+          for (var a = 0; a < f.areas.length; a++) {
+            areaTags += '<span class="tag tag-neutral">' + esc(areaLabel(f.areas[a])) + "</span>";
+          }
+          var cites = '<div class="cite-list">';
+          for (var c = 0; c < f.cites.length; c++) {
+            cites += '<button type="button" class="cite-pill" data-cite="' + esc(f.cites[c]) + '">' + esc(f.cites[c]) + "</button>";
+          }
+          cites += "</div>";
+          var isVer = f.severity === "verified";
+
+          html +=
+            '<article class="finding-card" data-filter-item data-severity="' + esc(f.severity) + '" data-area="' + esc(f.areas.join(" ")) + '">' +
+              '<div class="finding-head">' +
+                '<div class="finding-head-left">' +
+                  '<span class="tag ' + sev.tag + '"><span class="dot ' + sev.dot + '"></span>' + sev.text + "</span>" +
+                  '<span class="finding-id">' + esc(f.id) + "</span>" +
+                  '<span class="finding-title">' + esc(f.title) + "</span>" +
+                "</div>" +
+                '<div class="finding-head-right">' + areaTags + "</div>" +
+              "</div>" +
+              '<div class="finding-body">' +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Verified Behavior" : "Impact & Failure Mode") + "</div><p>" + esc(f.col1) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Scope / Path" : "Trigger / Reproduction") + "</div><p>" + esc(f.col2) + "</p></div>" +
+                '<div class="finding-col"><div class="finding-col-label">' + (isVer ? "Audit Verdict" : "Recommended Fix") + "</div><p>" + esc(f.col3) + "</p></div>" +
+              "</div>" +
+              '<div class="finding-foot">' +
+                cites +
+                '<a class="btn btn-sm" href="' + esc(f.anchor) + '">Jump to Diagram &uarr;</a>' +
+              "</div>" +
+            "</article>";
+        }
+        list.innerHTML = html;
+      }
+
+      document.addEventListener("DOMContentLoaded", function () {
+        renderSubjectsTable();
+        renderWireFindings();
+        window.ThermiteDiagrams.mountStateGraph("#nats-topology-graph", NATS_TOPOLOGY_SPEC);
+        window.ThermiteDiagrams.mountStateGraph("#runner-lifecycle-graph", RUNNER_LIFECYCLE_SPEC);
+        window.ThermiteDiagrams.mountSequence("#runner-enroll-sequence", RUNNER_ENROLL_SEQ);
+        window.ThermiteDiagrams.mountStateGraph("#runtime-prepare-graph", RUNTIME_PREPARE_SPEC);
+        window.ThermiteDiagrams.mountStepper("#runtime-prepare-stepper", RUNTIME_PREPARE_STEPS);
+        window.ThermiteDiagrams.mountSequence("#job-exec-sequence", JOB_EXEC_SEQ);
+        window.ThermiteDiagrams.initDeclarative();
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1181,8 +1181,9 @@ export async function runTeacherBootstrap(
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const { model, provider, credentials, onCredentials, limits } = resolved.config;
+      const bootSessionId = `boot-${sanitizeId(runId, "run")}-${attempt}`;
       session = await deps.harness.openSession({
-        sessionId: `boot-${sanitizeId(runId, "run")}-${attempt}`,
+        sessionId: bootSessionId,
         role: "advisor",
         model,
         provider,
@@ -1201,7 +1202,7 @@ export async function runTeacherBootstrap(
           ev.type === "tool_start" ||
           ev.type === "tool_end"
         ) {
-          emit(ev, "harness");
+          emit({ ...ev, sessionId: bootSessionId, role: "teacher" }, "harness");
         } else if (ev.type === "turn_end") {
           turnEnd = ev;
         }

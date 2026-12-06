@@ -9,6 +9,7 @@ import {
   type GoalDirection,
   GUARD_OPS,
   type GuardDraft,
+  type HillClimbMaxBlocks,
   isAllEditablePaths,
   type MetricDraft,
   nextRowKey,
@@ -546,6 +547,7 @@ export function CommandsAndScoreFields({
   check,
   metric,
   direction,
+  maxBlocks,
   showRun = true,
   showMetric = true,
   disabled,
@@ -558,6 +560,7 @@ export function CommandsAndScoreFields({
   check: string;
   metric: string;
   direction: GoalDirection;
+  maxBlocks?: HillClimbMaxBlocks;
   showRun?: boolean;
   showMetric?: boolean;
   disabled?: boolean;
@@ -567,6 +570,7 @@ export function CommandsAndScoreFields({
     check?: string;
     metric?: string;
     direction?: GoalDirection;
+    maxBlocks?: HillClimbMaxBlocks;
   }) => void;
 }) {
   return (
@@ -647,6 +651,39 @@ export function CommandsAndScoreFields({
               <P.NativeSelectOption value="max">Maximize (higher is better)</P.NativeSelectOption>
             </M.Select>
           </div>
+          {mode === "hill_climb" && maxBlocks !== undefined && (
+            <div className="flex flex-col gap-1.5 sm:col-span-2">
+              <label
+                htmlFor={`${idPrefix}-max-blocks`}
+                className="text-xs font-semibold text-foreground"
+              >
+                Max AB/BA blocks (optional)
+              </label>
+              <M.Select
+                id={`${idPrefix}-max-blocks`}
+                data-testid="score-max-blocks-select"
+                value={String(maxBlocks)}
+                disabled={disabled}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (v === 4 || v === 6 || v === 8) onChange({ maxBlocks: v });
+                }}
+                className="max-w-[280px] [&_select]:text-base sm:[&_select]:text-xs"
+              >
+                <P.NativeSelectOption value="4">4 (default)</P.NativeSelectOption>
+                <P.NativeSelectOption value="6">
+                  6 (extend inconclusive · 2 looks)
+                </P.NativeSelectOption>
+                <P.NativeSelectOption value="8">
+                  8 (extend inconclusive · 3 looks)
+                </P.NativeSelectOption>
+              </M.Select>
+              <span className="text-[11px] text-quiet">
+                Regressing or flat patches stop at Block 2; promotions always require at least 4
+                balanced blocks.
+              </span>
+            </div>
+          )}
         </div>
       )}
     </div>

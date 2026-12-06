@@ -21,6 +21,7 @@ type R<T> = Readonly<T>;
 type D1 = {
   getRun(id: string): RunState | undefined;
   getAttempt?(id: string): AttemptState | undefined;
+  hasInvalidatedAttempt?(runId: string): boolean;
 };
 type D2 = {
   getBareRepoPath(run: RunState): string | null;
@@ -392,7 +393,9 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
     };
     const bareOf = (run: RunState) => {
       const p = deps.getBareRepoPath(run);
-      if (!p) throw nfE(`No bare repo for run "${run.runId}"`);
+      if (!p) {
+        throw nfE(`No bare repo${run.repoId ? ` (${run.repoId}.git)` : ""} for run "${run.runId}"`);
+      }
       return P.assertSafePath(p, "bareRepoPath");
     };
 
@@ -435,17 +438,71 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         }
         const env = await httpsAuthEnv(t, rem.effectivePushUrl, rem.forge, forgeTok, redact);
         const pOpts = { env, redact };
-        await P.gitDir(bare, ["push", "--", rem.pushTarget, `${sha}:${headRef}`], pOpts);
-        await P.gitDir(bare, ["update-ref", headRef, sha]);
-        if (mode === "push") return finish(run.runId, attemptId, { ok: true, ref: headRef });
+        const defaultBranch = P.normalizeBranchRef(`thermite/${run.campaignId}/${run.runId}`);
+        const isThermiteOwnedBranch = !run.config.gitPolicy.branch && branch === defaultBranch;
+        const canForceLease =
+          isThermiteOwnedBranch &&
+          (run.hasInvalidatedAttempt === true || deps.hasInvalidatedAttempt?.(run.runId) === true);
+
+        const pushRefs = async (refspecs: readonly string[], atomic: boolean) => {
+          const baseArgs = [
+            "push",
+            ...(atomic ? ["--atomic"] : []),
+            "--",
+            rem.pushTarget,
+            ...refspecs,
+          ];
+          try {
+            await P.gitDir(bare, baseArgs, pOpts);
+          } catch (pushErr) {
+            const msg = pushErr instanceof Error ? pushErr.message : String(pushErr);
+            const isNonFf = /non-fast-forward|fetch first|\[rejected\]/i.test(msg);
+            if (!isNonFf) throw pushErr;
+            if (!canForceLease) {
+              throw new ThermiteError(
+                "CONFLICT",
+                `non_fast_forward: Refusing to force-push branch "${branch}" (${isThermiteOwnedBranch ? "no prior attempt invalidation" : "custom user branch"}).`,
+              );
+            }
+            const lsOut = await P.gitDir(
+              bare,
+              ["ls-remote", "--heads", "--", rem.pushTarget, headRef],
+              pOpts,
+            ).catch(() => "");
+            const oldSha = /^([0-9a-f]{40})\s+/i.exec(lsOut.trim())?.[1];
+            const leaseArg = oldSha
+              ? `--force-with-lease=${headRef}:${oldSha}`
+              : `--force-with-lease=${headRef}`;
+            const retryArgs = [
+              "push",
+              ...(atomic ? ["--atomic"] : []),
+              leaseArg,
+              "--",
+              rem.pushTarget,
+              ...refspecs,
+            ];
+            await P.gitDir(bare, retryArgs, pOpts);
+          }
+        };
+
         if (mode === "tag") {
           const tag = await nextChampionTag(bare, run.campaignId);
           const tagRef = `refs/tags/${tag}`;
           const msg = `Thermite champion ${attemptId} (${run.runId})`;
           await P.gitDir(bare, ["tag", "-a", "-m", msg, "--", tag, sha], { env: TAG_ENV });
-          await P.gitDir(bare, ["push", "--", rem.pushTarget, `${tagRef}:${tagRef}`], pOpts);
+          try {
+            await pushRefs([`${sha}:${headRef}`, `${tagRef}:${tagRef}`], true);
+          } catch (tagPushErr) {
+            await P.gitDir(bare, ["tag", "-d", "--", tag]).catch(() => undefined);
+            throw tagPushErr;
+          }
+          await P.gitDir(bare, ["update-ref", headRef, sha]);
           return finish(run.runId, attemptId, { ok: true, ref: tagRef });
         }
+
+        await pushRefs([`${sha}:${headRef}`], false);
+        await P.gitDir(bare, ["update-ref", headRef, sha]);
+        if (mode === "push") return finish(run.runId, attemptId, { ok: true, ref: headRef });
         const base = P.normalizeBranchRef(run.config.gitPolicy.base || "main", "base");
         const { title, body } = buildPr(run, attemptId, sha, att, input.metricDelta);
         const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, t.settings);

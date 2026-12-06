@@ -57,6 +57,7 @@ type J2 = {
   pruneAll?: boolean;
   pruneScope?: "images" | "artifacts" | "all";
   artifactOp?: P.MachineArtifactOpSpec;
+  selfTestNonce?: string;
 };
 export type RunnerJobDispatch = M.JobSpec & R<J1 & J2>;
 type PJ = { readonly job: RunnerJobDispatch; readonly msgId?: string };
@@ -85,6 +86,7 @@ type R3 = {
   runtimeCapabilities?: M.MachineRuntimeCapabilities;
   artifacts?: readonly M.MachineArtifactInfo[];
   artifactOpData?: R<Record<string, unknown>>;
+  selfTestNonce?: string;
 };
 export type RunnerJobResult = R<R1 & R2 & R3>;
 type C1 = { jobId: string; machineId: string; stream: "stdout" | "stderr"; data: string };

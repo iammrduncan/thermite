@@ -75,7 +75,10 @@ type UsageRec = {
   model?: T.AttemptModelProvenance;
   usage: T.UsageTotals;
 };
-type ResRound = { hypothesisId: string } & Omit<T.ResearchRoundEntry, "recordedAt">;
+type ResRound = { hypothesisId: string; settled?: boolean } & Omit<
+  T.ResearchRoundEntry,
+  "recordedAt"
+>;
 type Devs = readonly T.DeviceInfo[];
 type Tels = readonly T.DeviceTelemetry[];
 
@@ -92,6 +95,8 @@ export type DomainEvent =
         yamlSha256?: string;
         judgeContractDigest?: string;
         repoId?: string;
+        remoteUrl?: string;
+        devicePool?: string;
         actor?: ActorRef;
       }
     >

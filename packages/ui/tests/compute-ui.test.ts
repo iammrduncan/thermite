@@ -265,4 +265,58 @@ describe("Compute & Machine Detail editorial hairline UI (REQ-080 Item #4)", () 
       assert.doesNotMatch(src, /jetstream|plugin_nats/i, `${name}: NATS leak`);
     }
   });
+
+  it("renders degradedReason + Reverify CTA inside flat M.Callout and exposes Drain/Undrain menu toggle (HIGH-03, HIGH-10)", () => {
+    const degradedMachine = makeMachine({
+      wallPassed: true,
+      degraded: true,
+      degradedReason: "3 consecutive infra crashes (CUDA Xid 79 fallen off bus)",
+      infraCrashStreak: 3,
+    });
+    assert.equal(computeMod.isMachineDegraded(degradedMachine), true);
+    assert.deepEqual(computeMod.getMachineAbnormalStatus(degradedMachine, true), {
+      label: "Degraded",
+      tone: "wrong",
+    });
+
+    const calloutHtml = renderToStaticMarkup(
+      createElement(computeMod.MachineDegradedCallout, {
+        machine: degradedMachine,
+        failingProbes: [],
+        busy: false,
+        copied: false,
+        onCopyFix: () => {},
+        onReverify: () => {},
+        reverifyLabel: "Reverify",
+        testId: "machine-degraded-alert-mach_gpu_01",
+        reverifyTestId: "reverify-recover-mach_gpu_01",
+      }),
+    );
+    assert.match(calloutHtml, /3 consecutive infra crashes \(CUDA Xid 79 fallen off bus\)/);
+    assert.match(calloutHtml, /Machine degraded/);
+    assert.match(calloutHtml, /Reverify/);
+    assert.doesNotMatch(calloutHtml, /border-l-[24]/);
+
+    // Drain / Undrain toggle state
+    const getToggle = (
+      computeMod as typeof ComputeMod & {
+        getMachineDrainToggleAction?: (
+          m: Pick<Api.MachineSummary, "status">,
+        ) => "machines.drain" | "machines.undrain" | null;
+      }
+    ).getMachineDrainToggleAction;
+    assert.equal(typeof getToggle, "function", "getMachineDrainToggleAction must be exported");
+    assert.equal(getToggle?.({ status: "online" }), "machines.drain");
+    assert.equal(getToggle?.({ status: "offline" }), "machines.drain");
+    assert.equal(getToggle?.({ status: "draining" }), "machines.undrain");
+    assert.equal(getToggle?.({ status: "retired" }), null);
+
+    // Both ComputeView and MachineDetailView wire machines.undrain in M.Menu
+    const computeSrc = readFileSync(resolve(UI_ROOT, "src/app/ComputeView.tsx"), "utf8");
+    const detailSrc = readFileSync(resolve(UI_ROOT, "src/app/MachineDetailView.tsx"), "utf8");
+    assert.match(computeSrc, /machines\.undrain/);
+    assert.match(computeSrc, /"Undrain"/);
+    assert.match(detailSrc, /machines\.undrain/);
+    assert.match(detailSrc, /"Undrain machine"/);
+  });
 });

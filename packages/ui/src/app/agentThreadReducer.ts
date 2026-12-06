@@ -267,6 +267,45 @@ const AGENT_EVENT_KINDS = new Set([
     " ",
   ),
 ]);
+export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
+  "need.opened",
+  "need.resolved",
+  "run.status_changed",
+  "run.config_updated",
+  "run.campaign_updated",
+  "run.epoch_baseline_recorded",
+  "run.runtime_prepare_updated",
+  "run.directive_removed",
+  "run.directives_updated",
+  "attempt.submitted",
+  "attempt.judged",
+  "attempt.promoted",
+  "attempt.invalidated",
+  "attempt.rejudge_requested",
+  "advisor.completed",
+  "research.round_recorded",
+  "git.sync_finished",
+  "control.blocked",
+  "control.completed",
+]);
+
+/**
+ * Pure predicate deciding whether a live SSE event or reduced ThreadEvent mutates
+ * run-level state and should trigger a throttled RunView refresh (HIGH-04).
+ */
+export function shouldTriggerRunRefresh(
+  ev: Readonly<{ kind?: string; subject?: string; data?: unknown }>,
+): boolean {
+  if (ev.subject?.startsWith("domain.") || ev.subject?.endsWith(".job")) return false;
+  const kind =
+    typeof ev.kind === "string" && ev.kind
+      ? ev.kind
+      : isObj(ev.data) && typeof ev.data.type === "string"
+        ? ev.data.type
+        : "";
+  return Boolean(kind && RUN_REFRESH_EVENT_KINDS.has(kind));
+}
+
 const AGENT_CONTROL_TURN_TYPES = new Set(
   "control.attempt_done control.trial_error control.model_fallback".split(" "),
 );
@@ -2093,6 +2132,42 @@ function applyDomainEvent(
       body,
       tone: valid ? "good" : "wrong",
     });
+  } else if (type === "research.round_recorded") {
+    const hypId = str(p.hypothesisId) ?? str(p.laneId) ?? "hyp-1";
+    const roundNum = num(p.round);
+    const decision = str(p.decision) ?? "inconclusive";
+    const certainty = str(p.certainty);
+    const settled = p.settled === true;
+    const sum = str(p.summary);
+    const header = [
+      roundNum !== undefined ? `Round ${roundNum}` : "Research round",
+      decision,
+      certainty ? `(${certainty})` : "",
+      settled ? "· settled" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const text = sum ? `${header} — ${sum}` : header;
+    const tone: ThreadTone =
+      decision === "support" || settled ? "good" : decision === "refute" ? "wrong" : "working";
+    emitMilestone(d, {
+      id,
+      eventId,
+      subject,
+      evType: type,
+      noticeKind: "control",
+      actor: hypId,
+      role: "research",
+      laneKey: hypId,
+      laneId: hypId,
+      source: "domain",
+      atMs,
+      text,
+      badge: settled ? "Settled" : roundNum !== undefined ? `R${roundNum} · ${decision}` : decision,
+      tone,
+      body,
+      category: "agent",
+    });
   } else if (type === "need.opened" || type === "need.resolved") {
     const opened = type === "need.opened";
     const text = opened
@@ -2263,6 +2338,9 @@ function laneOrder(id: string): [number, number, string] {
   if (id === "planner") return [0, 0, id];
   const m = /^lane-(\d+)$/.exec(id);
   if (m?.[1]) return [1, Number.parseInt(m[1], 10), id];
+  const h = /^hyp-(\d+)$/.exec(id);
+  if (h?.[1]) return [1, Number.parseInt(h[1], 10), id];
+  if (id === "synthesis") return [2, 50, id];
   if (id === "advisor") return [3, 0, id];
   if (id === "bootstrap") return [4, 0, id];
   if (id === "control") return [5, 0, id];
@@ -2272,15 +2350,17 @@ function laneOrder(id: string): [number, number, string] {
 const laneLabel = (id: string): string =>
   id === "planner"
     ? "Planner"
-    : id === "advisor"
-      ? "Advisor"
-      : id === "bootstrap"
-        ? "Bootstrap"
-        : id === "control"
-          ? "Control"
-          : id === "agent"
-            ? "Agent"
-            : id;
+    : id === "synthesis"
+      ? "Synthesis"
+      : id === "advisor"
+        ? "Advisor"
+        : id === "bootstrap"
+          ? "Bootstrap"
+          : id === "control"
+            ? "Control"
+            : id === "agent"
+              ? "Agent"
+              : id;
 
 export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] {
   const map = new Map<
@@ -2315,7 +2395,9 @@ export function selectLanes(state: AgentThreadState): readonly LaneDescriptor[] 
           ? t.laneKey
           : t.laneKey.startsWith("lane-")
             ? "worker"
-            : "agent";
+            : t.laneKey.startsWith("hyp-") || t.laneKey === "synthesis"
+              ? "research"
+              : "agent";
       map.set(t.laneKey, {
         role: t.role && t.role !== "operator" ? t.role : defRole,
         streaming: t.status === "streaming",

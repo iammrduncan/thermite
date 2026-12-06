@@ -1116,6 +1116,10 @@ export const CampaignManifestPatchSchema = o({
     direction: MetricDir.optional(),
     minEffect: z.number().nonnegative().optional(),
     equivalenceBand: z.number().nonnegative().nullable().optional(),
+    maxBlocks: z
+      .union([z.literal(4), z.literal(6), z.literal(8)])
+      .nullable()
+      .optional(),
   })
     .strict()
     .optional(),

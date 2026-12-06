@@ -1580,4 +1580,149 @@ describe("agentThreadReducer — pure Sans-I/O stream reducer", () => {
     );
     assert.equal(selectActiveRunnerJob(s, "lane-1"), null);
   });
+
+  it("identifies state-mutating live events via shouldTriggerRunRefresh (HIGH-04)", async () => {
+    const mod = (await import("../src/app/agentThreadReducer.ts")) as Record<string, unknown>;
+    const shouldTriggerRunRefresh = mod.shouldTriggerRunRefresh as
+      | ((ev: { kind?: string; subject?: string; data?: unknown }) => boolean)
+      | undefined;
+    assert.equal(
+      typeof shouldTriggerRunRefresh,
+      "function",
+      "shouldTriggerRunRefresh must be exported",
+    );
+
+    for (const kind of [
+      "attempt.submitted",
+      "attempt.judged",
+      "attempt.promoted",
+      "attempt.invalidated",
+      "attempt.rejudge_requested",
+      "need.opened",
+      "need.resolved",
+      "run.status_changed",
+      "run.campaign_updated",
+      "run.config_updated",
+      "advisor.completed",
+      "research.round_recorded",
+      "control.blocked",
+    ]) {
+      assert.equal(
+        shouldTriggerRunRefresh?.({ kind, subject: "t.live.r1.event" }),
+        true,
+        `expected refresh for ${kind}`,
+      );
+    }
+
+    // Raw LiveMessage shape
+    assert.equal(
+      shouldTriggerRunRefresh?.({
+        subject: "t.live.r1.advisor",
+        data: { type: "advisor.completed", role: "teacher" },
+      }),
+      true,
+    );
+
+    // Non-mutating / noisy streams must NOT trigger refresh
+    assert.equal(
+      shouldTriggerRunRefresh?.({ kind: "text_delta", subject: "t.live.r1.lane-1" }),
+      false,
+    );
+    assert.equal(
+      shouldTriggerRunRefresh?.({
+        subject: "t.live.r1.job",
+        data: { type: "job.stderr", line: "compiling..." },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldTriggerRunRefresh?.({ kind: "attempt.promoted", subject: "domain.attempt.promoted" }),
+      false,
+      "persisted replay events must not re-trigger live refresh",
+    );
+  });
+
+  it("isolates multi-lane Research turns & research.round_recorded by hypothesisId (MED-06)", () => {
+    const s = reduceLiveBatch(
+      createInitialThreadState(),
+      [
+        msg(
+          {
+            type: "text_delta",
+            delta: "Investigating warp divergence...",
+            laneId: "hyp-2",
+            role: "research",
+            sessionId: "sess-hyp-2",
+          },
+          1000,
+          "hyp-2",
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Investigating shared memory bank conflicts...",
+            laneId: "hyp-1",
+            role: "research",
+            sessionId: "sess-hyp-1",
+          },
+          1010,
+          "hyp-1",
+        ),
+        msg(
+          {
+            type: "research.round_recorded",
+            hypothesisId: "hyp-1",
+            round: 1,
+            decision: "support",
+            certainty: "high",
+            settled: true,
+            summary: "Confirmed via benchmark trace",
+          },
+          1050,
+          "research",
+        ),
+        msg(
+          {
+            type: "research.round_recorded",
+            hypothesisId: "hyp-10",
+            round: 2,
+            decision: "inconclusive",
+            certainty: "medium",
+            summary: "Needs additional citation",
+          },
+          1060,
+          "research",
+        ),
+        msg(
+          {
+            type: "text_delta",
+            delta: "Synthesizing all verified quotes...",
+            laneId: "synthesis",
+            role: "research",
+            sessionId: "sess-synth",
+          },
+          1100,
+          "synthesis",
+        ),
+      ],
+      1000,
+    );
+
+    const lanes = selectLanes(s);
+    assert.deepEqual(
+      lanes.map((l) => l.id),
+      ["hyp-1", "hyp-2", "hyp-10", "synthesis"],
+    );
+    assert.equal(lanes.find((l) => l.id === "synthesis")?.label, "Synthesis");
+    assert.equal(lanes.find((l) => l.id === "hyp-10")?.role, "research");
+
+    const hyp1Turns = selectTurnsForLane(s, "hyp-1");
+    assert.ok(hyp1Turns.some((t) => t.text.includes("shared memory bank conflicts")));
+    assert.ok(hyp1Turns.some((t) => t.text.includes("Confirmed via benchmark trace")));
+    assert.equal(
+      selectTurnsForLane(s, "hyp-2").some((t) => t.text.includes("Confirmed via benchmark trace")),
+      false,
+      "hyp-1 round milestone must not leak into hyp-2",
+    );
+  });
 });

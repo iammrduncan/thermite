@@ -537,6 +537,7 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
           machineId,
           outcome: "invalid",
           artifactsDigest: failDigest,
+          selfTestNonce: pFail.job.selfTestNonce,
           error: "git binary not found on runner host; install git and reverify",
         });
         await pFail.ack();
@@ -560,6 +561,7 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
           machineId,
           outcome: "ok",
           artifactsDigest: passDigest,
+          selfTestNonce: pPass.job.selfTestNonce,
         });
         await pPass.ack();
         await waitFor(
@@ -1032,6 +1034,7 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
         machineId: mid,
         outcome: "ok",
         artifactsDigest: "a".repeat(64),
+        selfTestNonce: initialProbe.job.selfTestNonce,
       });
       await waitFor(() => rt.server.record.getState().machines[mid]?.wallPassed === true);
 
@@ -1113,6 +1116,7 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
         machineId: mid,
         outcome: "ok",
         artifactsDigest: "b".repeat(64),
+        selfTestNonce: reverifyProbe.job.selfTestNonce,
       });
       await waitFor(() => rt.server.record.getState().machines[mid]?.degraded === false);
       const recoveredDetail = await rt.server.door.execute(

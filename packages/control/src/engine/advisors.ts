@@ -337,7 +337,12 @@ function buildCombinerSubmitTool(
   };
 }
 
-function buildRunSummaryContext(ef: AdvisorEffect, run: M.RunState, state: M.ControlState): string {
+function buildRunSummaryContext(
+  ef: AdvisorEffect,
+  run: M.RunState,
+  state: M.ControlState,
+  nowMs: number,
+): string {
   const attempts = Object.values(state.attempts)
     .filter((a) => a.runId === run.runId)
     .slice(-10);
@@ -365,9 +370,10 @@ function buildRunSummaryContext(ef: AdvisorEffect, run: M.RunState, state: M.Con
       lines.push(`- ${a.attemptId} [${a.laneId}]: ${vo} — ${a.summary.slice(0, 160)}`);
     }
   }
-  if (run.activeDirectives.length) {
+  const activeDirs = M.selectActiveDirectives(run, undefined, nowMs);
+  if (activeDirs.length) {
     lines.push("Active directives:");
-    for (const d of run.activeDirectives) {
+    for (const d of activeDirs) {
       lines.push(`- [${d.id}] (${d.kind}) ${d.instruction}`);
     }
   }
@@ -533,7 +539,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     const submitTool = buildAdvisorSubmitTool(ef.role, nowMs, idPrefix, (out) => {
       captured = out;
     });
-    const prompt = buildRunSummaryContext(ef, run, state);
+    const prompt = buildRunSummaryContext(ef, run, state, nowMs);
     deps.publishLive?.(ef.runId, {
       type: "advisor.started",
       role: ef.role,
@@ -648,7 +654,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     if (!run) throw new ThermiteError("NOT_FOUND", `Run "${ef.runId}" not found`);
     const nowMs = now();
     const teacherSpecs = M.resolveTeacherModelSpecs(run.config);
-    const contextPrompt = buildRunSummaryContext(ef, run, state);
+    const contextPrompt = buildRunSummaryContext(ef, run, state, nowMs);
 
     deps.publishLive?.(ef.runId, {
       type: "advisor.started",

@@ -45,6 +45,9 @@ export type RunState = R<
       judgeEpoch?: number;
       judgeContractDigest?: string;
       repoId?: string;
+      remoteUrl?: string;
+      devicePool?: string;
+      hasInvalidatedAttempt?: boolean;
       epochBaseCommitRef?: string;
       epochBaseAttemptId?: string;
       epochChampions?: MapOf<string>;
@@ -196,19 +199,41 @@ export function sanitizeJobError(raw: string | undefined, maxLen = 160): string 
 }
 const cmpM = (a: MachineState, b: MachineState) =>
   a.activeJobs.length - b.activeJobs.length || a.machineId.localeCompare(b.machineId);
-export const selectEligibleMachine = (s: ControlState, run?: RunState) => {
+export const selectEligibleMachine = (s: ControlState, run?: RunState, devicePool?: string) => {
   const allocs = run ? getMachineAllocations(run.config.resources) : [];
   const allowed = allocs.length > 0 ? new Set(allocs.map((a) => a.machineId)) : null;
+  const pool =
+    devicePool ??
+    run?.devicePool ??
+    (run?.config.resources?.gpuCount && run.config.resources.gpuCount > 0 ? "gpu" : undefined);
   return Object.values(s.machines)
-    .filter((m) => isMachineEligible(m) && (!allowed || allowed.has(m.machineId)))
+    .filter((m) => {
+      if (!isMachineEligible(m)) return false;
+      if (allowed && !allowed.has(m.machineId)) return false;
+      if (pool && !machineMatchesDevicePool(m, pool)) return false;
+      const slice =
+        getAllocationForMachine(run?.config.resources, m.machineId) ??
+        (!run?.config.resources?.machines?.length ? run?.config.resources : undefined);
+      if (slice) {
+        const errs = checkSliceAgainstMachine(m, m.machineId, pool ?? "cpu", slice, false);
+        if (errs.length > 0) return false;
+      }
+      return true;
+    })
     .sort(cmpM)[0];
 };
 export const ensureLane = (run: RunState, laneId: string): LaneState =>
   run.lanes[laneId] ?? { laneId, status: "active", identicalInvalidStreak: 0 };
-export const selectActiveDirectives = (run: RunState, laneId: string, now: number) =>
-  run.activeDirectives.filter(
-    (d) => (!d.expiresAt || d.expiresAt > now) && (!d.laneId || d.laneId === laneId),
+export const selectActiveDirectives = (run: RunState, laneId: string | undefined, now: number) => {
+  const rawDismissed = run.config.dismissedDirectiveIds;
+  const dismissed = rawDismissed?.length ? new Set(rawDismissed) : null;
+  return run.activeDirectives.filter(
+    (d) =>
+      (!d.expiresAt || d.expiresAt > now) &&
+      !dismissed?.has(d.id) &&
+      (!laneId || !d.laneId || d.laneId === laneId),
   );
+};
 
 export function mergeDirectives(existing: Dirs, incoming: Dirs, role: T.AdvisorRole, now: number) {
   const map = new Map<string, T.ScopedDirective>();
@@ -260,7 +285,9 @@ export function resolveRunModelSpec(
     );
   }
   const s = mergeSpec(def, m?.roles?.[role]);
-  return role === "worker" && laneId && m?.lanes?.[laneId] ? mergeSpec(s, m.lanes[laneId]) : s;
+  return (role === "worker" || role === "research") && laneId && m?.lanes?.[laneId]
+    ? mergeSpec(s, m.lanes[laneId])
+    : s;
 }
 export function resolveTeacherModelSpecs(c: T.RunConfig): readonly T.ModelSpec[] {
   const m = c.models;
@@ -278,9 +305,9 @@ export function resolveCombinerModelSpec(c: T.RunConfig): T.ModelSpec | null {
 }
 
 export function resolveAdvisorModelSpec(c: T.RunConfig, role: T.AdvisorRole): T.ModelSpec {
-  const teacher0 = resolveTeacherModelSpecs(c)[0] ?? {};
-  if (role === "teacher") return teacher0;
-  return mergeSpec(teacher0, c.models?.advisors?.[role]);
+  if (role === "teacher") return resolveTeacherModelSpecs(c)[0] ?? {};
+  const advisorBase = mergeSpec(c.models?.default, c.models?.roles?.advisor);
+  return mergeSpec(advisorBase, c.models?.advisors?.[role]);
 }
 
 function patchSpec(prev: T.ModelSpec | undefined, patch: MSpecVal) {

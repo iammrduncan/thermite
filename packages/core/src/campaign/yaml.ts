@@ -534,7 +534,15 @@ const KnowledgeS = o({
   briefing: arr(BriefingEntryS).optional(),
 });
 const S1 = { metric: ne.default("time_s"), direction: en(["min", "max"]).default("min") };
-const ScoreS = o({ ...S1, minEffect: nn.default(0.03), equivalenceBand: nn.optional() });
+const MaxBlocksS = z.union([z.literal(4), z.literal(6), z.literal(8)], {
+  message: "score.maxBlocks must be 4, 6, or 8.",
+});
+const ScoreS = o({
+  ...S1,
+  minEffect: nn.default(0.03),
+  equivalenceBand: nn.optional(),
+  maxBlocks: MaxBlocksS.optional(),
+});
 const G1 = { id: ne, run: ne, metric: opt, op: en(["<", "<=", ">", ">=", "=="]).optional() };
 const GoalS = o({ ...G1, value: n.finite().optional(), review: b.optional() });
 const SeedS = z.string().refine(isHttp, "Seed URL must use http:// or https://.");
@@ -694,7 +702,12 @@ const normManifest = (i: unknown) => {
     o1.scoreExplicit = true;
   if (isObj(o1.git)) o1.git = al(o1.git, "onChampion:on_champion");
   if (isObj(o1.score))
-    o1.score = al(o1.score, "minEffect:min_effect", "equivalenceBand:equivalence_band");
+    o1.score = al(
+      o1.score,
+      "minEffect:min_effect",
+      "equivalenceBand:equivalence_band",
+      "maxBlocks:max_blocks",
+    );
   if (isObj(o1.limits))
     o1.limits = al(
       o1.limits,
