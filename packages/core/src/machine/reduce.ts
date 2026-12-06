@@ -20,6 +20,7 @@ export function replay(initial: S.ControlState, events: readonly ReplayEntry[]):
   for (const e of events) {
     if (e.seq !== undefined) {
       if (e.seq <= cur.seq) continue;
+      if (e.seq > cur.seq + 1) cur = { ...cur, seq: e.seq - 1 };
       if (e.event.type === "machine.heartbeat") {
         cur = reduceHeartbeat(cur, e.event, e.now).state;
       } else if (e.event.type === "clock.tick") {
@@ -27,6 +28,7 @@ export function replay(initial: S.ControlState, events: readonly ReplayEntry[]):
       } else {
         cur = reducePersisted(cur, e.event, e.now, true).state;
       }
+      if (cur.seq < e.seq) cur = { ...cur, seq: e.seq };
       continue;
     }
     cur = reduce(cur, e.event, e.now).state;
@@ -321,18 +323,26 @@ function reducePersisted(
     const primary: StoredEvent = { seq: pSeq, at: now, event: e };
     const stored: StoredEvent[] = [primary];
     const pubs: Effect[] = [buildEventPublishEffect(primary, rid)];
-    for (const item of o.syn ?? []) {
+    const synNeeds = replayingPersisted ? [] : (o.syn ?? []);
+    const synJobs = replayingPersisted ? [] : (o.synJobs ?? []);
+    for (const item of synNeeds) {
       needs = S.put(needs, item.need.needId, item.need);
       const sn: StoredEvent = { seq: item.seq, at: now, event: item.event };
       stored.push(sn);
       pubs.push(buildEventPublishEffect(sn, item.need.runId));
     }
-    for (const item of o.synJobs ?? []) {
+    for (const item of synJobs) {
       const sj: StoredEvent = { seq: item.seq, at: now, event: item.event };
       stored.push(sj);
       pubs.push(buildEventPublishEffect(sj, item.job.runId));
     }
-    const next: S.ControlState = { ...base, seq, lastNow: Math.max(base.lastNow, now), needs };
+    const nextSeq = replayingPersisted ? pSeq : seq;
+    const next: S.ControlState = {
+      ...base,
+      seq: nextSeq,
+      lastNow: Math.max(base.lastNow, now),
+      needs,
+    };
     const projections = S.diffProjections(s, next);
     const pub = S.isPublicLiveRun(rid ? next.runs[rid] : undefined);
     const scope = rid ? `run.${rid}.${tag}` : `machine.${tag}`;
@@ -1051,19 +1061,20 @@ function reducePersisted(
     }
     case "attempt.promoted": {
       const a = s.attempts[e.attemptId];
+      if (!run || !a || a.runId !== e.runId) return noop(s);
       const bad =
-        !a ||
-        a.runId !== e.runId ||
-        a.status === "submitted" ||
-        a.status === "held" ||
-        a.status === "invalidated" ||
-        a.status === "declined" ||
-        a.verdicts.length === 0 ||
-        a.pendingNeedId !== undefined ||
-        run?.pendingAudits[e.attemptId] !== undefined;
-      if (!run || S.isTerminalRun(run) || bad) return noop(s);
+        !replayingPersisted &&
+        (S.isTerminalRun(run) ||
+          a.status === "submitted" ||
+          a.status === "held" ||
+          a.status === "invalidated" ||
+          a.status === "declined" ||
+          a.verdicts.length === 0 ||
+          a.pendingNeedId !== undefined ||
+          run.pendingAudits[e.attemptId] !== undefined);
+      if (bad) return noop(s);
       const effectiveEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
-      if (effectiveEpoch !== (run.judgeEpoch ?? 1)) return noop(s);
+      if (!replayingPersisted && effectiveEpoch !== (run.judgeEpoch ?? 1)) return noop(s);
       const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
       const { runId, attemptId, commitRef, metricDelta } = e;
       let r: S.RunState = { ...run, championAttemptId: attemptId, pendingAudits };
@@ -1098,8 +1109,11 @@ function reducePersisted(
       const dirs = e.directives?.length ? S.mergeDirectives(cur, e.directives, e.role, now) : cur;
       const withDir = dirs !== cur ? { ...run, activeDirectives: dirs } : run;
       const aud = B.evaluateAuditFinding(ctx, withDir, e);
-      const syn = aud.syntheticNeed ? [aud.syntheticNeed] : [];
-      return fin("advisor", { p: { r: aud.run, a: aud.attempt }, syn });
+      const syn = replayingPersisted ? [] : aud.syntheticNeed ? [aud.syntheticNeed] : [];
+      return fin("advisor", {
+        p: { r: aud.run, a: replayingPersisted ? undefined : aud.attempt },
+        syn,
+      });
     }
     case "audit.timed_out": {
       if (!run) return noop(s);
@@ -1113,7 +1127,14 @@ function reducePersisted(
     case "need.opened": {
       if (!run || s.needs[e.needId]) return noop(s);
       const { needId, runId, kind, scope, summary, deadlineAt } = e;
-      const base = { needId, runId, kind, scope, summary, deadlineAt };
+      const base = {
+        needId,
+        runId,
+        kind,
+        scope,
+        summary,
+        ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+      };
       const aid = scope.attemptId;
       const hold = kind === "audit_hold" || kind === "audit_timeout" || kind === "approval";
       const t = aid && hold ? s.attempts[aid] : undefined;

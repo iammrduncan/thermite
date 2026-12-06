@@ -4334,3 +4334,235 @@ test("MED-10: cancelling job force-finishes after grace, pool-wide degraded limi
   ).state;
   assert.equal(sPlan.machines.m1?.wallDetail, undefined);
 });
+
+test("replay preserves authoritative persisted seq across historical no-ops, seq gaps, and stricter breaker evolution", () => {
+  // 1. Historical events that now return noop(s) (e.g. need.resolved after P1 autoResolveNeeds on run.status_changed,
+  // or need.opened on a terminal run, or seq gaps) MUST still advance state.seq to the persisted seq watermark.
+  const entries: ReplayEntry[] = [
+    {
+      seq: 1,
+      now: 1_000,
+      event: {
+        type: "machine.enrolled",
+        machineId: "m1",
+        devices: [{ id: "cpu0", kind: "cpu", name: "CPU" }],
+        wallPlugin: "wall-container",
+        wallVersion: "1.0.0",
+      },
+    },
+    {
+      seq: 2,
+      now: 1_010,
+      event: { type: "machine.wall_checked", machineId: "m1", passed: true, proofDigest: "sha:1" },
+    },
+    {
+      seq: 3,
+      now: 1_020,
+      event: {
+        type: "run.created",
+        runId: "r-hist",
+        campaignId: "c-hist",
+        mode: "goal",
+        config: baseConfig({ mode: "goal", infraCrashLimit: 1 }),
+      },
+    },
+    {
+      seq: 4,
+      now: 1_030,
+      event: {
+        type: "job.dispatched",
+        jobId: "j1",
+        runId: "r-hist",
+        machineId: "m1",
+        deviceIds: ["cpu0"],
+        kind: "build",
+        deadlineAt: 60_000,
+      },
+    },
+    {
+      seq: 5,
+      now: 1_040,
+      event: {
+        type: "job.finished",
+        jobId: "j1",
+        runId: "r-hist",
+        machineId: "m1",
+        outcome: "crash_infra",
+      },
+    },
+    {
+      seq: 6,
+      now: 1_040,
+      event: {
+        type: "need.opened",
+        needId: "need:r-hist:infra_paused:6",
+        runId: "r-hist",
+        kind: "infra_paused",
+        scope: {},
+        summary: "Paused after 1 infra crashes",
+      },
+    },
+    // P1 auto-resolves infra_paused on run.status_changed("running"), making historical seq=8 need.resolved a noop.
+    {
+      seq: 7,
+      now: 1_050,
+      event: {
+        type: "run.status_changed",
+        runId: "r-hist",
+        status: "running",
+        reason: "resume",
+        actor: OWNER,
+      },
+    },
+    {
+      seq: 8,
+      now: 1_060,
+      event: {
+        type: "need.resolved",
+        needId: "need:r-hist:infra_paused:6",
+        runId: "r-hist",
+        resolution: "dismiss",
+        actor: OWNER,
+      },
+    },
+    // Historical seq gap (seq=8 -> seq=12) + legacy attempt.promoted while pendingAudits was still populated.
+    {
+      seq: 12,
+      now: 1_070,
+      event: {
+        type: "attempt.submitted",
+        runId: "r-hist",
+        laneId: "lane-1",
+        attemptId: "a1",
+        commitRef: "sha-a1",
+        summary: "legacy candidate",
+      },
+    },
+    {
+      seq: 13,
+      now: 1_080,
+      event: {
+        type: "attempt.judged",
+        runId: "r-hist",
+        attemptId: "a1",
+        verdict: { outcome: "improve", score: 1, metricDelta: 1, summary: "pass" },
+        judgePlugin: "judge",
+        judgeVersion: "1.0.0",
+      },
+    },
+    {
+      seq: 14,
+      now: 1_090,
+      event: {
+        type: "attempt.promoted",
+        runId: "r-hist",
+        attemptId: "a1",
+        commitRef: "sha-a1",
+        metricDelta: 1,
+        actor: OWNER,
+      },
+    },
+    // Historical audit_hold opened on an already-promoted attempt (noop under stricter P1 guard).
+    {
+      seq: 15,
+      now: 1_100,
+      event: {
+        type: "need.opened",
+        needId: "need:r-hist:audit_hold:15",
+        runId: "r-hist",
+        kind: "audit_hold",
+        scope: { attemptId: "a1" },
+        summary: "legacy late hold",
+      },
+    },
+  ];
+  const replayed = replay(createInitialState(), entries);
+  assert.equal(
+    replayed.seq,
+    15,
+    "replay must advance seq to highest persisted seq even after no-ops/gaps",
+  );
+  assert.equal(
+    replayed.runs["r-hist"]?.championAttemptId,
+    "a1",
+    "legacy persisted promotion must be preserved",
+  );
+  assert.equal(replayed.needs["need:r-hist:infra_paused:6"]?.status, "resolved");
+
+  // 2. Stricter breaker evolution (e.g. P3 stagnation detection on research.round_recorded) MUST NOT synthesize
+  // a phantom need.opened during persisted replay and skip the real persisted event at seq+1.
+  const resEntries: ReplayEntry[] = [
+    {
+      seq: 1,
+      now: 2_000,
+      event: {
+        type: "run.created",
+        runId: "r-res",
+        campaignId: "c-res",
+        mode: "research",
+        config: baseConfig({ mode: "research", oscillationRounds: 3 }),
+      },
+    },
+    {
+      seq: 2,
+      now: 2_010,
+      event: {
+        type: "research.round_recorded",
+        runId: "r-res",
+        hypothesisId: "h1",
+        decision: "inconclusive",
+        certainty: "low",
+        summary: "r1",
+      },
+    },
+    {
+      seq: 3,
+      now: 2_020,
+      event: {
+        type: "research.round_recorded",
+        runId: "r-res",
+        hypothesisId: "h1",
+        decision: "inconclusive",
+        certainty: "low",
+        summary: "r2",
+      },
+    },
+    // Written by an older release that did NOT emit synthetic research_oscillation on flat stagnation.
+    {
+      seq: 4,
+      now: 2_030,
+      event: {
+        type: "research.round_recorded",
+        runId: "r-res",
+        hypothesisId: "h1",
+        decision: "inconclusive",
+        certainty: "low",
+        summary: "r3",
+      },
+    },
+    // Real persisted event at seq=5 MUST NOT be skipped!
+    {
+      seq: 5,
+      now: 2_040,
+      event: {
+        type: "run.status_changed",
+        runId: "r-res",
+        status: "paused",
+        reason: "operator_pause_after_round_3",
+        actor: OWNER,
+      },
+    },
+  ];
+  const replayedRes = replay(createInitialState(), resEntries);
+  assert.equal(replayedRes.seq, 5);
+  assert.equal(
+    replayedRes.runs["r-res"]?.status,
+    "paused",
+    "real persisted event at seq+1 must not be skipped by newly-added synthetic breaker needs",
+  );
+  assert.deepEqual(
+    Object.keys(replayedRes.needs),
+    [],
+    "persisted replay must not fabricate unpersisted synthetic needs",
+  );
+});

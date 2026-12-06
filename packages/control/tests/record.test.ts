@@ -505,3 +505,136 @@ test("CRIT-03: EffectRouter executes re-entrant auditor outside ControlRecord.ta
     await sql.end();
   }
 });
+
+test("createControlRecord after replaying historical no-op events keeps seq at max(seq) and allows subsequent writes", async () => {
+  const sql = await createTestPgSql();
+  let tick = 50_000;
+  try {
+    await migrateControlDb(sql);
+    const seed: Array<{ seq: number; at: number; event: DomainEvent }> = [
+      {
+        seq: 1,
+        at: 10_000,
+        event: {
+          type: "machine.enrolled",
+          machineId: "m-hist",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU" }],
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+        },
+      },
+      {
+        seq: 2,
+        at: 10_010,
+        event: {
+          type: "machine.wall_checked",
+          machineId: "m-hist",
+          passed: true,
+          proofDigest: "sha256:old",
+        },
+      },
+      {
+        seq: 3,
+        at: 10_020,
+        event: {
+          type: "run.created",
+          runId: "r-hist",
+          campaignId: "c-hist",
+          mode: "goal",
+          config: { ...BASE_CONFIG, mode: "goal", infraCrashLimit: 1 },
+        },
+      },
+      {
+        seq: 4,
+        at: 10_030,
+        event: {
+          type: "job.dispatched",
+          jobId: "j-hist",
+          runId: "r-hist",
+          machineId: "m-hist",
+          deviceIds: ["cpu-0"],
+          kind: "build",
+          deadlineAt: 90_000,
+        },
+      },
+      {
+        seq: 5,
+        at: 10_040,
+        event: {
+          type: "job.finished",
+          jobId: "j-hist",
+          runId: "r-hist",
+          machineId: "m-hist",
+          outcome: "crash_infra",
+        },
+      },
+      {
+        seq: 6,
+        at: 10_040,
+        event: {
+          type: "need.opened",
+          needId: "need:r-hist:infra_paused:6",
+          runId: "r-hist",
+          kind: "infra_paused",
+          scope: {},
+          summary: "Paused after 1 infra crashes",
+        },
+      },
+      // Replaying seq=7 auto-resolves need:r-hist:infra_paused:6, so historical seq=8 need.resolved is a noop.
+      {
+        seq: 7,
+        at: 10_050,
+        event: {
+          type: "run.status_changed",
+          runId: "r-hist",
+          status: "running",
+          reason: "resume",
+          actor: OWNER,
+        },
+      },
+      {
+        seq: 8,
+        at: 10_060,
+        event: {
+          type: "need.resolved",
+          needId: "need:r-hist:infra_paused:6",
+          runId: "r-hist",
+          resolution: "dismiss",
+          actor: OWNER,
+        },
+      },
+    ];
+    for (const row of seed) {
+      const ev = row.event;
+      const runId = "runId" in ev ? (ev.runId ?? null) : null;
+      const machineId = "machineId" in ev ? (ev.machineId ?? null) : null;
+      await sql`
+        INSERT INTO thermite_events (seq, at, type, run_id, machine_id, payload)
+        VALUES (${row.seq}, ${row.at}, ${ev.type}, ${runId}, ${machineId}, ${JSON.stringify(ev)}::jsonb)
+      `;
+    }
+
+    const record = await createControlRecord({ sql, now: () => (tick += 100) });
+    assert.equal(record.getState().seq, 8, "replayed record seq must equal max persisted seq");
+
+    // Subsequent dispatch (e.g. machines.reverify wall_checked) MUST succeed at seq=9 instead of CONFLICT!
+    await record.dispatch({
+      type: "machine.wall_checked",
+      machineId: "m-hist",
+      passed: true,
+      proofDigest: "sha256:fresh-nonce-digest",
+      detail: "runner active wall selfTest verified",
+    });
+    assert.equal(record.getState().seq, 9);
+    assert.equal(
+      record.getState().machines["m-hist"]?.wallProofDigest,
+      "sha256:fresh-nonce-digest",
+    );
+    const events = await record.listEvents(8);
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.seq, 9);
+    assert.equal(events[0]?.event.type, "machine.wall_checked");
+  } finally {
+    await sql.end();
+  }
+});

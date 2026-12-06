@@ -1688,7 +1688,11 @@ export async function bootControlRuntime(
               : {}),
             ...(msg.artifacts !== undefined ? { artifacts: msg.artifacts } : {}),
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (!closed) {
+              log(`machine.wall_checked dispatch failed for ${msg.machineId}: ${errMsg(err)}`);
+            }
+          });
         return;
       }
       if (
@@ -1764,7 +1768,11 @@ export async function bootControlRuntime(
                       outcome: "cancelled",
                       error: "orphaned_across_control_restart",
                     })
-                    .catch(() => {});
+                    .catch((err) => {
+                      if (!closed) {
+                        log(`boot orphan job.finished dispatch failed for ${jid}: ${errMsg(err)}`);
+                      }
+                    });
                 }
               }
             }
@@ -4422,7 +4430,11 @@ export async function bootControlRuntime(
             outcome,
             ...(error ? { error: sanitizeJobError(error) } : {}),
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (!closed) {
+              log(`rejudge finishParent dispatch failed for ${job.jobId}: ${errMsg(err)}`);
+            }
+          });
       };
       let snapshot: JudgeSnapshot | null = null;
       try {
