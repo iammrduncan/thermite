@@ -716,4 +716,121 @@ describe("machinelearning-models manifest, PGlite store, 9 actions & bootstrap",
       await sql.end();
     }
   });
+
+  test("MED-02 & MED-08: prewarm aligns timeoutMs=3_600_000 with token TTL >= 3_660_000 and sweeps stale warming rows after 65m", async () => {
+    const sql = await createTestPgSql();
+    let nowMs = Date.parse("2026-12-06T00:00:00.000Z");
+    const dispatched: Array<{
+      op: string;
+      machineId: string;
+      jobId?: string;
+      timeoutMs?: number;
+      prepToken?: string;
+    }> = [];
+    try {
+      const door = createDoorExecutor({
+        handlers: {},
+        installedPluginPrefixes: ["machinelearning-models"],
+      });
+      const host = createPluginHost({
+        thermiteVersion: "1.0.0",
+        callAction: async () => {
+          throw new Error("unused");
+        },
+        registerPluginActions: (p, b) => door.registerPluginActions(p, b),
+        unregisterPluginActions: (p) => door.unregisterPluginActions(p),
+        dispatchMachineArtifactOp: async (_plugin, req) => {
+          const jobId = req.jobId ?? `job_pw_${dispatched.length + 1}`;
+          dispatched.push({
+            op: req.op,
+            machineId: req.machineId,
+            jobId,
+            timeoutMs: req.timeoutMs,
+            prepToken: req.prepToken,
+          });
+          return { jobId, machineId: req.machineId, queued: true };
+        },
+      });
+      const plugin = createMachineLearningModelsPlugin({
+        fetch: createFakeHfFetch(),
+        resolveHost: PUBLIC_RESOLVE,
+        now: () => nowMs,
+      });
+      await host.load({ manifest: plugin.manifest, setup: plugin.setup, sql });
+
+      const auth = { principalId: "owner", grant: OWNER_GRANT, nowMs };
+      await door.execute(
+        "ml.models.pin",
+        { slug: "ml/qwen2.5-7b", sourceKind: "huggingface", repoId: "Qwen/Qwen2.5-7B-GGUF" },
+        auth,
+      );
+      await door.execute(
+        "ml.models.prewarm",
+        { slug: "ml/qwen2.5-7b", machineIds: ["m-slow-1"] },
+        auth,
+      );
+
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0]?.timeoutMs, 3_600_000);
+      assert.ok(dispatched[0]?.prepToken);
+
+      // At +60m, both the prewarm token (TTL >= timeoutMs + 60s) AND the 'warming' row must still be alive!
+      nowMs += 60 * 60_000;
+      const manifestRoute = host.routes.get(
+        "POST /v1/plugins/machinelearning-models/broker/manifest",
+      );
+      assert.ok(manifestRoute);
+      const stillValid = await manifestRoute.handler({
+        method: "POST",
+        path: "/v1/plugins/machinelearning-models/broker/manifest",
+        headers: { authorization: `Bearer ${dispatched[0]?.prepToken}` },
+        query: {},
+        body: {
+          jobId: dispatched[0]?.jobId,
+          machineId: "m-slow-1",
+          slug: "ml/qwen2.5-7b",
+          repoId: "Qwen/Qwen2.5-7B-GGUF",
+          revision: COMMIT_A,
+        },
+        signal: new AbortController().signal,
+      });
+      assert.equal(stillValid.status, 200);
+
+      await host.emitEvent({
+        type: "machine.heartbeat",
+        machineId: "m-slow-1",
+        devices: [],
+        activeJobs: [],
+        artifacts: [],
+      });
+      let got = (await door.execute("ml.models.get", { slug: "ml/qwen2.5-7b" }, auth)) as {
+        machines: Array<{ machineId: string; status: string }>;
+      };
+      assert.equal(
+        got.machines.find((m) => m.machineId === "m-slow-1")?.status,
+        "warming",
+        "warming row must NOT be swept at 60m during an active 1h prewarm",
+      );
+
+      // Past 65m (+6m more = 66m total), stale 'warming' row MUST be swept on heartbeat!
+      nowMs += 6 * 60_000;
+      await host.emitEvent({
+        type: "machine.heartbeat",
+        machineId: "m-slow-1",
+        devices: [],
+        activeJobs: [],
+        artifacts: [],
+      });
+      got = (await door.execute("ml.models.get", { slug: "ml/qwen2.5-7b" }, auth)) as {
+        machines: Array<{ machineId: string; status: string }>;
+      };
+      assert.equal(
+        got.machines.find((m) => m.machineId === "m-slow-1"),
+        undefined,
+        "stale warming row older than 65m must be cleared on heartbeat",
+      );
+    } finally {
+      await sql.end();
+    }
+  });
 });

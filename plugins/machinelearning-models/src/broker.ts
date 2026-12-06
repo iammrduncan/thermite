@@ -1,5 +1,6 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { ThermiteError } from "@thermite/core/errors";
+import { DEFAULT_PREWARM_TIMEOUT_MS, PREP_TOKEN_GRACE_MS } from "@thermite/core/machine";
 import type { PluginApi } from "@thermite/core/plugin";
 import { z } from "zod";
 import {
@@ -20,10 +21,13 @@ import {
 import type { MlModelStore, MlPluginSettings } from "./store.ts";
 
 export const PREP_TOKEN_PREFIX = "thm_ml_";
-export const DEFAULT_PREP_TOKEN_TTL_MS = 15 * 60_000;
+export const PREP_TOKEN_V2_PREFIX = "thm_ml_v2.";
+export const PREP_TOKEN_HMAC_SECRET_KEY = "prep_token_hmac_key";
+export const DEFAULT_PREP_TOKEN_TTL_MS = DEFAULT_PREWARM_TIMEOUT_MS + PREP_TOKEN_GRACE_MS;
 export const MAX_INLINE_FILE_BYTES = 32 * 1024 * 1024;
 const RATE_WINDOW_MS = 60_000;
 const DEFAULT_RATE_LIMIT = 120;
+const REVOKED_JOB_TTL_MS = 24 * 60 * 60_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const HF_SECRET_KEY = "hf_token";
 const HF_TOKEN_META_KEY = "hf_token_meta";
@@ -41,69 +45,165 @@ export type IssuedPrepToken = Readonly<{
   expiresAt: string;
 }>;
 
-type StoredPrepToken = {
-  tokenHash: Buffer;
+type PrepTokenV2Payload = {
+  v: 2;
+  j: string;
+  m: string;
+  s: string[];
+  c: string[];
+  e: number;
+  n: string;
+};
+
+type TrackedIssuedToken = {
   jobId: string;
-  machineId: string;
-  artifactSlugs: ReadonlySet<string>;
-  commitShas: ReadonlySet<string>;
   expiresAtMs: number;
-  revoked: boolean;
-  rateWindowStartMs: number;
-  rateCount: number;
+};
+
+type RateEntry = {
+  windowStartMs: number;
+  count: number;
+  expiresAtMs: number;
 };
 
 function sha256Buf(raw: string): Buffer {
   return createHash("sha256").update(raw, "utf8").digest();
 }
 
-export function createPrepTokenStore(opts?: { now?: () => number; rateLimitPerMinute?: number }) {
+function normalizeHmacKey(raw?: Buffer | string): Buffer {
+  if (Buffer.isBuffer(raw) && raw.byteLength >= 16) return Buffer.from(raw);
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^[a-f0-9]{64,}$/i.test(trimmed)) return Buffer.from(trimmed, "hex");
+    if (trimmed.length >= 16) return createHash("sha256").update(trimmed, "utf8").digest();
+  }
+  return randomBytes(32);
+}
+
+export type PrepTokenStoreOptions = Readonly<{
+  now?: () => number;
+  rateLimitPerMinute?: number;
+  hmacKey?: Buffer | string;
+  isJobFinished?: (jobId: string) => boolean;
+}>;
+
+export function createPrepTokenStore(opts?: PrepTokenStoreOptions) {
   const now = opts?.now ?? Date.now;
   const maxPerMin = opts?.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT;
-  const tokens = new Map<string, StoredPrepToken>();
+  const hmacKey = normalizeHmacKey(opts?.hmacKey);
+  const issuedTokens = new Map<string, TrackedIssuedToken>();
+  const revokedTokens = new Map<string, number>();
+  const revokedJobs = new Map<string, number>();
+  const rateCounters = new Map<string, RateEntry>();
 
   function sweepExpired(nowMs: number): void {
-    for (const [key, rec] of tokens.entries()) {
-      if (rec.revoked || rec.expiresAtMs <= nowMs) tokens.delete(key);
+    for (const [key, rec] of issuedTokens.entries()) {
+      if (rec.expiresAtMs <= nowMs) issuedTokens.delete(key);
     }
+    for (const [key, exp] of revokedTokens.entries()) {
+      if (exp <= nowMs) revokedTokens.delete(key);
+    }
+    for (const [jobId, exp] of revokedJobs.entries()) {
+      if (exp <= nowMs) revokedJobs.delete(jobId);
+    }
+    for (const [key, rec] of rateCounters.entries()) {
+      if (rec.expiresAtMs <= nowMs) rateCounters.delete(key);
+    }
+  }
+
+  function signPayload(payloadB64: string): Buffer {
+    return createHmac("sha256", hmacKey).update(payloadB64, "utf8").digest();
   }
 
   function issue(scope: PrepTokenScope, ttlMs = DEFAULT_PREP_TOKEN_TTL_MS): IssuedPrepToken {
     const nowMs = now();
     sweepExpired(nowMs);
-    const token = `${PREP_TOKEN_PREFIX}${randomBytes(24).toString("hex")}`;
-    const tokenHash = sha256Buf(token);
-    const hashKey = tokenHash.toString("hex");
     const expiresAtMs = nowMs + Math.max(1_000, ttlMs);
-    tokens.set(hashKey, {
-      tokenHash,
-      jobId: scope.jobId,
-      machineId: scope.machineId,
-      artifactSlugs: new Set(scope.artifactSlugs),
-      commitShas: new Set(scope.commitShas.map((s) => s.toLowerCase())),
-      expiresAtMs,
-      revoked: false,
-      rateWindowStartMs: nowMs,
-      rateCount: 0,
-    });
+    const payload: PrepTokenV2Payload = {
+      v: 2,
+      j: scope.jobId,
+      m: scope.machineId,
+      s: [...scope.artifactSlugs],
+      c: scope.commitShas.map((s) => s.toLowerCase()),
+      e: expiresAtMs,
+      n: randomBytes(8).toString("hex"),
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const sigB64 = signPayload(payloadB64).toString("base64url");
+    const token = `${PREP_TOKEN_V2_PREFIX}${payloadB64}.${sigB64}`;
+    const hashKey = sha256Buf(token).toString("hex");
+    issuedTokens.set(hashKey, { jobId: scope.jobId, expiresAtMs });
     return { token, expiresAt: new Date(expiresAtMs).toISOString() };
   }
 
+  function parseV2(rawToken: string): PrepTokenV2Payload | null {
+    if (!rawToken.startsWith(PREP_TOKEN_V2_PREFIX)) return null;
+    const rest = rawToken.slice(PREP_TOKEN_V2_PREFIX.length);
+    const dotIdx = rest.indexOf(".");
+    if (dotIdx <= 0 || rest.indexOf(".", dotIdx + 1) !== -1) return null;
+    const payloadB64 = rest.slice(0, dotIdx);
+    const sigB64 = rest.slice(dotIdx + 1);
+    if (!payloadB64 || !sigB64) return null;
+    const expectedSig = signPayload(payloadB64);
+    let actualSig: Buffer;
+    try {
+      actualSig = Buffer.from(sigB64, "base64url");
+    } catch {
+      return null;
+    }
+    if (actualSig.length !== expectedSig.length || !timingSafeEqual(expectedSig, actualSig)) {
+      return null;
+    }
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    } catch {
+      return null;
+    }
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return null;
+    const p = decoded as Partial<PrepTokenV2Payload>;
+    if (
+      p.v !== 2 ||
+      typeof p.j !== "string" ||
+      typeof p.m !== "string" ||
+      !Array.isArray(p.s) ||
+      !p.s.every((x) => typeof x === "string") ||
+      !Array.isArray(p.c) ||
+      !p.c.every((x) => typeof x === "string") ||
+      typeof p.e !== "number" ||
+      !Number.isFinite(p.e) ||
+      typeof p.n !== "string"
+    ) {
+      return null;
+    }
+    return p as PrepTokenV2Payload;
+  }
+
   function revoke(token: string): boolean {
+    const nowMs = now();
     const hashKey = sha256Buf(token).toString("hex");
-    const rec = tokens.get(hashKey);
-    if (!rec) return false;
-    rec.revoked = true;
-    tokens.delete(hashKey);
+    if (revokedTokens.has(hashKey)) return false;
+    const tracked = issuedTokens.get(hashKey);
+    if (tracked) {
+      issuedTokens.delete(hashKey);
+      revokedTokens.set(hashKey, Math.max(tracked.expiresAtMs, nowMs + 60_000));
+      return true;
+    }
+    const parsed = parseV2(token);
+    if (!parsed || parsed.e <= nowMs) return false;
+    if (revokedJobs.has(parsed.j)) return false;
+    revokedTokens.set(hashKey, Math.max(parsed.e, nowMs + 60_000));
     return true;
   }
 
   function revokeByJob(jobId: string): number {
+    const nowMs = now();
+    revokedJobs.set(jobId, nowMs + REVOKED_JOB_TTL_MS);
     let count = 0;
-    for (const [key, rec] of tokens.entries()) {
+    for (const [key, rec] of issuedTokens.entries()) {
       if (rec.jobId === jobId) {
-        rec.revoked = true;
-        tokens.delete(key);
+        issuedTokens.delete(key);
+        revokedTokens.set(key, Math.max(rec.expiresAtMs, nowMs + 60_000));
         count += 1;
       }
     }
@@ -127,32 +227,33 @@ export function createPrepTokenStore(opts?: { now?: () => number; rateLimitPerMi
     ) {
       throw new ThermiteError("UNAUTHORIZED", "Invalid or malformed prepare token.");
     }
-    const candidateHash = sha256Buf(rawToken);
-    let matched: StoredPrepToken | null = null;
-    for (const rec of tokens.values()) {
-      if (
-        rec.tokenHash.length === candidateHash.length &&
-        timingSafeEqual(rec.tokenHash, candidateHash)
-      ) {
-        matched = rec;
-      }
-    }
-    if (!matched || matched.revoked || matched.expiresAtMs <= nowMs) {
+    const parsed = parseV2(rawToken);
+    if (!parsed || parsed.e <= nowMs) {
       throw new ThermiteError("UNAUTHORIZED", "Prepare token is invalid, revoked, or expired.");
     }
-    if (matched.jobId !== reqScope.jobId || matched.machineId !== reqScope.machineId) {
+    const hashKey = sha256Buf(rawToken).toString("hex");
+    if (
+      revokedTokens.has(hashKey) ||
+      revokedJobs.has(parsed.j) ||
+      opts?.isJobFinished?.(parsed.j)
+    ) {
+      throw new ThermiteError("UNAUTHORIZED", "Prepare token is invalid, revoked, or expired.");
+    }
+    if (parsed.j !== reqScope.jobId || parsed.m !== reqScope.machineId) {
       throw new ThermiteError("FORBIDDEN", "Prepare token is not scoped to this job or machine.");
     }
-    if (!matched.artifactSlugs.has(reqScope.slug)) {
+    const artifactSlugs = new Set(parsed.s);
+    if (!artifactSlugs.has(reqScope.slug)) {
       throw new ThermiteError(
         "FORBIDDEN",
         `Prepare token is not scoped to artifact "${reqScope.slug}".`,
       );
     }
+    const commitShas = new Set(parsed.c.map((s) => s.toLowerCase()));
     if (
       reqScope.commitSha !== undefined &&
-      matched.commitShas.size > 0 &&
-      !matched.commitShas.has(reqScope.commitSha.trim().toLowerCase())
+      commitShas.size > 0 &&
+      !commitShas.has(reqScope.commitSha.trim().toLowerCase())
     ) {
       throw new ThermiteError(
         "FORBIDDEN",
@@ -160,28 +261,32 @@ export function createPrepTokenStore(opts?: { now?: () => number; rateLimitPerMi
       );
     }
 
-    if (nowMs - matched.rateWindowStartMs >= RATE_WINDOW_MS) {
-      matched.rateWindowStartMs = nowMs;
-      matched.rateCount = 0;
+    let rate = rateCounters.get(hashKey);
+    if (!rate || nowMs - rate.windowStartMs >= RATE_WINDOW_MS) {
+      rate = { windowStartMs: nowMs, count: 0, expiresAtMs: parsed.e };
+      rateCounters.set(hashKey, rate);
     }
-    matched.rateCount += 1;
-    if (matched.rateCount > maxPerMin) {
+    rate.count += 1;
+    if (rate.count > maxPerMin) {
       throw new ThermiteError("RATE_LIMITED", "Prepare broker rate limit exceeded.");
     }
 
     return {
-      jobId: matched.jobId,
-      machineId: matched.machineId,
-      expiresAt: new Date(matched.expiresAtMs).toISOString(),
-      commitShas: matched.commitShas,
+      jobId: parsed.j,
+      machineId: parsed.m,
+      expiresAt: new Date(parsed.e).toISOString(),
+      commitShas,
     };
   }
 
   function clear(): void {
-    tokens.clear();
+    issuedTokens.clear();
+    revokedTokens.clear();
+    revokedJobs.clear();
+    rateCounters.clear();
   }
 
-  return { issue, revoke, revokeByJob, verify, clear, size: () => tokens.size };
+  return { issue, revoke, revokeByJob, verify, clear, size: () => issuedTokens.size };
 }
 
 export type PrepTokenStore = ReturnType<typeof createPrepTokenStore>;

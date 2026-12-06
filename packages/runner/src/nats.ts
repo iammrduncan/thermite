@@ -60,7 +60,11 @@ type J2 = {
 };
 export type RunnerJobDispatch = M.JobSpec & R<J1 & J2>;
 type PJ = { readonly job: RunnerJobDispatch; readonly msgId?: string };
-export type PulledJob = PJ & { ack(): Promise<void>; nak?(delayMs?: number): Promise<void> };
+export type PulledJob = PJ & {
+  ack(): Promise<void>;
+  nak?(delayMs?: number): Promise<void>;
+  working?(): void | Promise<void>;
+};
 type R1 = { jobId: string; runId?: string; machineId: string; outcome: M.JobOutcome };
 type R2 = {
   exitCode?: number | null;
@@ -109,6 +113,7 @@ export type RunnerTransportFactory = (opts: TF1) => Promise<ActiveRunnerTranspor
 export type RunnerBus = {
   readonly transport: RunnerTransport;
   pullJob(timeoutMs?: number): Promise<PulledJob | null>;
+  pullCtrlJob?(timeoutMs?: number): Promise<PulledJob | null>;
   publishJobResult(result: RunnerJobResult, msgId?: string): Promise<unknown>;
   publishLive(jobId: string, chunk: RunnerLiveChunk): Promise<void>;
   publishHeartbeat(hb: RunnerHeartbeat): Promise<void>;
@@ -215,7 +220,37 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   const js = jetstream(nc);
   const subs = new Set<NC.Subscription>();
   let consumer: Consumer | null = null;
+  let ctrlConsumer: Consumer | null = null;
   let closing = false;
+  async function pullFromDurable(
+    durableName: string,
+    getCached: () => Consumer | null,
+    setCached: (next: Consumer | null) => void,
+    timeoutMs = 1_000,
+  ): Promise<PulledJob | null> {
+    const expires = clampPullExpiresMs(timeoutMs);
+    let msg: Awaited<ReturnType<Consumer["next"]>>;
+    try {
+      let c = getCached();
+      if (!c) {
+        c = await js.consumers.get("JOBS", durableName);
+        setCached(c);
+      }
+      msg = await c.next({ expires });
+    } catch (err) {
+      setCached(null);
+      throw err;
+    }
+    if (!msg) return null;
+    const msgId = msg.headers?.get("Nats-Msg-Id") || undefined;
+    return {
+      job: JSON.parse(dec.decode(msg.data)) as RunnerJobDispatch,
+      ...(msgId ? { msgId } : {}),
+      ack: () => msg.ackAck().then(() => {}),
+      nak: async (d?: number) => void msg.nak(d),
+      working: () => void msg.working(),
+    };
+  }
   if (opts.onError && typeof nc.status === "function") {
     void (async () => {
       try {
@@ -233,25 +268,24 @@ export async function createNatsRunnerBus(opts: NatsRunnerBusOptions): Promise<R
   }
   return {
     transport,
-    async pullJob(timeoutMs = 1_000) {
-      const expires = clampPullExpiresMs(timeoutMs);
-      let msg: Awaited<ReturnType<Consumer["next"]>>;
-      try {
-        consumer ??= await js.consumers.get("JOBS", `runner-${mid}`);
-        msg = await consumer.next({ expires });
-      } catch (err) {
-        consumer = null;
-        throw err;
-      }
-      if (!msg) return null;
-      const msgId = msg.headers?.get("Nats-Msg-Id") || undefined;
-      return {
-        job: JSON.parse(dec.decode(msg.data)) as RunnerJobDispatch,
-        ...(msgId ? { msgId } : {}),
-        ack: () => msg.ackAck().then(() => {}),
-        nak: async (d?: number) => void msg.nak(d),
-      };
-    },
+    pullJob: (timeoutMs = 1_000) =>
+      pullFromDurable(
+        Bus.runnerConsumerName(mid),
+        () => consumer,
+        (next) => {
+          consumer = next;
+        },
+        timeoutMs,
+      ),
+    pullCtrlJob: (timeoutMs = 1_000) =>
+      pullFromDurable(
+        Bus.runnerCtrlConsumerName(mid),
+        () => ctrlConsumer,
+        (next) => {
+          ctrlConsumer = next;
+        },
+        timeoutMs,
+      ),
     publishJobResult(result, msgId) {
       const id = msgId ?? Bus.jobMsgId(mid, result.jobId, "result");
       const data = encodeJson(result, Bus.MAX_JOB_PAYLOAD_BYTES);

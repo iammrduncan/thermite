@@ -401,7 +401,14 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       executeEffect: opts.executeEffect,
     }));
   const kb = opts.kb ?? createKnowledgeStore({ sql, pluginHost, bus });
-  const jobTokens = opts.jobTokens ?? createJobTokenStore({ now });
+  const gitSigningKey = secrets?.deriveSubkey?.("wire-git-token-v1");
+  const jobTokens =
+    opts.jobTokens ??
+    createJobTokenStore({
+      now,
+      ...(gitSigningKey ? { signingKey: gitSigningKey } : {}),
+      isJobFinished: (jobId) => record.getState().jobs[jobId]?.status === "finished",
+    });
   const git = reposDir && createGitHttpHandler({ reposDir, validateToken: jobTokens.validate });
   const natsUrl = opts.natsUrl ?? "nats://127.0.0.1:4222";
   const [wsPath, host] = [opts.natsWsPath ?? "/nats", opts.host ?? "127.0.0.1"];
@@ -449,7 +456,9 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     lastStatus?: RuntimePrepareStatus;
     storageTarget?: ArtifactStorageTarget;
     artifacts: Map<S, RuntimePrepareArtifactProgress>;
+    partialByStream: Map<S, S>;
   };
+  const MAX_PREPARE_PARTIAL_BYTES = 16_384;
   const prepareThrottle = new Map<S, PrepareThrottleEntry>();
   if (bus) {
     const onJob = async (rawMsg: B.JobResultMessage) => {
@@ -471,7 +480,10 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       const isPrepJob = m.jobId.includes(":prep_") || finishedJob?.laneId === "prepare-runtime";
       if (isPrepJob && m.outcome === "ok") {
         const finishedRunId = finishedJob?.runId ?? /^job:([^:]+):/.exec(m.jobId)?.[1];
-        if (finishedRunId) prepareThrottle.delete(finishedRunId);
+        if (finishedRunId) {
+          prepareThrottle.delete(`${finishedRunId}:${m.machineId}`);
+          prepareThrottle.delete(finishedRunId);
+        }
       }
       const error = sanitizeJobError(rawError);
       const ev = {
@@ -538,21 +550,34 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         ? Number.parseInt(prepEpochMatch[1], 10)
         : (jobAttemptEpoch ?? curStateNow.runs[runId]?.judgeEpoch);
       const throttleKey = machineId ? `${runId}:${machineId}` : runId;
-      for (const line of text.split(/\r?\n/)) {
+      const streamKey = typeof recObj.stream === "string" && recObj.stream ? recObj.stream : "out";
+      let entry = prepareThrottle.get(throttleKey);
+      if (!entry) {
+        entry = { jobId, artifacts: new Map(), partialByStream: new Map() };
+        prepareThrottle.set(throttleKey, entry);
+      } else if (entry.jobId && entry.jobId !== jobId) {
+        entry.jobId = jobId;
+        entry.lastEmitAt = undefined;
+        entry.lastStage = undefined;
+        entry.lastStatus = undefined;
+        entry.storageTarget = undefined;
+        entry.artifacts.clear();
+        entry.partialByStream.clear();
+      }
+      const prevPartial = entry.partialByStream.get(streamKey) ?? "";
+      const combined = prevPartial + text;
+      const parts = combined.split(/\r?\n/);
+      const tail = parts.pop() ?? "";
+      if (tail.length === 0) {
+        entry.partialByStream.delete(streamKey);
+      } else if (Buffer.byteLength(tail, "utf8") > MAX_PREPARE_PARTIAL_BYTES) {
+        entry.partialByStream.delete(streamKey);
+      } else {
+        entry.partialByStream.set(streamKey, tail);
+      }
+      for (const line of parts) {
         const parsed = parsePrepareRuntimeLine(line, { isPrepareRuntimeJob });
         if (!parsed) continue;
-        let entry = prepareThrottle.get(throttleKey);
-        if (!entry) {
-          entry = { jobId, artifacts: new Map() };
-          prepareThrottle.set(throttleKey, entry);
-        } else if (entry.jobId && entry.jobId !== jobId) {
-          entry.jobId = jobId;
-          entry.lastEmitAt = undefined;
-          entry.lastStage = undefined;
-          entry.lastStatus = undefined;
-          entry.storageTarget = undefined;
-          entry.artifacts.clear();
-        }
         if (
           parsed.status === "preparing" &&
           (entry.lastStatus === "ready" || entry.lastStatus === "failed")

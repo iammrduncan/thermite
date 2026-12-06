@@ -365,7 +365,7 @@ describe("machinelearning-models presence reconciliation, warming cleanup & file
         door.execute("ml.models.prewarm", { slug: "ml/qwen2.5-7b", machineIds: ["m-gpu-3"] }, auth),
       );
 
-      // Abandoned warming row older than 15m expires on next reconciliation
+      // Abandoned warming row survives within the 60m prewarm window and expires past 65m
       prewarmMode = "queue";
       await door.execute(
         "ml.models.prewarm",
@@ -374,6 +374,11 @@ describe("machinelearning-models presence reconciliation, warming cleanup & file
       );
       liveMachines = [{ machineId: "m-gpu-4", artifacts: [] }];
       nowMs += 16 * 60_000;
+      got = (await door.execute("ml.models.get", { slug: "ml/qwen2.5-7b" }, auth)) as {
+        machines: Array<{ machineId: string; status: string }>;
+      };
+      assert.equal(got.machines.find((m) => m.machineId === "m-gpu-4")?.status, "warming");
+      nowMs += 50 * 60_000;
       got = (await door.execute("ml.models.get", { slug: "ml/qwen2.5-7b" }, auth)) as {
         machines: Array<{ machineId: string; status: string }>;
       };

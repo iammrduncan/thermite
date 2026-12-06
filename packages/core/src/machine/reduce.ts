@@ -744,6 +744,8 @@ function reducePersisted(
     case "machine.wall_checked": {
       const m = s.machines[e.machineId];
       if (!m) return noop(s);
+      const { degradedReason: _dropDegReason, ...mWithoutDegradedReason } = m;
+      const baseMachine = e.passed ? mWithoutDegradedReason : m;
       const recovered = e.passed
         ? {
             degraded: false,
@@ -754,7 +756,7 @@ function reducePersisted(
           }
         : {};
       return finM({
-        ...m,
+        ...baseMachine,
         ...recovered,
         wallPassed: e.passed,
         wallProofDigest: e.proofDigest,
@@ -769,8 +771,22 @@ function reducePersisted(
     case "machine.status_changed": {
       const m = s.machines[e.machineId];
       if (!m || m.status === "retired") return noop(s);
-      const rst = e.status === "online" ? { degraded: false, infraCrashStreak: 0 } : {};
-      return finM({ ...m, ...rst, status: e.status });
+      if (e.status === "retired") {
+        let draft = S.mergeState(s, { m: { ...m, status: "retired" } });
+        const extra: Effect[] = [];
+        for (const j of Object.values(s.jobs)) {
+          if (j.machineId !== e.machineId || j.status !== "running") continue;
+          draft = S.mergeState(draft, { j: { ...j, status: "cancelling", cancelEmittedAt: now } });
+          extra.push({
+            kind: "cancel_job",
+            machineId: e.machineId,
+            jobId: j.jobId,
+            reason: "machine_retired",
+          });
+        }
+        return fin(e.machineId, { draft, extra });
+      }
+      return finM({ ...m, status: e.status });
     }
     case "job.dispatched": {
       const m = s.machines[e.machineId];

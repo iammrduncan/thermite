@@ -1,14 +1,18 @@
 import {
   assertSubjectToken,
+  ctrlDispatchSubject,
   JETSTREAM_STREAMS,
   type JetStreamName,
   jobDispatchSubject,
   jobLiveSubject,
   jobMsgId,
   matchesNatsSubject,
+  runnerConsumerName,
+  runnerCtrlConsumerName,
 } from "@thermite/core/bus";
 import {
   type ControlBus,
+  type DispatchJobOptions,
   encodeJobPayload,
   type JobDispatchPayload,
   type JobResultMessage,
@@ -36,6 +40,7 @@ export type TestCancelMessage = {
 export type TestRunnerBusPort = {
   readonly transport: "memory";
   pullJob(timeoutMs?: number): Promise<PulledTestJob | null>;
+  pullCtrlJob(timeoutMs?: number): Promise<PulledTestJob | null>;
   publishJobResult(result: JobResultMessage): Promise<{ duplicate: boolean }>;
   publishLive(jobId: string, chunk: unknown): Promise<void>;
   publishHeartbeat(
@@ -53,6 +58,7 @@ export type TestRunnerBusPort = {
 type QueuedJob = {
   seq: number;
   machineId: string;
+  lane: "job" | "ctrl";
   msgId: string;
   job: JobDispatchPayload;
   inFlight: boolean;
@@ -71,6 +77,7 @@ export type TestBus = ControlBus & {
   readonly cancels: Array<{ machineId: string; jobId: string; reason: string }>;
   readonly heartbeats: MachineHeartbeatMessage[];
   readonly jobResults: JobResultMessage[];
+  readonly dispatchedLanes: Map<string, "job" | "ctrl">;
   reloadCount: number;
   lastUsersConfig?: string;
   createRunnerPort(machineId: string): TestRunnerBusPort;
@@ -86,6 +93,7 @@ export function createTestBus(): TestBus {
   const cancels: TestBus["cancels"] = [];
   const heartbeats: MachineHeartbeatMessage[] = [];
   const jobResults: JobResultMessage[] = [];
+  const dispatchedLanes = new Map<string, "job" | "ctrl">();
 
   const seenEventMsgIds = new Set<string>();
   const seenJobMsgIds = new Set<string>();
@@ -124,6 +132,7 @@ export function createTestBus(): TestBus {
     cancels,
     heartbeats,
     jobResults,
+    dispatchedLanes,
     reloadCount: 0,
     lastUsersConfig: undefined,
 
@@ -134,12 +143,23 @@ export function createTestBus(): TestBus {
     },
     async ensureRunnerConsumer(machineId) {
       const id = assertSubjectToken(machineId, "machineId");
-      const durable = `runner-${id}`;
+      const durable = runnerConsumerName(id);
       consumers.set(durable, {
         stream: "JOBS",
         durable,
         filterSubject: jobDispatchSubject(id),
       });
+      const ctrlDurable = runnerCtrlConsumerName(id);
+      consumers.set(ctrlDurable, {
+        stream: "JOBS",
+        durable: ctrlDurable,
+        filterSubject: ctrlDispatchSubject(id),
+      });
+    },
+    async deleteRunnerConsumer(machineId) {
+      const id = assertSubjectToken(machineId, "machineId");
+      consumers.delete(runnerConsumerName(id));
+      consumers.delete(runnerCtrlConsumerName(id));
     },
     async publishEvent(subject, payload, opts) {
       if (opts?.msgId) {
@@ -148,13 +168,15 @@ export function createTestBus(): TestBus {
       }
       events.push({ subject, payload, msgId: opts?.msgId, headers: opts?.headers });
     },
-    async dispatchJob(machineId, job) {
+    async dispatchJob(machineId, job, dispatchOpts?: DispatchJobOptions) {
       const id = assertSubjectToken(machineId, "machineId");
       encodeJobPayload(job);
       const msgId = jobMsgId(id, job.jobId, "dispatch");
       if (seenJobMsgIds.has(msgId)) return { duplicate: true };
       seenJobMsgIds.add(msgId);
-      jobQueue.push({ seq: ++jobSeq, machineId: id, msgId, job, inFlight: false });
+      const lane = dispatchOpts?.lane ?? "job";
+      dispatchedLanes.set(job.jobId, lane);
+      jobQueue.push({ seq: ++jobSeq, machineId: id, lane, msgId, job, inFlight: false });
       wakePullers(id);
       return { duplicate: false };
     },
@@ -233,8 +255,8 @@ export function createTestBus(): TestBus {
       const localCancelHandlers = new Set<(msg: TestCancelMessage) => void | Promise<void>>();
       const localWaiters = new Set<() => void>();
 
-      const takeNext = (): PulledTestJob | null => {
-        const found = jobQueue.find((j) => j.machineId === id && !j.inFlight);
+      const takeNext = (lane: "job" | "ctrl"): PulledTestJob | null => {
+        const found = jobQueue.find((j) => j.machineId === id && j.lane === lane && !j.inFlight);
         if (!found) return null;
         found.inFlight = true;
         return {
@@ -252,38 +274,41 @@ export function createTestBus(): TestBus {
         };
       };
 
+      const pullLane = async (lane: "job" | "ctrl", timeoutMs = 200) => {
+        if (closed) return null;
+        const immediate = takeNext(lane);
+        if (immediate) return immediate;
+        if (timeoutMs <= 0) return null;
+
+        return new Promise<PulledTestJob | null>((resolve) => {
+          let done = false;
+          const waiters = pullWaiters.get(id) ?? new Set<() => void>();
+          pullWaiters.set(id, waiters);
+
+          const finish = (job: PulledTestJob | null) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            waiters.delete(onWake);
+            localWaiters.delete(onClose);
+            resolve(job);
+          };
+          const onWake = () => {
+            if (closed) return finish(null);
+            const next = takeNext(lane);
+            if (next) finish(next);
+          };
+          const onClose = () => finish(null);
+          const timer = setTimeout(() => finish(null), timeoutMs);
+          waiters.add(onWake);
+          localWaiters.add(onClose);
+        });
+      };
+
       return {
         transport: "memory",
-        async pullJob(timeoutMs = 200) {
-          if (closed) return null;
-          const immediate = takeNext();
-          if (immediate) return immediate;
-          if (timeoutMs <= 0) return null;
-
-          return new Promise<PulledTestJob | null>((resolve) => {
-            let done = false;
-            const waiters = pullWaiters.get(id) ?? new Set<() => void>();
-            pullWaiters.set(id, waiters);
-
-            const finish = (job: PulledTestJob | null) => {
-              if (done) return;
-              done = true;
-              clearTimeout(timer);
-              waiters.delete(onWake);
-              localWaiters.delete(onClose);
-              resolve(job);
-            };
-            const onWake = () => {
-              if (closed) return finish(null);
-              const next = takeNext();
-              if (next) finish(next);
-            };
-            const onClose = () => finish(null);
-            const timer = setTimeout(() => finish(null), timeoutMs);
-            waiters.add(onWake);
-            localWaiters.add(onClose);
-          });
-        },
+        pullJob: (timeoutMs = 200) => pullLane("job", timeoutMs),
+        pullCtrlJob: (timeoutMs = 200) => pullLane("ctrl", timeoutMs),
         async publishJobResult(result) {
           const msgId = jobMsgId(id, result.jobId, "result");
           if (seenJobMsgIds.has(msgId)) return { duplicate: true };

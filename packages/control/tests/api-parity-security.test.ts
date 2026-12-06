@@ -15,6 +15,7 @@ import {
   REST_AD_HOC_ALLOWLIST,
   REST_NON_ACTION_ALLOWLIST,
 } from "../src/index.ts";
+import { createTestBus } from "./helpers/bus-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const SAMPLE_YAML = [
@@ -834,6 +835,149 @@ test("CRIT-02: needs.resolve rejects cross-run PolicyGrant bypass and needs.list
     assert.equal(ctl.record.getState().needs["need-B"]?.status, "resolved");
   } finally {
     await ctl.close();
+    await sql.end();
+  }
+});
+
+test("HIGH-10: machines.undrain REST/MCP/Door parity, compute:manage policy, degraded preservation, and 409 on retired", async () => {
+  let nowMs = 1_760_000_000_000;
+  const sql = await createTestPgSql();
+  const bus = createTestBus();
+  const ctl = await createControlServer({
+    sql,
+    bus,
+    port: 0,
+    noAuthLoopback: false,
+    now: () => nowMs,
+  });
+  try {
+    const ownerGrant = createGrantFromProfile({
+      id: "g-owner-undrain",
+      label: "owner",
+      profile: "owner",
+      principalKind: "owner_session",
+      grantedBy: "test",
+    });
+    const viewerGrant = createGrantFromProfile({
+      id: "g-viewer-undrain",
+      label: "viewer",
+      profile: "viewer",
+      principalKind: "operator_token",
+      grantedBy: "test",
+    });
+    const opGrant = createGrantFromProfile({
+      id: "g-op-undrain",
+      label: "operator",
+      profile: "operator",
+      principalKind: "operator_token",
+      grantedBy: "test",
+    });
+    const ownerAuth = { principalId: "owner:1", grant: ownerGrant, nowMs };
+    const viewerAuth = { principalId: "viewer:1", grant: viewerGrant, nowMs };
+    const opAuth = { principalId: "op:1", grant: opGrant, nowMs };
+
+    const tok = await ctl.door.execute(
+      "machines.token_create",
+      { label: "box-undrain", ttlSeconds: 300 },
+      ownerAuth,
+    );
+    const enrolled = await ctl.door.execute(
+      "machines.enroll",
+      {
+        token: tok.token,
+        publicKey: createUser().getPublicKey(),
+        name: "box-undrain",
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU 0", cpuCores: 2 }],
+      },
+      ownerAuth,
+    );
+    const mid = enrolled.machineId;
+    await ctl.record.dispatch({
+      type: "machine.wall_checked",
+      machineId: mid,
+      passed: true,
+      proofDigest: "1".repeat(64),
+    });
+    await ctl.record.dispatch({
+      type: "run.created",
+      runId: "r-ud",
+      campaignId: "c-ud",
+      mode: "hill_climb",
+      config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+    });
+    // Degrade machine via 3 crash_infra jobs
+    for (let i = 1; i <= 3; i += 1) {
+      await ctl.record.dispatch({
+        type: "job.dispatched",
+        jobId: `j-ud-${i}`,
+        runId: "r-ud",
+        machineId: mid,
+        deviceIds: ["cpu-0"],
+        kind: "measure",
+        deadlineAt: nowMs + 60_000,
+      });
+      await ctl.record.dispatch({
+        type: "job.finished",
+        jobId: `j-ud-${i}`,
+        runId: "r-ud",
+        machineId: mid,
+        outcome: "crash_infra",
+        error: "driver crash",
+      });
+    }
+    assert.equal(ctl.record.getState().machines[mid]?.degraded, true);
+
+    // Drain -> viewer forbidden on undrain -> operator succeeds
+    await ctl.door.execute("machines.drain", { machineId: mid, reason: "maint" }, opAuth);
+    assert.equal(ctl.record.getState().machines[mid]?.status, "draining");
+
+    await assert.rejects(
+      () => ctl.door.execute("machines.undrain", { machineId: mid }, viewerAuth),
+      (err: unknown) => isThermiteError(err) && err.code === "FORBIDDEN",
+    );
+
+    // Heartbeat recent -> undrain restores "online" WITHOUT clearing degraded!
+    const ud1 = await ctl.door.execute(
+      "machines.undrain",
+      { machineId: mid, reason: "back" },
+      { ...opAuth, nowMs },
+    );
+    assert.equal(ud1.status, "online");
+    assert.equal(ctl.record.getState().machines[mid]?.status, "online");
+    assert.equal(ctl.record.getState().machines[mid]?.degraded, true);
+    assert.ok(ctl.record.getState().machines[mid]?.degradedReason);
+
+    // Drain again, advance past heartbeat timeout -> undrain restores "offline"
+    await ctl.door.execute("machines.drain", { machineId: mid }, opAuth);
+    nowMs += 60_000;
+    const ud2 = await ctl.door.execute(
+      "machines.undrain",
+      { machineId: mid },
+      { ...opAuth, nowMs },
+    );
+    assert.equal(ud2.status, "offline");
+    assert.equal(ctl.record.getState().machines[mid]?.status, "offline");
+    assert.equal(ctl.record.getState().machines[mid]?.degraded, true);
+
+    // Idempotent when already offline
+    const ud3 = await ctl.door.execute(
+      "machines.undrain",
+      { machineId: mid },
+      { ...opAuth, nowMs },
+    );
+    assert.equal(ud3.status, "offline");
+
+    // Retire -> undrain rejects 409 CONFLICT
+    await ctl.door.execute("machines.retire", { machineId: mid }, ownerAuth);
+    await assert.rejects(
+      () => ctl.door.execute("machines.undrain", { machineId: mid }, { ...ownerAuth, nowMs }),
+      (err: unknown) => isThermiteError(err) && err.code === "CONFLICT",
+    );
+  } finally {
+    await ctl.close();
+    await bus.close();
     await sql.end();
   }
 });

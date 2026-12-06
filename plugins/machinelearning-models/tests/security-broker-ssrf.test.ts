@@ -585,4 +585,199 @@ describe("machinelearning-models security proofs (auth, broker, SSRF, traversal,
     assert.ok(scrubbed.includes("hf_[REDACTED]"));
     assert.ok(scrubbed.includes("thm_ml_[REDACTED]"));
   });
+
+  test("HIGH-08: stateless HMAC thm_ml_v2 prep tokens survive PrepTokenStore & plugin restarts via t.secrets and reject tampered/expired tokens", async () => {
+    let nowMs = 1_700_000_000_000;
+    const hmacKey = Buffer.from("11".repeat(32), "hex");
+
+    const store1 = createPrepTokenStore({
+      now: () => nowMs,
+      hmacKey,
+    });
+    const issued = store1.issue(
+      {
+        jobId: "job-restart-1",
+        machineId: "m-gpu-1",
+        artifactSlugs: ["ml/qwen"],
+        commitShas: [COMMIT_A],
+      },
+      60_000,
+    );
+    assert.ok(
+      issued.token.startsWith("thm_ml_v2."),
+      `expected thm_ml_v2.* token, got ${issued.token}`,
+    );
+
+    // Fresh store with the same signing key MUST verify the pre-restart token!
+    const store2 = createPrepTokenStore({
+      now: () => nowMs,
+      hmacKey,
+    });
+    const verified = store2.verify(issued.token, {
+      jobId: "job-restart-1",
+      machineId: "m-gpu-1",
+      slug: "ml/qwen",
+      commitSha: COMMIT_A,
+    });
+    assert.equal(verified.jobId, "job-restart-1");
+    assert.equal(verified.machineId, "m-gpu-1");
+
+    // Tampered signature MUST be rejected
+    const parts = issued.token.split(".");
+    assert.equal(parts.length, 3);
+    const tampered = `${parts[0]}.${parts[1]}.${parts[2]?.slice(0, -2)}AA`;
+    assert.throws(
+      () =>
+        store2.verify(tampered, {
+          jobId: "job-restart-1",
+          machineId: "m-gpu-1",
+          slug: "ml/qwen",
+          commitSha: COMMIT_A,
+        }),
+      (err: unknown) => isThermiteError(err) && err.code === "UNAUTHORIZED",
+    );
+
+    // Wrong signing key MUST be rejected
+    const storeWrongKey = createPrepTokenStore({
+      now: () => nowMs,
+      hmacKey: Buffer.from("22".repeat(32), "hex"),
+    });
+    assert.throws(
+      () =>
+        storeWrongKey.verify(issued.token, {
+          jobId: "job-restart-1",
+          machineId: "m-gpu-1",
+          slug: "ml/qwen",
+          commitSha: COMMIT_A,
+        }),
+      (err: unknown) => isThermiteError(err) && err.code === "UNAUTHORIZED",
+    );
+
+    // Expired token MUST be rejected
+    nowMs += 61_000;
+    assert.throws(
+      () =>
+        store2.verify(issued.token, {
+          jobId: "job-restart-1",
+          machineId: "m-gpu-1",
+          slug: "ml/qwen",
+          commitSha: COMMIT_A,
+        }),
+      (err: unknown) => isThermiteError(err) && err.code === "UNAUTHORIZED",
+    );
+
+    // End-to-end plugin restart with shared t.secrets persists prep_token_hmac_key and validates pre-restart token
+    const sql = await createTestPgSql();
+    const secretsMap = new Map<string, string>([["hf_token", FAKE_HF_TOKEN]]);
+    const secrets = {
+      get: async (k: string) => secretsMap.get(k) ?? null,
+      set: async (k: string, v: string | null) => {
+        if (v === null) secretsMap.delete(k);
+        else secretsMap.set(k, v);
+      },
+    };
+    let pluginNow = 1_700_100_000_000;
+    try {
+      const makeHost = () =>
+        createPluginHost({
+          thermiteVersion: "1.0.0",
+          callAction: async () => {
+            throw new Error("unused");
+          },
+        });
+      const fakeFetch = (async (input: string | URL | Request) => {
+        const u = String(input);
+        if (u.includes("/revision/")) {
+          return new Response(JSON.stringify({ sha: COMMIT_A, gated: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify([
+            { type: "file", path: "model.gguf", size: 64, lfs: { oid: "a".repeat(64), size: 64 } },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const host1 = makeHost();
+      const plug1 = createMachineLearningModelsPlugin({
+        now: () => pluginNow,
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: fakeFetch,
+      });
+      await host1.load({ manifest: plug1.manifest, setup: plug1.setup, sql, secrets });
+      assert.ok(
+        secretsMap.get("prep_token_hmac_key"),
+        "plugin setup must auto-generate and seal prep_token_hmac_key via t.secrets",
+      );
+      const token = await host1.issueArtifactPrepToken("machinelearning-models", {
+        jobId: "job-survives-restart",
+        machineId: "m-1",
+        mounts: [
+          {
+            artifact: "ml/qwen",
+            target: "/models/qwen",
+            provider: "machinelearning-models",
+            revision: COMMIT_A,
+          },
+        ],
+        ttlMs: 3_660_000,
+      });
+      assert.ok(token?.startsWith("thm_ml_v2."));
+      await host1.unload("machinelearning-models");
+
+      // Boot fresh Control/Plugin instance using the same sealed secrets store
+      const host2 = makeHost();
+      const plug2 = createMachineLearningModelsPlugin({
+        now: () => pluginNow,
+        resolveHost: async () => [PUBLIC_IP],
+        fetch: fakeFetch,
+      });
+      await host2.load({ manifest: plug2.manifest, setup: plug2.setup, sql, secrets });
+      const manifestRoute = host2.routes.get(
+        "POST /v1/plugins/machinelearning-models/broker/manifest",
+      );
+      assert.ok(manifestRoute);
+      const res = await manifestRoute.handler({
+        method: "POST",
+        path: "/v1/plugins/machinelearning-models/broker/manifest",
+        headers: { authorization: `Bearer ${token}` },
+        query: {},
+        body: {
+          jobId: "job-survives-restart",
+          machineId: "m-1",
+          slug: "ml/qwen",
+          repoId: "Qwen/Qwen2.5-7B-GGUF",
+          revision: COMMIT_A,
+        },
+        signal: new AbortController().signal,
+      });
+      assert.equal(res.status, 200);
+      pluginNow += 3_700_000;
+      await assert.rejects(
+        () =>
+          Promise.resolve(
+            manifestRoute.handler({
+              method: "POST",
+              path: "/v1/plugins/machinelearning-models/broker/manifest",
+              headers: { authorization: `Bearer ${token}` },
+              query: {},
+              body: {
+                jobId: "job-survives-restart",
+                machineId: "m-1",
+                slug: "ml/qwen",
+                repoId: "Qwen/Qwen2.5-7B-GGUF",
+                revision: COMMIT_A,
+              },
+              signal: new AbortController().signal,
+            }),
+          ),
+        (err: unknown) => isThermiteError(err) && err.code === "UNAUTHORIZED",
+      );
+    } finally {
+      await sql.end();
+    }
+  });
 });

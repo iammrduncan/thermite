@@ -264,6 +264,9 @@ export async function consumeJoinToken(q: Q, raw: S, mid: S, now = Date.now()) {
   const expiresAt = new Date(Date.parse(String(r.expires_at))).toISOString();
   return { tokenId: String(r.id), label: String(r.label), expiresAt } satisfies JoinTokenSummary;
 }
+export async function unconsumeJoinToken(q: Q, mid: S): Promise<void> {
+  await q`UPDATE thermite_join_tokens SET consumed_at=NULL,consumed_by_machine_id=NULL WHERE consumed_by_machine_id=${mid}`;
+}
 const hdr = (req: RequestLike, k: S) =>
   Array.isArray(req.headers[k]) ? req.headers[k][0] : req.headers[k];
 const own = (id: S, label: S, by: S, exp?: S): P.PolicyGrant => {

@@ -68,7 +68,21 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
   if (ev.outcome === "crash_infra") {
     const ms = m.infraCrashStreak + 1;
     const deg = ms >= cfg.infraCrashLimit;
-    m = { ...m, infraCrashStreak: ms, degraded: m.degraded || deg };
+    const errDetail = S.sanitizeJobError(ev.error, 160);
+    const errSuffix = errDetail
+      ? `: ${errDetail}`
+      : ev.errorHash
+        ? ` (${ev.errorHash.slice(0, 12)})`
+        : "";
+    const degradedReason = deg
+      ? `Degraded after ${ms} consecutive infra crashes${errSuffix}`
+      : m.degradedReason;
+    m = {
+      ...m,
+      infraCrashStreak: ms,
+      degraded: m.degraded || deg,
+      ...(degradedReason !== undefined ? { degradedReason } : {}),
+    };
     if (S.isTerminalRun(run)) return { run, machine: m, syntheticNeeds: needs, effects };
     const rs = run.infraCrashStreak + 1;
     run = { ...run, infraCrashStreak: rs };
@@ -77,12 +91,6 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
         putL({ ...S.ensureLane(run, lid), status: "paused", pauseReason: "infra_crash_loop" });
       run = { ...run, status: "paused", advisorsPaused: true };
       const host = deg ? ` (machine ${m.machineId} degraded)` : "";
-      const errDetail = S.sanitizeJobError(ev.error, 160);
-      const errSuffix = errDetail
-        ? `: ${errDetail}`
-        : ev.errorHash
-          ? ` (${ev.errorHash.slice(0, 12)})`
-          : "";
       const summary = `Paused after ${rs} infra crashes${host}${errSuffix}`;
       const scope = lid ? { laneId: lid } : {};
       addNeed(ctx, needs, { runId, kind: "infra_paused", scope, summary });

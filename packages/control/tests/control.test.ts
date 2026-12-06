@@ -13,6 +13,7 @@ import {
   MATMUL_CPU_OPTIMIZED_KERNEL,
   MATMUL_CPU_SAMPLE_YAML,
   PACKAGE,
+  revokeBootFinishedJobPrepTokens,
 } from "../src/index.ts";
 import type { Clock } from "../src/lib/task-scope.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
@@ -438,6 +439,349 @@ test("MED-07: restart durability of run.startedAt/maxDurationMs, calibrateAA (aa
     await rt2.server.door.execute("runs.close", { runId: steerRunId, reason: "done" }, auth);
   } finally {
     await rt2.close();
+    await sql.end();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("HIGH-08 & HIGH-10: enroll rollback on NATS error, retire cancels jobs & deletes consumers, restart syncs machines + reconciles orphan jobs + keeps thm_git_v2 valid", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "thm-p2-restart-"));
+  const sql = await createTestPgSql();
+  const bus1 = createTestBus();
+  const clock = createFakeClock(1_750_000_000_000);
+  const auth = {
+    principalId: "owner:p2-test",
+    grant: createGrantFromProfile({
+      id: "g-owner-p2",
+      label: "Owner",
+      principalKind: "owner_session",
+      profile: "owner",
+      grantedBy: "owner",
+    }),
+    nowMs: clock.now(),
+  };
+  const noopHarness: HarnessPlugin = {
+    id: "mock-p2-restart",
+    name: "Mock P2 Restart",
+    version: "1.0.0",
+    capabilities: {
+      tools: "host_fn",
+      steering: "none",
+      durableResume: false,
+      interactiveTerminal: false,
+      supportsResearch: false,
+      compactionControl: "native_only",
+    },
+    supportsAuth: () => true,
+    openSession: async (spec) => ({
+      sessionId: spec.sessionId,
+      async *runTurn(): AsyncGenerator<HarnessEvent> {
+        yield { type: "turn_end", stopReason: "end_turn" };
+      },
+      steer: async () => ({ id: "st", mode: "queued" }),
+      cancel: async () => {},
+      close: async () => {},
+    }),
+  };
+  let rt1: Awaited<ReturnType<typeof bootControlRuntime>> | null = null;
+  let rt2: Awaited<ReturnType<typeof bootControlRuntime>> | null = null;
+  try {
+    rt1 = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus: bus1,
+      clock,
+      harness: noopHarness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+    });
+
+    // 1. HIGH-10 enroll rollback: transient ensureRunnerConsumer failure must unconsume join token so retry succeeds!
+    const tok1 = await rt1.server.door.execute(
+      "machines.token_create",
+      { label: "box-1", ttlSeconds: 300 },
+      auth,
+    );
+    const pub1 = createUser().getPublicKey();
+    const origEnsure = bus1.ensureRunnerConsumer.bind(bus1);
+    let failOnce = true;
+    bus1.ensureRunnerConsumer = async (mid: string) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("NATS transiently unavailable");
+      }
+      return origEnsure(mid);
+    };
+    const activeRt1 = rt1;
+    await assert.rejects(() =>
+      activeRt1.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok1.token,
+          publicKey: pub1,
+          name: "box-1",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU 0", cpuCores: 2 }],
+        },
+        auth,
+      ),
+    );
+    // Retry with the SAME single-use join token must succeed!
+    const m1 = await rt1.server.door.execute(
+      "machines.enroll",
+      {
+        token: tok1.token,
+        publicKey: pub1,
+        name: "box-1",
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU 0", cpuCores: 2 }],
+      },
+      auth,
+    );
+    assert.ok(bus1.consumers.has(`runner-${m1.machineId}`));
+    assert.ok(bus1.consumers.has(`runner-${m1.machineId}-ctrl`));
+
+    // Enroll a second machine to test retire cleanup
+    const tok2 = await rt1.server.door.execute(
+      "machines.token_create",
+      { label: "box-retire", ttlSeconds: 300 },
+      auth,
+    );
+    const m2 = await rt1.server.door.execute(
+      "machines.enroll",
+      {
+        token: tok2.token,
+        publicKey: createUser().getPublicKey(),
+        name: "box-retire",
+        wallPlugin: "wall-host",
+        wallVersion: "1.0.0",
+        devices: [{ id: "cpu-0", kind: "cpu", name: "CPU 0", cpuCores: 2 }],
+      },
+      auth,
+    );
+    await rt1.server.record.dispatch({
+      type: "machine.wall_checked",
+      machineId: m1.machineId,
+      passed: true,
+      proofDigest: "1".repeat(64),
+    });
+    await rt1.server.record.dispatch({
+      type: "machine.wall_checked",
+      machineId: m2.machineId,
+      passed: true,
+      proofDigest: "2".repeat(64),
+    });
+    await rt1.server.record.dispatch({
+      type: "run.created",
+      runId: "run-p2-ops",
+      campaignId: "cmp-p2-ops",
+      mode: "hill_climb",
+      config: { mode: "hill_climb", live: false, gitPolicy: { onChampion: "none" } },
+    });
+    // Running job on m2 before retire
+    await rt1.server.record.dispatch({
+      type: "job.dispatched",
+      jobId: "job:run-p2-ops:retire-me",
+      runId: "run-p2-ops",
+      machineId: m2.machineId,
+      deviceIds: ["cpu-0"],
+      kind: "measure",
+      deadlineAt: Date.now() + 60_000,
+    });
+    await rt1.server.door.execute("machines.retire", { machineId: m2.machineId }, auth);
+    assert.equal(
+      bus1.consumers.has(`runner-${m2.machineId}`),
+      false,
+      "retire must delete consumer",
+    );
+    assert.equal(
+      bus1.consumers.has(`runner-${m2.machineId}-ctrl`),
+      false,
+      "retire must delete ctrl consumer",
+    );
+    assert.ok(
+      bus1.cancels.some(
+        (c) => c.machineId === m2.machineId && c.jobId === "job:run-p2-ops:retire-me",
+      ),
+      "retire must cancel active jobs on the retired machine",
+    );
+
+    // 2. HIGH-08: Create two running jobs on m1 (one will vanish across restart, one stays running on runner),
+    // mint a thm_git_v2 token before restart, and deliberately drift thermite_machines.status!
+    await rt1.server.record.dispatch({
+      type: "job.dispatched",
+      jobId: "job:run-p2-ops:orphan-gone",
+      runId: "run-p2-ops",
+      machineId: m1.machineId,
+      deviceIds: ["cpu-0"],
+      kind: "measure",
+      deadlineAt: Date.now() + 60_000,
+    });
+    await rt1.server.record.dispatch({
+      type: "job.dispatched",
+      jobId: "job:run-p2-ops:orphan-still-active",
+      runId: "run-p2-ops",
+      machineId: m1.machineId,
+      deviceIds: ["cpu-0"],
+      kind: "measure",
+      deadlineAt: Date.now() + 60_000,
+    });
+    const wireTok = rt1.server.jobTokens.issue({
+      jobId: "job:run-p2-ops:orphan-still-active",
+      machineId: m1.machineId,
+      repoId: "matmul-cpu",
+      ttlMs: 300_000,
+    });
+    assert.ok(wireTok.startsWith("thm_git_v2."), `expected thm_git_v2 token, got ${wireTok}`);
+
+    // Also record a finished job within TTL and an ancient finished job past TTL for HIGH-08 boot prep-token revocation.
+    await rt1.server.record.dispatch({
+      type: "job.dispatched",
+      jobId: "job:run-p2-ops:finished-recent",
+      runId: "run-p2-ops",
+      machineId: m1.machineId,
+      deviceIds: ["cpu-0"],
+      kind: "measure",
+      deadlineAt: clock.now() + 60_000,
+    });
+    await rt1.server.record.dispatch({
+      type: "job.finished",
+      jobId: "job:run-p2-ops:finished-recent",
+      runId: "run-p2-ops",
+      machineId: m1.machineId,
+      outcome: "ok",
+    });
+    await rt1.server.record.dispatch({
+      type: "job.dispatched",
+      jobId: "job:run-p2-ops:finished-ancient",
+      runId: "run-p2-ops",
+      machineId: m1.machineId,
+      deviceIds: ["cpu-0"],
+      kind: "measure",
+      deadlineAt: clock.now() - 5_000_000,
+    });
+    await rt1.server.record.dispatch({
+      type: "job.finished",
+      jobId: "job:run-p2-ops:finished-ancient",
+      runId: "run-p2-ops",
+      machineId: m1.machineId,
+      outcome: "ok",
+    });
+
+    // Deliberately drift thermite_machines row out of sync with ControlState (wall_passed=false, status='draining')
+    await sql`UPDATE thermite_machines SET status = 'draining', wall_passed = FALSE WHERE machine_id = ${m1.machineId}`;
+
+    await rt1.close();
+    rt1 = null;
+
+    // Reboot Control against same dataDir (same secret.key) & same DB!
+    const bus2 = createTestBus();
+    rt2 = await bootControlRuntime({
+      dataDir,
+      sql,
+      bus: bus2,
+      clock,
+      harness: noopHarness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+    });
+
+    // (a) Boot sync must have reconciled drifted thermite_machines row from replayed ControlState!
+    const [m1Row] = await sql<{ status: string; wall_passed: boolean }>`
+      SELECT status, wall_passed FROM thermite_machines WHERE machine_id = ${m1.machineId}
+    `;
+    assert.equal(m1Row?.status, "online");
+    assert.equal(m1Row?.wall_passed, true);
+
+    // (b) Pre-restart thm_git_v2 token validates immediately after restart!
+    assert.equal(rt2.server.jobTokens.validate(wireTok, "matmul-cpu"), true);
+
+    // (b2) Boot finished-job prep-token revocation helper revokes recent finished jobs and skips expired ones.
+    const revokedPrepJobs: string[] = [];
+    const revokedIds = await revokeBootFinishedJobPrepTokens(
+      rt2.server.record.getState(),
+      {
+        revokeArtifactPrepTokensForJob: async (jobId: string) => {
+          revokedPrepJobs.push(jobId);
+        },
+      },
+      clock.now(),
+    );
+    assert.ok(
+      revokedPrepJobs.includes("job:run-p2-ops:finished-recent"),
+      "recent finished job prep tokens must be revoked on boot",
+    );
+    assert.equal(
+      revokedPrepJobs.includes("job:run-p2-ops:finished-ancient"),
+      false,
+      "expired finished job past TTL window must be skipped",
+    );
+    assert.equal(
+      revokedIds.includes("job:run-p2-ops:orphan-still-active"),
+      false,
+      "still-running job must not be revoked on boot",
+    );
+
+    // (c) First runner heartbeat reconciles orphan jobs:
+    // - orphan-gone (absent from activeJobs) -> finished cleanly
+    // - orphan-still-active (present in activeJobs) -> cancelJob emitted with reason "control_restarted"
+    const port2 = bus2.createRunnerPort(m1.machineId);
+    await port2.publishHeartbeat({
+      devices: [{ id: "cpu-0", drained: true }],
+      activeJobs: ["job:run-p2-ops:orphan-still-active"],
+    });
+    const activeRt2 = rt2;
+    await waitFor(
+      () =>
+        activeRt2.server.record.getState().jobs["job:run-p2-ops:orphan-gone"]?.status ===
+        "finished",
+    );
+    const orphanCancels1 = bus2.cancels.filter(
+      (c) =>
+        c.machineId === m1.machineId &&
+        c.jobId === "job:run-p2-ops:orphan-still-active" &&
+        c.reason === "control_restarted",
+    );
+    assert.equal(
+      orphanCancels1.length,
+      1,
+      "active pre-restart orphan job must be cancelled on first heartbeat",
+    );
+
+    // If first Core NATS cancel packet was dropped, subsequent heartbeat after >=4s MUST re-emit cancelJob("control_restarted")!
+    clock.advance(5_000);
+    await port2.publishHeartbeat({
+      devices: [{ id: "cpu-0", drained: true }],
+      activeJobs: ["job:run-p2-ops:orphan-still-active"],
+    });
+    await waitFor(
+      () =>
+        bus2.cancels.filter(
+          (c) =>
+            c.machineId === m1.machineId &&
+            c.jobId === "job:run-p2-ops:orphan-still-active" &&
+            c.reason === "control_restarted",
+        ).length >= 2,
+    );
+
+    // Finishing orphan-still-active immediately revokes wireTok via isJobFinished!
+    await rt2.server.record.dispatch({
+      type: "job.finished",
+      jobId: "job:run-p2-ops:orphan-still-active",
+      runId: "run-p2-ops",
+      machineId: m1.machineId,
+      outcome: "cancelled",
+    });
+    assert.equal(rt2.server.jobTokens.validate(wireTok, "matmul-cpu"), false);
+  } finally {
+    if (rt1) await rt1.close();
+    if (rt2) await rt2.close();
     await sql.end();
     await rm(dataDir, { recursive: true, force: true });
   }

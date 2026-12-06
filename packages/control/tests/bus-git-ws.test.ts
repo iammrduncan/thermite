@@ -586,3 +586,173 @@ test("NATS control bus reloadServer targets $SYS.REQ.SERVER.<server_id>.RELOAD a
     await srv.close();
   }
 });
+
+test("HIGH-08: stateless HKDF thm_git_v2 tokens survive fresh store restart and honor isJobFinished + revocation", async () => {
+  const { deriveGitTokenKey } = (await import("../src/git-http.ts")) as Record<string, unknown>;
+  assert.equal(typeof deriveGitTokenKey, "function", "deriveGitTokenKey must be exported");
+  const masterKey = Buffer.alloc(32, 0x42);
+  const signingKey = (deriveGitTokenKey as (k: Buffer) => Buffer)(masterKey);
+  assert.equal(signingKey.byteLength, 32);
+
+  let now = 2_000_000;
+  const finished = new Set<string>();
+  const store1 = createJobTokenStore({
+    now: () => now,
+    defaultTtlMs: 60_000,
+    signingKey,
+    isJobFinished: (jobId: string) => finished.has(jobId),
+  } as Parameters<typeof createJobTokenStore>[0]);
+  const tok = store1.issue({ jobId: "j-restart-1", machineId: "m-1", repoId: "demo" });
+  assert.ok(tok.startsWith("thm_git_v2."), `expected thm_git_v2. prefix, got ${tok}`);
+
+  // Simulate Control restart with a brand-new store instance sharing the derived signing key.
+  const store2 = createJobTokenStore({
+    now: () => now,
+    defaultTtlMs: 60_000,
+    signingKey: (deriveGitTokenKey as (k: Buffer) => Buffer)(masterKey),
+    isJobFinished: (jobId: string) => finished.has(jobId),
+  } as Parameters<typeof createJobTokenStore>[0]);
+
+  assert.equal(store2.validate(tok, "demo"), true, "token must survive restart");
+  assert.equal(store2.validate(tok, "other-repo"), false, "wrong repo must fail");
+  assert.equal(store2.validate(`${tok.slice(0, -1)}X`, "demo"), false, "tampered sig must fail");
+
+  // Immediate post-job revocation across restart via ControlState.jobs[jobId].status === "finished".
+  finished.add("j-restart-1");
+  assert.equal(store2.validate(tok, "demo"), false, "finished job must revoke token");
+  finished.delete("j-restart-1");
+  assert.equal(store2.validate(tok, "demo"), true);
+
+  // Explicit revoke() + expiry check.
+  store2.revoke(tok);
+  assert.equal(store2.validate(tok, "demo"), false);
+
+  const tok2 = store1.issue({
+    jobId: "j-restart-2",
+    machineId: "m-1",
+    repoId: "demo",
+    ttlMs: 5_000,
+  });
+  assert.equal(store2.validate(tok2, "demo"), true);
+  now += 6_000;
+  assert.equal(store2.validate(tok2, "demo"), false, "expired token must fail");
+});
+
+test("HIGH-09 & MED-01: runner consumer configs, control-job-results backoff/term, and ws-proxy 1013 bounds", async () => {
+  const busMod = (await import("../src/bus/control-bus.ts")) as Record<string, unknown>;
+  assert.equal(
+    typeof busMod.buildRunnerConsumerConfigs,
+    "function",
+    "buildRunnerConsumerConfigs must be exported",
+  );
+  const cfgs = (
+    busMod.buildRunnerConsumerConfigs as (id: string) => Array<Record<string, unknown>>
+  )("m-42");
+  assert.equal(cfgs.length, 2);
+  assert.equal(cfgs[0]?.durable_name, "runner-m-42");
+  assert.equal(cfgs[0]?.filter_subject, "t.machine.m-42.job.dispatch");
+  assert.equal(cfgs[0]?.ack_wait, 60_000_000_000);
+  assert.equal(cfgs[0]?.max_deliver, 5);
+  assert.equal(cfgs[1]?.durable_name, "runner-m-42-ctrl");
+  assert.equal(cfgs[1]?.filter_subject, "t.machine.m-42.ctrl.dispatch");
+  assert.equal(cfgs[1]?.ack_wait, 60_000_000_000);
+  assert.equal(cfgs[1]?.max_deliver, 5);
+
+  // control-job-results: malformed JSON -> immediate term(); handler errors -> exponential nak() -> term() at deliveryCount >= 5
+  assert.equal(
+    typeof busMod.handleJobResultMessage,
+    "function",
+    "handleJobResultMessage must be exported",
+  );
+  const handleMsg = busMod.handleJobResultMessage as (
+    msg: {
+      data: Uint8Array;
+      info?: { deliveryCount?: number };
+      ack: () => void;
+      nak: (delayMs?: number) => void;
+      term: () => void;
+    },
+    handler: (m: unknown) => Promise<void> | void,
+    reportErr: (err: unknown) => void,
+    maxDeliver?: number,
+  ) => Promise<void>;
+
+  const enc = new TextEncoder();
+  let badTermed = 0;
+  let badNaked = 0;
+  await handleMsg(
+    {
+      data: enc.encode("{not-valid-json"),
+      info: { deliveryCount: 1 },
+      ack() {},
+      nak() {
+        badNaked += 1;
+      },
+      term() {
+        badTermed += 1;
+      },
+    },
+    async () => {},
+    () => {},
+    5,
+  );
+  assert.equal(badTermed, 1, "malformed JSON must term() immediately");
+  assert.equal(badNaked, 0);
+
+  const nakDelays: Array<number | undefined> = [];
+  let termCalls = 0;
+  for (let delivery = 1; delivery <= 5; delivery += 1) {
+    await handleMsg(
+      {
+        data: enc.encode(JSON.stringify({ jobId: "j1", machineId: "m1", outcome: "ok" })),
+        info: { deliveryCount: delivery },
+        ack() {},
+        nak(d?: number) {
+          nakDelays.push(d);
+        },
+        term() {
+          termCalls += 1;
+        },
+      },
+      async () => {
+        throw new Error("transient pg failure");
+      },
+      () => {},
+      5,
+    );
+  }
+  assert.deepEqual(nakDelays, [1_000, 2_000, 4_000, 8_000]);
+  assert.equal(termCalls, 1, "5th delivery failure must term()");
+
+  // ws-proxy: stalled upstream closes client with 1013 when pending frame/byte cap overflows
+  const stallTcp = createTcpServer((sock) => {
+    // Accept TCP connection and intentionally never reply to HTTP upgrade
+    sock.resume();
+  });
+  await new Promise<void>((res) => stallTcp.listen(0, "127.0.0.1", () => res()));
+  const stallPort = (stallTcp.address() as AddressInfo).port;
+  const httpSrv = createServer();
+  const proxy = attachNatsWsProxy(httpSrv, {
+    upstreamUrl: `ws://127.0.0.1:${stallPort}`,
+    path: "/nats",
+    maxPendingFrames: 4,
+    maxPendingBytes: 1024,
+    connectTimeoutMs: 5_000,
+  } as Parameters<typeof attachNatsWsProxy>[1]);
+  const proxyPort = await listenServer(httpSrv);
+  try {
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${proxyPort}/nats`);
+      ws.on("open", () => {
+        for (let i = 0; i < 6; i += 1) ws.send(`frame-${i}`);
+      });
+      ws.on("close", (code) => resolve(code));
+      ws.on("error", reject);
+    });
+    assert.equal(closeCode, 1013, "overflowing pending queue must close client with 1013");
+  } finally {
+    await proxy.close();
+    await closeServer(httpSrv);
+    await new Promise<void>((res) => stallTcp.close(() => res()));
+  }
+});

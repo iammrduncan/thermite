@@ -19,8 +19,10 @@ import {
   type ArtifactStorageTarget,
   type AttemptModelProvenance,
   type ControlState,
+  DEFAULT_ARTIFACT_OP_TIMEOUT_MS,
   DEFAULT_BREAKER_CONFIG,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  DEFAULT_PREWARM_TIMEOUT_MS,
   deviceMatchesPool,
   getAllocationForMachine,
   getMachineAllocations,
@@ -37,6 +39,7 @@ import {
   type ModelRole,
   type ModelSpec,
   machineMatchesDevicePool,
+  PREP_TOKEN_GRACE_MS,
   type ResourceAllocation,
   type RunState,
   type RuntimePrepareStage,
@@ -62,6 +65,8 @@ import { createJoinToken } from "./auth/index.ts";
 import {
   type ControlBus,
   createNatsControlBus,
+  type DispatchJobOptions,
+  isControlLaneJob,
   type JobDispatchLimits,
   type JobDispatchPayload,
   type JobDispatchRuntime,
@@ -970,6 +975,22 @@ export async function mintLocalJoinToken(
   }
 }
 
+export async function revokeBootFinishedJobPrepTokens(
+  state: ControlState,
+  pluginHost: Pick<PluginHost, "revokeArtifactPrepTokensForJob">,
+  nowMs: number,
+): Promise<readonly string[]> {
+  const revoked: string[] = [];
+  const windowMs = DEFAULT_PREWARM_TIMEOUT_MS + PREP_TOKEN_GRACE_MS;
+  for (const j of Object.values(state.jobs)) {
+    if (j.status !== "finished") continue;
+    if (j.deadlineAt + windowMs <= nowMs) continue;
+    await pluginHost.revokeArtifactPrepTokensForJob(j.jobId).catch(() => {});
+    revoked.push(j.jobId);
+  }
+  return revoked;
+}
+
 export async function bootControlRuntime(
   opts: ControlRuntimeOptions = {},
 ): Promise<ControlRuntimeHandle> {
@@ -1155,6 +1176,10 @@ export async function bootControlRuntime(
       { machineId: string; nonce: string; timer: NodeJS.Timeout }
     >();
     const probedMachines = new Set<string>();
+    const runsAwaitingReverify = new Set<string>();
+    const bootOrphanJobsByMachine = new Map<string, Set<string>>();
+    const bootOrphanCancelIds = new Set<string>();
+    const cancelledJobMirror = new Map<string, number>();
     const hbWaiters = new Set<() => void>();
     const worktrees = createWorktreeManager({ mirrorsDir: reposDir, worktreesDir });
     let closed = false;
@@ -1229,6 +1254,49 @@ export async function bootControlRuntime(
       }
     };
 
+    const dispatchToRunner = (
+      machineId: string,
+      payload: JobDispatchPayload,
+      explicitOpts?: DispatchJobOptions,
+    ) => {
+      const lane =
+        explicitOpts?.lane ??
+        (recordRef?.getState().machines[machineId]?.runtimeCapabilities?.ctrlLane &&
+        isControlLaneJob(payload)
+          ? "ctrl"
+          : "job");
+      return rawBus.dispatchJob(machineId, payload, lane === "ctrl" ? { lane: "ctrl" } : undefined);
+    };
+
+    const resumeWaitingReverifyRuns = (state: ControlState) => {
+      if (runsAwaitingReverify.size === 0 || closed) return;
+      for (const rid of [...runsAwaitingReverify]) {
+        const r = state.runs[rid];
+        if (r?.status !== "running") {
+          runsAwaitingReverify.delete(rid);
+          continue;
+        }
+        const pinnedAllocs = getMachineAllocations(r.config.resources);
+        const candidates =
+          pinnedAllocs.length > 0
+            ? pinnedAllocs
+                .map((a) => state.machines[a.machineId])
+                .filter((m): m is MachineState => m !== undefined)
+            : Object.values(state.machines);
+        const hasEligible = candidates.some((m) => isMachineEligible(m));
+        const hasPendingProbe = candidates.some(
+          (m) =>
+            m.degraded &&
+            m.status !== "retired" &&
+            [...selfTestJobs.values()].some((p) => p.machineId === m.machineId),
+        );
+        if (hasEligible || !hasPendingProbe) {
+          runsAwaitingReverify.delete(rid);
+          startRunLoop(rid);
+        }
+      }
+    };
+
     const probeMachineWall = async (machineId: string): Promise<void> => {
       if (closed || probedMachines.has(machineId)) return;
       probedMachines.add(machineId);
@@ -1237,16 +1305,17 @@ export async function bootControlRuntime(
       const timer = setTimeout(() => {
         selfTestJobs.delete(jobId);
         probedMachines.delete(machineId);
+        if (recordRef) resumeWaitingReverifyRuns(recordRef.getState());
       }, 20_000);
       timer.unref();
       selfTestJobs.set(jobId, { machineId, nonce, timer });
       try {
-        await rawBus.dispatchJob(machineId, {
+        await dispatchToRunner(machineId, {
           jobId,
           runId: "system",
           kind: "self_test",
           deviceIds: [],
-          deadlineAt: Date.now() + 15_000,
+          deadlineAt: clock.now() + 15_000,
           env: { THERMITE_SELF_TEST_NONCE: nonce },
         });
       } catch (err) {
@@ -1327,12 +1396,12 @@ export async function bootControlRuntime(
           : {}),
         ...(pruneOpts?.scope ? { THERMITE_PRUNE_SCOPE: pruneOpts.scope } : {}),
       };
-      await rawBus.dispatchJob(machineId, {
+      await dispatchToRunner(machineId, {
         jobId,
         runId: "system",
         kind: "prune_cache",
         deviceIds: [],
-        deadlineAt: Date.now() + 60_000,
+        deadlineAt: clock.now() + 60_000,
         ...(pruneOpts?.maxCacheGb !== undefined ? { maxCacheGb: pruneOpts.maxCacheGb } : {}),
         ...(pruneOpts?.all ? { pruneAll: true } : {}),
         ...(pruneOpts?.scope ? { pruneScope: pruneOpts.scope } : {}),
@@ -1373,13 +1442,15 @@ export async function bootControlRuntime(
         : req.idempotencyKey
           ? `artifact_op:${effectiveProvider}:${req.op}:${req.idempotencyKey}`
           : `artifact_op:${effectiveProvider}:${req.op}:${randomBytes(4).toString("hex")}`;
-      const timeoutMs = req.timeoutMs ?? 60_000;
+      const timeoutMs =
+        req.timeoutMs ??
+        (req.op === "prewarm" ? DEFAULT_PREWARM_TIMEOUT_MS : DEFAULT_ARTIFACT_OP_TIMEOUT_MS);
       const payload: JobDispatchPayload = {
         jobId,
         runId: "system",
         kind: "artifact_op",
         deviceIds: [],
-        deadlineAt: Date.now() + timeoutMs,
+        deadlineAt: clock.now() + timeoutMs,
         artifactOp: {
           providerId: effectiveProvider,
           op: req.op,
@@ -1392,7 +1463,7 @@ export async function bootControlRuntime(
         const waiter = waitForJobResult(jobId, machineId, timeoutMs, ac.signal);
         void waiter.catch(() => {});
         try {
-          await rawBus.dispatchJob(machineId, payload);
+          await dispatchToRunner(machineId, payload);
         } catch (err) {
           const p = pendingJobs.get(jobId);
           if (p) {
@@ -1411,7 +1482,7 @@ export async function bootControlRuntime(
           ...(res.artifactOpData ? { data: res.artifactOpData } : {}),
         };
       }
-      await rawBus.dispatchJob(machineId, payload);
+      await dispatchToRunner(machineId, payload);
       return { jobId, machineId, queued: true };
     };
 
@@ -1462,12 +1533,12 @@ export async function bootControlRuntime(
       const waiter = waitForJobResult(jobId, machineId, 30_000, ac.signal);
       void waiter.catch(() => {});
       try {
-        await rawBus.dispatchJob(machineId, {
+        await dispatchToRunner(machineId, {
           jobId,
           runId: "system",
           kind: "artifact_op",
           deviceIds: [],
-          deadlineAt: Date.now() + 30_000,
+          deadlineAt: clock.now() + 30_000,
           artifactOp: {
             providerId: "core",
             op: "set_storage_target",
@@ -1623,8 +1694,14 @@ export async function bootControlRuntime(
     const serverBus: ControlBus = {
       provisionStreams: () => rawBus.provisionStreams(),
       ensureRunnerConsumer: (id) => rawBus.ensureRunnerConsumer(id),
+      ...(rawBus.deleteRunnerConsumer
+        ? {
+            deleteRunnerConsumer: (id: string) =>
+              rawBus.deleteRunnerConsumer ? rawBus.deleteRunnerConsumer(id) : Promise.resolve(),
+          }
+        : {}),
       publishEvent: (s, p, o) => rawBus.publishEvent(s, p, o),
-      dispatchJob: (mId, job) => rawBus.dispatchJob(mId, job),
+      dispatchJob: (mId, job, dOpts) => dispatchToRunner(mId, job, dOpts),
       cancelJob: (mId, jId, r) => rawBus.cancelJob(mId, jId, r),
       publishLive: (s, p) => emitRawLive(s, p),
       subscribeJobResults: (handler) =>
@@ -1636,6 +1713,72 @@ export async function bootControlRuntime(
         rawBus.subscribeHeartbeats(async (hb: MachineHeartbeatMessage) => {
           await handler(hb);
           for (const wake of [...hbWaiters]) wake();
+          if (recordRef && !closed) {
+            const orphans = bootOrphanJobsByMachine.get(hb.machineId);
+            if (orphans) {
+              bootOrphanJobsByMachine.delete(hb.machineId);
+              const reported = new Set(hb.activeJobs ?? []);
+              for (const jid of orphans) {
+                const curJob = recordRef.getState().jobs[jid];
+                if (!curJob || curJob.status === "finished") continue;
+                if (reported.has(jid)) {
+                  bootOrphanCancelIds.add(jid);
+                  cancelledJobMirror.set(jid, clock.now());
+                  void rawBus.cancelJob(hb.machineId, jid, "control_restarted").catch(() => {});
+                } else {
+                  await recordRef
+                    .dispatch({
+                      type: "job.finished",
+                      jobId: jid,
+                      runId: curJob.runId,
+                      machineId: hb.machineId,
+                      outcome: "cancelled",
+                      error: "orphaned_across_control_restart",
+                    })
+                    .catch(() => {});
+                }
+              }
+            }
+            if (hb.activeJobs?.length) {
+              const stJobs = recordRef.getState().jobs;
+              const nowTs = clock.now();
+              for (const jid of hb.activeJobs) {
+                const curJob = stJobs[jid];
+                if (!curJob) continue;
+                if (curJob.status === "finished") {
+                  bootOrphanCancelIds.delete(jid);
+                }
+                const isOrphanCancel = bootOrphanCancelIds.has(jid);
+                if (
+                  !isOrphanCancel &&
+                  curJob.status !== "cancelling" &&
+                  curJob.status !== "finished"
+                ) {
+                  continue;
+                }
+                const lastSent = cancelledJobMirror.get(jid) ?? 0;
+                if (nowTs - lastSent >= 4_000) {
+                  cancelledJobMirror.set(jid, nowTs);
+                  void rawBus
+                    .cancelJob(
+                      hb.machineId,
+                      jid,
+                      curJob.status === "finished"
+                        ? "already_finished"
+                        : isOrphanCancel
+                          ? "control_restarted"
+                          : "cancel_mirror",
+                    )
+                    .catch(() => {});
+                }
+              }
+              if (cancelledJobMirror.size > 512) {
+                for (const [k, ts] of cancelledJobMirror) {
+                  if (nowTs - ts > 300_000) cancelledJobMirror.delete(k);
+                }
+              }
+            }
+          }
           const m = recordRef?.getState().machines[hb.machineId];
           if (m && m.status === "online" && !m.wallPassed) {
             void probeMachineWall(hb.machineId).catch(() => {});
@@ -1660,21 +1803,24 @@ export async function bootControlRuntime(
       deviceIds: readonly string[],
       signal: AbortSignal,
       maxWaitMs = 6_000,
-    ): Promise<void> => {
-      if (devicesDrained(machineId, deviceIds) || signal.aborted || closed) return;
-      await new Promise<void>((res) => {
-        const done = () => {
+    ): Promise<boolean> => {
+      if (devicesDrained(machineId, deviceIds)) return true;
+      if (signal.aborted || closed) return false;
+      return new Promise<boolean>((res) => {
+        const done = (drained: boolean) => {
           clearTimeout(timer);
           hbWaiters.delete(onHb);
-          signal.removeEventListener("abort", done);
-          res();
+          signal.removeEventListener("abort", onAbort);
+          res(drained);
         };
+        const onAbort = () => done(devicesDrained(machineId, deviceIds));
         const onHb = () => {
-          if (devicesDrained(machineId, deviceIds) || closed) done();
+          if (devicesDrained(machineId, deviceIds)) done(true);
+          else if (closed) done(false);
         };
-        const timer = setTimeout(done, maxWaitMs);
+        const timer = setTimeout(() => done(devicesDrained(machineId, deviceIds)), maxWaitMs);
         hbWaiters.add(onHb);
-        signal.addEventListener("abort", done, { once: true });
+        signal.addEventListener("abort", onAbort, { once: true });
       });
     };
 
@@ -2461,6 +2607,7 @@ export async function bootControlRuntime(
               ...job,
               jobId,
               deviceIds,
+              deadlineAt: clock.now() + timeoutMs,
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
               jobToken,
@@ -2685,17 +2832,30 @@ export async function bootControlRuntime(
                   deviceIds: tmDeviceIds,
                   kind: "experiment",
                   commitRef: syncCommitRef,
-                  deadlineAt: Date.now() + syncTimeoutMs,
+                  deadlineAt: clock.now() + syncTimeoutMs,
                   repoUrl,
                   jobToken: prepToken,
                   command: ["true"],
                   ...(prepRuntime ? { runtime: prepRuntime } : {}),
                   env: { THERMITE_JOB_ROLE: "prepare_runtime" },
                 };
+                coordinatorOwnedJobs.add(prepJobId);
+                await rec
+                  .dispatch({
+                    type: "job.dispatched",
+                    jobId: prepJobId,
+                    runId,
+                    laneId: "prepare-runtime",
+                    machineId: tm.machineId,
+                    deviceIds: tmDeviceIds,
+                    kind: "experiment",
+                    deadlineAt: prepPayload.deadlineAt,
+                  })
+                  .catch(() => {});
                 const waiter = waitForJobResult(prepJobId, tm.machineId, syncTimeoutMs, signal);
                 void waiter.catch(() => {});
                 try {
-                  await rawBus.dispatchJob(tm.machineId, prepPayload);
+                  await dispatchToRunner(tm.machineId, prepPayload);
                 } catch (dispatchErr) {
                   const p = pendingJobs.get(prepJobId);
                   if (p) {
@@ -2770,6 +2930,7 @@ export async function bootControlRuntime(
                   })
                   .catch(() => {});
               } finally {
+                coordinatorOwnedJobs.delete(prepJobId);
                 if (prepToken) srv.jobTokens.revoke(prepToken);
                 await realPluginHost?.revokeArtifactPrepTokensForJob(prepJobId).catch(() => {});
               }
@@ -3678,6 +3839,7 @@ export async function bootControlRuntime(
           if (ev.status === "running") {
             ensureAllLanesSpawned(ev.runId);
           } else {
+            runsAwaitingReverify.delete(ev.runId);
             stopRunLoop(ev.runId, ev.status);
             stopBootstrapLoop(ev.runId, ev.status);
             if (ev.status === "completed") {
@@ -3713,6 +3875,8 @@ export async function bootControlRuntime(
           if (postState.runs[ev.runId]?.status === "running") {
             ensureAllLanesSpawned(ev.runId);
           }
+        } else if (ev.type === "machine.wall_checked") {
+          resumeWaitingReverifyRuns(postState);
         } else if (ev.type === "need.resolved") {
           const rec = recordRef;
           const resolvedNeed = postState.needs[ev.needId];
@@ -3724,6 +3888,48 @@ export async function bootControlRuntime(
             ev.resolution === "resume" ||
             ev.resolution === "override";
           if (run?.status === "running") {
+            if (resolvedNeed?.kind === "infra_paused" && isResumeResolution && !closed) {
+              const pinnedAllocs = getMachineAllocations(run.config.resources);
+              const candidates =
+                pinnedAllocs.length > 0
+                  ? pinnedAllocs
+                      .map((a) => postState.machines[a.machineId])
+                      .filter((m): m is MachineState => m !== undefined)
+                  : Object.values(postState.machines);
+              const hasEligible = candidates.some((m) => isMachineEligible(m));
+              const degradedCandidates = candidates.filter(
+                (m) => m.degraded && m.status !== "retired",
+              );
+              if (!hasEligible && degradedCandidates.length > 0) {
+                runsAwaitingReverify.add(runId);
+                void rootScope.spawn(
+                  `infra-reverify:${runId}`,
+                  async () => {
+                    let queuedAny = false;
+                    for (const dm of degradedCandidates) {
+                      try {
+                        await reverifyMachineWall(dm.machineId);
+                        queuedAny = true;
+                      } catch (err) {
+                        log(
+                          `infra_paused auto-reverify failed for machine ${dm.machineId}: ${errMsg(err)}`,
+                        );
+                      }
+                    }
+                    if (!queuedAny && !closed && runsAwaitingReverify.has(runId)) {
+                      runsAwaitingReverify.delete(runId);
+                      startRunLoop(runId);
+                    }
+                  },
+                  {
+                    onError: (err) => {
+                      if (!closed) log(`infra_paused auto-reverify error: ${errMsg(err)}`);
+                    },
+                  },
+                );
+                continue;
+              }
+            }
             const laneId = resolvedNeed?.scope?.laneId;
             if (laneId && isResumeResolution && run.lanes[laneId]?.status !== "paused") {
               ensureLaneSpawned(runId, laneId);
@@ -4032,6 +4238,7 @@ export async function bootControlRuntime(
             const payload: JobDispatchPayload = {
               ...innerJob,
               jobId: innerJobId,
+              deadlineAt: clock.now() + timeoutMs,
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
               jobToken,
@@ -4380,6 +4587,66 @@ export async function bootControlRuntime(
           ? `http://[::1]:${server.port}`
           : server.url;
 
+    // 10b. HIGH-08: Reconcile thermite_machines table with authoritative replayed ControlState & snapshot pre-restart jobs
+    {
+      const bootState = server.record.getState();
+      const dbMachineRows = await sql<{
+        machine_id: string;
+        public_key: string;
+        status: string;
+        wall_passed: boolean;
+      }>`SELECT machine_id, public_key, status, wall_passed FROM thermite_machines`;
+      let retiredMembershipChanged = false;
+      for (const row of dbMachineRows) {
+        const mid = String(row.machine_id);
+        const m = bootState.machines[mid];
+        if (!m) continue;
+        const dbStatus = String(row.status);
+        const dbWallPassed = Boolean(row.wall_passed);
+        if (dbStatus !== m.status || dbWallPassed !== m.wallPassed) {
+          await sql`
+            UPDATE thermite_machines
+            SET status = ${m.status}, wall_passed = ${m.wallPassed}, updated_at = NOW()
+            WHERE machine_id = ${mid}
+          `;
+          if ((dbStatus === "retired") !== (m.status === "retired")) {
+            retiredMembershipChanged = true;
+          }
+        }
+      }
+      if (retiredMembershipChanged) {
+        const syncedRows = await sql<{ machine_id: string; public_key: string }>`
+          SELECT machine_id, public_key FROM thermite_machines WHERE status <> 'retired'
+        `;
+        const syncedRunners: NatsRunnerEntry[] = syncedRows.map((r) => ({
+          machineId: String(r.machine_id),
+          publicKey: String(r.public_key),
+        }));
+        await rawBus
+          .syncUsersConfig({
+            configPath: natsUsersConfigPath,
+            controlPubKey: controlKey.publicKey,
+            systemPubKey: systemKey.publicKey,
+            runners: syncedRunners,
+            includeJetstream: !omitJetstream,
+            fileMode: 0o644,
+          })
+          .catch((err) => {
+            log(`NATS users.conf resync after boot machine reconciliation skipped: ${errMsg(err)}`);
+          });
+        for (const r of syncedRunners) {
+          await rawBus.ensureRunnerConsumer(r.machineId).catch(() => {});
+        }
+      }
+      for (const j of Object.values(bootState.jobs)) {
+        if (j.status === "running" || j.status === "cancelling") {
+          const set = bootOrphanJobsByMachine.get(j.machineId) ?? new Set<string>();
+          set.add(j.jobId);
+          bootOrphanJobsByMachine.set(j.machineId, set);
+        }
+      }
+    }
+
     // 11. Create PluginHost with bound localUrl & register default statistical judge
     const activeCallerGrants = new Set<PolicyGrant>();
     const cloneFrozenGrant = (g: PolicyGrant): PolicyGrant => {
@@ -4594,6 +4861,9 @@ export async function bootControlRuntime(
       }
     }
 
+    // HIGH-08: Immediately revoke any still-within-TTL artifact prep tokens (e.g. thm_ml_v2) for jobs finished before restart.
+    await revokeBootFinishedJobPrepTokens(server.record.getState(), pluginHost, clock.now());
+
     const existing = await sql<CampaignRow>`
       SELECT campaign_id, name, mode, yaml, repo_url FROM thermite_campaigns
     `;
@@ -4648,6 +4918,10 @@ export async function bootControlRuntime(
           hbWaiters.clear();
           for (const probe of selfTestJobs.values()) clearTimeout(probe.timer);
           selfTestJobs.clear();
+          runsAwaitingReverify.clear();
+          bootOrphanJobsByMachine.clear();
+          bootOrphanCancelIds.clear();
+          cancelledJobMirror.clear();
           const slotDones: Promise<void>[] = [];
           for (const slot of runSlots.values()) {
             if (slot.state === "idle") continue;

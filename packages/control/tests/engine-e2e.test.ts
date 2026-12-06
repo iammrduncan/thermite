@@ -1231,9 +1231,10 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
         actor: OWNER,
       });
       await engine.dispatch({
-        type: "machine.status_changed",
+        type: "machine.wall_checked",
         machineId: "m-cb",
-        status: "online",
+        passed: true,
+        proofDigest: "a".repeat(64),
       });
       assert.equal(record.getState().runs["run-cb"]?.status, "running");
 

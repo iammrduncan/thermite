@@ -411,6 +411,14 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
       assert.equal(afterA?.runtimePrepare?.imageDigest, IMG_DIGEST);
       assert.equal(afterA?.runtimePrepare?.artifacts?.[0]?.artifact, "s3/weights-v2");
       assert.ok(afterA?.pendingArtifactSync, "pendingArtifactSync must stay set after failure");
+      // MED-08: pre-baseline prepare_runtime job must be tracked in state.jobs via job.dispatched
+      const trackedPrepJobs = Object.values(rt.server.record.getState().jobs).filter(
+        (j) => j.runId === run.runId && j.laneId === "prepare-runtime",
+      );
+      assert.ok(
+        trackedPrepJobs.length >= 1,
+        "pre-baseline prepare_runtime job must be recorded in state.jobs via job.dispatched",
+      );
 
       const prepEventsA = await sql<{ payload: Record<string, unknown> }>`
         SELECT payload FROM thermite_events
@@ -841,6 +849,92 @@ describe("Runtime prepare honesty, failure stage preservation & activeCampaignRe
       await rt.close();
       await sql.end();
       await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("MED-08: split [prepare_runtime] chunks reassemble cleanly and multi-machine prepareThrottle isolates distinct machines", async () => {
+    let clockMs = 1_720_000_000_000;
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    const ctl = await createControlServer({
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      now: () => clockMs,
+    });
+    try {
+      for (const mid of ["m-a", "m-b"]) {
+        await ctl.record.dispatch({
+          type: "machine.enrolled",
+          machineId: mid,
+          devices: [{ id: "cpu:0", kind: "cpu", name: "CPU", cpuCores: 4 }],
+          wallPlugin: "wall-container",
+          wallVersion: "1.0.0",
+        });
+        await ctl.record.dispatch({
+          type: "machine.wall_checked",
+          machineId: mid,
+          passed: true,
+          proofDigest: "1".repeat(64),
+        });
+      }
+      await ctl.record.dispatch({
+        type: "run.created",
+        runId: "run-split",
+        campaignId: "cmp-split",
+        mode: "hill_climb",
+        config: { mode: "hill_climb", live: true, gitPolicy: { onChampion: "none" } },
+      });
+
+      const jobA = "job:run-split:prep_1_m-a_111";
+      const jobB = "job:run-split:prep_1_m-b_222";
+      // Send a single [prepare_runtime] line split mid-token across TWO chunks on m-a!
+      await bus.publishLive(`t.machine.m-a.job.${jobA}.live`, {
+        jobId: jobA,
+        machineId: "m-a",
+        stream: "stderr",
+        data: "[prepare_runtime] sta",
+      });
+      await bus.publishLive(`t.machine.m-a.job.${jobA}.live`, {
+        jobId: jobA,
+        machineId: "m-a",
+        stream: "stderr",
+        data: `ge=prepare_artifacts artifact=ml/split-model provider=machinelearning-models artifactStage=cached storageTarget=container_volume digest=${DIGEST_A}\n`,
+      });
+      const stAfterA = ctl.record.getState().runs["run-split"];
+      assert.equal(stAfterA?.runtimePrepare?.machineId, "m-a");
+      assert.equal(stAfterA?.runtimePrepare?.artifacts?.[0]?.artifact, "ml/split-model");
+      assert.equal(stAfterA?.runtimePrepare?.artifacts?.[0]?.digest, DIGEST_A);
+      assert.equal(stAfterA?.runtimePrepare?.storageTarget, "container_volume");
+
+      // Interleave m-b without clobbering m-a's throttle entry (distinct runId:machineId keys)
+      clockMs += 100;
+      await bus.publishLive(`t.machine.m-b.job.${jobB}.live`, {
+        jobId: jobB,
+        machineId: "m-b",
+        stream: "stderr",
+        data: `[prepare_runtime] stage=prepare_artifacts artifact=ml/other-model provider=machinelearning-models artifactStage=downloading bytesDone=100 bytesTotal=1000\n`,
+      });
+      // Immediately follow with m-a stage=pulling -> must still retain m-a's artifact list (NOT m-b's!)
+      clockMs += 100;
+      await bus.publishLive(`t.machine.m-a.job.${jobA}.live`, {
+        jobId: jobA,
+        machineId: "m-a",
+        stream: "stdout",
+        data: "[prepare_runtime] stage=pulling image=localhost/split:1\n",
+      });
+      const stAfterBoth = ctl.record.getState().runs["run-split"];
+      assert.equal(stAfterBoth?.runtimePrepare?.machineId, "m-a");
+      assert.equal(stAfterBoth?.runtimePrepare?.stage, "prepare_image");
+      assert.deepEqual(
+        stAfterBoth?.runtimePrepare?.artifacts?.map((a) => a.artifact),
+        ["ml/split-model"],
+      );
+    } finally {
+      await ctl.close();
+      await bus.close();
+      await sql.end();
     }
   });
 });

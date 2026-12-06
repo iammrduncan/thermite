@@ -7,6 +7,7 @@ import {
   RUNTIME_MOUNT_PREFIXES,
 } from "@thermite/core/api";
 import type * as M from "@thermite/core/machine";
+import { DEFAULT_PREWARM_TIMEOUT_MS } from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import type { RunnerJobRuntimeSpec } from "./nats.ts";
 import { spawnInProcessGroup } from "./pgid.ts";
@@ -61,6 +62,7 @@ export type PrepareRuntimeInput = R<{
   runtime?: RunnerJobRuntimeSpec;
   workspaceDir?: string;
   skipImage?: boolean;
+  timeoutMs?: number;
   signal?: AbortSignal;
   onLine?: (stream: "stdout" | "stderr", line: string) => void;
 }>;
@@ -98,6 +100,7 @@ export type RunArtifactOpInput = R<{
   op: P.MachineArtifactOpKind;
   params?: R<Record<string, unknown>>;
   prepToken?: string;
+  timeoutMs?: number;
   signal?: AbortSignal;
   onLine?: (stream: "stdout" | "stderr", line: string) => void;
 }>;
@@ -117,6 +120,11 @@ export type RunArtifactOpResult = R<{
   data?: R<Record<string, unknown>>;
 }>;
 
+export type ManagedOciVolumeInfo = R<{
+  name: string;
+  labels: R<Record<string, string>>;
+}>;
+
 export type RuntimeProvisioner = R<{
   prepare(input: PrepareRuntimeInput): Promise<PreparedRuntime>;
   pruneCache(opts?: PruneCacheOptions): Promise<PruneCacheResult>;
@@ -131,6 +139,7 @@ export type RuntimeProvisioner = R<{
     opts?: R<{ signal?: AbortSignal; onLine?: (line: string) => void }>,
   ): Promise<void>;
   removeVolume(volumeName: string): Promise<void>;
+  listVolumes(filterLabels?: R<Record<string, string>>): Promise<readonly ManagedOciVolumeInfo[]>;
   getArtifactCacheDir(providerId: string): string;
 }>;
 
@@ -226,6 +235,122 @@ function scrubbedBuildEnv(tmpDir: string): Record<string, string> {
     if (v !== undefined) env[k] = v;
   }
   return env;
+}
+
+export async function listManagedOciVolumes(
+  engine: ContainerEngine,
+  exec: ContainerExecRunner,
+  filterLabels?: R<Record<string, string>>,
+  signal?: AbortSignal,
+): Promise<readonly ManagedOciVolumeInfo[]> {
+  const lsArgs = [engine, "volume", "ls"];
+  const entries = Object.entries(filterLabels ?? {}).filter(
+    ([k, v]) => Boolean(k) && !k.includes("\0") && !v.includes("\0"),
+  );
+  if (entries.length > 0) {
+    for (const [k, v] of entries) {
+      lsArgs.push("--filter", `label=${k}=${v}`);
+    }
+  } else {
+    lsArgs.push("--filter", "label=thermite.managed=true");
+  }
+  lsArgs.push("--format", "{{.Name}}");
+  const lsRes = await exec(lsArgs, { timeoutMs: 15_000, signal }).catch(() => null);
+  if (lsRes?.exitCode !== 0 || lsRes.timedOut || lsRes.cancelled) {
+    return [];
+  }
+  const names = [
+    ...new Set(
+      lsRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && isValidSafeVolumeName(s) && !s.includes("..")),
+    ),
+  ];
+  if (names.length === 0) return [];
+  const inspectRes = await exec([engine, "volume", "inspect", ...names], {
+    timeoutMs: 15_000,
+    signal,
+  }).catch(() => null);
+  if (inspectRes?.exitCode !== 0 || inspectRes.timedOut || inspectRes.cancelled) {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(inspectRes.stdout);
+  } catch {
+    return [];
+  }
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object"
+      ? [parsed]
+      : [];
+  const out: ManagedOciVolumeInfo[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const obj = row as Record<string, unknown>;
+    const rawName =
+      typeof obj.Name === "string" ? obj.Name : typeof obj.name === "string" ? obj.name : "";
+    const name = rawName.trim();
+    if (!name || !isValidSafeVolumeName(name) || name.includes("..")) continue;
+    const rawLabels = obj.Labels ?? obj.labels;
+    const labels: Record<string, string> = {};
+    if (rawLabels && typeof rawLabels === "object" && !Array.isArray(rawLabels)) {
+      for (const [k, v] of Object.entries(rawLabels as Record<string, unknown>)) {
+        if (typeof v === "string") labels[k] = v;
+      }
+    }
+    out.push({ name, labels });
+  }
+  return out;
+}
+
+function parsePrepareDedupKey(line: string): string | null {
+  if (!line.startsWith("[prepare_runtime]")) return null;
+  const fields: Record<string, string> = {};
+  for (const tok of line.slice("[prepare_runtime]".length).trim().split(/\s+/)) {
+    const eq = tok.indexOf("=");
+    if (eq > 0) fields[tok.slice(0, eq)] = tok.slice(eq + 1);
+  }
+  const stage = fields.stage;
+  if (!stage) return null;
+  if (stage === "prepare_artifacts") {
+    const artStage = fields.artifactStage;
+    if (artStage === "downloading") return null;
+    if (artStage === "pending" || artStage === "cached" || artStage === "failed") {
+      return `prepare_artifacts|${fields.artifact ?? ""}|${artStage}|${fields.digest ?? ""}`;
+    }
+    return null;
+  }
+  if (
+    stage === "ready" ||
+    stage === "cached" ||
+    stage === "preparing" ||
+    stage === "pulling" ||
+    stage === "building"
+  ) {
+    return `${stage}|${fields.image ?? fields.tag ?? ""}|${fields.digest ?? ""}`;
+  }
+  return null;
+}
+
+function createDedupPrepareEmitter(
+  onLine?: (stream: "stdout" | "stderr", line: string) => void,
+): (stream: "stdout" | "stderr", line: string) => void {
+  let lastPrepareLine: string | null = null;
+  let lastPrepareKey: string | null = null;
+  return (stream, line) => {
+    if (!onLine) return;
+    if (line.startsWith("[prepare_runtime]")) {
+      if (line === lastPrepareLine) return;
+      const key = parsePrepareDedupKey(line);
+      if (key !== null && key === lastPrepareKey) return;
+      lastPrepareLine = line;
+      lastPrepareKey = key;
+    }
+    onLine(stream, line);
+  };
 }
 
 function formatPrepareArtifactsLine(fields: {
@@ -604,6 +729,15 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     }
   }
 
+  async function listVolumes(
+    filterLabels?: R<Record<string, string>>,
+  ): Promise<readonly ManagedOciVolumeInfo[]> {
+    if (opts.wallBoundary === "app") return [];
+    const engine = await detectEngine();
+    if (!engine) return [];
+    return listManagedOciVolumes(engine, exec, filterLabels);
+  }
+
   async function inspectImage(
     engine: ContainerEngine,
     ref: string,
@@ -973,7 +1107,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
   }
 
   async function runArtifactOp(input: RunArtifactOpInput): Promise<RunArtifactOpResult> {
-    const emit = (stream: "stdout" | "stderr", line: string) => input.onLine?.(stream, line);
+    const emit = createDedupPrepareEmitter(input.onLine);
     const signal = input.signal ?? new AbortController().signal;
 
     if (input.op === "set_storage_target") {
@@ -1131,10 +1265,16 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       }
       const storageTarget = await resolveArtifactStorage();
       const engine = opts.wallBoundary === "app" ? null : await detectEngine();
-      const opTimeoutMs =
+      const requestedTimeoutMs =
         typeof input.params?.timeoutMs === "number" && input.params.timeoutMs > 0
           ? input.params.timeoutMs
-          : Math.max(DEFAULT_PREPARE_TIMEOUT_MS, 3_600_000);
+          : Math.max(DEFAULT_PREPARE_TIMEOUT_MS, DEFAULT_PREWARM_TIMEOUT_MS);
+      const opTimeoutMs =
+        typeof input.timeoutMs === "number" &&
+        Number.isFinite(input.timeoutMs) &&
+        input.timeoutMs > 0
+          ? Math.min(requestedTimeoutMs, Math.max(1, Math.round(input.timeoutMs)))
+          : requestedTimeoutMs;
       const ctx = buildPrepareArtifactContext(
         provider.id,
         storageTarget,
@@ -1312,8 +1452,12 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
 
   async function prepare(input: PrepareRuntimeInput): Promise<PreparedRuntime> {
     const rt = input.runtime;
-    const emit = (stream: "stdout" | "stderr", line: string) => input.onLine?.(stream, line);
+    const emit = createDedupPrepareEmitter(input.onLine);
     const signal = input.signal ?? new AbortController().signal;
+    const clampTimeout = (requested: number): number =>
+      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+        ? Math.min(requested, Math.max(1, Math.round(input.timeoutMs)))
+        : requested;
     const tmpfsMb = rt?.tmpfsMb ?? DEFAULT_TMPFS_MB;
     const tmpfsExec = rt?.tmpfsExec ?? false;
     const maxProcs = rt?.maxProcs ?? DEFAULT_MAX_PROCS;
@@ -1342,7 +1486,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
         const engine = input.skipImage ? null : await detectEngine();
         const controlUrl = opts.controlUrl?.trim() || rt?.controlUrl?.trim() || undefined;
         const prepToken = rt?.artifactPrepToken;
-        const stageTimeoutMs = rt?.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS;
+        const stageTimeoutMs = clampTimeout(rt?.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS);
 
         for (const m of requestedMounts) {
           const target = validateMountTarget(m.target, extraMountPrefixes);
@@ -1562,7 +1706,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
       if (!engine) {
         throw new Error("No container engine (podman/docker) available for prepare_runtime");
       }
-      const timeoutMs = rt.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS;
+      const timeoutMs = clampTimeout(rt.prepareTimeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS);
 
       const composeRelease = (releaseImage: () => Promise<void>) => {
         let done = false;
@@ -1764,6 +1908,7 @@ export function createRuntimeProvisioner(opts: RuntimeProvisionerOptions): Runti
     runArtifactOp,
     stageIntoVolume,
     removeVolume,
+    listVolumes,
     getArtifactCacheDir,
   };
 }

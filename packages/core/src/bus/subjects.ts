@@ -30,7 +30,11 @@ export const runNeedSubject = (id: string, st: string) => `t.run.${r(id)}.need.$
 export const machineEventSubject = (id: string, k: string) =>
   `t.machine.${m(id)}.ev.${t(k, "kind")}`;
 export const jobDispatchSubject = (id: string) => `t.machine.${m(id)}.job.dispatch`;
+export const ctrlDispatchSubject = (id: string) => `t.machine.${m(id)}.ctrl.dispatch`;
+export const runnerCtrlJobSubject = ctrlDispatchSubject;
 export const jobResultSubject = (id: string) => `t.machine.${m(id)}.job.result`;
+export const runnerConsumerName = (id: string) => `runner-${m(id)}`;
+export const runnerCtrlConsumerName = (id: string) => `runner-${m(id)}-ctrl`;
 export const runLiveSubject = (id: string, src: string) =>
   `t.run.${r(id)}.live.${t(src, "source")}`;
 export const jobLiveSubject = (mid: string, jid: string) =>

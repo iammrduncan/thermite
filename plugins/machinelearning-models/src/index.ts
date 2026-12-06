@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { ArtifactStorageTarget } from "@thermite/core/machine";
 import type { PluginApi, PluginManifest, PluginSetup } from "@thermite/core/plugin";
@@ -8,6 +9,7 @@ import { registerMlBootstrapExtension } from "./bootstrap.ts";
 import {
   createPrepTokenStore,
   type IssuedPrepToken,
+  PREP_TOKEN_HMAC_SECRET_KEY,
   type PrepTokenScope,
   registerBrokerRoutes,
 } from "./broker.ts";
@@ -104,9 +106,15 @@ export function createMachineLearningModelsPlugin(opts?: MachineLearningModelsPl
     await store.init();
 
     const defaultSettings = parseDefaultsFromSettings(t.settings);
+    let hmacKeyHex = await t.secrets.get(PREP_TOKEN_HMAC_SECRET_KEY);
+    if (!hmacKeyHex || !/^[a-f0-9]{64}$/i.test(hmacKeyHex.trim())) {
+      hmacKeyHex = randomBytes(32).toString("hex");
+      await t.secrets.set(PREP_TOKEN_HMAC_SECRET_KEY, hmacKeyHex);
+    }
     const prepTokens = createPrepTokenStore({
       now: opts?.now,
       rateLimitPerMinute: opts?.rateLimitPerMinute,
+      hmacKey: Buffer.from(hmacKeyHex.trim(), "hex"),
     });
     const hfClientOpts: HfClientOptions = {
       fetch: opts?.fetch,
@@ -161,7 +169,7 @@ export function createMachineLearningModelsPlugin(opts?: MachineLearningModelsPl
       }>[];
     }>;
 
-    const WARMING_STALE_MS = 15 * 60_000;
+    const WARMING_STALE_MS = 65 * 60_000;
     const nowMs = opts?.now ?? Date.now;
     const nowIso = () => (opts?.now ? new Date(opts.now()).toISOString() : undefined);
     const pendingPrewarmJobs = new Map<string, { machineId: string; slug: string }>();

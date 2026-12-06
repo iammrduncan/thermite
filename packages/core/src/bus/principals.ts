@@ -65,6 +65,7 @@ export function runnerPrincipal(machineId: string): NKeyPrincipalSpec {
       `t.machine.${id}.job.result`,
       `t.machine.${id}.job.*.live`,
       ...jsConsumer("JOBS", `runner-${id}`),
+      ...jsConsumer("JOBS", `runner-${id}-ctrl`),
     ],
     [`_INBOX.m.${id}.>`, `t.machine.${id}.cancel`],
   );

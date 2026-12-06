@@ -795,6 +795,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const base = { machineId, name, status, wallPlugin, wallVersion, wallPassed, devices };
     return {
       ...base,
+      ...(l !== undefined ? { degraded: l.degraded } : {}),
+      ...(l?.degradedReason ? { degradedReason: l.degradedReason } : {}),
+      ...(l !== undefined ? { infraCrashStreak: l.infraCrashStreak } : {}),
       ...(transport ? { transport } : {}),
       ...(l?.wallDetail ? { wallDetail: l.wallDetail } : {}),
       ...(l?.wallProofDigest ? { wallProofDigest: l.wallProofDigest } : {}),
@@ -878,6 +881,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                 : {}),
               ...(l.runtimeCapabilities.artifactProviders !== undefined
                 ? { artifactProviders: [...l.runtimeCapabilities.artifactProviders] }
+                : {}),
+              ...(l.runtimeCapabilities.ctrlLane !== undefined
+                ? { ctrlLane: l.runtimeCapabilities.ctrlLane }
                 : {}),
             },
           }
@@ -1195,11 +1201,33 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     return { runId: id, status: s };
   };
   const setMach = async <K extends "draining" | "retired">(machineId: S, status: K) => {
-    const r =
-      await q`UPDATE thermite_machines SET status=${status},updated_at=NOW() WHERE machine_id=${machineId} RETURNING machine_id`;
-    check(r.length, "NOT_FOUND", `Machine "${machineId}" not found.`);
+    const [existing] = await q<{ machine_id: S; status: S }>`
+      SELECT machine_id, status FROM thermite_machines WHERE machine_id = ${machineId}
+    `;
+    check(existing, "NOT_FOUND", `Machine "${machineId}" not found.`);
+    const reportedActive =
+      status === "retired" ? [...(st().machines[machineId]?.reportedActiveJobs ?? [])] : [];
+    const trackedJobIds =
+      status === "retired"
+        ? new Set(
+            Object.values(st().jobs)
+              .filter((j) => j.machineId === machineId && j.status === "running")
+              .map((j) => j.jobId),
+          )
+        : new Set<string>();
     await disp({ type: "machine.status_changed", machineId, status });
-    if (status === "retired") await syncRunners();
+    await q`UPDATE thermite_machines SET status=${status},updated_at=NOW() WHERE machine_id=${machineId}`;
+    if (status === "retired") {
+      if (bus) {
+        for (const jid of reportedActive) {
+          if (!trackedJobIds.has(jid)) {
+            await bus.cancelJob(machineId, jid, "machine_retired").catch(() => {});
+          }
+        }
+        await bus.deleteRunnerConsumer?.(machineId).catch(() => {});
+      }
+      await syncRunners();
+    }
     return { machineId, status };
   };
   const getSet = async (sec?: S) => {
@@ -3253,6 +3281,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         await syncRunners();
       } catch (err) {
         await q`DELETE FROM thermite_machines WHERE machine_id=${machineId}`.catch(() => {});
+        await A.unconsumeJoinToken(q, machineId).catch(() => {});
         throw err;
       }
       const { devices, wallPlugin, wallVersion } = i;
@@ -3388,6 +3417,31 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       };
     },
     "machines.drain": (i) => setMach(i.machineId, "draining"),
+    "machines.undrain": async ({ machineId }, { nowMs }) => {
+      const [row] = await q<{ machine_id: S; status: S }>`
+        SELECT machine_id, status FROM thermite_machines WHERE machine_id = ${machineId}
+      `;
+      const mRow = must(row, `Machine "${machineId}" not found.`);
+      const live = st().machines[machineId];
+      const curStatus = live?.status ?? (mRow.status as M.MachineStatus);
+      check(
+        curStatus !== "retired",
+        "CONFLICT",
+        `Machine "${machineId}" is retired and cannot be undrained.`,
+      );
+      if (curStatus === "online" || curStatus === "offline") {
+        if (mRow.status !== curStatus) {
+          await q`UPDATE thermite_machines SET status=${curStatus},updated_at=NOW() WHERE machine_id=${machineId}`;
+        }
+        return { machineId, status: curStatus };
+      }
+      const lastSeen = live ? (live.lastHeartbeatAt ?? live.enrolledAt) : nowMs;
+      const nextStatus: "online" | "offline" =
+        nowMs - lastSeen <= M.DEFAULT_HEARTBEAT_TIMEOUT_MS ? "online" : "offline";
+      await disp({ type: "machine.status_changed", machineId, status: nextStatus });
+      await q`UPDATE thermite_machines SET status=${nextStatus},updated_at=NOW() WHERE machine_id=${machineId}`;
+      return { machineId, status: nextStatus };
+    },
     "machines.retire": (i) => setMach(i.machineId, "retired"),
     "kb.collections_list": async ({ kind, campaignId }, { grant }) => {
       const cols = await kb.listCollections({ kind, campaignId });

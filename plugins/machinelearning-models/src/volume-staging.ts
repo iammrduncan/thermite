@@ -14,6 +14,72 @@ import { assertSafeRelPath, assertValidSlug, TRUSTED_HF_CDN_HOSTS } from "./ssrf
 
 export const DEFAULT_VOLUME_HELPER_IMAGE = "docker.io/library/node:22-alpine";
 
+export type OciVolumeInfo = Readonly<{
+  name: string;
+  labels: Readonly<Record<string, string>>;
+}>;
+
+export const ML_VOLUME_DISCOVERY_FILTER: Readonly<Record<string, string>> = Object.freeze({
+  "com.usethermite.artifact.provider": "machinelearning-models",
+});
+
+const VALID_MODEL_FORMATS: ReadonlySet<string> = new Set<ModelFormat>([
+  "gguf",
+  "safetensors",
+  "mlx",
+  "tffp6",
+  "pickle_legacy",
+  "mixed",
+  "unknown",
+]);
+
+export function parseTrackedVolumeFromOci(
+  vol: OciVolumeInfo,
+  nowMs: number,
+): TrackedVolumeRecord | null {
+  const volumeName = vol.name?.trim();
+  if (!volumeName || !isValidSafeVolumeName(volumeName)) return null;
+  const labels = vol.labels ?? {};
+  const provider = labels["com.usethermite.artifact.provider"]?.trim();
+  const rawSlug = labels["com.usethermite.artifact.slug"]?.trim();
+  if (!rawSlug) return null;
+  if (provider && provider !== "machinelearning-models") return null;
+  if (!provider && !rawSlug.startsWith("ml/")) return null;
+  let slug: string;
+  try {
+    slug = assertValidSlug(rawSlug);
+  } catch {
+    return null;
+  }
+  const digest =
+    labels["com.usethermite.artifact.digest"]?.trim() ||
+    `sha256:${createHash("sha256").update(volumeName).digest("hex")}`;
+  const rawSize = Number(labels["com.usethermite.artifact.sizeBytes"] ?? "0");
+  const sizeBytes = Number.isFinite(rawSize) && rawSize >= 0 ? Math.round(rawSize) : 0;
+  const rawFormat = labels["com.usethermite.artifact.format"]?.trim();
+  const format: ModelFormat =
+    rawFormat && VALID_MODEL_FORMATS.has(rawFormat) ? (rawFormat as ModelFormat) : "unknown";
+  const revision = labels["com.usethermite.artifact.revision"]?.trim() || undefined;
+  const hasPickleWeights = labels["com.usethermite.artifact.hasPickleWeights"] === "true";
+  const rawVerifiedAt = labels["com.usethermite.artifact.verifiedAt"]?.trim();
+  const verifiedAt =
+    rawVerifiedAt && Number.isFinite(Date.parse(rawVerifiedAt))
+      ? rawVerifiedAt
+      : new Date(nowMs).toISOString();
+  return {
+    slug,
+    volumeName,
+    digest,
+    ...(revision ? { revision } : {}),
+    format,
+    hasPickleWeights,
+    sizeBytes,
+    pinned: false,
+    verifiedAt,
+    lastUsedAt: nowMs,
+  };
+}
+
 export type TrackedVolumeRecord = Readonly<{
   slug: string;
   volumeName: string;
@@ -380,11 +446,17 @@ export async function stageArtifactIntoVolume(
   const totalBytes = safeFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
   const nowIso = new Date().toISOString();
 
+  const revisionLabel = (spec.commitSha ?? spec.revision)?.trim();
   const labels: Record<string, string> = {
+    "thermite.managed": "true",
     "com.usethermite.artifact.provider": "machinelearning-models",
     "com.usethermite.artifact.slug": validSlug,
     "com.usethermite.artifact.digest": spec.digest,
     "com.usethermite.artifact.sizeBytes": String(totalBytes),
+    "com.usethermite.artifact.format": spec.format,
+    ...(revisionLabel ? { "com.usethermite.artifact.revision": revisionLabel } : {}),
+    "com.usethermite.artifact.hasPickleWeights": spec.hasPickleWeights ? "true" : "false",
+    "com.usethermite.artifact.verifiedAt": nowIso,
   };
 
   // Security invariant: prepToken is ONLY in stdinJson (and ONLY when useBrokerResolve is enabled), NEVER in argv or env!
@@ -441,6 +513,18 @@ export function createVolumeInventory(opts?: { maxCacheGb?: number; now?: () => 
       throw new ThermiteError("VALIDATION_ERROR", `Invalid volume name "${rec.volumeName}".`);
     }
     volumes.set(rec.slug, rec);
+  }
+
+  function hydrate(records: readonly TrackedVolumeRecord[]): number {
+    let added = 0;
+    for (const rec of records) {
+      if (!isValidSafeVolumeName(rec.volumeName)) continue;
+      if (!volumes.has(rec.slug)) {
+        volumes.set(rec.slug, rec);
+        added += 1;
+      }
+    }
+    return added;
   }
 
   function get(slug: string): TrackedVolumeRecord | undefined {
@@ -543,6 +627,7 @@ export function createVolumeInventory(opts?: { maxCacheGb?: number; now?: () => 
   return {
     now,
     record,
+    hydrate,
     get,
     acquireRef,
     getActiveRefCount,

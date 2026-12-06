@@ -295,3 +295,271 @@ test("createRunnerWorker backs off on repeated pullJob errors, resets streak on 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("HIGH-09: processOne keeps JetStream lease alive via working() periodically and stops cleanly before ack", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-worker-lease-"));
+  try {
+    let workingCalls = 0;
+    let ackCalled = false;
+    let workingAfterAck = 0;
+    const baseWall = createHostTestWallPlugin();
+    const slowWall: WallPlugin = {
+      ...baseWall,
+      async createZone(spec) {
+        const zone = await baseWall.createZone(spec);
+        return {
+          ...zone,
+          async exec() {
+            await new Promise((r) => setTimeout(r, 140));
+            return { exitCode: 0, signal: null, stdout: "", stderr: "" };
+          },
+        };
+      },
+    };
+    const worker = createRunnerWorker({
+      machineId: "m-lease-1",
+      bus: createNoopBus(),
+      wall: slowWall,
+      devicePlugins: [],
+      workRoot: join(dir, "work"),
+      workingLeaseIntervalMs: 30,
+    });
+
+    const pulled = {
+      job: {
+        jobId: "job-lease-1",
+        runId: "run-lease",
+        kind: "measure" as const,
+        deviceIds: [],
+        deadlineAt: Date.now() + 10_000,
+        command: ["true"],
+      },
+      working: () => {
+        if (ackCalled) workingAfterAck += 1;
+        else workingCalls += 1;
+      },
+      ack: async () => {
+        ackCalled = true;
+      },
+    };
+    const res = await worker.processOne(pulled);
+    assert.equal(res.outcome, "ok");
+    assert.equal(ackCalled, true);
+    assert.ok(workingCalls >= 3, `expected >= 3 working() lease pings, got ${workingCalls}`);
+
+    const countAtAck = workingCalls;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(workingAfterAck, 0, "working() must never fire after ack()");
+    assert.equal(workingCalls, countAtAck);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HIGH-09: split -ctrl lane executes self_test concurrently without head-of-line blocking behind a running experiment job", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-worker-ctrl-lane-"));
+  try {
+    let releaseExperiment: () => void = () => {};
+    let markExpStarted: () => void = () => {};
+    const expRunning = new Promise<void>((r) => {
+      markExpStarted = r;
+    });
+    const expGate = new Promise<void>((r) => {
+      releaseExperiment = r;
+    });
+
+    const baseWall = createHostTestWallPlugin();
+    const blockingWall: WallPlugin = {
+      ...baseWall,
+      async createZone(spec) {
+        const zone = await baseWall.createZone(spec);
+        return {
+          ...zone,
+          async exec() {
+            markExpStarted?.();
+            await expGate;
+            return { exitCode: 0, signal: null, stdout: "", stderr: "" };
+          },
+        };
+      },
+    };
+
+    const publishedIds: string[] = [];
+    let expDispatched = false;
+    let ctrlDispatched = false;
+    let resolveSelfTestDone: (() => void) | null = null;
+    const selfTestDone = new Promise<void>((r) => {
+      resolveSelfTestDone = r;
+    });
+
+    const dualBus = {
+      ...createNoopBus(),
+      async pullJob(timeoutMs = 50) {
+        if (!expDispatched) {
+          expDispatched = true;
+          return {
+            job: {
+              jobId: "job-exp-blocking",
+              runId: "run-ctrl-test",
+              kind: "experiment" as const,
+              deviceIds: [],
+              deadlineAt: Date.now() + 10_000,
+              command: ["true"],
+            },
+            ack: async () => {},
+          };
+        }
+        await new Promise((r) => setTimeout(r, Math.min(timeoutMs, 20)));
+        return null;
+      },
+      async pullCtrlJob(timeoutMs = 50) {
+        if (expDispatched && !ctrlDispatched) {
+          await expRunning;
+          ctrlDispatched = true;
+          return {
+            job: {
+              jobId: "job-ctrl-selftest",
+              runId: "system",
+              kind: "self_test" as const,
+              deviceIds: [],
+              deadlineAt: Date.now() + 10_000,
+            },
+            ack: async () => {},
+          };
+        }
+        await new Promise((r) => setTimeout(r, Math.min(timeoutMs, 20)));
+        return null;
+      },
+      async publishJobResult(result: { jobId: string }) {
+        publishedIds.push(result.jobId);
+        if (result.jobId === "job-ctrl-selftest") resolveSelfTestDone?.();
+      },
+    } as RunnerBus;
+
+    const worker = createRunnerWorker({
+      machineId: "m-ctrl-lane-1",
+      bus: dualBus,
+      wall: blockingWall,
+      devicePlugins: [],
+      workRoot: join(dir, "work"),
+      heartbeatIntervalMs: 60_000,
+      pollTimeoutMs: 25,
+    });
+
+    await worker.start();
+    try {
+      const hb = await worker.emitHeartbeat();
+      assert.equal(hb.runtimeCapabilities?.ctrlLane, true);
+      await Promise.race([
+        selfTestDone,
+        new Promise<never>((_, rej) =>
+          setTimeout(
+            () => rej(new Error("self_test head-of-line blocked behind experiment job")),
+            1_500,
+          ),
+        ),
+      ]);
+      // self_test MUST complete while experiment is still blocked!
+      assert.deepEqual(publishedIds, ["job-ctrl-selftest"]);
+      releaseExperiment?.();
+      const waitEnd = Date.now() + 1_500;
+      while (!publishedIds.includes("job-exp-blocking") && Date.now() < waitEnd) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.deepEqual(publishedIds, ["job-ctrl-selftest", "job-exp-blocking"]);
+    } finally {
+      releaseExperiment?.();
+      await worker.stop();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("MED-02: worker clamps runtime prepareTimeoutMs and artifact_op timeoutMs to job deadlineAt - now", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-worker-deadline-"));
+  try {
+    let seenPrepareTimeout: number | undefined;
+    let seenOpTimeout: number | undefined;
+    const fixedNow = 1_700_000_000_000;
+
+    const spyProvisioner = {
+      async prepare(input: { runtime?: { prepareTimeoutMs?: number }; timeoutMs?: number }) {
+        seenPrepareTimeout = input.timeoutMs ?? input.runtime?.prepareTimeoutMs;
+        return {
+          cacheHit: true,
+          mounts: [],
+          env: {},
+          tmpfsMb: 256,
+          tmpfsExec: false,
+          maxProcs: 64,
+          release: async () => {},
+        };
+      },
+      async pruneCache() {
+        return { reclaimedBytes: 0, cacheUsedBytes: 0, prunedRefs: [] };
+      },
+      async listArtifacts() {
+        return [];
+      },
+      async getCapabilities() {
+        return { containerEngine: "none" as const };
+      },
+      async detectEngine() {
+        return null;
+      },
+      async runArtifactOp(input: { params?: Record<string, unknown>; timeoutMs?: number }) {
+        seenOpTimeout =
+          input.timeoutMs ??
+          (typeof input.params?.timeoutMs === "number" ? input.params.timeoutMs : undefined);
+        return { ok: true };
+      },
+      async stageIntoVolume() {},
+      async removeVolume() {},
+      getArtifactCacheDir: () => join(dir, "art"),
+    };
+
+    const worker = createRunnerWorker({
+      machineId: "m-deadline-1",
+      bus: createNoopBus(),
+      wall: createHostTestWallPlugin(),
+      devicePlugins: [],
+      workRoot: join(dir, "work"),
+      now: () => fixedNow,
+      runtimeProvisioner: spyProvisioner as never,
+    });
+
+    await worker.processOne({
+      job: {
+        jobId: "job-prep-clamp",
+        runId: "run-clamp",
+        kind: "measure",
+        deviceIds: [],
+        deadlineAt: fixedNow + 2_500,
+        runtime: { prepareTimeoutMs: 600_000 },
+        command: ["true"],
+      },
+      ack: async () => {},
+    });
+    assert.equal(seenPrepareTimeout, 2_500);
+
+    await worker.processOne({
+      job: {
+        jobId: "job-op-clamp",
+        runId: "system",
+        kind: "artifact_op",
+        deviceIds: [],
+        deadlineAt: fixedNow + 4_000,
+        artifactOp: {
+          providerId: "machinelearning-models",
+          op: "prewarm",
+          params: { artifact: "ml/demo", timeoutMs: 3_600_000 },
+        },
+      },
+      ack: async () => {},
+    });
+    assert.equal(seenOpTimeout, 4_000);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

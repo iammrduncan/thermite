@@ -252,6 +252,13 @@ describe("machinelearning-models runner fetcher, CAS cache, volume staging & loc
       assert.equal(stageSpec.argv.join(" ").includes(fakePrepToken), false);
       assert.equal(JSON.stringify(stageSpec.env ?? {}).includes(fakePrepToken), false);
       assert.ok(stageSpec.stdinJson?.includes(fakePrepToken));
+      // HIGH-07: newly staged volumes carry thermite.managed=true + metadata labels for startup rediscovery
+      assert.equal(stageSpec.labels["thermite.managed"], "true");
+      assert.equal(stageSpec.labels["com.usethermite.artifact.provider"], "machinelearning-models");
+      assert.equal(stageSpec.labels["com.usethermite.artifact.format"], "gguf");
+      assert.equal(stageSpec.labels["com.usethermite.artifact.revision"], COMMIT_A);
+      assert.equal(stageSpec.labels["com.usethermite.artifact.hasPickleWeights"], "false");
+      assert.ok(stageSpec.labels["com.usethermite.artifact.verifiedAt"]);
 
       // Verify deterministic volume naming
       assert.equal(
@@ -694,6 +701,113 @@ describe("machinelearning-models runner fetcher, CAS cache, volume staging & loc
           ),
         /ECONNREFUSED/,
       );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("HIGH-07 & MED-08: container_volume rediscovers pre-existing OCI volumes on fresh runner restart, supports prune, stamps metadata labels, and emits progress once", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "th-ml-rediscover-"));
+    try {
+      const digestA = `sha256:${"a".repeat(64)}`;
+      const digestB = `sha256:${"b".repeat(64)}`;
+      const volA = volumeNameForDigest(digestA);
+      const volB = volumeNameForDigest(digestB);
+      const liveOciVolumes = new Map<string, Record<string, string>>([
+        [
+          volA,
+          {
+            "thermite.managed": "true",
+            "com.usethermite.artifact.provider": "machinelearning-models",
+            "com.usethermite.artifact.slug": "ml/preexisting-v2",
+            "com.usethermite.artifact.digest": digestA,
+            "com.usethermite.artifact.sizeBytes": "4096",
+            "com.usethermite.artifact.format": "gguf",
+            "com.usethermite.artifact.revision": COMMIT_A,
+            "com.usethermite.artifact.hasPickleWeights": "false",
+            "com.usethermite.artifact.verifiedAt": "2026-12-05T00:00:00.000Z",
+          },
+        ],
+        [
+          // Pre-upgrade volume carrying only the original 4 labels (no thermite.managed/format/verifiedAt)
+          volB,
+          {
+            "com.usethermite.artifact.provider": "machinelearning-models",
+            "com.usethermite.artifact.slug": "ml/preexisting-legacy",
+            "com.usethermite.artifact.digest": digestB,
+            "com.usethermite.artifact.sizeBytes": "2048",
+          },
+        ],
+      ]);
+
+      let listVolumesCalls = 0;
+      const removedVolumes: string[] = [];
+
+      // Simulate a brand-new runner startup (fresh empty in-memory VolumeInventory!)
+      const restartedProvider = createRunnerArtifactProvider({
+        workRoot: dir,
+        machineId: "m-restart-1",
+        storageTarget: "container_volume",
+        listVolumes: async () => {
+          listVolumesCalls += 1;
+          return [...liveOciVolumes.entries()].map(([name, labels]) => ({ name, labels }));
+        },
+        removeVolume: async (name) => {
+          removedVolumes.push(name);
+          liveOciVolumes.delete(name);
+        },
+      });
+
+      // Very first heartbeat listArtifacts() MUST return both previously staged volumes!
+      const firstHeartbeatList = await restartedProvider.listArtifacts();
+      assert.equal(listVolumesCalls, 1);
+      assert.equal(firstHeartbeatList.length, 2);
+      const itemA = firstHeartbeatList.find((a) => a.name === "ml/preexisting-v2");
+      const itemB = firstHeartbeatList.find((a) => a.name === "ml/preexisting-legacy");
+      assert.ok(itemA && itemB);
+      assert.equal(itemA.digest, digestA);
+      assert.equal(itemA.format, "gguf");
+      assert.equal(itemA.revision, COMMIT_A);
+      assert.equal(itemA.sizeBytes, 4096);
+      assert.equal(itemB.digest, digestB);
+      assert.equal(itemB.sizeBytes, 2048);
+
+      // prepareArtifact hits rediscovered cache with zero re-stage AND emits progress via onProgress ONLY (not double onLine!)
+      const progressEvents: string[] = [];
+      const lineEvents: string[] = [];
+      const prepHit = await restartedProvider.prepareArtifact?.(
+        {
+          jobId: "job-hit-after-restart",
+          storageTarget: "container_volume",
+          mount: {
+            artifact: "ml/preexisting-v2",
+            target: "/models/preexisting-v2",
+            provider: "machinelearning-models",
+            digest: digestA,
+          },
+        },
+        {
+          signal: new AbortController().signal,
+          onProgress: (p) => progressEvents.push(p.stage),
+          onLine: (line) => lineEvents.push(line),
+        },
+      );
+      assert.ok(prepHit);
+      assert.equal(prepHit.cacheHit, true);
+      assert.equal(prepHit.volumeName, volA);
+      assert.deepEqual(progressEvents, ["cached"]);
+      assert.deepEqual(
+        lineEvents,
+        [],
+        "emitProgress must not double-emit to onLine when onProgress is provided",
+      );
+      await prepHit.release();
+
+      // pruneCache can reclaim pre-restart volumes cleanly!
+      const pruned = await restartedProvider.pruneCache?.({ all: true });
+      assert.ok(pruned);
+      assert.equal(pruned.reclaimedBytes, 6144);
+      assert.deepEqual([...removedVolumes].sort(), [volA, volB].sort());
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

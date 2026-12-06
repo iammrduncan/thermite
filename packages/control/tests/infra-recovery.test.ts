@@ -933,4 +933,215 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("HIGH-03 / HIGH-09 / MED-01: degradedReason exposed, infra_paused resolve auto-queues ctrl-lane reverify without no_machine, and heartbeat cancel mirror re-emits cancel", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thm-p2-infra-"));
+    const sql = await createTestPgSql();
+    const bus = createTestBus();
+    let nowMs = 1_750_000_000_000;
+    const clock = {
+      now: () => nowMs,
+      sleep: async () => false,
+    };
+    const harness: HarnessPlugin = {
+      id: "mock-p2-infra",
+      name: "Mock P2 Infra",
+      version: "1.0.0",
+      capabilities: {
+        tools: "host_fn",
+        steering: "none",
+        durableResume: false,
+        interactiveTerminal: false,
+        supportsResearch: false,
+        compactionControl: "native_only",
+      },
+      supportsAuth: () => true,
+      openSession: async (spec) => ({
+        sessionId: spec.sessionId,
+        async *runTurn() {
+          yield { type: "turn_end", stopReason: "end_turn" };
+        },
+        steer: async () => ({ id: "st", mode: "queued" }),
+        cancel: async () => {},
+        close: async () => {},
+      }),
+    };
+    const rt = await bootControlRuntime({
+      dataDir: dir,
+      sql,
+      bus,
+      clock,
+      harness,
+      port: 0,
+      host: "127.0.0.1",
+      noAuthLoopback: true,
+      autoResumeRuns: false,
+      trialPollMs: 50,
+    });
+    try {
+      assert.ok(rt.server.providerStore);
+      const prov = await rt.server.providerStore.connectProvider({
+        id: "prv_p2_infra",
+        kind: "ollama",
+        name: "Test Ollama",
+        authKind: "local_http",
+        apiShape: "openai_chat",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        config: { defaultModel: "test-model", modelIds: ["test-model"] },
+        enabled: true,
+      });
+      await rt.server.providerStore.setWorkspaceDefaultProviderId(prov.id);
+      const auth = ownerAuth();
+      const tok = await rt.server.door.execute(
+        "machines.token_create",
+        { label: "gpu-ctrl", ttlSeconds: 300 },
+        auth,
+      );
+      const enrolled = await rt.server.door.execute(
+        "machines.enroll",
+        {
+          token: tok.token,
+          publicKey: createUser().getPublicKey(),
+          name: "gpu-ctrl",
+          wallPlugin: "wall-host",
+          wallVersion: "1.0.0",
+          devices: [{ id: "cpu-0", kind: "cpu", name: "CPU 0", cpuCores: 4 }],
+        },
+        auth,
+      );
+      const mid = enrolled.machineId;
+      const runnerPort = bus.createRunnerPort(mid);
+      const selfTestJobIds: string[] = [];
+
+      // Heartbeat advertising ctrlLane: true -> triggers initial wall probe on ctrl lane!
+      await runnerPort.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: [],
+        runtimeCapabilities: { ctrlLane: true },
+      });
+      const initialProbe = await runnerPort.pullCtrlJob(2_000);
+      assert.ok(initialProbe && initialProbe.job.kind === "self_test");
+      assert.equal(
+        bus.dispatchedLanes.get(initialProbe.job.jobId),
+        "ctrl",
+        "self_test must route to ctrl lane when runner advertises ctrlLane: true",
+      );
+      await initialProbe.ack();
+      await runnerPort.publishJobResult({
+        jobId: initialProbe.job.jobId,
+        machineId: mid,
+        outcome: "ok",
+        artifactsDigest: "a".repeat(64),
+      });
+      await waitFor(() => rt.server.record.getState().machines[mid]?.wallPassed === true);
+
+      // Create run and trip Breaker 1 (3 crash_infra)
+      const cmp = await rt.server.door.execute(
+        "campaigns.create",
+        { name: "matmul-cpu", yaml: MATMUL_CPU_SAMPLE_YAML },
+        auth,
+      );
+      await rt.server.record.dispatch({
+        type: "run.created",
+        runId: "run-p2-deg",
+        campaignId: cmp.campaignId,
+        mode: "hill_climb",
+        repoId: "matmul-cpu",
+        campaignYaml: MATMUL_CPU_SAMPLE_YAML,
+        config: {
+          mode: "hill_climb",
+          live: false,
+          gitPolicy: { onChampion: "none" },
+          resources: { machineId: mid },
+        },
+      });
+      for (let i = 1; i <= 3; i += 1) {
+        const jid = `job:run-p2-deg:crash-${i}`;
+        await rt.server.record.dispatch({
+          type: "job.dispatched",
+          jobId: jid,
+          runId: "run-p2-deg",
+          laneId: "lane-1",
+          machineId: mid,
+          deviceIds: ["cpu-0"],
+          kind: "measure",
+          deadlineAt: nowMs + 60_000,
+        });
+        await rt.server.record.dispatch({
+          type: "job.finished",
+          jobId: jid,
+          runId: "run-p2-deg",
+          machineId: mid,
+          outcome: "crash_infra",
+          error: "cuda init failed: ECC error",
+        });
+      }
+      const machDetail = await rt.server.door.execute("machines.get", { machineId: mid }, auth);
+      assert.equal(machDetail.degraded, true);
+      assert.match(machDetail.degradedReason ?? "", /3 consecutive infra crashes.*ECC error/i);
+      assert.equal(machDetail.infraCrashStreak, 3);
+      assert.equal(machDetail.runtimeCapabilities?.ctrlLane, true);
+
+      const infraNeed = Object.values(rt.server.record.getState().needs).find(
+        (n) => n.runId === "run-p2-deg" && n.kind === "infra_paused" && n.status === "open",
+      );
+      assert.ok(infraNeed);
+
+      // Resolve infra_paused with approve -> Control MUST auto-queue reverifyMachineWall on ctrl lane instead of bouncing into no_machine!
+      await rt.server.door.execute(
+        "needs.resolve",
+        { needId: infraNeed.needId, runId: "run-p2-deg", resolution: "approve" },
+        auth,
+      );
+      const reverifyProbe = await runnerPort.pullCtrlJob(2_000);
+      assert.ok(
+        reverifyProbe && reverifyProbe.job.kind === "self_test",
+        "resolving infra_paused on degraded pool must auto-queue self_test reverify",
+      );
+      selfTestJobIds.push(reverifyProbe.job.jobId);
+      assert.equal(bus.dispatchedLanes.get(reverifyProbe.job.jobId), "ctrl");
+      // Must NOT have opened a no_machine Need!
+      const noMachineNeed = Object.values(rt.server.record.getState().needs).find(
+        (n) => n.runId === "run-p2-deg" && n.kind === "custom" && n.status === "open",
+      );
+      assert.equal(noMachineNeed, undefined, "must not bounce straight into no_machine");
+
+      // Passing self_test clears degraded + degradedReason cleanly
+      await reverifyProbe.ack();
+      await runnerPort.publishJobResult({
+        jobId: reverifyProbe.job.jobId,
+        machineId: mid,
+        outcome: "ok",
+        artifactsDigest: "b".repeat(64),
+      });
+      await waitFor(() => rt.server.record.getState().machines[mid]?.degraded === false);
+      const recoveredDetail = await rt.server.door.execute(
+        "machines.get",
+        { machineId: mid },
+        auth,
+      );
+      assert.equal(recoveredDetail.degraded, false);
+      assert.equal(recoveredDetail.degradedReason, undefined);
+
+      // MED-01 heartbeat cancel mirror: when runner reports an already-finished or cancelling job in activeJobs, Control re-emits cancelJob!
+      const cancelsBefore = bus.cancels.length;
+      nowMs += 5_000;
+      await runnerPort.publishHeartbeat({
+        devices: [{ id: "cpu-0", drained: true }],
+        activeJobs: ["job:run-p2-deg:crash-3"],
+      });
+      await waitFor(() =>
+        bus.cancels
+          .slice(cancelsBefore)
+          .some((c) => c.machineId === mid && c.jobId === "job:run-p2-deg:crash-3"),
+      );
+
+      await rt.server.door.execute("runs.close", { runId: "run-p2-deg", reason: "done" }, auth);
+    } finally {
+      await rt.close();
+      await bus.close();
+      await sql.end();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

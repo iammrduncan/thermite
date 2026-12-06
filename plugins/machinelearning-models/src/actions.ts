@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { definePluginAction } from "@thermite/core/api";
 import { ThermiteError } from "@thermite/core/errors";
+import { DEFAULT_PREWARM_TIMEOUT_MS, PREP_TOKEN_GRACE_MS } from "@thermite/core/machine";
 import type { PluginApi } from "@thermite/core/plugin";
 import type { PolicyGrant } from "@thermite/core/policy";
 import { z } from "zod";
@@ -119,13 +120,17 @@ export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): v
     hasPickleWeights: boolean;
     idempotencyKey?: string;
   }): Promise<string> {
+    const prewarmTimeoutMs = DEFAULT_PREWARM_TIMEOUT_MS;
     const issued = spec.revision
-      ? prepTokens.issue({
-          jobId: spec.jobId,
-          machineId: spec.machineId,
-          artifactSlugs: [spec.slug],
-          commitShas: [spec.revision],
-        })
+      ? prepTokens.issue(
+          {
+            jobId: spec.jobId,
+            machineId: spec.machineId,
+            artifactSlugs: [spec.slug],
+            commitShas: [spec.revision],
+          },
+          prewarmTimeoutMs + PREP_TOKEN_GRACE_MS,
+        )
       : undefined;
     let res: Awaited<ReturnType<PluginApi["dispatchMachineArtifactOp"]>>;
     try {
@@ -133,6 +138,7 @@ export function registerModelActions(t: PluginApi, opts: ModelActionsOptions): v
         jobId: spec.jobId,
         machineId: spec.machineId,
         op: "prewarm",
+        timeoutMs: prewarmTimeoutMs,
         params: {
           slug: spec.slug,
           ...(spec.source ? { source: spec.source } : {}),

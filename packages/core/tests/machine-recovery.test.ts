@@ -244,3 +244,49 @@ test("job.finished surfaces sanitized human-readable error in infra_paused need 
   assert.ok(!job3.error.includes("demo_secret_val"), "JobState.error must redact URL credentials");
   assert.ok(!job3.error.includes("demo_bearer_val"), "JobState.error must redact Bearer tokens");
 });
+
+test("HIGH-03 / HIGH-10: Breaker 1 sets degradedReason, undrain (status_changed online) preserves degraded, and wall_checked(passed: true) clears it", () => {
+  const { state: degraded, now } = degradeMachine(
+    setupMachineAndRun(),
+    "cuda driver OOM while starting job",
+    "aabbccddeeff00112233445566778899",
+  );
+  assert.equal(degraded.machines.m1?.degraded, true);
+  assert.match(
+    degraded.machines.m1?.degradedReason ?? "",
+    /3 consecutive infra crashes.*cuda driver OOM/i,
+  );
+
+  // Drain -> undrain (machine.status_changed -> online) MUST preserve degraded & degradedReason (Decision #3).
+  const drained = step(
+    degraded,
+    { type: "machine.status_changed", machineId: "m1", status: "draining" },
+    now + 10,
+  ).state;
+  assert.equal(drained.machines.m1?.status, "draining");
+  assert.equal(drained.machines.m1?.degraded, true);
+  assert.ok(drained.machines.m1?.degradedReason);
+
+  const undrained = step(
+    drained,
+    { type: "machine.status_changed", machineId: "m1", status: "online" },
+    now + 20,
+  ).state;
+  assert.equal(undrained.machines.m1?.status, "online");
+  assert.equal(undrained.machines.m1?.degraded, true);
+  assert.ok(
+    undrained.machines.m1?.degradedReason,
+    "undrain must NOT clear degradedReason before wall_checked(passed: true)",
+  );
+  assert.equal(isMachineEligible(undrained.machines.m1), false);
+
+  // Only passing wall_checked clears degraded & degradedReason.
+  const recovered = step(
+    undrained,
+    { type: "machine.wall_checked", machineId: "m1", passed: true, proofDigest: "f".repeat(64) },
+    now + 30,
+  ).state;
+  assert.equal(recovered.machines.m1?.degraded, false);
+  assert.equal(recovered.machines.m1?.degradedReason, undefined);
+  assert.equal(isMachineEligible(recovered.machines.m1), true);
+});

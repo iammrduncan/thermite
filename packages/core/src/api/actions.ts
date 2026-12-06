@@ -564,6 +564,7 @@ export const MachineRuntimeCapabilitiesSchema = o({
   artifactCacheUsedBytes: uInt,
   artifactCacheLimitBytes: uInt,
   artifactProviders: oss,
+  ctrlLane: ob,
 });
 export const MachineArtifactInfoSchema = o({
   name: s,
@@ -870,6 +871,9 @@ const devs = arr(Dev);
 const mBase = { machineId: s, name: s, status: MachSt, ...wall, wallPassed: b, devices: devs };
 const Mach = o({
   ...mBase,
+  degraded: ob,
+  degradedReason: opt,
+  infraCrashStreak: uInt,
   transport: s.max(64).optional(),
   wallDetail: opt,
   wallProofDigest: opt,
@@ -1305,6 +1309,7 @@ const enO = o({
   busCaPem: opt,
 });
 const drO = o({ machineId: s, status: lit("draining") });
+const udO = o({ machineId: s, status: e(["online", "offline"]) });
 const rtO = o({ machineId: s, status: lit("retired") });
 const kcI = o({ kind: KbKind.optional(), campaignId: opt });
 const kcO = o({ collections: arr(KbCol) });
@@ -1671,6 +1676,12 @@ export const CORE_ACTIONS = [
     masO,
   ),
   idem("machines.drain", `POST ${MP}/drain|compute:manage|Drain compute machine.`, mWhy, drO),
+  idem(
+    "machines.undrain",
+    `POST ${MP}/undrain|compute:manage|Restore a draining compute machine to online or offline without clearing degraded state.`,
+    mWhy,
+    udO,
+  ),
   ds("machines.retire", `DELETE ${MP}|compute:manage|Retire compute machine.`, mWhy, rtO),
   ro("kb.collections_list", "GET /kb/collections|runs:read|List KB collections.", kcI, kcO),
   act("kb.collection_create", "POST /kb/collections|runs:write|Create KB collection.", knI, KbCol),

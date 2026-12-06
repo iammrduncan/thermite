@@ -510,7 +510,7 @@ test("JETSTREAM_STREAMS and CORE_NATS_SUBJECTS match section 1.1 contract exactl
 
   assert.deepEqual(JETSTREAM_STREAMS.JOBS, {
     name: "JOBS",
-    subjects: ["t.machine.*.job.dispatch", "t.machine.*.job.result"],
+    subjects: ["t.machine.*.job.dispatch", "t.machine.*.ctrl.dispatch", "t.machine.*.job.result"],
     retention: "workqueue",
     storage: "file",
     discard: "new",
@@ -592,6 +592,9 @@ test("two-account 5-principal security matrix enforces least-privilege boundarie
     "$JS.API.CONSUMER.INFO.JOBS.runner-m1",
     "$JS.API.CONSUMER.MSG.NEXT.JOBS.runner-m1",
     "$JS.ACK.JOBS.runner-m1.1.1",
+    "$JS.API.CONSUMER.INFO.JOBS.runner-m1-ctrl",
+    "$JS.API.CONSUMER.MSG.NEXT.JOBS.runner-m1-ctrl",
+    "$JS.ACK.JOBS.runner-m1-ctrl.1.1",
   ]) {
     assert.equal(isPrincipalAllowed(runner, "publish", okPub), true, `runner allow pub ${okPub}`);
   }

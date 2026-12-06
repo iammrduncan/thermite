@@ -56,7 +56,7 @@ describe("normalizeStreamSpec, mergeStreamOverride & diffStreamConfig", () => {
     });
     assert.deepEqual(JOBS, {
       name: "JOBS",
-      subjects: ["t.machine.*.job.dispatch", "t.machine.*.job.result"],
+      subjects: ["t.machine.*.job.dispatch", "t.machine.*.ctrl.dispatch", "t.machine.*.job.result"],
       retention: "workqueue",
       storage: "file",
       discard: "new",

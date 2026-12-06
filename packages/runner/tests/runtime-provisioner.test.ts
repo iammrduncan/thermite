@@ -457,3 +457,146 @@ test("RuntimeProvisioner resolves named :ro artifacts without leaking host paths
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("MED-08 & HIGH-07: RuntimeProvisioner deduplicates consecutive identical [prepare_runtime] stage transitions and lists managed OCI volumes", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-rt-dedup-vol-"));
+  try {
+    const mockVolumes = [
+      {
+        Name: "thermite-art-ml-1111222233334444",
+        Labels: {
+          "thermite.managed": "true",
+          "com.usethermite.artifact.provider": "machinelearning-models",
+          "com.usethermite.artifact.slug": "ml/demo-vol",
+          "com.usethermite.artifact.digest": DIGEST_A,
+          "com.usethermite.artifact.sizeBytes": "4096",
+        },
+      },
+      {
+        Name: "unsafe-foreign-volume",
+        Labels: { "thermite.managed": "true" },
+      },
+    ];
+    const execRunner: ContainerExecRunner = async (argv) => {
+      const [bin, sub, sub2] = argv;
+      if (bin !== "podman") {
+        return {
+          exitCode: 127,
+          signal: null,
+          stdout: "",
+          stderr: "not found",
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      if (sub === "--version") {
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: "podman 5.2\n",
+          stderr: "",
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      if (sub === "volume" && sub2 === "ls") {
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: `${mockVolumes.map((v) => v.Name).join("\n")}\n`,
+          stderr: "",
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      if (sub === "volume" && sub2 === "inspect") {
+        const requested = new Set(argv.slice(3));
+        const matched = mockVolumes.filter((v) => requested.has(v.Name));
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: JSON.stringify(matched),
+          stderr: "",
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        cancelled: false,
+      };
+    };
+
+    const dupProvider: RuntimeArtifactProvider = {
+      id: "machinelearning-models",
+      version: "1.0.0",
+      listArtifacts: async () => [],
+      resolveArtifact: async () => null,
+      prepareArtifact: async (req, ctx) => {
+        ctx.onProgress?.({
+          artifact: req.mount.artifact,
+          stage: "pending",
+          bytesDone: 0,
+          bytesTotal: 0,
+        });
+        ctx.onProgress?.({
+          artifact: req.mount.artifact,
+          stage: "cached",
+          bytesDone: 4096,
+          bytesTotal: 4096,
+          digest: DIGEST_A,
+        });
+        return {
+          kind: "volume",
+          volumeName: "thermite-art-ml-1111222233334444",
+          digest: DIGEST_A,
+          cacheHit: true,
+          release: async () => {},
+        };
+      },
+    };
+
+    const prov = createRuntimeProvisioner({
+      workRoot: dir,
+      machineId: "gpu-dedup-1",
+      engine: "podman",
+      execRunner,
+      artifactProviders: [dupProvider],
+    });
+
+    // 1. Consecutive identical [prepare_runtime] stage transitions (pending/cached) must be deduplicated
+    const lines: string[] = [];
+    const prep = await prov.prepare({
+      jobId: "j-dedup-1",
+      runtime: {
+        mounts: [
+          {
+            artifact: "ml/demo-vol",
+            provider: "machinelearning-models",
+            target: "/models/demo-vol",
+          },
+        ],
+      },
+      onLine: (_s, line) => lines.push(line),
+    });
+    await prep.release();
+    const pendingLines = lines.filter((l) => l.includes("artifactStage=pending"));
+    const cachedLines = lines.filter((l) => l.includes("artifactStage=cached"));
+    assert.equal(pendingLines.length, 1, `expected 1 pending line, got ${JSON.stringify(lines)}`);
+    assert.equal(cachedLines.length, 1, `expected 1 cached line, got ${JSON.stringify(lines)}`);
+
+    // 2. listVolumes returns validated managed OCI volumes with parsed labels
+    const vols = await prov.listVolumes({
+      "com.usethermite.artifact.provider": "machinelearning-models",
+    });
+    assert.equal(vols.length, 1);
+    assert.equal(vols[0]?.name, "thermite-art-ml-1111222233334444");
+    assert.equal(vols[0]?.labels["com.usethermite.artifact.slug"], "ml/demo-vol");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

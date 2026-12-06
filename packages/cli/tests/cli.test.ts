@@ -84,6 +84,31 @@ test("@thermite/cli resolves workspace @thermite/core version and covers all COR
     assert.ok(res.stdout.includes(cmd.def.summary), `summary missing for ${cmd.def.name}`);
     assert.equal(ANSI_RE.test(res.stdout), false);
   }
+
+  // HIGH-10: machines.undrain CLI parity dispatches POST /v1/machines/:machineId/undrain
+  let undrainReq: { url: string; method: string; body: string } | null = null;
+  const udRes = await invokeCli(
+    ["machines", "undrain", "--machine-id", "m-9", "--reason", "maint_done", "--json"],
+    {
+      env: { THERMITE_URL: "http://127.0.0.1:8800" },
+      fetch: async (input, init) => {
+        undrainReq = {
+          url: String(input),
+          method: init?.method ?? "GET",
+          body: typeof init?.body === "string" ? init.body : "",
+        };
+        return new Response(JSON.stringify({ machineId: "m-9", status: "online" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    },
+  );
+  assert.equal(udRes.code, 0, `machines undrain failed: ${udRes.stderr}`);
+  assert.deepEqual(udRes.json, { machineId: "m-9", status: "online" });
+  assert.ok(undrainReq);
+  assert.equal((undrainReq as { method: string }).method, "POST");
+  assert.ok((undrainReq as { url: string }).url.endsWith("/v1/machines/m-9/undrain"));
 });
 
 test("CLI help, version, validation errors (exit 2), and secret redaction", async () => {

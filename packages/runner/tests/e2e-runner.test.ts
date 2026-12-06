@@ -258,18 +258,36 @@ test("Control <-> Runner E2E: join, Git-HTTP fetch, LIVE stream, -pgid timeout, 
     assert.ok(liveCombined.includes("LIVE_STAGE_1:matmul-512"));
     assert.ok(liveCombined.includes("LIVE_STAGE_2:measuring"));
 
-    // Verify fetchCommitFromControl never persists jobToken into .git/config
-    const fetchCheckDir = join(dir, "git-fetch-verify");
+    // HIGH-08: once jobId1 finishes, Control immediately rejects reusing jobToken1 (403)
     const { fetchCommitFromControl } = await import("../src/index.ts");
+    await assert.rejects(
+      () =>
+        fetchCommitFromControl({
+          repoUrl: `${control.url}/git/kernel-bench.git`,
+          commitRef: commitSha,
+          jobToken: jobToken1,
+          targetDir: join(dir, "git-fetch-revoked"),
+        }),
+      /403|Invalid or expired token|exited/i,
+      "finished job's git token must be rejected post-completion (HIGH-08)",
+    );
+
+    // Verify fetchCommitFromControl never persists a valid jobToken into .git/config
+    const fetchCheckDir = join(dir, "git-fetch-verify");
+    const jobTokenVerify = control.jobTokens.issue({
+      jobId: "job-git-fetch-verify",
+      machineId,
+      repoId: "kernel-bench",
+    });
     const fetched = await fetchCommitFromControl({
       repoUrl: `${control.url}/git/kernel-bench.git`,
       commitRef: commitSha,
-      jobToken: jobToken1,
+      jobToken: jobTokenVerify,
       targetDir: fetchCheckDir,
     });
     assert.equal(fetched.commitSha, commitSha);
     const gitCfg = await readFile(join(fetchCheckDir, ".git", "config"), "utf8");
-    assert.ok(!gitCfg.includes(jobToken1), "jobToken must NEVER be written to .git/config");
+    assert.ok(!gitCfg.includes(jobTokenVerify), "jobToken must NEVER be written to .git/config");
 
     // 5. Timed-out job spawning grandchild -> -pgid kills parent AND grandchild (ESRCH!)
     const gcPidFile = join(dir, "timeout-grandchild.pid");

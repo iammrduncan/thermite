@@ -35,6 +35,9 @@ import {
 } from "./ssrf.ts";
 import {
   createVolumeInventory,
+  ML_VOLUME_DISCOVERY_FILTER,
+  type OciVolumeInfo,
+  parseTrackedVolumeFromOci,
   stageArtifactIntoVolume,
   volumeNameForDigest,
 } from "./volume-staging.ts";
@@ -65,6 +68,9 @@ export type RunnerArtifactProviderContext = Readonly<{
   hfApiBase?: string;
   stageIntoVolume?: (opts: RuntimeArtifactVolumeStageSpec) => Promise<void>;
   removeVolume?: (volumeName: string) => Promise<void>;
+  listVolumes?: (
+    filterLabels?: Readonly<Record<string, string>>,
+  ) => Promise<readonly OciVolumeInfo[]>;
   now?: () => number;
 }>;
 
@@ -170,6 +176,37 @@ export function createRunnerArtifactProvider(
   let cachedList: readonly RuntimeArtifactInfo[] = [];
   let lastRefreshMs = 0;
   let refreshInFlight: Promise<void> | null = null;
+  let volumesDiscovered = false;
+  let volumeDiscoveryInFlight: Promise<void> | null = null;
+
+  async function ensureVolumesDiscovered(force = false): Promise<void> {
+    if (storageTarget !== "container_volume" || typeof ctx.listVolumes !== "function") {
+      volumesDiscovered = true;
+      return;
+    }
+    if (!force && volumesDiscovered) return;
+    if (!force && volumeDiscoveryInFlight) return volumeDiscoveryInFlight;
+    const task = (async () => {
+      try {
+        const listed = await ctx.listVolumes?.(ML_VOLUME_DISCOVERY_FILTER);
+        if (listed && listed.length > 0) {
+          const ts = now();
+          const parsed = listed
+            .map((v) => parseTrackedVolumeFromOci(v, ts))
+            .filter((rec): rec is NonNullable<typeof rec> => rec !== null);
+          if (parsed.length > 0) volumes.hydrate(parsed);
+        }
+      } catch {
+        // Best-effort discovery: never crash runner startup if OCI engine is momentarily busy.
+      } finally {
+        volumesDiscovered = true;
+      }
+    })().finally(() => {
+      if (volumeDiscoveryInFlight === task) volumeDiscoveryInFlight = null;
+    });
+    volumeDiscoveryInFlight = task;
+    return task;
+  }
 
   function prioritizeAndCap(items: readonly RuntimeArtifactInfo[]): readonly RuntimeArtifactInfo[] {
     const byName = new Map<string, RuntimeArtifactInfo>();
@@ -191,7 +228,8 @@ export function createRunnerArtifactProvider(
 
   async function rebuildCache(doDiskScan: boolean): Promise<readonly RuntimeArtifactInfo[]> {
     if (storageTarget === "container_volume") {
-      // Zero host-FS reads or scanRoots in container_volume mode!
+      // Zero host-FS reads or scanRoots in container_volume mode; rediscover OCI volumes on boot/scan!
+      await ensureVolumesDiscovered(doDiskScan);
       cachedList = prioritizeAndCap(volumes.listArtifacts());
       lastRefreshMs = now();
       return cachedList;
@@ -362,6 +400,14 @@ export function createRunnerArtifactProvider(
     storageTargets: ["container_volume", "runner_host"],
 
     async listArtifacts(): Promise<readonly RuntimeArtifactInfo[]> {
+      // On first boot in container_volume mode, await single-flight OCI volume rediscovery
+      // so the very first heartbeat reports previously staged volumes.
+      if (storageTarget === "container_volume" && !volumesDiscovered) {
+        await ensureVolumesDiscovered(false);
+        cachedList = prioritizeAndCap(volumes.listArtifacts());
+        lastRefreshMs = now();
+        return cachedList;
+      }
       // Strictly < 5 ms fast in-memory return; async background refresh on TTL expiry.
       if (now() - lastRefreshMs >= refreshTtlMs && !refreshInFlight) {
         refreshInFlight = rebuildCache(true)
@@ -408,18 +454,21 @@ export function createRunnerArtifactProvider(
         bytesTotal: number,
         extra?: { rateBps?: number; digest?: string; detail?: string },
       ) => {
-        prepCtx.onProgress?.({
-          artifact: slug,
-          stage,
-          bytesDone,
-          bytesTotal,
-          ...(extra?.rateBps !== undefined ? { rateBps: extra.rateBps } : {}),
-          ...(extra?.digest ? { digest: extra.digest } : {}),
-          ...(extra?.detail ? { detail: redactSecrets(extra.detail) } : {}),
-        });
-        prepCtx.onLine?.(
-          `[prepare_runtime] stage=prepare_artifacts artifact=${slug} provider=machinelearning-models artifactStage=${stage} storageTarget=${effectiveStorage} bytesDone=${bytesDone} bytesTotal=${bytesTotal}${extra?.rateBps !== undefined ? ` rateBps=${extra.rateBps}` : ""}${extra?.digest ? ` digest=${extra.digest}` : ""}`,
-        );
+        if (prepCtx.onProgress) {
+          prepCtx.onProgress({
+            artifact: slug,
+            stage,
+            bytesDone,
+            bytesTotal,
+            ...(extra?.rateBps !== undefined ? { rateBps: extra.rateBps } : {}),
+            ...(extra?.digest ? { digest: extra.digest } : {}),
+            ...(extra?.detail ? { detail: redactSecrets(extra.detail) } : {}),
+          });
+        } else {
+          prepCtx.onLine?.(
+            `[prepare_runtime] stage=prepare_artifacts artifact=${slug} provider=machinelearning-models artifactStage=${stage} storageTarget=${effectiveStorage} bytesDone=${bytesDone} bytesTotal=${bytesTotal}${extra?.rateBps !== undefined ? ` rateBps=${extra.rateBps}` : ""}${extra?.digest ? ` digest=${extra.digest}` : ""}`,
+          );
+        }
       };
 
       // 1. Check local / cached fast-path first
@@ -457,6 +506,7 @@ export function createRunnerArtifactProvider(
           };
         }
       } else {
+        await ensureVolumesDiscovered(false);
         const existingVol = volumes.get(slug);
         if (existingVol && (!req.mount.digest || existingVol.digest === req.mount.digest)) {
           const release = volumes.acquireRef(slug, existingVol.volumeName);
@@ -789,6 +839,9 @@ export function createRunnerArtifactProvider(
 
     async pruneCache(pruneOpts?: RuntimeArtifactPruneOptions): Promise<RuntimeArtifactPruneResult> {
       const removeVol = pruneOpts?.removeVolume ?? ctx.removeVolume;
+      if (storageTarget === "container_volume") {
+        await ensureVolumesDiscovered(false);
+      }
       const result =
         storageTarget === "container_volume"
           ? await volumes.prune(removeVol, pruneOpts)

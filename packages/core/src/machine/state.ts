@@ -58,7 +58,13 @@ export type RunState = R<
       aaCalibratedEpoch?: number;
     }
 >;
-type M1 = { machineId: string; status: T.MachineStatus; degraded: boolean; wallPlugin: string };
+type M1 = {
+  machineId: string;
+  status: T.MachineStatus;
+  degraded: boolean;
+  degradedReason?: string;
+  wallPlugin: string;
+};
 type M2 = {
   wallVersion: string;
   wallPassed: boolean;

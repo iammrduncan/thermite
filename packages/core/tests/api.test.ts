@@ -286,6 +286,7 @@ function buildAllCoreHandlers(): CoreActionHandlers {
       updatedAt: "2026-12-05T05:00:00Z",
     }),
     "machines.drain": (i) => ({ machineId: i.machineId, status: "draining" }),
+    "machines.undrain": (i) => ({ machineId: i.machineId, status: "online" }),
     "machines.retire": (i) => ({ machineId: i.machineId, status: "retired" }),
     "kb.collections_list": () => ({ collections: [sampleCollection] }),
     "kb.collection_create": (i) => ({
@@ -485,6 +486,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
   "machines.prune_runtime_cache": { machineId: "m-1", maxCacheGb: 20, scope: "all" },
   "machines.set_artifact_storage": { machineId: "m-1", artifactStorage: "runner_host" },
   "machines.drain": { machineId: "m-1", reason: "reboot" },
+  "machines.undrain": { machineId: "m-1", reason: "maintenance complete" },
   "machines.retire": { machineId: "m-1", reason: "retired" },
   "kb.collections_list": { kind: "shared" },
   "kb.collection_create": { name: "Bench notes", kind: "campaign", campaignId: "camp-1" },
@@ -522,7 +524,7 @@ const SAMPLE_INPUTS: Record<CoreActionName, unknown> = {
 
 describe("CORE_ACTIONS registry & JSON Schema compilation", () => {
   it("every core action has unique name, route, MCP tool, valid capability, and valid JSON Schema", () => {
-    assert.equal(CORE_ACTIONS.length, 59);
+    assert.equal(CORE_ACTIONS.length, 60);
 
     const names = new Set<string>();
     const routes = new Set<string>();

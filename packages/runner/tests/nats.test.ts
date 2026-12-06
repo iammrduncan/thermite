@@ -156,3 +156,140 @@ test("createNatsRunnerBus.pullJob clamps expires >= 1000ms for JetStream consume
     await new Promise<void>((r) => wss.close(() => r()));
   }
 });
+
+test("HIGH-09: createNatsRunnerBus.pullCtrlJob pulls runner-<id>-ctrl and exposes working() lease ping", async () => {
+  const machineId = "m-ctrl-nats";
+  const ctrlDurable = `runner-${machineId}-ctrl`;
+  const ackPayloads: Array<{ subject: string; payload: string }> = [];
+  let ctrlInfoHits = 0;
+
+  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/nats" });
+  await new Promise<void>((r) => wss.once("listening", r));
+  const wsPort = (wss.address() as AddressInfo).port;
+
+  wss.on("connection", (sock) => {
+    const subs = new Map<string, string>();
+    let buf = "";
+    const info = JSON.stringify({
+      server_id: "ctrl-lane-test",
+      version: "2.11.0",
+      proto: 1,
+      max_payload: 1048576,
+      headers: true,
+      nonce: "ctrl-lane-nonce-1",
+    });
+    sock.send(Buffer.from(`INFO ${info}\r\n`));
+
+    const findSid = (subject: string): string | undefined => {
+      const exact = subs.get(subject);
+      if (exact) return exact;
+      for (const [pattern, sid] of subs) {
+        if (pattern.endsWith(".*")) {
+          const prefix = pattern.slice(0, -1);
+          if (subject.startsWith(prefix) && !subject.slice(prefix.length).includes(".")) return sid;
+        } else if (pattern.endsWith(".>")) {
+          const prefix = pattern.slice(0, -1);
+          if (subject.startsWith(prefix)) return sid;
+        }
+      }
+      return undefined;
+    };
+
+    sock.on("message", (raw) => {
+      buf += Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+      while (buf.includes("\r\n")) {
+        const lineEnd = buf.indexOf("\r\n");
+        const line = buf.slice(0, lineEnd);
+        if (line.startsWith("PUB ")) {
+          const parts = line.split(/\s+/);
+          const subject = parts[1] ?? "";
+          const reply = parts.length === 4 ? (parts[2] ?? "") : "";
+          const byteLen = Number(parts[parts.length - 1] ?? "0");
+          const afterLine = lineEnd + 2;
+          if (Buffer.byteLength(buf.slice(afterLine)) < byteLen + 2) break;
+          const restBuf = Buffer.from(buf.slice(afterLine), "utf8");
+          const payload = restBuf.subarray(0, byteLen).toString("utf8");
+          buf = restBuf.subarray(byteLen + 2).toString("utf8");
+
+          if (subject === `$JS.API.CONSUMER.INFO.JOBS.${ctrlDurable}`) {
+            ctrlInfoHits += 1;
+            const body = JSON.stringify({
+              stream_name: "JOBS",
+              name: ctrlDurable,
+              config: { durable_name: ctrlDurable, ack_policy: "explicit" },
+            });
+            const sid = findSid(reply) ?? "1";
+            sock.send(Buffer.from(`MSG ${reply} ${sid} ${Buffer.byteLength(body)}\r\n${body}\r\n`));
+          } else if (subject === `$JS.API.CONSUMER.MSG.NEXT.JOBS.${ctrlDurable}`) {
+            const sid = findSid(reply) ?? "1";
+            const ackSubj = `$JS.ACK.JOBS.${ctrlDurable}.1.1.1.1700000000000000000.0`;
+            const jobBody = JSON.stringify({
+              jobId: "ctrl-job-1",
+              runId: "system",
+              kind: "self_test",
+              deviceIds: [],
+              deadlineAt: Date.now() + 10_000,
+            });
+            sock.send(
+              Buffer.from(
+                `MSG t.machine.${machineId}.ctrl.dispatch ${sid} ${ackSubj} ${Buffer.byteLength(jobBody)}\r\n${jobBody}\r\n`,
+              ),
+            );
+          } else if (subject.startsWith(`$JS.ACK.JOBS.${ctrlDurable}.`)) {
+            ackPayloads.push({ subject, payload });
+            if (reply) {
+              const sid = findSid(reply) ?? "1";
+              sock.send(Buffer.from(`MSG ${reply} ${sid} 0\r\n\r\n`));
+            }
+          }
+          continue;
+        }
+        buf = buf.slice(lineEnd + 2);
+        if (line === "PING") sock.send(Buffer.from("PONG\r\n"));
+        else if (line.startsWith("SUB ")) {
+          const parts = line.split(/\s+/);
+          const subject = parts[1];
+          const sid = parts[parts.length - 1];
+          if (subject && sid) subs.set(subject, sid);
+        } else if (line.startsWith("UNSUB ")) {
+          const sid = line.split(/\s+/)[1];
+          for (const [k, v] of subs) {
+            if (v === sid) subs.delete(k);
+          }
+        }
+      }
+    });
+  });
+
+  const kp = createUser();
+  const seed = new TextDecoder().decode(kp.getSeed());
+  try {
+    const bus = await createNatsRunnerBus({
+      machineId,
+      natsUrl: "nats://127.0.0.1:1",
+      wsFallbackUrl: `ws://127.0.0.1:${wsPort}/nats`,
+      preferWs: true,
+      seed,
+      connectTimeoutMs: 1_000,
+    });
+    try {
+      assert.equal(typeof bus.pullCtrlJob, "function");
+      const pulled = await bus.pullCtrlJob?.(1_000);
+      assert.ok(pulled);
+      assert.equal(pulled.job.jobId, "ctrl-job-1");
+      assert.equal(ctrlInfoHits, 1);
+      assert.equal(typeof pulled.working, "function");
+      await pulled.working?.();
+      await pulled.ack();
+      assert.ok(
+        ackPayloads.some((p) => p.payload === "+WPI"),
+        `expected +WPI working ping on ack subject, got ${JSON.stringify(ackPayloads)}`,
+      );
+      assert.ok(ackPayloads.some((p) => p.payload === "+ACK"));
+    } finally {
+      await bus.close();
+    }
+  } finally {
+    await new Promise<void>((r) => wss.close(() => r()));
+  }
+});

@@ -3,6 +3,7 @@ import { chmod, lstat, mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   AckPolicy,
+  type ConsumerConfig,
   type ConsumerInfo,
   type ConsumerMessages,
   type JetStreamAccountStats,
@@ -146,12 +147,18 @@ export type NatsAdminBus = R<{
     signal?: AbortSignal,
   ): Promise<unknown>;
 }>;
+export type DispatchJobOptions = R<{ lane?: "job" | "ctrl" }>;
 export type ControlBus = {
   readonly natsAdmin?: NatsAdminBus;
   provisionStreams(): Promise<void>;
   ensureRunnerConsumer(machineId: string): Promise<void>;
+  deleteRunnerConsumer?(machineId: string): Promise<void>;
   publishEvent(subject: string, payload: unknown, opts?: PublishEventOptions): Promise<void>;
-  dispatchJob(machineId: string, job: JobDispatchPayload): Promise<{ duplicate: boolean }>;
+  dispatchJob(
+    machineId: string,
+    job: JobDispatchPayload,
+    opts?: DispatchJobOptions,
+  ): Promise<{ duplicate: boolean }>;
   cancelJob(machineId: string, jobId: string, reason: string): Promise<void>;
   publishLive(subject: string, payload: unknown): Promise<void>;
   subscribeJobResults(h: Handler<JobResultMessage>): Promise<SubscriptionHandle>;
@@ -161,6 +168,110 @@ export type ControlBus = {
   syncUsersConfig(opts: SyncUsersConfigOptions): Promise<void>;
   close(): Promise<void>;
 };
+
+export const RUNNER_CONSUMER_ACK_WAIT_NS = 60_000_000_000;
+export const RUNNER_CONSUMER_MAX_DELIVER = 5;
+export const RUNNER_CONSUMER_MAX_ACK_PENDING = 16;
+export const CONTROL_RESULTS_ACK_WAIT_NS = 30_000_000_000;
+export const CONTROL_RESULTS_MAX_DELIVER = 5;
+
+export function isControlLaneJob(job: Pick<JobDispatchPayload, "kind" | "env">): boolean {
+  return (
+    job.kind === "self_test" ||
+    job.kind === "prune_cache" ||
+    job.kind === "artifact_op" ||
+    job.env?.THERMITE_JOB_ROLE === "prepare_runtime"
+  );
+}
+
+export function buildRunnerConsumerConfigs(machineId: string): readonly Partial<ConsumerConfig>[] {
+  const id = B.assertSubjectToken(machineId, "machineId");
+  const common = {
+    ack_policy: AckPolicy.Explicit,
+    ack_wait: RUNNER_CONSUMER_ACK_WAIT_NS,
+    max_deliver: RUNNER_CONSUMER_MAX_DELIVER,
+    max_ack_pending: RUNNER_CONSUMER_MAX_ACK_PENDING,
+  };
+  return [
+    {
+      ...common,
+      durable_name: B.runnerConsumerName(id),
+      filter_subject: B.jobDispatchSubject(id),
+    },
+    {
+      ...common,
+      durable_name: B.runnerCtrlConsumerName(id),
+      filter_subject: B.ctrlDispatchSubject(id),
+    },
+  ];
+}
+
+export function isNatsConsumerNotFound(err: unknown): boolean {
+  if (isNatsStreamNotFound(err)) return true;
+  if (!err || typeof err !== "object") return false;
+  const rec = err as Record<string, unknown>;
+  if (rec.name === "ConsumerNotFoundError") return true;
+  if (typeof rec.apiError === "function") {
+    try {
+      const apiErr = (rec.apiError as () => Record<string, unknown> | undefined)();
+      if (apiErr?.err_code === JetStreamApiCodes.ConsumerNotFound) return true;
+    } catch {
+      // ignore non-standard accessor failure
+    }
+  }
+  const apiErr = rec.api_error as Record<string, unknown> | undefined;
+  if (apiErr?.err_code === JetStreamApiCodes.ConsumerNotFound) return true;
+  if (
+    rec.err_code === JetStreamApiCodes.ConsumerNotFound ||
+    rec.code === JetStreamApiCodes.ConsumerNotFound
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /consumer not found|stream not found/i.test(msg);
+}
+
+export type JobResultJsMsgLike = Readonly<{
+  data: Uint8Array;
+  info?: Readonly<{ deliveryCount?: number }>;
+  ack(): void;
+  nak(delayMs?: number): void;
+  term(): void;
+}>;
+
+export async function handleJobResultMessage(
+  msg: JobResultJsMsgLike,
+  handler: Handler<JobResultMessage>,
+  reportErr: (err: unknown) => void,
+  maxDeliver = CONTROL_RESULTS_MAX_DELIVER,
+): Promise<void> {
+  let parsed: JobResultMessage;
+  try {
+    parsed = JSON.parse(dec.decode(msg.data)) as JobResultMessage;
+  } catch (err) {
+    reportErr(err);
+    msg.term();
+    return;
+  }
+  try {
+    await handler(parsed);
+    msg.ack();
+  } catch (err) {
+    reportErr(err);
+    const deliveryCount = Math.max(1, msg.info?.deliveryCount ?? 1);
+    if (deliveryCount >= maxDeliver) {
+      reportErr(
+        new Error(
+          `Dead-lettering control-job-results message after ${deliveryCount} deliveries (jobId=${parsed?.jobId ?? "unknown"})`,
+        ),
+      );
+      msg.term();
+    } else {
+      const delayMs = Math.min(8_000, 1_000 * 2 ** (deliveryCount - 1));
+      msg.nak(delayMs);
+    }
+  }
+}
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -549,13 +660,19 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
       await provisionJetStreamStreams(jsm.streams);
     },
     async ensureRunnerConsumer(machineId) {
+      for (const cfg of buildRunnerConsumerConfigs(machineId)) {
+        await jsm.consumers.addOrUpdate("JOBS", cfg);
+      }
+    },
+    async deleteRunnerConsumer(machineId) {
       const id = B.assertSubjectToken(machineId, "machineId");
-      await jsm.consumers.addOrUpdate("JOBS", {
-        durable_name: `runner-${id}`,
-        ack_policy: AckPolicy.Explicit,
-        filter_subject: B.jobDispatchSubject(id),
-        max_deliver: 10,
-      });
+      for (const name of [B.runnerConsumerName(id), B.runnerCtrlConsumerName(id)]) {
+        try {
+          await jsm.consumers.delete("JOBS", name);
+        } catch (err) {
+          if (!isNatsConsumerNotFound(err)) throw err;
+        }
+      }
     },
     async publishEvent(subject, payload, pubOpts) {
       const hdrs =
@@ -567,8 +684,12 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
         ...(hdrs ? { headers: hdrs } : {}),
       });
     },
-    async dispatchJob(machineId, job) {
-      const ack = await js.publish(B.jobDispatchSubject(machineId), encodeJobPayload(job), {
+    async dispatchJob(machineId, job, dispatchOpts) {
+      const subject =
+        dispatchOpts?.lane === "ctrl"
+          ? B.ctrlDispatchSubject(machineId)
+          : B.jobDispatchSubject(machineId);
+      const ack = await js.publish(subject, encodeJobPayload(job), {
         msgID: B.jobMsgId(machineId, job.jobId, "dispatch"),
       });
       return { duplicate: ack.duplicate };
@@ -586,19 +707,15 @@ export async function createNatsControlBus(opts: NatsControlBusOptions): Promise
       await jsm.consumers.addOrUpdate("JOBS", {
         durable_name: "control-job-results",
         ack_policy: AckPolicy.Explicit,
+        ack_wait: CONTROL_RESULTS_ACK_WAIT_NS,
+        max_deliver: CONTROL_RESULTS_MAX_DELIVER,
         filter_subject: "t.machine.*.job.result",
       });
       const iter = await (await js.consumers.get("JOBS", "control-job-results")).consume();
       iters.add(iter);
       void (async () => {
         for await (const msg of iter) {
-          try {
-            await handler(JSON.parse(dec.decode(msg.data)) as JobResultMessage);
-            msg.ack();
-          } catch (err) {
-            reportErr(err);
-            msg.nak();
-          }
+          await handleJobResultMessage(msg, handler, reportErr, CONTROL_RESULTS_MAX_DELIVER);
         }
       })().catch(reportErr);
       return {

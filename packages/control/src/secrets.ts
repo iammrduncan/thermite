@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { PLUGIN_SLUG_RE } from "@thermite/core/api";
@@ -12,6 +12,7 @@ export type SecretsStore = {
   get(scope: string, key: string): Promise<string | null>;
   set(scope: string, key: string, value: string | null): Promise<void>;
   forPlugin(pluginName: string): PluginApi["secrets"];
+  deriveSubkey?(info: string): Buffer;
 };
 const parseKey = (raw: Buffer): Buffer => {
   if (raw.length === 32) return raw;
@@ -75,5 +76,7 @@ export async function createSecretsStore(sql: PluginSql, keyPath: string): Promi
     if (!PLUGIN_SLUG_RE.test(n)) throw new ThermiteError("VALIDATION_ERROR", `Bad plugin "${n}".`);
     return { get: (k) => get(`plugin:${n}`, k), set: (k, v) => set(`plugin:${n}`, k, v) };
   };
-  return { get, set, forPlugin };
+  const deriveSubkey = (info: string): Buffer =>
+    Buffer.from(hkdfSync("sha256", mk, "thermite-v1", info, 32));
+  return { get, set, forPlugin, deriveSubkey };
 }

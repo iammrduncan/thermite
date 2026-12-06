@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { resolve, sep } from "node:path";
@@ -17,6 +17,12 @@ export type JobTokenStore = {
   validate(token: string, repoId: string): boolean;
   revoke(token: string): void;
 };
+export type JobTokenStoreOptions = Readonly<{
+  now?: () => number;
+  defaultTtlMs?: number;
+  signingKey?: Buffer | Uint8Array;
+  isJobFinished?: (jobId: string) => boolean;
+}>;
 export type GitHttpHandlerOptions = Readonly<{
   reposDir: string;
   validateToken: (token: string, repoId: string) => boolean | Promise<boolean>;
@@ -33,33 +39,129 @@ const UPLOAD_ARGS = [
   "upload-pack",
   "--stateless-rpc",
 ];
+const TOKEN_V2_PREFIX = "thm_git_v2.";
+const MAX_REVOKED_TOKENS = 4_096;
 const hashTok = (t: string) => createHash("sha256").update(t).digest("hex");
 
-export function createJobTokenStore(opts?: {
-  now?: () => number;
-  defaultTtlMs?: number;
-}): JobTokenStore {
+export function deriveGitTokenKey(masterKey: Buffer | Uint8Array): Buffer {
+  return Buffer.from(hkdfSync("sha256", masterKey, "thermite-v1", "wire-git-token-v1", 32));
+}
+
+type GitTokenV2Payload = {
+  j: string;
+  m: string;
+  r: string;
+  e: number;
+  n: string;
+};
+
+export function createJobTokenStore(opts?: JobTokenStoreOptions): JobTokenStore {
   const now = opts?.now ?? (() => Date.now());
   const ttl = opts?.defaultTtlMs ?? 15 * 60_000;
-  const map = new Map<string, { repoId: string; expiresAt: number }>();
+  const signingKey = opts?.signingKey ? Buffer.from(opts.signingKey) : null;
+  const isJobFinished = opts?.isJobFinished;
+  const map = new Map<string, { repoId: string; jobId: string; expiresAt: number }>();
+  const revoked = new Map<string, number>();
+
+  const pruneRevoked = (ts: number) => {
+    for (const [k, exp] of revoked) {
+      if (exp <= ts) revoked.delete(k);
+    }
+    while (revoked.size > MAX_REVOKED_TOKENS) {
+      const oldest = revoked.keys().next().value;
+      if (oldest === undefined) break;
+      revoked.delete(oldest);
+    }
+  };
+
+  const parseV2 = (token: string): GitTokenV2Payload | null => {
+    if (!signingKey || !token.startsWith(TOKEN_V2_PREFIX)) return null;
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== "thm_git_v2" || !parts[1] || !parts[2]) return null;
+    const [, payloadB64, sigB64] = parts;
+    const expected = createHmac("sha256", signingKey).update(payloadB64).digest();
+    const actual = Buffer.from(sigB64, "base64url");
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+    try {
+      const parsed = JSON.parse(
+        Buffer.from(payloadB64, "base64url").toString("utf8"),
+      ) as Partial<GitTokenV2Payload>;
+      if (
+        typeof parsed.j !== "string" ||
+        !parsed.j ||
+        typeof parsed.m !== "string" ||
+        !parsed.m ||
+        typeof parsed.r !== "string" ||
+        !parsed.r ||
+        typeof parsed.e !== "number" ||
+        !Number.isFinite(parsed.e)
+      ) {
+        return null;
+      }
+      return parsed as GitTokenV2Payload;
+    } catch {
+      return null;
+    }
+  };
+
   return {
     issue(p) {
+      const expiresAt = now() + (p.ttlMs ?? ttl);
+      if (signingKey) {
+        const payload: GitTokenV2Payload = {
+          j: p.jobId,
+          m: p.machineId,
+          r: p.repoId,
+          e: expiresAt,
+          n: randomBytes(8).toString("base64url"),
+        };
+        const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+        const sigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
+        return `${TOKEN_V2_PREFIX}${payloadB64}.${sigB64}`;
+      }
       const token = `thm_git_${randomBytes(24).toString("base64url")}`;
-      map.set(hashTok(token), { repoId: p.repoId, expiresAt: now() + (p.ttlMs ?? ttl) });
+      map.set(hashTok(token), { repoId: p.repoId, jobId: p.jobId, expiresAt });
       return token;
     },
     validate(token, repoId) {
+      const ts = now();
+      if (token.startsWith(TOKEN_V2_PREFIX)) {
+        const key = hashTok(token);
+        const revExp = revoked.get(key);
+        if (revExp !== undefined) {
+          if (revExp <= ts) revoked.delete(key);
+          else return false;
+        }
+        const payload = parseV2(token);
+        if (!payload) return false;
+        if (payload.e <= ts || payload.r !== repoId) return false;
+        if (isJobFinished?.(payload.j)) return false;
+        return true;
+      }
       const key = hashTok(token);
       const entry = map.get(key);
       if (!entry) return false;
-      if (entry.expiresAt <= now()) {
+      if (entry.expiresAt <= ts) {
         map.delete(key);
         return false;
       }
-      return entry.repoId === repoId;
+      if (entry.repoId !== repoId) return false;
+      if (isJobFinished?.(entry.jobId)) {
+        map.delete(key);
+        return false;
+      }
+      return true;
     },
     revoke(token) {
-      map.delete(hashTok(token));
+      const key = hashTok(token);
+      map.delete(key);
+      if (token.startsWith(TOKEN_V2_PREFIX)) {
+        const ts = now();
+        const parsed = parseV2(token);
+        const exp = parsed ? Math.max(parsed.e, ts + 1_000) : ts + ttl;
+        revoked.set(key, exp);
+        if (revoked.size > 512) pruneRevoked(ts);
+      }
     },
   };
 }

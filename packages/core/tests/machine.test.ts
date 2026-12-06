@@ -840,7 +840,11 @@ test("Breaker 1: infra crash loop pauses run/lane/advisors, degrades host, reset
   assert.equal((laneProj.data as { status?: string }).status, "active");
 
   // Multi-machine infra crash across two hosts pauses run without falsely degrading either host.
-  s = step(s, { type: "machine.status_changed", machineId: "m1", status: "online" }, t + 200).state;
+  s = step(
+    s,
+    { type: "machine.wall_checked", machineId: "m1", passed: true, proofDigest: "sha256:m1-ok" },
+    t + 200,
+  ).state;
   s = step(
     s,
     {

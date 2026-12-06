@@ -57,6 +57,8 @@ type W3 = {
   selfTestTargets?: P.WallSelfTestTargets;
   heartbeatIntervalMs?: number;
   gitProbe?: GitProbeFn;
+  workingLeaseIntervalMs?: number;
+  ctrlConcurrency?: number;
 };
 type W4 = { pollTimeoutMs?: number; now?: () => number; onError?: (e: unknown, c: string) => void };
 type W5 = { onWallChecked?: (p: WallCheckProof) => void | Promise<void> };
@@ -70,6 +72,51 @@ export type RunnerWorker = {
 };
 
 type StreamExec = (argv: string[], opts?: ContainerExecOptions) => Promise<P.ZoneExecResult>;
+export const DEFAULT_WORKING_LEASE_MS = 10_000;
+const DEFAULT_CTRL_CONCURRENCY = 2;
+
+export async function withWorkingLease<T>(
+  msg: Pick<N.PulledJob, "working">,
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+  intervalMs = DEFAULT_WORKING_LEASE_MS,
+): Promise<T> {
+  const working = msg.working;
+  if (typeof working !== "function" || !Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return fn();
+  }
+  let stopped = false;
+  let timer: NodeJS.Timeout | null = null;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    signal?.removeEventListener("abort", stop);
+  };
+  if (!signal?.aborted) {
+    signal?.addEventListener("abort", stop, { once: true });
+    timer = setInterval(
+      () => {
+        if (stopped || signal?.aborted) {
+          stop();
+          return;
+        }
+        void Promise.resolve(working()).catch(() => {});
+      },
+      Math.max(1, Math.round(intervalMs)),
+    );
+    timer.unref?.();
+  }
+  try {
+    return await fn();
+  } finally {
+    stop();
+  }
+}
+
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const normalizeHost = (h: string): string =>
   h
@@ -284,8 +331,14 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
   let hbTimer: NodeJS.Timeout | null = null;
   let unsub: N.RunnerUnsubscribe | null = null;
   let loop: Promise<void> | null = null;
+  let ctrlLoop: Promise<void> | null = null;
+  const ctrlInFlight = new Set<Promise<void>>();
   let hbBusy: Promise<unknown> | null = null;
   let cancelBackoff: (() => void) | null = null;
+  let cancelCtrlBackoff: (() => void) | null = null;
+  const leaseIntervalMs = opts.workingLeaseIntervalMs ?? DEFAULT_WORKING_LEASE_MS;
+  const ctrlConcurrency = Math.max(1, Math.round(opts.ctrlConcurrency ?? DEFAULT_CTRL_CONCURRENCY));
+  const hasCtrlLane = typeof opts.bus.pullCtrlJob === "function";
 
   async function detectWallEngine(): Promise<ContainerEngine | undefined> {
     if (wall.capabilities.boundary !== "container") return undefined;
@@ -299,13 +352,16 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     const cudaProbe = deviceProbes.find((d) => d.devicePluginId === "device-cuda");
     const cdiReady =
       cudaProbe !== undefined ? cudaProbe.ok && cudaProbe.probes.cdi_list === "ok" : undefined;
-    const [runtimeCapabilities, artifacts] = await Promise.all([
+    const [rawCaps, artifacts] = await Promise.all([
       provisioner.getCapabilities({
         ...(cdiReady !== undefined ? { cdiReady } : {}),
         wallBoundary: wall.capabilities.boundary,
       }),
       provisioner.listArtifacts(),
     ]);
+    const runtimeCapabilities: M.MachineRuntimeCapabilities = hasCtrlLane
+      ? { ...rawCaps, ctrlLane: true }
+      : rawCaps;
     return { runtimeCapabilities, artifacts };
   }
 
@@ -462,12 +518,14 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
             finishedAt: now(),
           };
         }
+        const opTimeoutMs = Math.max(1, deadlineAt - now());
         const opRes = await provisioner.runArtifactOp({
           jobId,
           providerId: opSpec.providerId,
           op: opSpec.op,
           params: opSpec.params,
           prepToken: opSpec.prepToken,
+          timeoutMs: opTimeoutMs,
           signal: ac.signal,
           onLine: (stream, line) => emit(stream, line.endsWith("\n") ? line : `${line}\n`, now()),
         });
@@ -519,11 +577,20 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         sha = (await fetchCommitFromControl(f)).commitSha;
       }
       if (job.runtime) {
+        const prepRemainingMs = Math.max(1, deadlineAt - now());
+        const clampedRuntime =
+          job.runtime.prepareTimeoutMs !== undefined
+            ? {
+                ...job.runtime,
+                prepareTimeoutMs: Math.min(job.runtime.prepareTimeoutMs, prepRemainingMs),
+              }
+            : job.runtime;
         prepared = await provisioner.prepare({
           jobId,
-          runtime: job.runtime,
+          runtime: clampedRuntime,
           workspaceDir,
           skipImage: wall.capabilities.boundary !== "container",
+          timeoutMs: prepRemainingMs,
           signal: ac.signal,
           onLine: (stream, line) => emit(stream, line.endsWith("\n") ? line : `${line}\n`, now()),
         });
@@ -719,15 +786,23 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
     }
     const ac = new AbortController();
     active.set(job.jobId, ac);
-    const result = await executeJob(job, ac).finally(() => active.delete(job.jobId));
-    completed.set(job.jobId, result);
-    await saveDedup(opts.dedupStatePath, completed);
-    await opts.bus.publishJobResult(result, msgId);
+    const result = await withWorkingLease(
+      pulled,
+      ac.signal,
+      async () => {
+        const res = await executeJob(job, ac).finally(() => active.delete(job.jobId));
+        completed.set(job.jobId, res);
+        await saveDedup(opts.dedupStatePath, completed);
+        await opts.bus.publishJobResult(res, msgId);
+        return res;
+      },
+      leaseIntervalMs,
+    );
     await pulled.ack();
     return result;
   }
 
-  const waitBackoff = (ms: number): Promise<void> =>
+  const waitBackoff = (ms: number, isCtrl = false): Promise<void> =>
     new Promise((resolve) => {
       if (!running) {
         resolve();
@@ -735,11 +810,16 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       }
       const finish = () => {
         clearTimeout(timer);
-        if (cancelBackoff === finish) cancelBackoff = null;
+        if (isCtrl) {
+          if (cancelCtrlBackoff === finish) cancelCtrlBackoff = null;
+        } else if (cancelBackoff === finish) {
+          cancelBackoff = null;
+        }
         resolve();
       };
       const timer = setTimeout(finish, ms);
-      cancelBackoff = finish;
+      if (isCtrl) cancelCtrlBackoff = finish;
+      else cancelBackoff = finish;
     });
 
   const runLoop = async () => {
@@ -758,7 +838,42 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         onErr("pull_loop")(err);
         pullErrStreak += 1;
         const delayMs = Math.min(5_000, 250 * 2 ** Math.min(pullErrStreak - 1, 4));
-        await waitBackoff(delayMs);
+        await waitBackoff(delayMs, false);
+      }
+    }
+  };
+
+  const runCtrlLoop = async () => {
+    const pullCtrl = opts.bus.pullCtrlJob;
+    if (typeof pullCtrl !== "function") return;
+    let pullErrStreak = 0;
+    while (running) {
+      if (ctrlInFlight.size >= ctrlConcurrency) {
+        await Promise.race(ctrlInFlight).catch(() => {});
+        continue;
+      }
+      try {
+        const pulled = await pullCtrl.call(opts.bus, opts.pollTimeoutMs ?? 250);
+        pullErrStreak = 0;
+        if (!running) {
+          await pulled?.nak?.();
+          break;
+        }
+        if (pulled && !active.has(pulled.job.jobId)) {
+          const task = processOne(pulled)
+            .catch(onErr("ctrl_job"))
+            .then(() => {})
+            .finally(() => {
+              ctrlInFlight.delete(task);
+            });
+          ctrlInFlight.add(task);
+        }
+      } catch (err) {
+        if (!running) break;
+        onErr("ctrl_pull_loop")(err);
+        pullErrStreak += 1;
+        const delayMs = Math.min(5_000, 250 * 2 ** Math.min(pullErrStreak - 1, 4));
+        await waitBackoff(delayMs, true);
       }
     }
   };
@@ -790,18 +905,22 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       };
       hbTimer = setInterval(tick, opts.heartbeatIntervalMs ?? 5_000);
       loop = runLoop();
+      ctrlLoop = hasCtrlLane ? runCtrlLoop() : null;
       return proof;
     },
     async stop() {
       running = false;
       cancelBackoff?.();
+      cancelCtrlBackoff?.();
       if (hbTimer) clearInterval(hbTimer);
       hbTimer = null;
       for (const ac of active.values()) ac.abort("worker_stopped");
       if (unsub) await (typeof unsub === "function" ? unsub() : unsub.unsubscribe());
       unsub = null;
-      await Promise.all([loop, hbBusy]);
+      await Promise.all([loop, ctrlLoop, hbBusy]);
+      if (ctrlInFlight.size > 0) await Promise.allSettled([...ctrlInFlight]);
       loop = null;
+      ctrlLoop = null;
     },
     emitHeartbeat,
     processOne,

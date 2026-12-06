@@ -15,13 +15,17 @@ import type {
 import { createBuiltinDevicePlugins, filterDevicePlugins } from "./devices/index.ts";
 import type { RunnerConfigFile } from "./join.ts";
 import { createNatsRunnerBus, type RunnerBus, type RunnerTransportFactory } from "./nats.ts";
+import { spawnInProcessGroup } from "./pgid.ts";
 import {
   DEFAULT_MAX_ARTIFACT_CACHE_GB,
   DEFAULT_MIN_FREE_DISK_GB,
+  listManagedOciVolumes,
+  type ManagedOciVolumeInfo,
   type RunnerRuntimePolicy,
   type RuntimeProvisioner,
 } from "./runtime-provisioner.ts";
 import {
+  type ContainerEngine,
   createHostWallPlugin,
   createWallContainerPlugin,
   type GitProbeFn,
@@ -40,6 +44,9 @@ export type RunnerArtifactProviderContext = Readonly<{
   minFreeDiskGb: number;
   settings: Readonly<Record<string, unknown>>;
   policy: RunnerRuntimePolicy;
+  listVolumes?: (
+    filterLabels?: Readonly<Record<string, string>>,
+  ) => Promise<readonly ManagedOciVolumeInfo[]>;
 }>;
 
 export type RunnerArtifactProviderFactory = (
@@ -520,9 +527,11 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
 
   let workerRef: ReturnType<typeof createRunnerWorker> | null = null;
   const tLabel = active?.transportLabel;
+  const pullCtrl = bus.pullCtrlJob;
   const workerBus: RunnerBus = {
     transport: bus.transport,
     pullJob: (t) => bus.pullJob(t),
+    ...(pullCtrl ? { pullCtrlJob: (t) => pullCtrl.call(bus, t) } : {}),
     async publishJobResult(result, msgId) {
       await workerRef?.emitHeartbeat().catch((err) => onError(err, "hb"));
       return bus.publishJobResult(result, msgId);
@@ -550,6 +559,35 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     const defaultStorage: ArtifactStorageTarget =
       effectivePolicy?.artifactStorage ??
       (wall.capabilities.boundary === "container" ? "container_volume" : "runner_host");
+    let cachedEngine: ContainerEngine | null | undefined;
+    const detectEngineOnce = async (): Promise<ContainerEngine | null> => {
+      if (cachedEngine !== undefined) return cachedEngine;
+      if (wall.capabilities.boundary !== "container") {
+        cachedEngine = null;
+        return null;
+      }
+      for (const candidate of ["podman", "docker"] as const) {
+        const res = await spawnInProcessGroup([candidate, "--version"], { timeoutMs: 5_000 }).catch(
+          () => null,
+        );
+        if (res && res.exitCode === 0 && !res.timedOut && !res.cancelled) {
+          cachedEngine = candidate;
+          return candidate;
+        }
+      }
+      cachedEngine = null;
+      return null;
+    };
+    const listVolumes = async (
+      filterLabels?: Readonly<Record<string, string>>,
+    ): Promise<readonly ManagedOciVolumeInfo[]> => {
+      if (opts.runtimeProvisioner) {
+        return opts.runtimeProvisioner.listVolumes(filterLabels);
+      }
+      const eng = await detectEngineOnce();
+      if (!eng) return [];
+      return listManagedOciVolumes(eng, spawnInProcessGroup, filterLabels);
+    };
     const loadedArt: RuntimeArtifactProvider[] = [];
     const seenArtIds = new Set<string>();
     for (const artSlug of artSlugs) {
@@ -564,6 +602,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
         minFreeDiskGb: effectivePolicy?.minFreeDiskGb ?? DEFAULT_MIN_FREE_DISK_GB,
         settings: mergedSettings[artSlug] ?? {},
         policy: effectivePolicy ?? {},
+        listVolumes,
       });
       if (!provider) {
         throw new Error(`Runner artifact plugin "${artSlug}" is not installed.`);
