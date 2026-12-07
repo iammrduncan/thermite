@@ -19,12 +19,16 @@ const ALIAS_GROUPS: readonly (readonly [string, readonly string[]])[] = [
   ["editable_paths", ["editable_paths", "editablePaths"]],
   ["reviewPanel", ["reviewPanel", "review_panel"]],
   ["secondaryMetrics", ["secondaryMetrics", "secondary_metrics"]],
-  ["tertiaryMetrics", ["tertiaryMetrics", "tertiary_metrics"]],
+  [
+    "informationalMetrics",
+    ["informationalMetrics", "informational_metrics", "tertiaryMetrics", "tertiary_metrics"],
+  ],
   ["guards", ["guards", "guard_metrics"]],
   ["maxRounds", ["maxRounds", "max_rounds"]],
   ["goalValidation", ["goalValidation", "goal_validation"]],
   ["globalTriggerPaths", ["globalTriggerPaths", "global_trigger_paths"]],
   ["teacherIntervalMs", ["teacherIntervalMs", "teacher_interval_ms"]],
+  ["requireRemotePush", ["requireRemotePush", "require_remote_push"]],
   ["models", ["models", "model"]],
   ["knowledge", ["knowledge", "kb"]],
 ];
@@ -51,18 +55,22 @@ const RENDER_ORDER = [
   "judge",
   "reviewPanel",
   "secondaryMetrics",
-  "tertiaryMetrics",
+  "informationalMetrics",
   "guards",
   "cases",
   "topic",
+  "thesis",
   "questions",
+  "research",
   "seeds",
   "maxRounds",
   "teacherIntervalMs",
   "git",
+  "requireRemotePush",
   "live",
   "limits",
   "resources",
+  "parallelism",
   "model",
   "models",
   "knowledge",
@@ -87,8 +95,11 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
     case "run":
     case "check":
     case "topic":
+    case "thesis":
     case "live":
       return optScalar(key, m[key]);
+    case "requireRemotePush":
+      return optScalar("require_remote_push", m.requireRemotePush);
     case "runtime": {
       const rt = m.runtime;
       if (!rt) return [];
@@ -158,12 +169,27 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
       return flowList("goals", m.goals);
     case "secondaryMetrics":
       return flowList("secondary_metrics", m.secondaryMetrics);
-    case "tertiaryMetrics":
-      return flowList("tertiary_metrics", m.tertiaryMetrics);
+    case "informationalMetrics":
+      return flowList("informational_metrics", m.informationalMetrics ?? m.tertiaryMetrics);
     case "guards":
       return flowList("guards", m.guards);
     case "questions":
-      return strList("questions", m.questions);
+      return m.questions?.length
+        ? [
+            "questions:",
+            ...m.questions.map((q) =>
+              typeof q === "string" ? `  - ${yamlScalar(q)}` : `  - ${yamlFlowObj(q)}`,
+            ),
+          ]
+        : [];
+    case "research":
+      return m.research && Object.values(m.research).some((v) => v !== undefined)
+        ? [`research: ${yamlFlowObj(m.research)}`]
+        : [];
+    case "parallelism":
+      return m.parallelism && Object.values(m.parallelism).some((v) => v !== undefined)
+        ? [`parallelism: ${yamlFlowObj(m.parallelism)}`]
+        : [];
     case "seeds":
       return strList("seeds", m.seeds);
     case "cases":
@@ -181,17 +207,18 @@ function renderTopLevelSection(key: string, m: CampaignManifest): string[] {
         : [];
     case "resources": {
       if (!m.resources) return [];
-      const { machines, ...flat } = m.resources;
+      const { machines, pools, ...flat } = m.resources;
       const flatLines = Object.entries(flat)
         .filter(([, v]) => v !== undefined)
         .map(([k, v]) => `  ${k}: ${yamlScalar(v as string | number | boolean)}`);
-      if (!flatLines.length && !machines?.length) return [];
+      if (!flatLines.length && !machines?.length && !pools?.length) return [];
       return [
         "resources:",
         ...flatLines,
         ...(machines?.length
           ? ["  machines:", ...machines.map((x) => `    - ${yamlFlowObj(x)}`)]
           : []),
+        ...(pools?.length ? ["  pools:", ...pools.map((x) => `    - ${yamlFlowObj(x)}`)] : []),
       ];
     }
     case "model":
@@ -295,6 +322,7 @@ export function applyCampaignManifestPatch(
   setStr("run", patch.run);
   setStr("check", patch.check);
   setStr("topic", patch.topic);
+  setStr("thesis", patch.thesis);
   setArr("goals", patch.goals);
   setOpt("goalValidation", patch.goalValidation);
   setArr("globalTriggerPaths", patch.globalTriggerPaths);
@@ -302,12 +330,21 @@ export function applyCampaignManifestPatch(
   setOpt("teacherIntervalMs", patch.teacherIntervalMs);
   setArr("guards", patch.guards);
   setArr("secondaryMetrics", patch.secondaryMetrics);
-  setArr("tertiaryMetrics", patch.tertiaryMetrics);
+  if (patch.informationalMetrics !== undefined) {
+    setArr("informationalMetrics", patch.informationalMetrics);
+    setArr("tertiaryMetrics", patch.informationalMetrics);
+  } else if (patch.tertiaryMetrics !== undefined) {
+    setArr("tertiaryMetrics", patch.tertiaryMetrics);
+    setArr("informationalMetrics", patch.tertiaryMetrics);
+  }
   setArr("questions", patch.questions);
+  setOpt("research", patch.research);
   setArr("seeds", patch.seeds);
   setOpt("reviewPanel", patch.reviewPanel);
   setOpt("maxRounds", patch.maxRounds);
+  setOpt("requireRemotePush", patch.requireRemotePush);
   setOpt("resources", patch.resources);
+  setOpt("parallelism", patch.parallelism);
 
   if (patch.editable_paths !== undefined) {
     if (patch.editable_paths === null || patch.editable_paths.length === 0) {

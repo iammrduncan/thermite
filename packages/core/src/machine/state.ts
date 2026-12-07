@@ -84,6 +84,17 @@ export type RunState = R<
       goalFootprints?: Readonly<Record<string, Strs>>;
       teacherRun?: T.TeacherRunLease;
       teacherLastStartedAt?: number;
+      gitMode?: T.RunGitMode;
+      gitPreflight?: T.GitPreflightResult;
+      parentRunId?: string;
+      parentHandoffRef?: string;
+      workflowGroupId?: string;
+      handoffRef?: string;
+      handoffSummary?: string;
+      researchProgressClock?: T.ResearchProgressClock;
+      researchQuestions?: readonly T.ResearchQuestionSpec[];
+      researchTargetGrade?: T.AnswerGrade;
+      consecutiveFailedAttempts?: number;
     }
 >;
 type M1 = {
@@ -106,6 +117,7 @@ export type MachineState = R<
     M3 & {
       enrolledAt: number;
       lastHeartbeatAt?: number;
+      bootId?: string;
       reportedActiveJobs?: Strs;
       deviceProbes?: readonly T.MachineDeviceProbe[];
       runtimeCapabilities?: T.MachineRuntimeCapabilities;
@@ -155,7 +167,14 @@ export type AttemptState = R<
 >;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
 type N2 = { status: NeedStatus; openedAt: number; deadlineAt?: number; resolvedAt?: number };
-export type NeedState = R<N1 & N2 & { resolution?: T.NeedResolution; resolvedBy?: ActorRef }>;
+export type NeedState = R<
+  N1 &
+    N2 & {
+      resolution?: T.NeedResolution;
+      resolvedBy?: ActorRef;
+      questionProposal?: T.ResearchQuestionSpec;
+    }
+>;
 type C1 = { seq: number; lastNow: number; runs: MapOf<RunState>; machines: MapOf<MachineState> };
 type C2 = {
   jobs: MapOf<JobState>;
@@ -317,7 +336,10 @@ export function mergeDirectives(
 }
 
 const sameScope = (a: T.NeedScope, b: T.NeedScope) =>
-  a.attemptId === b.attemptId && a.laneId === b.laneId && a.hypothesisId === b.hypothesisId;
+  a.attemptId === b.attemptId &&
+  a.laneId === b.laneId &&
+  a.hypothesisId === b.hypothesisId &&
+  a.questionId === b.questionId;
 export const hasOpenNeed = (s: ControlState, rid: string, k: T.NeedKind, sc: T.NeedScope) =>
   Object.values(s.needs).some(
     (n) => n.status === "open" && n.runId === rid && n.kind === k && sameScope(n.scope, sc),

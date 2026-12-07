@@ -18,13 +18,18 @@ import {
   JudgeConfigSchema,
   JudgeHiddenRepoSchema,
   JudgeHiddenSchema,
+  JudgeSystem1Schema,
   MAX_DOCKERFILE_INLINE_BYTES,
   MAX_RUNTIME_GUIDANCE_CHARS,
   ModelSpecSchema,
   normalizeCampaignRuntime,
   OCI_IMAGE_REF_RE,
+  ResearchConfigSchema,
+  ResearchQuestionSpecSchema,
+  ResourcePoolEntrySchema,
   RUNTIME_MOUNT_PREFIXES,
   RunModelConfigSchema,
+  RunParallelismConfigSchema,
   SAFE_VOLUME_NAME_RE,
 } from "../api/actions.ts";
 import { ThermiteError } from "../errors.ts";
@@ -32,6 +37,7 @@ import {
   type MachineResourceAllocation,
   type ModelSpec,
   patchRunModelConfig,
+  type ResearchQuestionSpec,
   type RunBriefingEntry,
   type RunConfig,
   type RunKbConfig,
@@ -58,11 +64,16 @@ export {
   JudgeConfigSchema,
   JudgeHiddenRepoSchema,
   JudgeHiddenSchema,
+  JudgeSystem1Schema,
   MAX_DOCKERFILE_INLINE_BYTES,
   MAX_RUNTIME_GUIDANCE_CHARS,
   normalizeCampaignRuntime,
   OCI_IMAGE_REF_RE,
+  ResearchConfigSchema,
+  ResearchQuestionSpecSchema,
+  ResourcePoolEntrySchema,
   RUNTIME_MOUNT_PREFIXES,
+  RunParallelismConfigSchema,
   SAFE_VOLUME_NAME_RE,
 };
 
@@ -496,7 +507,7 @@ const CaseS = o({ hidden: b.optional() }).catchall(z.unknown());
 const G_ACT = en(["push", "pr", "tag", "none"]).default("none");
 const GitS = o({ onChampion: G_ACT, branch: opt, base: opt });
 const L1 = { memoryMb: pos, timeoutMs: pos, maxTurns: pi, maxAttempts: pi };
-const LimS = o({ ...L1, maxDurationMs: pos, maxSpendUsd: pos });
+const LimS = o({ ...L1, maxDurationMs: pos, maxSpendUsd: pos, maxFailedAttempts: pi });
 const MachineResS = o({
   machineId: ne,
   cpuCores: n.positive().max(1024).optional(),
@@ -517,6 +528,14 @@ const ResS = o({
     .refine(
       (ms) => new Set(ms.map((m) => m.machineId)).size === ms.length,
       "Duplicate machineId in resources.machines",
+    )
+    .optional(),
+  pools: arr(ResourcePoolEntrySchema)
+    .min(1)
+    .max(64)
+    .refine(
+      (ps) => new Set(ps.map((p) => p.poolId)).size === ps.length,
+      "Duplicate poolId in resources.pools",
     )
     .optional(),
 });
@@ -556,6 +575,16 @@ const ScoreS = o({
   minEffect: nn.default(0.03),
   equivalenceBand: nn.optional(),
   maxBlocks: MaxBlocksS.optional(),
+  target: n.finite().optional(),
+  targetOp: en(["<", "<=", ">", ">=", "=="]).optional(),
+}).superRefine((v, ctx) => {
+  if (v.targetOp !== undefined && v.target === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["targetOp"],
+      message: "score.targetOp requires score.target.",
+    });
+  }
 });
 const G1 = { id: ne, run: ne, metric: opt, op: en(["<", "<=", ">", ">=", "=="]).optional() };
 const GoalS = o({
@@ -567,6 +596,19 @@ const GoalS = o({
   rubric: z.string().max(8_000).optional(),
   judgeId: opt,
   hidden: b.optional(),
+  timeoutMs: pos,
+  continueOnFail: b.optional(),
+}).superRefine((g, ctx) => {
+  const count = [g.metric !== undefined, g.op !== undefined, g.value !== undefined].filter(
+    Boolean,
+  ).length;
+  if (count !== 0 && count !== 3) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["metric"],
+      message: 'Goal threshold requires all three of "metric", "op", and "value", or none.',
+    });
+  }
 });
 const SeedS = z.string().refine(isHttp, "Seed URL must use http:// or https://.");
 const DEF_SC = { metric: "time_s", direction: "min" as const, minEffect: 0.03 };
@@ -576,8 +618,10 @@ const M2 = { editable_paths: arr(ne).default(["**"]), live: b.default(false) };
 const M3 = {
   runtime: CampaignRuntimeSchema.optional(),
   git: GitS.default({ onChampion: "none" }),
+  requireRemotePush: b.optional(),
   limits: LimS.optional(),
   resources: ResS.optional(),
+  parallelism: RunParallelismConfigSchema.optional(),
   build: opt,
 };
 const M4 = { run: opt, check: opt, cases: z.record(ne, CaseS).optional() };
@@ -589,7 +633,15 @@ const M5 = {
   globalTriggerPaths: arr(ne).max(64).optional(),
   judge: JudgeConfigSchema.optional(),
 };
-const M6 = { reviewPanel: b.optional(), topic: opt, questions: arr(ne).optional() };
+const M6 = {
+  reviewPanel: b.optional(),
+  topic: opt,
+  thesis: opt,
+  questions: arr(z.union([ne, ResearchQuestionSpecSchema]))
+    .max(64)
+    .optional(),
+  research: ResearchConfigSchema.optional(),
+};
 const M7 = {
   seeds: arr(SeedS).optional(),
   maxRounds: pi,
@@ -604,6 +656,7 @@ const M9 = {
   objective: opt,
   secondaryMetrics: arr(MetricSpecS).optional(),
   tertiaryMetrics: arr(MetricSpecS).optional(),
+  informationalMetrics: arr(MetricSpecS).optional(),
   guards: arr(GuardMetricS).optional(),
   knowledge: KnowledgeS.optional(),
 };
@@ -688,14 +741,23 @@ const normModels = (v: unknown): unknown => {
 };
 const normGoal = (v: unknown): unknown => {
   if (!isObj(v)) return v;
-  const g = al(v, "watchPaths:watch_paths", "judgeId:judge_id");
+  const g = al(
+    v,
+    "watchPaths:watch_paths",
+    "judgeId:judge_id",
+    "timeoutMs:timeout_ms",
+    "continueOnFail:continue_on_fail",
+  );
   delete g.watch_paths;
   delete g.judge_id;
+  delete g.timeout_ms;
+  delete g.continue_on_fail;
   return g;
 };
 const normJudge = (v: unknown): unknown => {
   if (!isObj(v)) return v;
-  const j: Obj = { ...v };
+  const j = al(v, "system1:system_1");
+  delete j.system_1;
   if (isObj(j.hidden)) {
     const h = al(j.hidden, "hiddenFeedback:hidden_feedback");
     delete h.hidden_feedback;
@@ -707,7 +769,139 @@ const normJudge = (v: unknown): unknown => {
     }
     j.hidden = h;
   }
+  if (isObj(j.system1)) {
+    const s1 = al(
+      j.system1,
+      "judgeId:judge_id",
+      "passThreshold:pass_threshold",
+      "failThreshold:fail_threshold",
+    );
+    delete s1.judge_id;
+    delete s1.pass_threshold;
+    delete s1.fail_threshold;
+    j.system1 = s1;
+  }
   return j;
+};
+const normDeviceFraction = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const d = al(
+    v,
+    "deviceId:device_id",
+    "gpuShare:gpu_share",
+    "gpuMilliShare:gpu_milli_share",
+    "gpuMemoryMb:gpu_memory_mb",
+    "isolationPreference:isolation_preference",
+  );
+  delete d.device_id;
+  delete d.gpu_share;
+  delete d.gpu_milli_share;
+  delete d.gpu_memory_mb;
+  delete d.isolation_preference;
+  return d;
+};
+const normPoolEntry = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const p = al(
+    v,
+    "poolId:pool_id",
+    "machineId:machine_id",
+    "cpuCores:cpu_cores",
+    "memoryMb:memory_mb",
+    "diskMb:disk_mb",
+    "gpuShare:gpu_share",
+    "gpuMemoryMb:gpu_memory_mb",
+    "deviceIds:device_ids",
+    "attachedDevices:attached_devices",
+    "isolationPreference:isolation_preference",
+  );
+  delete p.pool_id;
+  delete p.machine_id;
+  delete p.cpu_cores;
+  delete p.memory_mb;
+  delete p.disk_mb;
+  delete p.gpu_share;
+  delete p.gpu_memory_mb;
+  delete p.device_ids;
+  delete p.attached_devices;
+  delete p.isolation_preference;
+  if (isObj(p.role)) {
+    const roleObj = al(p.role, "laneId:lane_id");
+    delete roleObj.lane_id;
+    p.role = roleObj;
+  }
+  if (Array.isArray(p.devices)) p.devices = p.devices.map(normDeviceFraction);
+  return p;
+};
+const normDemand = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const d = al(
+    v,
+    "cpuCores:cpu_cores",
+    "memoryMb:memory_mb",
+    "diskMb:disk_mb",
+    "gpuShare:gpu_share",
+    "gpuMemoryMb:gpu_memory_mb",
+    "attachedDevices:attached_devices",
+    "exclusiveDevice:exclusive_device",
+  );
+  delete d.cpu_cores;
+  delete d.memory_mb;
+  delete d.disk_mb;
+  delete d.gpu_share;
+  delete d.gpu_memory_mb;
+  delete d.attached_devices;
+  delete d.exclusive_device;
+  return d;
+};
+const normParallelism = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const p = al(
+    v,
+    "workerLanes:worker_lanes",
+    "judgeConcurrency:judge_concurrency",
+    "experimentDemand:experiment_demand",
+    "workerDemand:worker_demand",
+    "judgeDemand:judge_demand",
+    "laneSubmitPolicy:lane_submit_policy",
+    "allowSharedJudgeTiming:allow_shared_judge_timing",
+  );
+  delete p.worker_lanes;
+  delete p.judge_concurrency;
+  delete p.experiment_demand;
+  delete p.worker_demand;
+  delete p.judge_demand;
+  delete p.lane_submit_policy;
+  delete p.allow_shared_judge_timing;
+  if (p.experimentDemand !== undefined) p.experimentDemand = normDemand(p.experimentDemand);
+  if (p.workerDemand !== undefined) p.workerDemand = normDemand(p.workerDemand);
+  if (p.judgeDemand !== undefined) p.judgeDemand = normDemand(p.judgeDemand);
+  return p;
+};
+const normResearchQuestion = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const q = al(v, "targetGrade:target_grade", "proposedBy:proposed_by");
+  delete q.target_grade;
+  delete q.proposed_by;
+  return q;
+};
+const normResearchConfig = (v: unknown): unknown => {
+  if (!isObj(v)) return v;
+  const r = al(
+    v,
+    "minDurationMs:min_duration_ms",
+    "noProgressCooldownMs:no_progress_cooldown_ms",
+    "targetGrade:target_grade",
+    "allowAgentProposedQuestions:allow_agent_proposed_questions",
+    "outputKind:output_kind",
+  );
+  delete r.min_duration_ms;
+  delete r.no_progress_cooldown_ms;
+  delete r.target_grade;
+  delete r.allow_agent_proposed_questions;
+  delete r.output_kind;
+  if (Array.isArray(r.questions)) r.questions = r.questions.map(normResearchQuestion);
+  return r;
 };
 const normMachineRes = (v: unknown): unknown =>
   isObj(v)
@@ -732,6 +926,7 @@ const normResources = (v: unknown): unknown => {
     "machineId:machine_id",
   );
   if (Array.isArray(r.machines)) r.machines = r.machines.map(normMachineRes);
+  if (Array.isArray(r.pools)) r.pools = r.pools.map(normPoolEntry);
   return r;
 };
 const normMetrics = (v: unknown): unknown =>
@@ -779,16 +974,26 @@ const normManifest = (i: unknown) => {
     "maxRounds:max_rounds",
     "secondaryMetrics:secondary_metrics",
     "tertiaryMetrics:tertiary_metrics",
+    "informationalMetrics:informational_metrics",
     "guards:guard_metrics",
     "knowledge:kb",
     "goalValidation:goal_validation",
     "globalTriggerPaths:global_trigger_paths",
     "teacherIntervalMs:teacher_interval_ms",
+    "requireRemotePush:require_remote_push",
   );
   delete o1.goal_validation;
   delete o1.global_trigger_paths;
   delete o1.teacher_interval_ms;
+  delete o1.require_remote_push;
+  delete o1.informational_metrics;
+  if (o1.mode === "research" && o1.objective === undefined && typeof o1.topic === "string") {
+    o1.objective = o1.topic;
+  }
   if (Array.isArray(o1.goals)) o1.goals = o1.goals.map(normGoal);
+  if (Array.isArray(o1.questions)) o1.questions = o1.questions.map(normResearchQuestion);
+  if (o1.research === null) delete o1.research;
+  else if (o1.research !== undefined) o1.research = normResearchConfig(o1.research);
   if (o1.judge === null) delete o1.judge;
   else if (o1.judge !== undefined) o1.judge = normJudge(o1.judge);
   if (
@@ -799,15 +1004,19 @@ const normManifest = (i: unknown) => {
   if (o1.score !== undefined && o1.score !== null && o1.scoreExplicit === undefined)
     o1.scoreExplicit = true;
   if (isObj(o1.git)) o1.git = al(o1.git, "onChampion:on_champion");
-  if (isObj(o1.score))
-    o1.score = al(
+  if (isObj(o1.score)) {
+    const sc = al(
       o1.score,
       "minEffect:min_effect",
       "equivalenceBand:equivalence_band",
       "maxBlocks:max_blocks",
+      "targetOp:target_op",
     );
-  if (isObj(o1.limits))
-    o1.limits = al(
+    delete sc.target_op;
+    o1.score = sc;
+  }
+  if (isObj(o1.limits)) {
+    const lm = al(
       o1.limits,
       "memoryMb:memory_mb",
       "timeoutMs:timeout_ms",
@@ -815,12 +1024,25 @@ const normManifest = (i: unknown) => {
       "maxAttempts:max_attempts",
       "maxDurationMs:max_duration_ms",
       "maxSpendUsd:max_spend_usd",
+      "maxFailedAttempts:max_failed_attempts",
     );
+    delete lm.max_failed_attempts;
+    o1.limits = lm;
+  }
   if (o1.runtime === null) delete o1.runtime;
   else if (o1.runtime !== undefined) o1.runtime = normalizeCampaignRuntime(o1.runtime);
   if (o1.resources !== undefined) o1.resources = normResources(o1.resources);
+  if (o1.parallelism === null) delete o1.parallelism;
+  else if (o1.parallelism !== undefined) o1.parallelism = normParallelism(o1.parallelism);
   if (o1.secondaryMetrics !== undefined) o1.secondaryMetrics = normMetrics(o1.secondaryMetrics);
   if (o1.tertiaryMetrics !== undefined) o1.tertiaryMetrics = normMetrics(o1.tertiaryMetrics);
+  if (o1.informationalMetrics !== undefined)
+    o1.informationalMetrics = normMetrics(o1.informationalMetrics);
+  if (o1.informationalMetrics !== undefined && o1.tertiaryMetrics === undefined) {
+    o1.tertiaryMetrics = o1.informationalMetrics;
+  } else if (o1.tertiaryMetrics !== undefined && o1.informationalMetrics === undefined) {
+    o1.informationalMetrics = o1.tertiaryMetrics;
+  }
   if (o1.knowledge !== undefined) o1.knowledge = normKnowledge(o1.knowledge);
   if (o1.model !== undefined) o1.model = normSpec(o1.model);
   if (o1.models !== undefined) o1.models = normModels(o1.models);
@@ -923,6 +1145,49 @@ export function isPathBlockedByRuntime(
   return target === blocked || target.startsWith(`${blocked}/`);
 }
 
+export function normalizeManifestResearchQuestions(
+  manifest: Pick<CampaignManifest, "questions" | "research">,
+): readonly ResearchQuestionSpec[] {
+  const raw = manifest.research?.questions ?? manifest.questions ?? [];
+  const defaultTarget = manifest.research?.targetGrade;
+  const out: ResearchQuestionSpec[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item === "string") {
+      const text = item.trim();
+      if (!text) continue;
+      let qid = `q${i + 1}`;
+      let suffix = 1;
+      while (seen.has(qid)) {
+        suffix += 1;
+        qid = `q${i + 1}_${suffix}`;
+      }
+      seen.add(qid);
+      out.push({
+        id: qid,
+        text,
+        kind: "question",
+        ...(defaultTarget !== undefined ? { targetGrade: defaultTarget } : {}),
+        grade: "unanswered",
+      });
+    } else if (item && typeof item === "object") {
+      const qid = item.id.trim();
+      if (!qid || seen.has(qid)) continue;
+      seen.add(qid);
+      const targetGrade = item.targetGrade ?? defaultTarget;
+      out.push({
+        ...item,
+        id: qid,
+        text: item.text.trim(),
+        ...(targetGrade !== undefined ? { targetGrade } : {}),
+        grade: item.grade ?? "unanswered",
+      });
+    }
+  }
+  return out;
+}
+
 export function needsTeacherBootstrap(
   manifest: Pick<CampaignManifest, "mode" | "objective" | "run" | "goals" | "runtime">,
   plugin?: Pick<CampaignPlugin, "runtimeRequirements"> | null,
@@ -932,7 +1197,7 @@ export function needsTeacherBootstrap(
   if (manifest.mode === "hill_climb")
     return Boolean(manifest.objective?.trim()) && !manifest.run?.trim();
   if (manifest.mode === "goal")
-    return Boolean(manifest.objective?.trim()) && !manifest.goals?.length && !manifest.run?.trim();
+    return Boolean(manifest.objective?.trim()) && !manifest.goals?.length;
   return false;
 }
 
@@ -968,6 +1233,27 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
       `editable_paths cannot include runtime.dockerfile ("${m.runtime.dockerfile}"); Dockerfile is Judge-snapshotted and read-only to workers.`,
     );
   }
+  if (m.mode === "goal") {
+    if (m.cases && Object.keys(m.cases).length > 0) {
+      hardErrors.push('Goal mode does not support Hill-Climb "cases".');
+    }
+    if (m.secondaryMetrics && m.secondaryMetrics.length > 0) {
+      hardErrors.push('Goal mode does not support Hill-Climb "secondaryMetrics".');
+    }
+    if (
+      (m.informationalMetrics && m.informationalMetrics.length > 0) ||
+      (m.tertiaryMetrics && m.tertiaryMetrics.length > 0)
+    ) {
+      hardErrors.push(
+        'Goal mode does not support Hill-Climb "informationalMetrics"/"tertiaryMetrics".',
+      );
+    }
+    if (m.scoreExplicit === true) {
+      hardErrors.push(
+        'Goal mode does not support explicit Hill-Climb "score"; configure per-goal thresholds (metric, op, value) instead.',
+      );
+    }
+  }
   if (hardErrors.length) return failYaml(hardErrors, m.mode);
   const miss = [
     ...(m.mode === "hill_climb" && !m.run && !needsTeacherBootstrap(m)
@@ -976,7 +1262,9 @@ export function parseCampaignYaml(yaml: S, opts?: R<{ strict?: boolean }>): Pars
     ...(m.mode === "goal" && !m.goals?.length && !needsTeacherBootstrap(m)
       ? ['Goal campaign needs non-empty "goals".']
       : []),
-    ...(m.mode === "research" && !m.topic ? ['Research campaign should define "topic".'] : []),
+    ...(m.mode === "research" && !m.objective && !m.topic
+      ? ['Research campaign should define "objective".']
+      : []),
   ];
   const mw = m.modelWarnings ? [...m.modelWarnings] : [];
   const rtw = validateManifestRuntimeWarnings(m);
@@ -1028,12 +1316,20 @@ function cleanKb(k: RunKbConfig | undefined): RunKbConfig | undefined {
 }
 export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>): RunConfig {
   const lim = m.limits;
-  const ks = ["maxTurns", "maxAttempts", "maxDurationMs", "maxSpendUsd"] as const;
+  const ks = [
+    "maxTurns",
+    "maxAttempts",
+    "maxDurationMs",
+    "maxSpendUsd",
+    "maxFailedAttempts",
+  ] as const;
   const rc = Object.fromEntries(ks.flatMap((k) => (lim?.[k] !== undefined ? [[k, lim[k]]] : [])));
   const to = lim?.timeoutMs !== undefined ? { defaultJobTimeoutMs: lim.timeoutMs } : {};
   const bc = Object.keys(rc).length ? { caps: rc } : {};
   const baseRes = cleanResources(m.resources);
   const br = baseRes ? { resources: baseRes } : {};
+  const basePar = m.parallelism;
+  const bp = basePar ? { parallelism: basePar } : {};
   const baseModels =
     m.model || m.models
       ? patchRunModelConfig(m.model ? { default: m.model } : undefined, m.models ?? {})
@@ -1042,14 +1338,17 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
   const baseKb = cleanKb(m.knowledge);
   const bk = baseKb ? { kb: baseKb } : {};
   const ti = m.teacherIntervalMs !== undefined ? { teacherIntervalMs: m.teacherIntervalMs } : {};
+  const rrp = m.requireRemotePush !== undefined ? { requireRemotePush: m.requireRemotePush } : {};
   const base: RunConfig = {
     mode: m.mode,
     live: m.live,
     gitPolicy: { ...m.git },
     ...to,
     ...ti,
+    ...rrp,
     ...bc,
     ...br,
+    ...bp,
     ...bm,
     ...bk,
   };
@@ -1057,10 +1356,11 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
   const cl = Object.fromEntries(
     Object.entries(ov).filter(([, v]) => v !== undefined),
   ) as Partial<RunConfig>;
-  const { resources: clResRaw, models: clModels, kb: clKbRaw, ...clRest } = cl;
+  const { resources: clResRaw, parallelism: clPar, models: clModels, kb: clKbRaw, ...clRest } = cl;
   const caps = cl.caps || base.caps ? { caps: { ...base.caps, ...cl.caps } } : {};
   const ovRes = cleanResources(clResRaw);
   const mergedRes = baseRes || ovRes ? { ...baseRes, ...ovRes } : undefined;
+  const mergedPar = basePar || clPar ? { ...basePar, ...clPar } : undefined;
   const mergedModels = clModels ? patchRunModelConfig(baseModels, clModels) : baseModels;
   const ovKb = cleanKb(clKbRaw);
   const mergedKb = baseKb || ovKb ? { ...baseKb, ...ovKb } : undefined;
@@ -1070,6 +1370,7 @@ export function manifestToRunConfig(m: CampaignManifest, ov?: Partial<RunConfig>
     gitPolicy: cl.gitPolicy ?? base.gitPolicy,
     ...caps,
     ...(mergedRes ? { resources: mergedRes } : {}),
+    ...(mergedPar ? { parallelism: mergedPar } : {}),
     ...(mergedModels ? { models: mergedModels } : {}),
     ...(mergedKb ? { kb: mergedKb } : {}),
   };

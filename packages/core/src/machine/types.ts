@@ -1,5 +1,12 @@
 import type { ReadOnlyMount, WallCacheMount } from "../plugin/wall.ts";
 import type { ActorRef } from "../policy/index.ts";
+import type {
+  FractionalCapabilities,
+  GpuIsolationMode,
+  ResourceLease,
+  ResourcePoolEntry,
+  RunParallelismConfig,
+} from "./resources.ts";
 
 export type RunMode = "hill_climb" | "goal" | "research";
 export type RunStatus =
@@ -52,6 +59,16 @@ export type ModeRuntimeRequirements = Readonly<{
 }>;
 export type ResearchDecision = "support" | "refute" | "inconclusive" | "pivot" | "continue";
 export type Certainty = "low" | "medium" | "high" | "verified";
+export type AnswerGrade = "unanswered" | "minimal" | "solid" | "thorough" | "verified";
+export const ANSWER_GRADE_RANK: Readonly<Record<AnswerGrade, number>> = {
+  unanswered: 0,
+  minimal: 1,
+  solid: 2,
+  thorough: 3,
+  verified: 4,
+};
+export type ResearchQuestionKind = "question" | "hypothesis" | "claim";
+export type RunGitMode = "remote_push" | "internal_mirror" | "internal_managed";
 export type AdvisorRole = "auditor" | "teacher" | "reviewer";
 /** Retained strictly for historical event replay (`advisor.completed { role: "strategist" }`). */
 export type LegacyAdvisorRole = AdvisorRole | "strategist";
@@ -91,7 +108,7 @@ type NK1 =
   | "planner_failed"
   | "research_oscillation"
   | "goal_stalled";
-type NK2 = "audit_hold" | "audit_timeout" | "approval" | "custom";
+type NK2 = "audit_hold" | "audit_timeout" | "approval" | "research_question_proposal" | "custom";
 export type NeedKind = NK1 | NK2;
 
 type RankMap = Readonly<Record<Certainty, number>>;
@@ -124,16 +141,32 @@ type Nums = Readonly<Record<string, number>>;
 type Meta = Readonly<Record<string, unknown>>;
 type Sev = "low" | "medium" | "high";
 
-export type NeedScope = R<{ attemptId?: string; laneId?: string; hypothesisId?: string }>;
+export type NeedScope = R<{
+  attemptId?: string;
+  laneId?: string;
+  hypothesisId?: string;
+  questionId?: string;
+}>;
 export type GitChampionPolicy = R<{ onChampion: GitAction; branch?: string; base?: string }>;
 type Finding = { kind: AuditFindingKind; summary: string; severity?: Sev; evidence?: string };
 export type AuditFinding = R<Finding>;
 type Caps1 = { maxTurns?: number; maxAttempts?: number; maxDurationMs?: number };
-export type RunCaps = R<Caps1 & { maxSpendUsd?: number }>;
+export type RunCaps = R<Caps1 & { maxSpendUsd?: number; maxFailedAttempts?: number }>;
 type Metrics = { primary?: number; unit?: string; values?: readonly number[]; extra?: Nums };
 export type MetricSamples = R<Metrics>;
 type Verd = { outcome: VerdictOutcome; score?: number; metricDelta?: number; summary?: string };
-export type Verdict = R<Verd & { metrics?: MetricSamples; details?: Meta }>;
+export type Verdict = R<
+  Verd & {
+    metrics?: MetricSamples;
+    details?: Meta;
+    auditHold?: boolean;
+    escalate?: boolean;
+    answerGrade?: AnswerGrade;
+    confidence?: number;
+    rationale?: string;
+    decisionMeta?: Meta;
+  }
+>;
 type Dev = {
   id: string;
   kind: string;
@@ -141,6 +174,8 @@ type Dev = {
   cpuCores?: number;
   memoryBytes?: number;
   capabilities?: Strs;
+  fractionalCapabilities?: FractionalCapabilities;
+  parentDeviceId?: string;
 };
 export type DeviceInfo = R<Dev>;
 type MachResAlloc = {
@@ -159,6 +194,7 @@ type ResAlloc = {
   gpuMemoryMb?: number;
   machineId?: string;
   machines?: readonly MachineResourceAllocation[];
+  pools?: readonly ResourcePoolEntry[];
 };
 export type ResourceAllocation = R<ResAlloc>;
 export type MetricSpec = R<{
@@ -173,7 +209,16 @@ export type GuardMetric = R<{
   value: number;
   label?: string;
 }>;
-type Tel = { id: string; utilizationPct?: number; memoryUsedBytes?: number; temperatureC?: number };
+type Tel = {
+  id: string;
+  utilizationPct?: number;
+  memoryUsedBytes?: number;
+  memoryFreeBytes?: number;
+  temperatureC?: number;
+  allocatedMilliShare?: number;
+  activeSlots?: number;
+  isolationMode?: GpuIsolationMode;
+};
 export type DeviceTelemetry = R<Tel & { drained: boolean }>;
 export type MachineDeviceProbe = R<{
   ok: boolean;
@@ -221,6 +266,7 @@ export type JobStepSpec = R<{
   kind: JobStepKind;
   command: Strs;
   timeoutMs?: number;
+  continueOnFail?: boolean;
   metric?: string;
 }>;
 export type JobStepResult = R<{
@@ -310,6 +356,51 @@ export type CampaignRuntimeSpec = R<{
 }>;
 type Round = { decision: ResearchDecision; certainty: Certainty; summary: string };
 export type ResearchRoundEntry = R<Round & { recordedAt: number }>;
+export type ResearchQuestionSpec = R<{
+  id: string;
+  text: string;
+  kind?: ResearchQuestionKind;
+  targetGrade?: AnswerGrade;
+  grade?: AnswerGrade;
+  proposedBy?: string;
+}>;
+export type ResearchProgressClock = R<{
+  activeElapsedMs: number;
+  lastResumedAt?: number;
+  lastProgressAt: number;
+  minDurationMs?: number;
+  noProgressCooldownMs?: number;
+  wrapUpRequestedAt?: number;
+}>;
+export type GitPreflightResult = R<{
+  readable: boolean;
+  pushable: boolean;
+  resolvedGitMode: RunGitMode;
+  pushCheckMethod?: "https_receive_pack" | "ssh_receive_pack" | "local_fs" | "none";
+  clonePath?: string;
+  warnings?: Strs;
+  detail?: string;
+  checkedAt?: number;
+}>;
+export type CampaignHandoffV1 = R<{
+  schemaVersion: "thermite.handoff.v1";
+  sourceRunId: string;
+  campaignId?: string;
+  mode: RunMode;
+  completedAt?: number;
+  completionReason?: string;
+  gitRepoUrl?: string;
+  gitCommitRef?: string;
+  kbCollectionId?: string;
+  summary?: string;
+  proposedGoals?: readonly BootstrapGoalSpec[];
+  verifiedRuntime?: CampaignRuntimeSpec;
+  proposedOptimizations?: Strs;
+  championAttemptId?: string;
+  championMetric?: number;
+  pctDelta?: number;
+  informationalMetrics?: Readonly<Record<string, number>>;
+}>;
 type Sync = { attemptId: string; ok: boolean; ref?: string; prUrl?: string; error?: string };
 export type GitSyncStatus = R<Sync & { syncedAt: number }>;
 type Proj = { table: ProjectionTable; op: "upsert" | "delete"; id: string; runId?: string };
@@ -382,6 +473,7 @@ type Job3 = {
   hiddenRepo?: JobHiddenRepoSpec;
   hiddenMounts?: readonly JobHiddenMountSpec[];
   cleanRoom?: boolean;
+  resourceLease?: ResourceLease;
 };
 export type JobSpec = R<Job1 & Job2 & Job3>;
 type MS1 = { providerId?: string; providerKind?: string; modelId?: string };
@@ -502,9 +594,11 @@ type Cfg4 = {
   ideaLeaseMs?: number;
   caps?: RunCaps;
   resources?: ResourceAllocation;
+  parallelism?: RunParallelismConfig;
   models?: RunModelConfig;
   kb?: RunKbConfig;
   dismissedDirectiveIds?: Strs;
+  requireRemotePush?: boolean;
 };
 export type RunConfig = R<Cfg1 & Cfg2 & Cfg3 & Cfg4>;
 export type RunConfigPatch = Omit<Partial<RunConfig>, "models"> &

@@ -51,6 +51,7 @@ type JC3 = {
   executionRole?: M.ExecutionRole;
   cleanRoom?: boolean;
   includeHidden?: boolean;
+  resourceLease?: M.ResourceLease;
 };
 export type JobRunContext = R<JC1 & JC2 & JC3>;
 type JR1 = { outcome: M.JobOutcome; errorHash?: string; error?: string; metrics?: M.MetricSamples };
@@ -64,7 +65,11 @@ type JR2 = {
 export type JobRunResult = R<JR1 & JR2>;
 export type JobRunner = (job: M.JobSpec, ctx: JobRunContext) => Promise<JobRunResult>;
 export type AdvisorEffect = Extract<M.Effect, { readonly kind: "trigger_advisor" }>;
-type AdvOut = { finding?: M.AuditFinding; directives?: readonly M.ScopedDirective[] };
+type AdvOut = {
+  finding?: M.AuditFinding;
+  directives?: readonly M.ScopedDirective[];
+  answerGrade?: M.AnswerGrade;
+};
 export type AdvisorOutput = R<AdvOut>;
 type AdvRet = AdvisorOutput | null | undefined;
 export type AdvisorHandler = (
@@ -414,6 +419,7 @@ type D5 = {
   steering?: RunSteeringRegistry;
   effectsManagedByRecord?: boolean;
   awaitPendingAudit?: (runId: string, attemptId: string) => Promise<void>;
+  awaitPendingAdvisor?: (runId: string, role: M.AdvisorRole, targetId: string) => Promise<void>;
 };
 export type ReadAttemptDiffInput = R<{
   runId: string;
@@ -465,6 +471,8 @@ type TrialBase = TB1 &
     resumeSession?: boolean;
     enableWorkerPreview?: boolean;
     visibleCases?: Strs;
+    resourceLease?: M.ResourceLease;
+    workerPreviewLease?: M.ResourceLease;
   };
 type MS1 = {
   snapshotDir: string;
@@ -479,8 +487,10 @@ type MSpec = MS1 & {
   guards?: readonly M.GuardMetric[];
   secondaryMetrics?: readonly M.MetricSpec[];
   tertiaryMetrics?: readonly M.MetricSpec[];
+  informationalMetrics?: readonly M.MetricSpec[];
   runtime?: M.CampaignRuntimeSpec;
   timeoutMs?: number;
+  resourceLease?: M.ResourceLease;
 };
 export type HillClimbAttemptRequest = R<TrialBase & MSpec>;
 type RJ1 = { runId: string; attemptId: string; reason: string; baselineCommitRef?: string };
@@ -489,11 +499,19 @@ export type RejudgeAttemptRequest = R<
 >;
 type GC1 = { id: string; run: string; metric?: string; op?: ThresholdOp };
 export type GoalCheckSpec = R<
-  GC1 & { value?: number; review?: boolean; hidden?: boolean; watchPaths?: Strs }
+  GC1 & {
+    value?: number;
+    review?: boolean;
+    hidden?: boolean;
+    watchPaths?: Strs;
+    timeoutMs?: number;
+    continueOnFail?: boolean;
+  }
 >;
 type GA1 = {
   snapshotDir?: string;
   goals: readonly GoalCheckSpec[];
+  guards?: readonly M.GuardMetric[];
   reviewPanel?: boolean;
   build?: string;
   check?: string;
@@ -505,7 +523,14 @@ export type GoalAttemptRequest = R<TrialBase & GA1>;
 type RP1 = { hypothesisId: string; decision: M.ResearchDecision; certainty: M.Certainty };
 type RP2 = { summary: string; citations?: readonly Res.ResearchCitation[] };
 export type ResearchRoundPlan = R<RP1 & RP2>;
-type RS1 = { runId: string; topic: string; questions: Strs; seeds: Strs; instructions: string };
+type RS1 = {
+  runId: string;
+  topic: string;
+  thesis?: string;
+  questions: readonly (string | M.ResearchQuestionSpec)[];
+  seeds: Strs;
+  instructions: string;
+};
 type RS2 = { prompt: string; rounds: readonly ResearchRoundPlan[] };
 type RS3 = {
   fetchOptions?: Res.FetchSeedsOptions;
@@ -524,10 +549,12 @@ export type ResearchLaneRequest = R<
   {
     runId: string;
     topic: string;
+    thesis?: string;
     lane: Res.ResearchLanePlan;
     archived: readonly Res.ArchivedSource[];
     instructions: string;
     maxRounds?: number;
+    allowAgentProposedQuestions?: boolean;
     turnSignal?: AbortSignal;
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
@@ -538,7 +565,8 @@ export type ResearchSynthesisRequest = R<
   {
     runId: string;
     topic: string;
-    questions: Strs;
+    thesis?: string;
+    questions: readonly (string | M.ResearchQuestionSpec)[];
     archived: readonly Res.ArchivedSource[];
     blocked: readonly Res.BlockedSeed[];
     citations: readonly Res.ResearchCitation[];
@@ -548,6 +576,11 @@ export type ResearchSynthesisRequest = R<
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
     judgeId?: string;
+    handoff?: M.CampaignHandoffV1;
+    commitFilesToRunRepo?: (
+      files: R<Record<string, string>>,
+      message: string,
+    ) => Promise<string | null>;
   } & EpochProv
 >;
 type M1 = { runId: string; attemptId: string; laneId: string; machineId: string; deviceIds: Strs };
@@ -586,9 +619,26 @@ const safeSid = (...ps: string[]) =>
     .replace(/[^A-Za-z0-9._-]+/g, "-")
     .slice(0, 255);
 
-export function assertDevicesDrained(state: M.ControlState, machineId: string, deviceIds: Strs) {
+export function isNonExclusiveFractionalLease(lease?: M.ResourceLease): boolean {
+  if (!lease) return false;
+  if (lease.exclusive === true) return false;
+  if (lease.isolationMode === "exclusive" || lease.isolationMode === "mig") return false;
+  return (
+    lease.exclusive === false ||
+    (lease.gpuMilliShare > 0 && lease.gpuMilliShare < M.WHOLE_GPU_MILLI_SHARE)
+  );
+}
+
+export function assertDevicesDrained(
+  state: M.ControlState,
+  machineId: string,
+  deviceIds: Strs,
+  lease?: M.ResourceLease,
+) {
   const m = state.machines[machineId];
   if (!M.isMachineEligible(m)) throw conflict(`Machine "${machineId}" is not eligible`);
+  // Skip strict device drain check for non-exclusive fractional jobs (REQ-097); keep strict drain for exclusive/MIG jobs.
+  if (isNonExclusiveFractionalLease(lease)) return;
   for (const id of deviceIds.length ? deviceIds : m.telemetry.map((t) => t.id)) {
     const tel = m.telemetry.find((t) => t.id === id);
     if (tel && tel.drained === false)
@@ -655,6 +705,7 @@ export type EvaluatedGoalSteps = R<{
   stepAbortedOutcome?: Exclude<M.JobOutcome, "ok" | "invalid">;
   reviewRequired: boolean;
   reviewGoalIds: readonly string[];
+  collectedMetrics?: R<Record<string, number>>;
 }>;
 export function buildGoalStepSpecs(
   req: R<{ build?: string; check?: string; goals: readonly GoalCheckSpec[] }>,
@@ -671,6 +722,8 @@ export function buildGoalStepSpecs(
         kind: "goal" as const,
         command: ["sh", "-c", g.run],
         ...(g.metric ? { metric: g.metric } : {}),
+        ...(g.timeoutMs !== undefined ? { timeoutMs: g.timeoutMs } : {}),
+        ...(g.continueOnFail !== undefined ? { continueOnFail: g.continueOnFail } : {}),
       })),
   ];
 }
@@ -681,6 +734,12 @@ export function evaluateGoalSteps(
   let vOk: 0 | 1 = 1;
   let tOk: 0 | 1 = 1;
   let primary: number | undefined;
+  const collectedMetrics: Record<string, number> = {};
+  if (res.metrics?.extra) {
+    for (const [k, v] of Object.entries(res.metrics.extra)) {
+      if (typeof v === "number" && Number.isFinite(v)) collectedMetrics[k] = v;
+    }
+  }
   const goalChecks: GoalCheckOutcome[] = [];
   const passedGoalIds: string[] = [];
   const stepResults = res.stepResults;
@@ -707,6 +766,11 @@ export function evaluateGoalSteps(
     const byGoalId = new Map<string, M.JobStepResult>();
     for (const sr of stepResults) {
       if (sr.kind === "goal") byGoalId.set(sr.id, sr);
+      if (sr.metrics?.extra) {
+        for (const [k, v] of Object.entries(sr.metrics.extra)) {
+          if (typeof v === "number" && Number.isFinite(v)) collectedMetrics[k] = v;
+        }
+      }
     }
     for (const g of req.goals) {
       if (!g.run.trim()) {
@@ -869,6 +933,7 @@ export function evaluateGoalSteps(
     ...(stepAbortedOutcome !== undefined ? { stepAbortedOutcome } : {}),
     reviewRequired,
     reviewGoalIds,
+    ...(Object.keys(collectedMetrics).length > 0 ? { collectedMetrics } : {}),
   };
 }
 function extractManifestTimeoutMs(campaignYaml: string | undefined): number | undefined {
@@ -1500,7 +1565,7 @@ function buildRecordHypothesisRoundTool(
   return {
     name: "record_hypothesis_round",
     description:
-      "Record the structured outcome of this research round (decision, certainty, summary, and optional settled=true once the hypothesis is converged).",
+      "Record the structured outcome of this research round (decision, certainty, summary). Independent Reviewer assigns AnswerGrade — workers cannot self-settle questions.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1513,7 +1578,6 @@ function buildRecordHypothesisRoundTool(
           enum: ["low", "medium", "high", "verified"],
         },
         summary: { type: "string" },
-        settled: { type: "boolean" },
       },
       required: ["decision", "certainty", "summary"],
     },
@@ -1527,8 +1591,104 @@ function buildRecordHypothesisRoundTool(
           "record_hypothesis_round requires valid decision, certainty, and non-empty summary.",
         );
       }
-      onCapture(parsed);
-      return { ok: true, ...parsed };
+      // Strip worker self-settling flag (REQ-099): only Reviewer AnswerGrade or owner dismiss settles questions.
+      const cleanRound: CapturedHypothesisRound = {
+        decision: parsed.decision,
+        certainty: parsed.certainty,
+        summary: parsed.summary,
+      };
+      onCapture(cleanRound);
+      return { ok: true, ...cleanRound };
+    },
+  };
+}
+
+const QUESTION_KINDS = new Set<M.ResearchQuestionKind>(["question", "hypothesis", "claim"]);
+const ANSWER_GRADE_SET = new Set<M.AnswerGrade>([
+  "unanswered",
+  "minimal",
+  "solid",
+  "thorough",
+  "verified",
+]);
+
+export function buildProposeResearchQuestionTool(opts: {
+  runId: string;
+  proposedBy: string;
+  dispatch: (ev: M.DomainEvent) => Promise<M.ReduceResult>;
+  getState: () => M.ControlState;
+}): P.HarnessTool {
+  let seq = 0;
+  return {
+    name: "propose_research_question",
+    description:
+      "Propose a new follow-up research question, hypothesis, or claim for owner approval (opens a non-blocking research_question_proposal Need).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          description: "Optional short slug ID (auto-generated if omitted).",
+        },
+        text: {
+          type: "string",
+          description: "Concrete research question, hypothesis, or claim text.",
+        },
+        kind: {
+          type: "string",
+          enum: ["question", "hypothesis", "claim"],
+        },
+        targetGrade: {
+          type: "string",
+          enum: ["unanswered", "minimal", "solid", "thorough", "verified"],
+        },
+        summary: {
+          type: "string",
+          description: "Why this question matters for the campaign objective.",
+        },
+      },
+      required: ["text"],
+    },
+    idempotent: true,
+    writes: true,
+    async execute(input) {
+      const o = of(input);
+      const text = str(o.text).trim();
+      if (!text) {
+        throw new ThermiteError("VALIDATION_ERROR", "propose_research_question requires text.");
+      }
+      const rawKind = str(o.kind).trim() as M.ResearchQuestionKind;
+      const kind: M.ResearchQuestionKind = QUESTION_KINDS.has(rawKind) ? rawKind : "question";
+      const rawTarget = str(o.targetGrade ?? o.target_grade).trim() as M.AnswerGrade;
+      const targetGrade = ANSWER_GRADE_SET.has(rawTarget) ? rawTarget : undefined;
+      const rawId = str(o.id)
+        .trim()
+        .replace(/[^A-Za-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48);
+      const existingIds = new Set(
+        (opts.getState().runs[opts.runId]?.researchQuestions ?? []).map((q) => q.id),
+      );
+      let qid = rawId || `q-prop-${++seq}-${Res.slugifyResearchSegment(text, "q").slice(0, 20)}`;
+      while (existingIds.has(qid)) {
+        qid = `${rawId || "q-prop"}-${++seq}`;
+      }
+      const question: M.ResearchQuestionSpec = {
+        id: qid,
+        text: text.slice(0, 500),
+        kind,
+        ...(targetGrade ? { targetGrade } : {}),
+        grade: "unanswered",
+        proposedBy: opts.proposedBy,
+      };
+      const summary = str(o.summary).trim() || `Proposed ${kind} (${qid}): ${question.text}`;
+      await opts.dispatch({
+        type: "research.question_proposed",
+        runId: opts.runId,
+        question,
+        summary: summary.slice(0, 400),
+      });
+      return { ok: true, question, nonBlockingNeedOpened: true };
     },
   };
 }
@@ -1634,6 +1794,38 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         if (!out) continue;
         const { runId, role, targetId } = ef;
         await dispatch({ type: "advisor.completed", runId, role, targetId, ...out }, depth + 1);
+        if (role === "reviewer" && advRun.mode === "research" && targetId && out.answerGrade) {
+          await dispatch(
+            {
+              type: "research.grade_updated",
+              runId,
+              questionId: targetId,
+              grade: out.answerGrade,
+              ...(out.finding?.summary ? { rationale: out.finding.summary } : {}),
+              judgePlugin: "reviewer",
+            },
+            depth + 1,
+          );
+          const curResRun = st().runs[runId];
+          const hypIdx = /^hyp-(\d+)$/.exec(targetId)?.[1];
+          if (
+            hypIdx &&
+            curResRun?.researchQuestions?.some((q) => q.id === `q${hypIdx}`) &&
+            !curResRun.researchQuestions.some((q) => q.id === targetId)
+          ) {
+            await dispatch(
+              {
+                type: "research.grade_updated",
+                runId,
+                questionId: `q${hypIdx}`,
+                grade: out.answerGrade,
+                ...(out.finding?.summary ? { rationale: out.finding.summary } : {}),
+                judgePlugin: "reviewer",
+              },
+              depth + 1,
+            );
+          }
+        }
         if (deps.onRecordAdvisor) {
           await Promise.resolve(
             deps.onRecordAdvisor({
@@ -1841,11 +2033,33 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ? Math.round(rawTimeoutMs)
         : M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
     const deadlineAt = now() + timeoutMs;
+    const effectiveLease = spec.resourceLease ?? ctx.resourceLease;
+    if (effectiveLease !== undefined) {
+      const curState = st();
+      const targetMachine = curState.machines[machineId];
+      if (!targetMachine) {
+        const reason = `Machine "${machineId}" is not enrolled`;
+        if (!spec.rejudgeOf && spec.kind !== "worker_preview") {
+          await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
+        }
+        return { outcome: "crash_infra" as const, passed: false, error: reason };
+      }
+      const admission = M.canAdmitJobOnMachine(curState, targetMachine, effectiveLease);
+      if (!admission.ok) {
+        const reason = `Fractional admission rejected on "${machineId}": ${admission.reason ?? "capacity_exceeded"}`;
+        if (!spec.rejudgeOf && spec.kind !== "worker_preview") {
+          await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
+        }
+        return { outcome: "crash_infra" as const, passed: false, error: reason };
+      }
+    }
+    const specWithLease =
+      effectiveLease !== undefined ? { ...spec, resourceLease: effectiveLease } : spec;
     const dispRes = await dispatch({
       type: "job.dispatched",
       jobId,
       machineId,
-      ...spec,
+      ...specWithLease,
       deadlineAt,
     });
     const dispEf = dispRes.effects.find((ef): ef is DispEf => ef.kind === "dispatch_job");
@@ -1871,7 +2085,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const base = { type: "job.finished" as const, jobId, machineId, runId: spec.runId };
     let res: JobRunResult;
     try {
-      res = await deps.runJob({ ...spec, jobId, deadlineAt }, ctx);
+      res = await deps.runJob({ ...specWithLease, jobId, deadlineAt }, ctx);
     } catch (err) {
       if (st().jobs[jobId]?.status !== "finished") {
         const errText = M.sanitizeJobError(err instanceof Error ? err.message : String(err));
@@ -2112,6 +2326,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   commitRef: snap.commitRef,
                   executionRole: "worker_preview",
                   cleanRoom: false,
+                  ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
                 },
                 req.machineId,
                 {
@@ -2122,6 +2337,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                   executionRole: "worker_preview",
                   cleanRoom: false,
                   includeHidden: false,
+                  ...(req.workerPreviewLease ? { resourceLease: req.workerPreviewLease } : {}),
                   ...(steps?.length ? { steps } : {}),
                   ...(caseName ? { caseName } : {}),
                   ...(req.runtime ? { runtime: req.runtime } : {}),
@@ -2345,7 +2561,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const candExtraBuckets = new Map<string, number[]>();
     let runtimeImageDigest: string | undefined;
     let runtimeCacheHit: boolean | undefined;
-    const jBase = { runId, attemptId, laneId, deviceIds, kind: "measure" as const, rejudgeOf };
+    const jBase = {
+      runId,
+      attemptId,
+      laneId,
+      deviceIds,
+      kind: "measure" as const,
+      rejudgeOf,
+      ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
+    };
 
     const runSingleBlock = async (blockIndex: number): Promise<M.JobOutcome | null> => {
       const blockOrder: BlockOrder = blockIndex % 2 === 0 ? "AB" : "BA";
@@ -2353,7 +2577,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const legs: readonly ("baseline" | "candidate")[] =
         blockOrder === "AB" ? ["baseline", "candidate"] : ["candidate", "baseline"];
       for (const role of legs) {
-        assertDevicesDrained(st(), machineId, deviceIds);
+        assertDevicesDrained(st(), machineId, deviceIds, opts.resourceLease);
         const commitRef = role === "baseline" ? opts.baselineRef : opts.candidateRef;
         const c = {
           snapshotDir,
@@ -2362,6 +2586,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           blockIndex,
           role,
           rejudgeOf,
+          ...(opts.resourceLease ? { resourceLease: opts.resourceLease } : {}),
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         };
@@ -2403,7 +2628,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         minEffect: opts.minEffect,
         equivalenceBand: opts.equivalenceBand,
       });
-      if (offRamp.stop && offRamp.outcome) {
+      if (
+        offRamp.stop &&
+        offRamp.outcome &&
+        !(offRamp.outcome === "neutral" && (opts.secondaryMetrics?.length ?? 0) > 0)
+      ) {
         const packed = packMetrics(
           bVals,
           cVals,
@@ -2508,7 +2737,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
   });
   async function runHillClimbAttempt(req: HillClimbAttemptRequest) {
     const [judge, deviceIds] = [requireJudge(req.judgeId), req.deviceIds ?? []];
-    assertDevicesDrained(st(), req.machineId, deviceIds);
+    assertDevicesDrained(st(), req.machineId, deviceIds, req.resourceLease);
     const trial = await runWorkerTrial(req);
     if (trial.abortedBySwitch) {
       const sb = switchedBase(req.attemptId, trial.harnessEvents);
@@ -2547,7 +2776,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const j3: JudgeEvalExtras = {
         ...(req.guards?.length ? { guards: req.guards } : {}),
         ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
-        ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
+        ...(req.informationalMetrics?.length
+          ? { informationalMetrics: req.informationalMetrics }
+          : req.tertiaryMetrics?.length
+            ? { informationalMetrics: req.tertiaryMetrics, tertiaryMetrics: req.tertiaryMetrics }
+            : {}),
       };
       const res = await judgeAndPromote(
         judge,
@@ -2616,7 +2849,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const j3: JudgeEvalExtras = {
       ...(req.guards?.length ? { guards: req.guards } : {}),
       ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
-      ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
+      ...(req.informationalMetrics?.length
+        ? { informationalMetrics: req.informationalMetrics }
+        : req.tertiaryMetrics?.length
+          ? { informationalMetrics: req.tertiaryMetrics, tertiaryMetrics: req.tertiaryMetrics }
+          : {}),
     };
     const curRun = st().runs[runId];
     const { verdict } = await judgeAndPromote(
@@ -2710,6 +2947,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         throw new ThermiteError("INTERNAL", `Goal rejudge failed: ${failOutcome}`);
       }
       const cm: Record<string, number> = {
+        ...(evalRes.collectedMetrics ?? {}),
         verifiersPassed: evalRes.vOk,
         thresholdsPassed: evalRes.tOk,
       };
@@ -2753,6 +2991,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           mode: "goal",
           rejudgeOf: attemptId,
           candidateMetrics: cm,
+          ...(req.guards?.length ? { guards: req.guards } : {}),
           goalChecks: evalRes.goalChecks,
           reviewRequired: evalRes.reviewRequired,
           ...(reviewStatus ? { reviewStatus } : {}),
@@ -2801,7 +3040,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const j3: JudgeEvalExtras = {
       ...(req.guards?.length ? { guards: req.guards } : {}),
       ...(req.secondaryMetrics?.length ? { secondaryMetrics: req.secondaryMetrics } : {}),
-      ...(req.tertiaryMetrics?.length ? { tertiaryMetrics: req.tertiaryMetrics } : {}),
+      ...(req.informationalMetrics?.length
+        ? { informationalMetrics: req.informationalMetrics }
+        : req.tertiaryMetrics?.length
+          ? { informationalMetrics: req.tertiaryMetrics, tertiaryMetrics: req.tertiaryMetrics }
+          : {}),
     };
     const { verdict } = await judgeAndPromote(
       judge,
@@ -2922,6 +3165,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           commitRef: commit.commitRef,
           executionRole: "judge" as const,
           cleanRoom: false,
+          ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
         };
         const c1 = { snapshotDir, worktreeDir: wt.worktreeDir, commitRef: commit.commitRef };
         const c2 = {
@@ -2930,6 +3174,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           cleanRoom: false,
           includeHidden: false,
           steps,
+          ...(req.resourceLease ? { resourceLease: req.resourceLease } : {}),
           ...(req.runtime ? { runtime: req.runtime } : {}),
           ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
           ...(singleGoalCompat
@@ -3040,6 +3285,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               });
               const crSingle =
                 req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
+              const cleanRoomLease: M.ResourceLease | undefined = req.resourceLease
+                ? {
+                    ...req.resourceLease,
+                    gpuMilliShare:
+                      req.resourceLease.gpuMilliShare > 0
+                        ? Math.max(M.WHOLE_GPU_MILLI_SHARE, req.resourceLease.gpuMilliShare)
+                        : 0,
+                    exclusive: true,
+                    isolationMode: req.resourceLease.isolationMode === "mig" ? "mig" : "exclusive",
+                  }
+                : undefined;
               const crJob: JobIn = {
                 runId,
                 attemptId,
@@ -3051,6 +3307,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 executionRole: "clean_room",
                 cleanRoom: true,
                 cacheMounts: [],
+                ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
               };
               const crCtx: JobRunContext = {
                 snapshotDir,
@@ -3061,6 +3318,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
                 cleanRoom: true,
                 includeHidden: true,
                 steps: allSteps,
+                ...(cleanRoomLease ? { resourceLease: cleanRoomLease } : {}),
                 ...(req.runtime ? { runtime: req.runtime } : {}),
                 ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
                 ...(crSingle ? { goalId: crSingle.id, command: crSingle.run } : {}),
@@ -3240,6 +3498,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         hiddenPassed !== false &&
         (publicGoals.length === 0 && hiddenGoals.length === 0 ? true : cleanRoomVerified === true);
       const cm: Record<string, number> = {
+        ...(checked.collectedMetrics ?? {}),
         verifiersPassed: allGoalsSatisfied ? 1 : 0,
         thresholdsPassed: checked.tOk,
       };
@@ -3302,6 +3561,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         attemptId,
         mode: "goal",
         candidateMetrics: cm,
+        ...(req.guards?.length ? { guards: req.guards } : {}),
         goalChecks,
         reviewRequired: checked.reviewRequired,
         ...(reviewStatus ? { reviewStatus } : {}),
@@ -3349,6 +3609,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     while (!req.runSignal?.aborted && !req.turnSignal?.aborted) {
       const curRun = st().runs[runId];
       if (curRun?.status !== "running") break;
+      if (curRun.researchProgressClock?.wrapUpRequestedAt !== undefined) break;
       const curHyp = curRun.hypotheses[lane.hypothesisId];
       if (curHyp?.status === "stalled" || curHyp?.status === "settled") break;
       if (maxRounds !== undefined && (curHyp?.history.length ?? 0) >= maxRounds) break;
@@ -3361,6 +3622,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const roundTool = buildRecordHypothesisRoundTool((r) => {
         captured = r;
       });
+      const proposeQuestionTool =
+        req.allowAgentProposedQuestions !== false
+          ? buildProposeResearchQuestionTool({
+              runId,
+              proposedBy: `worker:${lane.laneId}`,
+              dispatch: (ev) => dispatch(ev),
+              getState: st,
+            })
+          : null;
       const kbCtx: EngineKbContext = {
         run: curRun,
         role: "research",
@@ -3371,14 +3641,21 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const kbTools = (await deps.kbToolsForRole?.(kbCtx)) ?? [];
       const baseInstr = buildTurnInstructions(req.instructions, curRun, lane.laneId, now());
       const stanceBlock = lane.stance ? `\n\nAssigned Perspective:\n${lane.stance}` : "";
-      const instr = `${baseInstr.trimEnd()}${stanceBlock}${kbBrief ? `\n\n${kbBrief}` : ""}`;
+      const thesisBlock = req.thesis?.trim() ? `\n\nWorking Thesis:\n${req.thesis.trim()}` : "";
+      const instr = `${baseInstr.trimEnd()}${thesisBlock}${stanceBlock}${kbBrief ? `\n\n${kbBrief}` : ""}`;
       const priorSummary = curHyp?.history.length
         ? `\n\nPrevious rounds for ${lane.hypothesisId}:\n${curHyp.history
             .slice(-5)
             .map((h, i) => `- Round ${i + 1}: ${h.decision} (${h.certainty}) — ${h.summary}`)
             .join("\n")}`
         : "";
-      const prompt = `Topic: ${topic}\nQuestion (${lane.hypothesisId}, round ${roundIdx}): ${lane.question}${priorSummary}\n\nUse list_sources/read_source/record_citation to gather verbatim evidence, then call record_hypothesis_round with your decision, certainty, summary, and settled=true once converged.`;
+      const qSpec = curRun.researchQuestions?.find(
+        (q) => q.id === lane.hypothesisId || (lane.questionId && q.id === lane.questionId),
+      );
+      const gradeLine = qSpec
+        ? `\nCurrent Judge grade: ${qSpec.grade ?? "unanswered"} (target=${qSpec.targetGrade ?? curRun.researchTargetGrade ?? "solid"})`
+        : "";
+      const prompt = `Objective / Topic: ${topic}\nQuestion (${lane.hypothesisId}, round ${roundIdx}): ${lane.question}${gradeLine}${priorSummary}\n\nUse list_sources/read_source/record_citation to gather verbatim evidence${proposeQuestionTool ? " (and propose_research_question if a key sub-question emerges)" : ""}, then call record_hypothesis_round with your decision, certainty, and summary. Independent Reviewer assigns AnswerGrade.`;
       const turn = await runTurn({
         runId,
         attemptId: `${runId}:${lane.hypothesisId}:r${roundIdx}`,
@@ -3387,7 +3664,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         role: "research",
         instr,
         prompt,
-        tools: [...buildResearchTools(archived, collected), roundTool, ...kbTools],
+        tools: [
+          ...buildResearchTools(archived, collected),
+          roundTool,
+          ...(proposeQuestionTool ? [proposeQuestionTool] : []),
+          ...kbTools,
+        ],
         turnSignal: req.turnSignal,
         runSignal: req.runSignal,
         ...(req.specOverride ? { specOverride: req.specOverride } : {}),
@@ -3419,16 +3701,105 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           summary:
             turn.text.trim().slice(0, 400) || `Round ${roundIdx} produced no structured decision`,
         };
-      const willReachMax = maxRounds !== undefined && roundIdx >= maxRounds;
-      await dispatch({
+      // REQ-099: Workers NEVER self-settle via `settled: true` or `maxRounds`.
+      const roundRes = await dispatch({
         type: "research.round_recorded",
         runId,
         hypothesisId: lane.hypothesisId,
         decision: parsed.decision,
         certainty: parsed.certainty,
         summary: parsed.summary,
-        ...(parsed.settled || willReachMax ? { settled: true } : {}),
       });
+      const reviewerTriggered = roundRes.effects.some(
+        (ef) =>
+          ef.kind === "trigger_advisor" &&
+          ef.role === "reviewer" &&
+          ef.targetId === lane.hypothesisId,
+      );
+      if (reviewerTriggered && deps.awaitPendingAdvisor) {
+        await deps.awaitPendingAdvisor(runId, "reviewer", lane.hypothesisId);
+      } else if (
+        !reviewerTriggered &&
+        deps.onAdvisor &&
+        st().runs[runId]?.status === "running" &&
+        !st().runs[runId]?.advisorsPaused &&
+        st().runs[runId]?.hypotheses[lane.hypothesisId]?.status === "active"
+      ) {
+        // Parallel Research lanes must not starve on run-wide advisorCooldownMs:
+        // invoke independent Reviewer directly (mirroring Goal review panels).
+        const revSig = req.runSignal ?? new AbortController().signal;
+        const bCfg = M.resolveBreakerConfig(st().runs[runId]?.config ?? curRun.config);
+        const revEf: Extract<M.Effect, { readonly kind: "trigger_advisor" }> = {
+          kind: "trigger_advisor",
+          runId,
+          role: "reviewer",
+          targetId: lane.hypothesisId,
+          reason: "research_round_recorded",
+          deadlineAt: now() + bCfg.auditTimeoutMs,
+        };
+        const out = await Promise.resolve(deps.onAdvisor(revEf, st(), revSig)).catch(() => null);
+        if (out) {
+          await dispatch({
+            type: "advisor.completed",
+            runId,
+            role: "reviewer",
+            targetId: lane.hypothesisId,
+            ...out,
+          });
+          if (out.answerGrade) {
+            const latestRun = st().runs[runId];
+            const gradeIds = new Set<string>([lane.hypothesisId]);
+            if (
+              lane.questionId &&
+              latestRun?.researchQuestions?.some((q) => q.id === lane.questionId)
+            ) {
+              gradeIds.add(lane.questionId);
+            }
+            for (const qid of gradeIds) {
+              await dispatch({
+                type: "research.grade_updated",
+                runId,
+                questionId: qid,
+                grade: out.answerGrade,
+                ...(out.finding?.summary ? { rationale: out.finding.summary } : {}),
+              });
+            }
+            const postSt = st();
+            const postRun = postSt.runs[runId];
+            const gradeRank: Record<string, number> = {
+              unanswered: 0,
+              minimal: 1,
+              solid: 2,
+              thorough: 3,
+              verified: 4,
+            };
+            const defTarget = postRun?.researchTargetGrade ?? "solid";
+            for (const idea of Object.values(postSt.ideas)) {
+              if (
+                idea.runId !== runId ||
+                (idea.status !== "queued" && idea.status !== "claimed") ||
+                idea.payload?.mode !== "research" ||
+                !idea.payload.questionId ||
+                !gradeIds.has(idea.payload.questionId)
+              ) {
+                continue;
+              }
+              const ideaQid = idea.payload.questionId;
+              const qSpec = postRun?.researchQuestions?.find((q) => q.id === ideaQid);
+              const target = qSpec?.targetGrade ?? defTarget;
+              if ((gradeRank[out.answerGrade] ?? 0) >= (gradeRank[target] ?? 2)) {
+                await dispatch({
+                  type: "idea.completed",
+                  runId,
+                  ideaId: idea.ideaId,
+                  ...(idea.claimToken !== undefined ? { claimToken: idea.claimToken } : {}),
+                  outcome: `graded:${out.answerGrade}`,
+                });
+              }
+            }
+          }
+        }
+      }
       roundsRun += 1;
       const postHyp = st().runs[runId]?.hypotheses[lane.hypothesisId];
       if (postHyp?.status === "stalled" || postHyp?.status === "settled") break;
@@ -3472,9 +3843,13 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const last = h.history.at(-1);
       return `- ${h.hypothesisId} (${h.status}): ${last ? `${last.decision}/${last.certainty} — ${last.summary}` : "no rounds"}`;
     });
+    const promptQuestions = questions.map((q) =>
+      typeof q === "string" ? q : `${q.id}: ${q.text}`,
+    );
     const prompt = [
       `Synthesize the final research report for "${topic}".`,
-      `Questions:\n${questions.map((q) => `- ${q}`).join("\n")}`,
+      ...(req.thesis?.trim() ? [`Thesis: ${req.thesis.trim()}`] : []),
+      `Questions:\n${promptQuestions.map((q) => `- ${q}`).join("\n")}`,
       ...(hypSummaryLines.length ? [`Hypotheses:\n${hypSummaryLines.join("\n")}`] : []),
       `Recorded lane citations: ${req.citations.length}. Use record_citation to add any additional verbatim quotes needed for the final report.`,
     ].join("\n\n");
@@ -3533,12 +3908,55 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const campaignRevision = req.campaignRevision ?? curRun?.campaignRevision;
     const judgeEpoch = req.judgeEpoch ?? curRun?.judgeEpoch;
     const judgeDigest = req.judgeDigest ?? curRun?.judgeContractDigest;
+    const allClaims = [...req.citations, ...synthesisCitations];
+    const { verified, rejected } = Res.verifyCitations(archived, allClaims);
+    const reportRounds = Object.values(st().runs[runId]?.hypotheses ?? {}).map((h) => {
+      const last = h.history[h.history.length - 1];
+      const [decision, certainty] = [last?.decision ?? "inconclusive", last?.certainty ?? "low"];
+      const r1 = { hypothesisId: h.hypothesisId, status: h.status, decision, certainty };
+      return { ...r1, summary: last?.summary ?? "" };
+    });
+    const normalizedQuestions: readonly M.ResearchQuestionSpec[] = curRun?.researchQuestions?.length
+      ? curRun.researchQuestions
+      : questions.map((q, i) =>
+          typeof q === "string" ? { id: `q${i + 1}`, text: q, kind: "question" as const } : q,
+        );
+    const repIn = {
+      topic,
+      ...(req.thesis ? { thesis: req.thesis } : {}),
+      questions: normalizedQuestions,
+      sources: archived,
+      verifiedQuotes: verified,
+    };
+    const report = Res.synthesizeResearchReport({ ...repIn, rounds: reportRounds });
+    let synthesisCommitRef = "";
+    if (req.commitFilesToRunRepo && curRun) {
+      const runIdeas = Object.values(st().ideas).filter((idea) => idea.runId === runId);
+      const gitFiles = Res.buildResearchGitTree({
+        run: curRun,
+        topic,
+        ...(req.thesis ? { thesis: req.thesis } : {}),
+        questions: normalizedQuestions,
+        sources: archived,
+        blocked,
+        verifiedQuotes: verified,
+        rejectedQuotes: rejected,
+        rounds: reportRounds,
+        ideas: runIdeas,
+        report,
+        ...(req.handoff ? { handoff: req.handoff } : {}),
+      });
+      const committed = await req
+        .commitFilesToRunRepo(gitFiles, `Research synthesis: ${topic}`.slice(0, 120))
+        .catch(() => null);
+      if (committed) synthesisCommitRef = committed;
+    }
     await dispatch({
       type: "attempt.submitted",
       runId,
       laneId,
       attemptId: aid,
-      commitRef: "",
+      commitRef: synthesisCommitRef,
       summary: `Research synthesis: ${topic}`.slice(0, 200),
       model: turn.provenance,
       ...(campaignRevision !== undefined ? { campaignRevision } : {}),
@@ -3552,16 +3970,6 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       model: turn.provenance,
       usage: turn.usage,
     });
-    const allClaims = [...req.citations, ...synthesisCitations];
-    const { verified, rejected } = Res.verifyCitations(archived, allClaims);
-    const reportRounds = Object.values(st().runs[runId]?.hypotheses ?? {}).map((h) => {
-      const last = h.history[h.history.length - 1];
-      const [decision, certainty] = [last?.decision ?? "inconclusive", last?.certainty ?? "low"];
-      const r1 = { hypothesisId: h.hypothesisId, status: h.status, decision, certainty };
-      return { ...r1, summary: last?.summary ?? "" };
-    });
-    const repIn = { topic, questions, sources: archived, verifiedQuotes: verified };
-    const report = Res.synthesizeResearchReport({ ...repIn, rounds: reportRounds });
     const [vq, fq, sa] = [verified.length, rejected.length, archived.length];
     const cm = { verifiedQuotes: vq, fabricatedQuotes: fq, sourcesArchived: sa };
     const researchDetails: ResearchVerdictDetails = {
@@ -3628,6 +4036,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       verifiedCitations: verified,
       rejectedCitations: rejected,
       attemptId: aid,
+      commitRef: synthesisCommitRef,
       report,
       verdict,
       harnessEvents: turn.events,

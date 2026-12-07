@@ -1,4 +1,8 @@
-import { normalizeCampaignRuntime, parseSimpleYaml } from "@thermite/core/campaign";
+import {
+  normalizeCampaignRuntime,
+  parseCampaignYaml,
+  parseSimpleYaml,
+} from "@thermite/core/campaign";
 import * as Api from "./api.ts";
 import {
   countRoleOverrides,
@@ -75,7 +79,107 @@ export type GoalRowDraft = {
   hidden?: boolean;
   watchPaths?: string;
   rubric?: string;
+  judgeId?: string;
+  timeoutMs?: string;
+  continueOnFail?: boolean;
 };
+
+export type ResearchQuestionDraft = {
+  key: string;
+  id: string;
+  text: string;
+  kind?: Api.ResearchQuestionKind;
+  targetGrade?: Api.AnswerGrade;
+};
+
+export type ResearchPacingDraft = {
+  minDurationMs: number | undefined;
+  noProgressCooldownMs: number | undefined;
+  targetGrade?: Api.AnswerGrade;
+  allowAgentProposedQuestions?: boolean;
+};
+
+export type System1ModeDraft = "off" | "prejudge" | "replace";
+export type System1TargetDraft = "reviewer" | "auditor" | "both";
+
+export type System1JudgeDraft = {
+  mode: System1ModeDraft;
+  target: System1TargetDraft;
+  judgeId: string;
+  passThreshold: string;
+  failThreshold: string;
+};
+
+export const ANSWER_GRADE_OPTIONS: readonly { value: Api.AnswerGrade; label: string }[] = [
+  { value: "unanswered", label: "Unanswered" },
+  { value: "minimal", label: "Minimal" },
+  { value: "solid", label: "Solid" },
+  { value: "thorough", label: "Thorough" },
+  { value: "verified", label: "Verified" },
+];
+
+export const RESEARCH_QUESTION_KINDS: readonly {
+  value: Api.ResearchQuestionKind;
+  label: string;
+}[] = [
+  { value: "question", label: "Question" },
+  { value: "hypothesis", label: "Hypothesis" },
+  { value: "claim", label: "Claim" },
+];
+
+export const INITIAL_RESEARCH_PACING: ResearchPacingDraft = {
+  minDurationMs: undefined,
+  noProgressCooldownMs: undefined,
+  targetGrade: undefined,
+  allowAgentProposedQuestions: undefined,
+};
+
+export const INITIAL_SYSTEM1_DRAFT: System1JudgeDraft = {
+  mode: "off",
+  target: "both",
+  judgeId: "",
+  passThreshold: "0.9",
+  failThreshold: "0.1",
+};
+
+const VALID_ANSWER_GRADES = new Set<Api.AnswerGrade>([
+  "unanswered",
+  "minimal",
+  "solid",
+  "thorough",
+  "verified",
+]);
+const VALID_RESEARCH_KINDS = new Set<Api.ResearchQuestionKind>(["question", "hypothesis", "claim"]);
+
+export function isValidAnswerGrade(v: unknown): v is Api.AnswerGrade {
+  return typeof v === "string" && VALID_ANSWER_GRADES.has(v as Api.AnswerGrade);
+}
+
+export function isValidResearchQuestionKind(v: unknown): v is Api.ResearchQuestionKind {
+  return typeof v === "string" && VALID_RESEARCH_KINDS.has(v as Api.ResearchQuestionKind);
+}
+
+export function parseSystem1Threshold(raw: string): number | undefined {
+  const t = raw.trim();
+  if (!t) return undefined;
+  const n = Number(t);
+  if (!Number.isFinite(n) || n < 0 || n > 1) return undefined;
+  return n;
+}
+
+export function validateSystem1Draft(s1: System1JudgeDraft): string | null {
+  if (s1.mode === "off") return null;
+  const passRaw = s1.passThreshold.trim();
+  const failRaw = s1.failThreshold.trim();
+  const pass = passRaw ? parseSystem1Threshold(passRaw) : undefined;
+  const fail = failRaw ? parseSystem1Threshold(failRaw) : undefined;
+  if (passRaw && pass === undefined) return "passThreshold must be a number between 0 and 1.";
+  if (failRaw && fail === undefined) return "failThreshold must be a number between 0 and 1.";
+  if (pass !== undefined && fail !== undefined && fail > pass) {
+    return "failThreshold cannot exceed passThreshold.";
+  }
+  return null;
+}
 
 export function parseWatchPathsInput(raw?: string): string[] {
   if (!raw?.trim()) return [];
@@ -96,13 +200,20 @@ export function hasPartialGoalThreshold(g: Pick<GoalRowDraft, "metric" | "op" | 
   return anySet && !isCompleteGoalThreshold(g);
 }
 
-export function goalRowDraftToSpec(g: GoalRowDraft): Api.BootstrapGoalSpec | null {
+export type GoalSpecDraftOut = Api.BootstrapGoalSpec &
+  Readonly<{ timeoutMs?: number; continueOnFail?: boolean }>;
+
+export function goalRowDraftToSpec(g: GoalRowDraft): GoalSpecDraftOut | null {
   const id = g.id.trim();
   const run = g.run.trim();
   if (!id || !run) return null;
   const hasThreshold = isCompleteGoalThreshold(g);
   const watchPaths = parseWatchPathsInput(g.watchPaths);
   const rubric = g.rubric?.trim() ?? "";
+  const judgeId = g.judgeId?.trim() ?? "";
+  const timeoutRaw = g.timeoutMs?.trim() ?? "";
+  const timeoutNum = timeoutRaw ? Number(timeoutRaw) : Number.NaN;
+  const timeoutMs = Number.isFinite(timeoutNum) && timeoutNum > 0 ? timeoutNum : undefined;
   return {
     id,
     run,
@@ -117,6 +228,9 @@ export function goalRowDraftToSpec(g: GoalRowDraft): Api.BootstrapGoalSpec | nul
     ...(g.hidden ? { hidden: true } : {}),
     ...(watchPaths.length > 0 ? { watchPaths } : {}),
     ...(rubric ? { rubric } : {}),
+    ...(judgeId ? { judgeId } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(g.continueOnFail ? { continueOnFail: true } : {}),
     ...(g.review && !g.kind ? { review: true } : {}),
   };
 }
@@ -136,12 +250,16 @@ export type StructuredDraft = {
   device: string;
   repoUrl: string;
   objective: string;
+  thesis: string;
   build: string;
   run: string;
   check: string;
   metric: string;
   direction: GoalDirection;
   maxBlocks: HillClimbMaxBlocks;
+  scoreTarget: string;
+  scoreTargetOp: "" | Api.GuardOp;
+  maxFailedAttempts: string;
   secondaryMetrics: MetricDraft[];
   tertiaryMetrics: MetricDraft[];
   guards: GuardDraft[];
@@ -149,11 +267,15 @@ export type StructuredDraft = {
   teacherIntervalMs: number | undefined;
   gitMode: GitSyncMode;
   gitBranch: string;
+  requireRemotePush: boolean;
   editablePaths: string;
   topic: string;
   questions: string;
+  researchQuestions: ResearchQuestionDraft[];
+  research: ResearchPacingDraft;
   seeds: string;
   casesBlock: string;
+  system1: System1JudgeDraft;
   live: boolean;
   runtime: RuntimeDraft;
 };
@@ -217,12 +339,16 @@ export const INITIAL_DRAFT: StructuredDraft = {
   device: "cpu",
   repoUrl: "",
   objective: "",
+  thesis: "",
   build: "",
   run: "",
   check: "",
   metric: "time_ms",
   direction: "min",
   maxBlocks: 4,
+  scoreTarget: "",
+  scoreTargetOp: "",
+  maxFailedAttempts: "",
   secondaryMetrics: [],
   tertiaryMetrics: [],
   guards: [],
@@ -230,11 +356,15 @@ export const INITIAL_DRAFT: StructuredDraft = {
   teacherIntervalMs: undefined,
   gitMode: "push",
   gitBranch: "thermite/champion",
+  requireRemotePush: false,
   editablePaths: "",
   topic: "",
   questions: "",
+  researchQuestions: [],
+  research: INITIAL_RESEARCH_PACING,
   seeds: "",
   casesBlock: "",
+  system1: INITIAL_SYSTEM1_DRAFT,
   live: true,
   runtime: INITIAL_RUNTIME_DRAFT,
 };
@@ -730,6 +860,19 @@ export function summarizeRuntimeDraft(rt: RuntimeDraft): string {
   return hasCustomLimits ? "Runtime: Default (customized)" : "Runtime: Default";
 }
 
+export function parsePoolsAndParallelismFromYaml(yaml: string): Readonly<{
+  pools?: readonly Api.ResourcePoolEntry[];
+  parallelism?: Api.RunParallelismConfig;
+}> {
+  const parsed = parseCampaignYaml(yaml);
+  const pools = parsed.manifest?.resources?.pools;
+  const parallelism = parsed.manifest?.parallelism;
+  return {
+    ...(pools && pools.length > 0 ? { pools } : {}),
+    ...(parallelism ? { parallelism } : {}),
+  };
+}
+
 export function parseYamlToStructured(
   yaml: string,
   fallback: StructuredDraft,
@@ -738,20 +881,28 @@ export function parseYamlToStructured(
   const next: StructuredDraft = {
     ...fallback,
     objective: "",
+    thesis: "",
     build: "",
     run: "",
     check: "",
     maxBlocks: 4,
+    scoreTarget: "",
+    scoreTargetOp: "",
+    maxFailedAttempts: "",
     secondaryMetrics: [],
     tertiaryMetrics: [],
     guards: [],
     goals: [],
     teacherIntervalMs: undefined,
+    requireRemotePush: false,
     casesBlock: "",
     editablePaths: "",
     topic: "",
     questions: "",
+    researchQuestions: [],
+    research: { ...INITIAL_RESEARCH_PACING },
     seeds: "",
+    system1: { ...INITIAL_SYSTEM1_DRAFT },
     runtime: createRuntimeDraft({ bootstrap: false }),
   };
   const lines = yaml.split(/\r?\n/);
@@ -797,6 +948,10 @@ export function parseYamlToStructured(
           if (k === "direction" && (v === "min" || v === "max")) next.direction = v;
           if ((k === "maxBlocks" || k === "max_blocks") && (v === "4" || v === "6" || v === "8")) {
             next.maxBlocks = Number(v) as HillClimbMaxBlocks;
+          }
+          if (k === "target" && v !== "" && Number.isFinite(Number(v))) next.scoreTarget = v;
+          if ((k === "targetOp" || k === "target_op") && GUARD_OPS.includes(v as Api.GuardOp)) {
+            next.scoreTargetOp = v as Api.GuardOp;
           }
         }
       } else if (section === "git") {
@@ -898,11 +1053,16 @@ export function parseYamlToStructured(
       next.device = dev === "mps" || dev === "mlx" ? "metal" : dev;
     } else if (key === "repo") next.repoUrl = unquoteYaml(valRaw);
     else if (key === "objective") next.objective = unquoteYaml(valRaw);
+    else if (key === "thesis") next.thesis = unquoteYaml(valRaw);
     else if (key === "build") next.build = unquoteYaml(valRaw);
     else if (key === "run") next.run = unquoteYaml(valRaw);
     else if (key === "check") next.check = unquoteYaml(valRaw);
     else if (key === "topic") next.topic = unquoteYaml(valRaw);
-    else if (key === "teacherIntervalMs" || key === "teacher_interval_ms") {
+    else if (key === "requireRemotePush" || key === "require_remote_push") {
+      const rv = unquoteYaml(valRaw).toLowerCase();
+      if (rv === "true") next.requireRemotePush = true;
+      else if (rv === "false") next.requireRemotePush = false;
+    } else if (key === "teacherIntervalMs" || key === "teacher_interval_ms") {
       const n = Number(unquoteYaml(valRaw));
       if (Number.isInteger(n) && n >= 0) next.teacherIntervalMs = n;
     } else if (key === "live" && !opts?.preserveLive) {
@@ -915,7 +1075,12 @@ export function parseYamlToStructured(
       section = "goals";
     } else if (key === "secondary_metrics" || key === "secondaryMetrics") {
       section = "secondary_metrics";
-    } else if (key === "tertiary_metrics" || key === "tertiaryMetrics") {
+    } else if (
+      key === "tertiary_metrics" ||
+      key === "tertiaryMetrics" ||
+      key === "informational_metrics" ||
+      key === "informationalMetrics"
+    ) {
       section = "tertiary_metrics";
     } else if (key === "guards") {
       section = "guards";
@@ -936,6 +1101,13 @@ export function parseYamlToStructured(
         const mb = map.maxBlocks ?? map.max_blocks;
         if (mb === "4" || mb === "6" || mb === "8") {
           next.maxBlocks = Number(mb) as HillClimbMaxBlocks;
+        }
+        if (map.target !== undefined && map.target !== "" && Number.isFinite(Number(map.target))) {
+          next.scoreTarget = map.target;
+        }
+        const top = map.targetOp ?? map.target_op ?? "";
+        if (GUARD_OPS.includes(top as Api.GuardOp)) {
+          next.scoreTargetOp = top as Api.GuardOp;
         }
       } else {
         section = "score";
@@ -1011,9 +1183,126 @@ export function parseYamlToStructured(
             ...(g.hidden === true ? { hidden: true } : {}),
             ...(watchPaths ? { watchPaths } : {}),
             ...(typeof g.rubric === "string" && g.rubric ? { rubric: g.rubric } : {}),
+            ...(typeof (g.judgeId ?? g.judge_id) === "string" && String(g.judgeId ?? g.judge_id)
+              ? { judgeId: String(g.judgeId ?? g.judge_id) }
+              : {}),
+            ...(typeof (g.timeoutMs ?? g.timeout_ms) === "number" &&
+            Number.isFinite(Number(g.timeoutMs ?? g.timeout_ms)) &&
+            Number(g.timeoutMs ?? g.timeout_ms) > 0
+              ? { timeoutMs: String(g.timeoutMs ?? g.timeout_ms) }
+              : {}),
+            ...((g.continueOnFail ?? g.continue_on_fail) === true ? { continueOnFail: true } : {}),
           });
         }
         next.goals = parsedGoals;
+      }
+      if (typeof raw.thesis === "string") next.thesis = raw.thesis;
+      if (next.mode === "research" && !next.objective && typeof raw.topic === "string") {
+        next.objective = raw.topic;
+      }
+      const rawRrp = raw.requireRemotePush ?? raw.require_remote_push;
+      if (typeof rawRrp === "boolean") next.requireRemotePush = rawRrp;
+
+      if (raw.score && typeof raw.score === "object" && !Array.isArray(raw.score)) {
+        const sc = raw.score as Record<string, unknown>;
+        if (typeof sc.target === "number" && Number.isFinite(sc.target)) {
+          next.scoreTarget = String(sc.target);
+        }
+        const top = sc.targetOp ?? sc.target_op;
+        if (typeof top === "string" && GUARD_OPS.includes(top as Api.GuardOp)) {
+          next.scoreTargetOp = top as Api.GuardOp;
+        }
+      }
+      if (raw.limits && typeof raw.limits === "object" && !Array.isArray(raw.limits)) {
+        const lim = raw.limits as Record<string, unknown>;
+        const mfa = lim.maxFailedAttempts ?? lim.max_failed_attempts;
+        if (typeof mfa === "number" && Number.isInteger(mfa) && mfa > 0) {
+          next.maxFailedAttempts = String(mfa);
+        }
+      }
+      if (raw.research && typeof raw.research === "object" && !Array.isArray(raw.research)) {
+        const res = raw.research as Record<string, unknown>;
+        const minDur = res.minDurationMs ?? res.min_duration_ms;
+        const cool = res.noProgressCooldownMs ?? res.no_progress_cooldown_ms;
+        const tg = res.targetGrade ?? res.target_grade;
+        const allow = res.allowAgentProposedQuestions ?? res.allow_agent_proposed_questions;
+        next.research = {
+          minDurationMs:
+            typeof minDur === "number" && Number.isInteger(minDur) && minDur >= 0
+              ? minDur
+              : undefined,
+          noProgressCooldownMs:
+            typeof cool === "number" && Number.isInteger(cool) && cool >= 0 ? cool : undefined,
+          ...(isValidAnswerGrade(tg) ? { targetGrade: tg } : {}),
+          ...(typeof allow === "boolean" ? { allowAgentProposedQuestions: allow } : {}),
+        };
+      }
+      const rawResQs =
+        raw.research &&
+        typeof raw.research === "object" &&
+        !Array.isArray(raw.research) &&
+        Array.isArray((raw.research as Record<string, unknown>).questions)
+          ? ((raw.research as Record<string, unknown>).questions as unknown[])
+          : Array.isArray(raw.questions)
+            ? raw.questions
+            : null;
+      if (rawResQs) {
+        const parsedQs: ResearchQuestionDraft[] = [];
+        const plainQs: string[] = [];
+        for (let i = 0; i < rawResQs.length; i += 1) {
+          const item = rawResQs[i];
+          if (typeof item === "string") {
+            const text = item.trim();
+            if (!text) continue;
+            plainQs.push(text);
+            parsedQs.push({
+              key: nextRowKey("rq"),
+              id: `q${parsedQs.length + 1}`,
+              text,
+              kind: "question",
+            });
+          } else if (item && typeof item === "object" && !Array.isArray(item)) {
+            const q = item as Record<string, unknown>;
+            const text = typeof q.text === "string" ? q.text.trim() : "";
+            if (!text) continue;
+            plainQs.push(text);
+            const rawTg = q.targetGrade ?? q.target_grade;
+            parsedQs.push({
+              key: nextRowKey("rq"),
+              id: typeof q.id === "string" && q.id.trim() ? q.id.trim() : `q${parsedQs.length + 1}`,
+              text,
+              kind: isValidResearchQuestionKind(q.kind) ? q.kind : "question",
+              ...(isValidAnswerGrade(rawTg) ? { targetGrade: rawTg } : {}),
+            });
+          }
+        }
+        next.researchQuestions = parsedQs;
+        next.questions = plainQs.join("\n");
+      }
+      if (raw.judge && typeof raw.judge === "object" && !Array.isArray(raw.judge)) {
+        const j = raw.judge as Record<string, unknown>;
+        const rawS1 = j.system1 ?? j.system_1;
+        if (rawS1 && typeof rawS1 === "object" && !Array.isArray(rawS1)) {
+          const s1 = rawS1 as Record<string, unknown>;
+          const mode: System1ModeDraft =
+            s1.mode === "prejudge" || s1.mode === "replace" ? s1.mode : "off";
+          const target: System1TargetDraft =
+            s1.target === "reviewer" || s1.target === "auditor" || s1.target === "both"
+              ? s1.target
+              : "both";
+          const rawJudgeId = s1.judgeId ?? s1.judge_id;
+          const rawPass = s1.passThreshold ?? s1.pass_threshold;
+          const rawFail = s1.failThreshold ?? s1.fail_threshold;
+          next.system1 = {
+            mode,
+            target,
+            judgeId: typeof rawJudgeId === "string" ? rawJudgeId : "",
+            passThreshold:
+              typeof rawPass === "number" && Number.isFinite(rawPass) ? String(rawPass) : "",
+            failThreshold:
+              typeof rawFail === "number" && Number.isFinite(rawFail) ? String(rawFail) : "",
+          };
+        }
       }
     }
   } catch {
@@ -1086,8 +1375,137 @@ function formatGoalFlow(g: GoalRowDraft): string | null {
     parts.push(`watchPaths: [${spec.watchPaths.map((p) => yamlScalar(p, true)).join(", ")}]`);
   }
   if (spec.rubric) parts.push(`rubric: ${yamlScalar(spec.rubric, true)}`);
+  if (spec.judgeId) parts.push(`judgeId: ${yamlScalar(spec.judgeId, true)}`);
+  if (spec.timeoutMs !== undefined && Number.isFinite(spec.timeoutMs) && spec.timeoutMs > 0) {
+    parts.push(`timeoutMs: ${Math.round(spec.timeoutMs)}`);
+  }
+  if (spec.continueOnFail) parts.push("continueOnFail: true");
   if (spec.review) parts.push("review: true");
   return `{ ${parts.join(", ")} }`;
+}
+
+function formatResearchQuestionFlow(q: ResearchQuestionDraft, index: number): string | null {
+  const text = q.text.trim();
+  if (!text) return null;
+  const id = q.id.trim() || `q${index + 1}`;
+  const parts = [`id: ${yamlScalar(id, true)}`, `text: ${yamlScalar(text, true)}`];
+  if (q.kind && q.kind !== "question") parts.push(`kind: ${q.kind}`);
+  if (q.targetGrade) parts.push(`targetGrade: ${q.targetGrade}`);
+  return `{ ${parts.join(", ")} }`;
+}
+
+function formatDeviceFractionFlow(d: Api.DeviceFractionSpec): string {
+  const parts = [`deviceId: ${yamlScalar(d.deviceId, true)}`];
+  if (d.gpuShare !== undefined && Number.isFinite(d.gpuShare)) {
+    parts.push(`gpuShare: ${d.gpuShare}`);
+  }
+  if (d.gpuMilliShare !== undefined && Number.isInteger(d.gpuMilliShare)) {
+    parts.push(`gpuMilliShare: ${d.gpuMilliShare}`);
+  }
+  if (d.gpuMemoryMb !== undefined && d.gpuMemoryMb > 0) {
+    parts.push(`gpuMemoryMb: ${Math.round(d.gpuMemoryMb)}`);
+  }
+  if (d.isolationPreference) {
+    parts.push(`isolationPreference: ${d.isolationPreference}`);
+  }
+  return `{ ${parts.join(", ")} }`;
+}
+
+function formatResourcePoolFlow(pool: Api.ResourcePoolEntry): string {
+  const roleStr = Api.isLanePoolRole(pool.role)
+    ? `{ laneId: ${yamlScalar(pool.role.laneId, true)} }`
+    : pool.role;
+  const parts = [`poolId: ${yamlScalar(pool.poolId, true)}`, `role: ${roleStr}`];
+  if (pool.machineId?.trim()) parts.push(`machineId: ${yamlScalar(pool.machineId.trim(), true)}`);
+  if (pool.cpuCores !== undefined && pool.cpuCores > 0) parts.push(`cpuCores: ${pool.cpuCores}`);
+  if (pool.memoryMb !== undefined && pool.memoryMb > 0) {
+    parts.push(`memoryMb: ${Math.round(pool.memoryMb)}`);
+  }
+  if (pool.diskMb !== undefined && pool.diskMb > 0) {
+    parts.push(`diskMb: ${Math.round(pool.diskMb)}`);
+  }
+  if (pool.gpuShare !== undefined && Number.isFinite(pool.gpuShare) && pool.gpuShare >= 0) {
+    parts.push(`gpuShare: ${pool.gpuShare}`);
+  }
+  if (pool.gpuMemoryMb !== undefined && pool.gpuMemoryMb > 0) {
+    parts.push(`gpuMemoryMb: ${Math.round(pool.gpuMemoryMb)}`);
+  }
+  if (pool.deviceIds && pool.deviceIds.length > 0) {
+    parts.push(`deviceIds: [${pool.deviceIds.map((id) => yamlScalar(id, true)).join(", ")}]`);
+  }
+  if (pool.devices && pool.devices.length > 0) {
+    parts.push(`devices: [${pool.devices.map(formatDeviceFractionFlow).join(", ")}]`);
+  }
+  if (pool.attachedDevices && pool.attachedDevices.length > 0) {
+    parts.push(
+      `attachedDevices: [${pool.attachedDevices.map((id) => yamlScalar(id, true)).join(", ")}]`,
+    );
+  }
+  if (pool.isolationPreference && pool.isolationPreference !== "auto") {
+    parts.push(`isolationPreference: ${pool.isolationPreference}`);
+  }
+  return `{ ${parts.join(", ")} }`;
+}
+
+function formatExperimentDemandFlow(d?: Api.ExperimentDemand): string | null {
+  if (!d) return null;
+  const parts: string[] = [];
+  if (d.cpuCores !== undefined && d.cpuCores > 0) parts.push(`cpuCores: ${d.cpuCores}`);
+  if (d.memoryMb !== undefined && d.memoryMb > 0) parts.push(`memoryMb: ${Math.round(d.memoryMb)}`);
+  if (d.diskMb !== undefined && d.diskMb > 0) parts.push(`diskMb: ${Math.round(d.diskMb)}`);
+  if (d.gpuShare !== undefined && Number.isFinite(d.gpuShare) && d.gpuShare >= 0) {
+    parts.push(`gpuShare: ${d.gpuShare}`);
+  }
+  if (d.gpuMemoryMb !== undefined && d.gpuMemoryMb > 0) {
+    parts.push(`gpuMemoryMb: ${Math.round(d.gpuMemoryMb)}`);
+  }
+  if (d.attachedDevices && d.attachedDevices.length > 0) {
+    parts.push(
+      `attachedDevices: [${d.attachedDevices.map((id) => yamlScalar(id, true)).join(", ")}]`,
+    );
+  }
+  if (d.exclusiveDevice !== undefined) {
+    parts.push(`exclusiveDevice: ${d.exclusiveDevice ? "true" : "false"}`);
+  }
+  return parts.length > 0 ? `{ ${parts.join(", ")} }` : null;
+}
+
+export function renderParallelismYamlLines(parallelism?: Api.RunParallelismConfig): string[] {
+  if (!parallelism) return [];
+  const body: string[] = [];
+  if (parallelism.workerLanes !== undefined && parallelism.workerLanes >= 1) {
+    body.push(`  workerLanes: ${Math.round(parallelism.workerLanes)}`);
+  }
+  if (parallelism.judgeConcurrency !== undefined && parallelism.judgeConcurrency >= 1) {
+    body.push(`  judgeConcurrency: ${Math.round(parallelism.judgeConcurrency)}`);
+  }
+  const expFlow = formatExperimentDemandFlow(parallelism.experimentDemand);
+  if (expFlow) body.push(`  experimentDemand: ${expFlow}`);
+  const workFlow = formatExperimentDemandFlow(parallelism.workerDemand);
+  if (workFlow) body.push(`  workerDemand: ${workFlow}`);
+  const judgeFlow = formatExperimentDemandFlow(parallelism.judgeDemand);
+  if (judgeFlow) body.push(`  judgeDemand: ${judgeFlow}`);
+  if (parallelism.laneSubmitPolicy) {
+    body.push(`  laneSubmitPolicy: ${parallelism.laneSubmitPolicy}`);
+  }
+  if (parallelism.allowSharedJudgeTiming) {
+    body.push("  allowSharedJudgeTiming: true");
+  }
+  return body.length > 0 ? ["parallelism:", ...body] : [];
+}
+
+function renderSystem1YamlLines(s1: System1JudgeDraft): string[] {
+  if (s1.mode === "off") return [];
+  const parts = [`mode: ${s1.mode}`, `target: ${s1.target}`];
+  if (s1.judgeId.trim()) parts.push(`judgeId: ${yamlScalar(s1.judgeId.trim(), true)}`);
+  const pass = parseSystem1Threshold(s1.passThreshold);
+  const fail = parseSystem1Threshold(s1.failThreshold);
+  const thresholdsValid = pass === undefined || fail === undefined || fail <= pass;
+  if (thresholdsValid) {
+    if (pass !== undefined) parts.push(`passThreshold: ${pass}`);
+    if (fail !== undefined) parts.push(`failThreshold: ${fail}`);
+  }
+  return ["judge:", `  system1: { ${parts.join(", ")} }`];
 }
 
 export function willDraftCommandBootstrap(d: StructuredDraft): boolean {
@@ -1110,6 +1528,7 @@ export function buildStructuredYaml(
   ps: readonly Api.ProviderRecord[] = [],
   cat?: readonly Api.ProviderCatalogItem[],
   knowledge: KnowledgeDraft = EMPTY_KNOWLEDGE,
+  parallelism?: Api.RunParallelismConfig,
 ): string {
   const modeReqs = Api.resolveModeRuntimeRequirements(d.mode);
   const needsDevice = modeReqs.devicePolicy !== "none";
@@ -1147,27 +1566,43 @@ export function buildStructuredYaml(
       }
       const metric = d.metric.trim() || "time_ms";
       if (!omitCommandsForBootstrap) {
-        const maxBlocksPart =
-          d.maxBlocks === 6 || d.maxBlocks === 8 ? `, maxBlocks: ${d.maxBlocks}` : "";
-        lines.push(
-          `score: { metric: ${yamlScalar(metric, true)}, direction: ${d.direction}${maxBlocksPart} }`,
-        );
+        const scoreParts = [`metric: ${yamlScalar(metric, true)}`, `direction: ${d.direction}`];
+        if (d.maxBlocks === 6 || d.maxBlocks === 8) {
+          scoreParts.push(`maxBlocks: ${d.maxBlocks}`);
+        }
+        const targetRaw = d.scoreTarget.trim();
+        const targetNum = targetRaw !== "" ? Number(targetRaw) : Number.NaN;
+        if (Number.isFinite(targetNum)) {
+          scoreParts.push(`target: ${targetNum}`);
+          if (d.scoreTargetOp && GUARD_OPS.includes(d.scoreTargetOp)) {
+            scoreParts.push(`targetOp: ${JSON.stringify(d.scoreTargetOp)}`);
+          }
+        }
+        lines.push(`score: { ${scoreParts.join(", ")} }`);
       }
       const secFlows = d.secondaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
       if (secFlows.length > 0) {
-        lines.push("secondary_metrics:");
+        lines.push("secondaryMetrics:");
         for (const f of secFlows) lines.push(`  - ${f}`);
       }
-      const terFlows = d.tertiaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
-      if (terFlows.length > 0) {
-        lines.push("tertiary_metrics:");
-        for (const f of terFlows) lines.push(`  - ${f}`);
+      const infoFlows = d.tertiaryMetrics.map(formatMetricSpecFlow).filter(Boolean) as string[];
+      if (infoFlows.length > 0) {
+        lines.push("informationalMetrics:");
+        for (const f of infoFlows) lines.push(`  - ${f}`);
       }
     }
     const guardFlows = d.guards.map(formatGuardFlow).filter(Boolean) as string[];
     if (guardFlows.length > 0) {
       lines.push("guards:");
       for (const f of guardFlows) lines.push(`  - ${f}`);
+    }
+    if (d.mode === "hill_climb") {
+      const mfaRaw = d.maxFailedAttempts.trim();
+      const mfa = mfaRaw ? Number.parseInt(mfaRaw, 10) : Number.NaN;
+      if (Number.isInteger(mfa) && mfa > 0 && String(mfa) === mfaRaw) {
+        lines.push("limits:");
+        lines.push(`  maxFailedAttempts: ${mfa}`);
+      }
     }
     if (d.mode === "goal" && !omitCommandsForBootstrap) {
       const goalFlows = d.goals.map(formatGoalFlow).filter(Boolean) as string[];
@@ -1185,14 +1620,50 @@ export function buildStructuredYaml(
       lines.push(`git: { onChampion: ${d.gitMode} }`);
     }
   } else {
-    if (d.topic.trim()) lines.push(`topic: ${yamlScalar(d.topic.trim())}`);
-    const qs = d.questions
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (qs.length > 0) {
+    const resObj = d.objective.trim() || d.topic.trim();
+    if (resObj) lines.push(`objective: ${yamlScalar(resObj)}`);
+    if (d.thesis.trim()) lines.push(`thesis: ${yamlScalar(d.thesis.trim())}`);
+    const structuredQs = d.researchQuestions
+      .map((q, idx) => formatResearchQuestionFlow(q, idx))
+      .filter(Boolean) as string[];
+    if (structuredQs.length > 0) {
       lines.push("questions:");
-      for (const q of qs) lines.push(`  - ${yamlScalar(q)}`);
+      for (const q of structuredQs) lines.push(`  - ${q}`);
+    } else {
+      const qs = d.questions
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (qs.length > 0) {
+        lines.push("questions:");
+        for (const q of qs) lines.push(`  - ${yamlScalar(q)}`);
+      }
+    }
+    const researchBody: string[] = [];
+    if (
+      d.research.minDurationMs !== undefined &&
+      Number.isInteger(d.research.minDurationMs) &&
+      d.research.minDurationMs > 0
+    ) {
+      researchBody.push(`  minDurationMs: ${d.research.minDurationMs}`);
+    }
+    if (
+      d.research.noProgressCooldownMs !== undefined &&
+      Number.isInteger(d.research.noProgressCooldownMs) &&
+      d.research.noProgressCooldownMs > 0
+    ) {
+      researchBody.push(`  noProgressCooldownMs: ${d.research.noProgressCooldownMs}`);
+    }
+    if (d.research.targetGrade) {
+      researchBody.push(`  targetGrade: ${d.research.targetGrade}`);
+    }
+    if (d.research.allowAgentProposedQuestions !== undefined) {
+      researchBody.push(
+        `  allowAgentProposedQuestions: ${d.research.allowAgentProposedQuestions ? "true" : "false"}`,
+      );
+    }
+    if (researchBody.length > 0) {
+      lines.push("research:", ...researchBody);
     }
     const ss = d.seeds
       .split(/\r?\n/)
@@ -1202,6 +1673,14 @@ export function buildStructuredYaml(
       lines.push("seeds:");
       for (const s of ss) lines.push(`  - ${yamlScalar(s)}`);
     }
+    const branch = d.gitBranch.trim();
+    if (d.repoUrl.trim() && branch && branch !== "thermite/champion") {
+      lines.push(`git: { onChampion: none, branch: ${yamlScalar(branch, true)} }`);
+    }
+  }
+
+  if (d.requireRemotePush) {
+    lines.push("requireRemotePush: true");
   }
 
   const paths = parseEditablePathsInput(d.editablePaths);
@@ -1216,6 +1695,11 @@ export function buildStructuredYaml(
     d.teacherIntervalMs !== Api.DEFAULT_TEACHER_INTERVAL_MS
   ) {
     lines.push(`teacher_interval_ms: ${d.teacherIntervalMs}`);
+  }
+
+  const system1Lines = renderSystem1YamlLines(d.system1);
+  if (system1Lines.length > 0) {
+    lines.push(...system1Lines);
   }
 
   if (!isDefaultModel(models, ps, cat)) {
@@ -1273,19 +1757,29 @@ export function buildStructuredYaml(
   }
 
   if (needsDevice) {
-    if (allocation.machines && allocation.machines.length > 0) {
+    const hasPools = Boolean(allocation.pools && allocation.pools.length > 0);
+    const hasMachines = Boolean(allocation.machines && allocation.machines.length > 0);
+    if (hasPools || hasMachines) {
       lines.push("resources:");
-      lines.push("  machines:");
-      for (const m of allocation.machines) {
-        const parts = [`machineId: ${yamlScalar(m.machineId, true)}`];
-        if (m.cpuCores !== undefined && m.cpuCores > 0) parts.push(`cpuCores: ${m.cpuCores}`);
-        if (m.memoryMb !== undefined && m.memoryMb > 0)
-          parts.push(`memoryMb: ${Math.round(m.memoryMb)}`);
-        if (m.gpuCount !== undefined && m.gpuCount >= 0)
-          parts.push(`gpuCount: ${Math.round(m.gpuCount)}`);
-        if (m.gpuMemoryMb !== undefined && m.gpuMemoryMb > 0)
-          parts.push(`gpuMemoryMb: ${Math.round(m.gpuMemoryMb)}`);
-        lines.push(`    - { ${parts.join(", ")} }`);
+      if (hasPools && allocation.pools) {
+        lines.push("  pools:");
+        for (const pool of allocation.pools) {
+          lines.push(`    - ${formatResourcePoolFlow(pool)}`);
+        }
+      }
+      if (hasMachines && allocation.machines) {
+        lines.push("  machines:");
+        for (const m of allocation.machines) {
+          const parts = [`machineId: ${yamlScalar(m.machineId, true)}`];
+          if (m.cpuCores !== undefined && m.cpuCores > 0) parts.push(`cpuCores: ${m.cpuCores}`);
+          if (m.memoryMb !== undefined && m.memoryMb > 0)
+            parts.push(`memoryMb: ${Math.round(m.memoryMb)}`);
+          if (m.gpuCount !== undefined && m.gpuCount >= 0)
+            parts.push(`gpuCount: ${Math.round(m.gpuCount)}`);
+          if (m.gpuMemoryMb !== undefined && m.gpuMemoryMb > 0)
+            parts.push(`gpuMemoryMb: ${Math.round(m.gpuMemoryMb)}`);
+          lines.push(`    - { ${parts.join(", ")} }`);
+        }
       }
     } else {
       const resEntries: string[] = [];
@@ -1308,6 +1802,11 @@ export function buildStructuredYaml(
         lines.push(`resources: { ${resEntries.join(", ")} }`);
       }
     }
+  }
+
+  const parallelismLines = renderParallelismYamlLines(parallelism);
+  if (parallelismLines.length > 0) {
+    lines.push(...parallelismLines);
   }
 
   const hasKb =

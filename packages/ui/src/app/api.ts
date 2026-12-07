@@ -60,6 +60,7 @@ export {
   isUnpinnedRuntimeImage,
   MAX_DOCKERFILE_INLINE_BYTES,
   MAX_RUNTIME_GUIDANCE_CHARS,
+  normalizeManifestResearchQuestions,
 } from "@thermite/core/campaign";
 export {
   hostsMatchWithAliases,
@@ -82,20 +83,30 @@ export type {
   AdvisorModelsConfig,
   AdvisorModelsConfigPatch,
   AdvisorRole,
+  AnswerGrade,
   ArtifactStorageTarget,
   AttemptModelProvenance,
   BootstrapGoalSpec,
   BootstrapProposal,
   BootstrapStatus,
+  CampaignHandoffV1,
   CampaignRuntimeMount,
   CampaignRuntimeSpec,
   ComputeMachineRef,
   ComputePoolValidationInput,
   ComputePoolValidationResult,
   ComputeRunRef,
+  DeviceFractionSpec,
+  DeviceTelemetry,
+  ExperimentDemand,
+  FractionalCapabilities,
+  GitPreflightResult,
   GoalKind,
+  GpuIsolationMode,
   GuardMetric,
   GuardOp,
+  HillClimbJudgeTimingGuardInput,
+  HillClimbJudgeTimingGuardResult,
   IdeaPayload,
   IdeaPriority,
   IdeaProducerKind,
@@ -106,6 +117,7 @@ export type {
   JobStepKind,
   JobStepOutcome,
   JobStepResult,
+  LaneSubmitPolicy,
   MachineArtifactInfo,
   MachineArtifactSource,
   MachineDeviceProbe,
@@ -121,12 +133,25 @@ export type {
   NeedKind,
   NeedResolution,
   PendingArtifactSyncState,
+  PoolIsolationPreference,
+  PoolSlotBottleneck,
+  PoolSlotComputationInput,
+  PoolSlotComputationResult,
+  PoolSlotDeviceCapacity,
   ReasoningEffort,
+  ResearchProgressClock,
+  ResearchQuestionKind,
+  ResearchQuestionSpec,
+  ResourceLease,
+  ResourcePoolEntry,
+  ResourcePoolRole,
   RunBootstrapState,
   RunBriefingEntry,
+  RunGitMode,
   RunKbConfig,
   RunModelConfig,
   RunModelConfigPatch,
+  RunParallelismConfig,
   RunRuntimePrepareState,
   RunStatus,
   RuntimeImagePolicyMode,
@@ -137,6 +162,9 @@ export type {
   TeacherRunLease,
 } from "@thermite/core/machine";
 export {
+  ANSWER_GRADE_RANK,
+  checkHillClimbJudgeTimingGuard,
+  computePoolSlots,
   DEFAULT_TEACHER_INTERVAL_MS,
   DEFAULT_TEACHER_LEASE_MS,
   deviceMatchesPool,
@@ -147,13 +175,20 @@ export {
   IDEA_PRODUCER_KINDS,
   IDEA_STATUSES,
   isGpuDevicePool,
+  isLanePoolRole,
+  MIN_GPU_MILLI_SHARE,
   machineMatchesDevicePool,
+  RUNNER_CONSUMER_MAX_ACK_PENDING,
   resolveAdvisorModelSpec,
   resolveCombinerModelSpec,
   resolveModeRuntimeRequirements,
+  resolvePoolPrecedence,
   resolveRunModelSpec,
   resolveTeacherModelSpecs,
+  toGpuMilliShare,
   validateComputePoolMatch,
+  validateGpuMilliShare,
+  WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
 export { MAX_KB_UPLOAD_BODY_BYTES };
 export const MAX_KB_UPLOAD_DECODED_BYTES = 10 * 1024 * 1024;
@@ -279,6 +314,24 @@ export type PluginsListResult = OutputOf<"plugins.list">;
 export type ValidateCampaignOut = OutputOf<"campaigns.validate">;
 export type DryRunOut = OutputOf<"campaigns.dry_run">;
 export type RuntimeReadinessSummary = NonNullable<DryRunOut["readiness"]>;
+export type PoolCheck = NonNullable<DryRunOut["poolCheck"]>;
+export type PoolCheckEntry = NonNullable<PoolCheck["pools"]>[number];
+export type PoolUtilization = NonNullable<RunDetail["poolUtilization"]>;
+export type PoolUtilizationEntry = NonNullable<PoolUtilization["pools"]>[number];
+export type GitCheckSummary = NonNullable<DryRunOut["gitCheck"]>;
+export type PushRunToRemoteInput = Readonly<{
+  runId: S;
+  targetRemoteUrl: S;
+  branch?: S;
+  gitCredentialId?: S;
+}>;
+export type PushRunToRemoteResult = Readonly<{
+  ok: B;
+  ref?: S;
+  branch?: S;
+  commit?: S;
+  error?: S;
+}>;
 export type HealthInfo = { ok: B; version: S; natsUrl: S; wsFallbackUrl: S };
 export type AuthStatus = {
   hasOwner: B;
@@ -623,6 +676,16 @@ export const deleteGitCredential = (id: S) =>
   });
 export const testGitCredential = (input: TestGitCredentialInput) =>
   post<TestGitCredentialResult>("/v1/git/credentials/test", input);
+export const pushRunToRemote = (
+  input: PushRunToRemoteInput,
+  client: ThermiteClient = createAppClient(),
+): Promise<PushRunToRemoteResult> =>
+  client.callPlugin<PushRunToRemoteResult>("POST", "/v1/plugins/git-sync/push-to-remote", {
+    runId: input.runId,
+    targetRemoteUrl: input.targetRemoteUrl,
+    ...(input.branch?.trim() ? { branch: input.branch.trim() } : {}),
+    ...(input.gitCredentialId?.trim() ? { gitCredentialId: input.gitCredentialId.trim() } : {}),
+  });
 export const getMatmulSample = () => createAppClient().call("samples.matmul_cpu", {});
 export const getLocalHost = (): Promise<LocalHostStatus> =>
   createAppClient().call("machines.local_host_get", {});
@@ -1225,6 +1288,54 @@ function formatAllocationSlice(
 
 export function formatResourceAllocation(res?: ResourceAllocation | null): S {
   if (!res) return "";
+  if (res.pools && res.pools.length > 0) {
+    let cpuCores = 0;
+    let memoryMb = 0;
+    let gpuShare = 0;
+    let gpuMemoryMb = 0;
+    for (const p of res.pools) {
+      if (typeof p.cpuCores === "number" && Number.isFinite(p.cpuCores) && p.cpuCores > 0)
+        cpuCores += p.cpuCores;
+      if (typeof p.memoryMb === "number" && Number.isFinite(p.memoryMb) && p.memoryMb > 0)
+        memoryMb += p.memoryMb;
+      if (p.devices?.length) {
+        for (const d of p.devices) {
+          const share = d.gpuMilliShare !== undefined ? d.gpuMilliShare / 1000 : (d.gpuShare ?? 1);
+          if (Number.isFinite(share) && share > 0) gpuShare += share;
+          if (
+            typeof d.gpuMemoryMb === "number" &&
+            Number.isFinite(d.gpuMemoryMb) &&
+            d.gpuMemoryMb > 0
+          ) {
+            gpuMemoryMb += d.gpuMemoryMb;
+          }
+        }
+      } else if (typeof p.gpuShare === "number" && Number.isFinite(p.gpuShare) && p.gpuShare > 0) {
+        gpuShare += p.gpuShare;
+      } else if (p.deviceIds?.length) {
+        gpuShare += p.deviceIds.length;
+      }
+      if (
+        typeof p.gpuMemoryMb === "number" &&
+        Number.isFinite(p.gpuMemoryMb) &&
+        p.gpuMemoryMb > 0
+      ) {
+        gpuMemoryMb += p.gpuMemoryMb;
+      }
+    }
+    const parts: S[] = [`${res.pools.length} ${res.pools.length === 1 ? "pool" : "pools"}`];
+    if (gpuShare > 0) {
+      const shareFmt = Number.isInteger(gpuShare) ? String(gpuShare) : gpuShare.toFixed(2);
+      parts.push(`${shareFmt} GPU`);
+    }
+    if (cpuCores > 0) {
+      const cores = Number.isInteger(cpuCores) ? cpuCores : Number(cpuCores.toFixed(1));
+      parts.push(`${cores} ${cores === 1 ? "CPU core" : "CPU cores"}`);
+    }
+    if (memoryMb > 0) parts.push(`${formatMemoryMb(memoryMb)} RAM`);
+    if (gpuMemoryMb > 0) parts.push(`${formatMemoryMb(gpuMemoryMb)} VRAM`);
+    return parts.join(" · ");
+  }
   if (res.machines && res.machines.length > 0) {
     let cpuCores = 0;
     let memoryMb = 0;

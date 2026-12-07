@@ -7,6 +7,7 @@ import { createThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
 import { createControlServer } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const SAMPLE_YAML = (name: string) =>
@@ -45,6 +46,7 @@ async function setupAuthServer() {
     dataDir,
     port: 0,
     noAuthLoopback: false,
+    gitPreflightCache: createMockGitPreflightCache(),
   });
   const boot = await postJson(`${srv.url}/v1/auth/bootstrap`, {
     username: "owner",

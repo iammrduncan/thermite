@@ -2,7 +2,7 @@ import { buildEventPublishEffect, type Effect, liveEffect } from "./effects.ts";
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
-import { CERTAINTY_RANK, DEFAULT_BREAKER_CONFIG } from "./types.ts";
+import { ANSWER_GRADE_RANK, CERTAINTY_RANK, DEFAULT_BREAKER_CONFIG } from "./types.ts";
 
 type NeedEv = Extract<PersistedDomainEvent, { readonly type: "need.opened" }>;
 type JobDispEv = Extract<PersistedDomainEvent, { readonly type: "job.dispatched" }>;
@@ -277,23 +277,196 @@ export function detectResearchOscillation(hist: readonly T.ResearchRoundEntry[],
   return null;
 }
 
+export const HILL_CLIMB_TARGET_COMPLETION_REASON = "metric_target_achieved" as const;
+export const HILL_CLIMB_MAX_FAILED_COMPLETION_REASON = "max_failed_attempts_reached" as const;
+
+export function isHillClimbMetricTargetMet(
+  primary: number,
+  target: number,
+  targetOp: T.GuardOp,
+): boolean {
+  if (!Number.isFinite(primary) || !Number.isFinite(target)) return false;
+  switch (targetOp) {
+    case "<":
+      return primary < target;
+    case "<=":
+      return primary <= target;
+    case ">":
+      return primary > target;
+    case ">=":
+      return primary >= target;
+    case "==":
+      return primary === target;
+  }
+}
+
+export function isHillClimbMaxFailedAttemptsReached(run: S.RunState): boolean {
+  const limit = run.config.caps?.maxFailedAttempts;
+  return (
+    run.mode === "hill_climb" &&
+    typeof limit === "number" &&
+    Number.isFinite(limit) &&
+    limit > 0 &&
+    (run.consecutiveFailedAttempts ?? 0) >= limit
+  );
+}
+
+export function computeActiveResearchElapsedMs(
+  clock: T.ResearchProgressClock,
+  now: number,
+): number {
+  const liveDelta = clock.lastResumedAt !== undefined ? Math.max(0, now - clock.lastResumedAt) : 0;
+  return Math.max(0, clock.activeElapsedMs) + liveDelta;
+}
+
+export function pauseResearchClock(
+  clock: T.ResearchProgressClock,
+  now: number,
+): T.ResearchProgressClock {
+  const { lastResumedAt: _drop, ...rest } = clock;
+  return {
+    ...rest,
+    activeElapsedMs: computeActiveResearchElapsedMs(clock, now),
+  };
+}
+
+export function resumeResearchClock(
+  clock: T.ResearchProgressClock,
+  now: number,
+): T.ResearchProgressClock {
+  return {
+    ...clock,
+    lastResumedAt: now,
+    lastProgressAt: now,
+  };
+}
+
+export type ResearchWrapUpEvaluation = Readonly<{
+  canWrapUp: boolean;
+  reason?: "target_grades_met" | "no_progress_cooldown";
+  activeElapsedMs: number;
+  minDurationRemainingMs: number;
+  cooldownRemainingMs?: number;
+  allQuestionsMet: boolean;
+  hasPendingHighPriorityIdeas: boolean;
+}>;
+
+/**
+ * Pause-safe Research wrap-up eligibility check (REQ-099):
+ * Blocks wrap-up while `activeElapsedMs < minDurationMs`; once elapsed, permits
+ * non-terminal `research.wrap_up_requested` ONLY when EITHER all target grades are met
+ * and high/urgent ideas are drained OR `now - lastProgressAt >= noProgressCooldownMs`.
+ */
+export function canWrapUpResearch(
+  state: Pick<S.ControlState, "ideas">,
+  run: S.RunState,
+  now: number,
+): ResearchWrapUpEvaluation {
+  const clock = run.researchProgressClock;
+  if (run.mode !== "research" || run.status !== "running" || !clock) {
+    return {
+      canWrapUp: false,
+      activeElapsedMs: clock ? computeActiveResearchElapsedMs(clock, now) : 0,
+      minDurationRemainingMs: clock?.minDurationMs ?? 0,
+      allQuestionsMet: false,
+      hasPendingHighPriorityIdeas: false,
+    };
+  }
+  const activeElapsedMs = computeActiveResearchElapsedMs(clock, now);
+  const minDurationMs =
+    typeof clock.minDurationMs === "number" && clock.minDurationMs > 0 ? clock.minDurationMs : 0;
+  const minDurationRemainingMs = Math.max(0, minDurationMs - activeElapsedMs);
+
+  const questions = run.researchQuestions ?? [];
+  const defaultTarget: T.AnswerGrade = run.researchTargetGrade ?? "solid";
+  const allQuestionsMet =
+    questions.length > 0
+      ? questions.every(
+          (q) =>
+            ANSWER_GRADE_RANK[q.grade ?? "unanswered"] >=
+            ANSWER_GRADE_RANK[q.targetGrade ?? defaultTarget],
+        )
+      : (() => {
+          const hyps = Object.values(run.hypotheses);
+          return hyps.length > 0 && hyps.every((h) => h.status === "settled");
+        })();
+
+  const hasPendingHighPriorityIdeas = Object.values(state.ideas).some(
+    (idea) =>
+      idea.runId === run.runId &&
+      (idea.status === "queued" || idea.status === "claimed") &&
+      (idea.priority === "urgent" || idea.priority === "high"),
+  );
+
+  const cooldownMs =
+    typeof clock.noProgressCooldownMs === "number" && clock.noProgressCooldownMs > 0
+      ? clock.noProgressCooldownMs
+      : undefined;
+  const sinceProgress = Math.max(0, now - clock.lastProgressAt);
+  const cooldownRemainingMs =
+    cooldownMs !== undefined ? Math.max(0, cooldownMs - sinceProgress) : undefined;
+
+  if (clock.wrapUpRequestedAt !== undefined || activeElapsedMs < minDurationMs) {
+    return {
+      canWrapUp: false,
+      activeElapsedMs,
+      minDurationRemainingMs,
+      ...(cooldownRemainingMs !== undefined ? { cooldownRemainingMs } : {}),
+      allQuestionsMet,
+      hasPendingHighPriorityIdeas,
+    };
+  }
+
+  if (allQuestionsMet && !hasPendingHighPriorityIdeas) {
+    return {
+      canWrapUp: true,
+      reason: "target_grades_met",
+      activeElapsedMs,
+      minDurationRemainingMs: 0,
+      ...(cooldownRemainingMs !== undefined ? { cooldownRemainingMs } : {}),
+      allQuestionsMet,
+      hasPendingHighPriorityIdeas,
+    };
+  }
+
+  if (cooldownMs !== undefined && sinceProgress >= cooldownMs) {
+    return {
+      canWrapUp: true,
+      reason: "no_progress_cooldown",
+      activeElapsedMs,
+      minDurationRemainingMs: 0,
+      cooldownRemainingMs: 0,
+      allQuestionsMet,
+      hasPendingHighPriorityIdeas,
+    };
+  }
+
+  return {
+    canWrapUp: false,
+    activeElapsedMs,
+    minDurationRemainingMs: 0,
+    ...(cooldownRemainingMs !== undefined ? { cooldownRemainingMs } : {}),
+    allQuestionsMet,
+    hasPendingHighPriorityIdeas,
+  };
+}
+
 export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv): BreakerOut {
   let run = r0;
   const { runId } = run;
   const { hypothesisId: hid, decision, certainty, summary } = ev;
   const prev = run.hypotheses[hid];
+  const prevLast = prev?.history.at(-1);
   const history = [...(prev?.history ?? []), { decision, certainty, summary, recordedAt: ctx.now }];
   const slice = prev?.resumedAtRound ? history.slice(prev.resumedAtRound) : history;
   const win = S.resolveBreakerConfig(run.config).oscillationRounds;
   const trace = detectResearchOscillation(slice, win);
   const stalled = trace !== null || prev?.status === "stalled";
-  const settledNow =
-    !stalled &&
-    (ev.settled === true ||
-      (certainty === "verified" && (decision === "support" || decision === "refute")));
+  // REQ-099: Workers can NEVER self-settle a research question via `settled: true` or certainty.
+  // Only Judge `research.grade_updated` (`grade >= targetGrade`) or owner `dismiss` settles it.
   const status: S.HypothesisStatus = stalled
     ? "stalled"
-    : settledNow || prev?.status === "settled"
+    : prev?.status === "settled"
       ? "settled"
       : "active";
   const rAt = prev?.resumedAtRound;
@@ -308,7 +481,18 @@ export function evaluateResearchRound(ctx: BreakerCtx, r0: S.RunState, ev: ResEv
     const reason = "research_round_recorded";
     run = pushAdvisor(run, { role: "reviewer", reason, now: ctx.now, tid: hid }, effects);
   }
-  const nextRun = { ...run, hypotheses: S.put(run.hypotheses, hid, hyp) };
+  const certaintyImproved =
+    !stalled &&
+    (prevLast === undefined || CERTAINTY_RANK[certainty] > CERTAINTY_RANK[prevLast.certainty]);
+  const nextClock =
+    run.researchProgressClock && certaintyImproved
+      ? { ...run.researchProgressClock, lastProgressAt: ctx.now }
+      : run.researchProgressClock;
+  const nextRun: S.RunState = {
+    ...run,
+    hypotheses: S.put(run.hypotheses, hid, hyp),
+    ...(nextClock ? { researchProgressClock: nextClock } : {}),
+  };
   return { run: nextRun, syntheticNeeds: needs, effects };
 }
 

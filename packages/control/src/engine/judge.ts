@@ -25,6 +25,7 @@ type O4 = {
   guards?: readonly GuardMetric[];
   secondaryMetrics?: readonly MetricSpec[];
   tertiaryMetrics?: readonly MetricSpec[];
+  informationalMetrics?: readonly MetricSpec[];
 };
 export type GoalCheckOutcome = R<{
   goalId: string;
@@ -175,10 +176,16 @@ function evalHillClimb(
   const [base, cand] = [ctx.baselineMetrics, ctx.candidateMetrics];
   const guards = ctx.guards ?? opts?.guards;
   const secondarySpecs = ctx.secondaryMetrics ?? opts?.secondaryMetrics;
-  const tertiarySpecs = ctx.tertiaryMetrics ?? opts?.tertiaryMetrics;
+  const informationalSpecs =
+    ctx.informationalMetrics ??
+    opts?.informationalMetrics ??
+    ctx.tertiaryMetrics ??
+    opts?.tertiaryMetrics;
+  const secondaryReadings = extractExtraMetrics(secondarySpecs, cand);
+  const informationalReadings = extractExtraMetrics(informationalSpecs, cand);
   const extraReadings = {
-    ...extractExtraMetrics(secondarySpecs, cand),
-    ...extractExtraMetrics(tertiarySpecs, cand),
+    ...secondaryReadings,
+    ...informationalReadings,
   };
   if (cand?.heldOutOk === 0) {
     const extra: Record<string, number> = { ...extraReadings, heldOutOk: 0 };
@@ -268,6 +275,7 @@ function evalHillClimb(
     const r = evaluatePairedBlocks({ ...p1, ...p2 });
     let outcome = r.outcome;
     let reason = r.reason;
+    let secondaryTiebreakMetric: string | undefined;
     if (earlyStoppedAtBlock !== undefined && earlyStopOutcome !== undefined) {
       outcome = earlyStopOutcome;
       reason =
@@ -279,6 +287,39 @@ function evalHillClimb(
     ) {
       outcome = "neutral";
       reason = "below_min_blocks_to_promote";
+    } else if (
+      outcome === "neutral" &&
+      secondarySpecs?.length &&
+      (r.reason === "within_equivalence_band" || r.ciLow >= -(equivalenceBand ?? 0.01))
+    ) {
+      // REQ-099: Ordered secondaryMetrics tiebreakers apply strictly when primary is
+      // statistically neutral (within equivalence band or ciLow >= -equivalenceBand)
+      // and guards + held-out checks already passed above.
+      for (const spec of secondarySpecs) {
+        const bVal = base?.[spec.metric];
+        const cVal = cand?.[spec.metric];
+        if (
+          bVal === undefined ||
+          cVal === undefined ||
+          !Number.isFinite(bVal) ||
+          !Number.isFinite(cVal)
+        ) {
+          continue;
+        }
+        const sDir = spec.direction ?? "min";
+        const improved = sDir === "min" ? cVal < bVal : cVal > bVal;
+        const regressed = sDir === "min" ? cVal > bVal : cVal < bVal;
+        if (improved) {
+          outcome = "improve";
+          reason = `secondary_tiebreak:${spec.metric}`;
+          secondaryTiebreakMetric = spec.metric;
+          break;
+        }
+        if (regressed) {
+          // Higher-priority secondary metric regressed; do not override with lower-priority tiebreakers.
+          break;
+        }
+      }
     }
     const baseMean = bVals.reduce((s, v) => s + v, 0) / bVals.length;
     const candMean = cVals.reduce((s, v) => s + v, 0) / cVals.length;
@@ -300,71 +341,106 @@ function evalHillClimb(
     };
     const summary = `${outcome} (${reason}): delta=${r.pctDelta.toFixed(2)}%, p=${r.pValue.toFixed(4)}, n=${r.n}`;
     const v = { outcome, metricDelta: Number(r.pctDelta.toFixed(4)), score: r.mean };
-    return { ...v, summary, metrics: { primary: candMean, values: cVals, extra } };
+    const details: Record<string, unknown> = {
+      reason,
+      ...(secondaryTiebreakMetric ? { secondaryTiebreakMetric } : {}),
+      ...(Object.keys(informationalReadings).length > 0
+        ? { informationalMetrics: informationalReadings }
+        : {}),
+    };
+    return { ...v, summary, metrics: { primary: candMean, values: cVals, extra }, details };
   } catch (e) {
     return inv(`Invalid samples: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
-function evalGoal(ctx: P.JudgeEvalContext & JudgeEvalExtras): Verdict {
+function evalGoal(
+  ctx: P.JudgeEvalContext & JudgeEvalExtras,
+  opts?: StatisticalJudgeOptions,
+): Verdict {
   const cm = ctx.candidateMetrics ?? {};
   const [vOk, tOk] = [cm.verifiersPassed === 1, cm.thresholdsPassed === 1];
   const revReq = ctx.reviewRequired ?? (cm.reviewRequired === 1 || cm.reviewPassed !== undefined);
   const rOk = !revReq || cm.reviewPassed === 1;
   const crOk = ctx.cleanRoomDiverged !== true && ctx.hiddenPassed !== false;
-  const ok = vOk && tOk && rOk && crOk;
+  const guards = ctx.guards ?? opts?.guards;
+  let guardChecked: R<Record<string, number>> = {};
+  let guardViolations: readonly GuardViolation[] = [];
+  let gOk = true;
+  if (guards?.length) {
+    const gRes = evaluateGuards(guards, cm);
+    guardChecked = gRes.checked;
+    guardViolations = gRes.violations;
+    gOk = gRes.ok;
+  } else if (cm.guardsOk === 0) {
+    gOk = false;
+  }
+  const ok = vOk && tOk && rOk && crOk && gOk;
   const failed = [
     !vOk && "verifiers",
     !tOk && "thresholds",
+    !gOk && "guards",
     !rOk && "review",
     ctx.cleanRoomDiverged === true && "clean_room",
     ctx.hiddenPassed === false && "hidden",
   ].filter(Boolean);
-  const extra = {
+  const extra: Record<string, number> = {
+    ...guardChecked,
     verifiersPassed: +vOk,
     thresholdsPassed: +tOk,
     reviewPassed: +rOk,
+    ...(guards?.length || cm.guardsOk !== undefined ? { guardsOk: +gOk } : {}),
     ...(ctx.cleanRoomVerified !== undefined ? { cleanRoomVerified: +ctx.cleanRoomVerified } : {}),
     ...(ctx.hiddenPassed !== undefined ? { hiddenPassed: +ctx.hiddenPassed } : {}),
   };
   const summary = ok
     ? "All goal checks passed"
-    : ctx.hiddenPassed === false && ctx.hiddenFeedbackSummary
-      ? ctx.hiddenFeedbackSummary
-      : `Goal checks failed: ${failed.join(", ")}`;
+    : !gOk && guardViolations.length > 0
+      ? `Goal guards violated: ${guardViolations.map((v) => v.reason).join("; ")}`
+      : ctx.hiddenPassed === false && ctx.hiddenFeedbackSummary
+        ? ctx.hiddenFeedbackSummary
+        : `Goal checks failed: ${failed.join(", ")}`;
   const cs = ctx.goalChecks?.slice(0, 50);
-  const details = cs
-    ? {
-        goalChecks: cs,
-        metCount: cs.filter((c) => c.passed).length,
-        totalCount: cs.length,
-        reviewRequired: revReq,
-        reviewPassed: rOk,
-        ...(ctx.reviewStatus ? { reviewStatus: ctx.reviewStatus } : {}),
-        ...(ctx.reviewGoalIds ? { reviewGoalIds: [...ctx.reviewGoalIds] } : {}),
-        ...(ctx.buildPassed !== undefined ? { buildPassed: ctx.buildPassed } : {}),
-        ...(ctx.checkPassed !== undefined ? { checkPassed: ctx.checkPassed } : {}),
-        ...(ctx.blockedByBuild !== undefined ? { blockedByBuild: ctx.blockedByBuild } : {}),
-        ...(ctx.goalStage !== undefined ? { goalStage: ctx.goalStage } : {}),
-        ...(ctx.passedGoalIds !== undefined ? { passedGoalIds: [...ctx.passedGoalIds] } : {}),
-        ...(ctx.carriedForwardGoalIds?.length
-          ? { carriedForwardGoalIds: [...ctx.carriedForwardGoalIds] }
-          : {}),
-        ...(ctx.cleanRoomVerified !== undefined
-          ? { cleanRoomVerified: ctx.cleanRoomVerified }
-          : {}),
-        ...(ctx.cleanRoomDiverged !== undefined
-          ? { cleanRoomDiverged: ctx.cleanRoomDiverged }
-          : {}),
-        ...(ctx.hiddenPassed !== undefined ? { hiddenPassed: ctx.hiddenPassed } : {}),
-        ...(ctx.hiddenGoalIds?.length ? { hiddenGoalIds: [...ctx.hiddenGoalIds] } : {}),
-        ...(ctx.hiddenFeedbackSummary !== undefined
-          ? { hiddenFeedbackSummary: ctx.hiddenFeedbackSummary }
-          : {}),
-        ...(ctx.thresholdProximity !== undefined
-          ? { thresholdProximity: ctx.thresholdProximity }
-          : {}),
-      }
-    : undefined;
+  const details =
+    cs || guardViolations.length > 0
+      ? {
+          ...(cs
+            ? {
+                goalChecks: cs,
+                metCount: cs.filter((c) => c.passed).length,
+                totalCount: cs.length,
+                reviewRequired: revReq,
+                reviewPassed: rOk,
+                ...(ctx.reviewStatus ? { reviewStatus: ctx.reviewStatus } : {}),
+                ...(ctx.reviewGoalIds ? { reviewGoalIds: [...ctx.reviewGoalIds] } : {}),
+                ...(ctx.buildPassed !== undefined ? { buildPassed: ctx.buildPassed } : {}),
+                ...(ctx.checkPassed !== undefined ? { checkPassed: ctx.checkPassed } : {}),
+                ...(ctx.blockedByBuild !== undefined ? { blockedByBuild: ctx.blockedByBuild } : {}),
+                ...(ctx.goalStage !== undefined ? { goalStage: ctx.goalStage } : {}),
+                ...(ctx.passedGoalIds !== undefined
+                  ? { passedGoalIds: [...ctx.passedGoalIds] }
+                  : {}),
+                ...(ctx.carriedForwardGoalIds?.length
+                  ? { carriedForwardGoalIds: [...ctx.carriedForwardGoalIds] }
+                  : {}),
+                ...(ctx.cleanRoomVerified !== undefined
+                  ? { cleanRoomVerified: ctx.cleanRoomVerified }
+                  : {}),
+                ...(ctx.cleanRoomDiverged !== undefined
+                  ? { cleanRoomDiverged: ctx.cleanRoomDiverged }
+                  : {}),
+                ...(ctx.hiddenPassed !== undefined ? { hiddenPassed: ctx.hiddenPassed } : {}),
+                ...(ctx.hiddenGoalIds?.length ? { hiddenGoalIds: [...ctx.hiddenGoalIds] } : {}),
+                ...(ctx.hiddenFeedbackSummary !== undefined
+                  ? { hiddenFeedbackSummary: ctx.hiddenFeedbackSummary }
+                  : {}),
+                ...(ctx.thresholdProximity !== undefined
+                  ? { thresholdProximity: ctx.thresholdProximity }
+                  : {}),
+              }
+            : {}),
+          ...(guardViolations.length > 0 ? { guardViolations } : {}),
+        }
+      : undefined;
   return {
     outcome: ok ? ("pass" as const) : ("fail" as const),
     score: +ok,
@@ -404,7 +480,7 @@ export function createStatisticalJudgePlugin(opts?: StatisticalJudgeOptions): P.
         m === "hill_climb"
           ? evalHillClimb(ctx, opts)
           : m === "goal"
-            ? evalGoal(ctx)
+            ? evalGoal(ctx, opts)
             : evalResearch(ctx);
       return { verdict, judgePlugin: id, judgeVersion: version };
     },

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { THERMITE_VERSION } from "@thermite/core";
 import { CORE_ACTIONS, cliCommandPath } from "@thermite/core/api";
+import { parseCampaignYaml } from "@thermite/core/campaign";
 import { createThermiteClient } from "@thermite/core/client";
 import { createPluginHost } from "@thermite/core/plugin";
 import {
@@ -289,7 +290,7 @@ test("CLI regressions: pull --out copy hardening and @file escaping/whitespace h
     assert.equal(missRes.code, 1);
     assert.equal(existsSync(outMissing), false);
 
-    // 4. Rejects --out against non-loopback Control URL, while allowing pull without --out.
+    // 4. Rejects --out against non-loopback Control URL, while allowing legacy bundle pull with --since.
     const outRemote = join(dir, "remote.bundle");
     const remoteOut = await invokeCli(["pull", "run_1", "--out", outRemote], {
       cwd: dir,
@@ -300,12 +301,12 @@ test("CLI regressions: pull --out copy hardening and @file escaping/whitespace h
     assert.match(remoteOut.stderr, /non-loopback/i);
     assert.equal(existsSync(outRemote), false);
 
-    const remoteNoOut = await invokeCli(["pull", "run_1", "--json"], {
+    const remoteSince = await invokeCli(["pull", "run_1", "--since", "abc123", "--json"], {
       cwd: dir,
       env: { THERMITE_URL: "https://control.example.com" },
       fetch: mockPullFetch("/srv/bundles/run_1.bundle"),
     });
-    assert.equal(remoteNoOut.code, 0, remoteNoOut.stderr);
+    assert.equal(remoteSince.code, 0, remoteSince.stderr);
 
     // 5. Copies valid regular .bundle file on loopback ([::1]) cleanly.
     const outOk = join(dir, "ok.bundle");
@@ -482,9 +483,15 @@ test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean
 
     const makeMockBoot = (): NonNullable<CliIo["bootRunnerDaemon"]> => async (opts) => {
       calls.push(opts);
-      opts.onReady?.({ machineId: "m_test1", wallProofDigest: "sha256_proof", devicesCount: 2 });
+      opts.onReady?.({
+        machineId: "m_test1",
+        bootId: "boot_test1",
+        wallProofDigest: "sha256_proof",
+        devicesCount: 2,
+      });
       return {
         machineId: "m_test1",
+        bootId: "boot_test1",
         wallProofDigest: "sha256_proof",
         async stop() {
           stops += 1;
@@ -552,10 +559,16 @@ test("CLI runner subcommand: configDir precedence, flags, JSON output, and clean
         signal: ac.signal,
         bootRunnerDaemon: async (opts) => {
           calls.push(opts);
-          opts.onReady?.({ machineId: "m_live", wallProofDigest: "digest_live", devicesCount: 3 });
+          opts.onReady?.({
+            machineId: "m_live",
+            bootId: "boot_live",
+            wallProofDigest: "digest_live",
+            devicesCount: 3,
+          });
           bootCompleted = true;
           return {
             machineId: "m_live",
+            bootId: "boot_live",
             wallProofDigest: "digest_live",
             async stop() {
               await new Promise((r) => setTimeout(r, 10));
@@ -3118,6 +3131,190 @@ test("CLI P1 actions: runs set-frontier, ideas CRUD, hierarchical KB commands, b
     assert.deepEqual((seen.at(-1)?.body as { scope?: unknown })?.scope, {
       collectionIds: ["col_priv"],
     });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI P2: init --mode goal multi-goal scaffold and remote Smart-HTTP pull (--frontier, --attempt, --clone, GIT_CONFIG_COUNT) (REQ-098, REQ-100, GOAL-22)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "thermite-cli-p2-"));
+  try {
+    // 1. `thermite init --mode goal` scaffolds realistic build + check + multi-goal skeleton with zero score: leak
+    const goalYamlPath = join(dir, "goal.yaml");
+    const initGoal = await invokeCli(
+      ["init", "--mode", "goal", "--name", "cuda-port", "--out", goalYamlPath, "--json"],
+      { cwd: dir },
+    );
+    assert.equal(initGoal.code, 0, initGoal.stderr);
+    const goalYaml = await readFile(goalYamlPath, "utf8");
+    assert.match(goalYaml, /^mode: goal$/m);
+    assert.match(goalYaml, /^build: /m);
+    assert.match(goalYaml, /^check: /m);
+    assert.match(goalYaml, /^goals:$/m);
+    assert.match(goalYaml, /watchPaths:/);
+    assert.match(goalYaml, /metric:\s*time_ms,\s*op:\s*"<=",\s*value:\s*100/);
+    assert.doesNotMatch(goalYaml, /^score:/m);
+    const parsedGoal = parseCampaignYaml(goalYaml, { strict: true });
+    assert.equal(parsedGoal.valid, true, parsedGoal.errors.join("; "));
+    assert.equal(parsedGoal.manifest?.scoreExplicit, undefined);
+    assert.ok((parsedGoal.manifest?.goals?.length ?? 0) >= 2);
+    assert.ok(parsedGoal.manifest?.goals?.every((g) => (g.watchPaths?.length ?? 0) > 0));
+
+    // Research init scaffolds objective + structured question with targetGrade cleanly
+    const resYamlPath = join(dir, "research.yaml");
+    const initRes = await invokeCli(
+      ["init", "--mode", "research", "--name", "attn-survey", "--out", resYamlPath, "--json"],
+      { cwd: dir },
+    );
+    assert.equal(initRes.code, 0, initRes.stderr);
+    const resYaml = await readFile(resYamlPath, "utf8");
+    assert.match(resYaml, /^objective: /m);
+    const parsedRes = parseCampaignYaml(resYaml, { strict: true });
+    assert.equal(parsedRes.valid, true, parsedRes.errors.join("; "));
+
+    // 2. Remote `thermite pull <runId>` over non-loopback HTTPS with GIT_CONFIG_COUNT env (never argv)
+    const calls: ExecCommandInput[] = [];
+    const mockGitExec = async (cmd: ExecCommandInput) => {
+      calls.push(cmd);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    const fakeToken = "test-cli-pull-token-123456";
+    const remoteBaseIo: CliIo = {
+      cwd: dir,
+      env: {
+        THERMITE_URL: "https://control.example.com",
+        THERMITE_TOKEN: fakeToken,
+      },
+      execCommand: mockGitExec,
+    };
+
+    // 2a. Default fetch against remote HTTPS URL (no loopback restriction)
+    const defPull = await invokeCli(["pull", "run_42", "--json"], remoteBaseIo);
+    assert.equal(defPull.code, 0, defPull.stderr);
+    assert.deepEqual(defPull.json, {
+      runId: "run_42",
+      remoteUrl: "https://control.example.com/git/runs/run_42.git",
+      mode: "fetch",
+      target: "head",
+      refspec: "+HEAD:refs/thermite/runs/run_42/head",
+      localRef: "refs/thermite/runs/run_42/head",
+      authenticated: true,
+    });
+    assert.equal(calls.length, 1);
+    const c0 = calls[0];
+    assert.ok(c0);
+    assert.equal(c0.file, "git");
+    assert.ok(c0.args.includes("core.hooksPath=/dev/null"));
+    assert.ok(c0.args.includes("protocol.ext.allow=never"));
+    assert.ok(c0.args.includes("https://control.example.com/git/runs/run_42.git"));
+    assert.ok(c0.args.includes("+HEAD:refs/thermite/runs/run_42/head"));
+    // Token MUST NEVER appear in argv
+    assert.equal(
+      c0.args.some((a) => a.includes(fakeToken) || a.toLowerCase().includes("extraheader")),
+      false,
+      "API token or http.extraHeader must never be passed in git argv",
+    );
+    // Token MUST be passed strictly via GIT_CONFIG_COUNT env
+    assert.equal(c0.env?.GIT_TERMINAL_PROMPT, "0");
+    assert.equal(c0.env?.GIT_CONFIG_COUNT, "1");
+    assert.equal(c0.env?.GIT_CONFIG_KEY_0, "http.extraHeader");
+    assert.equal(c0.env?.GIT_CONFIG_VALUE_0, `Authorization: Bearer ${fakeToken}`);
+
+    // 2b. `--frontier` appends cleanly after pre-existing GIT_CONFIG_COUNT entries
+    calls.length = 0;
+    const frontPull = await invokeCli(["pull", "run_42", "--frontier", "--json"], {
+      ...remoteBaseIo,
+      env: {
+        ...remoteBaseIo.env,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.sslVerify",
+        GIT_CONFIG_VALUE_0: "true",
+      },
+    });
+    assert.equal(frontPull.code, 0, frontPull.stderr);
+    assert.equal((frontPull.json as { target: string }).target, "frontier");
+    assert.equal(calls.length, 1);
+    assert.ok(
+      calls[0]?.args.includes(
+        "+refs/thermite/runs/run_42/frontier/*:refs/thermite/runs/run_42/frontier/*",
+      ),
+    );
+    assert.equal(calls[0]?.env?.GIT_CONFIG_COUNT, "2");
+    assert.equal(calls[0]?.env?.GIT_CONFIG_KEY_1, "http.extraHeader");
+    assert.equal(calls[0]?.env?.GIT_CONFIG_VALUE_1, `Authorization: Bearer ${fakeToken}`);
+
+    // 2c. `--attempt <id>` fetches pinned attempt ref
+    calls.length = 0;
+    const attPull = await invokeCli(
+      ["pull", "run_42", "--attempt", "att_9", "--json"],
+      remoteBaseIo,
+    );
+    assert.equal(attPull.code, 0, attPull.stderr);
+    assert.equal((attPull.json as { target: string; attemptId: string }).target, "attempt");
+    assert.equal((attPull.json as { attemptId: string }).attemptId, "att_9");
+    assert.ok(
+      calls[0]?.args.includes(
+        "+refs/thermite/runs/run_42/attempts/att_9:refs/thermite/runs/run_42/attempts/att_9",
+      ),
+    );
+
+    // 2d. `--clone <dir>` and `--clone <dir> --frontier`
+    calls.length = 0;
+    const cloneDir = join(dir, "cloned-run");
+    const clonePull = await invokeCli(
+      ["pull", "run_42", "--clone", cloneDir, "--json"],
+      remoteBaseIo,
+    );
+    assert.equal(clonePull.code, 0, clonePull.stderr);
+    assert.equal((clonePull.json as { mode: string; cloneDir: string }).mode, "clone");
+    assert.equal((clonePull.json as { cloneDir: string }).cloneDir, cloneDir);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0]?.args.includes("clone"));
+    assert.ok(calls[0]?.args.includes(cloneDir));
+
+    calls.length = 0;
+    const cloneFrontDir = join(dir, "cloned-frontier");
+    const cloneFront = await invokeCli(
+      ["pull", "run_42", "--clone", cloneFrontDir, "--frontier", "--json"],
+      remoteBaseIo,
+    );
+    assert.equal(cloneFront.code, 0, cloneFront.stderr);
+    assert.equal(calls.length, 3);
+    assert.ok(calls[0]?.args.includes("clone"));
+    assert.ok(calls[1]?.args.includes("fetch"));
+    assert.equal(calls[1]?.cwd, cloneFrontDir);
+    assert.ok(calls[2]?.args.includes("checkout"));
+    assert.ok(calls[2]?.args.includes("FETCH_HEAD"));
+    assert.equal(calls[2]?.cwd, cloneFrontDir);
+
+    // 2e. Validation guards and token redaction on git error
+    assert.equal(
+      (await invokeCli(["pull", "run_42", "--frontier", "--attempt", "att_1"], remoteBaseIo)).code,
+      2,
+    );
+    assert.equal(
+      (await invokeCli(["pull", "run_42", "--clone", cloneDir, "--out", "x.bundle"], remoteBaseIo))
+        .code,
+      2,
+    );
+    assert.equal((await invokeCli(["pull", "../escape"], remoteBaseIo)).code, 2);
+
+    const failPull = await invokeCli(["pull", "run_42"], {
+      ...remoteBaseIo,
+      execCommand: async () => ({
+        exitCode: 128,
+        stdout: "",
+        stderr: `fatal: auth failed for Authorization: Bearer ${fakeToken}`,
+      }),
+    });
+    assert.equal(failPull.code, 1);
+    assert.doesNotMatch(failPull.stderr, new RegExp(fakeToken));
+    assert.match(failPull.stderr, /\[redacted\]/);
+
+    // 3. Compose `thermite logs control --dry-run` remains cleanly separated
+    const composeLogs = await invokeCli(["logs", "control", "--dry-run", "--json"], { cwd: dir });
+    assert.equal(composeLogs.code, 0, composeLogs.stderr);
+    assert.equal((composeLogs.json as { action: string }).action, "logs");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

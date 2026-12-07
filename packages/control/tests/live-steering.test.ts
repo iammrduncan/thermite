@@ -35,6 +35,7 @@ import {
   registerDefaultJudge,
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileAsync = promisify(execFile);
@@ -564,6 +565,7 @@ test("Door HTTP + MCP + PolicyGrant + Agent Wall: terminal.input (delivery, 409,
     bus,
     port: 0,
     noAuthLoopback: false,
+    gitPreflightCache: createMockGitPreflightCache(),
     onTerminalInput: (input) => steering.steer(input),
   });
 
@@ -1309,10 +1311,29 @@ test("bootControlRuntime: libfx onLiveEvent returns emitRawLive promise so final
     bus,
     port: 0,
     noAuthLoopback: true,
-    fetch: async (input) => {
+    fetch: async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith("/models")) {
         return Response.json({ data: [{ id: "test-model" }] });
+      }
+      const bodyStr =
+        typeof init?.body === "string"
+          ? init.body
+          : init?.body instanceof Uint8Array
+            ? new TextDecoder().decode(init.body)
+            : "";
+      if (bodyStr.includes("submit_advisor_output")) {
+        return makeChatSse([
+          {
+            content: JSON.stringify({
+              finding: {
+                kind: "clean",
+                summary: "Verified research question",
+              },
+              answerGrade: "solid",
+            }),
+          },
+        ]);
       }
       return makeChatSse([{ content: "completed research synthesis" }]);
     },

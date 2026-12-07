@@ -15,6 +15,7 @@ import {
   MATMUL_CPU_SAMPLE_YAML,
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
@@ -124,6 +125,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       port: 0,
       secretKeyPath: join(dir, "secret.key"),
       noAuthLoopback: false,
+      gitPreflightCache: createMockGitPreflightCache(),
     });
     try {
       const cmp = await ctl.door.execute(
@@ -304,6 +306,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       port: 0,
       secretKeyPath: join(dir, "secret.key"),
       noAuthLoopback: false,
+      gitPreflightCache: createMockGitPreflightCache(),
     });
     try {
       const cmp = await ctl.door.execute(
@@ -537,6 +540,7 @@ describe("Edit Existing Run (Control Wave 2)", () => {
       port: 0,
       secretKeyPath: join(dir, "secret.key"),
       noAuthLoopback: false,
+      gitPreflightCache: createMockGitPreflightCache(),
     });
     try {
       const sharedCol = await ctl.kb.createCollection({

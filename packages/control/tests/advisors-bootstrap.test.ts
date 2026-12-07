@@ -1387,9 +1387,9 @@ goals:
     assert.ok(explicitGoal.manifest);
     assert.equal(needsTeacherBootstrap(explicitGoal.manifest), false);
 
-    // Goal with objective + run (but no goals) does NOT bootstrap and fails strict validation
+    // REQ-100: Goal with objective + run (but no goals) unconditionally triggers Teacher bootstrap
     const goalWithRunOnly = parseCampaignYaml(
-      `name: bad-goal-run
+      `name: goal-run-boot
 mode: goal
 device: cpu
 objective: Pass tests
@@ -1397,9 +1397,22 @@ run: node check.mjs
 `,
       { strict: true },
     );
-    assert.equal(goalWithRunOnly.valid, false);
+    assert.equal(goalWithRunOnly.valid, true);
     assert.ok(goalWithRunOnly.manifest);
-    assert.equal(needsTeacherBootstrap(goalWithRunOnly.manifest), false);
+    assert.equal(needsTeacherBootstrap(goalWithRunOnly.manifest), true);
+
+    // REQ-100: Goal with explicit Hill-Climb score fails strict validation
+    const goalWithScore = parseCampaignYaml(
+      `name: bad-goal-score
+mode: goal
+device: cpu
+score: { metric: ms, direction: min }
+goals:
+  - { id: tests, run: node check.mjs }
+`,
+      { strict: true },
+    );
+    assert.equal(goalWithScore.valid, false);
 
     // Goal with neither objective nor goals fails strict validation
     const emptyGoal = parseCampaignYaml(

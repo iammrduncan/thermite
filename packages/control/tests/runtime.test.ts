@@ -23,6 +23,7 @@ import {
   writeNatsConfigAtomic,
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileP = promisify(execFile);
@@ -817,6 +818,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
         noAuthLoopback: true,
         omitJetstream: true,
         harness: createScriptedMatmulHarness(),
+        gitPreflightCache: createMockGitPreflightCache(),
         maxAttemptsPerRun: 1,
         hillClimbBlocks: 2,
         trialPollMs: 10,
@@ -1852,6 +1854,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
       port: 0,
       host: "127.0.0.1",
       autoResumeRuns: false,
+      gitPreflightCache: createMockGitPreflightCache(),
       onLog: () => {},
     });
     const auth = ownerAuth();
@@ -1922,6 +1925,7 @@ describe("Control production runtime (bootControlRuntime)", () => {
       port: 0,
       host: "127.0.0.1",
       autoResumeRuns: false,
+      gitPreflightCache: createMockGitPreflightCache(),
       onLog: () => {},
     });
     const auth = ownerAuth();

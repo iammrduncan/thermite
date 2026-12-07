@@ -34,6 +34,7 @@ import {
 } from "../src/index.ts";
 import type { Clock } from "../src/lib/task-scope.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileAsync = promisify(execFile);
@@ -577,6 +578,7 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
       port: 0,
       noAuthLoopback: true,
       now: () => clock.now(),
+      gitPreflightCache: createMockGitPreflightCache(),
     });
     try {
       const owner = createThermiteClient({ baseUrl: srv.url });
@@ -1608,7 +1610,13 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
     // B. runs.set_frontier + server.ts onJobLive executionRole stamping
     const sql = await createTestPgSql();
     const bus = createTestBus();
-    const srv = await createControlServer({ sql, bus, port: 0, noAuthLoopback: true });
+    const srv = await createControlServer({
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      gitPreflightCache: createMockGitPreflightCache(),
+    });
     try {
       const owner = createThermiteClient({ baseUrl: srv.url });
       const cmp = await owner.call("campaigns.create", {
@@ -1735,7 +1743,13 @@ describe("goal-audit-20261206 P1 (REQ-093..095 Control Engine, Clean-Room, Queue
   test("7. Verifier regressions: advisor prompt idea priority descending (>15 ideas), MCP legacy planner/strategist stripping parity, and runs.get GoalProgress kind & hidden propagation", async () => {
     const sql = await createTestPgSql();
     const bus = createTestBus();
-    const srv = await createControlServer({ sql, bus, port: 0, noAuthLoopback: true });
+    const srv = await createControlServer({
+      sql,
+      bus,
+      port: 0,
+      noAuthLoopback: true,
+      gitPreflightCache: createMockGitPreflightCache(),
+    });
     try {
       const owner = createThermiteClient({ baseUrl: srv.url });
       const cmp = await owner.call("campaigns.create", {

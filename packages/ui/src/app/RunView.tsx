@@ -3220,6 +3220,398 @@ function RunJournalTab({ runId, client }: { runId: string; client: ThermiteClien
   );
 }
 
+export function formatRunGitModeLabel(mode?: Api.RunGitMode): string {
+  switch (mode) {
+    case "remote_push":
+      return "Remote push";
+    case "internal_mirror":
+      return "Internal mirror";
+    case "internal_managed":
+      return "Internal managed";
+    default:
+      return "Remote push";
+  }
+}
+
+export function runGitModeTone(mode?: Api.RunGitMode): M.Tone {
+  switch (mode) {
+    case "remote_push":
+      return "good";
+    case "internal_mirror":
+      return "needs";
+    case "internal_managed":
+      return "good";
+    default:
+      return "none";
+  }
+}
+
+export function buildRunCloneUrl(runId: string, origin?: string): string {
+  const base =
+    origin !== undefined
+      ? origin.replace(/\/+$/, "")
+      : typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin.replace(/\/+$/, "")
+        : "";
+  return `${base}/git/runs/${encodeURIComponent(runId)}.git`;
+}
+
+export function RunGitSyncPopoverPanel({
+  runId,
+  run,
+  client,
+  gitCredentials = [],
+  canWriteRun = true,
+  copiedKey,
+  hideHeading = false,
+  onCopy,
+  onEditSyncMode,
+  onPushed,
+  origin,
+}: {
+  runId: string;
+  run: Pick<Api.RunDetail, "gitMode" | "gitOnChampion" | "gitBranch" | "gitSync">;
+  client: ThermiteClient;
+  gitCredentials?: readonly Api.GitCredentialSummary[];
+  canWriteRun?: boolean;
+  copiedKey?: string;
+  hideHeading?: boolean;
+  onCopy: (key: string, text: string) => void;
+  onEditSyncMode: () => void;
+  onPushed?: () => void;
+  origin?: string;
+}) {
+  const id = useId();
+  const [targetRemoteUrl, setTargetRemoteUrl] = useState("");
+  const [pushBranch, setPushBranch] = useState(run.gitBranch ?? "");
+  const [credId, setCredId] = useState("");
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState("");
+  const [pushResult, setPushResult] = useState<Api.PushRunToRemoteResult | null>(null);
+
+  const onChampionMode = run.gitOnChampion ?? "none";
+  const repoGitMode = run.gitMode;
+  const isInternalMode = repoGitMode === "internal_mirror" || repoGitMode === "internal_managed";
+  const gitTone: M.Tone = run.gitSync
+    ? run.gitSync.ok
+      ? "good"
+      : "wrong"
+    : repoGitMode
+      ? runGitModeTone(repoGitMode)
+      : onChampionMode !== "none"
+        ? "good"
+        : "none";
+  const cloneUrl = buildRunCloneUrl(runId, origin);
+  const cloneCmd = `git clone ${cloneUrl}`;
+  const trimmedTarget = targetRemoteUrl.trim();
+  const targetValidation = trimmedTarget ? Api.validateSafeRepoUrl(trimmedTarget) : null;
+  const targetError = targetValidation && !targetValidation.ok ? targetValidation.error : "";
+
+  const handlePushToRemote = (e: FormEvent) => {
+    e.preventDefault();
+    if (!canWriteRun || pushBusy || !trimmedTarget) return;
+    if (targetError) {
+      setPushError(targetError);
+      return;
+    }
+    setPushBusy(true);
+    setPushError("");
+    setPushResult(null);
+    void Api.pushRunToRemote(
+      {
+        runId,
+        targetRemoteUrl: trimmedTarget,
+        ...(pushBranch.trim() ? { branch: pushBranch.trim() } : {}),
+        ...(credId ? { gitCredentialId: credId } : {}),
+      },
+      client,
+    )
+      .then((res) => {
+        if (!res.ok) {
+          setPushError(res.error || "Push to remote failed.");
+        } else {
+          setPushResult(res);
+          onPushed?.();
+        }
+      })
+      .catch((err) => setPushError(Api.errMsg(err)))
+      .finally(() => setPushBusy(false));
+  };
+
+  return (
+    <div data-testid="git-sync-popover-panel" className="flex min-w-0 flex-col gap-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {hideHeading ? (
+          <span className="text-xs font-medium text-soft">Repository mode</span>
+        ) : (
+          <strong className="text-[13px] font-semibold text-foreground">Git &amp; Mirror</strong>
+        )}
+        <span data-testid="git-sync-mode-status">
+          <M.Status tone={gitTone}>
+            {repoGitMode
+              ? formatRunGitModeLabel(repoGitMode)
+              : run.gitSync
+                ? run.gitSync.ok
+                  ? "Synced"
+                  : "Sync failed"
+                : onChampionMode === "none"
+                  ? "Disabled"
+                  : "Configured"}
+          </M.Status>
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-1 text-soft">
+        <span>
+          Champion sync: <strong className="font-mono text-foreground">{onChampionMode}</strong>
+        </span>
+        {repoGitMode && (
+          <P.Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px]">
+            {repoGitMode}
+          </P.Badge>
+        )}
+      </div>
+      <div className="flex min-w-0 flex-col gap-1 break-words rounded-sm border bg-sidebar px-2.5 py-2 font-mono text-[11.5px] text-quiet">
+        <div>Branch: {run.gitBranch ?? "—"}</div>
+        {run.gitSync?.ref && <div>Ref: {run.gitSync.ref}</div>}
+        {run.gitSync?.syncedAt && (
+          <div>
+            Last sync: {Api.formatRelativeAge(new Date(run.gitSync.syncedAt).toISOString())}
+          </div>
+        )}
+        {run.gitSync?.prUrl && (
+          <div className="truncate">
+            PR:{" "}
+            <a
+              href={run.gitSync.prUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="text-brand-accent underline"
+            >
+              {run.gitSync.prUrl}
+            </a>
+          </div>
+        )}
+        {run.gitSync?.error && <div className="text-wrong">Error: {run.gitSync.error}</div>}
+      </div>
+
+      <div
+        data-testid="git-sync-clone-box"
+        className="flex flex-col gap-1.5 rounded-sm border border-border bg-sidebar/50 px-2.5 py-2"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold text-foreground">Control Git clone URL</span>
+          <M.Act
+            type="button"
+            icon={copiedKey === "git-clone" ? CheckIcon : CopyIcon}
+            data-testid="btn-copy-clone-url"
+            onClick={() => onCopy("git-clone", cloneCmd)}
+            className="h-6 px-2 text-[11px]"
+          >
+            {copiedKey === "git-clone" ? "Copied" : "Copy"}
+          </M.Act>
+        </div>
+        <code className="break-all rounded-sm border border-border bg-background px-2 py-1 font-mono text-[11px] text-foreground">
+          {cloneUrl}
+        </code>
+        <span className="text-[11px] text-quiet">
+          Authenticate with a <span className="font-mono">runs:read</span> Bearer/Basic token or use{" "}
+          <span className="font-mono">thermite pull {runId}</span>.
+        </span>
+      </div>
+
+      {isInternalMode && (
+        <form
+          onSubmit={handlePushToRemote}
+          data-testid="git-push-to-remote-form"
+          className="flex flex-col gap-2 rounded-sm border border-border bg-sidebar/40 p-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <strong className="text-xs font-semibold text-foreground">Push to remote</strong>
+            <span className="text-[10.5px] text-quiet">Export internal commits</span>
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor={`${id}-remote-url`} className="text-[11px] font-medium text-soft">
+              Target remote URL
+            </label>
+            <M.TextInput
+              id={`${id}-remote-url`}
+              data-testid="input-push-remote-url"
+              placeholder="https://github.com/org/fork.git"
+              value={targetRemoteUrl}
+              disabled={pushBusy || !canWriteRun}
+              aria-invalid={Boolean(targetError)}
+              onChange={(e) => {
+                setTargetRemoteUrl(e.target.value);
+                if (pushError) setPushError("");
+              }}
+              className="h-9 max-w-none bg-background font-mono text-base sm:h-8 sm:text-xs"
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="flex flex-col gap-1">
+              <label htmlFor={`${id}-branch`} className="text-[11px] font-medium text-soft">
+                Branch (optional)
+              </label>
+              <M.TextInput
+                id={`${id}-branch`}
+                data-testid="input-push-branch"
+                placeholder="thermite/champion"
+                value={pushBranch}
+                disabled={pushBusy || !canWriteRun}
+                onChange={(e) => setPushBranch(e.target.value)}
+                className="h-9 max-w-none bg-background font-mono text-base sm:h-8 sm:text-xs"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <label htmlFor={`${id}-cred`} className="text-[11px] font-medium text-soft">
+                Credential (optional)
+              </label>
+              <M.Select
+                id={`${id}-cred`}
+                data-testid="select-push-credential"
+                value={credId}
+                disabled={pushBusy || !canWriteRun}
+                onChange={(e) => setCredId(e.target.value)}
+                className="max-w-none [&_select]:h-9 [&_select]:bg-background [&_select]:text-base sm:[&_select]:h-8 sm:[&_select]:text-xs"
+              >
+                <P.NativeSelectOption value="">Auto-match by host</P.NativeSelectOption>
+                {gitCredentials.map((c) => (
+                  <P.NativeSelectOption key={c.id} value={c.id}>
+                    {c.name} ({c.host})
+                  </P.NativeSelectOption>
+                ))}
+              </M.Select>
+            </div>
+          </div>
+          {(targetError || pushError) && <M.FormError>{targetError || pushError}</M.FormError>}
+          {pushResult?.ok && (
+            <p data-testid="push-remote-success" className="font-mono text-[11px] text-good">
+              Pushed {pushResult.commit ? pushResult.commit.slice(0, 8) : "commits"}
+              {pushResult.ref ? ` -> ${pushResult.ref}` : ""}
+            </p>
+          )}
+          <div className="flex items-center justify-end gap-1.5">
+            <M.Act
+              type="submit"
+              look="main"
+              data-testid="btn-push-to-remote"
+              disabled={!canWriteRun || pushBusy || !trimmedTarget || Boolean(targetError)}
+              className="h-7 px-2.5 text-xs"
+            >
+              {pushBusy ? "Pushing..." : "Push to remote"}
+            </M.Act>
+          </div>
+        </form>
+      )}
+
+      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+        <M.Act
+          type="button"
+          icon={copiedKey === "git-pull" ? CheckIcon : CopyIcon}
+          onClick={() => onCopy("git-pull", `thermite pull ${runId}`)}
+          className="h-7 px-2.5 text-xs"
+        >
+          {copiedKey === "git-pull" ? "Copied pull cmd" : "Copy pull cmd"}
+        </M.Act>
+        <M.Act type="button" onClick={onEditSyncMode} className="h-7 px-2.5 text-xs">
+          Edit sync mode
+        </M.Act>
+        <M.Act href="#/setup/git" className="h-7 px-2.5 text-xs">
+          Configure Git
+        </M.Act>
+      </div>
+    </div>
+  );
+}
+
+export function RunNeedCard({
+  need,
+  note,
+  onNoteChange,
+  busy = false,
+  onResolve,
+}: {
+  need: Api.NeedSummary;
+  note: string;
+  onNoteChange: (next: string) => void;
+  busy?: boolean;
+  onResolve: (resolution: Api.NeedResolution) => void;
+}) {
+  const isQuestionProposal = need.kind === "research_question_proposal";
+  const proposal = need.questionProposal;
+  const showRationale = Boolean(
+    isQuestionProposal &&
+      proposal &&
+      need.summary.trim() &&
+      need.summary.trim() !== proposal.text.trim(),
+  );
+  const questionBody =
+    isQuestionProposal && proposal ? (
+      <div data-testid={`need-question-proposal-${need.needId}`} className="flex flex-col gap-1.5">
+        <div className="rounded-sm border border-border bg-sidebar px-2.5 py-2 text-xs text-foreground">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-mono text-[11px] text-quiet">{proposal.id}</span>
+            {proposal.kind && proposal.kind !== "question" && (
+              <P.Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px]">
+                {proposal.kind}
+              </P.Badge>
+            )}
+            {proposal.targetGrade && (
+              <P.Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px]">
+                target: {proposal.targetGrade}
+              </P.Badge>
+            )}
+            {proposal.proposedBy && (
+              <span className="font-mono text-[10.5px] text-quiet">
+                proposed by {proposal.proposedBy}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 font-medium text-foreground">{proposal.text}</p>
+        </div>
+        {showRationale && <p className="text-xs text-soft">{need.summary}</p>}
+      </div>
+    ) : (
+      need.summary
+    );
+
+  return (
+    <M.NeedCard
+      who={
+        <>
+          <span className="font-semibold">
+            {isQuestionProposal ? "Proposed research question" : need.kind}
+          </span>
+          <span className="text-quiet"> · {need.needId}</span>
+        </>
+      }
+      question={questionBody}
+      footer={
+        <M.TextInput
+          aria-label={`Optional note for ${need.needId}`}
+          placeholder="Optional decision note..."
+          value={note}
+          onChange={(e) => onNoteChange(e.target.value)}
+          className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
+        />
+      }
+    >
+      {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
+        <M.Act
+          key={actSpec.resolution}
+          look={actSpec.look === "plain" ? undefined : actSpec.look}
+          disabled={busy}
+          data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
+          onClick={() => onResolve(actSpec.resolution)}
+          className="h-7.5 px-2.5 text-xs"
+        >
+          {actSpec.label}
+        </M.Act>
+      ))}
+    </M.NeedCard>
+  );
+}
+
 registerBuiltInRunSummaryViews();
 
 function SummarySlotHost({
@@ -3255,12 +3647,15 @@ export function RunView({
   const summarySlots = usePluginSlots("run.summary.main");
   const [tab, setTab] = useState<RunTab>("summary");
   const [modelOpen, setModelOpen] = useState(false);
+  const [gitDialogOpen, setGitDialogOpen] = useState(false);
   const [modelDraft, setModelDraft] = useState<Api.RunModelConfig>({});
   const [applyMode, setApplyMode] = useState<Api.ModelApplyMode>("next_attempt");
   const [modelRefreshSeq, setModelRefreshSeq] = useState(0);
   const prevModelsRef = useRef<Api.RunModelConfig | undefined>(undefined);
   const [configOpen, setConfigOpen] = useState(false);
-  const [configFocusSection, setConfigFocusSection] = useState<ConfigFocusSection | null>(null);
+  const [configFocusSection, setConfigFocusSection] = useState<
+    ConfigFocusSection | "compute" | null
+  >(null);
   const [localPendingRev, setLocalPendingRev] = useState<PendingCampaignRevisionInfo | null>(null);
   const [dismissedFailedPrepKey, setDismissedFailedPrepKey] = useState("");
   const deepLinkAppliedRef = useRef("");
@@ -3305,7 +3700,7 @@ export function RunView({
   const diffRequestedRef = useRef(new Set<string>());
 
   const view = useAsync(async () => {
-    const [run, a, n, ev, pv, cat, idRes] = await Promise.all([
+    const [run, a, n, ev, pv, cat, idRes, gitCreds] = await Promise.all([
       client.call("runs.get", { runId }),
       client.call("attempts.list", { runId, order: "desc" }),
       client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
@@ -3317,6 +3712,7 @@ export function RunView({
         ideas: [] as Api.IdeaItem[],
         total: 0,
       })),
+      Api.listGitCredentials().catch(() => ({ credentials: [] as Api.GitCredentialSummary[] })),
     ]);
     return {
       run,
@@ -3326,6 +3722,7 @@ export function RunView({
       providers: pv.providers,
       catalog: cat.providers,
       ideas: idRes.ideas,
+      gitCredentials: gitCreds.credentials,
     };
   }, runId);
 
@@ -3346,6 +3743,7 @@ export function RunView({
   const persistedEvents = view.data?.events ?? [];
   const providers = view.data?.providers ?? [];
   const ideas = view.data?.ideas ?? [];
+  const gitCredentials = view.data?.gitCredentials ?? [];
   const activeIdeasCount = useMemo(() => {
     const active = ideas.filter((i) => i.status === "queued" || i.status === "claimed").length;
     return active > 0 ? active : (run?.queuedIdeasCount ?? 0);
@@ -3444,6 +3842,7 @@ export function RunView({
     setRulesPopoverOpen(false);
     setActErr("");
     setConfirmClose(false);
+    setGitDialogOpen(false);
     setConfigOpen(false);
     setConfigFocusSection(null);
     setLocalPendingRev(null);
@@ -3453,7 +3852,7 @@ export function RunView({
     diffRequestedRef.current.clear();
   }, [runId]);
 
-  const openConfigSheet = useCallback((section?: ConfigFocusSection) => {
+  const openConfigSheet = useCallback((section?: ConfigFocusSection | "compute") => {
     setConfigFocusSection(section ?? null);
     setConfigOpen(true);
   }, []);
@@ -3941,13 +4340,18 @@ export function RunView({
   const resources = run ? readRunResources(run) : null;
   const allocated = Api.formatResourceAllocation(resources);
   const gitMode = run?.gitOnChampion ?? "none";
+  const repoGitMode = run?.gitMode;
+  const showGitControls =
+    hasRepository || repoGitMode === "internal_mirror" || repoGitMode === "internal_managed";
   const gitTone: M.Tone = run?.gitSync
     ? run.gitSync.ok
       ? "good"
       : "wrong"
-    : gitMode !== "none"
-      ? "good"
-      : "none";
+    : repoGitMode
+      ? runGitModeTone(repoGitMode)
+      : gitMode !== "none"
+        ? "good"
+        : "none";
   const breakerStatus = useMemo(
     () =>
       evaluateNoiseBreakers({
@@ -4585,13 +4989,17 @@ export function RunView({
         {isMobile && (
           <>
             <P.DropdownMenuSeparator />
-            {hasRepository && (
+            {showGitControls && (
               <P.DropdownMenuItem
-                onSelect={() => openConfigSheet("limits")}
+                data-testid="menu-item-git-sync"
+                onSelect={() => setGitDialogOpen(true)}
                 className="h-9 gap-2 rounded-none px-3.5 text-xs [&_svg]:size-3.5 [&_svg]:text-quiet"
               >
                 <GitBranchIcon aria-hidden="true" />
-                <span>git-sync: {gitMode}</span>
+                <span>
+                  Git &amp; Mirror
+                  {repoGitMode ? ` · ${formatRunGitModeLabel(repoGitMode)}` : ""}
+                </span>
               </P.DropdownMenuItem>
             )}
             {canWriteRun && (
@@ -4667,6 +5075,18 @@ export function RunView({
           </P.DropdownMenuItem>
         )}
         <P.DropdownMenuSeparator />
+        {showGitControls && (
+          <P.DropdownMenuItem
+            data-testid="menu-item-git-sync"
+            onSelect={() => setGitDialogOpen(true)}
+          >
+            <GitBranchIcon className="size-3.5 text-quiet" aria-hidden="true" />
+            <span>
+              Git &amp; Mirror
+              {repoGitMode ? ` · ${formatRunGitModeLabel(repoGitMode)}` : ""}
+            </span>
+          </P.DropdownMenuItem>
+        )}
         <P.DropdownMenuItem onSelect={() => openModelEditor(Boolean(modelError))}>
           Model ({topModelId || "default"})
         </P.DropdownMenuItem>
@@ -4957,7 +5377,7 @@ export function RunView({
                   </P.Popover>
                 )}
 
-                {!isMobile && hasRepository && (
+                {!isMobile && showGitControls && (
                   <P.Popover>
                     <P.PopoverTrigger asChild>
                       <button
@@ -4966,74 +5386,29 @@ export function RunView({
                         className="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-background px-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-chosen focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <GitBranchIcon className="size-3.5 text-quiet" aria-hidden="true" />
-                        <span>git-sync: {gitMode}</span>
+                        <span>
+                          {repoGitMode
+                            ? `git: ${formatRunGitModeLabel(repoGitMode)}`
+                            : `git-sync: ${gitMode}`}
+                        </span>
                         <M.Dot tone={gitTone} className="size-1.5" />
                       </button>
                     </P.PopoverTrigger>
-                    <P.PopoverContent align="end" className="w-80 gap-2.5 p-3.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <strong className="text-[13px] font-semibold text-foreground">
-                          Git auto-sync
-                        </strong>
-                        <M.Status tone={gitTone}>
-                          {run.gitSync
-                            ? run.gitSync.ok
-                              ? "Synced"
-                              : "Sync failed"
-                            : gitMode === "none"
-                              ? "Disabled"
-                              : "Configured"}
-                        </M.Status>
-                      </div>
-                      <div className="text-soft">
-                        Mode: <strong className="font-mono text-foreground">{gitMode}</strong>{" "}
-                        <span className="text-quiet">(push | pr | tag | none)</span>
-                      </div>
-                      <div className="flex flex-col gap-1 rounded-sm border bg-sidebar px-2.5 py-2 font-mono text-[11.5px] text-quiet">
-                        <div>Branch: {run.gitBranch ?? "—"}</div>
-                        {run.gitSync?.ref && <div>Ref: {run.gitSync.ref}</div>}
-                        {run.gitSync?.syncedAt && (
-                          <div>
-                            Last sync:{" "}
-                            {Api.formatRelativeAge(new Date(run.gitSync.syncedAt).toISOString())}
-                          </div>
-                        )}
-                        {run.gitSync?.prUrl && (
-                          <div className="truncate">
-                            PR:{" "}
-                            <a
-                              href={run.gitSync.prUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="text-brand-accent underline"
-                            >
-                              {run.gitSync.prUrl}
-                            </a>
-                          </div>
-                        )}
-                        {run.gitSync?.error && (
-                          <div className="text-wrong">Error: {run.gitSync.error}</div>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        <M.Act
-                          icon={copiedKey === "git-pull" ? CheckIcon : CopyIcon}
-                          onClick={() => copyWithFeedback("git-pull", `thermite pull ${runId}`)}
-                          className="h-7 px-2.5 text-xs"
-                        >
-                          {copiedKey === "git-pull" ? "Copied pull cmd" : "Copy pull cmd"}
-                        </M.Act>
-                        <M.Act
-                          type="button"
-                          onClick={() => openConfigSheet("limits")}
-                          className="h-7 px-2.5 text-xs"
-                        >
-                          Edit sync mode
-                        </M.Act>
-                        <M.Act href="#/setup/git" className="h-7 px-2.5 text-xs">
-                          Configure Git
-                        </M.Act>
-                      </div>
+                    <P.PopoverContent
+                      align="end"
+                      className="max-h-[80vh] w-88 overflow-y-auto p-3.5 text-xs"
+                    >
+                      <RunGitSyncPopoverPanel
+                        runId={runId}
+                        run={run}
+                        client={client}
+                        gitCredentials={gitCredentials}
+                        canWriteRun={canWriteRun}
+                        copiedKey={copiedKey}
+                        onCopy={copyWithFeedback}
+                        onEditSyncMode={() => openConfigSheet("limits")}
+                        onPushed={() => void view.refresh()}
+                      />
                     </P.PopoverContent>
                   </P.Popover>
                 )}
@@ -5267,18 +5642,27 @@ export function RunView({
           data-testid="run-ops-rail"
           className="flex min-h-[36px] flex-none flex-wrap items-center gap-x-3 gap-y-1 border-b bg-sidebar px-4 py-1.5 text-xs text-soft md:px-5"
         >
-          <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 truncate font-mono tabular-nums">
+          <button
+            type="button"
+            data-testid="ops-rail-scale-chip"
+            onClick={() => openConfigSheet("compute")}
+            title="Live lane and pool scaling (Section 4: Models & Compute)"
+            className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm border border-transparent px-1.5 py-0.5 font-mono text-foreground tabular-nums transition-colors hover:border-border hover:bg-background focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <SlidersHorizontalIcon className="size-3 shrink-0 text-quiet" aria-hidden="true" />
             <span className="truncate">
-              {!hasRepository && run.mode === "research"
-                ? "Control-hosted"
-                : `${activeLanesVal} · ${activeLanesSub}`}
+              {run.poolUtilization
+                ? `${run.poolUtilization.activeWorkerLanes ?? laneCount}/${run.poolUtilization.workerLanes ?? laneCount} lanes · W ${run.poolUtilization.workerSlotsUsed ?? 0}/${run.poolUtilization.workerSlotsTotal ?? 0} · J ${run.poolUtilization.judgeSlotsUsed ?? 0}/${run.poolUtilization.judgeSlotsTotal ?? 0}`
+                : !hasRepository && run.mode === "research"
+                  ? "Control-hosted"
+                  : `${activeLanesVal} · ${activeLanesSub}`}
             </span>
             {(run.judgeEpoch ?? 1) > 1 && (
               <span className="flex-none text-[11px] font-semibold text-needs">
                 · Epoch {run.judgeEpoch}
               </span>
             )}
-          </span>
+          </button>
           <span aria-hidden="true" className="hidden h-3.5 w-px bg-border sm:inline-block" />
           <span className="inline-flex min-w-0 items-center gap-1.5">
             <M.Status tone={breakerTone}>
@@ -5424,40 +5808,14 @@ export function RunView({
                 {visibleNeeds.length > 0 && (
                   <section aria-label="Needs you" className="flex flex-col gap-2.5">
                     {visibleNeeds.map((need) => (
-                      <M.NeedCard
+                      <RunNeedCard
                         key={need.needId}
-                        who={
-                          <>
-                            <span className="font-semibold">{need.kind}</span>
-                            <span className="text-quiet"> · {need.needId}</span>
-                          </>
-                        }
-                        question={need.summary}
-                        footer={
-                          <M.TextInput
-                            aria-label={`Optional note for ${need.needId}`}
-                            placeholder="Optional decision note..."
-                            value={needNotes[need.needId] ?? ""}
-                            onChange={(e) =>
-                              setNeedNotes((p) => ({ ...p, [need.needId]: e.target.value }))
-                            }
-                            className="h-9 max-w-none bg-background text-base sm:h-8 sm:text-xs"
-                          />
-                        }
-                      >
-                        {Api.getNeedResolutionActions(need.kind).map((actSpec) => (
-                          <M.Act
-                            key={actSpec.resolution}
-                            look={actSpec.look === "plain" ? undefined : actSpec.look}
-                            disabled={Boolean(busy)}
-                            data-testid={`need-action-${need.needId}-${actSpec.resolution}`}
-                            onClick={resolveNeed(need, actSpec.resolution)}
-                            className="h-7.5 px-2.5 text-xs"
-                          >
-                            {actSpec.label}
-                          </M.Act>
-                        ))}
-                      </M.NeedCard>
+                        need={need}
+                        note={needNotes[need.needId] ?? ""}
+                        onNoteChange={(val) => setNeedNotes((p) => ({ ...p, [need.needId]: val }))}
+                        busy={Boolean(busy)}
+                        onResolve={(resolution) => resolveNeed(need, resolution)()}
+                      />
                     ))}
                   </section>
                 )}
@@ -5793,6 +6151,31 @@ export function RunView({
       {isMobile && (
         <M.ResponsiveDialog open={modelOpen} onOpenChange={setModelOpen} title="Run model">
           {modelEditorBody}
+        </M.ResponsiveDialog>
+      )}
+
+      {isMobile && run && showGitControls && (
+        <M.ResponsiveDialog
+          open={gitDialogOpen}
+          onOpenChange={setGitDialogOpen}
+          title="Git & Mirror"
+          description="Inspect repository mode, copy the authenticated Control clone URL, or push internal commits to a remote."
+        >
+          <RunGitSyncPopoverPanel
+            runId={runId}
+            run={run}
+            client={client}
+            gitCredentials={gitCredentials}
+            canWriteRun={canWriteRun}
+            copiedKey={copiedKey}
+            hideHeading
+            onCopy={copyWithFeedback}
+            onEditSyncMode={() => {
+              setGitDialogOpen(false);
+              openConfigSheet("limits");
+            }}
+            onPushed={() => void view.refresh()}
+          />
         </M.ResponsiveDialog>
       )}
 

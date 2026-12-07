@@ -6,8 +6,10 @@ import {
   ChevronDownIcon,
   CopyIcon,
   PlayIcon,
+  PlusIcon,
   SearchIcon,
   SparklesIcon,
+  XIcon,
 } from "lucide-react";
 import {
   type FormEvent,
@@ -30,20 +32,31 @@ import {
   RuntimeFields,
 } from "./CampaignFields.tsx";
 import {
+  ANSWER_GRADE_OPTIONS,
   buildStructuredYaml,
   EMPTY_KNOWLEDGE,
   filterCampaignReadableCollections,
+  GUARD_OPS,
   hasAnyModelConfig,
   INITIAL_DRAFT,
   isDefaultModel,
   type KnowledgeDraft,
   MODE_OPTIONS,
   mergeRuntimeSlotIntoDraft,
+  nextRowKey,
+  parsePoolsAndParallelismFromYaml,
   parseYamlToStructured,
+  RESEARCH_QUESTION_KINDS,
+  type ResearchPacingDraft,
+  type ResearchQuestionDraft,
   runtimeDraftToSlotSpec,
   STANDARD_DEVICE_POOLS,
   type StructuredDraft,
+  type System1JudgeDraft,
+  type System1ModeDraft,
+  type System1TargetDraft,
   summarizeRuntimeDraft,
+  validateSystem1Draft,
   willDraftBootstrap,
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
@@ -313,15 +326,36 @@ export function CampaignGitAuthRow({
   );
 }
 
-export function DryRunGitCheckItems({ gitCheck }: { gitCheck: Api.GitCheckResult }) {
-  const warnings = gitCheck.warnings ?? [];
-  const dotTone: M.Tone = !gitCheck.ok ? "wrong" : warnings.length > 0 ? "needs" : "good";
+export function DryRunGitCheckItems({ gitCheck }: { gitCheck: Api.GitCheckSummary }) {
+  const rawWarnings = gitCheck.warnings ?? [];
+  const summaryTrimmed = gitCheck.summary.trim();
+  const seenWarnings = new Set<string>(summaryTrimmed ? [summaryTrimmed] : []);
+  const warnings: string[] = [];
+  for (const w of rawWarnings) {
+    const trimmed = w.trim();
+    if (!trimmed || seenWarnings.has(trimmed)) continue;
+    seenWarnings.add(trimmed);
+    warnings.push(w);
+  }
+  const dotTone: M.Tone = !gitCheck.ok
+    ? "wrong"
+    : gitCheck.resolvedGitMode === "internal_mirror" || rawWarnings.length > 0
+      ? "needs"
+      : "good";
   const matched = gitCheck.matchedCredential;
   const matchedScope = matched
     ? matched.pathPrefix
       ? `${matched.host}/${matched.pathPrefix}`
       : matched.host
     : "";
+  const modeLabel =
+    gitCheck.resolvedGitMode === "remote_push"
+      ? "Pushable"
+      : gitCheck.resolvedGitMode === "internal_mirror"
+        ? "Auto Internal Mirror"
+        : gitCheck.resolvedGitMode === "internal_managed"
+          ? "Ready · Auto Internal Repo"
+          : null;
 
   return (
     <>
@@ -331,13 +365,33 @@ export function DryRunGitCheckItems({ gitCheck }: { gitCheck: Api.GitCheckResult
           <span className={gitCheck.ok ? "min-w-0 text-soft" : "min-w-0 text-wrong"}>
             {gitCheck.summary}
           </span>
-          {matched && (
+          {(modeLabel || matched || gitCheck.clonePath) && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="font-medium text-foreground">{matched.name}</span>
-              <P.Badge variant="outline" className="font-mono text-[10px]">
-                {matched.kind === "https_pat" ? "HTTPS PAT" : "SSH Key"}
-              </P.Badge>
-              <span className="truncate font-mono text-quiet">{matchedScope}</span>
+              {modeLabel && (
+                <P.Badge
+                  variant="outline"
+                  data-testid="dry-run-git-mode-badge"
+                  className={
+                    gitCheck.resolvedGitMode === "internal_mirror"
+                      ? "border-needs-edge bg-needs-tint font-mono text-[10px] text-needs"
+                      : "border-good-edge bg-good-tint font-mono text-[10px] text-good"
+                  }
+                >
+                  {modeLabel}
+                </P.Badge>
+              )}
+              {matched && (
+                <>
+                  <span className="font-medium text-foreground">{matched.name}</span>
+                  <P.Badge variant="outline" className="font-mono text-[10px]">
+                    {matched.kind === "https_pat" ? "HTTPS PAT" : "SSH Key"}
+                  </P.Badge>
+                  <span className="truncate font-mono text-quiet">{matchedScope}</span>
+                </>
+              )}
+              {gitCheck.clonePath && (
+                <span className="truncate font-mono text-quiet">{gitCheck.clonePath}</span>
+              )}
             </div>
           )}
         </div>
@@ -349,6 +403,647 @@ export function DryRunGitCheckItems({ gitCheck }: { gitCheck: Api.GitCheckResult
         </li>
       ))}
     </>
+  );
+}
+
+export type GitPreflightDisplayState =
+  | "internal_managed"
+  | "probing"
+  | "remote_push"
+  | "internal_mirror"
+  | "error"
+  | "idle";
+
+export function resolveGitPreflightState(
+  input: Readonly<{
+    repoUrl: string;
+    authState: CampaignGitAuthState;
+    gitCheck?: Api.GitCheckSummary | null;
+    probing?: boolean;
+  }>,
+): GitPreflightDisplayState {
+  if (!input.repoUrl.trim()) return "internal_managed";
+  if (!input.authState.urlValid || input.authState.matchError) return "error";
+  if (input.probing) return "probing";
+  const gc = input.gitCheck;
+  if (!gc) return "idle";
+  if (!gc.ok) return "error";
+  if (gc.resolvedGitMode === "internal_mirror" || (gc.readable === true && gc.pushable === false)) {
+    return "internal_mirror";
+  }
+  if (gc.resolvedGitMode === "internal_managed") return "internal_managed";
+  if (gc.resolvedGitMode === "remote_push" || gc.pushable === true) return "remote_push";
+  return "idle";
+}
+
+export function GitPreflightStatusBanner({
+  repoUrl,
+  authState,
+  gitCheck,
+  probing = false,
+  onUseInternalRepo,
+  origin,
+}: {
+  repoUrl: string;
+  authState: CampaignGitAuthState;
+  gitCheck?: Api.GitCheckSummary | null;
+  probing?: boolean;
+  onUseInternalRepo?: () => void;
+  origin?: string;
+}) {
+  const [copiedClone, setCopiedClone] = useState(false);
+  const state = resolveGitPreflightState({ repoUrl, authState, gitCheck, probing });
+  const baseOrigin =
+    origin !== undefined
+      ? origin.replace(/\/+$/, "")
+      : typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin.replace(/\/+$/, "")
+        : "";
+  const clonePath = gitCheck?.clonePath || "/git/runs/<runId>.git";
+  const cloneCmd = `git clone ${baseOrigin}${clonePath}`;
+
+  if (state === "internal_managed") {
+    return (
+      <div
+        data-testid="git-preflight-internal-managed"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-good-edge bg-good-tint/40 px-3 py-2 text-xs"
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <M.Status tone="good">Ready · Auto Internal Repo</M.Status>
+          <span className="text-soft">
+            Control auto-provisions a managed Git repo at{" "}
+            <code className="font-mono text-[11px] text-foreground">
+              /git/runs/&lt;runId&gt;.git
+            </code>{" "}
+            — healthy for greenfield and Research runs.
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (state === "probing") {
+    return (
+      <div
+        data-testid="git-preflight-probing"
+        className="flex items-center gap-2 text-xs text-quiet"
+      >
+        <M.Status tone="working">Checking remote access...</M.Status>
+      </div>
+    );
+  }
+
+  if (state === "remote_push") {
+    return (
+      <div
+        data-testid="git-preflight-remote-push"
+        className="flex flex-wrap items-center gap-2 text-xs"
+      >
+        <M.Status tone="good">Pushable</M.Status>
+        <span className="text-quiet">
+          {gitCheck?.summary || "Read and write access verified on upstream remote."}
+        </span>
+      </div>
+    );
+  }
+
+  if (state === "internal_mirror") {
+    return (
+      <M.Callout tone="needs" data-testid="git-preflight-internal-mirror" className="px-3 py-2.5">
+        <div className="flex min-w-0 flex-col gap-1.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <strong className="font-semibold text-needs">
+              Read-only upstream → Auto Internal Mirror
+            </strong>
+            <span className="text-soft">Launch without forking</span>
+          </div>
+          <p className="text-soft">
+            Upstream repository is readable without push access. Control mirrors commits internally;
+            clone with a <span className="font-mono">runs:read</span> token or push to your fork
+            later (or enable{" "}
+            <span className="font-semibold text-foreground">Require remote push</span> in Advanced).
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <code className="break-all rounded-sm border border-border bg-background px-2 py-1 font-mono text-[11px] text-foreground">
+              {cloneCmd}
+            </code>
+            <P.Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="btn-copy-mirror-clone"
+              onClick={() => {
+                void M.copyText(cloneCmd).then((ok) => {
+                  if (ok) setCopiedClone(true);
+                });
+              }}
+              className="h-6 gap-1 px-2 text-xs"
+            >
+              {copiedClone ? (
+                <>
+                  <CheckIcon className="size-3 text-good" aria-hidden="true" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <CopyIcon className="size-3" aria-hidden="true" />
+                  Copy clone cmd
+                </>
+              )}
+            </P.Button>
+          </div>
+        </div>
+      </M.Callout>
+    );
+  }
+
+  if (state === "error" && gitCheck && !gitCheck.ok) {
+    return (
+      <M.Callout
+        tone="wrong"
+        data-testid="git-preflight-error"
+        className="px-3 py-2.5"
+        action={
+          onUseInternalRepo ? (
+            <M.Act
+              type="button"
+              data-testid="btn-use-internal-repo"
+              onClick={onUseInternalRepo}
+              className="h-7 shrink-0 px-2.5 text-xs"
+            >
+              Use internal repo
+            </M.Act>
+          ) : undefined
+        }
+      >
+        <div className="flex flex-col gap-0.5 text-xs">
+          <span className="font-semibold text-wrong">Remote preflight failed</span>
+          <span className="text-soft">{gitCheck.summary}</span>
+        </div>
+      </M.Callout>
+    );
+  }
+
+  return null;
+}
+
+const DURATION_UNIT_MS = {
+  minutes: 60_000,
+  hours: 3_600_000,
+  days: 86_400_000,
+} as const;
+type DurationUnit = keyof typeof DURATION_UNIT_MS;
+
+function splitDurationMs(ms?: number): { val: string; unit: DurationUnit } {
+  if (!ms || ms <= 0) return { val: "", unit: "hours" };
+  if (ms % DURATION_UNIT_MS.days === 0)
+    return { val: String(ms / DURATION_UNIT_MS.days), unit: "days" };
+  if (ms % DURATION_UNIT_MS.hours === 0) {
+    return { val: String(ms / DURATION_UNIT_MS.hours), unit: "hours" };
+  }
+  return { val: String(Math.round((ms / DURATION_UNIT_MS.minutes) * 100) / 100), unit: "minutes" };
+}
+
+export function ResearchQuestionsEditor({
+  items,
+  onChange,
+  disabled = false,
+  idPrefix = "rq",
+}: {
+  items: readonly ResearchQuestionDraft[];
+  onChange: (next: ResearchQuestionDraft[]) => void;
+  disabled?: boolean;
+  idPrefix?: string;
+}) {
+  const [newText, setNewText] = useState("");
+  const update = (idx: number, patch: Partial<ResearchQuestionDraft>) =>
+    onChange(items.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+  const remove = (idx: number) => onChange(items.filter((_, i) => i !== idx));
+  const add = () => {
+    const trimmed = newText.trim();
+    onChange([
+      ...items,
+      {
+        key: nextRowKey("rq"),
+        id: `q${items.length + 1}`,
+        text: trimmed,
+        kind: "question",
+        targetGrade: "thorough",
+      },
+    ]);
+    setNewText("");
+  };
+
+  return (
+    <div data-testid={`${idPrefix}-editor`} className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <span className="text-xs font-semibold text-foreground">
+            Research questions ({items.length})
+          </span>
+          <span className="ml-2 text-[11px] text-quiet">
+            Graded by Reviewer: Unanswered -&gt; Verified
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <M.TextInput
+          id={`${idPrefix}-new`}
+          aria-label="New research question"
+          placeholder="Add a research question or hypothesis..."
+          value={newText}
+          disabled={disabled}
+          onChange={(e) => setNewText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && newText.trim()) {
+              e.preventDefault();
+              add();
+            }
+          }}
+          className="h-8 min-w-[200px] max-w-none flex-1 text-base sm:text-xs"
+        />
+        <P.Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={disabled}
+          data-testid={`${idPrefix}-add-btn`}
+          onClick={add}
+          className="h-8 gap-1 px-2.5 text-xs"
+        >
+          <PlusIcon className="size-3" aria-hidden="true" />
+          Add question
+        </P.Button>
+      </div>
+      {items.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {items.map((q, idx) => (
+            <div
+              key={q.key}
+              data-testid={`${idPrefix}-row-${idx}`}
+              className="grid grid-cols-1 items-center gap-2 rounded-md border border-border bg-background p-2 sm:grid-cols-[84px_minmax(0,1fr)_116px_124px_28px]"
+            >
+              <M.TextInput
+                aria-label={`Question id ${idx + 1}`}
+                placeholder={`q${idx + 1}`}
+                value={q.id}
+                disabled={disabled}
+                onChange={(e) => update(idx, { id: e.target.value })}
+                className="h-8 max-w-none font-mono text-base sm:h-7.5 sm:text-xs"
+              />
+              <M.TextInput
+                aria-label={`Question text ${idx + 1}`}
+                placeholder="What evidence resolves this question?"
+                value={q.text}
+                disabled={disabled}
+                onChange={(e) => update(idx, { text: e.target.value })}
+                className="h-8 max-w-none text-base sm:h-7.5 sm:text-xs"
+              />
+              <M.Select
+                aria-label={`Question kind ${idx + 1}`}
+                value={q.kind ?? "question"}
+                disabled={disabled}
+                onChange={(e) => update(idx, { kind: e.target.value as Api.ResearchQuestionKind })}
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+              >
+                {RESEARCH_QUESTION_KINDS.map((k) => (
+                  <P.NativeSelectOption key={k.value} value={k.value}>
+                    {k.label}
+                  </P.NativeSelectOption>
+                ))}
+              </M.Select>
+              <M.Select
+                aria-label={`Target grade ${idx + 1}`}
+                value={q.targetGrade ?? ""}
+                disabled={disabled}
+                onChange={(e) =>
+                  update(idx, {
+                    targetGrade: (e.target.value || undefined) as Api.AnswerGrade | undefined,
+                  })
+                }
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
+              >
+                <P.NativeSelectOption value="">Default grade</P.NativeSelectOption>
+                {ANSWER_GRADE_OPTIONS.filter((o) => o.value !== "unanswered").map((o) => (
+                  <P.NativeSelectOption key={o.value} value={o.value}>
+                    {o.label}
+                  </P.NativeSelectOption>
+                ))}
+              </M.Select>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => remove(idx)}
+                aria-label={`Remove question ${idx + 1}`}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
+              >
+                <XIcon className="size-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ResearchPacingEditor({
+  value,
+  onChange,
+  disabled = false,
+  idPrefix = "res-pacing",
+}: {
+  value: ResearchPacingDraft;
+  onChange: (next: ResearchPacingDraft) => void;
+  disabled?: boolean;
+  idPrefix?: string;
+}) {
+  const minSplit = splitDurationMs(value.minDurationMs);
+  const coolSplit = splitDurationMs(value.noProgressCooldownMs);
+  const [minUnit, setMinUnit] = useState<DurationUnit>(minSplit.unit);
+  const [coolUnit, setCoolUnit] = useState<DurationUnit>(coolSplit.unit);
+
+  const setDuration = (
+    field: "minDurationMs" | "noProgressCooldownMs",
+    rawVal: string,
+    unit: DurationUnit,
+  ) => {
+    const trimmed = rawVal.trim();
+    if (!trimmed) {
+      onChange({ ...value, [field]: undefined });
+      return;
+    }
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) {
+      onChange({ ...value, [field]: undefined });
+      return;
+    }
+    onChange({ ...value, [field]: Math.round(num * DURATION_UNIT_MS[unit]) });
+  };
+
+  return (
+    <div data-testid={`${idPrefix}-panel`} className="flex flex-col gap-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={`${idPrefix}-min`} className="text-xs font-semibold text-foreground">
+            Minimum runtime{" "}
+            <span className="font-mono text-[11px] font-normal text-quiet">(minDurationMs)</span>
+          </label>
+          <div className="flex items-center gap-2">
+            <M.TextInput
+              id={`${idPrefix}-min`}
+              type="number"
+              min="0"
+              step="any"
+              placeholder="0 (no floor)"
+              value={minSplit.val}
+              disabled={disabled}
+              onChange={(e) => setDuration("minDurationMs", e.target.value, minUnit)}
+              className="h-8 max-w-none flex-1 font-mono text-base sm:text-xs"
+            />
+            <M.Select
+              aria-label="Minimum runtime unit"
+              value={minUnit}
+              disabled={disabled}
+              onChange={(e) => {
+                const nextUnit = e.target.value as DurationUnit;
+                setMinUnit(nextUnit);
+                if (minSplit.val) setDuration("minDurationMs", minSplit.val, nextUnit);
+              }}
+              className="w-28 max-w-none shrink-0 [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+            >
+              <P.NativeSelectOption value="minutes">minutes</P.NativeSelectOption>
+              <P.NativeSelectOption value="hours">hours</P.NativeSelectOption>
+              <P.NativeSelectOption value="days">days</P.NativeSelectOption>
+            </M.Select>
+          </div>
+          <span className="text-[11px] text-quiet">
+            No maximum cap — pause-safe active runtime floor before wrap-up.
+          </span>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={`${idPrefix}-cool`} className="text-xs font-semibold text-foreground">
+            No-progress cooldown{" "}
+            <span className="font-mono text-[11px] font-normal text-quiet">
+              (noProgressCooldownMs)
+            </span>
+          </label>
+          <div className="flex items-center gap-2">
+            <M.TextInput
+              id={`${idPrefix}-cool`}
+              type="number"
+              min="0"
+              step="any"
+              placeholder="0 (off)"
+              value={coolSplit.val}
+              disabled={disabled}
+              onChange={(e) => setDuration("noProgressCooldownMs", e.target.value, coolUnit)}
+              className="h-8 max-w-none flex-1 font-mono text-base sm:text-xs"
+            />
+            <M.Select
+              aria-label="Cooldown unit"
+              value={coolUnit}
+              disabled={disabled}
+              onChange={(e) => {
+                const nextUnit = e.target.value as DurationUnit;
+                setCoolUnit(nextUnit);
+                if (coolSplit.val) setDuration("noProgressCooldownMs", coolSplit.val, nextUnit);
+              }}
+              className="w-28 max-w-none shrink-0 [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+            >
+              <P.NativeSelectOption value="minutes">minutes</P.NativeSelectOption>
+              <P.NativeSelectOption value="hours">hours</P.NativeSelectOption>
+              <P.NativeSelectOption value="days">days</P.NativeSelectOption>
+            </M.Select>
+          </div>
+          <span className="text-[11px] text-quiet">
+            Active idle window without grade/question progress before wrap-up.
+          </span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={`${idPrefix}-grade`} className="text-xs font-semibold text-foreground">
+            Default target grade{" "}
+            <span className="font-mono text-[11px] font-normal text-quiet">(targetGrade)</span>
+          </label>
+          <M.Select
+            id={`${idPrefix}-grade`}
+            value={value.targetGrade ?? ""}
+            disabled={disabled}
+            onChange={(e) =>
+              onChange({
+                ...value,
+                targetGrade: (e.target.value || undefined) as Api.AnswerGrade | undefined,
+              })
+            }
+            className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+          >
+            <P.NativeSelectOption value="">Thorough (default)</P.NativeSelectOption>
+            {ANSWER_GRADE_OPTIONS.filter((o) => o.value !== "unanswered").map((o) => (
+              <P.NativeSelectOption key={o.value} value={o.value}>
+                {o.label}
+              </P.NativeSelectOption>
+            ))}
+          </M.Select>
+        </div>
+
+        <div className="flex items-start gap-2 rounded-md border border-border bg-background px-3 py-2">
+          <P.Checkbox
+            id={`${idPrefix}-propose`}
+            data-testid="checkbox-allow-agent-questions"
+            checked={value.allowAgentProposedQuestions !== false}
+            disabled={disabled}
+            onCheckedChange={(checked) =>
+              onChange({ ...value, allowAgentProposedQuestions: Boolean(checked) })
+            }
+            className="mt-0.5"
+          />
+          <label htmlFor={`${idPrefix}-propose`} className="cursor-pointer text-xs select-none">
+            <span className="block font-medium text-foreground">
+              Allow agent-proposed questions
+            </span>
+            <span className="block text-[11px] text-quiet">
+              Agents can propose follow-up questions for non-blocking owner approval.
+            </span>
+          </label>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const SYSTEM1_MODE_OPTIONS: readonly { value: System1ModeDraft; label: string }[] = [
+  { value: "off", label: "Off" },
+  { value: "prejudge", label: "Prejudge" },
+  { value: "replace", label: "Replace" },
+];
+
+const SYSTEM1_TARGET_OPTIONS: readonly { value: System1TargetDraft; label: string }[] = [
+  { value: "reviewer", label: "Reviewer" },
+  { value: "auditor", label: "Auditor" },
+  { value: "both", label: "Both" },
+];
+
+export function System1JudgeEditor({
+  value,
+  onChange,
+  disabled = false,
+  idPrefix = "sys1",
+}: {
+  value: System1JudgeDraft;
+  onChange: (next: System1JudgeDraft) => void;
+  disabled?: boolean;
+  idPrefix?: string;
+}) {
+  const err = validateSystem1Draft(value);
+  return (
+    <div data-testid="system1-judge-editor" className="flex flex-col gap-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <span className="block text-xs font-semibold text-foreground">
+            System-1 Decision Judge{" "}
+            <span className="font-mono text-[11px] font-normal text-quiet">(judge.system1)</span>
+          </span>
+          <p className="text-xs text-quiet">
+            Calibrated non-text classifier: fast Prejudge cascade (&lt;500ms) or fail-closed direct
+            Replace of Reviewer / Auditor / Both.
+          </p>
+        </div>
+        <M.Segmented
+          small
+          label="System-1 Decision Judge mode"
+          options={SYSTEM1_MODE_OPTIONS}
+          chosen={value.mode}
+          onChoose={(mode) => {
+            if (disabled) return;
+            onChange({ ...value, mode });
+          }}
+        />
+      </div>
+
+      {value.mode !== "off" && (
+        <div
+          data-testid="system1-judge-config"
+          className="flex flex-col gap-3 rounded-md border border-border bg-sidebar/50 p-3"
+        >
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-semibold text-foreground">Target role</span>
+              <M.Segmented
+                small
+                label="System-1 target role"
+                options={SYSTEM1_TARGET_OPTIONS}
+                chosen={value.target}
+                onChoose={(target) => {
+                  if (disabled) return;
+                  onChange({ ...value, target });
+                }}
+              />
+            </div>
+
+            <div className="flex min-w-[140px] flex-1 flex-col gap-1.5">
+              <label
+                htmlFor={`${idPrefix}-judge-id`}
+                className="text-xs font-semibold text-foreground"
+              >
+                Judge plugin ID (optional)
+              </label>
+              <M.TextInput
+                id={`${idPrefix}-judge-id`}
+                data-testid="input-system1-judge-id"
+                placeholder="decision-s1"
+                value={value.judgeId}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...value, judgeId: e.target.value })}
+                className="h-8 max-w-none bg-background font-mono text-base sm:text-xs"
+              />
+            </div>
+
+            <div className="flex w-28 flex-col gap-1.5">
+              <label htmlFor={`${idPrefix}-pass`} className="text-xs font-semibold text-foreground">
+                passThreshold
+              </label>
+              <M.TextInput
+                id={`${idPrefix}-pass`}
+                data-testid="input-system1-pass-threshold"
+                inputMode="decimal"
+                placeholder="0.9"
+                value={value.passThreshold}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...value, passThreshold: e.target.value })}
+                className="h-8 max-w-none bg-background font-mono text-base sm:text-xs"
+              />
+            </div>
+
+            <div className="flex w-28 flex-col gap-1.5">
+              <label htmlFor={`${idPrefix}-fail`} className="text-xs font-semibold text-foreground">
+                failThreshold
+              </label>
+              <M.TextInput
+                id={`${idPrefix}-fail`}
+                data-testid="input-system1-fail-threshold"
+                inputMode="decimal"
+                placeholder="0.1"
+                value={value.failThreshold}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...value, failThreshold: e.target.value })}
+                className="h-8 max-w-none bg-background font-mono text-base sm:text-xs"
+              />
+            </div>
+          </div>
+
+          {err && <M.FormError>{err}</M.FormError>}
+
+          <p className="text-[11px] text-quiet">
+            {value.mode === "prejudge"
+              ? "Prejudge cascade: scores >= passThreshold pass immediately, <= failThreshold fail immediately, and uncertain middle band escalates to System-2."
+              : "Direct Replace: fail-closed on uncertainty or error (audit_hold on Auditor targets). Deterministic hidden checks always run first and require calibrateAA()."}
+          </p>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -397,8 +1092,11 @@ export function CampaignsView({
   const [busy, setBusy] = useState<"sample" | "dry" | "create" | null>(null);
   const [copiedYaml, setCopiedYaml] = useState(false);
   const [allocation, setAllocation] = useState<Api.ResourceAllocation>({});
+  const [parallelism, setParallelism] = useState<Api.RunParallelismConfig | undefined>(undefined);
   const [modelConfig, setModelConfig] = useState<Api.RunModelConfig>({});
   const [gitAuthChoice, setGitAuthChoice] = useState<GitAuthChoice>("auto");
+  const [autoGitCheck, setAutoGitCheck] = useState<Api.GitCheckSummary | null>(null);
+  const [autoGitProbing, setAutoGitProbing] = useState(false);
   const [knowledge, setKnowledge] = useState<KnowledgeDraft>(EMPTY_KNOWLEDGE);
   const [kbQuery, setKbQuery] = useState("");
   const [kbHits, setKbHits] = useState<readonly Api.KbHit[]>([]);
@@ -422,6 +1120,12 @@ export function CampaignsView({
     const parsed = parseYamlToStructured(cloned.yaml, INITIAL_DRAFT);
     if (cloned.name) parsed.name = cloned.name;
     if (cloned.repoUrl && !parsed.repoUrl) parsed.repoUrl = cloned.repoUrl;
+    const poolExtras = parsePoolsAndParallelismFromYaml(cloned.yaml);
+    if (poolExtras.pools) {
+      allocTouched.current = true;
+      setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
+    }
+    setParallelism(poolExtras.parallelism);
     setDraft(parsed);
     const updatedYaml =
       cloned.name && /^name\s*:/m.test(cloned.yaml)
@@ -476,6 +1180,21 @@ export function CampaignsView({
     setAllocation(next);
     setDryRun(null);
   };
+  const onPoolsChange = (nextPools: readonly Api.ResourcePoolEntry[] | undefined) => {
+    allocTouched.current = true;
+    setAllocation((prev) => {
+      const next: Api.ResourceAllocation = {
+        ...prev,
+        ...(nextPools && nextPools.length > 0 ? { pools: nextPools } : { pools: undefined }),
+      };
+      return next;
+    });
+    setDryRun(null);
+  };
+  const onParallelismChange = (next: Api.RunParallelismConfig | undefined) => {
+    setParallelism(next);
+    setDryRun(null);
+  };
   const onModelChange = (next: Api.RunModelConfig) => {
     modelTouched.current = true;
     setModelConfig(next);
@@ -488,7 +1207,8 @@ export function CampaignsView({
       patch.device !== undefined ||
       patch.runtime !== undefined ||
       patch.repoUrl !== undefined ||
-      patch.gitMode !== undefined
+      patch.gitMode !== undefined ||
+      patch.requireRemotePush !== undefined
     ) {
       setDryRun(null);
     }
@@ -541,10 +1261,65 @@ export function CampaignsView({
   }, [compute.data?.machines, draft.device, needsDevice]);
 
   const generatedYaml = useMemo(
-    () => buildStructuredYaml(draft, allocation, modelConfig, providers, catalog, knowledge),
-    [draft, allocation, modelConfig, providers, catalog, knowledge],
+    () =>
+      buildStructuredYaml(
+        draft,
+        allocation,
+        modelConfig,
+        providers,
+        catalog,
+        knowledge,
+        parallelism,
+      ),
+    [draft, allocation, modelConfig, providers, catalog, knowledge, parallelism],
   );
   const activeYaml = rawYamlMode ? rawYaml : generatedYaml;
+
+  // Quietly auto-probe Git readability/pushability whenever repoUrl or credential changes.
+  useEffect(() => {
+    const repo = effectiveRepoUrl.trim();
+    if (!repo || !gitAuth.urlValid || gitAuth.matchError) {
+      setAutoGitCheck(null);
+      setAutoGitProbing(false);
+      return;
+    }
+    let cancelled = false;
+    setAutoGitProbing(true);
+    const pinnedCredId = resolvePinnedGitCredentialId(gitAuthChoice);
+    const probeYaml = `name: ${JSON.stringify(draft.name.trim() || "preflight")}\nmode: ${draft.mode}\nrepo: ${JSON.stringify(repo)}\ngit: { onChampion: ${draft.gitMode} }\n`;
+    const timer = window.setTimeout(() => {
+      void client
+        .call("campaigns.dry_run", {
+          yaml: probeYaml,
+          repoUrl: repo,
+          ...(pinnedCredId ? { gitCredentialId: pinnedCredId } : {}),
+        })
+        .then(
+          (res) => {
+            if (!cancelled) setAutoGitCheck(res.gitCheck ?? null);
+          },
+          () => {
+            if (!cancelled) setAutoGitCheck(null);
+          },
+        )
+        .finally(() => {
+          if (!cancelled) setAutoGitProbing(false);
+        });
+    }, 450);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    client,
+    draft.gitMode,
+    draft.mode,
+    draft.name,
+    effectiveRepoUrl,
+    gitAuth.matchError,
+    gitAuth.urlValid,
+    gitAuthChoice,
+  ]);
 
   const deviceOptions = useMemo(
     () =>
@@ -601,6 +1376,12 @@ export function CampaignsView({
       setRawYaml(generatedYaml);
       setRawYamlMode(true);
     } else {
+      const poolExtras = parsePoolsAndParallelismFromYaml(rawYaml);
+      if (poolExtras.pools) {
+        allocTouched.current = true;
+        setAllocation((prev) => ({ ...prev, pools: poolExtras.pools }));
+      }
+      if (poolExtras.parallelism !== undefined) setParallelism(poolExtras.parallelism);
       setDraft((prev) => parseYamlToStructured(rawYaml, prev));
       setRawYamlMode(false);
     }
@@ -625,7 +1406,15 @@ export function CampaignsView({
       parsed.name = parsed.name || s.name;
       setDraft(parsed);
       setRawYaml(
-        buildStructuredYaml(parsed, allocation, modelConfig, providers, catalog, knowledge),
+        buildStructuredYaml(
+          parsed,
+          allocation,
+          modelConfig,
+          providers,
+          catalog,
+          knowledge,
+          parallelism,
+        ),
       );
       setGitAuthChoice("auto");
       setDryRun(null);
@@ -749,11 +1538,19 @@ export function CampaignsView({
       if (modelConfig.default?.providerId && modelConfig.default?.modelId) {
         MP.recordRecentModel(modelConfig.default.providerId, modelConfig.default.modelId);
       }
+      const system1Err = validateSystem1Draft(draft.system1);
+      if (!rawYamlMode && system1Err) {
+        setFormErr(system1Err);
+        return;
+      }
       const briefText = knowledge.briefingText.trim();
+      const hasParallelism = Boolean(parallelism && Object.keys(parallelism).length > 0);
       const run = await client.call("runs.start", {
         campaignId: cmp.campaignId,
         live: draft.live,
         ...(Object.keys(resources).length > 0 ? { resources } : {}),
+        ...(hasParallelism && parallelism ? { parallelism } : {}),
+        ...(draft.requireRemotePush ? { requireRemotePush: true } : {}),
         ...(hasModels && (!rawYamlMode || modelTouched.current) ? { models: modelConfig } : {}),
         ...(readableIds.length > 0 ? { readableCollectionIds: readableIds } : {}),
         ...(knowledge.briefingItemIds.length > 0
@@ -928,41 +1725,41 @@ export function CampaignsView({
                     )}
                   </div>
 
-                  {needsDevice && (
-                    <div className="flex flex-col gap-1.5">
-                      <label
-                        htmlFor={`${id}-repo`}
-                        className="text-xs font-semibold text-foreground"
-                      >
-                        Repository URL (optional)
-                      </label>
-                      <M.TextInput
-                        id={`${id}-repo`}
-                        placeholder="https://github.com/org/repo"
-                        value={draft.repoUrl}
-                        aria-invalid={gitAuth.hasRepo && !gitAuth.urlValid}
-                        onChange={(e) => patchDraft({ repoUrl: e.target.value })}
-                        className="max-w-none font-mono text-base sm:text-xs"
-                      />
-                      <CampaignGitAuthRow
-                        id={`${id}-git-auth`}
-                        authState={gitAuth}
-                        credentials={gitCredentials}
-                        choice={gitAuthChoice}
-                        disabled={busy !== null}
-                        onChangeChoice={(next) => {
-                          setGitAuthChoice(next);
-                          setDryRun(null);
-                        }}
-                        onNavigate={onNavigate}
-                      />
-                      <p className="text-xs text-quiet">
-                        Leave empty to run against the bundled{" "}
-                        <span className="font-mono">matmul-cpu</span> repository. Control snapshots
-                        judge scripts outside worker workspaces.
-                      </p>
-                    </div>
-                  )}
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor={`${id}-repo`} className="text-xs font-semibold text-foreground">
+                      Repository URL (optional)
+                    </label>
+                    <M.TextInput
+                      id={`${id}-repo`}
+                      placeholder="https://github.com/org/repo (leave blank for managed internal repo)"
+                      value={draft.repoUrl}
+                      aria-invalid={gitAuth.hasRepo && !gitAuth.urlValid}
+                      onChange={(e) => patchDraft({ repoUrl: e.target.value })}
+                      className="max-w-none font-mono text-base sm:text-xs"
+                    />
+                    <CampaignGitAuthRow
+                      id={`${id}-git-auth`}
+                      authState={gitAuth}
+                      credentials={gitCredentials}
+                      choice={gitAuthChoice}
+                      disabled={busy !== null}
+                      onChangeChoice={(next) => {
+                        setGitAuthChoice(next);
+                        setDryRun(null);
+                      }}
+                      onNavigate={onNavigate}
+                    />
+                    <GitPreflightStatusBanner
+                      repoUrl={effectiveRepoUrl}
+                      authState={gitAuth}
+                      gitCheck={dryRun?.gitCheck ?? autoGitCheck}
+                      probing={autoGitProbing}
+                      onUseInternalRepo={() => {
+                        patchDraft({ repoUrl: "", requireRemotePush: false });
+                        setAutoGitCheck(null);
+                      }}
+                    />
+                  </div>
 
                   {needsWall ? (
                     <>
@@ -975,11 +1772,11 @@ export function CampaignsView({
                         </label>
                         <M.TextArea
                           id={`${id}-objective`}
-                          rows={4}
+                          rows={3}
                           placeholder={
                             draft.mode === "goal"
-                              ? "Describe the target outcomes and acceptance criteria in plain English (e.g. add FP16 support so the full test suite passes and inference reaches >= 120 tok/s). Leave Goals empty for Teacher bootstrap to inspect the repository and propose verifiable goals, or define goals directly below."
-                              : "Describe what to optimize in plain English (e.g. reduce p99 latency of the inference kernel while keeping accuracy within 0.1%). If Measure / run is left blank, Teacher will inspect the repository and propose the build, benchmark, and check commands for your approval."
+                              ? "Describe the target outcomes and acceptance criteria in plain English (e.g. add FP16 support so the full test suite passes and inference reaches >= 120 tok/s). Leave Goals empty for Teacher bootstrap, or define goals directly below."
+                              : "Describe what to optimize in plain English (e.g. reduce p99 latency of the inference kernel while keeping accuracy within 0.1%). Leave Measure / run blank for Teacher bootstrap."
                           }
                           value={draft.objective}
                           onChange={(e) => patchDraft({ objective: e.target.value })}
@@ -988,66 +1785,313 @@ export function CampaignsView({
                       </div>
 
                       {draft.mode === "goal" && (
-                        <GoalListEditor
-                          idPrefix={`${id}-goal`}
-                          items={draft.goals}
-                          disabled={busy !== null}
-                          onChange={(goals) => patchDraft({ goals })}
-                        />
+                        <>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="flex flex-col gap-1.5">
+                              <label
+                                htmlFor={`${id}-goal-build`}
+                                className="text-xs font-semibold text-foreground"
+                              >
+                                Build command (optional)
+                              </label>
+                              <M.TextInput
+                                id={`${id}-goal-build`}
+                                placeholder="cmake --build build -j"
+                                value={draft.build}
+                                disabled={busy !== null}
+                                onChange={(e) => patchDraft({ build: e.target.value })}
+                                className="max-w-none font-mono text-base sm:text-xs"
+                              />
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                              <label
+                                htmlFor={`${id}-goal-check`}
+                                className="text-xs font-semibold text-foreground"
+                              >
+                                Fast check command (optional)
+                              </label>
+                              <M.TextInput
+                                id={`${id}-goal-check`}
+                                placeholder="ctest --test-dir build --output-on-failure"
+                                value={draft.check}
+                                disabled={busy !== null}
+                                onChange={(e) => patchDraft({ check: e.target.value })}
+                                className="max-w-none font-mono text-base sm:text-xs"
+                              />
+                            </div>
+                          </div>
+                          <GoalListEditor
+                            idPrefix={`${id}-goal`}
+                            items={draft.goals}
+                            disabled={busy !== null}
+                            onChange={(goals) => patchDraft({ goals })}
+                          />
+                        </>
+                      )}
+
+                      {draft.mode === "hill_climb" && (
+                        <>
+                          <div className="flex flex-col gap-3 rounded-md border border-border bg-sidebar/30 p-3.5">
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_140px]">
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-hc-metric`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Primary metric
+                                </label>
+                                <M.TextInput
+                                  id={`${id}-hc-metric`}
+                                  data-testid="input-hc-primary-metric"
+                                  placeholder="time_ms"
+                                  value={draft.metric}
+                                  disabled={busy !== null}
+                                  onChange={(e) => patchDraft({ metric: e.target.value })}
+                                  className="max-w-none bg-background font-mono text-base sm:text-xs"
+                                />
+                              </div>
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-hc-dir`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Direction
+                                </label>
+                                <M.Select
+                                  id={`${id}-hc-dir`}
+                                  data-testid="select-hc-direction"
+                                  value={draft.direction}
+                                  disabled={busy !== null}
+                                  onChange={(e) =>
+                                    patchDraft({
+                                      direction: e.target.value as Api.MetricDirection,
+                                    })
+                                  }
+                                  className="max-w-none [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-xs"
+                                >
+                                  <P.NativeSelectOption value="min">Minimize</P.NativeSelectOption>
+                                  <P.NativeSelectOption value="max">Maximize</P.NativeSelectOption>
+                                </M.Select>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_92px_116px]">
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-hc-run`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Measure / run command
+                                </label>
+                                <M.TextInput
+                                  id={`${id}-hc-run`}
+                                  data-testid="input-hc-run"
+                                  placeholder="python bench/run_experiment.py --out {out}/result.json"
+                                  value={draft.run}
+                                  disabled={busy !== null}
+                                  onChange={(e) => patchDraft({ run: e.target.value })}
+                                  className="max-w-none bg-background font-mono text-base sm:text-xs"
+                                />
+                              </div>
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-hc-target-op`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Target op
+                                </label>
+                                <M.Select
+                                  id={`${id}-hc-target-op`}
+                                  data-testid="select-hc-target-op"
+                                  value={draft.scoreTargetOp}
+                                  disabled={busy !== null}
+                                  onChange={(e) =>
+                                    patchDraft({
+                                      scoreTargetOp: e.target.value as "" | Api.GuardOp,
+                                    })
+                                  }
+                                  className="max-w-none [&_select]:bg-background [&_select]:font-mono [&_select]:text-base sm:[&_select]:text-xs"
+                                >
+                                  <P.NativeSelectOption value="">Auto</P.NativeSelectOption>
+                                  {GUARD_OPS.map((op) => (
+                                    <P.NativeSelectOption key={op} value={op}>
+                                      {op}
+                                    </P.NativeSelectOption>
+                                  ))}
+                                </M.Select>
+                              </div>
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-hc-target`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Target (opt.)
+                                </label>
+                                <M.TextInput
+                                  id={`${id}-hc-target`}
+                                  data-testid="input-hc-target"
+                                  inputMode="decimal"
+                                  placeholder="None"
+                                  value={draft.scoreTarget}
+                                  disabled={busy !== null}
+                                  onChange={(e) => patchDraft({ scoreTarget: e.target.value })}
+                                  className="max-w-none bg-background font-mono text-base sm:text-xs"
+                                />
+                              </div>
+                            </div>
+                          </div>
+
+                          <M.Fold title="Advanced evaluation & pacing">
+                            <div data-testid="fold-hill-climb-eval" className="flex flex-col gap-4">
+                              <CommandsAndScoreFields
+                                idPrefix={`${id}-hc-eval`}
+                                mode={draft.mode}
+                                build={draft.build}
+                                run={draft.run}
+                                check={draft.check}
+                                metric={draft.metric}
+                                direction={draft.direction}
+                                maxBlocks={draft.maxBlocks}
+                                showRun={false}
+                                showMetric={false}
+                                disabled={busy !== null}
+                                onChange={patchDraft}
+                              />
+                              <P.Separator />
+                              <MetricSpecListEditor
+                                title="Secondary metrics"
+                                hint="Ordered tiebreakers when primary is statistically neutral"
+                                items={draft.secondaryMetrics}
+                                onChange={(secondaryMetrics) => patchDraft({ secondaryMetrics })}
+                                disabled={busy !== null}
+                                addLabel="Add secondary"
+                              />
+                              <GuardMetricListEditor
+                                items={draft.guards}
+                                onChange={(guards) => patchDraft({ guards })}
+                                disabled={busy !== null}
+                              />
+                              <MetricSpecListEditor
+                                title="Informational metrics"
+                                hint="Diagnostic telemetry logged for Explorer (zero verdict impact)"
+                                items={draft.tertiaryMetrics}
+                                onChange={(tertiaryMetrics) => patchDraft({ tertiaryMetrics })}
+                                disabled={busy !== null}
+                                addLabel="Add informational"
+                              />
+                              <P.Separator />
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-hc-max-failed`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Stop after N consecutive failed attempts{" "}
+                                  <span className="font-mono text-[11px] font-normal text-quiet">
+                                    (limits.maxFailedAttempts)
+                                  </span>
+                                </label>
+                                <M.TextInput
+                                  id={`${id}-hc-max-failed`}
+                                  data-testid="input-hc-max-failed"
+                                  type="number"
+                                  min="1"
+                                  step="1"
+                                  placeholder="Off by default"
+                                  value={draft.maxFailedAttempts}
+                                  disabled={busy !== null}
+                                  onChange={(e) =>
+                                    patchDraft({ maxFailedAttempts: e.target.value })
+                                  }
+                                  className="max-w-[220px] font-mono text-base sm:text-xs"
+                                />
+                                <p className="text-[11px] text-quiet">
+                                  No hidden default cap — leaves run open unless explicitly set.
+                                </p>
+                              </div>
+                            </div>
+                          </M.Fold>
+                        </>
                       )}
                     </>
                   ) : (
                     <>
                       <div className="flex flex-col gap-1.5">
                         <label
-                          htmlFor={`${id}-topic`}
+                          htmlFor={`${id}-res-objective`}
                           className="text-xs font-semibold text-foreground"
                         >
-                          Research topic
+                          Objective (required)
                         </label>
                         <M.TextArea
-                          id={`${id}-topic`}
+                          id={`${id}-res-objective`}
+                          data-testid="input-research-objective"
                           rows={3}
-                          placeholder="Investigate cache-oblivious matrix tiling strategies for modern CPUs"
-                          value={draft.topic}
-                          onChange={(e) => patchDraft({ topic: e.target.value })}
+                          placeholder="Evaluate sub-quadratic attention variants for 32k+ context on 32 GiB consumer GPUs."
+                          value={draft.objective || draft.topic}
+                          onChange={(e) =>
+                            patchDraft({ objective: e.target.value, topic: e.target.value })
+                          }
                           className="max-w-none text-base sm:text-sm"
                         />
                       </div>
 
                       <div className="flex flex-col gap-1.5">
                         <label
-                          htmlFor={`${id}-questions`}
+                          htmlFor={`${id}-res-thesis`}
                           className="text-xs font-semibold text-foreground"
                         >
-                          Questions (one per line)
+                          Thesis / Hypothesis (optional)
                         </label>
-                        <M.TextArea
-                          id={`${id}-questions`}
-                          rows={3}
-                          placeholder="Which micro-kernel shapes minimize L1/L2 cache misses?"
-                          value={draft.questions}
-                          onChange={(e) => patchDraft({ questions: e.target.value })}
+                        <M.TextInput
+                          id={`${id}-res-thesis`}
+                          data-testid="input-research-thesis"
+                          placeholder="Online-tiled block-sparse attention with FP8 KV-cache halves VRAM with <0.5% perplexity drift."
+                          value={draft.thesis}
+                          onChange={(e) => patchDraft({ thesis: e.target.value })}
                           className="max-w-none text-base sm:text-sm"
                         />
                       </div>
+
+                      <ResearchQuestionsEditor
+                        idPrefix={`${id}-rq`}
+                        items={draft.researchQuestions}
+                        disabled={busy !== null}
+                        onChange={(researchQuestions) =>
+                          patchDraft({
+                            researchQuestions,
+                            questions: researchQuestions
+                              .map((q) => q.text.trim())
+                              .filter(Boolean)
+                              .join("\n"),
+                          })
+                        }
+                      />
 
                       <div className="flex flex-col gap-1.5">
                         <label
                           htmlFor={`${id}-seeds`}
                           className="text-xs font-semibold text-foreground"
                         >
-                          Seed URLs (one per line)
+                          Seed URLs (optional, one per line)
                         </label>
                         <M.TextArea
                           id={`${id}-seeds`}
-                          rows={3}
+                          rows={2}
                           placeholder="https://example.org/paper"
                           value={draft.seeds}
                           onChange={(e) => patchDraft({ seeds: e.target.value })}
                           className="max-w-none font-mono text-base sm:text-xs"
                         />
                       </div>
+
+                      <M.Fold title="Advanced evaluation & pacing">
+                        <ResearchPacingEditor
+                          idPrefix={`${id}-res-pacing`}
+                          value={draft.research}
+                          disabled={busy !== null}
+                          onChange={(research) => patchDraft({ research })}
+                        />
+                      </M.Fold>
                     </>
                   )}
                 </>
@@ -1099,6 +2143,16 @@ export function CampaignsView({
                       setDryRun(null);
                     }}
                     onNavigate={onNavigate}
+                  />
+                  <GitPreflightStatusBanner
+                    repoUrl={effectiveRepoUrl}
+                    authState={gitAuth}
+                    gitCheck={dryRun?.gitCheck ?? autoGitCheck}
+                    probing={autoGitProbing}
+                    onUseInternalRepo={() => {
+                      patchDraft({ repoUrl: "", requireRemotePush: false });
+                      setAutoGitCheck(null);
+                    }}
                   />
 
                   <div className="flex flex-col gap-1.5">
@@ -1162,12 +2216,17 @@ export function CampaignsView({
               ) : (
                 <ResourceAllocationPicker
                   multiMachine
+                  mode={draft.mode}
                   targetDevice={draft.device}
                   machines={compute.data?.machines ?? []}
                   fallbackDevices={compute.data?.localHost?.host?.devices}
                   runs={runs.data ?? []}
                   value={allocation}
                   onChange={onAllocationChange}
+                  pools={allocation.pools}
+                  onPoolsChange={onPoolsChange}
+                  parallelism={parallelism}
+                  onParallelismChange={onParallelismChange}
                   disabled={busy !== null}
                   validationError={poolValidationError}
                 />
@@ -1358,24 +2417,21 @@ export function CampaignsView({
                 </div>
               </div>
 
-              {!rawYamlMode && needsWall && (
+              {!rawYamlMode && (
                 <details data-testid="fold-advanced" className="group border-y border-border">
                   <summary className="flex min-h-13 cursor-pointer list-none items-center justify-between gap-2 py-2.5 text-sm font-semibold text-foreground outline-none select-none focus-visible:text-brand-accent [&::-webkit-details-marker]:hidden">
                     <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                      <span>
-                        {draft.mode === "goal"
-                          ? "Advanced (build, runtime, guards & Teacher)"
-                          : "Advanced (build, metrics, runtime, guards & Teacher)"}
+                      <span>Advanced</span>
+                      <span
+                        data-testid="advanced-runtime-summary"
+                        className="font-mono text-[11.5px] font-normal text-quiet"
+                      >
+                        {supportsRuntime ? `${summarizeRuntimeDraft(draft.runtime)} · ` : ""}
+                        Teacher {MP.formatTeacherInterval(draft.teacherIntervalMs)} · System-1{" "}
+                        {draft.system1.mode === "off"
+                          ? "off"
+                          : `${draft.system1.mode} (${draft.system1.target})`}
                       </span>
-                      {supportsRuntime && (
-                        <span
-                          data-testid="advanced-runtime-summary"
-                          className="font-mono text-[11.5px] font-normal text-quiet"
-                        >
-                          {summarizeRuntimeDraft(draft.runtime)} · Teacher{" "}
-                          {MP.formatTeacherInterval(draft.teacherIntervalMs)}
-                        </span>
-                      )}
                     </span>
                     <ChevronDownIcon
                       className="size-4 shrink-0 text-quiet transition-transform group-open:rotate-180"
@@ -1399,52 +2455,23 @@ export function CampaignsView({
                     ) : (
                       <M.Callout tone="neutral" className="px-3 py-2">
                         <span className="text-xs">
-                          {modeReqs.description ||
-                            "This campaign mode does not use container runtime configuration."}
+                          Runtime configuration is disabled for this mode (
+                          <span className="font-mono">supportsRuntimeConfig: false</span>).
                         </span>
                       </M.Callout>
                     )}
-                    <CommandsAndScoreFields
-                      idPrefix={id}
-                      mode={draft.mode}
-                      build={draft.build}
-                      run={draft.run}
-                      check={draft.check}
-                      metric={draft.metric}
-                      direction={draft.direction}
-                      maxBlocks={draft.maxBlocks}
-                      showRun={draft.mode === "hill_climb"}
-                      showMetric={draft.mode === "hill_climb"}
-                      disabled={busy !== null}
-                      onChange={patchDraft}
-                    />
-                    <P.Separator />
-                    {draft.mode === "hill_climb" && (
+
+                    {draft.mode === "goal" && (
                       <>
-                        <MetricSpecListEditor
-                          title="Secondary metrics"
-                          hint="Tiebreakers tracked alongside primary metric"
-                          items={draft.secondaryMetrics}
-                          onChange={(secondaryMetrics) => patchDraft({ secondaryMetrics })}
+                        <GuardMetricListEditor
+                          items={draft.guards}
+                          onChange={(guards) => patchDraft({ guards })}
                           disabled={busy !== null}
-                          addLabel="Add secondary"
                         />
-                        <MetricSpecListEditor
-                          title="Informational metrics"
-                          hint="Additional diagnostic metrics"
-                          items={draft.tertiaryMetrics}
-                          onChange={(tertiaryMetrics) => patchDraft({ tertiaryMetrics })}
-                          disabled={busy !== null}
-                          addLabel="Add informational"
-                        />
+                        <P.Separator />
                       </>
                     )}
-                    <GuardMetricListEditor
-                      items={draft.guards}
-                      onChange={(guards) => patchDraft({ guards })}
-                      disabled={busy !== null}
-                    />
-                    <P.Separator />
+
                     <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
                       <div className="min-w-0">
                         <label
@@ -1470,23 +2497,89 @@ export function CampaignsView({
                         className="w-full shrink-0 sm:w-[210px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
                       />
                     </div>
+
                     <P.Separator />
-                    <GitSyncFields
-                      idPrefix={id}
-                      mode={draft.gitMode}
-                      onModeChange={(gitMode) => patchDraft({ gitMode })}
-                      branch={draft.gitBranch}
-                      onBranchChange={(gitBranch) => patchDraft({ gitBranch })}
+
+                    <System1JudgeEditor
+                      idPrefix={`${id}-s1`}
+                      value={draft.system1}
                       disabled={busy !== null}
+                      onChange={(system1) => patchDraft({ system1 })}
                     />
+
+                    <P.Separator />
+
+                    {needsWall ? (
+                      <GitSyncFields
+                        idPrefix={id}
+                        mode={draft.gitMode}
+                        onModeChange={(gitMode) => patchDraft({ gitMode })}
+                        branch={draft.gitBranch}
+                        onBranchChange={(gitBranch) => patchDraft({ gitBranch })}
+                        disabled={busy !== null}
+                      />
+                    ) : (
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor={`${id}-branch`}
+                          className="text-xs font-semibold text-foreground"
+                        >
+                          Git branch (optional)
+                        </label>
+                        <M.TextInput
+                          id={`${id}-branch`}
+                          placeholder="thermite/champion"
+                          value={draft.gitBranch}
+                          onChange={(e) => patchDraft({ gitBranch: e.target.value })}
+                          className="max-w-none font-mono text-base sm:text-xs"
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex items-start gap-2 rounded-md border border-border bg-background px-3 py-2">
+                      <P.Checkbox
+                        id={`${id}-require-remote-push`}
+                        data-testid="checkbox-require-remote-push"
+                        checked={draft.requireRemotePush}
+                        disabled={busy !== null}
+                        onCheckedChange={(checked) =>
+                          patchDraft({ requireRemotePush: Boolean(checked) })
+                        }
+                        className="mt-0.5"
+                      />
+                      <label
+                        htmlFor={`${id}-require-remote-push`}
+                        className="cursor-pointer text-xs select-none"
+                      >
+                        <span className="block font-semibold text-foreground">
+                          Require remote push{" "}
+                          <span className="font-mono text-[11px] font-normal text-quiet">
+                            (requireRemotePush)
+                          </span>
+                        </span>
+                        <span className="block text-[11px] text-quiet">
+                          Fail launch if upstream is read-only instead of falling back to Auto
+                          Internal Mirror.
+                        </span>
+                      </label>
+                    </div>
+
                     <EditablePathsField
                       id={`${id}-editable`}
                       label="Editable paths (optional)"
                       value={draft.editablePaths}
                       onChange={(editablePaths) => patchDraft({ editablePaths })}
                       disabled={busy !== null}
-                      placeholder="Auto (blank) or e.g. src/**, zig/**"
-                      hint="Leave blank so Teacher bootstrap proposes editable paths automatically (or allows ** if non-bootstrap). Enter comma-separated globs to restrict edits."
+                      placeholder={
+                        needsWall
+                          ? "Auto (blank) or e.g. src/**, zig/**"
+                          : "Leave blank (**) or e.g. src/**, zig/**"
+                      }
+                      hint={
+                        needsWall
+                          ? "Leave blank so Teacher bootstrap proposes editable paths automatically (or allows ** if non-bootstrap). Enter comma-separated globs to restrict edits."
+                          : "Leave blank to allow **, or enter comma-separated globs to restrict edits."
+                      }
                     />
                     <p className="text-xs text-quiet">
                       Safety circuit breakers active: 3 infra crashes or 5 identical build errors
@@ -1495,73 +2588,6 @@ export function CampaignsView({
                     </p>
                   </div>
                 </details>
-              )}
-
-              {!rawYamlMode && !needsWall && (
-                <M.Fold title="Advanced defaults">
-                  <div className="flex flex-col gap-4">
-                    <M.Callout tone="neutral" className="px-3 py-2">
-                      <span className="text-xs">
-                        Runtime configuration is disabled for this mode (
-                        <span className="font-mono">supportsRuntimeConfig: false</span>).
-                      </span>
-                    </M.Callout>
-                    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
-                      <div className="min-w-0">
-                        <label
-                          htmlFor={`${id}-res-teacher-interval`}
-                          className="block text-xs font-semibold text-foreground"
-                        >
-                          Periodic Teacher cadence{" "}
-                          <span className="font-mono text-[11px] font-normal text-quiet">
-                            (teacherIntervalMs)
-                          </span>
-                        </label>
-                        <p className="text-xs text-quiet">
-                          Non-overlapping periodic mentoring, KB distillation, and idea queue
-                          curation.
-                        </p>
-                      </div>
-                      <MP.TeacherCadenceSelect
-                        id={`${id}-res-teacher-interval`}
-                        testId="research-teacher-interval"
-                        value={draft.teacherIntervalMs}
-                        onChange={(teacherIntervalMs) => patchDraft({ teacherIntervalMs })}
-                        disabled={busy !== null}
-                        className="w-full shrink-0 sm:w-[210px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
-                      />
-                    </div>
-                    <EditablePathsField
-                      id={`${id}-editable`}
-                      label="Editable paths (optional)"
-                      value={draft.editablePaths}
-                      onChange={(editablePaths) => patchDraft({ editablePaths })}
-                      disabled={busy !== null}
-                      placeholder="Leave blank (**) or e.g. src/**, zig/**"
-                      hint="Leave blank to allow **, or enter comma-separated globs to restrict edits."
-                    />
-                    <div className="flex flex-col gap-1.5">
-                      <label
-                        htmlFor={`${id}-branch`}
-                        className="text-xs font-semibold text-foreground"
-                      >
-                        Git branch
-                      </label>
-                      <M.TextInput
-                        id={`${id}-branch`}
-                        placeholder="thermite/champion"
-                        value={draft.gitBranch}
-                        onChange={(e) => patchDraft({ gitBranch: e.target.value })}
-                        className="max-w-none font-mono text-base sm:text-xs"
-                      />
-                    </div>
-                    <p className="text-xs text-quiet">
-                      Safety circuit breakers active: 3 infra crashes or 5 identical build errors
-                      auto-pause; host-proportional limits apply (75% runner RAM, 5x baseline time)
-                      with zero default spend or turn caps.
-                    </p>
-                  </div>
-                </M.Fold>
               )}
             </div>
 
@@ -1608,6 +2634,32 @@ export function CampaignsView({
                   Validates manifest YAML, matched online machines, and compute headroom before
                   starting agents.
                 </p>
+
+                {!dryRun && (
+                  <ul className="flex flex-col gap-2 border-t pt-3 text-xs">
+                    {autoGitCheck ? (
+                      <DryRunGitCheckItems gitCheck={autoGitCheck} />
+                    ) : !effectiveRepoUrl.trim() ? (
+                      <li
+                        data-testid="preflight-aside-internal-repo"
+                        className="flex items-start gap-2"
+                      >
+                        <M.Dot tone="good" className="mt-1 size-1.5 shrink-0" />
+                        <span className="min-w-0 text-soft">
+                          <span className="font-semibold text-good">
+                            Ready · Auto Internal Repo
+                          </span>{" "}
+                          (zero external remote required)
+                        </span>
+                      </li>
+                    ) : autoGitProbing ? (
+                      <li className="flex items-start gap-2">
+                        <M.Dot tone="working" className="mt-1 size-1.5 shrink-0" />
+                        <span className="min-w-0 text-quiet">Probing Git remote access...</span>
+                      </li>
+                    ) : null}
+                  </ul>
+                )}
 
                 {dryRun && (
                   <ul className="flex flex-col gap-2 border-t pt-3 text-xs">
@@ -1699,7 +2751,38 @@ export function CampaignsView({
                         </span>
                       </li>
                     )}
-                    {dryRun.gitCheck && <DryRunGitCheckItems gitCheck={dryRun.gitCheck} />}
+                    {dryRun.gitCheck ? (
+                      <DryRunGitCheckItems gitCheck={dryRun.gitCheck} />
+                    ) : !effectiveRepoUrl.trim() ? (
+                      <li className="flex items-start gap-2">
+                        <M.Dot tone="good" className="mt-1 size-1.5 shrink-0" />
+                        <span className="min-w-0 text-soft">
+                          Ready · Auto Internal Repo (managed by Control)
+                        </span>
+                      </li>
+                    ) : null}
+                    {dryRun.poolCheck && (
+                      <li data-testid="dry-run-pool-check" className="flex items-start gap-2">
+                        <M.Dot
+                          tone={
+                            !dryRun.poolCheck.ok
+                              ? "wrong"
+                              : (dryRun.poolCheck.warnings?.length ?? 0) > 0
+                                ? "needs"
+                                : "good"
+                          }
+                          className="mt-1 size-1.5 shrink-0"
+                        />
+                        <span
+                          className={
+                            dryRun.poolCheck.ok ? "min-w-0 text-soft" : "min-w-0 text-wrong"
+                          }
+                        >
+                          Pools: {dryRun.poolCheck.totalWorkerSlots ?? 0} worker slots ·{" "}
+                          {dryRun.poolCheck.totalJudgeSlots ?? 0} judge slots
+                        </span>
+                      </li>
+                    )}
                     {dryErrors.map((err) => (
                       <li key={err} className="flex items-start gap-2">
                         <M.Dot tone="wrong" className="mt-1 size-1.5 shrink-0" />

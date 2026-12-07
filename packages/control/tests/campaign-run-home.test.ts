@@ -47,7 +47,7 @@ const GOAL_YAML = [
   '  - { id: review_doc, run: "check-doc", review: true }',
   "git: { onChampion: none }",
 ].join("\n");
-const GOAL_SCORED_YAML =
+const GOAL_INVALID_SCORED_YAML =
   'name: goal-scored\nmode: goal\ndevice: cpu\nscore: { metric: lat_ms, direction: min }\ngoals:\n  - { id: ok, run: "pytest" }\ngit: { onChampion: none }';
 const RESEARCH_YAML = [
   "name: alloc-research",
@@ -428,10 +428,14 @@ describe("Campaign Run Home (Control + CLI)", () => {
         undefined,
       );
 
-      const sc = await env.start("goal-scored", GOAL_SCORED_YAML);
-      const scDet = await env.client.call("runs.get", { runId: sc.runId });
-      assert.equal(scDet.metricName, "lat_ms");
-      assert.equal(scDet.metricDirection, "min");
+      // REQ-100: Goal mode rejects explicit Hill-Climb "score" cleanly
+      await assert.rejects(
+        () => env.start("goal-scored", GOAL_INVALID_SCORED_YAML),
+        (err: unknown) =>
+          isThermiteError(err) &&
+          err.code === "VALIDATION_ERROR" &&
+          /does not support explicit Hill-Climb "score"/i.test(err.message),
+      );
     } finally {
       await env.close();
     }

@@ -51,7 +51,11 @@ import {
 } from "./door/index.ts";
 import { sanitizeJobStepResults } from "./engine/diagnostics.ts";
 import { RunLiveBuffer } from "./engine/live-buffer.ts";
-import { createGitCredentialStore, type GitCredentialStore } from "./git/index.ts";
+import {
+  createGitCredentialStore,
+  type GitCredentialStore,
+  type GitPreflightCache,
+} from "./git/index.ts";
 import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import { createProviderModelCache, type ProviderModelCache } from "./providers/cache.ts";
@@ -88,6 +92,7 @@ type O5 = {
   providerStore?: ProviderStore;
   providerModelCache?: ProviderModelCache;
   gitCredentialStore?: GitCredentialStore;
+  gitPreflightCache?: GitPreflightCache;
   allowLoopbackGit?: boolean;
   resolveGitHost?: ResolveProviderHost;
   logIngestWriter?: LogIngestWriter;
@@ -570,7 +575,23 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       ...(gitSigningKey ? { signingKey: gitSigningKey } : {}),
       isJobFinished: (jobId) => record.getState().jobs[jobId]?.status === "finished",
     });
-  const git = reposDir && createGitHttpHandler({ reposDir, validateToken: jobTokens.validate });
+  const git =
+    reposDir &&
+    createGitHttpHandler({
+      reposDir,
+      validateToken: jobTokens.validate,
+      sql,
+      resolveRun: (runId) => {
+        const r = record.getState().runs[runId];
+        if (!r) return null;
+        return {
+          runId: r.runId,
+          campaignId: r.campaignId,
+          ...(r.repoId ? { repoId: r.repoId } : {}),
+        };
+      },
+      now,
+    });
   const natsUrl = opts.natsUrl ?? "nats://127.0.0.1:4222";
   const [wsPath, host] = [opts.natsWsPath ?? "/nats", opts.host ?? "127.0.0.1"];
   const mt = new Map<S, S>();
@@ -630,6 +651,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
       const {
         exitCode: _e,
         cacheReclaimedBytes: _cr,
+        devices: _devs,
         deviceProbes: _dp,
         runtimeCapabilities: _rc,
         artifacts: _art,
@@ -678,11 +700,21 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
           .catch(() => {});
       }
     };
-    const onHb = async ({ at: _a, transport, ...m }: B.MachineHeartbeatMessage) => {
+    const onHb = async ({
+      at: _a,
+      transport,
+      bootId: rawBootId,
+      ...m
+    }: B.MachineHeartbeatMessage) => {
       const t = typeof transport === "string" ? transport.trim() : "";
       if (t && t.length <= 64) mt.set(m.machineId, t);
       else mt.delete(m.machineId);
-      const ev = { type: "machine.heartbeat" as const, ...m };
+      const bootId = typeof rawBootId === "string" ? rawBootId.trim().slice(0, 128) : "";
+      const ev = {
+        type: "machine.heartbeat" as const,
+        ...m,
+        ...(bootId ? { bootId } : {}),
+      };
       await record.dispatch(ev);
       if (pluginHost) {
         await Promise.resolve()
@@ -900,6 +932,9 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     providerStore,
     providerModelCache,
     gitCredentialStore,
+    gitPreflightCache: opts.gitPreflightCache,
+    allowLoopbackGit: opts.allowLoopbackGit,
+    resolveGitHost: opts.resolveGitHost ?? opts.resolveProviderHost,
     telemetryStore,
     getObservabilitySettings,
     onObservabilitySettingsUpdated,
@@ -929,6 +964,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
     providerStore,
     providerModelCache,
     gitCredentialStore,
+    gitPreflightCache: opts.gitPreflightCache,
     allowLoopbackGit: opts.allowLoopbackGit,
     resolveGitHost: opts.resolveGitHost ?? opts.resolveProviderHost,
     record,

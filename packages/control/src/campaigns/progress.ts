@@ -1,5 +1,5 @@
 import type * as Api from "@thermite/core/api";
-import type { CampaignManifest } from "@thermite/core/campaign";
+import { type CampaignManifest, normalizeManifestResearchQuestions } from "@thermite/core/campaign";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 
@@ -594,9 +594,14 @@ function buildResearchProgress(
     rejectedQuotes: Math.max(asArr(res.rejectedCitations).length, nn(extra?.fabricatedQuotes) ?? 0),
     reportItemId: reportItemId ?? anyDoc,
   });
+  const normalizedQuestions = run.researchQuestions?.length
+    ? run.researchQuestions
+    : mf
+      ? normalizeManifestResearchQuestions(mf)
+      : [];
   return clean({
-    topic: mf?.topic ?? clip(res.topic, 200) ?? run.campaignId,
-    questions: (mf?.questions ?? []).slice(0, 30),
+    topic: mf?.objective?.trim() || mf?.topic?.trim() || clip(res.topic, 200) || run.campaignId,
+    questions: normalizedQuestions.map((q) => q.text).slice(0, 30),
     hypotheses,
     evidence,
     sources: sources.length ? sources : undefined,
@@ -661,7 +666,7 @@ export function summarizeRunForList(ctx: ListCtx) {
           ? `${pl(h, "hypothesis", "hypotheses")} active`
           : qs
             ? `${pl(qs, "question")}${sn ? ` · ${pl(sn, "seed")}` : ""}`
-            : mf?.topic?.trim() || "Research queued";
+            : mf?.objective?.trim() || mf?.topic?.trim() || "Research queued";
   } else if (hasPrimaryMetric(run.mode, mf)) {
     const mn = ctx.metricName ?? mf?.score?.metric ?? "time_s";
     const { championDeltaPct: d, championMetric: cm, baselineMetric: bm } = ctx;

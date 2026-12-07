@@ -380,6 +380,7 @@ export async function loadPluginFromDisk(
     ? (...parts: unknown[]) => onLog(`[plugin:${manifest.name}] ${parts.map(String).join(" ")}`)
     : undefined;
 
+  const beforeJudges = new Set(pluginHost.judges.keys());
   await pluginHost.load({
     manifest,
     setup,
@@ -389,6 +390,8 @@ export async function loadPluginFromDisk(
     ...(log ? { log } : {}),
   });
 
+  await verifyRegisteredJudges(pluginHost, beforeJudges, log);
+
   return {
     name: manifest.name,
     version: manifest.version,
@@ -396,4 +399,36 @@ export async function loadPluginFromDisk(
     ...(themeAsset ? { cssEntry: themeAsset.cssEntry } : {}),
     ...(theme ? { theme } : {}),
   };
+}
+
+/**
+ * Verifies any JudgePlugin registered during plugin load/enable via `calibrateAA()` (REQ-099).
+ * Judges whose `calibrateAA()` fails or throws remain `verified: false` (fail-closed).
+ */
+export async function verifyRegisteredJudges(
+  pluginHost: PluginHost,
+  previouslyRegisteredIds: ReadonlySet<string>,
+  log?: (...parts: unknown[]) => void,
+): Promise<readonly string[]> {
+  const verifiedIds: string[] = [];
+  for (const judgeId of pluginHost.judges.keys()) {
+    if (previouslyRegisteredIds.has(judgeId)) continue;
+    try {
+      const report = await pluginHost.verifyJudge(judgeId);
+      if (report.ok) {
+        verifiedIds.push(judgeId);
+        log?.(
+          `verified judge "${judgeId}" (${report.judgeVersion}, samples=${report.sampleCount})`,
+        );
+      } else {
+        log?.(
+          `judge "${judgeId}" failed calibrateAA() (${report.detail ?? "ok=false"}); staying unverified`,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log?.(`judge "${judgeId}" calibrateAA() threw (${msg}); staying unverified`);
+    }
+  }
+  return verifiedIds;
 }

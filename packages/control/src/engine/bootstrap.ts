@@ -161,6 +161,20 @@ export type TeacherBootstrapResult =
       usage?: M.UsageTotals;
     }>;
 
+type ProposedLimits = R<{
+  timeoutMs?: number;
+  memoryMb?: number;
+  maxTurns?: number;
+  maxAttempts?: number;
+  maxDurationMs?: number;
+  maxSpendUsd?: number;
+  maxFailedAttempts?: number;
+}>;
+type ProposedGoalSpec = M.BootstrapGoalSpec &
+  R<{
+    timeoutMs?: number;
+    continueOnFail?: boolean;
+  }>;
 type ProposedRaw = R<{
   build?: string;
   run?: string;
@@ -171,7 +185,9 @@ type ProposedRaw = R<{
     minEffect?: number;
     equivalenceBand?: number;
   }>;
-  goals?: readonly M.BootstrapGoalSpec[];
+  goals?: readonly ProposedGoalSpec[];
+  reviewPanel?: boolean;
+  limits?: ProposedLimits;
   secondaryMetrics?: readonly M.MetricSpec[];
   tertiaryMetrics?: readonly M.MetricSpec[];
   guards?: readonly M.GuardMetric[];
@@ -310,7 +326,7 @@ export function renderBootstrappedCampaignYaml(
     lines.push(`editable_paths: [${editablePaths.map(yamlScalar).join(", ")}]`);
   }
 
-  if (orig.scoreExplicit || proposed.score || orig.mode !== "goal") {
+  if (orig.mode !== "goal" && (orig.scoreExplicit || proposed.score)) {
     const score = orig.scoreExplicit
       ? orig.score
       : proposed.score
@@ -332,18 +348,33 @@ export function renderBootstrappedCampaignYaml(
     for (const g of goals) lines.push(`  - ${yamlFlowObj(g)}`);
   }
 
-  const secondary = orig.secondaryMetrics?.length
-    ? orig.secondaryMetrics
-    : proposed.secondaryMetrics;
-  if (secondary?.length) {
-    lines.push("secondary_metrics:");
-    for (const s of secondary) lines.push(`  - ${yamlFlowObj(s)}`);
+  const effectiveReviewPanel =
+    orig.reviewPanel !== undefined ? orig.reviewPanel : proposed.reviewPanel;
+  if (effectiveReviewPanel !== undefined) {
+    lines.push(`review_panel: ${effectiveReviewPanel ? "true" : "false"}`);
   }
 
-  const tertiary = orig.tertiaryMetrics?.length ? orig.tertiaryMetrics : proposed.tertiaryMetrics;
-  if (tertiary?.length) {
-    lines.push("tertiary_metrics:");
-    for (const t of tertiary) lines.push(`  - ${yamlFlowObj(t)}`);
+  if (orig.goalValidation) {
+    lines.push(`goal_validation: ${yamlScalar(orig.goalValidation)}`);
+  }
+  if (orig.globalTriggerPaths?.length) {
+    lines.push(`global_trigger_paths: [${orig.globalTriggerPaths.map(yamlScalar).join(", ")}]`);
+  }
+
+  if (orig.mode !== "goal") {
+    const secondary = orig.secondaryMetrics?.length
+      ? orig.secondaryMetrics
+      : proposed.secondaryMetrics;
+    if (secondary?.length) {
+      lines.push("secondary_metrics:");
+      for (const s of secondary) lines.push(`  - ${yamlFlowObj(s)}`);
+    }
+
+    const tertiary = orig.tertiaryMetrics?.length ? orig.tertiaryMetrics : proposed.tertiaryMetrics;
+    if (tertiary?.length) {
+      lines.push("tertiary_metrics:");
+      for (const t of tertiary) lines.push(`  - ${yamlFlowObj(t)}`);
+    }
   }
 
   const guards = orig.guards?.length ? orig.guards : proposed.guards;
@@ -352,7 +383,7 @@ export function renderBootstrappedCampaignYaml(
     for (const g of guards) lines.push(`  - ${yamlFlowObj(g)}`);
   }
 
-  if (orig.cases && Object.keys(orig.cases).length) {
+  if (orig.mode !== "goal" && orig.cases && Object.keys(orig.cases).length) {
     lines.push("cases:");
     for (const [k, v] of Object.entries(orig.cases)) {
       lines.push(`  ${yamlScalar(k)}: ${yamlFlowObj(v)}`);
@@ -360,16 +391,23 @@ export function renderBootstrappedCampaignYaml(
   }
 
   lines.push(`git: ${yamlFlowObj(orig.git)}`);
+  if (orig.requireRemotePush !== undefined) {
+    lines.push(`require_remote_push: ${orig.requireRemotePush ? "true" : "false"}`);
+  }
   lines.push(`live: ${orig.live ? "true" : "false"}`);
 
-  if (orig.limits && Object.keys(orig.limits).length) {
-    lines.push(`limits: ${yamlFlowObj(orig.limits)}`);
+  const mergedLimits = {
+    ...(proposed.limits ?? {}),
+    ...(orig.limits ?? {}),
+  };
+  if (Object.keys(mergedLimits).length) {
+    lines.push(`limits: ${yamlFlowObj(mergedLimits)}`);
   }
 
   if (orig.resources) {
-    const { machines, ...flatRes } = orig.resources;
+    const { machines, pools, ...flatRes } = orig.resources;
     const hasFlat = Object.values(flatRes).some((v) => v !== undefined);
-    if (hasFlat || machines?.length) {
+    if (hasFlat || machines?.length || pools?.length) {
       lines.push("resources:");
       for (const [k, v] of Object.entries(flatRes)) {
         if (v !== undefined) lines.push(`  ${k}: ${yamlScalar(v as string | number | boolean)}`);
@@ -378,7 +416,14 @@ export function renderBootstrappedCampaignYaml(
         lines.push("  machines:");
         for (const m of machines) lines.push(`    - ${yamlFlowObj(m)}`);
       }
+      if (pools?.length) {
+        lines.push("  pools:");
+        for (const p of pools) lines.push(`    - ${yamlFlowObj(p)}`);
+      }
     }
+  }
+  if (orig.parallelism && Object.keys(orig.parallelism).length) {
+    lines.push(`parallelism: ${yamlFlowObj(orig.parallelism)}`);
   }
 
   if (orig.model) appendModelSpecBlock(lines, "", "model", orig.model);
@@ -489,9 +534,9 @@ function parseGuardMetrics(raw: unknown): M.GuardMetric[] | undefined {
   return out.length ? out : undefined;
 }
 
-function parseGoalSpecs(raw: unknown): M.BootstrapGoalSpec[] | undefined {
+function parseGoalSpecs(raw: unknown): ProposedGoalSpec[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const out: M.BootstrapGoalSpec[] = [];
+  const out: ProposedGoalSpec[] = [];
   const seenIds = new Set<string>();
   for (let i = 0; i < raw.length; i += 1) {
     const item = raw[i];
@@ -512,17 +557,57 @@ function parseGoalSpecs(raw: unknown): M.BootstrapGoalSpec[] | undefined {
           ? Number(rawVal)
           : Number.NaN;
     const value = Number.isFinite(numVal) ? numVal : undefined;
+    const hasCompleteTriple = Boolean(metric && op && value !== undefined);
     const review = typeof item.review === "boolean" ? item.review : undefined;
+    const rawWatch = item.watchPaths ?? item.watch_paths;
+    const watchPaths = Array.isArray(rawWatch)
+      ? rawWatch.map(str).filter(Boolean).slice(0, 64)
+      : undefined;
+    const rawTimeout = item.timeoutMs ?? item.timeout_ms;
+    const timeoutMs =
+      typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.round(rawTimeout)
+        : undefined;
+    const rawContinue = item.continueOnFail ?? item.continue_on_fail;
+    const continueOnFail = typeof rawContinue === "boolean" ? rawContinue : undefined;
     out.push({
       id,
       run,
-      ...(metric ? { metric } : {}),
-      ...(op ? { op } : {}),
-      ...(value !== undefined ? { value } : {}),
+      ...(hasCompleteTriple ? { metric, op, value } : {}),
       ...(review !== undefined ? { review } : {}),
+      ...(watchPaths?.length ? { watchPaths } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(continueOnFail !== undefined ? { continueOnFail } : {}),
     });
   }
   return out.length ? out : undefined;
+}
+
+function parseProposedLimits(raw: unknown): ProposedLimits | undefined {
+  if (!isObj(raw)) return undefined;
+  const posNum = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+  const posInt = (v: unknown): number | undefined => {
+    const n = posNum(v);
+    return n !== undefined ? Math.round(n) : undefined;
+  };
+  const timeoutMs = posInt(raw.timeoutMs ?? raw.timeout_ms);
+  const memoryMb = posInt(raw.memoryMb ?? raw.memory_mb);
+  const maxTurns = posInt(raw.maxTurns ?? raw.max_turns);
+  const maxAttempts = posInt(raw.maxAttempts ?? raw.max_attempts);
+  const maxDurationMs = posInt(raw.maxDurationMs ?? raw.max_duration_ms);
+  const maxSpendUsd = posNum(raw.maxSpendUsd ?? raw.max_spend_usd);
+  const maxFailedAttempts = posInt(raw.maxFailedAttempts ?? raw.max_failed_attempts);
+  const out: ProposedLimits = {
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(memoryMb !== undefined ? { memoryMb } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
+    ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+    ...(maxDurationMs !== undefined ? { maxDurationMs } : {}),
+    ...(maxSpendUsd !== undefined ? { maxSpendUsd } : {}),
+    ...(maxFailedAttempts !== undefined ? { maxFailedAttempts } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
 }
 
 function parseOptionalScore(rawScore: unknown): ProposedRaw["score"] {
@@ -607,8 +692,20 @@ function validateProposalInput(
 
   const build = str(raw.build) || undefined;
   const check = str(raw.check) || undefined;
-  const secondaryMetrics = parseMetricSpecs(raw.secondary_metrics ?? raw.secondaryMetrics);
-  const tertiaryMetrics = parseMetricSpecs(raw.tertiary_metrics ?? raw.tertiaryMetrics);
+  const rawRevPanel = raw.reviewPanel ?? raw.review_panel;
+  const reviewPanel = typeof rawRevPanel === "boolean" ? rawRevPanel : undefined;
+  const limits = parseProposedLimits(raw.limits);
+  const secondaryMetrics =
+    mode === "goal" ? undefined : parseMetricSpecs(raw.secondary_metrics ?? raw.secondaryMetrics);
+  const tertiaryMetrics =
+    mode === "goal"
+      ? undefined
+      : parseMetricSpecs(
+          raw.informational_metrics ??
+            raw.informationalMetrics ??
+            raw.tertiary_metrics ??
+            raw.tertiaryMetrics,
+        );
   const guards = parseGuardMetrics(raw.guards ?? raw.guard_metrics);
   const rawEditable = raw.editable_paths ?? raw.editablePaths;
   const editablePaths = Array.isArray(rawEditable)
@@ -631,8 +728,10 @@ function validateProposalInput(
     ...(build ? { build } : {}),
     ...(runCmd ? { run: runCmd } : {}),
     ...(check ? { check } : {}),
-    ...(score ? { score } : {}),
+    ...(mode !== "goal" && score ? { score } : {}),
     ...(goals?.length ? { goals } : {}),
+    ...(reviewPanel !== undefined ? { reviewPanel } : {}),
+    ...(limits ? { limits } : {}),
     ...(secondaryMetrics ? { secondaryMetrics } : {}),
     ...(tertiaryMetrics ? { tertiaryMetrics } : {}),
     ...(guards ? { guards } : {}),
@@ -644,7 +743,7 @@ function validateProposalInput(
   };
 }
 
-function buildProposeSchema(
+export function buildProposeSchema(
   mode: M.RunMode,
   allowBootstrapRuntime = false,
   orig?: Pick<CampaignManifest, "run" | "goals">,
@@ -762,11 +861,16 @@ function buildProposeSchema(
           ? "Optional default command if shared outside goals."
           : "Required benchmark command that emits JSON metrics on its last stdout line.",
       },
-      check: { type: "string", description: "Optional correctness check command." },
+      check: {
+        type: "string",
+        description: isGoal
+          ? "Fast compile/unit correctness gate that runs BEFORE expensive end-to-end goals."
+          : "Optional correctness check command.",
+      },
       goals: {
         type: "array",
         description:
-          "Concrete verifiable target criteria for goal mode. Each goal runs a command (pass/fail by exit code, or compares a JSON metric using op and value).",
+          "Concrete verifiable target criteria for goal mode. Each goal runs a command (pass/fail by exit code, or compares a JSON metric using complete (metric, op, value) triple) and may specify watch_paths for affected-only regression validation.",
         items: {
           type: "object",
           properties: {
@@ -779,46 +883,88 @@ function buildProposeSchema(
             op: { type: "string", enum: ["<", "<=", ">", ">=", "=="] },
             value: { type: "number", description: "Optional numeric threshold for metric." },
             review: { type: "boolean", description: "Optional flag requiring reviewer sign-off." },
+            watch_paths: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "Relative glob patterns for files that affect this goal (enables fast affected-only regression validation).",
+            },
+            timeout_ms: {
+              type: "integer",
+              description: "Optional per-goal step timeout in milliseconds.",
+            },
+            continue_on_fail: {
+              type: "boolean",
+              description:
+                "Optional flag to keep evaluating subsequent goals even if this goal fails.",
+            },
           },
           required: ["id", "run"],
         },
       },
-      score: {
+      review_panel: {
+        type: "boolean",
+        description: "Optional flag enabling independent reviewer sign-off across all goals.",
+      },
+      limits: {
         type: "object",
+        description:
+          "Optional execution limits (e.g. raise timeout_ms for heavy native/GPU builds or memory_mb; omit max_attempts/max_duration_ms unless explicitly bounded).",
         properties: {
-          metric: { type: "string" },
-          direction: { type: "string", enum: ["min", "max"] },
-          min_effect: { type: "number" },
-          equivalence_band: { type: "number" },
-        },
-        required: ["metric", "direction"],
-      },
-      secondary_metrics: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            metric: { type: "string" },
-            direction: { type: "string", enum: ["min", "max"] },
-            unit: { type: "string" },
-            label: { type: "string" },
+          timeout_ms: {
+            type: "integer",
+            description: "Job timeout in milliseconds (e.g. 900000 for large native/CUDA builds).",
           },
-          required: ["metric"],
-        },
-      },
-      tertiary_metrics: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            metric: { type: "string" },
-            direction: { type: "string", enum: ["min", "max"] },
-            unit: { type: "string" },
-            label: { type: "string" },
+          memory_mb: { type: "integer", description: "Memory limit in MiB." },
+          max_turns: { type: "integer", description: "Optional per-attempt max turns." },
+          max_attempts: { type: "integer", description: "Optional explicit max attempts cap." },
+          max_duration_ms: {
+            type: "integer",
+            description: "Optional explicit run duration cap in ms.",
           },
-          required: ["metric"],
+          max_spend_usd: { type: "number", description: "Optional explicit spend cap in USD." },
         },
       },
+      ...(isGoal
+        ? {}
+        : {
+            score: {
+              type: "object",
+              properties: {
+                metric: { type: "string" },
+                direction: { type: "string", enum: ["min", "max"] },
+                min_effect: { type: "number" },
+                equivalence_band: { type: "number" },
+              },
+              required: ["metric", "direction"],
+            },
+            secondary_metrics: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  metric: { type: "string" },
+                  direction: { type: "string", enum: ["min", "max"] },
+                  unit: { type: "string" },
+                  label: { type: "string" },
+                },
+                required: ["metric"],
+              },
+            },
+            tertiary_metrics: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  metric: { type: "string" },
+                  direction: { type: "string", enum: ["min", "max"] },
+                  unit: { type: "string" },
+                  label: { type: "string" },
+                },
+                required: ["metric"],
+              },
+            },
+          }),
       guards: {
         type: "array",
         items: {
@@ -928,7 +1074,14 @@ function buildBootstrapPrompt(
   }
   lines.push(
     manifest.mode === "goal"
-      ? "\nInspect the repository using list_files and read_file, then call propose_campaign_config with concrete, verifiable goals[] (each with id, run, and optional metric/op/value/review) plus optional build, check, guards, editable_paths, runtime, and rationale matching this objective."
+      ? [
+          "\nGoal Authoring Guidance:",
+          "- Separate a fast compile/unit `check` gate from slower end-to-end `goals[]` so broken edits fail fast before expensive benchmarks/integration suites.",
+          "- Populate `watch_paths` on each goal with the relevant source/test globs so affected-only regression validation stays fast.",
+          "- Use either a complete `(metric, op, value)` threshold triple OR omit all three for exit-code-only goals; never propose `score`, `cases`, or `secondary_metrics` in Goal mode.",
+          "- Set realistic `limits.timeout_ms` (e.g. 900000+ for heavy native/CUDA builds) and optional `review_panel` when qualitative code review is required.",
+          "Inspect the repository using list_files and read_file, then call propose_campaign_config with concrete, verifiable goals[], build, check, guards, limits, review_panel, editable_paths, runtime, and rationale matching this objective.",
+        ].join("\n")
       : "\nInspect the repository using list_files and read_file, then call propose_campaign_config with a concrete, runnable benchmark setup matching this objective.",
   );
   return lines.join("\n");

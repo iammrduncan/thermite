@@ -1,16 +1,18 @@
 import { readFileSync } from "node:fs";
-import { definePluginAction } from "@thermite/core/api";
+import { type DoorContext, definePluginAction } from "@thermite/core/api";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
-import { parseGitRemoteUrl } from "@thermite/core/git";
-import type { AttemptState, DomainEvent, RunState } from "@thermite/core/machine";
+import { hostsMatchWithAliases, parseGitRemoteUrl, validateSafeRepoUrl } from "@thermite/core/git";
+import type { AttemptState, DomainEvent, RunGitMode, RunState } from "@thermite/core/machine";
 import type { PluginApi, PluginManifest, PluginSetup } from "@thermite/core/plugin";
 import { parsePluginManifest } from "@thermite/core/plugin";
 import { z } from "zod";
 import {
+  assertSafeGitRemoteHost,
   extractAuthSecrets,
   type GitAuthContext,
   type GitAuthProvider,
   type GitHttpsAuthContext,
+  runGitWithAuth,
   scrubGitOutput,
 } from "../../git/exec.ts";
 import type { ResolveProviderHost } from "../../providers/ssrf.ts";
@@ -64,11 +66,32 @@ export type SyncChampionInput = R<{
   metricDelta?: number;
   gitCredentialId?: string;
 }>;
-export type SyncChampionResult = R<{ ok: boolean; ref?: string; prUrl?: string; error?: string }>;
+export type SyncChampionResult = R<{
+  ok: boolean;
+  mode?: RunGitMode;
+  ref?: string;
+  prUrl?: string;
+  error?: string;
+}>;
 export type PullRunInput = R<{ runId: string; sinceCommit?: string; outputPath: string }>;
+export type PushToRemoteInput = R<{
+  runId: string;
+  targetRemoteUrl: string;
+  branch?: string;
+  gitCredentialId?: string;
+}>;
+export type PushToRemoteResult = R<{
+  ok: true;
+  runId: string;
+  remoteUrl: string;
+  ref: string;
+  branch: string;
+  commit: string;
+}>;
 export type GitSyncProvidedApi = R<{
   syncChampion(input: SyncChampionInput): Promise<SyncChampionResult>;
   pullRun(input: PullRunInput): Promise<P.IncrementalBundleResult>;
+  pushToRemote(input: PushToRemoteInput, ctx?: DoorContext): Promise<PushToRemoteResult>;
 }>;
 
 const TAG_ENV = {
@@ -466,7 +489,15 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
 } {
   const setup: PluginSetup = (t: PluginApi) => {
     const finish = async (runId: string, attemptId: string, res: SyncChampionResult) => {
-      await deps.dispatchEvent({ type: "git.sync_finished", runId, attemptId, ...res });
+      await deps.dispatchEvent({
+        type: "git.sync_finished",
+        runId,
+        attemptId,
+        ok: res.ok,
+        ...(res.ref !== undefined ? { ref: res.ref } : {}),
+        ...(res.prUrl !== undefined ? { prUrl: res.prUrl } : {}),
+        ...(res.error !== undefined ? { error: res.error } : {}),
+      });
       return res;
     };
     const bareOf = (run: RunState) => {
@@ -491,6 +522,10 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         const sha = await P.revCommit(bare, rawCommit);
         const branch = runBranch(run);
         const headRef = `refs/heads/${branch}`;
+        if (run.gitMode === "internal_mirror" || run.gitMode === "internal_managed") {
+          await P.gitDir(bare, ["update-ref", headRef, sha]);
+          return finish(run.runId, attemptId, { ok: true, mode: run.gitMode, ref: headRef });
+        }
         const liveSettings = deps.getGitSettings ? await deps.getGitSettings() : null;
         const policyMode = run.config.gitPolicy.onChampion;
         const liveMode = liveSettings?.mode;
@@ -500,9 +535,10 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
             : liveMode === "push" || liveMode === "tag" || liveMode === "pr"
               ? liveMode
               : "none";
+        const modeField = run.gitMode ? { mode: run.gitMode } : {};
         if (mode === "none") {
           await P.gitDir(bare, ["update-ref", headRef, sha]);
-          return finish(run.runId, attemptId, { ok: true, ref: headRef });
+          return finish(run.runId, attemptId, { ok: true, ...modeField, ref: headRef });
         }
         const pluginRemote = t.settings.remote?.trim() || "";
         const liveRemote = liveSettings?.remote?.trim() || "";
@@ -632,12 +668,13 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
             throw tagPushErr;
           }
           await P.gitDir(bare, ["update-ref", headRef, sha]);
-          return finish(run.runId, attemptId, { ok: true, ref: tagRef });
+          return finish(run.runId, attemptId, { ok: true, ...modeField, ref: tagRef });
         }
 
         await pushRefs([`${sha}:${headRef}`], false);
         await P.gitDir(bare, ["update-ref", headRef, sha]);
-        if (mode === "push") return finish(run.runId, attemptId, { ok: true, ref: headRef });
+        if (mode === "push")
+          return finish(run.runId, attemptId, { ok: true, ...modeField, ref: headRef });
         const base = P.normalizeBranchRef(run.config.gitPolicy.base || "main", "base");
         const { title, body } = buildPr(run, attemptId, sha, att, input.metricDelta);
         const forge = rem.forge ?? resolveForge(rem.prRemoteUrl, effectiveSettings);
@@ -652,7 +689,7 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
           settings: effectiveSettings,
           fetch: deps.fetch,
         });
-        return finish(run.runId, attemptId, { ok: true, ref: headRef, prUrl });
+        return finish(run.runId, attemptId, { ok: true, ...modeField, ref: headRef, prUrl });
       } catch (err) {
         const extra = await Promise.all(
           FORGE_SECRET_KEYS.map((k) =>
@@ -699,12 +736,136 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
       });
     }
 
+    async function pushToRemote(
+      input: PushToRemoteInput,
+      ctx?: DoorContext,
+    ): Promise<PushToRemoteResult> {
+      if (ctx?.viaWebPairing || ctx?.auth?.viaWebPairing) {
+        throw forbE("git-sync.push_to_remote is forbidden over web-pairing sessions.");
+      }
+
+      const targetUrl = assertSafeRemote(input.targetRemoteUrl.trim());
+      const validated = validateSafeRepoUrl(targetUrl);
+      if (!validated.ok) throw valE(validated.error);
+      const parsed = validated.parsed;
+
+      const configuredHosts = parseAllowedHosts(t.settings.allowedHosts);
+      if (parsed.transport === "local") {
+        if (configuredHosts.length > 0) {
+          throw forbE(
+            "Local filesystem push targets are not permitted when git-sync allowedHosts is configured.",
+          );
+        }
+      } else {
+        await assertSafeGitRemoteHost(targetUrl, {
+          allowLoopback: deps.allowLoopback,
+          resolveHost: deps.resolveHost,
+        });
+        if (configuredHosts.length > 0) {
+          const allowed = configuredHosts.some((h) =>
+            hostsMatchWithAliases(h, parsed.host, parsed.port),
+          );
+          if (!allowed) {
+            throw forbE(
+              `Target remote host "${parsed.host}" is not permitted by git-sync allowedHosts.`,
+            );
+          }
+        }
+      }
+
+      const explicitCredId = input.gitCredentialId?.trim() || null;
+      let pushAuth: GitAuthContext | null = null;
+      if (parsed.transport === "local") {
+        if (explicitCredId) {
+          throw valE("Git credentials cannot be used with a local repository.");
+        }
+      } else if (deps.resolveAuth) {
+        pushAuth = await deps.resolveAuth(targetUrl, explicitCredId);
+      } else if (explicitCredId) {
+        throw valE("Git credential store is not configured; cannot resolve gitCredentialId.");
+      }
+
+      if (
+        pushAuth &&
+        parsed.transport !== "local" &&
+        pushAuth.host &&
+        !hostsMatchWithAliases(pushAuth.host, parsed.host, parsed.port)
+      ) {
+        throw valE(
+          `Git credential is scoped to host "${pushAuth.host}" and does not match target remote host "${parsed.host}".`,
+        );
+      }
+
+      const run = deps.getRun(input.runId);
+      if (!run) throw nfE(`Run "${input.runId}" not found`);
+      const bare = bareOf(run);
+      const defaultBranch = runBranch(run);
+      const branch = input.branch ? P.normalizeBranchRef(input.branch, "branch") : defaultBranch;
+      const headRef = `refs/heads/${branch}`;
+
+      const champRef = run.championAttemptId
+        ? deps.getAttempt?.(run.championAttemptId)?.commitRef
+        : undefined;
+      const frontierId = run.frontierAttemptId ?? run.bestFrontierAttemptId;
+      const frontierRef = frontierId ? deps.getAttempt?.(frontierId)?.commitRef : undefined;
+      const epochAttRef = run.epochBaseAttemptId
+        ? deps.getAttempt?.(run.epochBaseAttemptId)?.commitRef
+        : undefined;
+      const epochCommitRef =
+        run.epochBaseCommitRef && run.epochBaseCommitRef !== "HEAD"
+          ? run.epochBaseCommitRef
+          : undefined;
+      const candidates = [
+        champRef,
+        frontierRef,
+        `refs/heads/${defaultBranch}`,
+        epochAttRef,
+        epochCommitRef,
+        "HEAD",
+      ].filter((c): c is string => typeof c === "string" && c.trim().length > 0);
+
+      let sha: string | null = null;
+      for (const cand of candidates) {
+        sha = await P.revCommit(bare, cand).catch(() => null);
+        if (sha) break;
+      }
+      if (!sha) {
+        throw valE(`No commit available to push for run "${run.runId}"`);
+      }
+
+      const redact = extractAuthSecrets(pushAuth);
+      try {
+        await runGitWithAuth(["--git-dir", bare, "push", "--", targetUrl, `${sha}:${headRef}`], {
+          remoteUrl: targetUrl,
+          auth: pushAuth,
+          allowLoopback: deps.allowLoopback,
+          resolveHost: deps.resolveHost,
+          redact,
+        });
+      } catch (err) {
+        if (isThermiteError(err)) throw err;
+        const raw = err instanceof Error ? err.message : String(err);
+        throw new ThermiteError("INTERNAL", scrubGitOutput(raw, redact));
+      }
+
+      await P.gitDir(bare, ["update-ref", headRef, sha]);
+      return {
+        ok: true,
+        runId: run.runId,
+        remoteUrl: targetUrl,
+        ref: headRef,
+        branch,
+        commit: sha,
+      };
+    }
+
     const [s1, str, opt, n0] = [
       z.string().min(1),
       z.string(),
       z.string().optional(),
       z.number().int().nonnegative(),
     ];
+    const runGitModeS = z.enum(["remote_push", "internal_mirror", "internal_managed"]).optional();
     const scope = (i: { runId: string }) => ({ runId: i.runId });
     t.registerActions([
       definePluginAction(
@@ -714,7 +875,13 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
           capability: "git-sync:write",
           http: { method: "POST", path: "/v1/plugins/git-sync/sync" },
           input: z.object({ runId: s1, attemptId: s1.optional() }),
-          output: z.object({ ok: z.boolean(), ref: opt, prUrl: opt, error: opt }),
+          output: z.object({
+            ok: z.boolean(),
+            mode: runGitModeS,
+            ref: opt,
+            prUrl: opt,
+            error: opt,
+          }),
           extractScope: scope,
         },
         syncChampion,
@@ -731,8 +898,33 @@ export function createGitSyncPlugin(deps: GitSyncPluginDeps): {
         },
         pullRun,
       ),
+      definePluginAction(
+        {
+          name: "git-sync.push_to_remote",
+          summary:
+            "Push a run's champion, frontier, or branch to an explicit remote repository URL.",
+          capability: "git-sync:write",
+          http: { method: "POST", path: "/v1/plugins/git-sync/push-to-remote" },
+          input: z.object({
+            runId: s1,
+            targetRemoteUrl: s1,
+            branch: s1.optional(),
+            gitCredentialId: s1.optional(),
+          }),
+          output: z.object({
+            ok: z.literal(true),
+            runId: str,
+            remoteUrl: str,
+            ref: str,
+            branch: str,
+            commit: str,
+          }),
+          extractScope: scope,
+        },
+        pushToRemote,
+      ),
     ]);
-    const provided: GitSyncProvidedApi = { syncChampion, pullRun };
+    const provided: GitSyncProvidedApi = { syncChampion, pullRun, pushToRemote };
     t.provide(provided);
     deps.onReady?.(provided);
   };

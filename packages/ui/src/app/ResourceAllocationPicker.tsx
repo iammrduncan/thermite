@@ -1,7 +1,7 @@
 import * as M from "@iammrduncan/magnesium/parts";
 import * as P from "@iammrduncan/magnesium/primitives";
-import { PlusIcon, XIcon } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { MinusIcon, PlusIcon, XIcon } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as Api from "./api.ts";
 
 const SHARE_PRESETS = [
@@ -10,6 +10,46 @@ const SHARE_PRESETS = [
   { label: "75%", share: 0.75 },
   { label: "All", share: 1 },
 ] as const;
+
+const POOL_PRESET_OPTIONS = [
+  { value: "auto", label: "Auto-balanced" },
+  { value: "custom", label: "Custom pools" },
+] as const;
+
+const GPU_SHARE_OPTIONS = [
+  { value: "1", label: "1.0 whole" },
+  { value: "0.5", label: "0.5 half" },
+  { value: "0.25", label: "0.25 quarter" },
+] as const;
+
+type PoolPresetMode = "auto" | "custom";
+type DeviceRoleValue = "worker" | "judge" | "shared" | "unassigned" | `lane:${string}`;
+
+export type ProbedIsolationBadge = Readonly<{
+  mode: Api.GpuIsolationMode;
+  label: "MIG" | "MPS" | "Exclusive" | "UNISOLATED_GPU_SHARE";
+  tone: M.Tone;
+  detail: string;
+}>;
+
+export type PoolSlotSummary = Readonly<{
+  totalGpus: number;
+  workerGpus: number;
+  judgeGpus: number;
+  sharedGpus: number;
+  lanePinnedGpus: number;
+  workerSlots: number;
+  judgeSlots: number;
+  cappedByRunnerLimit: boolean;
+  bottleneck?: Api.PoolSlotBottleneck;
+  perPool: readonly Api.PoolSlotComputationResult[];
+  unisolatedDevices: readonly Readonly<{
+    machineId: string;
+    machineName: string;
+    device: Api.DeviceInfo;
+    badge: ProbedIsolationBadge;
+  }>[];
+}>;
 
 type ClaimTotals = Readonly<{
   cores: number;
@@ -47,6 +87,279 @@ type ResolvedCapacity = Readonly<{
   sourceLabel: string;
 }>;
 
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+
+function isGpuDevice(device: Api.DeviceInfo): boolean {
+  const k = device.kind.trim().toLowerCase();
+  return k !== "cpu" || Boolean(device.capabilities?.some((c) => c.trim().toLowerCase() === "gpu"));
+}
+
+/**
+ * Honest probed read-only GPU isolation badge (`AGENTS.md` Tenet #5).
+ * Never lets the user fabricate hardware isolation via a manual dropdown.
+ */
+export function deriveProbedIsolationBadge(
+  device: Api.DeviceInfo,
+  gpuShare: number,
+): ProbedIsolationBadge {
+  const caps = device.fractionalCapabilities;
+  const fractional = Number.isFinite(gpuShare) && gpuShare > 0 && gpuShare < 1;
+  if (caps?.migInstance || (fractional && caps?.modes.includes("mig"))) {
+    return {
+      mode: "mig",
+      label: "MIG",
+      tone: "good",
+      detail: "Hardware MIG partition (SM, L2, and VRAM isolated).",
+    };
+  }
+  if (!fractional) {
+    return {
+      mode: "exclusive",
+      label: "Exclusive",
+      tone: "good",
+      detail: "Whole-device exclusive allocation (1.0×).",
+    };
+  }
+  if (caps?.supported && caps.modes.includes("mps_soft")) {
+    return {
+      mode: "mps_soft",
+      label: "MPS",
+      tone: "working",
+      detail:
+        caps.notice ??
+        "SM % and VRAM capped via NVIDIA MPS daemon (shared GPU fault domain and L2/PCIe).",
+    };
+  }
+  return {
+    mode: "unisolated_time_slice",
+    label: "UNISOLATED_GPU_SHARE",
+    tone: "needs",
+    detail:
+      caps?.notice ??
+      "UNISOLATED_GPU_SHARE: cooperative time-slicing only; zero hardware VRAM/SM enforcement.",
+  };
+}
+
+function roleToSelectValue(role: Api.ResourcePoolRole): DeviceRoleValue {
+  if (Api.isLanePoolRole(role)) return `lane:${role.laneId}`;
+  return role;
+}
+
+function selectValueToRole(val: DeviceRoleValue): Api.ResourcePoolRole | null {
+  if (val === "unassigned") return null;
+  if (val.startsWith("lane:")) return { laneId: val.slice(5) };
+  return val as "worker" | "judge" | "shared";
+}
+
+function roleKey(role: Api.ResourcePoolRole): string {
+  return Api.isLanePoolRole(role) ? `lane-${role.laneId}` : role;
+}
+
+function badgeToneClass(tone: M.Tone): string {
+  switch (tone) {
+    case "good":
+      return "border-good-edge bg-good-tint text-good";
+    case "working":
+      return "border-working-edge bg-working-tint text-working";
+    case "needs":
+      return "border-needs-edge bg-needs-tint text-needs";
+    case "wrong":
+      return "border-wrong-edge bg-wrong-tint text-wrong";
+    default:
+      return "border-border bg-sidebar text-soft";
+  }
+}
+
+/**
+ * Auto-balanced pool partitioner:
+ * - >= 2 matching GPUs: assigns MIG-capable / datacenter GPU (or last GPU) to `judge` and the rest to `worker`.
+ * - 1 GPU or CPU-only: assigns a `shared` pool (Judge keeps non-preemptive priority in Core).
+ */
+export function buildAutoBalancedPools(
+  machines: readonly Api.MachineSummary[],
+  targetDevice = "cpu",
+  gpuShare = 1,
+): readonly Api.ResourcePoolEntry[] {
+  const poolTarget = (targetDevice || "cpu").trim() || "cpu";
+  const wantGpu = Api.isGpuDevicePool(poolTarget);
+  const online = machines.filter((m) => m.status === "online");
+  const eligible = online.filter((m) => Api.machineMatchesDevicePool(m, poolTarget));
+  const targetMachines = eligible.length > 0 ? eligible : online;
+  if (targetMachines.length === 0) return [];
+
+  const gpuEntries: { machine: Api.MachineSummary; device: Api.DeviceInfo; isMig: boolean }[] = [];
+  for (const m of targetMachines) {
+    for (const d of m.devices) {
+      if (!isGpuDevice(d)) continue;
+      if (wantGpu && !Api.deviceMatchesPool(d, poolTarget)) continue;
+      const isMig = Boolean(
+        d.fractionalCapabilities?.migInstance || d.fractionalCapabilities?.modes.includes("mig"),
+      );
+      gpuEntries.push({ machine: m, device: d, isMig });
+    }
+  }
+
+  if (gpuEntries.length === 0) {
+    return targetMachines.map((m) => ({
+      poolId: `shared-${m.machineId}`,
+      role: "shared" as const,
+      machineId: m.machineId,
+      gpuShare: 0,
+    }));
+  }
+
+  const normalizedShare = Number.isFinite(gpuShare) && gpuShare > 0 && gpuShare <= 1 ? gpuShare : 1;
+  if (gpuEntries.length === 1) {
+    const only = gpuEntries[0];
+    if (!only) return [];
+    return [
+      {
+        poolId: `shared-${only.machine.machineId}`,
+        role: "shared",
+        machineId: only.machine.machineId,
+        devices: [
+          {
+            deviceId: only.device.id,
+            gpuShare: 1,
+            ...(normalizedShare < 1 ? {} : {}),
+          },
+        ],
+      },
+    ];
+  }
+
+  // Pick 1 judge GPU (preferring MIG-capable, otherwise last GPU) and assign remaining to worker
+  let judgeIdx = gpuEntries.findIndex((g) => g.isMig);
+  if (judgeIdx === -1) judgeIdx = gpuEntries.length - 1;
+
+  const grouped = new Map<
+    string,
+    { machineId: string; role: "worker" | "judge"; devices: Api.DeviceFractionSpec[] }
+  >();
+  for (let i = 0; i < gpuEntries.length; i += 1) {
+    const entry = gpuEntries[i];
+    if (!entry) continue;
+    const role: "worker" | "judge" = i === judgeIdx ? "judge" : "worker";
+    const key = `${entry.machine.machineId}:${role}`;
+    const cur = grouped.get(key) ?? {
+      machineId: entry.machine.machineId,
+      role,
+      devices: [],
+    };
+    cur.devices.push({ deviceId: entry.device.id, gpuShare: 1 });
+    grouped.set(key, cur);
+  }
+
+  return [...grouped.values()].map((g) => ({
+    poolId: `${g.role}-${g.machineId}`,
+    role: g.role,
+    machineId: g.machineId,
+    devices: g.devices,
+  }));
+}
+
+export function summarizePoolsSlotMath(input: {
+  pools: readonly Api.ResourcePoolEntry[];
+  machines: readonly Api.MachineSummary[];
+  demand?: Api.ExperimentDemand;
+  devicePool?: string;
+}): PoolSlotSummary {
+  const byId = new Map(input.machines.map((m) => [m.machineId, m]));
+  const perPool: Api.PoolSlotComputationResult[] = [];
+  let totalGpus = 0;
+  let workerGpus = 0;
+  let judgeGpus = 0;
+  let sharedGpus = 0;
+  let lanePinnedGpus = 0;
+  let workerSlots = 0;
+  let judgeSlots = 0;
+  let cappedByRunnerLimit = false;
+  let bottleneck: Api.PoolSlotBottleneck | undefined;
+  const unisolatedDevices: {
+    machineId: string;
+    machineName: string;
+    device: Api.DeviceInfo;
+    badge: ProbedIsolationBadge;
+  }[] = [];
+  const seenUnisolated = new Set<string>();
+
+  const gpuShareDemand = input.demand?.gpuShare ?? 1;
+
+  for (const pool of input.pools) {
+    const machine = pool.machineId ? byId.get(pool.machineId) : undefined;
+    const computed = Api.computePoolSlots({
+      pool,
+      ...(machine
+        ? {
+            machine: {
+              machineId: machine.machineId,
+              devices: machine.devices,
+              status: machine.status,
+              wallPassed: machine.wallPassed,
+              degraded: Boolean(machine.degraded),
+            },
+          }
+        : {}),
+      ...(input.demand ? { demand: input.demand } : {}),
+      ...(input.devicePool ? { devicePool: input.devicePool } : {}),
+    });
+    perPool.push(computed);
+    if (computed.cappedByRunnerLimit) cappedByRunnerLimit = true;
+    if (!bottleneck && computed.bottleneck) bottleneck = computed.bottleneck;
+
+    const gpuCount = computed.devices.length;
+    totalGpus += gpuCount;
+    if (pool.role === "worker") {
+      workerGpus += gpuCount;
+      workerSlots += computed.effectiveSlots;
+    } else if (pool.role === "judge") {
+      judgeGpus += gpuCount;
+      judgeSlots += computed.effectiveSlots;
+    } else if (pool.role === "shared") {
+      sharedGpus += gpuCount;
+      workerSlots += computed.effectiveSlots;
+      judgeSlots += computed.effectiveSlots;
+    } else if (Api.isLanePoolRole(pool.role)) {
+      lanePinnedGpus += gpuCount;
+      workerSlots += computed.effectiveSlots;
+    }
+
+    if (machine && gpuShareDemand > 0 && gpuShareDemand < 1) {
+      const devMap = new Map(machine.devices.map((d) => [d.id, d]));
+      for (const capDev of computed.devices) {
+        const info = devMap.get(capDev.deviceId);
+        if (!info) continue;
+        const badge = deriveProbedIsolationBadge(info, gpuShareDemand);
+        const key = `${machine.machineId}:${info.id}`;
+        if (badge.mode === "unisolated_time_slice" && !seenUnisolated.has(key)) {
+          seenUnisolated.add(key);
+          unisolatedDevices.push({
+            machineId: machine.machineId,
+            machineName: machine.name,
+            device: info,
+            badge,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    totalGpus,
+    workerGpus,
+    judgeGpus,
+    sharedGpus,
+    lanePinnedGpus,
+    workerSlots,
+    judgeSlots,
+    cappedByRunnerLimit,
+    ...(bottleneck ? { bottleneck } : {}),
+    perPool,
+    unisolatedDevices,
+  };
+}
+
 function maxSingleGpuVramBytes(summary: Api.MachineResourceSummary): number {
   let max = 0;
   for (const g of summary.gpus) {
@@ -59,16 +372,14 @@ function resolvePhysical(summary: Api.MachineResourceSummary): PhysicalCapacity 
   const detected = summary.cpuCores > 0 || summary.ramBytes > 0 || summary.gpus.length > 0;
   const totalCores =
     summary.cpuCores > 0 ? Math.min(1024, Math.max(1, Math.round(summary.cpuCores))) : 8;
-  const rawRamMb = summary.ramBytes > 0 ? Math.floor(summary.ramBytes / 1024 ** 2) : 16 * 1024;
+  const rawRamMb = summary.ramBytes > 0 ? Math.floor(summary.ramBytes / MIB) : 16 * 1024;
   const totalRamMb = Math.max(512, rawRamMb);
   const totalGpus = Math.min(64, Math.max(0, summary.gpus.length));
   const totalGpuVramMb =
-    summary.totalGpuVramBytes > 0
-      ? Math.max(512, Math.floor(summary.totalGpuVramBytes / 1024 ** 2))
-      : 0;
+    summary.totalGpuVramBytes > 0 ? Math.max(512, Math.floor(summary.totalGpuVramBytes / MIB)) : 0;
   const singleVramBytes = maxSingleGpuVramBytes(summary);
   const singleGpuVramMb =
-    singleVramBytes > 0 ? Math.max(512, Math.floor(singleVramBytes / 1024 ** 2)) : 0;
+    singleVramBytes > 0 ? Math.max(512, Math.floor(singleVramBytes / MIB)) : 0;
   return { detected, totalCores, totalRamMb, totalGpus, totalGpuVramMb, singleGpuVramMb };
 }
 
@@ -94,9 +405,8 @@ function resolveMachinePhysicalForPool(
   return {
     ...base,
     totalGpus: Math.min(64, matchingGpus.length),
-    totalGpuVramMb:
-      totalGpuVramBytes > 0 ? Math.max(512, Math.floor(totalGpuVramBytes / 1024 ** 2)) : 0,
-    singleGpuVramMb: maxGpuVram > 0 ? Math.max(512, Math.floor(maxGpuVram / 1024 ** 2)) : 0,
+    totalGpuVramMb: totalGpuVramBytes > 0 ? Math.max(512, Math.floor(totalGpuVramBytes / MIB)) : 0,
+    singleGpuVramMb: maxGpuVram > 0 ? Math.max(512, Math.floor(maxGpuVram / MIB)) : 0,
   };
 }
 
@@ -495,7 +805,10 @@ export function clampResourceAllocation(
       const cap = resolveMachineCapacity(m, online.length, openRuns, pool || undefined);
       return clampMachineSlice(slice, cap, gpuPool && Api.machineMatchesDevicePool(m, pool));
     });
-    return { machines: nextMachines };
+    return {
+      ...(value.pools?.length ? { pools: value.pools } : {}),
+      machines: nextMachines,
+    };
   }
 
   const online = machines.filter((m) => m.status === "online");
@@ -507,7 +820,10 @@ export function clampResourceAllocation(
   if (!cap.detected && cap.claimedRunCount === 0) return value;
 
   if (cap.exhausted) {
-    const next: Api.ResourceAllocation = validMachineId ? { machineId: validMachineId } : {};
+    const next: Api.ResourceAllocation = {
+      ...(validMachineId ? { machineId: validMachineId } : {}),
+      ...(value.pools?.length ? { pools: value.pools } : {}),
+    };
     const unchanged =
       value.cpuCores === undefined &&
       value.memoryMb === undefined &&
@@ -551,6 +867,7 @@ export function clampResourceAllocation(
     ...(gpuCount !== undefined ? { gpuCount } : {}),
     ...(gpuMemoryMb !== undefined ? { gpuMemoryMb } : {}),
     ...(validMachineId ? { machineId: validMachineId } : {}),
+    ...(value.pools?.length ? { pools: value.pools } : {}),
   };
 }
 
@@ -563,20 +880,24 @@ function NumericField({
   step,
   disabled,
   integer = false,
+  placeholder,
   onCommit,
 }: {
   id: string;
   ariaLabel: string;
-  value: number;
+  value: number | undefined;
   min: number;
   max: number;
   step: number;
   disabled: boolean;
   integer?: boolean;
-  onCommit: (next: number) => void;
+  placeholder?: string;
+  onCommit: (next: number | undefined) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  const shown = draft ?? (integer ? String(Math.round(value)) : formatGiB(value));
+  const formatted =
+    value === undefined ? "" : integer ? String(Math.round(value)) : formatGiB(value);
+  const shown = draft ?? formatted;
 
   const clampValue = (n: number) => {
     const clamped = Math.min(max, Math.max(min, n));
@@ -593,12 +914,16 @@ function NumericField({
       max={max}
       step={step}
       disabled={disabled}
+      placeholder={placeholder}
       value={shown}
-      onFocus={() => setDraft(integer ? String(Math.round(value)) : formatGiB(value))}
+      onFocus={() => setDraft(formatted)}
       onChange={(e) => {
         const raw = e.target.value;
         setDraft(raw);
-        if (!raw.trim()) return;
+        if (!raw.trim()) {
+          if (placeholder !== undefined) onCommit(undefined);
+          return;
+        }
         const parsed = Number(raw);
         if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
           onCommit(clampValue(parsed));
@@ -606,8 +931,12 @@ function NumericField({
       }}
       onBlur={() => {
         if (draft !== null) {
-          const parsed = Number(draft);
-          if (Number.isFinite(parsed)) onCommit(clampValue(parsed));
+          if (!draft.trim()) {
+            if (placeholder !== undefined) onCommit(undefined);
+          } else {
+            const parsed = Number(draft);
+            if (Number.isFinite(parsed)) onCommit(clampValue(parsed));
+          }
         }
         setDraft(null);
       }}
@@ -616,63 +945,213 @@ function NumericField({
   );
 }
 
-function MachineAllocationCard({
-  slice,
+function StepperControl({
+  value,
+  min,
+  max,
+  disabled,
+  decLabel,
+  incLabel,
+  valueTestId,
+  onChange,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  disabled: boolean;
+  decLabel: string;
+  incLabel: string;
+  valueTestId: string;
+  onChange: (next: number) => void;
+}) {
+  return (
+    <div className="inline-flex shrink-0 items-center gap-1.5">
+      <P.Button
+        type="button"
+        size="icon-xs"
+        variant="outline"
+        disabled={disabled || value <= min}
+        aria-label={decLabel}
+        onClick={() => onChange(Math.max(min, value - 1))}
+        className="size-8 sm:size-7"
+      >
+        <MinusIcon className="size-3.5" aria-hidden="true" />
+      </P.Button>
+      <span
+        data-testid={valueTestId}
+        className="min-w-7 text-center font-mono text-sm font-semibold text-foreground tabular-nums"
+      >
+        {value}
+      </span>
+      <P.Button
+        type="button"
+        size="icon-xs"
+        variant="outline"
+        disabled={disabled || value >= max}
+        aria-label={incLabel}
+        onClick={() => onChange(Math.min(max, value + 1))}
+        className="size-8 sm:size-7"
+      >
+        <PlusIcon className="size-3.5" aria-hidden="true" />
+      </P.Button>
+    </div>
+  );
+}
+
+function buildRoleOptions(
+  workerLanes: number,
+  extraLaneId?: string,
+): readonly {
+  value: DeviceRoleValue;
+  label: string;
+}[] {
+  const opts: { value: DeviceRoleValue; label: string }[] = [
+    { value: "worker", label: "Worker" },
+    { value: "judge", label: "Judge" },
+    { value: "shared", label: "Shared" },
+  ];
+  const count = Math.min(Math.max(workerLanes, 1), 8);
+  const seenLanes = new Set<string>();
+  for (let i = 1; i <= count; i += 1) {
+    const lid = `lane-${i}`;
+    seenLanes.add(lid);
+    opts.push({ value: `lane:${lid}`, label: `Lane #${i}` });
+  }
+  if (extraLaneId && !seenLanes.has(extraLaneId)) {
+    opts.push({ value: `lane:${extraLaneId}`, label: `Lane (${extraLaneId})` });
+  }
+  opts.push({ value: "unassigned", label: "Unassigned" });
+  return opts;
+}
+
+function lookupDeviceRole(
+  pools: readonly Api.ResourcePoolEntry[],
+  machineId: string,
+  deviceId?: string,
+): DeviceRoleValue {
+  for (const p of pools) {
+    if (p.machineId && p.machineId !== machineId) continue;
+    if (deviceId) {
+      if (p.devices?.some((d) => d.deviceId === deviceId)) return roleToSelectValue(p.role);
+      if (p.deviceIds?.includes(deviceId)) return roleToSelectValue(p.role);
+      if (!p.devices?.length && !p.deviceIds?.length && p.machineId === machineId) {
+        return roleToSelectValue(p.role);
+      }
+    } else if (p.machineId === machineId) {
+      return roleToSelectValue(p.role);
+    }
+  }
+  return "unassigned";
+}
+
+function rebuildPoolsFromRoleAssignment(
+  machines: readonly Api.MachineSummary[],
+  currentPools: readonly Api.ResourcePoolEntry[],
+  targetMachineId: string,
+  targetDeviceId: string | null,
+  nextRoleVal: DeviceRoleValue,
+): readonly Api.ResourcePoolEntry[] {
+  const byKey = new Map<
+    string,
+    {
+      machineId: string;
+      role: Api.ResourcePoolRole;
+      devices: Api.DeviceFractionSpec[];
+      cpuOnly: boolean;
+    }
+  >();
+
+  for (const m of machines) {
+    const gpus = m.devices.filter(isGpuDevice);
+    if (gpus.length > 0) {
+      for (const gpu of gpus) {
+        const assignedVal =
+          m.machineId === targetMachineId && targetDeviceId === gpu.id
+            ? nextRoleVal
+            : lookupDeviceRole(currentPools, m.machineId, gpu.id);
+        const role = selectValueToRole(assignedVal);
+        if (!role) continue;
+        const key = `${m.machineId}:${roleKey(role)}`;
+        const group = byKey.get(key) ?? {
+          machineId: m.machineId,
+          role,
+          devices: [],
+          cpuOnly: false,
+        };
+        group.devices.push({ deviceId: gpu.id, gpuShare: 1 });
+        byKey.set(key, group);
+      }
+    } else {
+      const assignedVal =
+        m.machineId === targetMachineId && targetDeviceId === null
+          ? nextRoleVal
+          : lookupDeviceRole(currentPools, m.machineId);
+      const role = selectValueToRole(assignedVal);
+      if (!role) continue;
+      const key = `${m.machineId}:${roleKey(role)}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          machineId: m.machineId,
+          role,
+          devices: [],
+          cpuOnly: true,
+        });
+      }
+    }
+  }
+
+  return [...byKey.values()].map((g) => ({
+    poolId: `${roleKey(g.role)}-${g.machineId}`,
+    role: g.role,
+    machineId: g.machineId,
+    ...(g.cpuOnly ? { gpuShare: 0 } : { devices: g.devices }),
+  }));
+}
+
+function MachineHardwareSection({
   machine,
+  slice,
   onlineCount,
   openRuns,
   targetDevice,
+  gpuShare,
+  workerLanes,
+  effectivePools,
   disabled,
-  compact,
-  onUpdate,
+  canRemove,
+  onRoleChange,
+  onSliceUpdate,
   onRemove,
 }: {
-  slice: Api.MachineResourceAllocation;
-  machine?: Api.MachineSummary;
+  machine: Api.MachineSummary;
+  slice?: Api.MachineResourceAllocation;
   onlineCount: number;
   openRuns: readonly Api.RunSummary[];
   targetDevice: string;
+  gpuShare: number;
+  workerLanes: number;
+  effectivePools: readonly Api.ResourcePoolEntry[];
   disabled: boolean;
-  compact: boolean;
-  onUpdate: (next: Api.MachineResourceAllocation) => void;
-  onRemove: () => void;
+  canRemove: boolean;
+  onRoleChange: (deviceId: string | null, nextRole: DeviceRoleValue) => void;
+  onSliceUpdate: (next: Api.MachineResourceAllocation) => void;
+  onRemove?: () => void;
 }) {
   const cardId = useId();
   const pool = (targetDevice || "cpu").trim() || "cpu";
   const gpuPool = Api.isGpuDevicePool(pool);
-  const isOnline = machine?.status === "online";
-  const matchesPool = machine ? Api.machineMatchesDevicePool(machine, pool) : false;
-  const hwSummary = machine
-    ? Api.formatMachineResources(Api.summarizeMachineResources(machine.devices))
-    : "";
-  const cap: ResolvedCapacity = machine
-    ? resolveMachineCapacity(machine, onlineCount, openRuns, pool)
-    : {
-        detected: false,
-        totalCores: 0,
-        totalRamMb: 0,
-        totalGpus: 0,
-        totalGpuVramMb: 0,
-        claimedCores: 0,
-        claimedRamMb: 0,
-        claimedGpus: 0,
-        claimedGpuVramMb: 0,
-        claimedRunCount: 0,
-        availCores: 0,
-        availRamMb: 0,
-        availGpus: 0,
-        availGpuVramMb: 0,
-        exhausted: true,
-        sourceLabel: slice.machineId,
-      };
+  const isOnline = machine.status === "online";
+  const gpus = machine.devices.filter(isGpuDevice);
+  const hwSummary = Api.formatMachineResources(Api.summarizeMachineResources(machine.devices));
+  const cap = resolveMachineCapacity(machine, onlineCount, openRuns, pool);
   const controlsDisabled = disabled || !isOnline || cap.exhausted;
 
-  const fallbackSlice = buildPresetSlice(cap, 0.5, slice.machineId, gpuPool && cap.availGpus > 0);
+  const fallbackSlice = buildPresetSlice(cap, 0.5, machine.machineId, gpuPool && cap.availGpus > 0);
   const currentCores =
     cap.availCores > 0
       ? Math.max(
           1,
-          Math.min(cap.availCores, Math.round(slice.cpuCores ?? fallbackSlice.cpuCores ?? 1)),
+          Math.min(cap.availCores, Math.round(slice?.cpuCores ?? fallbackSlice.cpuCores ?? 1)),
         )
       : 0;
   const minRamMb = cap.availRamMb >= 512 ? 512 : 0;
@@ -682,25 +1161,11 @@ function MachineAllocationCard({
           minRamMb,
           Math.min(
             cap.availRamMb,
-            Math.round(slice.memoryMb ?? fallbackSlice.memoryMb ?? minRamMb),
+            Math.round(slice?.memoryMb ?? fallbackSlice.memoryMb ?? minRamMb),
           ),
         )
       : 0;
-  const currentGpuCount =
-    cap.availGpus > 0 ? Math.max(0, Math.min(cap.availGpus, Math.round(slice.gpuCount ?? 0))) : 0;
-  const minVramMb = cap.availGpuVramMb >= 512 ? 512 : 0;
-  const defaultVramMb =
-    cap.availGpuVramMb >= 512 ? snapMemoryMb(cap.availGpuVramMb * 0.5, cap.availGpuVramMb) : 0;
-  const currentGpuVramMb =
-    currentGpuCount > 0 && cap.availGpuVramMb >= 512
-      ? Math.max(
-          minVramMb,
-          Math.min(cap.availGpuVramMb, Math.round(slice.gpuMemoryMb ?? defaultVramMb)),
-        )
-      : 0;
-
   const maxRamGiB = mbToFloorGiB(cap.availRamMb);
-  const totalRamGiB = mbToFloorGiB(cap.totalRamMb);
   const minRamGiB =
     cap.availRamMb < 512
       ? 0
@@ -709,50 +1174,23 @@ function MachineAllocationCard({
         : Math.min(0.5, maxRamGiB);
   const ramStep = maxRamGiB >= 64 ? 1 : maxRamGiB > 0 && maxRamGiB < 1 ? 0.1 : 0.5;
   const currentRamGiB = mbToDisplayGiB(currentRamMb, cap.availRamMb);
+  const slotsPerGpu = gpuShare > 0 && gpuShare <= 1 ? Math.max(1, Math.floor(1 / gpuShare)) : 1;
 
-  const maxVramGiB = cap.availGpuVramMb > 0 ? mbToFloorGiB(cap.availGpuVramMb) : 0;
-  const totalVramGiB = cap.totalGpuVramMb > 0 ? mbToFloorGiB(cap.totalGpuVramMb) : 0;
-  const minVramGiB =
-    cap.availGpuVramMb < 512
-      ? 0
-      : maxVramGiB >= 2 && currentGpuVramMb >= 1024
-        ? 1
-        : Math.min(0.5, maxVramGiB);
-  const vramStep = maxVramGiB >= 64 ? 1 : maxVramGiB > 0 && maxVramGiB < 1 ? 0.1 : 0.5;
-  const currentVramGiB =
-    cap.availGpuVramMb > 0 ? mbToDisplayGiB(currentGpuVramMb, cap.availGpuVramMb) : 0;
-
-  const emitSlice = (
-    patch: Partial<Api.MachineResourceAllocation>,
-    clearKeys?: readonly string[],
-  ) => {
+  const emitSlice = (patch: Partial<Api.MachineResourceAllocation>) => {
     if (controlsDisabled) return;
-    const next: Record<string, unknown> = {
-      machineId: slice.machineId,
+    onSliceUpdate({
+      machineId: machine.machineId,
       cpuCores: currentCores,
       memoryMb: currentRamMb,
-      ...(currentGpuCount > 0 ? { gpuCount: currentGpuCount } : {}),
-      ...(currentGpuCount > 0 && currentGpuVramMb > 0 ? { gpuMemoryMb: currentGpuVramMb } : {}),
-      ...(slice.deviceIds?.length ? { deviceIds: slice.deviceIds } : {}),
+      ...(slice?.gpuCount !== undefined ? { gpuCount: slice.gpuCount } : {}),
+      ...(slice?.gpuMemoryMb !== undefined ? { gpuMemoryMb: slice.gpuMemoryMb } : {}),
+      ...(slice?.deviceIds?.length ? { deviceIds: slice.deviceIds } : {}),
       ...patch,
-    };
-    if (clearKeys) {
-      for (const k of clearKeys) delete next[k];
-    }
-    if (next.gpuCount === undefined || Number(next.gpuCount) <= 0) {
-      if (gpuPool && patch.gpuCount === 0) {
-        next.gpuCount = 0;
-        delete next.gpuMemoryMb;
-      } else {
-        delete next.gpuCount;
-        delete next.gpuMemoryMb;
-      }
-    }
-    onUpdate(next as Api.MachineResourceAllocation);
+    });
   };
 
-  const setRamFromGiB = (gib: number) => {
-    if (cap.availRamMb < 512) return;
+  const setRamFromGiB = (gib: number | undefined) => {
+    if (gib === undefined || cap.availRamMb < 512) return;
     const mb =
       Math.abs(gib - maxRamGiB) < 0.01
         ? cap.availRamMb
@@ -760,220 +1198,194 @@ function MachineAllocationCard({
     emitSlice({ memoryMb: mb });
   };
 
-  const setGpuCount = (count: number) => {
-    const clamped = Math.max(0, Math.min(cap.availGpus, Math.round(count)));
-    if (clamped <= 0) {
-      emitSlice(
-        gpuPool ? { gpuCount: 0 } : {},
-        gpuPool ? ["gpuMemoryMb"] : ["gpuCount", "gpuMemoryMb"],
-      );
-      return;
-    }
-    const nextVram =
-      cap.availGpuVramMb >= 512
-        ? currentGpuVramMb > 0
-          ? currentGpuVramMb
-          : snapMemoryMb(cap.availGpuVramMb * 0.5, cap.availGpuVramMb)
-        : undefined;
-    emitSlice({ gpuCount: clamped, ...(nextVram ? { gpuMemoryMb: nextVram } : {}) });
-  };
-
-  const setVramFromGiB = (gib: number) => {
-    if (cap.availGpuVramMb < 512) return;
-    const mb =
-      Math.abs(gib - maxVramGiB) < 0.01
-        ? cap.availGpuVramMb
-        : Math.max(minVramMb, Math.min(cap.availGpuVramMb, Math.round(gib * 1024)));
-    emitSlice({ gpuMemoryMb: mb });
-  };
-
-  const isPresetActive = (share: number) => {
-    if (controlsDisabled) return false;
-    const preset = buildPresetSlice(
-      cap,
-      share,
-      slice.machineId,
-      cap.availGpus > 0 && (gpuPool || currentGpuCount > 0),
-    );
-    if (currentCores !== preset.cpuCores || currentRamMb !== preset.memoryMb) return false;
-    if (cap.availGpus > 0 && (gpuPool || currentGpuCount > 0)) {
-      if (currentGpuCount !== (preset.gpuCount ?? 0)) return false;
-      if (cap.availGpuVramMb >= 512 && currentGpuVramMb !== (preset.gpuMemoryMb ?? 0)) return false;
-    }
-    return true;
-  };
-
-  const reservedSummary =
-    cap.claimedRunCount > 0
-      ? Api.formatResourceAllocation({
-          ...(cap.claimedCores > 0 ? { cpuCores: cap.claimedCores } : {}),
-          ...(cap.claimedRamMb > 0 ? { memoryMb: cap.claimedRamMb } : {}),
-          ...(cap.claimedGpus > 0 ? { gpuCount: cap.claimedGpus } : {}),
-          ...(cap.claimedGpuVramMb > 0 ? { gpuMemoryMb: cap.claimedGpuVramMb } : {}),
-        })
-      : "";
-
-  const gpuCounts = Array.from({ length: cap.availGpus + 1 }, (_, i) => i);
-  const sliderCls =
-    "h-1.5 min-w-0 flex-1 cursor-pointer accent-brand-accent disabled:cursor-not-allowed disabled:opacity-50";
-
   return (
-    <div className="flex flex-col gap-3 rounded-md border border-border bg-background p-3">
+    <div
+      data-testid={`pool-host-${machine.machineId}`}
+      className="flex min-w-0 flex-col gap-2.5 rounded-md border border-border bg-background p-3"
+    >
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex min-w-0 flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-2">
-            <strong className="truncate text-[13px] font-semibold text-foreground">
-              {machine?.name ?? slice.machineId}
+            <M.Dot tone={Api.machineTone(machine.status)} className="size-1.5 shrink-0" />
+            <strong className="truncate font-mono text-xs font-semibold text-foreground">
+              {machine.name}
             </strong>
-            <M.Status tone={machine ? Api.machineTone(machine.status) : "wrong"}>
-              {machine ? machine.status : "missing"}
-            </M.Status>
-            <M.Status tone={matchesPool ? "good" : "wrong"}>
-              {matchesPool ? `Matches ${pool}` : `No ${pool} device`}
-            </M.Status>
+            {machine.status !== "online" && (
+              <M.Status tone={Api.machineTone(machine.status)}>{machine.status}</M.Status>
+            )}
           </div>
-          {hwSummary && <span className="text-xs text-quiet">{hwSummary}</span>}
-          {reservedSummary && (
-            <span className="text-[11px] text-quiet tabular-nums">
-              {reservedSummary} reserved by {cap.claimedRunCount}{" "}
-              {cap.claimedRunCount === 1 ? "open run" : "open runs"}
-            </span>
-          )}
+          {hwSummary && <span className="text-[11px] text-quiet">{hwSummary}</span>}
         </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <fieldset
-            aria-label={`Share presets for ${machine?.name ?? slice.machineId}`}
-            className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
-          >
-            {SHARE_PRESETS.map((preset) => {
-              const active = isPresetActive(preset.share);
-              return (
-                <P.Button
-                  key={preset.label}
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={controlsDisabled}
-                  aria-pressed={active}
-                  onClick={() =>
-                    onUpdate(
-                      buildPresetSlice(
-                        cap,
-                        preset.share,
-                        slice.machineId,
-                        cap.availGpus > 0 && (gpuPool || currentGpuCount > 0),
-                      ),
-                    )
-                  }
-                  className={
-                    active
-                      ? "border-brand-accent bg-brand-accent-tint text-brand-accent hover:bg-brand-accent-tint"
-                      : "bg-background text-soft hover:text-foreground"
-                  }
-                >
-                  {preset.label}
-                </P.Button>
-              );
-            })}
-          </fieldset>
-          <P.Button
-            type="button"
-            size="icon-xs"
-            variant="ghost"
-            disabled={disabled}
-            aria-label={`Remove machine ${machine?.name ?? slice.machineId}`}
-            title="Remove machine"
-            onClick={onRemove}
-            className="text-quiet hover:text-wrong"
-          >
-            <XIcon className="size-3.5" aria-hidden="true" />
-          </P.Button>
+        <div className="flex shrink-0 items-center gap-1">
+          {SHARE_PRESETS.map((preset) => (
+            <P.Button
+              key={preset.label}
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={controlsDisabled}
+              onClick={() =>
+                onSliceUpdate(
+                  buildPresetSlice(
+                    cap,
+                    preset.share,
+                    machine.machineId,
+                    cap.availGpus > 0 && gpuPool,
+                  ),
+                )
+              }
+              className="bg-background text-soft hover:text-foreground"
+            >
+              {preset.label}
+            </P.Button>
+          ))}
+          {canRemove && onRemove && (
+            <P.Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              disabled={disabled}
+              aria-label={`Remove machine ${machine.name}`}
+              onClick={onRemove}
+              className="text-quiet hover:text-wrong"
+            >
+              <XIcon className="size-3.5" aria-hidden="true" />
+            </P.Button>
+          )}
         </div>
       </div>
 
-      {!isOnline ? (
-        <M.Callout tone="wrong" className="px-2.5 py-2">
-          <span className="text-xs text-wrong">
-            {machine
-              ? `Machine is ${machine.status} and cannot accept jobs. Remove it or bring it online.`
-              : "This machine is no longer enrolled. Remove it and attach an online machine."}
-          </span>
-        </M.Callout>
-      ) : cap.exhausted ? (
-        <M.Callout tone="needs" className="px-2.5 py-2">
-          <span className="text-xs text-needs">
-            All CPU or RAM headroom on this machine is reserved by open runs.
-          </span>
-        </M.Callout>
+      {gpus.length > 0 ? (
+        <div className="flex flex-col gap-2">
+          {gpus.map((gpu) => {
+            const badge = deriveProbedIsolationBadge(gpu, gpuShare);
+            const assignedVal = lookupDeviceRole(effectivePools, machine.machineId, gpu.id);
+            const extraLane = assignedVal.startsWith("lane:") ? assignedVal.slice(5) : undefined;
+            const roleOpts = buildRoleOptions(workerLanes, extraLane);
+            const vramGb =
+              gpu.memoryBytes && gpu.memoryBytes > 0 ? Math.round(gpu.memoryBytes / GIB) : 0;
+            const perSlotVram = vramGb > 0 ? Math.round(vramGb * Math.min(1, gpuShare)) : 0;
+
+            return (
+              <div
+                key={gpu.id}
+                data-testid={`pool-gpu-row-${machine.machineId}-${gpu.id}`}
+                className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/40 p-2.5"
+              >
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-xs font-semibold text-foreground">
+                      {gpu.id}
+                    </span>
+                    <span className="truncate text-xs text-soft">{gpu.name}</span>
+                    {vramGb > 0 && (
+                      <span className="font-mono text-[11px] text-quiet tabular-nums">
+                        {vramGb} GiB
+                      </span>
+                    )}
+                    {gpu.parentDeviceId && (
+                      <P.Badge variant="outline" className="font-mono text-[10px] text-quiet">
+                        parent {gpu.parentDeviceId}
+                      </P.Badge>
+                    )}
+                    <P.Badge
+                      variant="outline"
+                      data-testid={`device-isolation-badge-${gpu.id}`}
+                      title={`Probed read-only by runner selfTest(): ${badge.detail}`}
+                      className={`font-mono text-[10.5px] ${badgeToneClass(badge.tone)}`}
+                    >
+                      {badge.label}
+                    </P.Badge>
+                  </div>
+
+                  <div className="w-full shrink-0 sm:w-36">
+                    <M.Select
+                      aria-label={`Pool role for ${machine.name} ${gpu.id}`}
+                      data-testid={`device-role-select-${machine.machineId}-${gpu.id}`}
+                      value={assignedVal}
+                      disabled={disabled || !isOnline}
+                      onChange={(e) => onRoleChange(gpu.id, e.target.value as DeviceRoleValue)}
+                      className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+                    >
+                      {roleOpts.map((opt) => (
+                        <P.NativeSelectOption key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </P.NativeSelectOption>
+                      ))}
+                    </M.Select>
+                  </div>
+                </div>
+
+                {assignedVal !== "unassigned" && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-quiet">
+                    <span className="font-mono tabular-nums">
+                      {slotsPerGpu} {slotsPerGpu === 1 ? "slot" : "slots"} @ {gpuShare}×
+                      {perSlotVram > 0 ? ` · ~${perSlotVram} GiB/slot` : ""}
+                    </span>
+                    <span className="truncate">{badge.detail}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       ) : (
-        <div className="flex flex-col gap-2.5">
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor={`${cardId}-cpu-r`} className="text-xs font-semibold text-foreground">
-                CPU cores
-              </label>
-              <P.Badge variant="outline" className="bg-sidebar font-mono tabular-nums">
-                {cap.availCores < cap.totalCores
-                  ? `${currentCores} / ${cap.availCores} of ${cap.totalCores} ${cap.totalCores === 1 ? "core" : "cores"}`
-                  : `${currentCores} / ${cap.availCores} ${cap.availCores === 1 ? "core" : "cores"}`}
-              </P.Badge>
-            </div>
-            <div className="flex items-center gap-3">
-              <input
-                id={`${cardId}-cpu-r`}
-                type="range"
-                min={cap.availCores > 0 ? 1 : 0}
-                max={cap.availCores}
-                step={1}
-                value={currentCores}
-                disabled={controlsDisabled || cap.availCores <= 1}
-                onChange={(e) => emitSlice({ cpuCores: Number(e.target.value) })}
-                className={sliderCls}
-              />
+        <div className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/40 p-2.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-soft">
+            <span className="font-mono font-semibold text-foreground">CPU pool</span>
+            <span className="text-quiet">No GPU devices probed on this host</span>
+          </div>
+          <div className="w-full shrink-0 sm:w-36">
+            <M.Select
+              aria-label={`Pool role for ${machine.name}`}
+              data-testid={`machine-role-select-${machine.machineId}`}
+              value={lookupDeviceRole(effectivePools, machine.machineId)}
+              disabled={disabled || !isOnline}
+              onChange={(e) => onRoleChange(null, e.target.value as DeviceRoleValue)}
+              className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+            >
+              {buildRoleOptions(workerLanes).map((opt) => (
+                <P.NativeSelectOption key={opt.value} value={opt.value}>
+                  {opt.label}
+                </P.NativeSelectOption>
+              ))}
+            </M.Select>
+          </div>
+        </div>
+      )}
+
+      {isOnline && !cap.exhausted && (
+        <div className="grid grid-cols-1 gap-2.5 border-t border-border pt-2.5 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={`${cardId}-cpu-n`} className="text-xs text-soft">
+              CPU limit ({cap.availCores} avail)
+            </label>
+            <div className="flex items-center gap-1.5">
               <NumericField
                 id={`${cardId}-cpu-n`}
-                ariaLabel={`CPU cores on ${machine?.name ?? slice.machineId}`}
+                ariaLabel={`CPU cores on ${machine.name}`}
                 value={currentCores}
                 min={cap.availCores > 0 ? 1 : 0}
                 max={cap.availCores}
                 step={1}
                 integer
                 disabled={controlsDisabled || cap.availCores <= 1}
-                onCommit={(n) => emitSlice({ cpuCores: n })}
+                onCommit={(n) => {
+                  if (n !== undefined) emitSlice({ cpuCores: n });
+                }}
               />
-              <span className="w-9 text-xs text-quiet">
-                {currentCores === 1 ? "core" : "cores"}
-              </span>
+              <span className="font-mono text-[11px] text-quiet">cores</span>
             </div>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor={`${cardId}-ram-r`} className="text-xs font-semibold text-foreground">
-                RAM
-              </label>
-              <P.Badge variant="outline" className="bg-sidebar font-mono tabular-nums">
-                {cap.availRamMb < cap.totalRamMb
-                  ? `${formatGiB(currentRamGiB)} / ${formatGiB(maxRamGiB)} of ${formatGiB(totalRamGiB)} GiB`
-                  : `${formatGiB(currentRamGiB)} / ${formatGiB(maxRamGiB)} GiB`}
-              </P.Badge>
-            </div>
-            <div className="flex items-center gap-3">
-              <input
-                id={`${cardId}-ram-r`}
-                type="range"
-                min={minRamGiB}
-                max={maxRamGiB}
-                step={ramStep}
-                value={currentRamGiB}
-                disabled={controlsDisabled || maxRamGiB <= minRamGiB}
-                onChange={(e) => setRamFromGiB(Number(e.target.value))}
-                className={sliderCls}
-              />
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={`${cardId}-ram-n`} className="text-xs text-soft">
+              RAM limit ({formatGiB(maxRamGiB)} GiB avail)
+            </label>
+            <div className="flex items-center gap-1.5">
               <NumericField
                 id={`${cardId}-ram-n`}
-                ariaLabel={`RAM in GiB on ${machine?.name ?? slice.machineId}`}
+                ariaLabel={`RAM in GiB on ${machine.name}`}
                 value={currentRamGiB}
                 min={minRamGiB}
                 max={maxRamGiB}
@@ -981,118 +1393,33 @@ function MachineAllocationCard({
                 disabled={controlsDisabled || maxRamGiB <= minRamGiB}
                 onCommit={setRamFromGiB}
               />
-              <span className="w-9 text-xs text-quiet">GiB</span>
+              <span className="font-mono text-[11px] text-quiet">GiB</span>
             </div>
           </div>
-
-          {cap.totalGpus >= 1 && (
-            <>
-              <P.Separator />
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span id={`${cardId}-gpu-l`} className="text-xs font-semibold text-foreground">
-                    {gpuPool ? `${pool} GPUs` : "GPUs"}
-                  </span>
-                  <P.Badge variant="outline" className="bg-sidebar font-mono tabular-nums">
-                    {cap.availGpus < cap.totalGpus
-                      ? `${currentGpuCount} / ${cap.availGpus} of ${cap.totalGpus} ${cap.totalGpus === 1 ? "GPU" : "GPUs"}`
-                      : `${currentGpuCount} / ${cap.availGpus} ${cap.availGpus === 1 ? "GPU" : "GPUs"}`}
-                  </P.Badge>
-                </div>
-                {cap.availGpus <= 4 ? (
-                  <fieldset
-                    aria-labelledby={`${cardId}-gpu-l`}
-                    className="m-0 flex flex-wrap items-center gap-1.5 border-0 p-0"
-                  >
-                    {gpuCounts.map((count) => {
-                      const active = currentGpuCount === count;
-                      return (
-                        <P.Button
-                          key={`gpu-${count}`}
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={controlsDisabled || cap.availGpus === 0}
-                          aria-pressed={active}
-                          onClick={() => setGpuCount(count)}
-                          className={
-                            active
-                              ? "border-brand-accent bg-brand-accent-tint text-brand-accent hover:bg-brand-accent-tint"
-                              : "bg-background text-soft hover:text-foreground"
-                          }
-                        >
-                          {count === 0
-                            ? "0 (CPU only)"
-                            : `${count} ${count === 1 ? "GPU" : "GPUs"}`}
-                        </P.Button>
-                      );
-                    })}
-                  </fieldset>
-                ) : (
-                  <P.NativeSelect
-                    size={compact ? "sm" : "default"}
-                    disabled={controlsDisabled}
-                    aria-label={`GPU count on ${machine?.name ?? slice.machineId}`}
-                    value={String(currentGpuCount)}
-                    onChange={(e) => setGpuCount(Number(e.target.value))}
-                    className="w-full [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-sm"
-                  >
-                    {gpuCounts.map((count) => (
-                      <P.NativeSelectOption key={`gpu-opt-${count}`} value={String(count)}>
-                        {count === 0 ? "0 (CPU only)" : `${count} ${count === 1 ? "GPU" : "GPUs"}`}
-                      </P.NativeSelectOption>
-                    ))}
-                  </P.NativeSelect>
-                )}
-              </div>
-
-              {currentGpuCount >= 1 && cap.availGpuVramMb >= 512 && (
-                <div className="flex flex-col gap-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor={`${cardId}-vram-r`}
-                      className="text-xs font-semibold text-foreground"
-                    >
-                      {currentGpuCount > 1 ? "GPU memory (VRAM / GPU)" : "GPU memory (VRAM)"}
-                    </label>
-                    <P.Badge variant="outline" className="bg-sidebar font-mono tabular-nums">
-                      {cap.availGpuVramMb < cap.totalGpuVramMb
-                        ? `${formatGiB(currentVramGiB)} / ${formatGiB(maxVramGiB)} of ${formatGiB(totalVramGiB)} GiB`
-                        : `${formatGiB(currentVramGiB)} / ${formatGiB(maxVramGiB)} GiB`}
-                    </P.Badge>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <input
-                      id={`${cardId}-vram-r`}
-                      type="range"
-                      min={minVramGiB}
-                      max={maxVramGiB}
-                      step={vramStep}
-                      value={currentVramGiB}
-                      disabled={controlsDisabled || maxVramGiB <= minVramGiB}
-                      onChange={(e) => setVramFromGiB(Number(e.target.value))}
-                      className={sliderCls}
-                    />
-                    <NumericField
-                      id={`${cardId}-vram-n`}
-                      ariaLabel={`GPU memory in GiB on ${machine?.name ?? slice.machineId}`}
-                      value={currentVramGiB}
-                      min={minVramGiB}
-                      max={maxVramGiB}
-                      step={vramStep}
-                      disabled={controlsDisabled || maxVramGiB <= minVramGiB}
-                      onCommit={setVramFromGiB}
-                    />
-                    <span className="w-9 text-xs text-quiet">GiB</span>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
         </div>
       )}
     </div>
   );
+}
+
+export interface ResourceAllocationPickerProps {
+  machines: readonly Api.MachineSummary[];
+  fallbackDevices?: readonly Api.DeviceInfo[];
+  runs?: readonly Api.RunSummary[];
+  value: Api.ResourceAllocation;
+  onChange: (next: Api.ResourceAllocation) => void;
+  disabled?: boolean;
+  compact?: boolean;
+  multiMachine?: boolean;
+  autoAttachDefault?: boolean;
+  targetDevice?: string;
+  validationError?: string | null;
+  mode?: "hill_climb" | "goal" | "research";
+  pools?: readonly Api.ResourcePoolEntry[];
+  onPoolsChange?: (next: readonly Api.ResourcePoolEntry[] | undefined) => void;
+  parallelism?: Api.RunParallelismConfig;
+  onParallelismChange?: (next: Api.RunParallelismConfig | undefined) => void;
+  liveUtilization?: Api.PoolUtilization | null;
 }
 
 export function ResourceAllocationPicker({
@@ -1107,724 +1434,828 @@ export function ResourceAllocationPicker({
   autoAttachDefault = true,
   targetDevice = "cpu",
   validationError,
-}: {
-  machines: readonly Api.MachineSummary[];
-  fallbackDevices?: readonly Api.DeviceInfo[];
-  runs?: readonly Api.RunSummary[];
-  value: Api.ResourceAllocation;
-  onChange: (next: Api.ResourceAllocation) => void;
-  disabled?: boolean;
-  compact?: boolean;
-  multiMachine?: boolean;
-  autoAttachDefault?: boolean;
-  targetDevice?: string;
-  validationError?: string | null;
-}) {
+  mode,
+  pools: poolsProp,
+  onPoolsChange,
+  parallelism: parallelismProp,
+  onParallelismChange,
+  liveUtilization,
+}: ResourceAllocationPickerProps) {
   const idPrefix = useId();
   const [addOpen, setAddOpen] = useState(false);
   const userRemovedAllRef = useRef(false);
-  const onlineMachines = machines.filter((m) => m.status === "online");
-  const openRuns = (runs ?? []).filter(Api.isOpenRun);
+
+  const [localParallelism, setLocalParallelism] = useState<Api.RunParallelismConfig>(
+    () => parallelismProp ?? {},
+  );
+  const effectiveParallelism = parallelismProp ?? localParallelism;
+
+  const explicitPools = poolsProp ?? value.pools;
+  const [presetMode, setPresetMode] = useState<PoolPresetMode>(() =>
+    explicitPools && explicitPools.length > 0 ? "custom" : "auto",
+  );
+
+  const onlineMachines = useMemo(() => machines.filter((m) => m.status === "online"), [machines]);
+  const openRuns = useMemo(() => (runs ?? []).filter(Api.isOpenRun), [runs]);
   const pool = (targetDevice || "cpu").trim() || "cpu";
   const gpuPool = Api.isGpuDevicePool(pool);
+  const isResearchMode = mode === "research";
 
   const attached = Api.getMachineAllocations(value);
   const attachedIds = new Set(attached.map((m) => m.machineId));
   const remainingOnline = onlineMachines.filter((m) => !attachedIds.has(m.machineId));
 
-  // In multiMachine mode, auto-attach best matching online machine on initial load and
-  // auto-set gpuCount >= 1 when switching to a GPU pool on an attached matching machine.
+  // Synthetic fallback host when no runner is enrolled yet (e.g. Onboarding with local host probe)
+  const displayMachines = useMemo<readonly Api.MachineSummary[]>(() => {
+    if (attached.length > 0) {
+      const byId = new Map(machines.map((m) => [m.machineId, m]));
+      return attached
+        .map((s) => byId.get(s.machineId))
+        .filter((m): m is Api.MachineSummary => m !== undefined);
+    }
+    if (onlineMachines.length > 0) return onlineMachines;
+    if (fallbackDevices && fallbackDevices.length > 0) {
+      return [
+        {
+          machineId: "local-host",
+          name: "This machine",
+          status: "online",
+          wallPlugin: "host",
+          wallVersion: "1.0.0",
+          wallPassed: true,
+          devices: fallbackDevices.map(({ capabilities, ...rest }) => ({
+            ...rest,
+            ...(capabilities ? { capabilities: [...capabilities] } : {}),
+          })),
+          activeJobs: [],
+          artifacts: [],
+        },
+      ];
+    }
+    return [];
+  }, [attached, machines, onlineMachines, fallbackDevices]);
+
+  // Preserve backwards-compatible auto-attach behavior when multiMachine is enabled
   useEffect(() => {
-    if (!multiMachine || disabled) return;
+    if (!multiMachine || disabled || isResearchMode) return;
     if (
       autoAttachDefault &&
       attached.length === 0 &&
       !userRemovedAllRef.current &&
-      onlineMachines.length > 0
+      onlineMachines.length > 0 &&
+      (!explicitPools || explicitPools.length === 0)
     ) {
       const def = defaultMultiMachineAllocation(machines, pool, openRuns);
       if (def.machines?.length) {
         onChange(def);
       }
-      return;
-    }
-    if (gpuPool && attached.length > 0) {
-      let changed = false;
-      const byId = new Map(machines.map((m) => [m.machineId, m]));
-      const next = attached.map((slice) => {
-        if (slice.gpuCount !== undefined) return slice;
-        const m = byId.get(slice.machineId);
-        if (m?.status !== "online" || !Api.machineMatchesDevicePool(m, pool)) return slice;
-        const cap = resolveMachineCapacity(m, onlineMachines.length, openRuns, pool);
-        if (cap.availGpus <= 0) return slice;
-        changed = true;
-        const vram =
-          cap.availGpuVramMb >= 512
-            ? snapMemoryMb(cap.availGpuVramMb * 0.5, cap.availGpuVramMb)
-            : undefined;
-        return { ...slice, gpuCount: 1, ...(vram ? { gpuMemoryMb: vram } : {}) };
-      });
-      if (changed) onChange({ machines: next });
     }
   }, [
     multiMachine,
     autoAttachDefault,
     disabled,
-    attached,
+    isResearchMode,
+    attached.length,
+    explicitPools,
     machines,
     onlineMachines.length,
     openRuns,
     pool,
-    gpuPool,
     onChange,
   ]);
 
-  if (multiMachine) {
-    const byId = new Map(machines.map((m) => [m.machineId, m]));
-    const matchingOnlineCount = onlineMachines.filter((m) =>
-      Api.machineMatchesDevicePool(m, pool),
-    ).length;
+  const workerLanes = Math.max(1, Math.min(64, effectiveParallelism.workerLanes ?? 1));
+  const judgeConcurrency = Math.max(1, Math.min(32, effectiveParallelism.judgeConcurrency ?? 1));
+  const gpuShare = effectiveParallelism.experimentDemand?.gpuShare ?? 1;
+  const gpuShareStr: "1" | "0.5" | "0.25" =
+    gpuShare <= 0.3 ? "0.25" : gpuShare <= 0.75 ? "0.5" : "1";
 
-    const addMachine = (m: Api.MachineSummary) => {
-      userRemovedAllRef.current = false;
-      const cap = resolveMachineCapacity(m, onlineMachines.length, openRuns, pool);
-      const slice = buildPresetSlice(
-        cap,
-        0.5,
-        m.machineId,
-        gpuPool && Api.machineMatchesDevicePool(m, pool) && cap.availGpus > 0,
-      );
-      onChange({ machines: [...attached, slice] });
-      setAddOpen(false);
-    };
+  const autoPools = useMemo(
+    () => buildAutoBalancedPools(displayMachines, pool, gpuShare),
+    [displayMachines, pool, gpuShare],
+  );
+  const effectivePools =
+    presetMode === "custom" && explicitPools && explicitPools.length > 0
+      ? explicitPools
+      : autoPools;
 
-    const updateMachineAt = (idx: number, nextSlice: Api.MachineResourceAllocation) => {
-      const next = attached.map((item, i) => (i === idx ? nextSlice : item));
-      onChange({ machines: next });
-    };
+  const demand: Api.ExperimentDemand = useMemo(
+    () => ({
+      ...(effectiveParallelism.experimentDemand ?? {}),
+      ...(gpuPool || displayMachines.some((m) => m.devices.some(isGpuDevice))
+        ? { gpuShare }
+        : { gpuShare: 0 }),
+    }),
+    [effectiveParallelism.experimentDemand, gpuPool, displayMachines, gpuShare],
+  );
 
-    const removeMachineAt = (idx: number) => {
-      const next = attached.filter((_, i) => i !== idx);
-      if (next.length === 0) {
-        userRemovedAllRef.current = true;
-        onChange({});
-      } else {
-        onChange({ machines: next });
-      }
-    };
+  const slotMath = useMemo(
+    () =>
+      summarizePoolsSlotMath({
+        pools: effectivePools,
+        machines: displayMachines,
+        demand,
+        devicePool: pool,
+      }),
+    [effectivePools, displayMachines, demand, pool],
+  );
 
-    const aggregateSummary =
-      attached.length > 1 ? Api.formatResourceAllocation({ machines: attached }) : "";
+  const timingGuard = useMemo(
+    () =>
+      Api.checkHillClimbJudgeTimingGuard({
+        mode: mode ?? "goal",
+        pools: effectivePools,
+        parallelism: effectiveParallelism,
+        machines: displayMachines,
+      }),
+    [mode, effectivePools, effectiveParallelism, displayMachines],
+  );
 
-    return (
-      <section
-        aria-label="Compute allocation"
-        className={
-          compact
-            ? "flex flex-col gap-3 rounded-lg border border-border bg-sidebar p-3.5 text-sm"
-            : "flex max-w-[720px] flex-col gap-3.5 rounded-lg border border-border bg-sidebar p-4 text-sm"
-        }
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-baseline gap-2">
-            <span className="font-semibold text-foreground">Compute allocation</span>
-            <span className="text-xs text-quiet">
-              {attached.length === 0
-                ? `${matchingOnlineCount} matching online`
-                : `${attached.length} ${attached.length === 1 ? "machine" : "machines"} attached`}
-            </span>
-          </div>
-
-          <P.Popover open={addOpen} onOpenChange={setAddOpen}>
-            <P.PopoverTrigger asChild>
-              <P.Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={disabled || remainingOnline.length === 0}
-                className="gap-1 bg-background"
-              >
-                <PlusIcon className="size-3.5" aria-hidden="true" />
-                Add machine
-              </P.Button>
-            </P.PopoverTrigger>
-            <P.PopoverContent align="end" className="w-80 gap-1 p-1.5">
-              <div className="px-2 py-1 text-[11px] font-semibold text-quiet">
-                Online machines ({remainingOnline.length} available)
-              </div>
-              {remainingOnline.map((m) => {
-                const matches = Api.machineMatchesDevicePool(m, pool);
-                const mCap = resolveMachineCapacity(m, onlineMachines.length, openRuns, pool);
-                const headroom = [
-                  `${mCap.availCores}/${mCap.totalCores} cores`,
-                  `${Api.formatMemoryMb(mCap.availRamMb) || "0 MiB"} RAM`,
-                  mCap.totalGpus > 0 ? `${mCap.availGpus}/${mCap.totalGpus} GPU` : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                  <button
-                    key={m.machineId}
-                    type="button"
-                    onClick={() => addMachine(m)}
-                    className="flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2 py-1.5 text-left text-xs outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
-                        <M.Dot tone={matches ? "good" : "wrong"} className="size-1.5 shrink-0" />
-                        <span className="truncate">{m.name}</span>
-                      </span>
-                      <span
-                        className={
-                          matches
-                            ? "shrink-0 font-mono text-[10.5px] text-good"
-                            : "shrink-0 font-mono text-[10.5px] text-wrong"
-                        }
-                      >
-                        {matches ? `matches ${pool}` : `no ${pool}`}
-                      </span>
-                    </span>
-                    <span className="pl-3 font-mono text-[11px] text-quiet tabular-nums">
-                      {headroom}
-                    </span>
-                  </button>
-                );
-              })}
-            </P.PopoverContent>
-          </P.Popover>
-        </div>
-
-        {attached.length === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border bg-background px-3 py-3 text-xs text-soft">
-            <span>
-              {onlineMachines.length === 0
-                ? "No compute machines are online yet. Enroll or start a runner to allocate compute."
-                : matchingOnlineCount === 0
-                  ? `No online machine provides the "${pool}" device pool.`
-                  : `No machine attached. Click "+ Add machine" to attach compute for this campaign.`}
-            </span>
-            {onlineMachines.length === 0 || matchingOnlineCount === 0 ? (
-              <a
-                href="#/compute"
-                className="shrink-0 font-semibold text-brand-accent hover:underline"
-              >
-                Open Compute →
-              </a>
-            ) : null}
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2.5">
-            {attached.map((slice, idx) => (
-              <MachineAllocationCard
-                key={slice.machineId}
-                slice={slice}
-                machine={byId.get(slice.machineId)}
-                onlineCount={onlineMachines.length}
-                openRuns={openRuns}
-                targetDevice={pool}
-                disabled={disabled}
-                compact={compact}
-                onUpdate={(next) => updateMachineAt(idx, next)}
-                onRemove={() => removeMachineAt(idx)}
-              />
-            ))}
-          </div>
-        )}
-
-        {attached.length > 1 && aggregateSummary && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-xs">
-            <span className="font-semibold text-foreground">Combined multi-machine allocation</span>
-            <span className="font-mono text-soft tabular-nums">{aggregateSummary}</span>
-          </div>
-        )}
-
-        {validationError && (
-          <M.Callout tone="wrong" className="px-3 py-2">
-            <span className="text-xs font-medium text-wrong">{validationError}</span>
-          </M.Callout>
-        )}
-      </section>
-    );
-  }
-
-  // Legacy single-machine mode (used by Onboarding.tsx with compact=true)
-  const pinnedMachineId =
-    value.machineId && onlineMachines.some((m) => m.machineId === value.machineId)
-      ? value.machineId
-      : undefined;
-  const cap = resolveCapacity(machines, fallbackDevices, pinnedMachineId, runs);
-  const exhausted = cap.exhausted;
-  const controlsDisabled = disabled || exhausted;
-
-  const fallbackDefaults = buildPresetAllocation(cap, 0.5, pinnedMachineId, false);
-  const currentCores =
-    cap.availCores > 0
-      ? Math.max(
-          1,
-          Math.min(cap.availCores, Math.round(value.cpuCores ?? fallbackDefaults.cpuCores ?? 1)),
-        )
-      : 0;
-  const minRamMb = cap.availRamMb >= 512 ? 512 : 0;
-  const currentRamMb =
-    cap.availRamMb >= 512
-      ? Math.max(
-          minRamMb,
-          Math.min(
-            cap.availRamMb,
-            Math.round(value.memoryMb ?? fallbackDefaults.memoryMb ?? minRamMb),
-          ),
-        )
-      : 0;
-  const currentGpuCount =
-    cap.availGpus > 0 ? Math.max(0, Math.min(cap.availGpus, Math.round(value.gpuCount ?? 0))) : 0;
-  const minVramMb = cap.availGpuVramMb >= 512 ? 512 : 0;
-  const defaultVramMb =
-    cap.availGpuVramMb >= 512 ? snapMemoryMb(cap.availGpuVramMb * 0.5, cap.availGpuVramMb) : 0;
-  const currentGpuVramMb =
-    currentGpuCount > 0 && cap.availGpuVramMb >= 512
-      ? Math.max(
-          minVramMb,
-          Math.min(cap.availGpuVramMb, Math.round(value.gpuMemoryMb ?? defaultVramMb)),
-        )
-      : 0;
-
-  const maxRamGiB = mbToFloorGiB(cap.availRamMb);
-  const totalRamGiB = mbToFloorGiB(cap.totalRamMb);
-  const minRamGiB =
-    cap.availRamMb < 512
-      ? 0
-      : maxRamGiB >= 2 && currentRamMb >= 1024
-        ? 1
-        : Math.min(0.5, maxRamGiB);
-  const ramStep = maxRamGiB >= 64 ? 1 : maxRamGiB > 0 && maxRamGiB < 1 ? 0.1 : 0.5;
-  const currentRamGiB = mbToDisplayGiB(currentRamMb, cap.availRamMb);
-
-  const maxVramGiB = cap.availGpuVramMb > 0 ? mbToFloorGiB(cap.availGpuVramMb) : 0;
-  const totalVramGiB = cap.totalGpuVramMb > 0 ? mbToFloorGiB(cap.totalGpuVramMb) : 0;
-  const minVramGiB =
-    cap.availGpuVramMb < 512
-      ? 0
-      : maxVramGiB >= 2 && currentGpuVramMb >= 1024
-        ? 1
-        : Math.min(0.5, maxVramGiB);
-  const vramStep = maxVramGiB >= 64 ? 1 : maxVramGiB > 0 && maxVramGiB < 1 ? 0.1 : 0.5;
-  const currentVramGiB =
-    cap.availGpuVramMb > 0 ? mbToDisplayGiB(currentGpuVramMb, cap.availGpuVramMb) : 0;
-
-  const emit = (patch: Partial<Api.ResourceAllocation>, clearKeys?: readonly string[]) => {
-    if (exhausted) return;
+  const emitParallelism = (patch: Partial<Api.RunParallelismConfig>) => {
     const next: Record<string, unknown> = {
-      cpuCores: currentCores,
-      memoryMb: currentRamMb,
-      ...(currentGpuCount > 0 ? { gpuCount: currentGpuCount } : {}),
-      ...(currentGpuCount > 0 && currentGpuVramMb > 0 ? { gpuMemoryMb: currentGpuVramMb } : {}),
-      ...(pinnedMachineId ? { machineId: pinnedMachineId } : {}),
+      ...effectiveParallelism,
       ...patch,
     };
-    if (clearKeys) {
-      for (const k of clearKeys) delete next[k];
+    if (next.workerLanes === 1 && patch.workerLanes === 1 && !parallelismProp?.workerLanes) {
+      // keep explicit value when changed
     }
-    if (!next.gpuCount || Number(next.gpuCount) <= 0) {
-      delete next.gpuCount;
-      delete next.gpuMemoryMb;
+    if (next.experimentDemand) {
+      const cleanedDemand = Object.fromEntries(
+        Object.entries(next.experimentDemand as Record<string, unknown>).filter(
+          ([, v]) => v !== undefined,
+        ),
+      );
+      if (Object.keys(cleanedDemand).length === 0) delete next.experimentDemand;
+      else next.experimentDemand = cleanedDemand;
     }
-    if (!next.machineId) delete next.machineId;
-    onChange(next as Api.ResourceAllocation);
+    for (const [k, v] of Object.entries(next)) {
+      if (v === undefined) delete next[k];
+    }
+    const clean = next as Api.RunParallelismConfig;
+    const isEmpty = Object.keys(clean).length === 0;
+    if (onParallelismChange) {
+      onParallelismChange(isEmpty ? undefined : clean);
+    } else {
+      setLocalParallelism(clean);
+    }
   };
 
-  const setRamFromGiB = (gib: number) => {
-    if (cap.availRamMb < 512) return;
-    const mb =
-      Math.abs(gib - maxRamGiB) < 0.01
-        ? cap.availRamMb
-        : Math.max(minRamMb, Math.min(cap.availRamMb, Math.round(gib * 1024)));
-    emit({ memoryMb: mb });
-  };
-
-  const setGpuCount = (count: number) => {
-    const clamped = Math.max(0, Math.min(cap.availGpus, Math.round(count)));
-    if (clamped <= 0) {
-      emit({}, ["gpuCount", "gpuMemoryMb"]);
+  const emitPools = (nextPools: readonly Api.ResourcePoolEntry[] | undefined) => {
+    if (onPoolsChange) {
+      onPoolsChange(nextPools && nextPools.length > 0 ? nextPools : undefined);
       return;
     }
-    const nextVram =
-      cap.availGpuVramMb >= 512
-        ? currentGpuVramMb > 0
-          ? currentGpuVramMb
-          : snapMemoryMb(cap.availGpuVramMb * 0.5, cap.availGpuVramMb)
-        : undefined;
-    emit({ gpuCount: clamped, ...(nextVram ? { gpuMemoryMb: nextVram } : {}) });
+    const { pools: _old, ...rest } = value;
+    onChange(nextPools && nextPools.length > 0 ? { ...rest, pools: nextPools } : rest);
   };
 
-  const setVramFromGiB = (gib: number) => {
-    if (cap.availGpuVramMb < 512) return;
-    const mb =
-      Math.abs(gib - maxVramGiB) < 0.01
-        ? cap.availGpuVramMb
-        : Math.max(minVramMb, Math.min(cap.availGpuVramMb, Math.round(gib * 1024)));
-    emit({ gpuMemoryMb: mb });
+  const handlePresetChange = (nextPreset: PoolPresetMode) => {
+    setPresetMode(nextPreset);
+    if (nextPreset === "auto") {
+      emitPools(undefined);
+    } else {
+      emitPools(effectivePools.length > 0 ? effectivePools : autoPools);
+    }
   };
 
-  const onMachineChange = (nextId: string) => {
-    const nextMachineId = nextId || undefined;
-    const nextCap = resolveCapacity(machines, fallbackDevices, nextMachineId, runs);
-    if (nextCap.exhausted) {
-      onChange(nextMachineId ? { machineId: nextMachineId } : {});
-      return;
-    }
-    if (currentCores <= 0 || currentRamMb < 512) {
-      onChange(buildPresetAllocation(nextCap, 0.5, nextMachineId, currentGpuCount > 0));
-      return;
-    }
-    const nextMinRam = Math.min(512, nextCap.availRamMb);
-    const nextCores = Math.max(1, Math.min(nextCap.availCores, currentCores));
-    const nextRam = Math.max(nextMinRam, Math.min(nextCap.availRamMb, currentRamMb));
-    const nextGpus = nextCap.availGpus > 0 ? Math.min(nextCap.availGpus, currentGpuCount) : 0;
-    const nextMinVram = nextCap.availGpuVramMb >= 512 ? 512 : 0;
-    const nextVram =
-      nextGpus > 0 && nextCap.availGpuVramMb >= 512
-        ? Math.max(
-            nextMinVram,
-            Math.min(
-              nextCap.availGpuVramMb,
-              currentGpuVramMb > 0
-                ? currentGpuVramMb
-                : snapMemoryMb(nextCap.availGpuVramMb * 0.5, nextCap.availGpuVramMb),
-            ),
-          )
-        : undefined;
-    onChange({
-      cpuCores: nextCores,
-      memoryMb: nextRam,
-      ...(nextGpus > 0 ? { gpuCount: nextGpus } : {}),
-      ...(nextVram ? { gpuMemoryMb: nextVram } : {}),
-      ...(nextMachineId ? { machineId: nextMachineId } : {}),
+  const handleGpuShareChange = (nextShareStr: "1" | "0.5" | "0.25") => {
+    const nextShare = Number(nextShareStr);
+    emitParallelism({
+      experimentDemand: {
+        ...(effectiveParallelism.experimentDemand ?? {}),
+        gpuShare: nextShare,
+      },
     });
   };
 
-  const isPresetActive = (share: number) => {
-    if (exhausted) return false;
-    const preset = buildPresetAllocation(cap, share, pinnedMachineId, cap.availGpus > 0);
-    if (currentCores !== preset.cpuCores || currentRamMb !== preset.memoryMb) return false;
-    if (cap.availGpus > 0) {
-      if (currentGpuCount !== (preset.gpuCount ?? 0)) return false;
-      if (cap.availGpuVramMb >= 512 && currentGpuVramMb !== (preset.gpuMemoryMb ?? 0)) return false;
-    }
-    return true;
+  const handleDemandNumberChange = (
+    field: "cpuCores" | "memoryMb" | "diskMb",
+    nextVal: number | undefined,
+  ) => {
+    emitParallelism({
+      experimentDemand: {
+        ...(effectiveParallelism.experimentDemand ?? {}),
+        [field]: nextVal,
+      },
+    });
   };
 
-  const reservedSummary =
-    cap.claimedRunCount > 0
-      ? Api.formatResourceAllocation({
-          ...(cap.claimedCores > 0 ? { cpuCores: cap.claimedCores } : {}),
-          ...(cap.claimedRamMb > 0 ? { memoryMb: cap.claimedRamMb } : {}),
-          ...(cap.claimedGpus > 0 ? { gpuCount: cap.claimedGpus } : {}),
-          ...(cap.claimedGpuVramMb > 0 ? { gpuMemoryMb: cap.claimedGpuVramMb } : {}),
-        })
-      : "";
+  const handleDeviceRoleChange = (
+    machineId: string,
+    deviceId: string | null,
+    nextRole: DeviceRoleValue,
+  ) => {
+    setPresetMode("custom");
+    const nextPools = rebuildPoolsFromRoleAssignment(
+      displayMachines,
+      effectivePools,
+      machineId,
+      deviceId,
+      nextRole,
+    );
+    emitPools(nextPools);
+  };
 
-  const machineSelectId = `${idPrefix}-machine`;
-  const cpuRangeId = `${idPrefix}-cpu-range`;
-  const cpuNumId = `${idPrefix}-cpu-num`;
-  const ramRangeId = `${idPrefix}-ram-range`;
-  const ramNumId = `${idPrefix}-ram-num`;
-  const gpuLabelId = `${idPrefix}-gpu-label`;
-  const gpuSelectId = `${idPrefix}-gpu-select`;
-  const vramRangeId = `${idPrefix}-vram-range`;
-  const vramNumId = `${idPrefix}-vram-num`;
-  const gpuCounts = Array.from({ length: cap.availGpus + 1 }, (_, i) => i);
-  const sliderCls =
-    "h-1.5 min-w-0 flex-1 cursor-pointer accent-brand-accent disabled:cursor-not-allowed disabled:opacity-50";
+  const handleAddMachine = (m: Api.MachineSummary) => {
+    userRemovedAllRef.current = false;
+    const cap = resolveMachineCapacity(m, onlineMachines.length, openRuns, pool);
+    const slice = buildPresetSlice(
+      cap,
+      0.5,
+      m.machineId,
+      gpuPool && Api.machineMatchesDevicePool(m, pool) && cap.availGpus > 0,
+    );
+    onChange({
+      ...(value.pools?.length ? { pools: value.pools } : {}),
+      machines: [...attached, slice],
+    });
+    setAddOpen(false);
+  };
+
+  const handleSliceUpdate = (machineId: string, nextSlice: Api.MachineResourceAllocation) => {
+    if (attached.length === 0) {
+      if (multiMachine) {
+        onChange({
+          ...(value.pools?.length ? { pools: value.pools } : {}),
+          machines: [nextSlice],
+        });
+      } else {
+        const { machineId: _m, ...rest } = nextSlice;
+        onChange({
+          ...(value.pools?.length ? { pools: value.pools } : {}),
+          ...rest,
+          ...(machineId !== "local-host" ? { machineId } : {}),
+        });
+      }
+      return;
+    }
+    const exists = attached.some((s) => s.machineId === machineId);
+    const next = exists
+      ? attached.map((s) => (s.machineId === machineId ? nextSlice : s))
+      : [...attached, nextSlice];
+    onChange({
+      ...(value.pools?.length ? { pools: value.pools } : {}),
+      machines: next,
+    });
+  };
+
+  const handleRemoveMachine = (machineId: string) => {
+    const next = attached.filter((s) => s.machineId !== machineId);
+    const nextPools = explicitPools?.filter((p) => p.machineId !== machineId);
+    if (onPoolsChange && explicitPools) {
+      onPoolsChange(nextPools && nextPools.length > 0 ? nextPools : undefined);
+    }
+    if (next.length === 0) {
+      userRemovedAllRef.current = true;
+      onChange(!onPoolsChange && nextPools && nextPools.length > 0 ? { pools: nextPools } : {});
+    } else {
+      onChange({
+        ...(!onPoolsChange && nextPools && nextPools.length > 0 ? { pools: nextPools } : {}),
+        machines: next,
+      });
+    }
+  };
+
+  // Compute live worker/judge readout
+  const workerSlotsTotal = liveUtilization?.workerSlotsTotal ?? slotMath.workerSlots;
+  const judgeSlotsTotal = liveUtilization?.judgeSlotsTotal ?? slotMath.judgeSlots;
+  const activeWorkers =
+    liveUtilization?.activeWorkerLanes ??
+    liveUtilization?.workerSlotsUsed ??
+    (isResearchMode ? workerLanes : Math.min(workerLanes, workerSlotsTotal));
+  const queuedWorkers = isResearchMode ? 0 : Math.max(0, workerLanes - activeWorkers);
+  const activeJudges =
+    liveUtilization?.judgeSlotsUsed ?? Math.min(judgeConcurrency, judgeSlotsTotal);
+
+  const workerStatusText = isResearchMode
+    ? `${workerLanes} concurrent research ${workerLanes === 1 ? "lane" : "lanes"}`
+    : displayMachines.length === 0
+      ? `0 active · ${workerLanes} waiting for hardware`
+      : liveUtilization
+        ? `${activeWorkers} active · ${queuedWorkers} queued`
+        : `${activeWorkers} active · ${queuedWorkers} queued for worker slot`;
+
+  const slotMathText = isResearchMode
+    ? "No GPU hardware pool required in Research mode"
+    : slotMath.totalGpus > 0
+      ? `${slotMath.totalGpus} ${slotMath.totalGpus === 1 ? "GPU" : "GPUs"} @ ${gpuShare}× → ${slotMath.workerSlots} worker + ${slotMath.judgeSlots} judge slots${slotMath.cappedByRunnerLimit ? " (capped at 16/runner)" : ""}`
+      : displayMachines.length > 0
+        ? `CPU pool → ${slotMath.workerSlots} worker + ${slotMath.judgeSlots} judge slots${slotMath.cappedByRunnerLimit ? " (capped at 16/runner)" : ""}`
+        : "0 devices attached · 0 concurrent slots";
+
+  const wPct =
+    workerSlotsTotal > 0 ? Math.min(100, Math.round((activeWorkers / workerSlotsTotal) * 100)) : 0;
+  const jPct =
+    judgeSlotsTotal > 0 ? Math.min(100, Math.round((activeJudges / judgeSlotsTotal) * 100)) : 0;
+
+  const sliceByMachineId = new Map(attached.map((s) => [s.machineId, s]));
 
   return (
     <section
-      aria-label="Compute allocation"
+      aria-label="Compute & lane allocation"
+      data-testid="fractional-pool-allocator"
       className={
         compact
-          ? "flex flex-col gap-3 rounded-lg border border-border bg-sidebar p-3.5 text-sm"
-          : "flex max-w-[720px] flex-col gap-4 rounded-lg border border-border bg-sidebar p-4 text-sm"
+          ? "flex min-w-0 flex-col gap-3 rounded-lg border border-border bg-sidebar p-3.5 text-sm"
+          : "flex min-w-0 max-w-[760px] flex-col gap-3.5 rounded-lg border border-border bg-sidebar p-4 text-sm"
       }
     >
-      <div className="flex flex-col gap-1">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-baseline gap-2">
-            <span className="font-semibold text-foreground">Compute allocation</span>
-            <span className="text-xs text-quiet">{cap.sourceLabel}</span>
+      {/* Simple-First Top Controls: Worker Lanes + Pool Preset */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-md border border-border bg-background p-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-foreground">Worker Lanes</div>
+              <div className="mt-0.5 text-[11px] text-quiet">
+                Removed lanes drain gracefully without restarting active lanes
+              </div>
+            </div>
+            <StepperControl
+              value={workerLanes}
+              min={1}
+              max={64}
+              disabled={disabled}
+              decLabel="Decrease worker lanes"
+              incLabel="Increase worker lanes"
+              valueTestId="worker-lanes-value"
+              onChange={(next) => emitParallelism({ workerLanes: next })}
+            />
           </div>
-          <fieldset
-            aria-label="Share presets"
-            className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
+          <div
+            data-testid="worker-lanes-live-status"
+            className="font-mono text-[11px] text-soft tabular-nums"
           >
-            {SHARE_PRESETS.map((preset) => {
-              const active = isPresetActive(preset.share);
-              return (
-                <P.Button
-                  key={preset.label}
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={controlsDisabled}
-                  aria-pressed={active}
-                  onClick={() =>
-                    onChange(
-                      buildPresetAllocation(cap, preset.share, pinnedMachineId, cap.availGpus > 0),
-                    )
-                  }
-                  className={
-                    active
-                      ? "border-brand-accent bg-brand-accent-tint text-brand-accent hover:bg-brand-accent-tint"
-                      : "bg-background text-soft hover:text-foreground"
-                  }
-                >
-                  {preset.label}
-                </P.Button>
-              );
-            })}
-          </fieldset>
+            {workerStatusText}
+          </div>
         </div>
-        {reservedSummary && (
-          <p className="text-xs text-quiet tabular-nums">
-            {reservedSummary} reserved by {cap.claimedRunCount}{" "}
-            {cap.claimedRunCount === 1 ? "open run" : "open runs"}
-          </p>
-        )}
+
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-md border border-border bg-background p-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-foreground">Pool preset</div>
+              <div className="mt-0.5 text-[11px] text-quiet">
+                Auto-partitions Worker &amp; clean-room Judge pools
+              </div>
+            </div>
+            <M.Segmented
+              small
+              label="Pool preset"
+              options={POOL_PRESET_OPTIONS}
+              chosen={presetMode}
+              onChoose={(next) => {
+                if (!disabled) handlePresetChange(next);
+              }}
+            />
+          </div>
+          <div
+            data-testid="pool-slot-math-formula"
+            className="font-mono text-[11px] text-soft tabular-nums"
+          >
+            {slotMathText}
+          </div>
+        </div>
       </div>
 
-      {exhausted && (
-        <M.Callout tone="needs" className="px-3 py-2">
-          <span className="text-xs text-needs">
-            {onlineMachines.length > 1 && !pinnedMachineId
-              ? "All compute across online machines is allocated to open runs. Close a run or add another machine."
-              : "All compute on this machine is allocated to open runs. Close a run or add another machine."}
-          </span>
+      {/* Honest Probed Isolation Fallback Notice (UNISOLATED_GPU_SHARE) */}
+      {!isResearchMode && slotMath.unisolatedDevices.length > 0 && (
+        <M.Callout
+          tone="needs"
+          eyebrow="UNISOLATED_GPU_SHARE · cooperative time-slicing"
+          data-testid="unisolated-gpu-share-notice"
+          action={
+            <P.Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => handleGpuShareChange("1")}
+              className="h-7 px-2.5 text-xs"
+            >
+              Switch to 1.0 whole (Exclusive)
+            </P.Button>
+          }
+        >
+          <p className="text-xs leading-relaxed text-needs">
+            {slotMath.unisolatedDevices.map((d) => `${d.machineName} (${d.device.id})`).join(", ")}{" "}
+            reported neither hardware MIG nor live NVIDIA MPS — fractional slots (
+            <span className="font-mono">{gpuShare}×</span>) run with cooperative CUDA time-slicing
+            only and zero hardware VRAM/SM enforcement.
+          </p>
         </M.Callout>
       )}
 
-      {onlineMachines.length > 1 && (
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor={machineSelectId} className="text-xs font-semibold text-foreground">
-            Target machine
-          </label>
-          <P.NativeSelect
-            id={machineSelectId}
-            size={compact ? "sm" : "default"}
-            disabled={disabled}
-            value={pinnedMachineId ?? ""}
-            onChange={(e) => onMachineChange(e.target.value)}
-            className="w-full [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-sm"
-          >
-            <P.NativeSelectOption value="">Any matching machine (automatic)</P.NativeSelectOption>
-            {onlineMachines.map((m) => {
-              const summary = Api.formatMachineResources(Api.summarizeMachineResources(m.devices));
-              const mCap = resolveCapacity(machines, fallbackDevices, m.machineId, runs);
-              const detail =
-                mCap.claimedRunCount > 0
-                  ? `${mCap.availCores}/${mCap.totalCores} cores · ${Api.formatMemoryMb(mCap.availRamMb) || "0 MiB"} avail.`
-                  : summary;
-              return (
-                <P.NativeSelectOption key={m.machineId} value={m.machineId}>
-                  {detail ? `${m.name} — ${detail}` : m.name}
-                </P.NativeSelectOption>
-              );
-            })}
-          </P.NativeSelect>
+      {/* Hill-Climb Judge Timing Isolation Warning */}
+      {!isResearchMode && (!timingGuard.ok || timingGuard.warnings.length > 0) && (
+        <M.Callout
+          tone="needs"
+          eyebrow="Hill-Climb Judge timing isolation"
+          data-testid="hill-climb-judge-timing-warning"
+        >
+          <p className="text-xs leading-relaxed text-needs">
+            {timingGuard.errors[0] ?? timingGuard.warnings[0]}
+          </p>
+        </M.Callout>
+      )}
+
+      {/* Concise Live Pool Capacity Summary (2 cards normally, 3rd only when Lane-Pinned > 0) */}
+      {!isResearchMode && displayMachines.length > 0 && (
+        <div
+          data-testid="pool-capacity-summary"
+          className={
+            slotMath.lanePinnedGpus > 0
+              ? "grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+              : "grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+          }
+        >
+          <div className="flex min-w-0 flex-col gap-1.5 rounded-md border border-border bg-background p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <strong className="text-xs font-semibold text-foreground">Worker Pool</strong>
+              <P.Badge
+                variant="outline"
+                className={`font-mono text-[10.5px] tabular-nums ${badgeToneClass(queuedWorkers > 0 ? "needs" : "working")}`}
+              >
+                {activeWorkers}/{workerSlotsTotal} slots · {queuedWorkers} queued
+              </P.Badge>
+            </div>
+            <M.UtilBar
+              pct={wPct}
+              className="w-full"
+              widthClass="min-w-0 flex-1"
+              tone={queuedWorkers > 0 ? "needs" : "working"}
+            />
+            <span className="text-[11px] text-quiet">
+              {slotMath.totalGpus > 0
+                ? `${slotMath.workerGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`
+                : `CPU host pool · ${workerLanes} ${workerLanes === 1 ? "lane" : "lanes"}`}
+            </span>
+          </div>
+
+          <div className="flex min-w-0 flex-col gap-1.5 rounded-md border border-border bg-background p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <strong className="text-xs font-semibold text-foreground">Judge Pool</strong>
+              <P.Badge
+                variant="outline"
+                className={`font-mono text-[10.5px] tabular-nums ${badgeToneClass(judgeSlotsTotal === 0 ? "wrong" : "good")}`}
+              >
+                {activeJudges}/{judgeSlotsTotal} slots
+              </P.Badge>
+            </div>
+            <M.UtilBar
+              pct={jPct}
+              className="w-full"
+              widthClass="min-w-0 flex-1"
+              tone={judgeSlotsTotal === 0 ? "wrong" : "good"}
+            />
+            <span className="text-[11px] text-quiet">
+              {slotMath.totalGpus > 0
+                ? `${slotMath.judgeGpus} dedicated${slotMath.sharedGpus ? ` + ${slotMath.sharedGpus} shared` : ""} GPU · Clean-room verifiers`
+                : "Clean-room verifiers (non-preemptive priority)"}
+            </span>
+          </div>
+
+          {slotMath.lanePinnedGpus > 0 && (
+            <div className="flex min-w-0 flex-col gap-1.5 rounded-md border border-border bg-background p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <strong className="text-xs font-semibold text-foreground">Lane-Pinned</strong>
+                <P.Badge
+                  variant="outline"
+                  className="border-brand-accent bg-brand-accent-tint font-mono text-[10.5px] text-brand-accent tabular-nums"
+                >
+                  {slotMath.lanePinnedGpus} {slotMath.lanePinnedGpus === 1 ? "GPU" : "GPUs"}
+                </P.Badge>
+              </div>
+              <M.UtilBar pct={100} className="w-full" widthClass="min-w-0 flex-1" tone="working" />
+              <span className="text-[11px] text-quiet">Dedicated lane-pinned device slices</span>
+            </div>
+          )}
         </div>
       )}
 
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <label htmlFor={cpuRangeId} className="text-xs font-semibold text-foreground">
-              CPU cores
-            </label>
-            <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-              {cap.availCores < cap.totalCores
-                ? `${currentCores} / ${cap.availCores} of ${cap.totalCores} ${cap.totalCores === 1 ? "core" : "cores"}`
-                : `${currentCores} / ${cap.availCores} ${cap.availCores === 1 ? "core" : "cores"}`}
-            </P.Badge>
-          </div>
-          <div className="flex items-center gap-3">
-            <input
-              id={cpuRangeId}
-              type="range"
-              min={cap.availCores > 0 ? 1 : 0}
-              max={cap.availCores}
-              step={1}
-              value={currentCores}
-              disabled={controlsDisabled || cap.availCores <= 1}
-              onChange={(e) => emit({ cpuCores: Number(e.target.value) })}
-              className={sliderCls}
-            />
-            <NumericField
-              id={cpuNumId}
-              ariaLabel="CPU cores count"
-              value={currentCores}
-              min={cap.availCores > 0 ? 1 : 0}
-              max={cap.availCores}
-              step={1}
-              integer
-              disabled={controlsDisabled || cap.availCores <= 1}
-              onCommit={(n) => emit({ cpuCores: n })}
-            />
-            <span className="w-9 text-xs text-quiet">{currentCores === 1 ? "core" : "cores"}</span>
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <label htmlFor={ramRangeId} className="text-xs font-semibold text-foreground">
-              RAM
-            </label>
-            <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-              {cap.availRamMb < cap.totalRamMb
-                ? `${formatGiB(currentRamGiB)} / ${formatGiB(maxRamGiB)} of ${formatGiB(totalRamGiB)} GiB`
-                : `${formatGiB(currentRamGiB)} / ${formatGiB(maxRamGiB)} GiB`}
-            </P.Badge>
-          </div>
-          <div className="flex items-center gap-3">
-            <input
-              id={ramRangeId}
-              type="range"
-              min={minRamGiB}
-              max={maxRamGiB}
-              step={ramStep}
-              value={currentRamGiB}
-              disabled={controlsDisabled || maxRamGiB <= minRamGiB}
-              onChange={(e) => setRamFromGiB(Number(e.target.value))}
-              className={sliderCls}
-            />
-            <NumericField
-              id={ramNumId}
-              ariaLabel="RAM allocation in GiB"
-              value={currentRamGiB}
-              min={minRamGiB}
-              max={maxRamGiB}
-              step={ramStep}
-              disabled={controlsDisabled || maxRamGiB <= minRamGiB}
-              onCommit={setRamFromGiB}
-            />
-            <span className="w-9 text-xs text-quiet">GiB</span>
-          </div>
-        </div>
-
-        {cap.totalGpus >= 1 && (
-          <>
-            <P.Separator />
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2">
-                {cap.availGpus > 4 ? (
-                  <label htmlFor={gpuSelectId} className="text-xs font-semibold text-foreground">
-                    GPUs
-                  </label>
-                ) : (
-                  <span id={gpuLabelId} className="text-xs font-semibold text-foreground">
-                    GPUs
-                  </span>
-                )}
-                <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-                  {cap.availGpus < cap.totalGpus
-                    ? `${currentGpuCount} / ${cap.availGpus} of ${cap.totalGpus} ${cap.totalGpus === 1 ? "GPU" : "GPUs"}`
-                    : `${currentGpuCount} / ${cap.availGpus} ${cap.availGpus === 1 ? "GPU" : "GPUs"}`}
-                </P.Badge>
+      {/* Collapsed Expert Disclosure (Simple-First Default) */}
+      <M.Fold title="Advanced pool & hardware allocation">
+        <div className="flex min-w-0 flex-col gap-3.5 text-foreground">
+          {/* Row 1: Judge Concurrency + GPU Share */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex min-w-0 flex-col justify-between gap-2 rounded-md border border-border bg-background p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-foreground">Judge Concurrency</div>
+                  <div className="mt-0.5 text-[11px] text-quiet">
+                    Concurrent clean-room verifiers (1..32)
+                  </div>
+                </div>
+                <StepperControl
+                  value={judgeConcurrency}
+                  min={1}
+                  max={32}
+                  disabled={disabled}
+                  decLabel="Decrease judge concurrency"
+                  incLabel="Increase judge concurrency"
+                  valueTestId="judge-concurrency-value"
+                  onChange={(next) => emitParallelism({ judgeConcurrency: next })}
+                />
               </div>
-              {cap.availGpus <= 4 ? (
-                <fieldset
-                  aria-labelledby={gpuLabelId}
-                  className="m-0 flex flex-wrap items-center gap-1.5 border-0 p-0"
-                >
-                  {gpuCounts.map((count) => {
-                    const active = currentGpuCount === count;
-                    return (
-                      <P.Button
-                        key={`gpu-${count}`}
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        disabled={controlsDisabled || cap.availGpus === 0}
-                        aria-pressed={active}
-                        onClick={() => setGpuCount(count)}
-                        className={
-                          active
-                            ? "border-brand-accent bg-brand-accent-tint text-brand-accent hover:bg-brand-accent-tint"
-                            : "bg-background text-soft hover:text-foreground"
-                        }
-                      >
-                        {count === 0 ? "0 (CPU only)" : `${count} ${count === 1 ? "GPU" : "GPUs"}`}
-                      </P.Button>
-                    );
-                  })}
-                </fieldset>
-              ) : (
-                <P.NativeSelect
-                  id={gpuSelectId}
-                  size={compact ? "sm" : "default"}
-                  disabled={controlsDisabled}
-                  value={String(currentGpuCount)}
-                  onChange={(e) => setGpuCount(Number(e.target.value))}
-                  className="w-full [&_select]:bg-background [&_select]:text-base sm:[&_select]:text-sm"
-                >
-                  {gpuCounts.map((count) => (
-                    <P.NativeSelectOption key={`gpu-opt-${count}`} value={String(count)}>
-                      {count === 0 ? "0 (CPU only)" : `${count} ${count === 1 ? "GPU" : "GPUs"}`}
-                    </P.NativeSelectOption>
-                  ))}
-                </P.NativeSelect>
-              )}
+              <div
+                className={
+                  !isResearchMode && judgeSlotsTotal > 0 && judgeConcurrency > judgeSlotsTotal
+                    ? "font-mono text-[11px] text-needs"
+                    : "font-mono text-[11px] text-quiet"
+                }
+              >
+                {isResearchMode
+                  ? `Up to ${judgeConcurrency} parallel review tasks`
+                  : judgeSlotsTotal < judgeConcurrency
+                    ? `Concurrency (${judgeConcurrency}) exceeds Judge Pool slots (${judgeSlotsTotal})`
+                    : `Judge Pool capacity: ${judgeSlotsTotal} concurrent ${judgeSlotsTotal === 1 ? "slot" : "slots"}`}
+              </div>
             </div>
 
-            {currentGpuCount >= 1 && cap.availGpuVramMb >= 512 && (
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor={vramRangeId} className="text-xs font-semibold text-foreground">
-                    {currentGpuCount > 1 ? "GPU memory (VRAM / GPU)" : "GPU memory (VRAM)"}
-                  </label>
-                  <P.Badge variant="outline" className="bg-background font-mono tabular-nums">
-                    {cap.availGpuVramMb < cap.totalGpuVramMb
-                      ? `${formatGiB(currentVramGiB)} / ${formatGiB(maxVramGiB)} of ${formatGiB(totalVramGiB)} GiB`
-                      : `${formatGiB(currentVramGiB)} / ${formatGiB(maxVramGiB)} GiB`}
-                  </P.Badge>
+            {!isResearchMode && (
+              <div className="flex min-w-0 flex-col justify-between gap-2 rounded-md border border-border bg-background p-3">
+                <div className="flex flex-col gap-1.5">
+                  <div>
+                    <div className="text-xs font-semibold text-foreground">
+                      GPU Share per experiment
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-quiet">
+                      Fractional slice per slot (capped at {Api.RUNNER_CONSUMER_MAX_ACK_PENDING}
+                      /runner)
+                    </div>
+                  </div>
+                  <M.Segmented
+                    small
+                    label="GPU share"
+                    options={GPU_SHARE_OPTIONS}
+                    chosen={gpuShareStr}
+                    onChoose={(next) => {
+                      if (!disabled) handleGpuShareChange(next);
+                    }}
+                  />
                 </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    id={vramRangeId}
-                    type="range"
-                    min={minVramGiB}
-                    max={maxVramGiB}
-                    step={vramStep}
-                    value={currentVramGiB}
-                    disabled={controlsDisabled || maxVramGiB <= minVramGiB}
-                    onChange={(e) => setVramFromGiB(Number(e.target.value))}
-                    className={sliderCls}
-                  />
-                  <NumericField
-                    id={vramNumId}
-                    ariaLabel="GPU memory allocation in GiB"
-                    value={currentVramGiB}
-                    min={minVramGiB}
-                    max={maxVramGiB}
-                    step={vramStep}
-                    disabled={controlsDisabled || maxVramGiB <= minVramGiB}
-                    onCommit={setVramFromGiB}
-                  />
-                  <span className="w-9 text-xs text-quiet">GiB</span>
+                <div className="font-mono text-[11px] text-quiet tabular-nums">
+                  {Math.max(1, Math.floor(1 / gpuShare))} slot
+                  {Math.floor(1 / gpuShare) > 1 ? "s" : ""}/GPU · {Api.toGpuMilliShare(gpuShare)}
+                  m/slot
                 </div>
               </div>
             )}
-          </>
-        )}
-      </div>
+          </div>
+
+          {/* Hill-Climb Opt-In Toggle for Shared Judge Timing */}
+          {!isResearchMode &&
+            (mode === "hill_climb" || effectiveParallelism.allowSharedJudgeTiming) && (
+              <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-background px-3 py-2.5">
+                <div className="min-w-0">
+                  <label
+                    htmlFor={`${idPrefix}-allow-shared-judge`}
+                    className="cursor-pointer text-xs font-semibold text-foreground"
+                  >
+                    Allow shared Judge timing
+                  </label>
+                  <p className="text-[11px] text-quiet">
+                    Opt into non-MIG fractional GPU sharing for Hill-Climb AB/BA Judge timing (Tier
+                    3 judge change).
+                  </p>
+                </div>
+                <P.Switch
+                  id={`${idPrefix}-allow-shared-judge`}
+                  data-testid="allow-shared-judge-timing-switch"
+                  checked={Boolean(effectiveParallelism.allowSharedJudgeTiming)}
+                  disabled={disabled}
+                  onCheckedChange={(checked) =>
+                    emitParallelism({ allowSharedJudgeTiming: checked ? true : undefined })
+                  }
+                />
+              </div>
+            )}
+
+          {/* Per-Machine & Per-GPU Role Allocator */}
+          {!isResearchMode && (
+            <div className="flex min-w-0 flex-col gap-2.5" data-testid="pool-hosts-grid">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    Per-machine &amp; per-device pools
+                  </span>
+                  <span className="font-mono text-[11px] text-quiet">
+                    Probed isolation is read-only
+                  </span>
+                </div>
+                {remainingOnline.length > 0 && (
+                  <P.Popover open={addOpen} onOpenChange={setAddOpen}>
+                    <P.PopoverTrigger asChild>
+                      <P.Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={disabled}
+                        className="gap-1 bg-background"
+                      >
+                        <PlusIcon className="size-3.5" aria-hidden="true" />
+                        Add machine
+                      </P.Button>
+                    </P.PopoverTrigger>
+                    <P.PopoverContent
+                      align="end"
+                      className="w-80 max-w-[calc(100vw-2rem)] gap-1 p-1.5"
+                    >
+                      <div className="px-2 py-1 text-[11px] font-semibold text-quiet">
+                        Online machines ({remainingOnline.length} available)
+                      </div>
+                      {remainingOnline.map((m) => {
+                        const matches = Api.machineMatchesDevicePool(m, pool);
+                        const mCap = resolveMachineCapacity(
+                          m,
+                          onlineMachines.length,
+                          openRuns,
+                          pool,
+                        );
+                        return (
+                          <button
+                            key={m.machineId}
+                            type="button"
+                            onClick={() => handleAddMachine(m)}
+                            className="flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2 py-1.5 text-left text-xs outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            <span className="flex items-center justify-between gap-2">
+                              <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
+                                <M.Dot
+                                  tone={matches ? "good" : "wrong"}
+                                  className="size-1.5 shrink-0"
+                                />
+                                <span className="truncate">{m.name}</span>
+                              </span>
+                              <span
+                                className={
+                                  matches
+                                    ? "shrink-0 font-mono text-[10.5px] text-good"
+                                    : "shrink-0 font-mono text-[10.5px] text-wrong"
+                                }
+                              >
+                                {matches ? `matches ${pool}` : `no ${pool}`}
+                              </span>
+                            </span>
+                            <span className="pl-3 font-mono text-[11px] text-quiet tabular-nums">
+                              {mCap.availCores}/{mCap.totalCores} cores ·{" "}
+                              {Api.formatMemoryMb(mCap.availRamMb) || "0 MiB"} RAM
+                              {mCap.totalGpus > 0
+                                ? ` · ${mCap.availGpus}/${mCap.totalGpus} GPU`
+                                : ""}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </P.PopoverContent>
+                  </P.Popover>
+                )}
+              </div>
+
+              {displayMachines.length === 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border bg-background px-3 py-3 text-xs text-soft">
+                  <span>
+                    No compute machines are online yet. Enroll or start a runner to allocate pools.
+                  </span>
+                  <a
+                    href="#/compute"
+                    className="shrink-0 font-semibold text-brand-accent hover:underline"
+                  >
+                    Open Compute
+                  </a>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {displayMachines.map((m) => (
+                    <MachineHardwareSection
+                      key={m.machineId}
+                      machine={m}
+                      slice={sliceByMachineId.get(m.machineId)}
+                      onlineCount={onlineMachines.length}
+                      openRuns={openRuns}
+                      targetDevice={pool}
+                      gpuShare={gpuShare}
+                      workerLanes={workerLanes}
+                      effectivePools={effectivePools}
+                      disabled={disabled}
+                      canRemove={attached.length > 0 && attachedIds.has(m.machineId)}
+                      onRoleChange={(deviceId, nextRole) =>
+                        handleDeviceRoleChange(m.machineId, deviceId, nextRole)
+                      }
+                      onSliceUpdate={(nextSlice) => handleSliceUpdate(m.machineId, nextSlice)}
+                      onRemove={() => handleRemoveMachine(m.machineId)}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {/* Per-Experiment CPU / RAM / Disk Demand */}
+              <div className="flex min-w-0 flex-col gap-2.5 rounded-md border border-border bg-background p-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    Per-experiment slot demand (optional)
+                  </span>
+                  {slotMath.bottleneck && (
+                    <span className="font-mono text-[11px] text-quiet">
+                      Bottleneck: {slotMath.bottleneck}
+                      {slotMath.cappedByRunnerLimit ? " (16/runner max)" : ""}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor={`${idPrefix}-dem-cpu`} className="text-xs text-soft">
+                      CPU / slot
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <NumericField
+                        id={`${idPrefix}-dem-cpu`}
+                        ariaLabel="CPU cores per experiment slot"
+                        value={effectiveParallelism.experimentDemand?.cpuCores}
+                        min={1}
+                        max={1024}
+                        step={1}
+                        integer
+                        placeholder="Auto"
+                        disabled={disabled}
+                        onCommit={(n) => handleDemandNumberChange("cpuCores", n)}
+                      />
+                      <span className="font-mono text-[11px] text-quiet">vCPU</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor={`${idPrefix}-dem-ram`} className="text-xs text-soft">
+                      RAM / slot
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <NumericField
+                        id={`${idPrefix}-dem-ram`}
+                        ariaLabel="RAM GiB per experiment slot"
+                        value={
+                          effectiveParallelism.experimentDemand?.memoryMb !== undefined
+                            ? Math.round(
+                                (effectiveParallelism.experimentDemand.memoryMb / 1024) * 10,
+                              ) / 10
+                            : undefined
+                        }
+                        min={0.5}
+                        max={2048}
+                        step={0.5}
+                        placeholder="Auto"
+                        disabled={disabled}
+                        onCommit={(gib) =>
+                          handleDemandNumberChange(
+                            "memoryMb",
+                            gib !== undefined ? Math.round(gib * 1024) : undefined,
+                          )
+                        }
+                      />
+                      <span className="font-mono text-[11px] text-quiet">GiB</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor={`${idPrefix}-dem-disk`} className="text-xs text-soft">
+                      Disk / slot
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <NumericField
+                        id={`${idPrefix}-dem-disk`}
+                        ariaLabel="Disk GiB per experiment slot"
+                        value={
+                          effectiveParallelism.experimentDemand?.diskMb !== undefined
+                            ? Math.round(
+                                (effectiveParallelism.experimentDemand.diskMb / 1024) * 10,
+                              ) / 10
+                            : undefined
+                        }
+                        min={1}
+                        max={4096}
+                        step={1}
+                        integer
+                        placeholder="Auto"
+                        disabled={disabled}
+                        onCommit={(gib) =>
+                          handleDemandNumberChange(
+                            "diskMb",
+                            gib !== undefined ? Math.round(gib * 1024) : undefined,
+                          )
+                        }
+                      />
+                      <span className="font-mono text-[11px] text-quiet">GiB</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </M.Fold>
 
       {validationError && (
         <M.Callout tone="wrong" className="px-3 py-2">
           <span className="text-xs font-medium text-wrong">{validationError}</span>
         </M.Callout>
       )}
-
-      {!cap.detected && (
-        <p className="text-xs text-quiet">
-          No online machine detected yet — using default limits until a runner connects.
-        </p>
-      )}
     </section>
   );
 }
+
+export const FractionalPoolAllocator = ResourceAllocationPicker;

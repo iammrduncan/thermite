@@ -4,10 +4,12 @@ import type { DevicePlugin } from "@thermite/core/plugin";
 import { createCpuDevicePlugin, type DevicePluginWithTelemetry } from "./device-cpu.ts";
 import { createCudaDevicePlugin } from "./device-cuda.ts";
 import { createMetalDevicePlugin } from "./device-metal.ts";
+import { normalizeDeviceAllocateOptions } from "./tracker.ts";
 
 export * from "./device-cpu.ts";
 export * from "./device-cuda.ts";
 export * from "./device-metal.ts";
+export * from "./tracker.ts";
 
 type Devs = readonly DevicePluginWithTelemetry[];
 type FilterableDevicePlugin = DevicePlugin & {
@@ -35,6 +37,11 @@ export const probeAllDevices = async (p: Devs): Promise<readonly DeviceInfo[]> =
 export const collectDeviceTelemetry = async (p: Devs): Promise<readonly DeviceTelemetry[]> =>
   (await Promise.all(p.map((d) => d.telemetry()))).flat();
 
+function parentDeviceIdOf(id: string): string | undefined {
+  const idx = id.indexOf(":mig-");
+  return idx > 0 ? id.slice(0, idx) : undefined;
+}
+
 export function filterDevicePlugins<T extends FilterableDevicePlugin>(
   plugins: readonly T[],
   allowedDeviceIds?: readonly string[],
@@ -42,46 +49,79 @@ export function filterDevicePlugins<T extends FilterableDevicePlugin>(
   const normalized = allowedDeviceIds?.map((id) => id.trim()).filter(Boolean) ?? [];
   if (normalized.length === 0) return plugins;
   const allow = new Set(normalized);
+  const isDeviceAllowed = (d: DeviceInfo) =>
+    allow.has(d.id) || (d.parentDeviceId !== undefined && allow.has(d.parentDeviceId));
+  const isIdAllowed = (id: string, probedById: ReadonlyMap<string, DeviceInfo>) => {
+    if (allow.has(id)) return true;
+    const info = probedById.get(id);
+    if (info?.parentDeviceId && allow.has(info.parentDeviceId)) return true;
+    const parent = parentDeviceIdOf(id);
+    return parent !== undefined && allow.has(parent);
+  };
   return plugins.map((plugin) => {
     const tel = plugin.telemetry;
-    const allowedProbedIds = async () =>
-      (await plugin.probe()).filter((d) => allow.has(d.id)).map((d) => d.id);
+    const allowedProbed = async () => (await plugin.probe()).filter(isDeviceAllowed);
     const st = plugin.selfTest;
     const wrapped: FilterableDevicePlugin = {
       id: plugin.id,
       version: plugin.version,
       ...(plugin.runtimeHints ? { runtimeHints: plugin.runtimeHints } : {}),
       async probe() {
-        return (await plugin.probe()).filter((d) => allow.has(d.id));
+        return allowedProbed();
       },
-      async allocate(ids, jobId) {
+      async allocate(ids, jobId, opts) {
+        const probed = await plugin.probe();
+        const probedById = new Map(probed.map((d) => [d.id, d]));
+        let target: readonly string[];
         if (ids.length > 0) {
-          const disallowed = ids.filter((id) => !allow.has(id));
+          const disallowed = ids.filter((id) => !isIdAllowed(id, probedById));
           if (disallowed.length > 0) {
             throw new Error(`Device(s) not allowed by runner constraint: ${disallowed.join(",")}`);
           }
-          return plugin.allocate(ids, jobId);
+          target = ids;
+        } else {
+          const allowed = probed.filter(isDeviceAllowed).map((d) => d.id);
+          if (allowed.length === 0) {
+            throw new Error(`No allowed devices available in plugin ${plugin.id}`);
+          }
+          target = allowed;
         }
-        const allowed = await allowedProbedIds();
-        if (allowed.length === 0) {
-          throw new Error(`No allowed devices available in plugin ${plugin.id}`);
+        const { opts: effectiveOpts, forcedExclusive } = normalizeDeviceAllocateOptions(
+          probed,
+          target,
+          opts,
+        );
+        const alloc =
+          effectiveOpts !== undefined
+            ? await plugin.allocate(target, jobId, effectiveOpts)
+            : await plugin.allocate(target, jobId);
+        if (forcedExclusive && alloc.isolationMode === undefined) {
+          return { ...alloc, isolationMode: "exclusive" };
         }
-        return plugin.allocate(allowed, jobId);
+        return alloc;
       },
-      async checkDrained(ids) {
+      async checkDrained(ids, opts) {
+        const probed = await plugin.probe();
         if (ids.length > 0) {
-          return plugin.checkDrained(ids);
+          const { opts: effectiveOpts } = normalizeDeviceAllocateOptions(probed, ids, opts);
+          return effectiveOpts !== undefined
+            ? plugin.checkDrained(ids, effectiveOpts)
+            : plugin.checkDrained(ids);
         }
-        const allowed = await allowedProbedIds();
+        const allowed = probed.filter(isDeviceAllowed).map((d) => d.id);
         if (allowed.length === 0) return { drained: true };
-        return plugin.checkDrained(allowed);
+        const { opts: effectiveOpts } = normalizeDeviceAllocateOptions(probed, allowed, opts);
+        return effectiveOpts !== undefined
+          ? plugin.checkDrained(allowed, effectiveOpts)
+          : plugin.checkDrained(allowed);
       },
       measure: (spec, signal) => plugin.measure(spec, signal),
       ...(st ? { selfTest: (ctx) => st(ctx) } : {}),
       ...(tel
         ? {
             async telemetry() {
-              return (await tel()).filter((t) => allow.has(t.id));
+              const allowed = new Set((await allowedProbed()).map((d) => d.id));
+              return (await tel()).filter((t) => allow.has(t.id) || allowed.has(t.id));
             },
           }
         : {}),

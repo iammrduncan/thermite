@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +35,12 @@ const STEP_CONTAINER_KEEPALIVE_CMD = "trap 'exit 0' TERM INT; while :; do sleep 
 export const DEFAULT_WALL_IMAGE = "docker.io/library/alpine:3.20";
 export const DEFAULT_TMPFS_MB = 512;
 export const DEFAULT_MAX_PROCS = 1024;
+export const CONTAINER_MPS_PIPE_DIR = "/run/nvidia-mps";
+const SAFE_MPS_HOST_DIR_RE =
+  /^\/(?:tmp|run|var\/run)(?:\/user\/\d+|\/tt-[a-zA-Z0-9._-]+)?\/(?:nvidia-mps(?:[._-][a-zA-Z0-9._-]+)?|thermite-mps-[a-zA-Z0-9._-]+)(?:\/[a-zA-Z0-9._-]+)*$/;
+const SAFE_MPS_PARENT_ROOT_RE =
+  /^\/(?:tmp|run|var\/run)(?:\/user(?:\/\d+)?|\/tt-[a-zA-Z0-9._-]+)?$/;
+const SAFE_MPS_CONTAINER_DIR_RE = /^\/run\/nvidia-mps(?:\/[a-zA-Z0-9._-]+)*$/;
 const SAFE_CONTAINER_DEVICE_RE =
   /^(?:[a-z0-9.-]+\/[a-z0-9._-]+=[a-zA-Z0-9._:-]+|\/dev\/[a-zA-Z0-9._/-]+)$/;
 const SAFE_CONTAINER_GROUP_RE = /^[a-zA-Z0-9_-]{1,32}$/;
@@ -200,6 +207,106 @@ export function validateCacheMountTarget(
     }
   }
   return norm;
+}
+export type ValidatedDeviceSocketMount = R<{
+  hostPath: string;
+  containerPath: string;
+  readOnly: boolean;
+}>;
+export function validateMpsHostPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes(":") || !trimmed.startsWith("/")) {
+    throw new Error(`Invalid device socket mount host path: ${raw}`);
+  }
+  const rawSegments = trimmed.split("/").filter(Boolean);
+  if (rawSegments.length === 0 || rawSegments.some((seg) => seg === ".." || seg === ".")) {
+    throw new Error(`Invalid device socket mount host path: ${raw}`);
+  }
+  const normalized = path.posix.normalize(trimmed).replace(/\/+$/, "") || "/";
+  if (!SAFE_MPS_HOST_DIR_RE.test(normalized)) {
+    throw new Error(
+      `Forbidden device socket mount host path '${raw}' (must be an allowlisted NVIDIA MPS pipe directory under /tmp, /run, or /var/run)`,
+    );
+  }
+  // Walk each existing component so symlinks at any level cannot escape allowlisted MPS roots.
+  const segs = normalized.split("/").filter(Boolean);
+  let cur = "";
+  let resolvedLeaf: string | null = null;
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (!seg) continue;
+    cur = `${cur}/${seg}`;
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (isErrno(err, "ENOENT")) break;
+      throw err;
+    }
+    const isLeaf = i === segs.length - 1;
+    if (st.isSymbolicLink()) {
+      let real: string;
+      try {
+        real = realpathSync(cur).replace(/\/+$/, "") || "/";
+      } catch {
+        throw new Error(
+          `Forbidden device socket mount host path '${raw}': dangling or unreadable symlink`,
+        );
+      }
+      const allowedRoot = !isLeaf && SAFE_MPS_PARENT_ROOT_RE.test(cur);
+      const okTarget = allowedRoot
+        ? SAFE_MPS_PARENT_ROOT_RE.test(real)
+        : SAFE_MPS_HOST_DIR_RE.test(real);
+      if (!okTarget) {
+        throw new Error(
+          `Forbidden device socket mount host path '${raw}': symlink resolves outside allowlisted MPS socket directories (${real})`,
+        );
+      }
+      if (isLeaf) {
+        const realStat = lstatSync(real);
+        if (!realStat.isDirectory()) {
+          throw new Error(
+            `Invalid device socket mount host path '${raw}': symlink target must be a directory`,
+          );
+        }
+        resolvedLeaf = real;
+      }
+    } else if (isLeaf && !st.isDirectory()) {
+      throw new Error(`Invalid device socket mount host path '${raw}': must be a directory`);
+    }
+  }
+  return resolvedLeaf ?? normalized;
+}
+export function isSafeMpsHostPath(raw: string): boolean {
+  try {
+    validateMpsHostPath(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+export function validateDeviceSocketMount(mount: P.DeviceSocketMount): ValidatedDeviceSocketMount {
+  const hostPath = validateMpsHostPath(mount.hostPath);
+  const rawContainer = mount.containerPath.trim();
+  if (
+    !rawContainer ||
+    rawContainer.includes("\0") ||
+    rawContainer.includes(":") ||
+    !rawContainer.startsWith("/")
+  ) {
+    throw new Error(`Invalid device socket mount container path: ${mount.containerPath}`);
+  }
+  const containerSegs = rawContainer.split("/").filter(Boolean);
+  if (containerSegs.length === 0 || containerSegs.some((seg) => seg === ".." || seg === ".")) {
+    throw new Error(`Invalid device socket mount container path: ${mount.containerPath}`);
+  }
+  const containerPath = path.posix.normalize(rawContainer).replace(/\/+$/, "") || "/";
+  if (!SAFE_MPS_CONTAINER_DIR_RE.test(containerPath)) {
+    throw new Error(
+      `Forbidden device socket mount container path '${mount.containerPath}' (must target /run/nvidia-mps)`,
+    );
+  }
+  return { hostPath, containerPath, readOnly: mount.readOnly === true };
 }
 export type ValidatedCacheMount = R<{
   volumeName: string;
@@ -370,6 +477,19 @@ function buildCommonContainerFlags(s: P.ZoneSpec, o: R<B1>): { flags: string[]; 
         blockedCacheTargets.add(path.posix.normalize(tgt).replace(/\/+$/, ""));
       a.push("-v", `${src}:${tgt}:ro`);
     }
+  }
+  const seenSocketTargets = new Set<string>();
+  for (const sm of s.deviceSocketMounts ?? []) {
+    const validated = validateDeviceSocketMount(sm);
+    if (seenSocketTargets.has(validated.containerPath)) {
+      throw new Error(`Duplicate device socket mount path: ${validated.containerPath}`);
+    }
+    seenSocketTargets.add(validated.containerPath);
+    blockedCacheTargets.add(validated.containerPath);
+    a.push(
+      "-v",
+      `${validated.hostPath}:${validated.containerPath}:${validated.readOnly ? "ro" : "rw"}`,
+    );
   }
   const seenCacheTargets = new Set<string>();
   for (const cm of s.cacheMounts ?? []) {
@@ -570,6 +690,10 @@ export function createWallContainerPlugin(opts?: WallContainerOptions): Containe
       if (tgt.startsWith("/")) {
         blockedCacheTargets.add(path.posix.normalize(tgt).replace(/\/+$/, ""));
       }
+    }
+    const validatedSocketMounts = (spec.deviceSocketMounts ?? []).map(validateDeviceSocketMount);
+    for (const sm of validatedSocketMounts) {
+      blockedCacheTargets.add(sm.containerPath);
     }
     const validatedCacheMounts = (spec.cacheMounts ?? []).map((cm) =>
       validateCacheMount(cm, blockedCacheTargets),
@@ -847,12 +971,29 @@ function rewriteEnvForHostCacheMounts(
   return next;
 }
 
+function prepareHostDeviceSocketFallback(spec: P.ZoneSpec): readonly HostCacheFallbackMapping[] {
+  if (!spec.deviceSocketMounts?.length) return [];
+  const seenTargets = new Set<string>();
+  const mappings: HostCacheFallbackMapping[] = [];
+  for (const sm of spec.deviceSocketMounts) {
+    const validated = validateDeviceSocketMount(sm);
+    if (seenTargets.has(validated.containerPath)) {
+      throw new Error(`Duplicate device socket mount path: ${validated.containerPath}`);
+    }
+    seenTargets.add(validated.containerPath);
+    mappings.push({ mountPath: validated.containerPath, hostDir: validated.hostPath });
+  }
+  return mappings;
+}
+
 export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugin {
   const id = opts?.id ?? "wall-host";
   const createZone = async (s: P.ZoneSpec) => {
+    const socketMappings = prepareHostDeviceSocketFallback(s);
     const cacheMappings = await prepareHostCacheFallback(s);
+    const hostMappings = [...socketMappings, ...cacheMappings];
     return makeZone(s, (a, o) => {
-      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, cacheMappings);
+      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, hostMappings);
       const env = scrubHostEnv(s.scratchDir, rewrittenExtra, s.envAllowlist, opts?.allowedHostEnv);
       const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
       return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });
@@ -874,9 +1015,11 @@ export function createHostWallPlugin(opts?: WallHostOptions): ContainerWallPlugi
 export function createHostTestWallPlugin(opts?: HostTestWallOptions): ContainerWallPlugin {
   const [id, fp] = [opts?.id ?? "wall-host-test", opts?.failProbe];
   const createZone = async (s: P.ZoneSpec) => {
+    const socketMappings = prepareHostDeviceSocketFallback(s);
     const cacheMappings = await prepareHostCacheFallback(s);
+    const hostMappings = [...socketMappings, ...cacheMappings];
     return makeZone(s, (a, o) => {
-      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, cacheMappings);
+      const rewrittenExtra = rewriteEnvForHostCacheMounts(o?.env, hostMappings);
       const env = scrubHostEnv(s.scratchDir, rewrittenExtra, s.envAllowlist, opts?.allowedHostEnv);
       const timeoutMs = o?.timeoutMs ?? s.limits.timeoutMs;
       return spawnInProcessGroup(a, { ...o, cwd: s.workspaceDir, env, timeoutMs });

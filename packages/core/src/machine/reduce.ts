@@ -3,9 +3,11 @@ import { buildEventPublishEffect, type Effect, liveEffect, type ReduceResult } f
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
 import * as GF from "./goal-frontier.ts";
 import * as I from "./ideas.ts";
+import * as R from "./resources.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
 import {
+  ANSWER_GRADE_RANK,
   DEFAULT_CANCEL_GRACE_MS,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
   MAX_CAMPAIGN_REVISIONS,
@@ -125,43 +127,135 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
   if (!m || m.status === "retired") return noop(s);
   const status = m.status === "offline" ? "online" : m.status;
   const { devices: telemetry, activeJobs } = ev;
-  const upd: S.MachineState = {
+  const bootRestarted = m.bootId !== undefined && ev.bootId !== undefined && ev.bootId !== m.bootId;
+  const nextBootId = ev.bootId ?? m.bootId;
+  let upd: S.MachineState = {
     ...m,
     status,
     telemetry,
     reportedActiveJobs: activeJobs,
     lastHeartbeatAt: now,
+    ...(nextBootId !== undefined ? { bootId: nextBootId } : {}),
     ...(ev.runtimeCapabilities !== undefined
       ? { runtimeCapabilities: ev.runtimeCapabilities }
       : {}),
     ...(ev.artifacts !== undefined ? { artifacts: ev.artifacts } : {}),
   };
   const hbLive = liveEffect(`machine.${m.machineId}`, { ...ev, status });
+
+  let seq = s.seq;
+  let jobs = s.jobs;
+  let attempts = s.attempts;
+  let runs = s.runs;
+  let ideas = s.ideas;
+  const stored: StoredEvent[] = [];
+  const pubs: Effect[] = [];
+  const extraEffects: Effect[] = [];
+
+  if (bootRestarted) {
+    const reportedSet = new Set(activeJobs);
+    const lostJobs = Object.values(jobs).filter(
+      (j) => j.machineId === m.machineId && j.status !== "finished" && !reportedSet.has(j.jobId),
+    );
+    if (lostJobs.length > 0) {
+      const lostIds = new Set(lostJobs.map((j) => j.jobId));
+      upd = { ...upd, activeJobs: upd.activeJobs.filter((id) => !lostIds.has(id)) };
+      for (const j of lostJobs) {
+        seq += 1;
+        const finEv: PersistedDomainEvent = {
+          type: "job.finished",
+          jobId: j.jobId,
+          machineId: j.machineId,
+          runId: j.runId,
+          outcome: "cancelled",
+          error: "runner_restarted",
+        };
+        const stEv: StoredEvent = { seq, at: now, event: finEv };
+        stored.push(stEv);
+        pubs.push(buildEventPublishEffect(stEv, j.runId));
+        jobs = S.put(jobs, j.jobId, {
+          ...j,
+          status: "finished",
+          outcome: "cancelled",
+          error: "runner_restarted",
+        });
+        const abortedAtt = abortSubmittedAttempt(attempts, j, "cancelled", "runner_restarted");
+        if (abortedAtt) {
+          attempts = S.put(attempts, abortedAtt.attemptId, abortedAtt);
+          const rCur = runs[j.runId];
+          if (rCur?.pendingAudits[abortedAtt.attemptId] !== undefined) {
+            const { [abortedAtt.attemptId]: _dropA, ...pendingAudits } = rCur.pendingAudits;
+            runs = S.put(runs, j.runId, { ...rCur, pendingAudits });
+          }
+          if (abortedAtt.ideaId) {
+            const linked = ideas[abortedAtt.ideaId];
+            if (
+              linked &&
+              linked.runId === j.runId &&
+              linked.status === "claimed" &&
+              (abortedAtt.ideaClaimToken === undefined ||
+                linked.claimToken === abortedAtt.ideaClaimToken)
+            ) {
+              seq += 1;
+              const relEv: PersistedDomainEvent = {
+                type: "idea.released",
+                runId: j.runId,
+                ideaId: linked.ideaId,
+                ...(linked.claimToken !== undefined ? { claimToken: linked.claimToken } : {}),
+                reason: "runner_restarted",
+                infra: true,
+              };
+              const relSt: StoredEvent = { seq, at: now, event: relEv };
+              stored.push(relSt);
+              pubs.push(buildEventPublishEffect(relSt, j.runId));
+              ideas = applyIdeaReleasedMap(ideas, linked, now, "runner_restarted", true);
+            }
+          }
+        }
+        extraEffects.push(
+          liveEffect(
+            `run.${j.runId}.job`,
+            { type: "job.runner_restarted", jobId: j.jobId, machineId: j.machineId },
+            j.runId,
+            S.isPublicLiveRun(runs[j.runId]),
+          ),
+        );
+      }
+    }
+  }
+
+  let cur: S.ControlState = {
+    ...s,
+    seq,
+    lastNow: Math.max(s.lastNow, now),
+    machines: S.put(s.machines, upd.machineId, upd),
+    jobs,
+    attempts,
+    runs,
+    ideas,
+  };
+
   const cameOnline = m.status === "offline" && status === "online";
   if (cameOnline && S.isMachineEligible(upd)) {
-    let seq = s.seq;
-    const ctx: B.BreakerCtx = { state: s, now, nextSeq: () => (seq += 1) };
+    const ctx: B.BreakerCtx = { state: cur, now, nextSeq: () => (seq += 1) };
     const drained = applyMachineUpdate(ctx, upd);
     if (drained.synJobs.length > 0) {
-      const next: S.ControlState = {
-        ...drained.state,
-        seq,
-        lastNow: Math.max(s.lastNow, now),
-      };
-      const stored: StoredEvent[] = [];
-      const pubs: Effect[] = [];
+      cur = { ...drained.state, seq, lastNow: Math.max(cur.lastNow, now) };
       for (const item of drained.synJobs) {
         const stEv: StoredEvent = { seq: item.seq, at: now, event: item.event };
         stored.push(stEv);
         pubs.push(buildEventPublishEffect(stEv, item.job.runId));
       }
-      const projections = S.diffProjections(s, next);
-      const pg: Effect = { kind: "persist_pg", events: stored, projections };
-      return { state: next, effects: [pg, ...pubs, ...drained.effects, hbLive] };
+      extraEffects.push(...drained.effects);
     }
   }
-  const next = { ...S.mergeState(s, { m: upd }), lastNow: Math.max(s.lastNow, now) };
-  return { state: next, effects: [hbLive] };
+
+  if (stored.length > 0) {
+    const projections = S.diffProjections(s, cur);
+    const pg: Effect = { kind: "persist_pg", events: stored, projections };
+    return { state: cur, effects: [pg, ...pubs, ...extraEffects, hbLive] };
+  }
+  return { state: cur, effects: [hbLive] };
 }
 
 type TickEv = Extract<DomainEvent, { readonly type: "clock.tick" }>;
@@ -322,6 +416,33 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
       }
     }
 
+    // Pause-safe Research non-terminal wrap-up trigger (persisted via tickStored + persist_pg)
+    if (r.mode === "research" && r.status === "running" && r.researchProgressClock !== undefined) {
+      const wrap = B.canWrapUpResearch({ ideas }, r, t);
+      if (wrap.canWrapUp && wrap.reason) {
+        seq += 1;
+        const wrapEv: PersistedDomainEvent = {
+          type: "research.wrap_up_requested",
+          runId: r.runId,
+          reason: wrap.reason,
+          activeElapsedMs: wrap.activeElapsedMs,
+        };
+        const stEv: StoredEvent = { seq, at: t, event: wrapEv };
+        tickStored.push(stEv);
+        tickPubs.push(buildEventPublishEffect(stEv, r.runId));
+        r = {
+          ...r,
+          researchProgressClock: {
+            ...r.researchProgressClock,
+            activeElapsedMs: wrap.activeElapsedMs,
+            lastResumedAt: t,
+            wrapUpRequestedAt: t,
+          },
+        };
+        effects.push(liveEffect(`run.${r.runId}.research`, wrapEv, r.runId, S.isPublicLiveRun(r)));
+      }
+    }
+
     if (r !== r0) runs = S.put(runs, r.runId, r);
   }
   // Expired idea claim leases -> persisted synthetic idea.released via tickStored + persist_pg
@@ -463,6 +584,10 @@ function resolveNeedRun(
       (n) => n.needId !== prev.needId && n.runId === run.runId && isBlockingRunNeed(n),
     );
     if (hasOtherBlockingNeed) return { ...run, infraCrashStreak: 0, lanes };
+    const nextClock =
+      run.mode === "research" && run.status !== "running" && run.researchProgressClock
+        ? B.resumeResearchClock(run.researchProgressClock, now)
+        : run.researchProgressClock;
     return {
       ...run,
       status: "running",
@@ -470,6 +595,7 @@ function resolveNeedRun(
       advisorsPaused: false,
       infraCrashStreak: 0,
       lanes,
+      ...(nextClock ? { researchProgressClock: nextClock } : {}),
     };
   }
   if (kind === "audit_hold" || kind === "audit_timeout") {
@@ -539,6 +665,9 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
   const resources = cleanPatch.resources
     ? { ...c0.resources, ...cleanPatch.resources }
     : c0.resources;
+  const parallelism = cleanPatch.parallelism
+    ? { ...c0.parallelism, ...cleanPatch.parallelism }
+    : c0.parallelism;
   const kb = cleanPatch.kb ? { ...c0.kb, ...cleanPatch.kb } : c0.kb;
   const models =
     cleanPatch.models !== undefined
@@ -548,6 +677,7 @@ function applyRunConfigPatch(run: S.RunState, patch: T.RunConfigPatch): S.RunSta
   const rest = {
     ...(caps && { caps }),
     ...(resources && { resources }),
+    ...(parallelism && { parallelism }),
     ...(kb && { kb }),
     ...(models && { models }),
   };
@@ -658,6 +788,24 @@ function reducePersisted(
               },
             ]
           : undefined;
+      const researchQuestions = e.researchQuestions?.map((q) => ({
+        ...q,
+        grade: q.grade ?? ("unanswered" as const),
+      }));
+      const researchProgressClock: T.ResearchProgressClock | undefined =
+        mode === "research"
+          ? {
+              activeElapsedMs: 0,
+              ...(status === "running" ? { lastResumedAt: now } : {}),
+              lastProgressAt: now,
+              ...(e.researchMinDurationMs !== undefined
+                ? { minDurationMs: e.researchMinDurationMs }
+                : {}),
+              ...(e.researchNoProgressCooldownMs !== undefined
+                ? { noProgressCooldownMs: e.researchNoProgressCooldownMs }
+                : {}),
+            }
+          : undefined;
       const d = {
         pendingRejudges: [],
         lanes: {},
@@ -673,6 +821,17 @@ function reducePersisted(
         ...(e.repoId !== undefined ? { repoId: e.repoId } : {}),
         ...(e.remoteUrl !== undefined ? { remoteUrl: e.remoteUrl } : {}),
         ...(e.devicePool !== undefined ? { devicePool: e.devicePool } : {}),
+        ...(e.gitMode !== undefined ? { gitMode: e.gitMode } : {}),
+        ...(e.gitPreflight !== undefined ? { gitPreflight: e.gitPreflight } : {}),
+        ...(e.parentRunId !== undefined ? { parentRunId: e.parentRunId } : {}),
+        ...(e.parentHandoffRef !== undefined ? { parentHandoffRef: e.parentHandoffRef } : {}),
+        ...(e.workflowGroupId !== undefined ? { workflowGroupId: e.workflowGroupId } : {}),
+        ...(researchQuestions !== undefined ? { researchQuestions } : {}),
+        ...(e.researchTargetGrade !== undefined
+          ? { researchTargetGrade: e.researchTargetGrade }
+          : {}),
+        ...(researchProgressClock !== undefined ? { researchProgressClock } : {}),
+        ...(mode === "hill_climb" ? { consecutiveFailedAttempts: 0 } : {}),
         ...(initRevs ? { campaignRevisions: initRevs } : {}),
       };
       return fin("status", { p: { r: { ...a, ...b, ...c, ...d } } });
@@ -698,16 +857,30 @@ function reducePersisted(
             lastInvalidHash: undefined,
           });
         }
+        const nextClock =
+          run.mode === "research" && run.status !== "running" && run.researchProgressClock
+            ? B.resumeResearchClock(run.researchProgressClock, now)
+            : run.researchProgressClock;
         nextRun = {
           ...nextRun,
           startedAt: run.startedAt ?? now,
           advisorsPaused: false,
           infraCrashStreak: 0,
           lanes,
+          ...(nextClock ? { researchProgressClock: nextClock } : {}),
         };
       } else {
         const { teacherRun: _dropTeacher, ...nonRunningRest } = nextRun;
-        nextRun = nonRunningRest;
+        const pausedClock =
+          run.mode === "research" &&
+          run.status === "running" &&
+          nonRunningRest.researchProgressClock
+            ? B.pauseResearchClock(nonRunningRest.researchProgressClock, now)
+            : nonRunningRest.researchProgressClock;
+        nextRun = {
+          ...nonRunningRest,
+          ...(pausedClock ? { researchProgressClock: pausedClock } : {}),
+        };
         if (S.isTerminalRunStatus(e.status)) {
           const { promotionSweepInFlightAttemptId: _dropSweep, ...termRest } = nextRun;
           nextRun = { ...termRest, pendingAudits: {} };
@@ -876,7 +1049,10 @@ function reducePersisted(
       const builtNextRun: S.RunState = {
         ...withoutCarry,
         ...(epochBumped
-          ? { pendingAudits: {} }
+          ? {
+              pendingAudits: {},
+              ...(run.mode === "hill_climb" ? { consecutiveFailedAttempts: 0 } : {}),
+            }
           : patched.championAttemptId !== undefined
             ? { championAttemptId: patched.championAttemptId }
             : {}),
@@ -980,6 +1156,15 @@ function reducePersisted(
       );
       return fin("directive", { p: { r: { ...run, activeDirectives: dirs } } });
     }
+    case "run.handoff_recorded": {
+      if (!run) return noop(s);
+      const nextRun: S.RunState = {
+        ...run,
+        handoffRef: e.handoffRef,
+        ...(e.handoffSummary !== undefined ? { handoffSummary: e.handoffSummary } : {}),
+      };
+      return fin("handoff", { p: { r: nextRun } });
+    }
     case "run.bootstrap_proposed": {
       if (!run || (run.status !== "bootstrapping" && run.status !== "awaiting_confirmation"))
         return noop(s);
@@ -1056,6 +1241,10 @@ function reducePersisted(
               },
             ].slice(-MAX_CAMPAIGN_REVISIONS)
           : patched.campaignRevisions;
+      const confirmedClock =
+        patched.mode === "research" && patched.researchProgressClock
+          ? B.resumeResearchClock(patched.researchProgressClock, now)
+          : patched.researchProgressClock;
       return fin("status", {
         p: {
           r: {
@@ -1068,6 +1257,7 @@ function reducePersisted(
             campaignYaml: e.yaml,
             campaignRevision: nextRev,
             judgeEpoch: nextEpoch,
+            ...(confirmedClock ? { researchProgressClock: confirmedClock } : {}),
             ...(e.judgeContractDigest !== undefined
               ? { judgeContractDigest: e.judgeContractDigest }
               : {}),
@@ -1184,6 +1374,7 @@ function reducePersisted(
         wallPassed: e.passed,
         wallProofDigest: e.proofDigest,
         ...(e.detail !== undefined ? { wallDetail: e.detail } : {}),
+        ...(e.devices !== undefined ? { devices: e.devices } : {}),
         ...(e.deviceProbes !== undefined ? { deviceProbes: e.deviceProbes } : {}),
         ...(e.runtimeCapabilities !== undefined
           ? { runtimeCapabilities: e.runtimeCapabilities }
@@ -1215,6 +1406,13 @@ function reducePersisted(
       const m = s.machines[e.machineId];
       const machineOk = replayingPersisted ? m !== undefined : S.isMachineEligible(m);
       if (!run || !m || !machineOk || s.jobs[e.jobId]) return noop(s);
+      if (
+        !replayingPersisted &&
+        e.resourceLease !== undefined &&
+        !R.canAdmitJobOnMachine(s, m, e.resourceLease).ok
+      ) {
+        return noop(s);
+      }
       const a = e.attemptId ? s.attempts[e.attemptId] : undefined;
       const {
         jobId,
@@ -1229,6 +1427,7 @@ function reducePersisted(
         executionRole,
         cacheMounts,
         cleanRoom,
+        resourceLease,
       } = e;
       const s1 = { jobId, runId, attemptId, laneId: e.laneId ?? a?.laneId, deviceIds, kind };
       const spec = {
@@ -1239,6 +1438,7 @@ function reducePersisted(
         ...(executionRole !== undefined ? { executionRole } : {}),
         ...(cacheMounts !== undefined ? { cacheMounts } : {}),
         ...(cleanRoom !== undefined ? { cleanRoom } : {}),
+        ...(resourceLease !== undefined ? { resourceLease } : {}),
       };
       const activeJobs = m.activeJobs.includes(jobId) ? m.activeJobs : [...m.activeJobs, jobId];
       const rUpd =
@@ -1521,6 +1721,15 @@ function reducePersisted(
         }
       }
       const o = verdict.outcome;
+      if (
+        r.mode === "hill_climb" &&
+        !S.isTerminalRun(r) &&
+        rejudgeOf === undefined &&
+        (judgeEpoch ?? 1) === (r.judgeEpoch ?? 1) &&
+        o !== "improve"
+      ) {
+        r = { ...r, consecutiveFailedAttempts: (r.consecutiveFailedAttempts ?? 0) + 1 };
+      }
       const cand = o === "improve" || (run.mode === "goal" && o === "pass");
       if (cand) {
         r = B.pushAdvisor(r, { role: "auditor", reason: "candidate_audit", now, tid }, extra);
@@ -1605,6 +1814,7 @@ function reducePersisted(
           ? { promotionSweepInFlightAttemptId: prevSweep }
           : {}),
         championAttemptId: attemptId,
+        ...(run.mode === "hill_climb" ? { consecutiveFailedAttempts: 0 } : {}),
         pendingAudits,
       };
       const policy = r.config.gitPolicy;
@@ -1911,6 +2121,108 @@ function reducePersisted(
         ...(synEvents.length ? { synEvents } : {}),
       });
     }
+    case "research.question_proposed": {
+      if (!run || S.isTerminalRun(run) || run.mode !== "research") return noop(s);
+      const q = e.question;
+      if (run.researchQuestions?.some((existing) => existing.id === q.id)) return noop(s);
+      if (S.hasOpenNeed(s, e.runId, "research_question_proposal", { questionId: q.id })) {
+        return noop(s);
+      }
+      const synNeeds: B.SyntheticNeed[] = [];
+      if (!replayingPersisted) {
+        const needSeq = ctx.nextSeq();
+        const needId = e.needId ?? `need:${e.runId}:research_question_proposal:${needSeq}`;
+        const summary = e.summary ?? `Proposed research question (${q.id}): ${q.text}`;
+        const scope: T.NeedScope = { questionId: q.id };
+        const need: S.NeedState = {
+          needId,
+          runId: e.runId,
+          kind: "research_question_proposal",
+          scope,
+          summary,
+          status: "open",
+          openedAt: now,
+          questionProposal: { ...q, grade: q.grade ?? "unanswered" },
+        };
+        synNeeds.push({
+          seq: needSeq,
+          need,
+          event: {
+            type: "need.opened",
+            needId,
+            runId: e.runId,
+            kind: "research_question_proposal",
+            scope,
+            summary,
+            questionProposal: need.questionProposal,
+          },
+        });
+      }
+      return fin("research", { ...(synNeeds.length ? { syn: synNeeds } : {}) });
+    }
+    case "research.grade_updated": {
+      if (!run || S.isTerminalRun(run) || run.mode !== "research") return noop(s);
+      const prevQuestions = run.researchQuestions ?? [];
+      let found = false;
+      let targetGrade: T.AnswerGrade = run.researchTargetGrade ?? "solid";
+      let gradeImproved = false;
+      const nextQuestions = prevQuestions.map((q) => {
+        if (q.id !== e.questionId) return q;
+        found = true;
+        targetGrade = q.targetGrade ?? targetGrade;
+        if (ANSWER_GRADE_RANK[e.grade] > ANSWER_GRADE_RANK[q.grade ?? "unanswered"]) {
+          gradeImproved = true;
+        }
+        return { ...q, grade: e.grade };
+      });
+      const prevHyp = run.hypotheses[e.questionId];
+      if (!found && !prevHyp) return noop(s);
+      const meetsTarget = ANSWER_GRADE_RANK[e.grade] >= ANSWER_GRADE_RANK[targetGrade];
+      const nextHypStatus: S.HypothesisStatus = meetsTarget
+        ? "settled"
+        : prevHyp?.status === "stalled"
+          ? "stalled"
+          : "active";
+      const nextHyps =
+        prevHyp !== undefined
+          ? S.put(run.hypotheses, e.questionId, {
+              ...prevHyp,
+              status: nextHypStatus,
+            })
+          : run.hypotheses;
+      const nextClock = run.researchProgressClock
+        ? {
+            ...run.researchProgressClock,
+            lastProgressAt:
+              gradeImproved || !found ? now : run.researchProgressClock.lastProgressAt,
+          }
+        : undefined;
+      const nextRun: S.RunState = {
+        ...run,
+        ...(found ? { researchQuestions: nextQuestions } : {}),
+        ...(nextHyps !== run.hypotheses ? { hypotheses: nextHyps } : {}),
+        ...(nextClock ? { researchProgressClock: nextClock } : {}),
+      };
+      return fin("research", { p: { r: nextRun } });
+    }
+    case "research.wrap_up_requested": {
+      if (!run || S.isTerminalRun(run) || run.mode !== "research") return noop(s);
+      const baseClock = run.researchProgressClock ?? {
+        activeElapsedMs: e.activeElapsedMs,
+        lastResumedAt: now,
+        lastProgressAt: now,
+      };
+      const nextRun: S.RunState = {
+        ...run,
+        researchProgressClock: {
+          ...baseClock,
+          activeElapsedMs: e.activeElapsedMs,
+          ...(baseClock.lastResumedAt !== undefined ? { lastResumedAt: now } : {}),
+          wrapUpRequestedAt: now,
+        },
+      };
+      return fin("research", { p: { r: nextRun } });
+    }
     case "advisor.completed": {
       if (!run) return noop(s);
       const cur = run.activeDirectives;
@@ -1950,7 +2262,7 @@ function reducePersisted(
     }
     case "need.opened": {
       if (!run || s.needs[e.needId]) return noop(s);
-      const { needId, runId, kind, scope, summary, deadlineAt } = e;
+      const { needId, runId, kind, scope, summary, deadlineAt, questionProposal } = e;
       const base = {
         needId,
         runId,
@@ -1958,6 +2270,7 @@ function reducePersisted(
         scope,
         summary,
         ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+        ...(questionProposal !== undefined ? { questionProposal } : {}),
       };
       const aid = scope.attemptId;
       const hold = kind === "audit_hold" || kind === "audit_timeout" || kind === "approval";
@@ -2013,8 +2326,95 @@ function reducePersisted(
         att && att.pendingNeedId === prev.needId
           ? { ...att, pendingNeedId: undefined, status: st }
           : undefined;
-      const r = nr && unstall ? resolveNeedRun(s, nr, prev, resolution, now) : undefined;
-      return fin("need", { p: { n, a, r }, rid: prev.runId });
+      let r = nr && unstall ? resolveNeedRun(s, nr, prev, resolution, now) : undefined;
+      const synEvents: B.SyntheticEvent[] = [];
+      let nextIdeas = s.ideas;
+      if (
+        nr &&
+        !S.isTerminalRun(nr) &&
+        nr.mode === "hill_climb" &&
+        (prev.kind === "audit_hold" || prev.kind === "audit_timeout") &&
+        !rel &&
+        att &&
+        att.pendingNeedId === prev.needId
+      ) {
+        const curR = r ?? nr;
+        r = { ...curR, consecutiveFailedAttempts: (curR.consecutiveFailedAttempts ?? 0) + 1 };
+      }
+      if (
+        nr &&
+        !S.isTerminalRun(nr) &&
+        prev.kind === "research_question_proposal" &&
+        resolution === "approve" &&
+        prev.questionProposal
+      ) {
+        const q = prev.questionProposal;
+        const curR = r ?? nr;
+        const prevQuestions = curR.researchQuestions ?? [];
+        const hasQ = prevQuestions.some((existing) => existing.id === q.id);
+        const nextQuestions = hasQ
+          ? prevQuestions
+          : [...prevQuestions, { ...q, grade: q.grade ?? ("unanswered" as const) }];
+        const nextClock = curR.researchProgressClock
+          ? (() => {
+              const { wrapUpRequestedAt: _clearWrap, ...clockRest } = curR.researchProgressClock;
+              return { ...clockRest, lastProgressAt: now };
+            })()
+          : undefined;
+        r = {
+          ...curR,
+          researchQuestions: nextQuestions,
+          ...(nextClock ? { researchProgressClock: nextClock } : {}),
+        };
+        if (!replayingPersisted) {
+          const ideaSeq = ctx.nextSeq();
+          const ideaId = `idea:${prev.runId}:${ideaSeq}`;
+          const title = q.text.trim().slice(0, I.MAX_IDEA_TITLE_CHARS) || q.id;
+          const payload: I.ResearchIdeaPayload = { mode: "research", questionId: q.id };
+          const provenance: I.IdeaProvenance = {
+            producerKind: "owner",
+            producerId: actor.principalId,
+            actor,
+          };
+          const dedupeKey = I.computeIdeaDedupeKey("research", title, payload);
+          const endorser = I.ideaEndorserKey(provenance);
+          synEvents.push({
+            seq: ideaSeq,
+            runId: prev.runId,
+            event: {
+              type: "idea.enqueued",
+              runId: prev.runId,
+              ideaId,
+              title,
+              priority: "high",
+              payload,
+              provenance,
+              dedupeKey,
+            },
+          });
+          const idea: I.IdeaState = {
+            ideaId,
+            runId: prev.runId,
+            title,
+            priority: "high",
+            status: "queued",
+            payload,
+            provenance,
+            dedupeKey,
+            endorsements: 1,
+            endorsedBy: [endorser],
+            enqueuedAt: now,
+            updatedAt: now,
+            releaseRetries: 0,
+          };
+          nextIdeas = S.put(nextIdeas, ideaId, idea);
+        }
+      }
+      return fin("need", {
+        p: { n, a, r, ...(nextIdeas !== s.ideas ? { ideas: nextIdeas } : {}) },
+        rid: prev.runId,
+        ...(synEvents.length ? { synEvents } : {}),
+      });
     }
     case "git.sync_finished": {
       if (!run) return noop(s);

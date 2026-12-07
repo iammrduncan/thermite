@@ -11,6 +11,7 @@ export const DOMAIN_EVENT_TYPES = [
   "run.aa_calibrated",
   "run.frontier_updated",
   "run.directive_added",
+  "run.handoff_recorded",
   "run.bootstrap_proposed",
   "run.bootstrap_failed",
   "run.bootstrap_confirmed",
@@ -39,6 +40,9 @@ export const DOMAIN_EVENT_TYPES = [
   "teacher.timed_out",
   "planner.epoch_completed",
   "research.round_recorded",
+  "research.question_proposed",
+  "research.grade_updated",
+  "research.wrap_up_requested",
   "advisor.completed",
   "advisor.failed",
   "audit.timed_out",
@@ -117,6 +121,15 @@ export type DomainEvent =
         repoId?: string;
         remoteUrl?: string;
         devicePool?: string;
+        gitMode?: T.RunGitMode;
+        gitPreflight?: T.GitPreflightResult;
+        parentRunId?: string;
+        parentHandoffRef?: string;
+        workflowGroupId?: string;
+        researchQuestions?: readonly T.ResearchQuestionSpec[];
+        researchTargetGrade?: T.AnswerGrade;
+        researchMinDurationMs?: number;
+        researchNoProgressCooldownMs?: number;
         actor?: ActorRef;
       }
     >
@@ -188,6 +201,14 @@ export type DomainEvent =
       }
     >
   | REv<
+      "run.handoff_recorded",
+      {
+        handoffRef: string;
+        handoffSummary?: string;
+        handoff?: T.CampaignHandoffV1;
+      }
+    >
+  | REv<
       "run.bootstrap_proposed",
       { proposal: T.BootstrapProposal; model?: T.AttemptModelProvenance }
     >
@@ -236,6 +257,7 @@ export type DomainEvent =
       {
         devices: Tels;
         activeJobs: readonly string[];
+        bootId?: string;
         runtimeCapabilities?: T.MachineRuntimeCapabilities;
         artifacts?: readonly T.MachineArtifactInfo[];
       }
@@ -246,6 +268,7 @@ export type DomainEvent =
         passed: boolean;
         proofDigest: string;
         detail?: string;
+        devices?: Devs;
         deviceProbes?: readonly T.MachineDeviceProbe[];
         runtimeCapabilities?: T.MachineRuntimeCapabilities;
         artifacts?: readonly T.MachineArtifactInfo[];
@@ -365,6 +388,30 @@ export type DomainEvent =
     >
   | REv<"planner.epoch_completed", Plan>
   | REv<"research.round_recorded", ResRound>
+  | REv<
+      "research.question_proposed",
+      {
+        question: T.ResearchQuestionSpec;
+        needId?: string;
+        summary?: string;
+      }
+    >
+  | REv<
+      "research.grade_updated",
+      {
+        questionId: string;
+        grade: T.AnswerGrade;
+        rationale?: string;
+        judgePlugin?: string;
+      }
+    >
+  | REv<
+      "research.wrap_up_requested",
+      {
+        reason: "target_grades_met" | "no_progress_cooldown";
+        activeElapsedMs: number;
+      }
+    >
   | REv<"advisor.completed", Adv & { directives?: readonly T.ScopedDirective[] }>
   | REv<
       "advisor.failed",
@@ -376,12 +423,13 @@ export type DomainEvent =
       }
     >
   | AEv<"audit.timed_out", { role: T.AdvisorRole; action: T.AuditTimeoutAction }>
-  | REv<"need.opened", NeedOp & { deadlineAt?: number }>
+  | REv<"need.opened", NeedOp & { deadlineAt?: number; questionProposal?: T.ResearchQuestionSpec }>
   | R<NeedRes & NeedRes2>
   | REv<"git.sync_finished", Omit<T.GitSyncStatus, "syncedAt">>
   | REv<"usage.recorded", UsageRec>
   | R<{ type: "clock.tick"; now: number; skipHeartbeatExpiry?: boolean }>;
 
+export type MachineHeartbeat = Extract<DomainEvent, { readonly type: "machine.heartbeat" }>;
 export type EphemeralDomainEvent = Extract<DomainEvent, { readonly type: EphemeralEventType }>;
 export type PersistedDomainEvent = Exclude<DomainEvent, EphemeralDomainEvent>;
 export type StoredEvent = R<{ seq: number; at: number; event: PersistedDomainEvent }>;

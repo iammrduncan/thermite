@@ -4,12 +4,16 @@ import {
   type AttemptState,
   type CampaignRuntimeMount,
   type DeviceInfo,
+  type DeviceTelemetry,
   type DomainEvent,
+  type FractionalCapabilities,
+  type GpuIsolationMode,
   type JobOutcome,
   type JobState,
   type MachineArtifactSource,
   type ModeRuntimePolicy,
   type ModeRuntimeRequirements,
+  type PoolIsolationPreference,
   type RunMode,
   type RunState,
   type RuntimePrepareArtifactStage,
@@ -19,9 +23,17 @@ import {
 import type { Capability, PolicyGrant } from "../policy/index.ts";
 import type { HarnessPlugin, HarnessTool } from "./harness.ts";
 import type { KbPluginHooks } from "./kb.ts";
-import type { ReadOnlyMount, WallBoundary, WallPlugin } from "./wall.ts";
+import type { DeviceSocketMount, ReadOnlyMount, WallBoundary, WallPlugin } from "./wall.ts";
 
-export type { DeviceInfo, ModeRuntimePolicy, ModeRuntimeRequirements };
+export type {
+  DeviceInfo,
+  DeviceSocketMount,
+  FractionalCapabilities,
+  GpuIsolationMode,
+  ModeRuntimePolicy,
+  ModeRuntimeRequirements,
+  PoolIsolationPreference,
+};
 export { resolveModeRuntimeRequirements };
 
 type P<X> = Promise<X>;
@@ -48,12 +60,22 @@ export type DeviceRuntimeHints = R<{
   defaultMaxProcs?: number;
   notes?: string;
 }>;
+export type DeviceAllocateOptions = R<{
+  milliShare?: number;
+  memoryLimitMb?: number;
+  isolationPreference?: PoolIsolationPreference;
+  jobKind?: string;
+  exclusive?: boolean;
+}>;
 export type DeviceAllocation = R<{
   deviceIds: Strs;
   env: StrMap;
   containerDevices?: Strs;
   containerGroups?: Strs;
   readOnlyMounts?: readonly ReadOnlyMount[];
+  deviceSocketMounts?: readonly DeviceSocketMount[];
+  isolationMode?: GpuIsolationMode;
+  isolationNotice?: string;
   release(): P<void>;
 }>;
 export type DeviceSelfTestContext = R<{
@@ -233,12 +255,13 @@ export type PluginSql = {
 };
 type Dev1 = {
   probe(): P<readonly DeviceInfo[]>;
-  allocate(ids: Strs, jobId: string): P<DeviceAllocation>;
+  allocate(ids: Strs, jobId: string, opts?: DeviceAllocateOptions): P<DeviceAllocation>;
 };
 type Dev2 = {
-  checkDrained(ids: Strs): P<Drain>;
+  checkDrained(ids: Strs, opts?: DeviceAllocateOptions): P<Drain>;
   measure(s: MeasSpec, g: AbortSignal): P<MeasRes>;
   selfTest?(ctx: DeviceSelfTestContext): P<DeviceSelfTestReport>;
+  telemetry?(): P<readonly DeviceTelemetry[]>;
   readonly runtimeHints?: DeviceRuntimeHints;
 };
 export type DevicePlugin = IdVer & Dev1 & Dev2;
@@ -247,11 +270,35 @@ type Comp2 = { enroll(id: string, tok: string, u: string): P<{ machineId: string
 export type ComputePlugin = IdVer & Comp1 & Comp2 & { terminate(id: string): P<void> };
 type Cal1 = { ok: boolean; judgePlugin: string; judgeVersion: string; sampleCount: number };
 export type JudgeCalibrationReport = Cal1 & { falsePositiveRate?: number; detail?: string };
+export type JudgePluginKind = "statistical" | "deterministic" | "llm" | "decision_s1";
+export type JudgePluginCapabilities = R<{ canWriteText?: boolean }>;
+export type JudgeEvalRole = "statistical" | "reviewer" | "auditor";
+export type JudgeEvalEvidence = R<{
+  cumulativeDiff?: string;
+  incrementalDiff?: string;
+  changedFiles?: Strs;
+  stepDiagnostics?: readonly Row[];
+  goalChecks?: readonly Row[];
+  hiddenResults?: readonly Row[];
+  researchSummary?: string;
+}>;
 type Ev1 = { runId: string; attemptId: string; mode: RunMode };
-type Ev2 = { baselineMetrics?: NumMap; candidateMetrics?: NumMap; rejudgeOf?: string };
+type Ev2 = {
+  baselineMetrics?: NumMap;
+  candidateMetrics?: NumMap;
+  rejudgeOf?: string;
+  role?: JudgeEvalRole;
+  signal?: AbortSignal;
+  goalSpec?: R<Row>;
+  evidence?: JudgeEvalEvidence;
+};
 export type JudgeEvalContext = Ev1 & Ev2;
 type JudgeOut = { verdict: Verdict; judgePlugin: string; judgeVersion: string };
-type J1 = { calibrateAA(): P<JudgeCalibrationReport> };
+type J1 = {
+  readonly kind?: JudgePluginKind;
+  readonly capabilities?: JudgePluginCapabilities;
+  calibrateAA(): P<JudgeCalibrationReport>;
+};
 export type JudgePlugin = IdVer & J1 & { evaluate(ctx: JudgeEvalContext): P<JudgeOut> };
 export type CampaignProgressState = "met" | "failing" | "running" | "pending" | "info";
 type CItem1 = { id: string; label: string; state: CampaignProgressState; value?: string };

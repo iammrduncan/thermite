@@ -146,8 +146,55 @@ function summarizePoolAllocation(
   for (const r of openRuns) {
     const res = r.resources;
     if (!res) continue;
-    const slices = res.machines && res.machines.length > 0 ? res.machines : [res];
     let claimed = false;
+    if (res.pools && res.pools.length > 0) {
+      for (const p of res.pools) {
+        if (typeof p.cpuCores === "number" && Number.isFinite(p.cpuCores) && p.cpuCores > 0) {
+          cpuCores += p.cpuCores;
+          claimed = true;
+        }
+        if (typeof p.memoryMb === "number" && Number.isFinite(p.memoryMb) && p.memoryMb > 0) {
+          memoryMb += p.memoryMb;
+          claimed = true;
+        }
+        if (p.devices?.length) {
+          for (const d of p.devices) {
+            const share =
+              d.gpuMilliShare !== undefined ? d.gpuMilliShare / 1000 : (d.gpuShare ?? 1);
+            if (Number.isFinite(share) && share > 0) {
+              gpuCount += share;
+              claimed = true;
+            }
+            if (
+              typeof d.gpuMemoryMb === "number" &&
+              Number.isFinite(d.gpuMemoryMb) &&
+              d.gpuMemoryMb > 0
+            ) {
+              gpuMemoryMb += d.gpuMemoryMb;
+              claimed = true;
+            }
+          }
+        } else if (
+          typeof p.gpuShare === "number" &&
+          Number.isFinite(p.gpuShare) &&
+          p.gpuShare > 0
+        ) {
+          gpuCount += p.gpuShare;
+          claimed = true;
+        }
+        if (
+          typeof p.gpuMemoryMb === "number" &&
+          Number.isFinite(p.gpuMemoryMb) &&
+          p.gpuMemoryMb > 0
+        ) {
+          gpuMemoryMb += p.gpuMemoryMb;
+          claimed = true;
+        }
+      }
+      if (claimed) runCount += 1;
+      continue;
+    }
+    const slices = res.machines && res.machines.length > 0 ? res.machines : [res];
     for (const s of slices) {
       if (typeof s.cpuCores === "number" && Number.isFinite(s.cpuCores) && s.cpuCores > 0) {
         cpuCores += s.cpuCores;
@@ -265,6 +312,212 @@ export function formatDeviceCapabilities(device: Api.DeviceInfo): string {
     return c !== kindLower && !(kindLower !== "cpu" && c === "gpu");
   });
   return filtered.join(" · ");
+}
+
+export type MachineDeviceTelemetry = NonNullable<Api.MachineSummary["telemetry"]>[number];
+
+export type DeviceIsolationBadge = Readonly<{
+  mode: Api.GpuIsolationMode;
+  label: "MIG" | "MPS" | "Exclusive" | "UNISOLATED_GPU_SHARE";
+  tone: M.Tone;
+  title: string;
+}>;
+
+export function sliceBadgeToneClass(tone: M.Tone): string {
+  switch (tone) {
+    case "good":
+      return "border-good-edge bg-good-tint text-good";
+    case "working":
+      return "border-working-edge bg-working-tint text-working";
+    case "needs":
+      return "border-needs-edge bg-needs-tint text-needs";
+    case "wrong":
+      return "border-wrong-edge bg-wrong-tint text-wrong";
+    default:
+      return "border-border bg-sidebar text-soft";
+  }
+}
+
+export function getDeviceIsolationBadge(
+  device: Api.DeviceInfo,
+  telemetry?: MachineDeviceTelemetry,
+): DeviceIsolationBadge | null {
+  const isGpu =
+    device.kind.toLowerCase() !== "cpu" || Boolean(device.capabilities?.includes("gpu"));
+  const caps = device.fractionalCapabilities;
+  const activeMode = telemetry?.isolationMode;
+
+  if (activeMode === "mig") {
+    return { mode: "mig", label: "MIG", tone: "good", title: "Hardware MIG isolation" };
+  }
+  if (activeMode === "mps_soft") {
+    return {
+      mode: "mps_soft",
+      label: "MPS",
+      tone: "working",
+      title: caps?.notice ?? "NVIDIA MPS soft SM/VRAM cap (shared fault domain)",
+    };
+  }
+  if (activeMode === "unisolated_time_slice") {
+    return {
+      mode: "unisolated_time_slice",
+      label: "UNISOLATED_GPU_SHARE",
+      tone: "needs",
+      title:
+        caps?.notice ??
+        "UNISOLATED_GPU_SHARE: cooperative time-slicing only; zero hardware VRAM/SM enforcement",
+    };
+  }
+  if (activeMode === "exclusive") {
+    return {
+      mode: "exclusive",
+      label: "Exclusive",
+      tone: "good",
+      title: "Whole-device exclusive mode",
+    };
+  }
+  if (caps) {
+    if (caps.migInstance || caps.modes.includes("mig")) {
+      return { mode: "mig", label: "MIG", tone: "good", title: "Hardware MIG partition" };
+    }
+    if (caps.supported && caps.modes.includes("mps_soft")) {
+      return {
+        mode: "mps_soft",
+        label: "MPS",
+        tone: "working",
+        title: caps.notice ?? "NVIDIA MPS fractional sharing probed",
+      };
+    }
+    if (caps.supported && caps.modes.includes("unisolated_time_slice")) {
+      return {
+        mode: "unisolated_time_slice",
+        label: "UNISOLATED_GPU_SHARE",
+        tone: "needs",
+        title:
+          caps.notice ??
+          "UNISOLATED_GPU_SHARE: cooperative time-slicing only; zero hardware VRAM/SM enforcement",
+      };
+    }
+    return {
+      mode: "exclusive",
+      label: "Exclusive",
+      tone: "none",
+      title: "Whole-device exclusive mode",
+    };
+  }
+  if (isGpu) {
+    return {
+      mode: "exclusive",
+      label: "Exclusive",
+      tone: "none",
+      title: "Whole-device exclusive (no fractional capabilities probed)",
+    };
+  }
+  return null;
+}
+
+export function formatDeviceSliceLedger(
+  device: Api.DeviceInfo,
+  telemetry?: MachineDeviceTelemetry,
+): string {
+  const parts: string[] = [];
+  if (
+    telemetry?.allocatedMilliShare !== undefined &&
+    Number.isFinite(telemetry.allocatedMilliShare)
+  ) {
+    parts.push(`${Math.round(telemetry.allocatedMilliShare)}/1000m`);
+  } else if (device.fractionalCapabilities?.supported) {
+    parts.push("0/1000m");
+  }
+  if (
+    telemetry?.activeSlots !== undefined &&
+    Number.isFinite(telemetry.activeSlots) &&
+    telemetry.activeSlots > 0
+  ) {
+    const slots = Math.round(telemetry.activeSlots);
+    parts.push(`${slots} ${slots === 1 ? "slot" : "slots"}`);
+  }
+  return parts.join(" · ");
+}
+
+export function formatDeviceFreeMemory(telemetry?: MachineDeviceTelemetry): string {
+  if (
+    telemetry?.memoryFreeBytes !== undefined &&
+    Number.isFinite(telemetry.memoryFreeBytes) &&
+    telemetry.memoryFreeBytes > 0
+  ) {
+    const fmt = Api.formatBytes(telemetry.memoryFreeBytes);
+    return fmt ? `${fmt} free` : "";
+  }
+  return "";
+}
+
+export type MachineSliceLedgerSummary = Readonly<{
+  badges: readonly DeviceIsolationBadge[];
+  allocatedMilli: number;
+  totalMilli: number;
+  activeSlots: number;
+  freeBytes: number;
+  migChildCount: number;
+  hasSliceInfo: boolean;
+}>;
+
+export function summarizeMachineSliceLedger(
+  machine: Pick<Api.MachineSummary, "devices" | "telemetry">,
+): MachineSliceLedgerSummary {
+  const badges: DeviceIsolationBadge[] = [];
+  const seenLabels = new Set<string>();
+  let allocatedMilli = 0;
+  let totalMilli = 0;
+  let activeSlots = 0;
+  let freeBytes = 0;
+  let migChildCount = 0;
+  let hasFractionalOrTelemetry = false;
+
+  for (const d of machine.devices) {
+    const tel = machine.telemetry?.find((t) => t.id === d.id);
+    const isGpu = d.kind.toLowerCase() !== "cpu" || Boolean(d.capabilities?.includes("gpu"));
+    if (d.parentDeviceId) {
+      migChildCount += 1;
+      hasFractionalOrTelemetry = true;
+    }
+    if (d.fractionalCapabilities) hasFractionalOrTelemetry = true;
+    if (
+      tel?.allocatedMilliShare !== undefined ||
+      tel?.activeSlots !== undefined ||
+      tel?.isolationMode !== undefined ||
+      tel?.memoryFreeBytes !== undefined
+    ) {
+      hasFractionalOrTelemetry = true;
+    }
+    if (isGpu || d.fractionalCapabilities || tel?.allocatedMilliShare !== undefined) {
+      totalMilli += Api.WHOLE_GPU_MILLI_SHARE;
+      if (tel?.allocatedMilliShare !== undefined && Number.isFinite(tel.allocatedMilliShare)) {
+        allocatedMilli += Math.round(tel.allocatedMilliShare);
+      }
+      if (tel?.activeSlots !== undefined && Number.isFinite(tel.activeSlots)) {
+        activeSlots += Math.round(tel.activeSlots);
+      }
+      if (tel?.memoryFreeBytes !== undefined && Number.isFinite(tel.memoryFreeBytes)) {
+        freeBytes += tel.memoryFreeBytes;
+      }
+      const badge = getDeviceIsolationBadge(d, tel);
+      if (badge && !seenLabels.has(badge.label)) {
+        seenLabels.add(badge.label);
+        badges.push(badge);
+      }
+    }
+  }
+
+  return {
+    badges,
+    allocatedMilli,
+    totalMilli,
+    activeSlots,
+    freeBytes,
+    migChildCount,
+    hasSliceInfo: hasFractionalOrTelemetry || badges.length > 0,
+  };
 }
 
 export function matchDeviceProbe(
@@ -1245,6 +1498,7 @@ export function ComputeView({
                     const heartbeatAge = Api.formatRelativeAge(m.lastHeartbeatAt);
                     const machineSummary = Api.summarizeMachineResources(m.devices);
                     const capacity = formatMachineCapacityLines(machineSummary);
+                    const sliceLedger = summarizeMachineSliceLedger(m);
                     const activeCount = m.activeJobs?.length ?? 0;
                     const machineTone = Api.machineTone(m.status);
                     const cpuDeviceCount = m.devices.filter(
@@ -1382,6 +1636,38 @@ export function ComputeView({
                                 </span>
                                 <span className="text-[11px] text-quiet">{capacity.secondary}</span>
                               </>
+                            )}
+                            {sliceLedger.hasSliceInfo && (
+                              <div
+                                data-testid={`machine-slice-ledger-${m.machineId}`}
+                                className="flex min-w-0 flex-wrap items-center gap-1 pt-0.5 text-[10.5px]"
+                              >
+                                {sliceLedger.badges.map((badge) => (
+                                  <P.Badge
+                                    key={badge.label}
+                                    variant="outline"
+                                    title={badge.title}
+                                    className={`h-4 px-1.5 font-mono text-[10px] ${sliceBadgeToneClass(badge.tone)}`}
+                                  >
+                                    {badge.label}
+                                  </P.Badge>
+                                ))}
+                                {(sliceLedger.allocatedMilli > 0 ||
+                                  sliceLedger.activeSlots > 0 ||
+                                  sliceLedger.totalMilli > 0) && (
+                                  <span className="font-mono text-soft tabular-nums">
+                                    {sliceLedger.allocatedMilli}/{sliceLedger.totalMilli || 1000}m
+                                    {sliceLedger.activeSlots > 0
+                                      ? ` · ${sliceLedger.activeSlots} ${sliceLedger.activeSlots === 1 ? "slot" : "slots"}`
+                                      : ""}
+                                  </span>
+                                )}
+                                {sliceLedger.freeBytes > 0 && (
+                                  <span className="font-mono text-quiet tabular-nums">
+                                    · {Api.formatBytes(sliceLedger.freeBytes)} free
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
 

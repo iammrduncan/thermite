@@ -1072,12 +1072,21 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
       });
       assert.equal(cleanVerdict.verdict.outcome, "pass");
 
-      // 3-round oscillation breaker froze ONLY hyp-osc while hyp-healthy reached "verified" -> "settled"
+      // REQ-099: 3-round oscillation breaker froze ONLY hyp-osc while worker round certainty="verified"
+      // does NOT self-settle hyp-healthy until independent Reviewer emits research.grade_updated.
       const hyps = record.getState().runs["run-res"]?.hypotheses;
       assert.equal(hyps?.["hyp-osc"]?.status, "stalled");
       assert.equal(hyps?.["hyp-osc"]?.history.length, 3);
-      assert.equal(hyps?.["hyp-healthy"]?.status, "settled");
+      assert.equal(hyps?.["hyp-healthy"]?.status, "active");
       assert.equal(hyps?.["hyp-healthy"]?.history.at(-1)?.certainty, "verified");
+      await record.dispatch({
+        type: "research.grade_updated",
+        runId: "run-res",
+        questionId: "hyp-healthy",
+        grade: "verified",
+        rationale: "Reviewer verified quote against archived source",
+      });
+      assert.equal(record.getState().runs["run-res"]?.hypotheses["hyp-healthy"]?.status, "settled");
       assert.ok(
         Object.values(record.getState().needs).some(
           (n) => n.kind === "research_oscillation" && n.scope.hypothesisId === "hyp-osc",
@@ -3525,6 +3534,26 @@ describe("Goal 5 Engine: Statistical Judge, Research Pipeline & 3-Mode E2E", () 
                 stopReason: "error",
                 error: "synthetic llm outage",
               } as HarnessEvent;
+              return;
+            }
+            if (spec.role === "advisor") {
+              const reviewTool = spec.tools.find((t) => t.name === "submit_advisor_output");
+              if (reviewTool) {
+                const isHyp2 = spec.attemptId === "hyp-2";
+                await reviewTool.execute(
+                  {
+                    finding: {
+                      kind: "clean",
+                      summary: isHyp2
+                        ? "Reviewer verified hyp-2 evidence"
+                        : "Reviewer: hyp-1 evidence still weak",
+                    },
+                    answerGrade: isHyp2 ? "solid" : "minimal",
+                  },
+                  { callId: `rev-${spec.sessionId}`, signal: new AbortController().signal },
+                );
+              }
+              yield { type: "turn_end", stopReason: "end_turn" } as HarnessEvent;
               return;
             }
             if (lane === "synthesis") {

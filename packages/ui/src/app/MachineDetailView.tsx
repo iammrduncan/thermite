@@ -15,16 +15,20 @@ import * as Api from "./api.ts";
 import {
   formatBytesOrZero,
   formatDeviceCapabilities,
+  formatDeviceFreeMemory,
   formatDeviceMemorySpec,
   formatDeviceModelName,
   formatDeviceProbeSummary,
+  formatDeviceSliceLedger,
   formatMachineCapacityLines,
   formatMachineStatusLabel,
+  getDeviceIsolationBadge,
   getMachineDrainToggleAction,
   isMachineDegraded,
   MachineDegradedCallout,
   machineLifecycleConfirmCopy,
   matchDeviceProbe,
+  sliceBadgeToneClass,
   WallStatusPopover,
 } from "./ComputeView.tsx";
 import { goPluginHash, PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
@@ -42,12 +46,198 @@ function getMachineRunAllocations(
 ): readonly { run: Api.RunSummary; summary: string }[] {
   const out: { run: Api.RunSummary; summary: string }[] = [];
   for (const run of openRuns) {
+    const poolsForMachine = run.resources?.pools?.filter((p) => p.machineId === machineId);
+    if (poolsForMachine && poolsForMachine.length > 0) {
+      const summary = Api.formatResourceAllocation({ pools: poolsForMachine }) || "Pooled";
+      out.push({ run, summary });
+      continue;
+    }
     const slice = Api.getAllocationForMachine(run.resources, machineId);
     if (!slice) continue;
     const summary = Api.formatResourceAllocation(slice) || "Attached";
     out.push({ run, summary });
   }
   return out;
+}
+
+export function MachineDevicesLedger({
+  machine,
+}: {
+  machine: Pick<
+    Api.MachineSummary,
+    "machineId" | "status" | "devices" | "telemetry" | "deviceProbes" | "activeJobs"
+  >;
+}) {
+  const machineSummary = Api.summarizeMachineResources(machine.devices);
+  const activeCount = machine.activeJobs?.length ?? 0;
+  const deviceProbes = machine.deviceProbes ?? [];
+  const cpuDeviceCount = machine.devices.filter((d) => d.kind.toLowerCase() === "cpu").length;
+
+  return (
+    <div className="border-y bg-background" data-testid="machine-detail-devices">
+      <div
+        aria-hidden="true"
+        className="hidden border-b bg-surface-header px-3 py-2 text-[11.5px] font-semibold text-quiet md:grid md:grid-cols-[minmax(0,1.75fr)_minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.25fr)_minmax(76px,auto)] md:items-center md:gap-3"
+      >
+        <span>Device &amp; isolation</span>
+        <span>Specs &amp; memory</span>
+        <span>Probe</span>
+        <span>Slices &amp; load</span>
+        <span className="text-right">State</span>
+      </div>
+      <div className="divide-y">
+        {machine.devices.map((d) => {
+          const tel = machine.telemetry?.find((t) => t.id === d.id);
+          const isGpu = d.kind.toLowerCase() !== "cpu" || Boolean(d.capabilities?.includes("gpu"));
+          const stripTrailingCores = !isGpu && cpuDeviceCount === 1 && machineSummary.cpuCores > 0;
+          const modelName = formatDeviceModelName(d, stripTrailingCores);
+          const memSpec = formatDeviceMemorySpec(tel?.memoryUsedBytes, d.memoryBytes, isGpu);
+          const freeMemSpec = formatDeviceFreeMemory(tel);
+          const extraCoresSpec =
+            !isGpu &&
+            cpuDeviceCount > 1 &&
+            d.cpuCores &&
+            d.cpuCores > 0 &&
+            !/\bcores?\b/i.test(modelName)
+              ? `${d.cpuCores} ${d.cpuCores === 1 ? "core" : "cores"}`
+              : "";
+          const capsSpec = formatDeviceCapabilities(d);
+          const probe = matchDeviceProbe(d, deviceProbes);
+          const probeSummary = probe ? formatDeviceProbeSummary(probe) : "";
+          const primarySpecParts = [memSpec, extraCoresSpec].filter(Boolean);
+          const secondarySpecParts = [freeMemSpec, capsSpec].filter(Boolean);
+          const isoBadge = getDeviceIsolationBadge(d, tel);
+          const sliceLedgerText = formatDeviceSliceLedger(d, tel);
+          const deviceBusy =
+            tel?.drained === false ||
+            (tel?.allocatedMilliShare !== undefined && tel.allocatedMilliShare > 0) ||
+            (tel?.activeSlots !== undefined && tel.activeSlots > 0) ||
+            activeCount > 0;
+          const probeBlocked = Boolean(probe && !probe.ok);
+
+          return (
+            <div
+              key={d.id}
+              data-testid={`machine-device-row-${d.id}`}
+              className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 px-3 py-2.5 md:grid-cols-[minmax(0,1.75fr)_minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.25fr)_minmax(76px,auto)] md:items-center md:gap-3"
+            >
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="shrink-0 font-mono text-[11px] text-quiet uppercase">
+                    {d.kind}
+                  </span>
+                  <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+                    {modelName}
+                  </span>
+                  {isoBadge && (
+                    <P.Badge
+                      variant="outline"
+                      data-testid={`device-isolation-${d.id}`}
+                      title={isoBadge.title}
+                      className={`h-4 shrink-0 px-1.5 font-mono text-[10px] ${sliceBadgeToneClass(isoBadge.tone)}`}
+                    >
+                      {isoBadge.label}
+                    </P.Badge>
+                  )}
+                </div>
+                {(d.parentDeviceId || d.fractionalCapabilities?.minMilliShare !== undefined) && (
+                  <div
+                    data-testid={`device-parent-${d.id}`}
+                    className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-quiet tabular-nums"
+                  >
+                    {d.parentDeviceId && <span>parent: {d.parentDeviceId}</span>}
+                    {d.fractionalCapabilities?.minMilliShare !== undefined && (
+                      <span>min slice {d.fractionalCapabilities.minMilliShare}m</span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="col-span-2 flex min-w-0 flex-col gap-0.5 font-mono text-xs text-soft tabular-nums md:col-span-1">
+                {primarySpecParts.length > 0 ? (
+                  <span className="break-words">{primarySpecParts.join(" · ")}</span>
+                ) : secondarySpecParts.length === 0 ? (
+                  <span>—</span>
+                ) : null}
+                {secondarySpecParts.length > 0 && (
+                  <span
+                    data-testid={`device-spec-meta-${d.id}`}
+                    className="break-words text-[11px] text-quiet"
+                  >
+                    {secondarySpecParts.join(" · ")}
+                  </span>
+                )}
+              </div>
+
+              <div className="col-span-2 min-w-0 md:col-span-1">
+                {probe && probeSummary ? (
+                  <M.Status
+                    tone={probe.ok ? "good" : "wrong"}
+                    className="max-w-full font-mono text-[11.5px] font-normal"
+                  >
+                    <span className="truncate">{probeSummary}</span>
+                  </M.Status>
+                ) : (
+                  <span className="font-mono text-[11.5px] text-quiet">—</span>
+                )}
+              </div>
+
+              <div className="col-span-2 flex min-w-0 flex-col gap-1 md:col-span-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  {tel?.utilizationPct !== undefined ? (
+                    <M.UtilBar
+                      pct={tel.utilizationPct}
+                      widthClass="w-16"
+                      tone={
+                        probeBlocked
+                          ? "wrong"
+                          : machine.status === "draining"
+                            ? "needs"
+                            : deviceBusy
+                              ? "working"
+                              : "good"
+                      }
+                    />
+                  ) : !sliceLedgerText ? (
+                    <span className="font-mono text-[11.5px] text-quiet">—</span>
+                  ) : null}
+                  {tel?.temperatureC !== undefined && (
+                    <span className="font-mono text-[11.5px] text-quiet tabular-nums">
+                      {Math.round(tel.temperatureC)}°C
+                    </span>
+                  )}
+                </div>
+                {sliceLedgerText && (
+                  <span
+                    data-testid={`device-slice-ledger-${d.id}`}
+                    className="font-mono text-[11px] text-soft tabular-nums"
+                  >
+                    {sliceLedgerText}
+                  </span>
+                )}
+              </div>
+
+              <div className="col-start-2 row-start-1 flex shrink-0 justify-end md:col-start-auto md:row-start-auto">
+                {machine.status === "retired" ? (
+                  <M.Status tone="none">Retired</M.Status>
+                ) : machine.status === "offline" ? (
+                  <M.Status tone="wrong">Offline</M.Status>
+                ) : probeBlocked ? (
+                  <M.Status tone="wrong">Blocked</M.Status>
+                ) : machine.status === "draining" ? (
+                  <M.Status tone="needs">Draining</M.Status>
+                ) : deviceBusy ? (
+                  <M.Status tone="working">Busy</M.Status>
+                ) : (
+                  <M.Status tone="good">Ready</M.Status>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export function MachineDetailView({
@@ -265,7 +455,6 @@ export function MachineDetailView({
   const deviceProbes = machine.deviceProbes ?? [];
   const failingProbes = deviceProbes.filter((p) => !p.ok);
   const hasDegradedIssue = isMachineDegraded(machine);
-  const cpuDeviceCount = machine.devices.filter((d) => d.kind.toLowerCase() === "cpu").length;
 
   const storageTarget: Api.ArtifactStorageTarget =
     caps?.artifactStorage ?? (machine.wallPlugin === "host" ? "runner_host" : "container_volume");
@@ -444,7 +633,7 @@ export function MachineDetailView({
                 data-testid="machine-switcher"
                 value={machine.machineId}
                 onChange={(e) => navigate(`#/compute/${encodeURIComponent(e.target.value)}`)}
-                className="w-auto min-w-[140px] max-w-[215px] [&_select]:h-7.5 [&_select]:font-mono [&_select]:text-xs"
+                className="w-auto min-w-[140px] max-w-[215px] [&_select]:h-9 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7.5 sm:[&_select]:text-xs"
               >
                 {machines.map((other) => (
                   <P.NativeSelectOption key={other.machineId} value={other.machineId}>
@@ -569,121 +758,7 @@ export function MachineDetailView({
             </div>
 
             {machine.devices.length > 0 ? (
-              <div className="border-y bg-background" data-testid="machine-detail-devices">
-                <div
-                  aria-hidden="true"
-                  className="hidden border-b bg-surface-header px-3 py-2 text-[11.5px] font-semibold text-quiet md:grid md:grid-cols-[minmax(0,1.65fr)_minmax(0,1.45fr)_minmax(0,1.1fr)_minmax(0,1.15fr)_minmax(76px,auto)] md:items-center md:gap-3"
-                >
-                  <span>Device</span>
-                  <span>Specs</span>
-                  <span>Probe</span>
-                  <span>Utilization</span>
-                  <span className="text-right">State</span>
-                </div>
-                <div className="divide-y">
-                  {machine.devices.map((d) => {
-                    const tel = machine.telemetry?.find((t) => t.id === d.id);
-                    const isGpu =
-                      d.kind.toLowerCase() !== "cpu" || Boolean(d.capabilities?.includes("gpu"));
-                    const stripTrailingCores =
-                      !isGpu && cpuDeviceCount === 1 && machineSummary.cpuCores > 0;
-                    const modelName = formatDeviceModelName(d, stripTrailingCores);
-                    const memSpec = formatDeviceMemorySpec(
-                      tel?.memoryUsedBytes,
-                      d.memoryBytes,
-                      isGpu,
-                    );
-                    const extraCoresSpec =
-                      !isGpu &&
-                      cpuDeviceCount > 1 &&
-                      d.cpuCores &&
-                      d.cpuCores > 0 &&
-                      !/\bcores?\b/i.test(modelName)
-                        ? `${d.cpuCores} ${d.cpuCores === 1 ? "core" : "cores"}`
-                        : "";
-                    const capsSpec = formatDeviceCapabilities(d);
-                    const probe = matchDeviceProbe(d, deviceProbes);
-                    const probeSummary = probe ? formatDeviceProbeSummary(probe) : "";
-                    const specParts = [memSpec, extraCoresSpec, capsSpec].filter(Boolean);
-                    const deviceBusy = tel?.drained === false || activeCount > 0;
-                    const probeBlocked = Boolean(probe && !probe.ok);
-
-                    return (
-                      <div
-                        key={d.id}
-                        className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 px-3 py-2.5 md:grid-cols-[minmax(0,1.65fr)_minmax(0,1.45fr)_minmax(0,1.1fr)_minmax(0,1.15fr)_minmax(76px,auto)] md:items-center md:gap-3"
-                      >
-                        <div className="flex min-w-0 items-baseline gap-2">
-                          <span className="shrink-0 font-mono text-[11px] text-quiet uppercase">
-                            {d.kind}
-                          </span>
-                          <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
-                            {modelName}
-                          </span>
-                        </div>
-
-                        <div className="col-span-2 truncate font-mono text-xs text-soft tabular-nums md:col-span-1">
-                          {specParts.length > 0 ? specParts.join(" · ") : "—"}
-                        </div>
-
-                        <div className="col-span-2 min-w-0 md:col-span-1">
-                          {probe && probeSummary ? (
-                            <M.Status
-                              tone={probe.ok ? "good" : "wrong"}
-                              className="max-w-full font-mono text-[11.5px] font-normal"
-                            >
-                              <span className="truncate">{probeSummary}</span>
-                            </M.Status>
-                          ) : (
-                            <span className="font-mono text-[11.5px] text-quiet">—</span>
-                          )}
-                        </div>
-
-                        <div className="col-span-2 flex items-center gap-2 md:col-span-1">
-                          {tel?.utilizationPct !== undefined ? (
-                            <M.UtilBar
-                              pct={tel.utilizationPct}
-                              widthClass="w-16"
-                              tone={
-                                probeBlocked
-                                  ? "wrong"
-                                  : machine.status === "draining"
-                                    ? "needs"
-                                    : deviceBusy
-                                      ? "working"
-                                      : "good"
-                              }
-                            />
-                          ) : (
-                            <span className="font-mono text-[11.5px] text-quiet">—</span>
-                          )}
-                          {tel?.temperatureC !== undefined && (
-                            <span className="font-mono text-[11.5px] text-quiet tabular-nums">
-                              {Math.round(tel.temperatureC)}°C
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="col-start-2 row-start-1 flex shrink-0 justify-end md:col-start-auto md:row-start-auto">
-                          {machine.status === "retired" ? (
-                            <M.Status tone="none">Retired</M.Status>
-                          ) : machine.status === "offline" ? (
-                            <M.Status tone="wrong">Offline</M.Status>
-                          ) : probeBlocked ? (
-                            <M.Status tone="wrong">Blocked</M.Status>
-                          ) : machine.status === "draining" ? (
-                            <M.Status tone="needs">Draining</M.Status>
-                          ) : deviceBusy ? (
-                            <M.Status tone="working">Busy</M.Status>
-                          ) : (
-                            <M.Status tone="good">Ready</M.Status>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+              <MachineDevicesLedger machine={machine} />
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-3 border-y py-4 text-xs text-quiet">
                 <span>

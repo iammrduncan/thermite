@@ -9,6 +9,7 @@ import { createThermiteClient } from "@thermite/core/client";
 import { isThermiteError } from "@thermite/core/errors";
 import type { GitCredentialSummary } from "@thermite/core/git";
 import { createControlServer } from "../src/index.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const execFileP = promisify(execFile);
@@ -352,6 +353,7 @@ test("git-door: settings.update rejects git secret keys, campaigns reject embedd
   const ctl = await createControlServer({
     sql,
     secretKeyPath: join(dir, "secret.key"),
+    gitPreflightCache: createMockGitPreflightCache(),
     port: 0,
     noAuthLoopback: false,
   });

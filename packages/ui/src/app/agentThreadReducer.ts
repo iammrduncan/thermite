@@ -251,13 +251,13 @@ const GENERIC_CHANS = new Set([
   "delta",
 ]);
 const PERSISTED_DOMAIN_TYPES = new Set(
-  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.frontier_updated run.directive_added run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated idea.enqueued idea.updated idea.claimed idea.renewed idea.released idea.completed idea.dismissed teacher.triggered teacher.timed_out planner.epoch_completed research.round_recorded advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
+  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.frontier_updated run.directive_added run.handoff_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated idea.enqueued idea.updated idea.claimed idea.renewed idea.released idea.completed idea.dismissed teacher.triggered teacher.timed_out planner.epoch_completed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
     " ",
   ),
 );
 const AGENT_EVENT_KINDS = new Set([
   ...HARNESS_TYPES,
-  ..."terminal.input attempt.submitted attempt.aborted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested idea.claimed idea.renewed idea.completed teacher.triggered teacher.timed_out advisor.started advisor.completed advisor.failed research.round_recorded usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
+  ..."terminal.input attempt.submitted attempt.aborted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested idea.claimed idea.renewed idea.completed teacher.triggered teacher.timed_out advisor.started advisor.completed advisor.failed research.round_recorded research.question_proposed research.grade_updated research.wrap_up_requested usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
     " ",
   ),
 ]);
@@ -269,6 +269,7 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "run.campaign_updated",
   "run.epoch_baseline_recorded",
   "run.frontier_updated",
+  "run.handoff_recorded",
   "run.runtime_prepare_updated",
   "run.directive_added",
   "run.directive_removed",
@@ -291,6 +292,9 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "advisor.completed",
   "advisor.failed",
   "research.round_recorded",
+  "research.question_proposed",
+  "research.grade_updated",
+  "research.wrap_up_requested",
   "git.sync_finished",
   "control.blocked",
   "control.completed",
@@ -1772,6 +1776,11 @@ function domainSemKey(type: string, p: Obj, atMs: number): SemKeySpec | null {
       ? { key: `sem:${type}:${str(dir?.id)}` }
       : bucketedSemKey(`sem:${type}:${str(dir?.instruction) ?? ""}`, atMs);
   }
+  if (type === "run.handoff_recorded") {
+    return str(p.handoffRef)
+      ? { key: `sem:${type}:${str(p.handoffRef)}` }
+      : bucketedSemKey(`sem:${type}`, atMs);
+  }
   if (type === "teacher.triggered" || type === "teacher.timed_out") {
     return str(p.token)
       ? { key: `sem:${type}:${str(p.token)}` }
@@ -1801,6 +1810,19 @@ function domainSemKey(type: string, p: Obj, atMs: number): SemKeySpec | null {
     return hyp && rnd !== undefined
       ? { key: `sem:${type}:${hyp}:${rnd}` }
       : bucketedSemKey(`sem:${type}:${hyp}`, atMs);
+  }
+  if (type === "research.question_proposed") {
+    const q = isObj(p.question) ? p.question : null;
+    const qid = str(q?.id) ?? str(p.needId) ?? "";
+    return qid
+      ? { key: `sem:${type}:${qid}` }
+      : bucketedSemKey(`sem:${type}:${str(q?.text) ?? str(p.summary) ?? ""}`, atMs);
+  }
+  if (type === "research.grade_updated") {
+    return bucketedSemKey(`sem:${type}:${str(p.questionId) ?? ""}:${str(p.grade) ?? ""}`, atMs);
+  }
+  if (type === "research.wrap_up_requested") {
+    return bucketedSemKey(`sem:${type}:${str(p.reason) ?? ""}`, atMs);
   }
   if (type === "run.status_changed") {
     return bucketedSemKey(`sem:${type}:${str(p.status) ?? ""}:${str(p.reason) ?? ""}`, atMs);
@@ -2274,6 +2296,23 @@ function applyDomainEvent(
       body,
       tone: "working",
     });
+  } else if (type === "run.handoff_recorded") {
+    const handoffRef = str(p.handoffRef);
+    const handoffSummary = str(p.handoffSummary);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(
+        `Handoff recorded${handoffRef ? ` (${handoffRef})` : ""}${handoffSummary ? `: ${handoffSummary}` : ""}`,
+      ),
+      body,
+      tone: "good",
+    });
   } else if (type === "teacher.triggered" || type === "teacher.timed_out") {
     const isTrigger = type === "teacher.triggered";
     const reason = str(p.reason);
@@ -2353,6 +2392,68 @@ function applyDomainEvent(
       tone,
       body,
       category: "agent",
+    });
+  } else if (type === "research.question_proposed") {
+    const q = isObj(p.question) ? p.question : null;
+    const qId = str(q?.id);
+    const qText = str(q?.text) ?? str(p.summary);
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: "research",
+      kind: type,
+      category: "agent",
+      summary: singleLine(
+        `Research question proposed${qId ? ` (${qId})` : ""}${qText ? `: ${qText}` : ""}`,
+      ),
+      body,
+      tone: "needs",
+    });
+  } else if (type === "research.grade_updated") {
+    const qId = str(p.questionId);
+    const grade = str(p.grade);
+    const rationale = str(p.rationale);
+    const gradeTone: ThreadTone =
+      grade === "verified" || grade === "thorough" || grade === "solid"
+        ? "good"
+        : grade === "minimal"
+          ? "working"
+          : "none";
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "advisor",
+      actor: "reviewer",
+      kind: type,
+      category: "agent",
+      summary: singleLine(
+        `Question ${qId ?? "item"} graded ${grade ?? "updated"}${rationale ? ` — ${rationale}` : ""}`,
+      ),
+      body,
+      tone: gradeTone,
+    });
+  } else if (type === "research.wrap_up_requested") {
+    const reason = str(p.reason);
+    const reasonLabel =
+      reason === "target_grades_met"
+        ? "target grades met"
+        : reason === "no_progress_cooldown"
+          ? "no-progress cooldown elapsed"
+          : (reason ?? "ready");
+    appendEvent(d, {
+      id: eventId,
+      atMs,
+      subject,
+      laneKey: "*",
+      actor: "control",
+      kind: type,
+      category: "control",
+      summary: singleLine(`Research wrap-up requested (${reasonLabel})`),
+      body,
+      tone: "working",
     });
   } else if (type === "need.opened" || type === "need.resolved") {
     const opened = type === "need.opened";

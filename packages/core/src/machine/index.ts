@@ -5,5 +5,6 @@ export * from "./events.ts";
 export * from "./goal-frontier.ts";
 export * from "./ideas.ts";
 export * from "./reduce.ts";
+export * from "./resources.ts";
 export * from "./state.ts";
 export * from "./types.ts";

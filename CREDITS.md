@@ -339,6 +339,12 @@ The review of v0.3.0 (goal 242) studied these from their public code, for the pl
   - [Docker BuildKit](https://github.com/moby/buildkit) (Moby / Docker; Apache-2.0) and [Dagger](https://github.com/dagger/dagger) (Dagger Inc.; Apache-2.0) — studied for scoped `CacheVolume` and locked/private cache-mount isolation patterns preventing cross-run cache poisoning and concurrent writer lock races.
   - [Zig Global Cache (`ZIG_GLOBAL_CACHE_DIR`)](https://github.com/ziglang/zig) (Zig Software Foundation; MIT) — studied for relocatable compiler caches hosted inside engine-managed named container volumes (`thermite-bcache-*`).
 
+### Studied for v1 fractional GPU pools and 3-mode Git preflight (REQ-097, REQ-098)
+
+- **Fractional GPU isolation and Git protocol specs (studied only; no code copied or bundled):**
+  - [NVIDIA MIG & MPS Documentation and `nvidia-container-toolkit` CDI](https://github.com/NVIDIA/nvidia-container-toolkit) (NVIDIA Corporation; proprietary documentation / Apache-2.0 for `nvidia-container-toolkit`) — studied for honest separation between hardware-isolated MIG slices (`nvidia.com/gpu=0:0`), software SM/VRAM-capped MPS (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` / `CUDA_MPS_PIPE_DIRECTORY`), and unisolated cooperative CUDA time-slicing.
+  - [Git Smart HTTP and Wire Protocol (`git-http-backend`)](https://git-scm.com/docs/http-protocol) (Git Project; GPL-2.0-only — protocol specification studied only; zero code copied) — studied for non-mutating `info/refs?service=git-receive-pack` and SSH `0000` flush-packet pushability probes and `transfer.hideRefs` per-run ref isolation.
+
 ### Engines the earlier campaigns tuned
 
 Thermite grew out of long hill-climbing campaigns on inference kernels. They tuned these engines, and the methods they taught (prove that the changed code ran, measure the noise of the device, check output against a reference) became the judge's. Thermite uses none of their code. The papers those campaigns read are in their own records, not here.

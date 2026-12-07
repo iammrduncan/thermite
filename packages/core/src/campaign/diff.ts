@@ -4,6 +4,8 @@ import {
   patchRunModelConfig,
   type RunMode,
   type RuntimeMountDeltaEntry,
+  toGpuMilliShare,
+  WHOLE_GPU_MILLI_SHARE,
 } from "../machine/index.ts";
 import { type CampaignPlugin, resolveModeRuntimeRequirements } from "../plugin/types.ts";
 import { type CampaignManifest, normalizeEditablePaths } from "./yaml.ts";
@@ -59,6 +61,53 @@ const normPaths = (m: CampaignManifest) => {
 const rawField = (m: CampaignManifest, raw: Obj | undefined, k: string) =>
   raw && Object.hasOwn(raw, k) ? (raw[k] ?? null) : ((m as unknown as Obj)[k] ?? null);
 
+function extractHillClimbJudgeTimingContract(manifest: CampaignManifest): unknown {
+  if (manifest.mode !== "hill_climb") return null;
+  const allowSharedJudgeTiming = manifest.parallelism?.allowSharedJudgeTiming === true;
+  const jd = manifest.parallelism?.judgeDemand ?? manifest.parallelism?.experimentDemand;
+  const demandGpuMilli =
+    jd?.gpuShare !== undefined ? toGpuMilliShare(jd.gpuShare) : WHOLE_GPU_MILLI_SHARE;
+  const demandFractional = demandGpuMilli > 0 && demandGpuMilli < WHOLE_GPU_MILLI_SHARE;
+  const demandNonExclusive = jd?.exclusiveDevice === false;
+  const judgePools = (manifest.resources?.pools ?? [])
+    .filter((p) => p.role === "judge" || p.role === "shared")
+    .map((p) => {
+      const shareMilli =
+        p.gpuShare !== undefined ? toGpuMilliShare(p.gpuShare) : WHOLE_GPU_MILLI_SHARE;
+      const fractionalPool = shareMilli > 0 && shareMilli < WHOLE_GPU_MILLI_SHARE;
+      const isoPref = p.isolationPreference ?? "auto";
+      const deviceTiming = (p.devices ?? [])
+        .map((d) => {
+          const dm = d.gpuMilliShare ?? toGpuMilliShare(d.gpuShare ?? 1);
+          const dip = d.isolationPreference ?? isoPref;
+          const isFractional = dm > 0 && dm < WHOLE_GPU_MILLI_SHARE;
+          return isFractional || dip !== "auto"
+            ? { deviceId: d.deviceId, gpuMilliShare: dm, isolationPreference: dip }
+            : null;
+        })
+        .filter((x) => x !== null);
+      if (!fractionalPool && isoPref === "auto" && deviceTiming.length === 0) return null;
+      return {
+        poolId: p.poolId,
+        role: p.role,
+        isolationPreference: isoPref,
+        ...(fractionalPool ? { gpuMilliShare: shareMilli } : {}),
+        ...(deviceTiming.length ? { devices: deviceTiming } : {}),
+      };
+    })
+    .filter((x) => x !== null);
+
+  if (!allowSharedJudgeTiming && !demandFractional && !demandNonExclusive && !judgePools.length) {
+    return null;
+  }
+  return {
+    allowSharedJudgeTiming,
+    ...(demandFractional ? { judgeDemandGpuMilli: demandGpuMilli } : {}),
+    ...(demandNonExclusive ? { judgeDemandExclusiveDevice: false } : {}),
+    ...(judgePools.length ? { judgePools } : {}),
+  };
+}
+
 export function canonicalizeJudgeContract(
   manifest: CampaignManifest,
   rawExtra?: Obj,
@@ -67,12 +116,22 @@ export function canonicalizeJudgeContract(
   const judgeFiles = rawField(manifest, rawExtra, "judge_files");
   const envVal = rawField(manifest, rawExtra, "env");
   const modeReqs = resolveModeRuntimeRequirements(manifest.mode, modePlugin);
+  const hcTiming = extractHillClimbJudgeTimingContract(manifest);
+  const scoreContract = {
+    metric: manifest.score.metric,
+    direction: manifest.score.direction,
+    ...(manifest.score.target !== undefined ? { target: manifest.score.target } : {}),
+    ...(manifest.score.targetOp !== undefined ? { targetOp: manifest.score.targetOp } : {}),
+  };
   return stableJson({
     mode: manifest.mode,
     build: manifest.build ?? null,
     run: manifest.run ?? null,
     check: manifest.check ?? null,
-    score: { metric: manifest.score.metric, direction: manifest.score.direction },
+    score: scoreContract,
+    ...(manifest.mode === "hill_climb" && manifest.secondaryMetrics?.length
+      ? { secondaryMetrics: manifest.secondaryMetrics }
+      : {}),
     goals: optList(manifest.goals),
     ...(manifest.goalValidation !== undefined ? { goalValidation: manifest.goalValidation } : {}),
     ...(manifest.globalTriggerPaths?.length
@@ -83,8 +142,21 @@ export function canonicalizeJudgeContract(
     cases: optObj(manifest.cases),
     reviewPanel: manifest.reviewPanel ?? null,
     topic: manifest.topic ?? null,
+    ...(manifest.mode === "research" && manifest.objective !== undefined
+      ? { objective: manifest.objective }
+      : {}),
+    ...(manifest.mode === "research" && manifest.thesis !== undefined
+      ? { thesis: manifest.thesis }
+      : {}),
     questions: optList(manifest.questions),
+    ...(manifest.research?.targetGrade !== undefined
+      ? { researchTargetGrade: manifest.research.targetGrade }
+      : {}),
+    ...(manifest.research?.questions?.length
+      ? { researchQuestions: manifest.research.questions }
+      : {}),
     seeds: optList(manifest.seeds),
+    ...(hcTiming !== null ? { hillClimbJudgeTiming: hcTiming } : {}),
     ...(modeReqs.devicePolicy !== "none" ? { device: manifest.device } : {}),
     ...(manifest.runtime !== undefined ? { runtime: manifest.runtime } : {}),
     ...(judgeFiles !== null ? { judge_files: judgeFiles } : {}),
@@ -130,6 +202,13 @@ const RULES: readonly FieldRule[] = [
   ["check", "judge", (m) => m.check ?? null, "Changes correctness check command."],
   ["score.metric", "judge", (m) => m.score.metric, "Changes primary scored metric."],
   ["score.direction", "judge", (m) => m.score.direction, "Changes optimization direction."],
+  ["score.target", "judge", (m) => m.score.target ?? null, "Changes metric completion target."],
+  [
+    "score.targetOp",
+    "judge",
+    (m) => m.score.targetOp ?? null,
+    "Changes metric completion target comparator.",
+  ],
   ["goals", "judge", (m) => optList(m.goals), "Changes goal verifiers or thresholds."],
   [
     "goalValidation",
@@ -144,10 +223,16 @@ const RULES: readonly FieldRule[] = [
     "Changes global goal regression trigger paths.",
   ],
   [
+    "judge.hidden",
     "judge",
-    "judge",
-    (m) => m.judge ?? null,
+    (m) => m.judge?.hidden ?? null,
     "Changes hidden judge repository, mounts, or feedback policy.",
+  ],
+  [
+    "judge.system1",
+    "judge",
+    (m) => m.judge?.system1 ?? null,
+    "Changes System-1 decision judge mode, target, or thresholds.",
   ],
   ["guards", "judge", (m) => optList(m.guards), "Changes hard guard constraints."],
   ["cases", "judge", (m) => optObj(m.cases), "Changes visible or held-out cases."],
@@ -163,20 +248,89 @@ const RULES: readonly FieldRule[] = [
     "runtime",
     "judge",
     (m) => m.runtime ?? null,
-    "Changes execution runtime image, mounts, or limits.",
+    "Changes execution runtime image, mounts, build cache, or limits.",
   ],
   ["topic", "judge", (m) => m.topic ?? null, "Changes research topic."],
+  [
+    "thesis",
+    (mode) => (mode === "research" ? "judge" : "scope"),
+    (m) => m.thesis ?? null,
+    "Changes research thesis.",
+  ],
   ["questions", "judge", (m) => optList(m.questions), "Changes research questions."],
+  [
+    "research.targetGrade",
+    "judge",
+    (m) => m.research?.targetGrade ?? null,
+    "Changes research target answer grade.",
+  ],
+  [
+    "research.questions",
+    "judge",
+    (m) => optList(m.research?.questions),
+    "Changes structured research questions.",
+  ],
   ["seeds", "judge", (m) => optList(m.seeds), "Changes primary research seeds."],
+  [
+    "hillClimbJudgeTiming",
+    "judge",
+    (m) => extractHillClimbJudgeTimingContract(m),
+    "Changes Hill-Climb Judge GPU timing isolation policy.",
+  ],
   ["judge_files", "judge", (m, r) => rawField(m, r, "judge_files"), "Changes judge harness files."],
   ["env", "judge", (m, r) => rawField(m, r, "env"), "Changes evaluation environment variables."],
   // Tier 2 — safe execution scope
   ["editable_paths", "scope", normPaths, "Changes editable file scope."],
-  ["objective", "scope", (m) => m.objective ?? null, "Updates run objective prompt."],
+  [
+    "objective",
+    (mode) => (mode === "research" ? "judge" : "scope"),
+    (m) => m.objective ?? null,
+    "Updates run objective prompt.",
+  ],
   ["limits.timeoutMs", "scope", (m) => m.limits?.timeoutMs ?? null, "Updates per-job timeout."],
   ["limits.memoryMb", "scope", (m) => m.limits?.memoryMb ?? null, "Updates memory limit."],
-  ["secondaryMetrics", "scope", (m) => optList(m.secondaryMetrics), "Updates secondary metrics."],
-  ["tertiaryMetrics", "scope", (m) => optList(m.tertiaryMetrics), "Updates tertiary metrics."],
+  [
+    "secondaryMetrics",
+    (mode) => (mode === "hill_climb" ? "judge" : "scope"),
+    (m) => optList(m.secondaryMetrics),
+    "Updates secondary tiebreak metrics.",
+  ],
+  [
+    "informationalMetrics",
+    "scope",
+    (m) => optList(m.informationalMetrics ?? m.tertiaryMetrics),
+    "Updates informational metrics.",
+  ],
+  [
+    "research.minDurationMs",
+    "scope",
+    (m) => m.research?.minDurationMs ?? null,
+    "Updates research minimum duration.",
+  ],
+  [
+    "research.noProgressCooldownMs",
+    "scope",
+    (m) => m.research?.noProgressCooldownMs ?? null,
+    "Updates research no-progress cooldown.",
+  ],
+  [
+    "research.allowAgentProposedQuestions",
+    "scope",
+    (m) => m.research?.allowAgentProposedQuestions ?? null,
+    "Updates research agent-proposed question policy.",
+  ],
+  [
+    "research.outputKind",
+    "scope",
+    (m) => m.research?.outputKind ?? null,
+    "Updates research output artifact format.",
+  ],
+  [
+    "requireRemotePush",
+    "scope",
+    (m) => m.requireRemotePush ?? null,
+    "Updates remote Git push requirement.",
+  ],
   [
     "knowledge.readableCollections",
     "scope",
@@ -219,6 +373,12 @@ const RULES: readonly FieldRule[] = [
   // Tier 1 — hot runtime config
   ["models", "runtime", effModels, "Updates model selection."],
   ["resources", "runtime", (m) => m.resources ?? null, "Updates compute allocation."],
+  [
+    "parallelism",
+    "runtime",
+    (m) => m.parallelism ?? null,
+    "Updates worker lanes, judge concurrency, or experiment demand.",
+  ],
   ["limits.maxTurns", "runtime", (m) => m.limits?.maxTurns ?? null, "Updates turn budget."],
   [
     "limits.maxAttempts",
@@ -233,6 +393,12 @@ const RULES: readonly FieldRule[] = [
     "Updates duration budget.",
   ],
   ["limits.maxSpendUsd", "runtime", (m) => m.limits?.maxSpendUsd ?? null, "Updates spend budget."],
+  [
+    "limits.maxFailedAttempts",
+    "runtime",
+    (m) => m.limits?.maxFailedAttempts ?? null,
+    "Updates consecutive failed attempt limit.",
+  ],
   ["live", "runtime", (m) => m.live, "Toggles public live streaming."],
   [
     "teacherIntervalMs",
@@ -309,6 +475,8 @@ export function classifyCampaignDiff(
     requiresJudgeConfirmation: epochBumped,
   };
 }
+
+export const diffCampaignYaml = classifyCampaignDiff;
 
 export function diffRuntimeMounts(
   prevMounts?: readonly CampaignRuntimeMount[],

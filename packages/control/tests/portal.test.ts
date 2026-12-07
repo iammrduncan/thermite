@@ -115,7 +115,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
     assert.equal(cat.actions.length, CORE_ACTIONS.length);
     assert.equal(cat.summary.totalActions, CORE_ACTIONS.length);
     assert.equal(cat.summary.mcpExposedCount, CORE_ACTIONS.length);
-    assert.equal(cat.summary.nonMcpEndpoints, 29);
+    assert.equal(cat.summary.nonMcpEndpoints, 30);
     const actionRoutes = new Set(cat.actions.map((a) => `${a.http.method} ${a.http.path}`));
     for (const sp of cat.specialEndpoints) {
       assert.equal(
@@ -245,6 +245,7 @@ test("portal: /v1/openapi.json, /v1/catalog.json, Magnesium /docs + assets, dyna
       "POST /v1/git/credentials/test",
       "POST /mcp",
       "GET/POST /git/:repoId.git/*",
+      "GET/POST /git/runs/:runId.git/*",
       "WS /nats",
     ]) {
       assert.ok(specialPaths.has(expected), `Missing special endpoint: ${expected}`);

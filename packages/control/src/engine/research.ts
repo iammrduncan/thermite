@@ -1,9 +1,28 @@
 import { createHash } from "node:crypto";
-import type { Certainty, ResearchDecision, RunConfig } from "@thermite/core/machine";
+import { CAMPAIGN_HANDOFF_V1_PATH } from "@thermite/core/api";
+import { normalizeManifestResearchQuestions } from "@thermite/core/campaign";
+import type {
+  AnswerGrade,
+  CampaignHandoffV1,
+  Certainty,
+  IdeaState,
+  ResearchDecision,
+  ResearchQuestionSpec,
+  RunConfig,
+  RunState,
+} from "@thermite/core/machine";
 import { createSsrfSafeFetch, type ResolveHost } from "../walls/index.ts";
 
 type R<T> = Readonly<T>;
-type Src1 = { sourceId: string; url: string; title: string; text: string };
+type Src1 = {
+  sourceId: string;
+  url: string;
+  title: string;
+  text: string;
+  rawText?: string;
+  contentType?: string;
+  ext?: string;
+};
 export type ArchivedSource = R<Src1 & { sha256: string; fetchedAt: number; bytes: number }>;
 export type BlockedSeed = R<{ url: string; reason: string }>;
 type F1 = { fetch?: typeof fetch; resolveHost?: ResolveHost; allowHosts?: readonly string[] };
@@ -14,15 +33,49 @@ export type VerifiedCitation = ResearchCitation & R<{ url: string; title: string
 export type RejectedCitation = ResearchCitation & R<{ reason: string }>;
 type Rnd1 = { hypothesisId: string; status: string; decision: ResearchDecision };
 export type ResearchReportRound = R<Rnd1 & { certainty: Certainty; summary: string }>;
-type Rep1 = { topic: string; questions: readonly string[]; sources: readonly ArchivedSource[] };
+type Rep1 = {
+  topic: string;
+  thesis?: string;
+  questions: readonly (string | ResearchQuestionSpec)[];
+  sources: readonly ArchivedSource[];
+};
 type Rep2 = { verifiedQuotes: readonly VerifiedCitation[]; rounds: readonly ResearchReportRound[] };
 export type ResearchReportInput = R<Rep1 & Rep2>;
 export type ResearchLanePlan = R<{
   laneId: string;
   hypothesisId: string;
+  questionId?: string;
   question: string;
+  kind?: ResearchQuestionSpec["kind"];
+  targetGrade?: AnswerGrade;
   stance?: string;
   modelKey?: string;
+}>;
+export type ResearchManifestLike = R<{
+  objective?: string;
+  topic?: string;
+  thesis?: string;
+  name?: string;
+  questions?: readonly (string | ResearchQuestionSpec)[];
+  research?: R<{
+    questions?: readonly (string | ResearchQuestionSpec)[];
+    targetGrade?: AnswerGrade;
+  }>;
+}>;
+export type ResearchGitTreeInput = R<{
+  run: RunState;
+  topic: string;
+  thesis?: string;
+  questions: readonly ResearchQuestionSpec[];
+  sources: readonly ArchivedSource[];
+  blocked: readonly BlockedSeed[];
+  verifiedQuotes: readonly VerifiedCitation[];
+  rejectedQuotes: readonly RejectedCitation[];
+  rounds: readonly ResearchReportRound[];
+  ideas?: readonly IdeaState[];
+  teacherNotes?: readonly R<{ id: string; title: string; content: string }>[];
+  report?: string;
+  handoff?: CampaignHandoffV1;
 }>;
 
 const ADVERSARIAL_STANCES = [
@@ -31,44 +84,93 @@ const ADVERSARIAL_STANCES = [
   "Alternative framing & synthesis check: test competing explanations and boundary conditions from the archived evidence.",
 ] as const;
 
+export function slugifyResearchSegment(raw: string, fallback = "question"): string {
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return slug || fallback;
+}
+
 export function planResearchLanes(
-  manifest: R<{ topic?: string; name?: string; questions?: readonly string[] }>,
+  manifest: ResearchManifestLike,
   runConfig?: RunConfig,
+  stateQuestions?: readonly ResearchQuestionSpec[],
 ): readonly ResearchLanePlan[] {
-  const topic = manifest.topic?.trim() || manifest.name?.trim() || "Research topic";
-  const questions = (manifest.questions ?? []).map((q) => q.trim()).filter(Boolean);
+  const topic =
+    manifest.objective?.trim() ||
+    manifest.topic?.trim() ||
+    manifest.name?.trim() ||
+    "Research topic";
+  const rawQuestions = manifest.research?.questions ?? manifest.questions ?? [];
+  const hasStructuredManifestQuestions = rawQuestions.some((q) => typeof q === "object");
+  const normalized = stateQuestions?.length
+    ? stateQuestions
+    : normalizeManifestResearchQuestions({
+        questions: manifest.questions as (string | ResearchQuestionSpec)[] | undefined,
+        research: manifest.research
+          ? {
+              ...(manifest.research.questions
+                ? {
+                    questions: manifest.research.questions as (string | ResearchQuestionSpec)[],
+                  }
+                : {}),
+              ...(manifest.research.targetGrade
+                ? { targetGrade: manifest.research.targetGrade }
+                : {}),
+            }
+          : undefined,
+      });
   const configuredLaneKeys = Object.keys(runConfig?.models?.lanes ?? {}).filter(
     (k) => k !== "synthesis",
   );
-  if (questions.length >= 2) {
-    return questions.map((question, i) => {
-      const hypothesisId = `hyp-${i + 1}`;
+  const useLegacyHypIds =
+    !hasStructuredManifestQuestions &&
+    (!stateQuestions?.length || stateQuestions.every((q) => /^q\d+$/.test(q.id)));
+
+  if (normalized.length >= 2) {
+    return normalized.map((q, i) => {
+      const hypothesisId = useLegacyHypIds ? `hyp-${i + 1}` : q.id;
       const modelKey = configuredLaneKeys.includes(hypothesisId)
         ? hypothesisId
-        : configuredLaneKeys[i];
+        : configuredLaneKeys.includes(q.id)
+          ? q.id
+          : configuredLaneKeys[i];
       return {
         laneId: hypothesisId,
         hypothesisId,
-        question,
+        questionId: q.id,
+        question: q.text,
+        ...(q.kind ? { kind: q.kind } : {}),
+        ...(q.targetGrade ? { targetGrade: q.targetGrade } : {}),
         ...(modelKey ? { modelKey } : {}),
       };
     });
   }
-  const singleQuestion = questions[0] ?? topic;
+  const singleSpec = normalized[0];
+  const singleQuestion = singleSpec?.text ?? topic;
+  const singleHypId = singleSpec && !useLegacyHypIds ? singleSpec.id : "hyp-1";
   if (configuredLaneKeys.length >= 2) {
     return configuredLaneKeys.map((key, i) => ({
       laneId: key,
       hypothesisId: key,
+      ...(singleSpec ? { questionId: singleSpec.id } : {}),
       question: singleQuestion,
+      ...(singleSpec?.kind ? { kind: singleSpec.kind } : {}),
+      ...(singleSpec?.targetGrade ? { targetGrade: singleSpec.targetGrade } : {}),
       stance: ADVERSARIAL_STANCES[i % ADVERSARIAL_STANCES.length],
       modelKey: key,
     }));
   }
   return [
     {
-      laneId: "hyp-1",
-      hypothesisId: "hyp-1",
+      laneId: singleHypId,
+      hypothesisId: singleHypId,
+      ...(singleSpec ? { questionId: singleSpec.id } : {}),
       question: singleQuestion,
+      ...(singleSpec?.kind ? { kind: singleSpec.kind } : {}),
+      ...(singleSpec?.targetGrade ? { targetGrade: singleSpec.targetGrade } : {}),
       ...(configuredLaneKeys[0] ? { modelKey: configuredLaneKeys[0] } : {}),
     },
   ];
@@ -86,6 +188,17 @@ const E_PAIRS: readonly [string, string][] = [
 const ENT: R<Record<string, string>> = Object.fromEntries(E_PAIRS);
 const dec = (s: string) => s.replace(/&(?:amp|lt|gt|quot|#39|apos|nbsp);/g, (m) => ENT[m] ?? m);
 const normWs = (s: string) => s.replace(/\s+/g, " ").trim();
+
+function inferSourceExt(contentType: string, isHtml: boolean, url: string): string {
+  const ct = contentType.toLowerCase();
+  if (isHtml || ct.includes("text/html")) return "html";
+  if (ct.includes("application/json")) return "json";
+  if (ct.includes("text/markdown")) return "md";
+  if (ct.includes("xml")) return "xml";
+  if (/\.md(?:[?#]|$)/i.test(url)) return "md";
+  if (/\.json(?:[?#]|$)/i.test(url)) return "json";
+  return "txt";
+}
 
 export function stripHtmlToText(raw: string, fallbackTitle: string) {
   const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
@@ -157,11 +270,19 @@ export async function fetchAndArchiveSeeds(seeds: readonly string[], opts?: Fetc
         continue;
       }
       const { text: raw, bytes } = await readBoundedText(res, maxBytes, sig);
-      const isHtml = (res.headers.get("content-type") ?? "").toLowerCase().includes("html");
-      const parsed =
-        isHtml || htmlRe.test(raw) ? stripHtmlToText(raw, url) : { title: url, text: normWs(raw) };
+      const contentType = res.headers.get("content-type") ?? "";
+      const isHtml = contentType.toLowerCase().includes("html") || htmlRe.test(raw);
+      const parsed = isHtml ? stripHtmlToText(raw, url) : { title: url, text: normWs(raw) };
       const sha256 = createHash("sha256").update(parsed.text, "utf8").digest("hex");
-      const meta = { sourceId: `src_${sha256.slice(0, 12)}`, url, ...parsed };
+      const ext = inferSourceExt(contentType, isHtml, url);
+      const meta = {
+        sourceId: `src_${sha256.slice(0, 12)}`,
+        url,
+        ...parsed,
+        rawText: raw,
+        ...(contentType ? { contentType } : {}),
+        ext,
+      };
       archived.push({ ...meta, sha256, fetchedAt: now(), bytes });
     } catch (e) {
       blocked.push({ url, reason: e instanceof Error ? e.message : String(e) });
@@ -194,8 +315,19 @@ export function verifyCitations(sources: Srcs, claims: readonly ResearchCitation
   return { verified, rejected };
 }
 export function synthesizeResearchReport(input: ResearchReportInput): string {
-  const lines = [`# Research Report: ${input.topic}`, "", "## Questions"];
-  for (const q of input.questions) lines.push(`- ${q}`);
+  const lines = [`# Research Report: ${input.topic}`];
+  if (input.thesis?.trim()) {
+    lines.push("", "## Thesis", input.thesis.trim());
+  }
+  lines.push("", "## Questions");
+  for (const q of input.questions) {
+    if (typeof q === "string") {
+      lines.push(`- ${q}`);
+    } else {
+      const gradeTag = q.grade ? ` [${q.grade}]` : "";
+      lines.push(`- **${q.id}**${gradeTag}: ${q.text}`);
+    }
+  }
   lines.push("", "## Hypotheses");
   for (const r of input.rounds) {
     const flag = r.status === "stalled" ? " [STALLED: oscillation]" : "";
@@ -210,4 +342,166 @@ export function synthesizeResearchReport(input: ResearchReportInput): string {
   for (const s of input.sources)
     lines.push(`- \`${s.sourceId}\` — ${s.title} (${s.url}, sha256:${s.sha256.slice(0, 12)})`);
   return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Builds the atomic structured Git tree for a Research campaign synthesis commit (REQ-099):
+ * - `paper/README.md`
+ * - `paper/questions/<questionId>-<slug>.md`
+ * - `notes/rounds/*.md`
+ * - `notes/teacher/*.md`
+ * - `sources/index.json`, `sources/raw/<sourceId>.<ext>`, `sources/extracted/<sourceId>.txt`
+ * - `data/citations.jsonl`, `data/ideas.jsonl`
+ * - `handoff/campaign-output.v1.json` (when provided)
+ */
+export function buildResearchGitTree(
+  input: ResearchGitTreeInput,
+): Readonly<Record<string, string>> {
+  const files: Record<string, string> = {};
+  const questions: readonly ResearchQuestionSpec[] = input.questions.length
+    ? input.questions
+    : [
+        {
+          id: "q1",
+          text: input.topic,
+          kind: "question",
+          grade: "unanswered",
+        },
+      ];
+
+  const mainReport =
+    input.report ??
+    synthesizeResearchReport({
+      topic: input.topic,
+      ...(input.thesis ? { thesis: input.thesis } : {}),
+      questions,
+      sources: input.sources,
+      verifiedQuotes: input.verifiedQuotes,
+      rounds: input.rounds,
+    });
+  files["paper/README.md"] = mainReport;
+
+  // Per-question sub-papers: paper/questions/<questionId>-<slug>.md
+  const hyps = input.run.hypotheses;
+  questions.forEach((q, idx) => {
+    const safeId = slugifyResearchSegment(q.id, `q${idx + 1}`);
+    const slug = slugifyResearchSegment(q.text, "question");
+    const hyp = hyps[q.id] ?? hyps[`hyp-${idx + 1}`];
+    const qLines = [
+      `# ${q.id}: ${q.text}`,
+      "",
+      `- **Kind:** \`${q.kind ?? "question"}\``,
+      `- **Grade:** \`${q.grade ?? "unanswered"}\``,
+      ...(q.targetGrade ? [`- **Target Grade:** \`${q.targetGrade}\``] : []),
+      ...(q.proposedBy ? [`- **Proposed By:** ${q.proposedBy}`] : []),
+      "",
+      "## Investigation History",
+    ];
+    if (hyp?.history.length) {
+      hyp.history.forEach((entry, rIdx) => {
+        qLines.push(
+          `### Round ${rIdx + 1} (${entry.decision}, certainty=${entry.certainty})`,
+          "",
+          entry.summary,
+          "",
+        );
+      });
+    } else {
+      qLines.push("No investigation rounds recorded yet.", "");
+    }
+    qLines.push("## Verified Citations");
+    if (input.verifiedQuotes.length === 0) {
+      qLines.push("- No verified quotes recorded.");
+    } else {
+      for (const vq of input.verifiedQuotes) {
+        qLines.push(`- [${vq.sourceId}]${vq.claim ? ` ${vq.claim}` : ""}: > "${normWs(vq.quote)}"`);
+      }
+    }
+    files[`paper/questions/${safeId}-${slug}.md`] = `${qLines.join("\n")}\n`;
+  });
+
+  // Round notes: notes/rounds/*.md
+  const hypEntries = Object.values(hyps);
+  if (hypEntries.length === 0) {
+    files["notes/rounds/summary.md"] = "# Research Rounds\n\nNo hypothesis rounds recorded.\n";
+  } else {
+    for (const hyp of hypEntries) {
+      const safeHid = slugifyResearchSegment(hyp.hypothesisId, "hyp");
+      const rLines = [`# Round Notes: ${hyp.hypothesisId} (${hyp.status})`, ""];
+      if (!hyp.history.length) {
+        rLines.push("No rounds recorded.");
+      } else {
+        hyp.history.forEach((entry, rIdx) => {
+          rLines.push(
+            `## Round ${rIdx + 1}`,
+            `- Decision: \`${entry.decision}\``,
+            `- Certainty: \`${entry.certainty}\``,
+            `- Recorded At: ${new Date(entry.recordedAt).toISOString()}`,
+            "",
+            entry.summary,
+            "",
+          );
+        });
+      }
+      files[`notes/rounds/${safeHid}.md`] = `${rLines.join("\n")}\n`;
+    }
+  }
+
+  // Teacher notes: notes/teacher/*.md
+  const teacherDirectives = input.run.activeDirectives.filter((d) => d.sourceRole === "teacher");
+  if (input.teacherNotes?.length) {
+    for (const note of input.teacherNotes) {
+      const safeNid = slugifyResearchSegment(note.id, "note");
+      files[`notes/teacher/${safeNid}.md`] = `# ${note.title}\n\n${note.content.trim()}\n`;
+    }
+  } else {
+    const tLines = ["# Teacher Oversight Notes", ""];
+    if (teacherDirectives.length === 0) {
+      tLines.push("No teacher directives recorded for this run.");
+    } else {
+      for (const d of teacherDirectives) {
+        tLines.push(`- **[${d.id}] (${d.kind}):** ${d.instruction}`);
+      }
+    }
+    files["notes/teacher/directives.md"] = `${tLines.join("\n")}\n`;
+  }
+
+  // Sources index, raw archives, and extracted text
+  const sourceIndex = {
+    runId: input.run.runId,
+    archived: input.sources.map((s) => ({
+      sourceId: s.sourceId,
+      url: s.url,
+      title: s.title,
+      sha256: s.sha256,
+      fetchedAt: s.fetchedAt,
+      bytes: s.bytes,
+      ext: s.ext ?? "txt",
+      ...(s.contentType ? { contentType: s.contentType } : {}),
+    })),
+    blocked: input.blocked.map((b) => ({ url: b.url, reason: b.reason })),
+  };
+  files["sources/index.json"] = `${JSON.stringify(sourceIndex, null, 2)}\n`;
+  for (const s of input.sources) {
+    const safeSid = slugifyResearchSegment(s.sourceId, "source");
+    const ext = (s.ext ?? "txt").replace(/[^a-z0-9]/gi, "").toLowerCase() || "txt";
+    files[`sources/raw/${safeSid}.${ext}`] = s.rawText ?? s.text;
+    files[`sources/extracted/${safeSid}.txt`] = s.text;
+  }
+
+  // JSONL data files: data/citations.jsonl and data/ideas.jsonl
+  const citationLines = [
+    ...input.verifiedQuotes.map((c) => JSON.stringify({ status: "verified", ...c })),
+    ...input.rejectedQuotes.map((c) => JSON.stringify({ status: "rejected", ...c })),
+  ];
+  files["data/citations.jsonl"] = citationLines.length ? `${citationLines.join("\n")}\n` : "";
+
+  const ideaLines = (input.ideas ?? []).map((idea) => JSON.stringify(idea));
+  files["data/ideas.jsonl"] = ideaLines.length ? `${ideaLines.join("\n")}\n` : "";
+
+  if (input.handoff) {
+    files[CAMPAIGN_HANDOFF_V1_PATH] = `${JSON.stringify(input.handoff, null, 2)}\n`;
+  }
+
+  return files;
 }

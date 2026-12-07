@@ -78,8 +78,22 @@ function renderTemplate(mode: Mode, name: S): S {
   const tail = "git: { onChampion: none }\nlimits: { maxAttempts: 20, timeoutMs: 300000 }\n";
   const body: Record<Mode, S> = {
     hill_climb: `name: ${n}\nmode: hill_climb\nrepo: .\ndevice: cpu\nrun: npm run bench -- --out {out}/result.json\ncheck: npm run check -- {out}/result.json\nscore: { metric: time_ms, direction: min }\n${tail}`,
-    goal: `name: ${n}\nmode: goal\nrepo: .\ndevice: cpu\ngoals:\n  - { id: primary, run: "npm test", metric: pass_rate, op: ">=", value: 1 }\n${tail}`,
-    research: `name: ${n}\nmode: research\nrepo: .\ntopic: ${n}\nquestions:\n  - What changes deliver the largest measurable improvement?\nseeds:\n  - https://example.com\nlimits: { maxAttempts: 12, timeoutMs: 300000 }\n`,
+    goal: [
+      `name: ${n}`,
+      "mode: goal",
+      "repo: .",
+      "device: cpu",
+      'objective: "Pass all correctness checks and performance targets without regressions."',
+      "build: npm run build",
+      "check: npm test",
+      "goals:",
+      '  - { id: correctness, run: "npm test", watchPaths: ["src/**", "tests/**"] }',
+      '  - { id: latency, run: "npm run bench -- --out {out}/result.json", metric: time_ms, op: "<=", value: 100, watchPaths: ["src/**"] }',
+      "git: { onChampion: none }",
+      "limits: { timeoutMs: 300000 }",
+      "",
+    ].join("\n"),
+    research: `name: ${n}\nmode: research\nobjective: ${n}\nquestions:\n  - { id: q1, text: "What changes deliver the largest measurable improvement?", targetGrade: thorough }\nseeds:\n  - https://example.com\n`,
   };
   return body[mode];
 }
@@ -248,33 +262,163 @@ const isLoopback = (u: S) => {
     return false;
   }
 };
-const pullCmd: Fn = async (v, pos, ctx) => {
-  const runId = (v.runId as S | undefined) ?? pos[0] ?? usageErr("Missing required <runId>.");
-  const since = (v.since as S | undefined) ?? (v.sinceCommit as S | undefined);
-  const safe = runId.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^[-.]+/, "") || "run";
-  const outName = `${safe}-${Date.now()}.bundle`;
-  const reqBody = { runId, outputPath: outName, ...opt("sinceCommit", since) };
-  const res = await invokePluginActionByName(ctx, "git-sync.pull_bundle", reqBody, {
-    method: "POST",
-    path: "/v1/plugins/git-sync/pull",
-  });
-  let copiedTo: S | undefined;
-  if (typeof v.out === "string") {
-    const bp = typeof res.bundlePath === "string" ? res.bundlePath : "";
-    if (!isLoopback(ctx.baseUrl))
-      throw new Error("Cannot copy bundle to --out from a non-loopback Control URL.");
-    if (!bp.toLowerCase().endsWith(".bundle"))
-      throw new Error(`Refusing to copy non-.bundle path "${bp || "(missing)"}" to --out.`);
-    const st = await lstat(bp).catch(() => undefined);
-    if (!st?.isFile())
-      throw new Error(`Cannot copy bundle "${bp}" to --out: not a regular local file.`);
-    copiedTo = resolve(ctx.io.cwd, v.out);
-    if (resolve(bp) !== copiedTo) {
-      await mkdir(dirname(copiedTo), { recursive: true });
-      await copyFile(bp, copiedTo);
-    }
+const GIT_SAFE_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "protocol.ext.allow=never",
+] as const;
+const SAFE_GIT_REF_SEG_RE = /^[a-zA-Z0-9._-]+$/;
+function validateGitRefSegment(raw: S, label: S): S {
+  const v = raw.trim();
+  if (
+    !v ||
+    !SAFE_GIT_REF_SEG_RE.test(v) ||
+    v === "." ||
+    v.includes("..") ||
+    v.startsWith("-") ||
+    v.endsWith(".lock")
+  ) {
+    usageErr(`Invalid ${label} "${raw}".`);
   }
-  return { data: { ...res, ...opt("copiedTo", copiedTo) } };
+  return v;
+}
+function buildGitAuthEnv(
+  baseEnv: Readonly<Record<S, S | undefined>>,
+  token?: S,
+): Record<S, S | undefined> {
+  const env: Record<S, S | undefined> = {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  if (token) {
+    const existing = Number.parseInt(baseEnv.GIT_CONFIG_COUNT ?? "0", 10);
+    const idx = Number.isInteger(existing) && existing > 0 ? existing : 0;
+    env.GIT_CONFIG_COUNT = String(idx + 1);
+    env[`GIT_CONFIG_KEY_${idx}`] = "http.extraHeader";
+    env[`GIT_CONFIG_VALUE_${idx}`] = `Authorization: Bearer ${token}`;
+  }
+  return env;
+}
+const pullCmd: Fn = async (v, pos, ctx) => {
+  const rawRunId = (v.runId as S | undefined) ?? pos[0] ?? usageErr("Missing required <runId>.");
+  const runId = validateGitRefSegment(rawRunId, "runId");
+  const frontier = v.frontier === true;
+  const rawAttempt = typeof v.attempt === "string" ? v.attempt.trim() : undefined;
+  if (v.attempt !== undefined && !rawAttempt) usageErr('Flag "--attempt" must not be empty.');
+  const attemptId = rawAttempt ? validateGitRefSegment(rawAttempt, "attempt") : undefined;
+  const rawClone = typeof v.clone === "string" ? v.clone.trim() : undefined;
+  if (v.clone !== undefined && !rawClone) usageErr('Flag "--clone" must not be empty.');
+  const outFlag = typeof v.out === "string" ? v.out : undefined;
+  const since = (v.since as S | undefined) ?? (v.sinceCommit as S | undefined);
+
+  if (frontier && attemptId) usageErr('Specify either "--frontier" or "--attempt", not both.');
+  if (rawClone && (outFlag !== undefined || since !== undefined)) {
+    usageErr('Flag "--clone" cannot be combined with "--out" or "--since".');
+  }
+  if ((frontier || attemptId) && (outFlag !== undefined || since !== undefined)) {
+    usageErr(
+      'Flags "--frontier" and "--attempt" fetch over Git Smart HTTP and cannot be combined with "--out" or "--since".',
+    );
+  }
+
+  // Legacy local bundle export path (preserves --out / --since bundle workflow).
+  if (outFlag !== undefined || since !== undefined) {
+    const safe = runId.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^[-.]+/, "") || "run";
+    const outName = `${safe}-${Date.now()}.bundle`;
+    const reqBody = { runId, outputPath: outName, ...opt("sinceCommit", since) };
+    const res = await invokePluginActionByName(ctx, "git-sync.pull_bundle", reqBody, {
+      method: "POST",
+      path: "/v1/plugins/git-sync/pull",
+    });
+    let copiedTo: S | undefined;
+    if (outFlag !== undefined) {
+      const bp = typeof res.bundlePath === "string" ? res.bundlePath : "";
+      if (!isLoopback(ctx.baseUrl))
+        throw new Error("Cannot copy bundle to --out from a non-loopback Control URL.");
+      if (!bp.toLowerCase().endsWith(".bundle"))
+        throw new Error(`Refusing to copy non-.bundle path "${bp || "(missing)"}" to --out.`);
+      const st = await lstat(bp).catch(() => undefined);
+      if (!st?.isFile())
+        throw new Error(`Cannot copy bundle "${bp}" to --out: not a regular local file.`);
+      copiedTo = resolve(ctx.io.cwd, outFlag);
+      if (resolve(bp) !== copiedTo) {
+        await mkdir(dirname(copiedTo), { recursive: true });
+        await copyFile(bp, copiedTo);
+      }
+    }
+    return { data: { ...res, ...opt("copiedTo", copiedTo) } };
+  }
+
+  // Remote-capable Git Smart HTTP pull/clone over <controlUrl>/git/runs/<runId>.git.
+  // Passes API token strictly via GIT_CONFIG_COUNT env (never argv -c http.extraHeader).
+  const remoteUrl = `${ctx.baseUrl}/git/runs/${encodeURIComponent(runId)}.git`;
+  const gitEnv = buildGitAuthEnv(ctx.io.env, ctx.token);
+  const secrets = [ctx.token];
+  const runGit = async (args: readonly S[], cwd: S) => {
+    const res = await ctx.io.execCommand({
+      file: "git",
+      args: [...GIT_SAFE_ARGS, ...args],
+      cwd,
+      env: gitEnv,
+    });
+    if (res.exitCode !== 0) {
+      const detail = (res.stderr || res.stdout).trim() || `exit ${res.exitCode}`;
+      throw new Error(redactAuth(`git ${args[0] ?? "fetch"} failed: ${detail}`, secrets));
+    }
+    return res;
+  };
+
+  const target = attemptId ? "attempt" : frontier ? "frontier" : "head";
+  const refspec = attemptId
+    ? `+refs/thermite/runs/${runId}/attempts/${attemptId}:refs/thermite/runs/${runId}/attempts/${attemptId}`
+    : frontier
+      ? `+refs/thermite/runs/${runId}/frontier/*:refs/thermite/runs/${runId}/frontier/*`
+      : `+HEAD:refs/thermite/runs/${runId}/head`;
+  const localRef = attemptId
+    ? `refs/thermite/runs/${runId}/attempts/${attemptId}`
+    : frontier
+      ? `refs/thermite/runs/${runId}/frontier/*`
+      : `refs/thermite/runs/${runId}/head`;
+
+  if (rawClone) {
+    const cloneDir = resolve(ctx.io.cwd, rawClone);
+    await mkdir(dirname(cloneDir), { recursive: true });
+    await runGit(["clone", "--", remoteUrl, cloneDir], ctx.io.cwd);
+    if (frontier || attemptId) {
+      await runGit(["fetch", "--", remoteUrl, refspec], cloneDir);
+      await runGit(["checkout", "--detach", "FETCH_HEAD"], cloneDir);
+    }
+    return {
+      data: {
+        runId,
+        remoteUrl,
+        mode: "clone",
+        target,
+        ...opt("attemptId", attemptId),
+        ...opt("refspec", frontier || attemptId ? refspec : undefined),
+        ...opt("localRef", frontier || attemptId ? localRef : undefined),
+        cloneDir,
+        authenticated: Boolean(ctx.token),
+      },
+    };
+  }
+
+  await runGit(["fetch", "--", remoteUrl, refspec], ctx.io.cwd);
+  return {
+    data: {
+      runId,
+      remoteUrl,
+      mode: "fetch",
+      target,
+      ...opt("attemptId", attemptId),
+      refspec,
+      localRef,
+      authenticated: Boolean(ctx.token),
+    },
+  };
 };
 const mtokCmd: Fn = async (v, pos, ctx) => {
   const label = (v.label as S | undefined) ?? pos[0] ?? usageErr("Missing required flag: --label.");
@@ -885,7 +1029,12 @@ const ROWS: readonly DefRow[] = [
   ],
   ["edit|<runId>|Edit a run's campaign manifest in place.", EDIT_FLG, 1, editCmd],
   ["status||Show health, runs, needs, machines.", "", 0, statusCmd],
-  ["pull|<runId>|Fetch git bundle via git-sync.", "runId since sinceCommit out", 1, pullCmd],
+  [
+    "pull|<runId>|Fetch or clone run commits over Control Git Smart HTTP.",
+    "runId frontier:b attempt clone out since sinceCommit",
+    1,
+    pullCmd,
+  ],
   [
     "logs tail||Stream live unified logs, traces, LLM metadata, and events over SSE.",
     LOGS_TAIL_FLG,

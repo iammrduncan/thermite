@@ -18,6 +18,11 @@ export type WallCacheMount = Readonly<{
   readOnly?: false;
   labels?: Readonly<Record<string, string>>;
 }>;
+export type DeviceSocketMount = Readonly<{
+  hostPath: string;
+  containerPath: string;
+  readOnly?: boolean;
+}>;
 type Zs1 = { runId: string; laneId: string; workspaceDir: string; scratchDir: string };
 type Zs2 = {
   image?: string;
@@ -28,6 +33,7 @@ type Zs2 = {
   envAllowlist?: readonly string[];
   readOnlyMounts?: readonly ReadOnlyMount[];
   cacheMounts?: readonly WallCacheMount[];
+  deviceSocketMounts?: readonly DeviceSocketMount[];
   proxySocketOrUrl?: string;
   limits: ZoneLimits;
 };

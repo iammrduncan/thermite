@@ -148,12 +148,14 @@ export interface EffectRouterDeps {
 export interface EffectRouter {
   execute(ef: M.Effect, state: M.ControlState): Promise<void>;
   awaitPendingAudit(runId: string, attemptId: string): Promise<void>;
+  awaitPendingAdvisor(runId: string, role: M.AdvisorRole, targetId: string): Promise<void>;
   drain(): Promise<void>;
 }
 
 export function createEffectRouter(deps: EffectRouterDeps): EffectRouter {
   const pendingTasks = new Set<Promise<void>>();
   const pendingAuditTasks = new Map<string, Promise<void>>();
+  const pendingAdvisorTasks = new Map<string, Promise<void>>();
 
   const track = (p: Promise<void>): Promise<void> => {
     pendingTasks.add(p);
@@ -242,6 +244,13 @@ export function createEffectRouter(deps: EffectRouterDeps): EffectRouter {
             )
             .finally(() => advScope.close("done")),
         );
+        if (ef.targetId) {
+          const advKey = `${ef.runId}:${ef.role}:${ef.targetId}`;
+          pendingAdvisorTasks.set(advKey, p);
+          void p.finally(() => {
+            if (pendingAdvisorTasks.get(advKey) === p) pendingAdvisorTasks.delete(advKey);
+          });
+        }
         if (ef.role === "auditor" && ef.targetId) {
           const key = `${ef.runId}:${ef.targetId}`;
           pendingAuditTasks.set(key, p);
@@ -273,6 +282,11 @@ export function createEffectRouter(deps: EffectRouterDeps): EffectRouter {
     async awaitPendingAudit(runId, attemptId) {
       const key = `${runId}:${attemptId}`;
       const p = pendingAuditTasks.get(key);
+      if (p) await p;
+    },
+    async awaitPendingAdvisor(runId, role, targetId) {
+      const key = `${runId}:${role}:${targetId}`;
+      const p = pendingAdvisorTasks.get(key);
       if (p) await p;
     },
     async drain() {

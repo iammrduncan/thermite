@@ -1,33 +1,48 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { createUser, fromSeed } from "@nats-io/nkeys";
 import { THERMITE_VERSION } from "@thermite/core";
-import type {
-  CoreActionName,
-  DoorExecutor,
-  InputOf,
-  OutputOf,
-  PluginActionBinding,
+import {
+  CAMPAIGN_HANDOFF_V1_PATH,
+  type CoreActionName,
+  type DoorExecutor,
+  type InputOf,
+  type OutputOf,
+  type PluginActionBinding,
+  parseCampaignHandoffV1,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
+import { normalizeManifestResearchQuestions } from "@thermite/core/campaign";
 import { isThermiteError, ThermiteError } from "@thermite/core/errors";
 import {
   type ArtifactStorageTarget,
   type AttemptModelProvenance,
+  type CampaignHandoffV1,
   type ControlState,
+  canAdmitJobOnMachine,
+  canWrapUpResearch,
+  computePoolSlots,
   DEFAULT_ARTIFACT_OP_TIMEOUT_MS,
   DEFAULT_BREAKER_CONFIG,
   DEFAULT_HEARTBEAT_TIMEOUT_MS,
   DEFAULT_PREWARM_TIMEOUT_MS,
   deviceMatchesPool,
+  type GpuIsolationMode,
   getAllocationForMachine,
   getMachineAllocations,
+  HILL_CLIMB_MAX_FAILED_COMPLETION_REASON,
+  HILL_CLIMB_TARGET_COMPLETION_REASON,
   type IdeaState,
   isGpuDevicePool,
+  isHillClimbMaxFailedAttemptsReached,
+  isHillClimbMetricTargetMet,
+  isLanePoolRole,
   isMachineEligible,
   type JobHiddenMountSpec,
   type JobHiddenRepoSpec,
@@ -42,15 +57,20 @@ import {
   machineMatchesDevicePool,
   PREP_TOKEN_GRACE_MS,
   type ResourceAllocation,
+  type ResourceLease,
+  type RunGitMode,
   type RunState,
   type RuntimePrepareStage,
   resolveBreakerConfig,
   resolveGoalBaseAttemptId,
   resolveGoalBaseCommitRef,
   resolveModeRuntimeRequirements,
+  resolvePoolPrecedence,
   resolveRunModelSpec,
   sanitizeJobError,
   sanitizeJobExcerpt,
+  toGpuMilliShare,
+  WHOLE_GPU_MILLI_SHARE,
 } from "@thermite/core/machine";
 import {
   type AttributedHarnessEvent,
@@ -147,7 +167,7 @@ import {
   sleepWithAbort,
   type TransientRetryConfig,
 } from "./engine/index.ts";
-import { createGitCredentialStore } from "./git/index.ts";
+import { createGitCredentialStore, type GitPreflightCache } from "./git/index.ts";
 import { hiddenMirrorRepoId } from "./git-http.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
 import {
@@ -178,6 +198,7 @@ import {
   parseEnablePluginsEnv,
   readLocalPluginManifest,
   resolvePluginsDir,
+  verifyRegisteredJudges,
 } from "./plugins/loader.ts";
 import {
   createNatsPlugin,
@@ -224,6 +245,7 @@ import {
   startTelemetryGcTask,
 } from "./telemetry/index.ts";
 import {
+  commitTrialChanges,
   createJailedFs,
   createWallMicrosandboxPlugin,
   createWallOsPlugin,
@@ -261,6 +283,7 @@ export type ControlRuntimeOptions = Readonly<{
   fetch?: typeof fetch;
   resolveHost?: (host: string) => Promise<readonly string[]>;
   allowLoopbackGit?: boolean;
+  gitPreflightCache?: GitPreflightCache;
   judgeOptions?: StatisticalJudgeOptions;
   connectRetries?: number;
   retryDelayMs?: number;
@@ -341,6 +364,308 @@ type CampaignRow = {
   repo_url: string | null;
   git_credential_id?: string | null;
 };
+
+const execFileP = promisify(execFile);
+
+async function runGitSimple(gitDir: string, args: readonly string[]): Promise<string> {
+  const { stdout } = await execFileP(
+    "git",
+    [
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.sshCommand=false",
+      "-c",
+      "protocol.ext.allow=never",
+      "--git-dir",
+      gitDir,
+      ...args,
+    ],
+    { maxBuffer: 1024 * 1024 },
+  );
+  return stdout.trim();
+}
+
+function isNonExclusiveFractionalLease(lease?: ResourceLease): boolean {
+  return (
+    lease !== undefined &&
+    lease.exclusive !== true &&
+    lease.gpuMilliShare > 0 &&
+    lease.gpuMilliShare < WHOLE_GPU_MILLI_SHARE &&
+    lease.isolationMode !== "exclusive" &&
+    lease.isolationMode !== "mig"
+  );
+}
+
+function canAdmitExcludingJob(
+  state: Pick<ControlState, "jobs">,
+  machine: MachineState,
+  lease: ResourceLease,
+  excludeJobId?: string,
+) {
+  if (!excludeJobId) return canAdmitJobOnMachine(state, machine, lease);
+  const filteredJobs = Object.fromEntries(
+    Object.entries(state.jobs).filter(([id]) => id !== excludeJobId),
+  );
+  const filteredMachine = {
+    ...machine,
+    activeJobs: machine.activeJobs.filter((id) => id !== excludeJobId),
+  };
+  return canAdmitJobOnMachine({ jobs: filteredJobs }, filteredMachine, lease);
+}
+
+function buildJobResourceLease(opts: {
+  run: RunState | undefined;
+  manifest: CampaignManifest;
+  machine: MachineState;
+  deviceIds: readonly string[];
+  executionRole: "judge" | "worker_preview" | "baseline" | "clean_room" | "prepare";
+  laneId?: string;
+  poolId?: string;
+}): ResourceLease {
+  const { run, manifest, machine, deviceIds, executionRole, laneId, poolId } = opts;
+  const gpuPool = isGpuDevicePool(manifest.device);
+  const firstDev =
+    deviceIds.length > 0 ? machine.devices.find((d) => d.id === deviceIds[0]) : undefined;
+  const isMigDev = firstDev?.fractionalCapabilities?.migInstance === true;
+
+  if (executionRole === "clean_room") {
+    return {
+      gpuMilliShare: gpuPool && deviceIds.length > 0 ? WHOLE_GPU_MILLI_SHARE * deviceIds.length : 0,
+      ...(deviceIds.length > 0 ? { deviceIds: [...deviceIds] } : {}),
+      exclusive: true,
+      ...(gpuPool && deviceIds.length > 0
+        ? { isolationMode: (isMigDev ? "mig" : "exclusive") as GpuIsolationMode }
+        : {}),
+    };
+  }
+
+  const pools = run?.config.resources?.pools ?? manifest.resources?.pools ?? [];
+  const parallelism = run?.config.parallelism ?? manifest.parallelism;
+  const isWorkerPreview = executionRole === "worker_preview";
+  const orderedPools = pools.length
+    ? resolvePoolPrecedence(pools, isWorkerPreview ? { role: "worker", laneId } : { role: "judge" })
+    : [];
+  const hasDedicatedJudgePool = !isWorkerPreview && orderedPools.some((p) => p.role === "judge");
+  const matchedPool =
+    (poolId
+      ? orderedPools.find(
+          (p) =>
+            p.poolId === poolId &&
+            (!p.machineId || p.machineId === machine.machineId) &&
+            (!hasDedicatedJudgePool || p.role === "judge"),
+        )
+      : undefined) ??
+    orderedPools.find((p) => p.machineId === machine.machineId) ??
+    orderedPools.find((p) => !p.machineId) ??
+    orderedPools[0];
+  const demand = isWorkerPreview
+    ? (parallelism?.workerDemand ?? parallelism?.experimentDemand)
+    : (parallelism?.judgeDemand ?? parallelism?.experimentDemand);
+
+  let gpuMilliShare = 0;
+  if (gpuPool && deviceIds.length > 0) {
+    if (demand?.gpuShare !== undefined) {
+      gpuMilliShare = Math.max(0, toGpuMilliShare(demand.gpuShare));
+    } else if (matchedPool?.devices?.length) {
+      const devSpec =
+        matchedPool.devices.find((d) => deviceIds.includes(d.deviceId)) ?? matchedPool.devices[0];
+      gpuMilliShare =
+        devSpec?.gpuMilliShare ??
+        (devSpec?.gpuShare !== undefined
+          ? toGpuMilliShare(devSpec.gpuShare)
+          : WHOLE_GPU_MILLI_SHARE);
+    } else if (matchedPool?.gpuShare !== undefined && matchedPool.gpuShare > 0) {
+      gpuMilliShare = Math.min(WHOLE_GPU_MILLI_SHARE, toGpuMilliShare(matchedPool.gpuShare));
+    } else {
+      gpuMilliShare = WHOLE_GPU_MILLI_SHARE * deviceIds.length;
+    }
+  }
+
+  const isFractional = gpuMilliShare > 0 && gpuMilliShare < WHOLE_GPU_MILLI_SHARE;
+  const supportsFractional = firstDev?.fractionalCapabilities?.supported === true;
+  let exclusive: boolean | undefined;
+  if (gpuMilliShare > 0) {
+    if (
+      manifest.mode === "hill_climb" &&
+      !isWorkerPreview &&
+      parallelism?.allowSharedJudgeTiming !== true &&
+      !isMigDev
+    ) {
+      exclusive = true;
+    } else if (
+      demand?.exclusiveDevice === true ||
+      gpuMilliShare >= WHOLE_GPU_MILLI_SHARE ||
+      !supportsFractional
+    ) {
+      exclusive = true;
+    } else if (isFractional) {
+      exclusive = false;
+    }
+  }
+
+  let isolationMode: GpuIsolationMode | undefined;
+  if (gpuMilliShare > 0) {
+    if (matchedPool) {
+      const slotRes = computePoolSlots({
+        pool: matchedPool,
+        machine,
+        demand,
+        devicePool: manifest.device,
+      });
+      isolationMode =
+        slotRes.devices.find((d) => deviceIds.includes(d.deviceId))?.isolationMode ??
+        slotRes.devices[0]?.isolationMode;
+    }
+    if (!isolationMode) {
+      if (exclusive || !isFractional) {
+        isolationMode = isMigDev ? "mig" : "exclusive";
+      } else {
+        const modes = firstDev?.fractionalCapabilities?.modes ?? [];
+        isolationMode = modes.includes("mig")
+          ? "mig"
+          : modes.includes("mps_soft")
+            ? "mps_soft"
+            : "unisolated_time_slice";
+      }
+    }
+  }
+
+  const cpuCores = demand?.cpuCores ?? matchedPool?.cpuCores;
+  const memoryMb = demand?.memoryMb ?? matchedPool?.memoryMb;
+  const diskMb = demand?.diskMb ?? matchedPool?.diskMb;
+
+  return {
+    gpuMilliShare,
+    ...(cpuCores !== undefined ? { cpuCores } : {}),
+    ...(memoryMb !== undefined ? { memoryMb } : {}),
+    ...(diskMb !== undefined ? { diskMb } : {}),
+    ...(matchedPool?.poolId ? { poolId: matchedPool.poolId } : {}),
+    ...(deviceIds.length > 0 ? { deviceIds: [...deviceIds] } : {}),
+    ...(isolationMode ? { isolationMode } : {}),
+    ...(exclusive !== undefined ? { exclusive } : {}),
+  };
+}
+
+function computeDesiredCodeTopology(
+  run: RunState,
+  manifest: CampaignManifest,
+): LaneTopologyEntry[] {
+  const pools = run.config.resources?.pools ?? manifest.resources?.pools ?? [];
+  const allocs = getMachineAllocations(run.config.resources);
+  const explicitWorkerLanes =
+    run.config.parallelism?.workerLanes ?? manifest.parallelism?.workerLanes;
+  const lanePools = pools.filter((p) => isLanePoolRole(p.role));
+  const workerOrSharedPools = pools.filter((p) => p.role === "worker" || p.role === "shared");
+  const defaultCount = Math.max(
+    1,
+    explicitWorkerLanes ?? (lanePools.length > 0 ? lanePools.length : Math.max(allocs.length, 1)),
+  );
+  const count = Math.min(64, defaultCount);
+  const out: LaneTopologyEntry[] = [];
+  for (let idx = 0; idx < count; idx += 1) {
+    const laneId = `lane-${idx + 1}`;
+    const exactPool = lanePools.find((p) => isLanePoolRole(p.role) && p.role.laneId === laneId);
+    const rrPool =
+      exactPool ??
+      (workerOrSharedPools.length > 0
+        ? workerOrSharedPools[idx % workerOrSharedPools.length]
+        : undefined);
+    const preferredMachineId =
+      rrPool?.machineId ?? (allocs.length > 0 ? allocs[idx % allocs.length]?.machineId : undefined);
+    out.push({
+      laneId,
+      ...(preferredMachineId ? { preferredMachineId } : {}),
+      ...(rrPool?.poolId ? { poolId: rrPool.poolId } : {}),
+    });
+  }
+  return out;
+}
+
+function buildRunHandoffV1(opts: {
+  run: RunState;
+  state: ControlState;
+  manifest?: CampaignManifest;
+  completedAt: number;
+  completionReason?: string;
+  gitCommitRef?: string;
+}): CampaignHandoffV1 {
+  const { run, state, manifest, completedAt, completionReason, gitCommitRef } = opts;
+  const champAtt = run.championAttemptId ? state.attempts[run.championAttemptId] : undefined;
+  const runIdeas = Object.values(state.ideas).filter((i) => i.runId === run.runId);
+  const base: Record<string, unknown> = {
+    schemaVersion: "thermite.handoff.v1",
+    sourceRunId: run.runId,
+    campaignId: run.campaignId,
+    mode: run.mode,
+    completedAt: Math.max(0, Math.trunc(completedAt)),
+    ...(completionReason ? { completionReason } : {}),
+    gitRepoUrl: `/git/runs/${run.runId}.git`,
+    ...(gitCommitRef ? { gitCommitRef } : {}),
+    ...(run.config.kb?.collectionId ? { kbCollectionId: run.config.kb.collectionId } : {}),
+  };
+
+  if (run.mode === "research") {
+    const qs = run.researchQuestions ?? [];
+    const gradedSummary = qs.length
+      ? `${qs.length} research question(s); grades: ${qs.map((q) => `${q.id}=${q.grade ?? "unanswered"}`).join(", ")}`
+      : `Research run "${run.runId}" completed (${Object.keys(run.hypotheses).length} hypothesis lane(s)).`;
+    base.summary = gradedSummary;
+    const proposedGoals = runIdeas
+      .filter((i) => i.status === "queued" || i.status === "completed")
+      .slice(0, 12)
+      .map((i, idx) => ({
+        id: `handoff-goal-${idx + 1}`,
+        run: "true",
+        kind: "llm" as const,
+        rubric: `${i.title}${i.body ? `: ${i.body.slice(0, 500)}` : ""}`,
+      }));
+    if (proposedGoals.length > 0) base.proposedGoals = proposedGoals;
+  } else if (run.mode === "goal") {
+    base.summary = champAtt
+      ? `Goal run completed with promoted champion ${champAtt.attemptId} (${champAtt.summary.slice(0, 200)}).`
+      : `Goal run "${run.runId}" completed (${completionReason ?? "completed"}).`;
+    if (manifest?.runtime) base.verifiedRuntime = manifest.runtime;
+    const proposedOptimizations = runIdeas
+      .filter((i) => i.status === "queued" || i.status === "completed")
+      .map((i) => i.title.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+    if (proposedOptimizations.length > 0) base.proposedOptimizations = proposedOptimizations;
+    if (champAtt) base.championAttemptId = champAtt.attemptId;
+  } else {
+    const championMetric = champAtt?.verdict?.metrics?.primary;
+    const pctDelta = champAtt?.metricDelta ?? champAtt?.verdict?.metricDelta;
+    const extra = champAtt?.verdict?.metrics?.extra;
+    const infoList = manifest?.informationalMetrics ?? manifest?.tertiaryMetrics ?? [];
+    const informationalMetrics: Record<string, number> = {};
+    if (extra) {
+      for (const spec of infoList) {
+        const val = extra[spec.metric];
+        if (typeof val === "number" && Number.isFinite(val)) {
+          informationalMetrics[spec.metric] = val;
+        }
+      }
+    }
+    base.summary = champAtt
+      ? `Hill-Climb run completed with champion ${champAtt.attemptId}${championMetric !== undefined ? ` (primary=${championMetric})` : ""}${pctDelta !== undefined ? ` (${pctDelta >= 0 ? "+" : ""}${pctDelta.toFixed(2)}%)` : ""}.`
+      : `Hill-Climb run "${run.runId}" completed (${completionReason ?? "completed"}).`;
+    if (champAtt) base.championAttemptId = champAtt.attemptId;
+    if (typeof championMetric === "number" && Number.isFinite(championMetric)) {
+      base.championMetric = championMetric;
+    }
+    if (typeof pctDelta === "number" && Number.isFinite(pctDelta)) {
+      base.pctDelta = pctDelta;
+    }
+    if (Object.keys(informationalMetrics).length > 0) {
+      base.informationalMetrics = informationalMetrics;
+    }
+  }
+
+  return parseCampaignHandoffV1(base);
+}
 
 const CONTROL_ACTOR: ActorRef = {
   principalId: "control-runtime",
@@ -1519,6 +1844,20 @@ export async function bootControlRuntime(
       abortSlotTurns(runSlots.get(runId), "apply_now", laneIds);
     };
     const campaignRepos = new Map<string, CachedRepo>();
+    const runRepoIds = new Map<string, string>();
+    const handoffWrittenRuns = new Set<string>();
+    const resolveEffectiveRepoIdForRun = (run: RunState | undefined): string | undefined => {
+      if (!run) return undefined;
+      const tracked = runRepoIds.get(run.runId);
+      if (tracked) return tracked;
+      try {
+        const perRun = worktrees.resolveRunBareRepoPath(run.runId);
+        if (existsSync(join(perRun, "HEAD"))) return run.runId;
+      } catch {
+        // Ignore invalid runId
+      }
+      return run.repoId ?? campaignRepos.get(run.campaignId)?.repoId;
+    };
     const researchEpochCache = new Map<
       string,
       { archived: ArchivedSource[]; blocked: BlockedSeed[]; citations: ResearchCitation[] }
@@ -1971,6 +2310,7 @@ export async function bootControlRuntime(
           .dispatch({
             type: "machine.heartbeat",
             machineId,
+            ...(curMachine.bootId !== undefined ? { bootId: curMachine.bootId } : {}),
             devices: curMachine.telemetry,
             activeJobs: [
               ...new Set([...curMachine.activeJobs, ...(curMachine.reportedActiveJobs ?? [])]),
@@ -2022,13 +2362,24 @@ export async function bootControlRuntime(
             : validDigest
               ? `self_test outcome=${msg.outcome}${errText ? `: ${errText}` : ""}`
               : `self_test missing valid 64-hex wall proof digest${errText ? `: ${errText}` : ""}`;
-        await sql`
-          UPDATE thermite_machines
-          SET wall_passed = ${passed},
-              status = CASE WHEN ${passed} AND status NOT IN ('draining', 'retired') THEN 'online' ELSE status END,
-              updated_at = NOW()
-          WHERE machine_id = ${msg.machineId}
-        `.catch(() => {});
+        if (msg.devices && msg.devices.length > 0) {
+          await sql`
+            UPDATE thermite_machines
+            SET wall_passed = ${passed},
+                devices = ${JSON.stringify(msg.devices)}::jsonb,
+                status = CASE WHEN ${passed} AND status NOT IN ('draining', 'retired') THEN 'online' ELSE status END,
+                updated_at = NOW()
+            WHERE machine_id = ${msg.machineId}
+          `.catch(() => {});
+        } else {
+          await sql`
+            UPDATE thermite_machines
+            SET wall_passed = ${passed},
+                status = CASE WHEN ${passed} AND status NOT IN ('draining', 'retired') THEN 'online' ELSE status END,
+                updated_at = NOW()
+            WHERE machine_id = ${msg.machineId}
+          `.catch(() => {});
+        }
         await recordRef
           .dispatch({
             type: "machine.wall_checked",
@@ -2036,6 +2387,9 @@ export async function bootControlRuntime(
             passed,
             proofDigest,
             detail,
+            ...(msg.devices !== undefined && msg.devices.length > 0
+              ? { devices: msg.devices }
+              : {}),
             ...(msg.deviceProbes !== undefined ? { deviceProbes: msg.deviceProbes } : {}),
             ...(msg.runtimeCapabilities !== undefined
               ? { runtimeCapabilities: msg.runtimeCapabilities }
@@ -2060,6 +2414,7 @@ export async function bootControlRuntime(
             .dispatch({
               type: "machine.heartbeat",
               machineId: msg.machineId,
+              ...(m.bootId !== undefined ? { bootId: m.bootId } : {}),
               devices: m.telemetry,
               activeJobs: [...new Set([...m.activeJobs, ...(m.reportedActiveJobs ?? [])])],
               ...(msg.runtimeCapabilities !== undefined
@@ -2265,14 +2620,38 @@ export async function bootControlRuntime(
       c: CampaignRow | undefined,
       m: CampaignManifest,
       pinnedRepoId?: string,
+      run?: RunState,
     ): Promise<CachedRepo | null> => {
-      const remoteUrl = c?.repo_url?.trim() || m.repo?.trim() || null;
-      const cid = c?.campaign_id ?? pinnedRepoId ?? "repo";
+      const remoteUrl = run?.remoteUrl?.trim() || c?.repo_url?.trim() || m.repo?.trim() || null;
+      const cid = run?.campaignId ?? c?.campaign_id ?? pinnedRepoId ?? "repo";
+      const gitCredentialId = c?.git_credential_id ?? null;
       if (remoteUrl) {
+        if (run) {
+          const effMode: RunGitMode =
+            run.gitMode === "remote_push" ? "remote_push" : "internal_mirror";
+          const ensured = await worktrees.ensureRunRepo({
+            mode: effMode,
+            runId: run.runId,
+            remoteUrl,
+            campaignId: run.campaignId,
+            gitCredentialId,
+            ...(opts.allowLoopbackGit !== undefined
+              ? { allowLoopback: opts.allowLoopbackGit }
+              : {}),
+          });
+          const entry: CachedRepo = {
+            repoId: ensured.repoId,
+            bareRepoPath: ensured.bareRepoPath,
+            remoteUrl,
+            gitCredentialId,
+          };
+          runRepoIds.set(run.runId, ensured.repoId);
+          if (c) campaignRepos.set(c.campaign_id, entry);
+          return entry;
+        }
         const repoId = pinnedRepoId
           ? sanitizeId(pinnedRepoId, cid)
           : sanitizeId(m.name || cid, cid);
-        const gitCredentialId = c?.git_credential_id ?? null;
         const mirrored = await worktrees.ensureBareMirror(repoId, remoteUrl, {
           gitCredentialId,
           ...(opts.allowLoopbackGit !== undefined ? { allowLoopback: opts.allowLoopbackGit } : {}),
@@ -2304,11 +2683,69 @@ export async function bootControlRuntime(
         const bareRepoPath = join(reposDir, `${repoId}.git`);
         if (await isFile(join(bareRepoPath, "HEAD"))) {
           const entry: CachedRepo = { repoId, bareRepoPath, remoteUrl: null };
+          if (run) runRepoIds.set(run.runId, repoId);
           if (c) campaignRepos.set(c.campaign_id, entry);
           return entry;
         }
       }
+      if (run) {
+        const ensured = await worktrees.ensureRunRepo({
+          mode: "internal_managed",
+          runId: run.runId,
+          campaignId: run.campaignId,
+          campaignYaml: run.campaignYaml ?? c?.yaml ?? "",
+          readme: `# ${m.name || run.campaignId}\n\nAuto-initialized internal managed repository for ${run.mode} run \`${run.runId}\`.\n`,
+        });
+        const entry: CachedRepo = {
+          repoId: ensured.repoId,
+          bareRepoPath: ensured.bareRepoPath,
+          remoteUrl: null,
+        };
+        runRepoIds.set(run.runId, ensured.repoId);
+        if (c) campaignRepos.set(c.campaign_id, entry);
+        return entry;
+      }
       return null;
+    };
+
+    const commitFilesToRunRepo = async (
+      runId: string,
+      repoId: string,
+      bareRepoPath: string,
+      files: Readonly<Record<string, string>>,
+      message: string,
+    ): Promise<string> => {
+      const trialId = `out_${sanitizeId(runId.slice(-12), "run")}_${randomBytes(4).toString("hex")}`;
+      const wt = await worktrees.createTrialWorktree({ repoId, trialId, ref: "HEAD" });
+      try {
+        const wtRoot = resolve(wt.worktreeDir);
+        for (const [relPath, content] of Object.entries(files)) {
+          const normalized = relPath.replace(/^\/+/, "");
+          if (!normalized || normalized.includes("..") || normalized.includes("\0")) continue;
+          const dest = resolve(wtRoot, normalized);
+          if (!dest.startsWith(`${wtRoot}/`)) continue;
+          await mkdir(dirname(dest), { recursive: true });
+          await writeFile(dest, content, "utf8");
+        }
+        const committed = await commitTrialChanges(wt.worktreeDir, {
+          editablePaths: ["**"],
+          message,
+        });
+        const symRef = await runGitSimple(bareRepoPath, ["symbolic-ref", "HEAD"]).catch(() => "");
+        const branchRef = symRef.startsWith("refs/heads/") ? symRef : "refs/heads/main";
+        await runGitSimple(bareRepoPath, ["update-ref", branchRef, committed.commitRef]);
+        await worktrees
+          .pinAttemptRef(
+            repoId,
+            runId,
+            `output_${randomBytes(3).toString("hex")}`,
+            committed.commitRef,
+          )
+          .catch(() => undefined);
+        return committed.commitRef;
+      } finally {
+        await wt.destroy();
+      }
     };
 
     const kb = createKnowledgeStore({
@@ -2357,7 +2794,7 @@ export async function bootControlRuntime(
         run: RunState,
         targetAttempt: ControlState["attempts"][string] | undefined,
       ) => {
-        const repoId = run.repoId ?? campaignRepos.get(run.campaignId)?.repoId;
+        const repoId = resolveEffectiveRepoIdForRun(run);
         if (!repoId) return null;
         const ref =
           targetAttempt?.commitRef ??
@@ -2872,12 +3309,14 @@ export async function bootControlRuntime(
         }
         return activeManifest;
       };
-      const laneTopologyKey = (r: RunState): string => {
-        const allocs = getMachineAllocations(r.config.resources);
-        if (allocs.length <= 1) return `1:${allocs[0]?.machineId ?? ""}`;
-        return `${allocs.length}:${allocs.map((a) => a.machineId).join(",")}`;
+      const getSystem1ConfigForRun = (r: RunState) => {
+        if (!r.campaignYaml) return undefined;
+        try {
+          return parseCampaignYaml(r.campaignYaml).manifest?.judge?.system1;
+        } catch {
+          return undefined;
+        }
       };
-      const initialTopologyKey = laneTopologyKey(initialRun);
 
       const handleModelBlock = async (err: unknown, attemptId?: string): Promise<boolean> => {
         const d =
@@ -2944,6 +3383,8 @@ export async function bootControlRuntime(
         kbToolsForRole,
         kbBriefForRole,
         steering: steeringRegistry,
+        pluginHost: realPluginHost ?? pluginHostProxy,
+        getSystem1Config: getSystem1ConfigForRun,
         ...makeAdvisorExtras(rec),
       });
       const onRecordAdvisor = async (input: RecordAdvisorHookInput) => {
@@ -3030,6 +3471,7 @@ export async function bootControlRuntime(
         });
       };
       const engineHooks = {
+        now: () => clock.now(),
         modelConfig: resolveModel,
         onAdvisor: advisorRunner.onAdvisor,
         kbToolsForRole,
@@ -3046,6 +3488,12 @@ export async function bootControlRuntime(
         effectsManagedByRecord: true,
         awaitPendingAudit: (rid: string, aid: string) =>
           effectRouterRef ? effectRouterRef.awaitPendingAudit(rid, aid) : Promise.resolve(),
+        awaitPendingAdvisor: (
+          rid: string,
+          role: "teacher" | "auditor" | "reviewer",
+          tid: string,
+        ) =>
+          effectRouterRef ? effectRouterRef.awaitPendingAdvisor(rid, role, tid) : Promise.resolve(),
       };
 
       let needsCoordinatorRestart = false;
@@ -3175,35 +3623,91 @@ export async function bootControlRuntime(
           return null;
         };
 
-        const topic = activeManifest.topic ?? activeManifest.name;
-        const questions = activeManifest.questions?.length ? activeManifest.questions : [topic];
-        const plannedLanes = planResearchLanes(activeManifest, initialRun.config);
-        const maxConc = Math.max(
-          1,
-          Math.min(plannedLanes.length, opts.maxResearchConcurrency ?? 4),
-        );
+        const researchRepo = await resolveRepo(
+          campaign,
+          activeManifest,
+          initialRun.repoId,
+          initialRun,
+        ).catch(() => null);
+        const computeDesiredResearchTopology = (
+          r: RunState,
+          mf: CampaignManifest,
+        ): LaneTopologyEntry[] => {
+          const planned = planResearchLanes(mf, r.config, r.researchQuestions);
+          const explicit = r.config.parallelism?.workerLanes ?? mf.parallelism?.workerLanes;
+          const desiredCount = Math.max(
+            1,
+            Math.min(
+              64,
+              explicit ?? Math.min(Math.max(1, planned.length), opts.maxResearchConcurrency ?? 4),
+            ),
+          );
+          return Array.from({ length: desiredCount }, (_, idx) => ({
+            laneId: planned[idx]?.laneId ?? `hyp-${idx + 1}`,
+          }));
+        };
         const laneHandles = new Map<string, LaneHandle>();
-        const curResSlot = runSlots.get(runId);
-        if (curResSlot && curResSlot.state === "preparing" && curResSlot.runScope === runScope) {
-          runSlots.set(runId, {
-            state: "running",
-            epoch: coordinatorEpoch,
-            topologyKey: initialTopologyKey,
-            runScope,
-            lanes: laneHandles,
-            fallbackTurns: curResSlot.fallbackTurns,
-            topology: plannedLanes.map((l) => ({ laneId: l.laneId })),
-            spawnLane: () => false,
-            restartQueued: curResSlot.restartQueued,
-            done: curResSlot.done,
+        const claimedHypotheses = new Set<string>();
+        const laneErrors: unknown[] = [];
+        let budgetReason: "max_spend_reached" | "max_duration_reached" | null = null;
+        let wakeResearch: (() => void) | null = null;
+        const notifyResearch = () => {
+          const fn = wakeResearch;
+          wakeResearch = null;
+          fn?.();
+        };
+        const waitForResearchWake = (ms: number, sig: AbortSignal): Promise<void> =>
+          new Promise<void>((res) => {
+            if (sig.aborted || closed) {
+              res();
+              return;
+            }
+            const done = () => {
+              clearTimeout(timer);
+              sig.removeEventListener("abort", done);
+              if (wakeResearch === done) wakeResearch = null;
+              res();
+            };
+            const timer = setTimeout(done, Math.max(20, ms));
+            wakeResearch = done;
+            sig.addEventListener("abort", done, { once: true });
           });
-        }
 
-        try {
-          let budgetReason: "max_spend_reached" | "max_duration_reached" | null = null;
-          while (!signal.aborted && !closed) {
+        const getPendingResearchLanes = (r: RunState, mf: CampaignManifest) => {
+          const planned = planResearchLanes(mf, r.config, r.researchQuestions);
+          const qById = new Map((r.researchQuestions ?? []).map((q) => [q.id, q]));
+          const defaultTarget = r.researchTargetGrade ?? mf.research?.targetGrade ?? "solid";
+          return planned.filter((lane) => {
+            const h = r.hypotheses[lane.hypothesisId];
+            if (h?.status === "stalled" || h?.status === "settled") return false;
+            const qSpec = lane.questionId ? qById.get(lane.questionId) : undefined;
+            if (qSpec?.grade) {
+              const target = qSpec.targetGrade ?? defaultTarget;
+              const rank: Record<string, number> = {
+                unanswered: 0,
+                minimal: 1,
+                solid: 2,
+                thorough: 3,
+                verified: 4,
+              };
+              if ((rank[qSpec.grade] ?? 0) >= (rank[target] ?? 2)) return false;
+            }
+            return true;
+          });
+        };
+
+        const runResearchWorkerLane = async (
+          laneId: string,
+          handle: LaneHandle,
+          laneScope: TaskScope,
+        ) => {
+          const laneSignal = laneScope.signal;
+          const laneNumMatch = /(\d+)$/.exec(laneId);
+          const preferredIdx = laneNumMatch ? Math.max(0, Number(laneNumMatch[1]) - 1) : 0;
+          while (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
-            if (curRun?.status !== "running") return;
+            if (curRun?.status !== "running") break;
+            if (curRun.researchProgressClock?.wrapUpRequestedAt !== undefined) break;
             if (
               (curRun.judgeEpoch ?? 1) !== coordinatorEpoch ||
               (coordinatorDigest !== undefined &&
@@ -3211,83 +3715,192 @@ export async function bootControlRuntime(
                 curRun.judgeContractDigest !== coordinatorDigest)
             ) {
               needsCoordinatorRestart = true;
-              return;
+              break;
             }
             const curManifest = refreshManifest(curRun) ?? activeManifest;
-            const curMaxRounds = curManifest.maxRounds;
-            budgetReason = await checkResearchBudget();
-            if (budgetReason) break;
-
-            const pendingLanes = plannedLanes.filter((lane) => {
-              const h = curRun.hypotheses[lane.hypothesisId];
-              if (h?.status === "stalled" || h?.status === "settled") return false;
-              if (curMaxRounds !== undefined && (h?.history.length ?? 0) >= curMaxRounds) {
-                return false;
-              }
-              return true;
-            });
+            const bReason = await checkResearchBudget();
+            if (bReason) {
+              budgetReason = bReason;
+              break;
+            }
+            const pendingLanes = getPendingResearchLanes(curRun, curManifest);
             if (pendingLanes.length === 0) break;
-
-            const laneErrors: unknown[] = [];
-            let nextIdx = 0;
-            const runWorkerPool = async () => {
-              while (!signal.aborted && !closed) {
-                const idx = nextIdx;
-                if (idx >= pendingLanes.length) break;
-                nextIdx += 1;
-                const lane = pendingLanes[idx];
-                if (!lane) break;
-                const laneScope = runScope.fork(`research:${lane.laneId}`);
-                const handle: LaneHandle = {
-                  laneId: lane.laneId,
-                  laneScope,
-                  done: Promise.resolve(),
-                };
-                laneHandles.set(lane.laneId, handle);
-                const runP = (async () => {
-                  try {
-                    const specOverride =
-                      lane.modelKey && lane.modelKey !== lane.laneId
-                        ? curRun.config.models?.lanes?.[lane.modelKey]
-                        : undefined;
-                    const lRes = await engine.runResearchLane({
-                      runId,
-                      topic,
-                      lane,
-                      archived: epochSeeds.archived,
-                      instructions: `Research "${topic}" using archived sources and record verbatim citations.`,
-                      maxRounds: curMaxRounds,
-                      runSignal: laneScope.signal,
-                      campaignRevision: activeRevision,
-                      judgeEpoch: coordinatorEpoch,
-                      judgeDigest: coordinatorDigest,
-                      ...(specOverride ? { specOverride } : {}),
-                      shouldStop: async () => {
-                        const rNow = rec.getState().runs[runId];
-                        if (rNow?.status !== "running") return true;
-                        if ((rNow.judgeEpoch ?? 1) !== coordinatorEpoch) return true;
-                        return (await checkResearchBudget()) !== null;
-                      },
-                    });
-                    if (lRes.citations.length) {
-                      epochSeeds.citations.push(...lRes.citations);
-                    }
-                  } catch (err) {
-                    if (!laneScope.signal.aborted && !signal.aborted && !closed) {
-                      laneErrors.push(err);
-                    }
-                  } finally {
-                    laneHandles.delete(lane.laneId);
-                    await laneScope.close("research_lane_exit");
-                  }
-                })();
-                handle.done = runP;
-                await runP;
-              }
-            };
-            await Promise.all(
-              Array.from({ length: Math.min(maxConc, pendingLanes.length) }, () => runWorkerPool()),
+            const allPlanned = planResearchLanes(
+              curManifest,
+              curRun.config,
+              curRun.researchQuestions,
             );
+            const exactLane = allPlanned.find((l) => l.laneId === laneId);
+            const preferredLane = exactLane ?? allPlanned[preferredIdx];
+            const picked =
+              (preferredLane &&
+              pendingLanes.some((l) => l.hypothesisId === preferredLane.hypothesisId) &&
+              !claimedHypotheses.has(preferredLane.hypothesisId)
+                ? preferredLane
+                : undefined) ?? pendingLanes.find((l) => !claimedHypotheses.has(l.hypothesisId));
+            if (!picked) {
+              await waitForResearchWake(opts.trialPollMs ?? 150, laneSignal);
+              continue;
+            }
+            claimedHypotheses.add(picked.hypothesisId);
+            try {
+              const curTopic = curManifest.objective ?? curManifest.topic ?? curManifest.name;
+              const specOverride =
+                picked.modelKey && picked.modelKey !== picked.laneId
+                  ? curRun.config.models?.lanes?.[picked.modelKey]
+                  : undefined;
+              const lRes = await engine.runResearchLane({
+                runId,
+                topic: curTopic,
+                lane: picked,
+                archived: epochSeeds.archived,
+                instructions: `Research "${curTopic}" using archived sources and record verbatim citations.`,
+                allowAgentProposedQuestions: curManifest.research?.allowAgentProposedQuestions,
+                runSignal: laneSignal,
+                campaignRevision: activeRevision,
+                judgeEpoch: coordinatorEpoch,
+                judgeDigest: coordinatorDigest,
+                ...(specOverride ? { specOverride } : {}),
+                shouldStop: async () => {
+                  if (handle.draining || laneSignal.aborted || signal.aborted || closed)
+                    return true;
+                  const rNow = rec.getState().runs[runId];
+                  if (rNow?.status !== "running") return true;
+                  if (rNow.researchProgressClock?.wrapUpRequestedAt !== undefined) return true;
+                  if ((rNow.judgeEpoch ?? 1) !== coordinatorEpoch) return true;
+                  const br = await checkResearchBudget();
+                  if (br) {
+                    budgetReason = br;
+                    return true;
+                  }
+                  return false;
+                },
+              });
+              if (lRes.citations.length) {
+                epochSeeds.citations.push(...lRes.citations);
+              }
+            } catch (err) {
+              if (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
+                laneErrors.push(err);
+                break;
+              }
+            } finally {
+              claimedHypotheses.delete(picked.hypothesisId);
+              notifyResearch();
+            }
+          }
+        };
+
+        const spawnResearchLane = (
+          laneId: string,
+          preferredMachineId?: string,
+          poolId?: string,
+        ): boolean => {
+          if (runScope.closed || signal.aborted || closed) return false;
+          const existing = laneHandles.get(laneId);
+          if (existing) {
+            if (existing.draining) {
+              existing.draining = false;
+              existing.preferredMachineId = preferredMachineId;
+              existing.poolId = poolId;
+              notifyResearch();
+              return true;
+            }
+            return false;
+          }
+          const curRun = rec.getState().runs[runId];
+          if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") {
+            return false;
+          }
+          const laneScope = runScope.fork(`research:${laneId}`);
+          const handle: LaneHandle = {
+            laneId,
+            ...(preferredMachineId ? { preferredMachineId } : {}),
+            ...(poolId ? { poolId } : {}),
+            draining: false,
+            laneScope,
+            done: Promise.resolve(),
+          };
+          laneHandles.set(laneId, handle);
+          handle.done = runResearchWorkerLane(laneId, handle, laneScope).finally(async () => {
+            clearSlotTurn(runSlots.get(runId), laneId);
+            if (laneHandles.get(laneId) === handle) laneHandles.delete(laneId);
+            await laneScope.close("research_lane_exit").catch(() => {});
+            notifyResearch();
+          });
+          return true;
+        };
+
+        const initialResearchTopology = computeDesiredResearchTopology(initialRun, activeManifest);
+        const reconcileResearchTopology = (
+          nextRun: RunState,
+          applyMode: ModelApplyMode = "next_attempt",
+        ) => {
+          if (runScope.closed || signal.aborted || closed || nextRun.status !== "running") return;
+          const curMf = refreshManifest(nextRun) ?? activeManifest;
+          const nextTopo = computeDesiredResearchTopology(nextRun, curMf);
+          const curSlotRef = runSlots.get(runId);
+          if (curSlotRef && curSlotRef.state === "running" && curSlotRef.runScope === runScope) {
+            curSlotRef.topology = nextTopo;
+          }
+          const desiredById = new Map(nextTopo.map((e) => [e.laneId, e]));
+          for (const [lid, handle] of laneHandles) {
+            const desired = desiredById.get(lid);
+            if (desired) {
+              handle.draining = false;
+              handle.preferredMachineId = desired.preferredMachineId;
+              handle.poolId = desired.poolId;
+            } else {
+              handle.draining = true;
+              if (applyMode === "apply_now") {
+                handle.activeTurn?.abort("lane_removed");
+                void handle.laneScope.close("lane_removed").catch(() => {});
+              }
+            }
+          }
+          for (const entry of nextTopo) {
+            if (!laneHandles.has(entry.laneId)) {
+              spawnResearchLane(entry.laneId, entry.preferredMachineId, entry.poolId);
+            }
+          }
+          notifyResearch();
+        };
+
+        const curResSlot = runSlots.get(runId);
+        const pendingResReconcile =
+          curResSlot && curResSlot.state === "preparing" && curResSlot.runScope === runScope
+            ? curResSlot.pendingReconcile
+            : undefined;
+        if (curResSlot && curResSlot.state === "preparing" && curResSlot.runScope === runScope) {
+          runSlots.set(runId, {
+            state: "running",
+            epoch: coordinatorEpoch,
+            runScope,
+            lanes: laneHandles,
+            fallbackTurns: curResSlot.fallbackTurns,
+            topology: initialResearchTopology,
+            spawnLane: spawnResearchLane,
+            reconcileTopology: reconcileResearchTopology,
+            restartQueued: curResSlot.restartQueued,
+            done: curResSlot.done,
+          });
+        }
+
+        try {
+          for (const entry of initialResearchTopology) {
+            spawnResearchLane(entry.laneId, entry.preferredMachineId, entry.poolId);
+          }
+          if (pendingResReconcile) {
+            reconcileResearchTopology(
+              rec.getState().runs[runId] ?? initialRun,
+              pendingResReconcile.applyMode,
+            );
+          }
+
+          while (!signal.aborted && !closed) {
+            if (laneHandles.size > 0) {
+              await Promise.allSettled([...laneHandles.values()].map((h) => h.done));
+            }
             if (signal.aborted || closed) return;
             if (laneErrors.length > 0) {
               const firstErr = laneErrors[0];
@@ -3302,9 +3915,40 @@ export async function bootControlRuntime(
               }
               return;
             }
+            if (needsCoordinatorRestart || budgetReason) break;
+            const curRun = rec.getState().runs[runId];
+            if (curRun?.status !== "running") return;
+            if (curRun.researchProgressClock?.wrapUpRequestedAt !== undefined) break;
+            const curMf = refreshManifest(curRun) ?? activeManifest;
+            const bNow = await checkResearchBudget();
+            if (bNow) {
+              budgetReason = bNow;
+              break;
+            }
+            const remaining = getPendingResearchLanes(curRun, curMf);
+            if (remaining.length > 0) {
+              reconcileResearchTopology(curRun, "next_attempt");
+              if (laneHandles.size === 0) break;
+              continue;
+            }
+            const minDur = curRun.researchProgressClock?.minDurationMs;
+            if (minDur !== undefined && minDur > 0) {
+              const wrapEval = canWrapUpResearch(rec.getState(), curRun, clock.now());
+              if (
+                !wrapEval.canWrapUp &&
+                curRun.researchProgressClock?.wrapUpRequestedAt === undefined
+              ) {
+                await waitForResearchWake(
+                  Math.min(opts.trialPollMs ?? 200, Math.max(50, wrapEval.minDurationRemainingMs)),
+                  signal,
+                );
+                continue;
+              }
+            }
+            break;
           }
 
-          if (signal.aborted || closed) return;
+          if (signal.aborted || closed || needsCoordinatorRestart) return;
           if (budgetReason) {
             if (rec.getState().runs[runId]?.status === "running") {
               await rec.dispatch({
@@ -3320,18 +3964,32 @@ export async function bootControlRuntime(
 
           const postRun = rec.getState().runs[runId];
           if (postRun?.status !== "running") return;
-          const anyStalled = plannedLanes.some(
-            (l) => postRun.hypotheses[l.hypothesisId]?.status === "stalled",
-          );
+          const postMf = refreshManifest(postRun) ?? activeManifest;
+          const allPostLanes = planResearchLanes(postMf, postRun.config, postRun.researchQuestions);
+          const anyStalled =
+            postRun.researchProgressClock?.wrapUpRequestedAt === undefined &&
+            allPostLanes.some((l) => postRun.hypotheses[l.hypothesisId]?.status === "stalled");
           if (anyStalled) {
             // Stay running while open research_oscillation Need(s) await owner resume or dismiss.
             return;
           }
 
+          const synthQuestions = postRun.researchQuestions?.length
+            ? postRun.researchQuestions
+            : normalizeManifestResearchQuestions(postMf);
+          const synthTopic = postMf.objective ?? postMf.topic ?? postMf.name;
+          const draftHandoff = buildRunHandoffV1({
+            run: postRun,
+            state: rec.getState(),
+            manifest: postMf,
+            completedAt: clock.now(),
+            completionReason: "research_completed",
+          });
           const synthRes = await engine.runResearchSynthesis({
             runId,
-            topic,
-            questions,
+            topic: synthTopic,
+            ...(postMf.thesis ? { thesis: postMf.thesis } : {}),
+            questions: synthQuestions.length ? synthQuestions : [synthTopic],
             archived: epochSeeds.archived,
             blocked: epochSeeds.blocked,
             citations: epochSeeds.citations,
@@ -3339,12 +3997,32 @@ export async function bootControlRuntime(
             campaignRevision: activeRevision,
             judgeEpoch: coordinatorEpoch,
             judgeDigest: coordinatorDigest,
+            handoff: draftHandoff,
+            ...(researchRepo
+              ? {
+                  commitFilesToRunRepo: async (
+                    files: Readonly<Record<string, string>>,
+                    message: string,
+                  ) => {
+                    const sha = await commitFilesToRunRepo(
+                      runId,
+                      researchRepo.repoId,
+                      researchRepo.bareRepoPath,
+                      files,
+                      message,
+                    );
+                    handoffWrittenRuns.add(runId);
+                    return sha;
+                  },
+                }
+              : {}),
           });
           if (synthRes.abortedBySwitch || signal.aborted || closed) return;
           publishLive(runId, {
             type: "control.completed",
             mode: "research",
             verdict: synthRes.verdict?.outcome ?? "fail",
+            ...(synthRes.commitRef ? { gitCommitRef: synthRes.commitRef } : {}),
           });
           clearResearchEpochCache(runId);
           if (!signal.aborted && rec.getState().runs[runId]?.status === "running") {
@@ -3401,7 +4079,7 @@ export async function bootControlRuntime(
         await blockRun(runId, summary, "machine", "no_machine");
         return;
       }
-      const repo = await resolveRepo(campaign, epochManifest, initialRun.repoId);
+      const repo = await resolveRepo(campaign, epochManifest, initialRun.repoId, initialRun);
       if (!repo) {
         const summary = `No repository configured or mirrored for campaign "${epochManifest.name}".`;
         publishLive(runId, { type: "control.blocked", reason: "no_repo", summary });
@@ -3579,6 +4257,28 @@ export async function bootControlRuntime(
             (job.kind === "worker_preview" ? "worker_preview" : "judge");
           const isCleanRoom =
             ctx.cleanRoom === true || job.cleanRoom === true || effExecRole === "clean_room";
+          const effectiveLease: ResourceLease =
+            job.resourceLease ??
+            buildJobResourceLease({
+              run: curRun,
+              manifest: activeManifest,
+              machine: targetMachine,
+              deviceIds,
+              executionRole: isCleanRoom ? "clean_room" : effExecRole,
+              laneId: job.laneId,
+            });
+          const admitCheck = canAdmitExcludingJob(curState, targetMachine, effectiveLease, jobId);
+          if (!admitCheck.ok) {
+            return {
+              outcome: "crash_infra",
+              passed: false,
+              error: `Admission denied for machine "${targetMid}": ${admitCheck.reason ?? "capacity_exceeded"}`,
+            };
+          }
+          const finalLease: ResourceLease =
+            effectiveLease.isolationMode === undefined && admitCheck.effectiveIsolationMode
+              ? { ...effectiveLease, isolationMode: admitCheck.effectiveIsolationMode }
+              : effectiveLease;
           const allowHidden =
             (effExecRole === "judge" || effExecRole === "clean_room") &&
             (ctx.includeHidden === true || isCleanRoom);
@@ -3647,6 +4347,7 @@ export async function bootControlRuntime(
               deadlineAt: clock.now() + timeoutMs,
               executionRole: effExecRole,
               cleanRoom: isCleanRoom,
+              resourceLease: finalLease,
               ...(cacheMounts.length > 0 ? { cacheMounts } : {}),
               ...(hiddenRepo ? { hiddenRepo } : {}),
               ...(effectiveHiddenMounts ? { hiddenMounts: effectiveHiddenMounts } : {}),
@@ -3674,7 +4375,10 @@ export async function bootControlRuntime(
               throw dispatchErr;
             }
             const r = await waiter;
-            await waitForDevicesDrained(targetMid, deviceIds, signal);
+            // Skip waitForDevicesDrained for non-exclusive fractional jobs; keep strict drain for exclusive/MIG jobs.
+            if (!isNonExclusiveFractionalLease(finalLease)) {
+              await waitForDevicesDrained(targetMid, deviceIds, signal);
+            }
             const metrics = normalizeMetrics(r.metrics, epochManifest.score?.metric ?? "time_s");
             const error = sanitizeJobError(r.error);
             const stepResults = sanitizeJobStepResults(r.stepResults);
@@ -3759,7 +4463,6 @@ export async function bootControlRuntime(
           wall,
           worktrees,
           runJob,
-          now: () => clock.now(),
           ...engineHooks,
           scratchRoot: scratchDir,
         });
@@ -4452,26 +5155,21 @@ export async function bootControlRuntime(
           });
         };
 
-        const runLaneLoop = async (
-          laneId: string,
-          preferredMachineId: string | undefined,
-          laneScope: TaskScope,
-        ) => {
+        const runLaneLoop = async (laneId: string, handle: LaneHandle, laneScope: TaskScope) => {
           const laneSignal = laneScope.signal;
           const recovery = createTrialRecoveryTracker(opts.transientRetry);
           let lastAttemptCommitRef: string | undefined;
           let lastSeenFrontierGen = rec.getState().runs[runId]?.frontierGeneration ?? 0;
-          while (!laneSignal.aborted && !signal.aborted && !closed) {
+          while (!handle.draining && !laneSignal.aborted && !signal.aborted && !closed) {
             const curRun = rec.getState().runs[runId];
             if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") break;
 
-            // Check Tier 3 epoch cutover, judge contract digest change, or lane topology change
+            // Check Tier 3 epoch cutover or judge contract digest change (topology changes are reconciled live!)
             if (
               (curRun.judgeEpoch ?? 1) !== coordinatorEpoch ||
               (coordinatorDigest !== undefined &&
                 curRun.judgeContractDigest !== undefined &&
-                curRun.judgeContractDigest !== coordinatorDigest) ||
-              laneTopologyKey(curRun) !== initialTopologyKey
+                curRun.judgeContractDigest !== coordinatorDigest)
             ) {
               needsCoordinatorRestart = true;
               break;
@@ -4504,13 +5202,20 @@ export async function bootControlRuntime(
               break;
             }
             if (await checkSpendLimitReached(curRun)) break;
+            if (
+              epochManifest.mode === "hill_climb" &&
+              isHillClimbMaxFailedAttemptsReached(curRun)
+            ) {
+              await markCompletedOnce(HILL_CLIMB_MAX_FAILED_COMPLETION_REASON);
+              break;
+            }
 
             const curMachine = selectMachineForDevice(
               rec.getState(),
               epochManifest.device,
               curRun.config.resources,
               runId,
-              preferredMachineId,
+              handle.preferredMachineId,
             );
             if (!curMachine) {
               const summary = explainNoMachine(
@@ -4533,16 +5238,35 @@ export async function bootControlRuntime(
               epochManifest.device,
               curSlice,
             );
-            await waitForDevicesDrained(curMachine.machineId, deviceIds, laneSignal);
-            if (laneSignal.aborted || signal.aborted || closed) break;
+            const judgeLease = buildJobResourceLease({
+              run: curRun,
+              manifest: curManifest,
+              machine: curMachine,
+              deviceIds,
+              executionRole: "judge",
+              laneId,
+              ...(handle.poolId ? { poolId: handle.poolId } : {}),
+            });
+            const workerPreviewLease = buildJobResourceLease({
+              run: curRun,
+              manifest: curManifest,
+              machine: curMachine,
+              deviceIds,
+              executionRole: "worker_preview",
+              laneId,
+              ...(handle.poolId ? { poolId: handle.poolId } : {}),
+            });
+            if (!isNonExclusiveFractionalLease(judgeLease)) {
+              await waitForDevicesDrained(curMachine.machineId, deviceIds, laneSignal);
+            }
+            if (handle.draining || laneSignal.aborted || signal.aborted || closed) break;
             const postDrainRun = rec.getState().runs[runId];
             if (
               postDrainRun?.status !== "running" ||
               (postDrainRun.judgeEpoch ?? 1) !== coordinatorEpoch ||
               (coordinatorDigest !== undefined &&
                 postDrainRun.judgeContractDigest !== undefined &&
-                postDrainRun.judgeContractDigest !== coordinatorDigest) ||
-              laneTopologyKey(postDrainRun) !== initialTopologyKey
+                postDrainRun.judgeContractDigest !== coordinatorDigest)
             ) {
               if (postDrainRun?.status === "running") needsCoordinatorRestart = true;
               break;
@@ -4756,6 +5480,8 @@ export async function bootControlRuntime(
                 : {}),
               ...(targetGoalIds?.length ? { targetGoalIds } : {}),
               frontierGeneration: curFrontierGen,
+              resourceLease: judgeLease,
+              workerPreviewLease,
               ...(effectiveJobTimeoutMs !== undefined ? { timeoutMs: effectiveJobTimeoutMs } : {}),
               ...(epochManifest.runtime ? { runtime: epochManifest.runtime } : {}),
               ...(specOverride ? { specOverride } : {}),
@@ -4770,6 +5496,7 @@ export async function bootControlRuntime(
                       ...baseReq,
                       goals: epochManifest.goals ?? [],
                       reviewPanel: epochManifest.reviewPanel,
+                      ...(epochManifest.guards?.length ? { guards: epochManifest.guards } : {}),
                       ...(epochManifest.build ? { build: epochManifest.build } : {}),
                       ...(epochManifest.check ? { check: epochManifest.check } : {}),
                       ...(epochManifest.goalValidation
@@ -4796,8 +5523,11 @@ export async function bootControlRuntime(
                       ...(curManifest.secondaryMetrics?.length
                         ? { secondaryMetrics: curManifest.secondaryMetrics }
                         : {}),
-                      ...(curManifest.tertiaryMetrics?.length
-                        ? { tertiaryMetrics: curManifest.tertiaryMetrics }
+                      ...((curManifest.informationalMetrics ?? curManifest.tertiaryMetrics)?.length
+                        ? {
+                            informationalMetrics:
+                              curManifest.informationalMetrics ?? curManifest.tertiaryMetrics,
+                          }
                         : {}),
                     });
               if (res.abortedBySwitch) {
@@ -4827,10 +5557,37 @@ export async function bootControlRuntime(
                 await markCompletedOnce("goal_achieved");
                 break;
               }
+              if (epochManifest.mode === "hill_climb") {
+                const postRunState = rec.getState().runs[runId];
+                const primaryVal = res.verdict?.metrics?.primary;
+                const scoreTarget = curManifest.score?.target;
+                if (
+                  res.promoted &&
+                  scoreTarget !== undefined &&
+                  primaryVal !== undefined &&
+                  isHillClimbMetricTargetMet(
+                    primaryVal,
+                    scoreTarget,
+                    curManifest.score?.targetOp ??
+                      (curManifest.score?.direction === "min" ? "<=" : ">="),
+                  )
+                ) {
+                  await markCompletedOnce(HILL_CLIMB_TARGET_COMPLETION_REASON);
+                  break;
+                }
+                if (postRunState && isHillClimbMaxFailedAttemptsReached(postRunState)) {
+                  await markCompletedOnce(HILL_CLIMB_MAX_FAILED_COMPLETION_REASON);
+                  break;
+                }
+              }
               if (res.held) {
                 // Attempt is held by audit_hold or still has pendingAudits; pause this lane loop
                 // rather than launching redundant retries until the Need is resolved.
-                break;
+                const latestRun = rec.getState().runs[runId];
+                const stillHeld =
+                  latestRun?.lanes[laneId]?.status === "paused" ||
+                  Boolean(latestRun?.pendingAudits[attemptId]);
+                if (stillHeld) break;
               }
             } catch (err) {
               claimedAttempts = Math.max(completedAttempts, claimedAttempts - 1);
@@ -4947,22 +5704,34 @@ export async function bootControlRuntime(
               inFlightLaneRevisions.delete(laneId);
               syncActiveCampaignRevision();
             }
+            if (handle.draining) break;
             await sleep(opts.trialPollMs ?? 200, laneSignal);
           }
         };
 
-        const attachedAllocs = getMachineAllocations(initialRun.config.resources);
-        const topology: LaneTopologyEntry[] =
-          attachedAllocs.length > 1
-            ? attachedAllocs.map((alloc, idx) => ({
-                laneId: `lane-${idx + 1}`,
-                preferredMachineId: alloc.machineId,
-              }))
-            : [{ laneId: "lane-1", preferredMachineId: attachedAllocs[0]?.machineId }];
+        const topology: LaneTopologyEntry[] = computeDesiredCodeTopology(
+          initialRun,
+          activeManifest,
+        );
 
-        const spawnLane = (laneId: string, preferredMachineId?: string): boolean => {
+        const spawnLane = (
+          laneId: string,
+          preferredMachineId?: string,
+          poolId?: string,
+        ): boolean => {
           if (runScope.closed || signal.aborted || closed) return false;
-          if (lanes.has(laneId)) return false;
+          const existing = lanes.get(laneId);
+          if (existing) {
+            if (existing.draining) {
+              existing.draining = false;
+              existing.preferredMachineId = preferredMachineId;
+              existing.poolId = poolId;
+              return true;
+            }
+            existing.preferredMachineId = preferredMachineId;
+            existing.poolId = poolId;
+            return false;
+          }
           const curRun = rec.getState().runs[runId];
           if (curRun?.status !== "running" || curRun.lanes[laneId]?.status === "paused") {
             return false;
@@ -4971,11 +5740,13 @@ export async function bootControlRuntime(
           const handle: LaneHandle = {
             laneId,
             ...(preferredMachineId ? { preferredMachineId } : {}),
+            ...(poolId ? { poolId } : {}),
+            draining: false,
             laneScope,
             done: Promise.resolve(),
           };
           lanes.set(laneId, handle);
-          handle.done = runLaneLoop(laneId, preferredMachineId, laneScope).finally(async () => {
+          handle.done = runLaneLoop(laneId, handle, laneScope).finally(async () => {
             clearSlotTurn(runSlots.get(runId), laneId);
             if (lanes.get(laneId) === handle) lanes.delete(laneId);
             await laneScope.close("lane_exit").catch(() => {});
@@ -4983,24 +5754,67 @@ export async function bootControlRuntime(
           return true;
         };
 
+        const reconcileCodeTopology = (
+          nextRun: RunState,
+          applyMode: ModelApplyMode = "next_attempt",
+        ) => {
+          if (runScope.closed || signal.aborted || closed || nextRun.status !== "running") return;
+          const nextMf = refreshManifest(nextRun) ?? activeManifest;
+          const nextTopo = computeDesiredCodeTopology(nextRun, nextMf);
+          const curSlotRef = runSlots.get(runId);
+          if (curSlotRef && curSlotRef.state === "running" && curSlotRef.runScope === runScope) {
+            curSlotRef.topology = nextTopo;
+          }
+          const desiredById = new Map(nextTopo.map((e) => [e.laneId, e]));
+          for (const [lid, handle] of lanes) {
+            const desired = desiredById.get(lid);
+            if (desired) {
+              handle.draining = false;
+              handle.preferredMachineId = desired.preferredMachineId;
+              handle.poolId = desired.poolId;
+            } else {
+              handle.draining = true;
+              if (applyMode === "apply_now") {
+                handle.activeTurn?.abort("lane_removed");
+                void handle.laneScope.close("lane_removed").catch(() => {});
+              }
+            }
+          }
+          for (const entry of nextTopo) {
+            if (!lanes.has(entry.laneId)) {
+              spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId);
+            }
+          }
+        };
+
         const curSlot = runSlots.get(runId);
+        const pendingCodeReconcile =
+          curSlot && curSlot.state === "preparing" && curSlot.runScope === runScope
+            ? curSlot.pendingReconcile
+            : undefined;
         if (curSlot && curSlot.state === "preparing" && curSlot.runScope === runScope) {
           runSlots.set(runId, {
             state: "running",
             epoch: coordinatorEpoch,
-            topologyKey: initialTopologyKey,
             runScope,
             lanes,
             fallbackTurns: curSlot.fallbackTurns,
             topology,
             spawnLane,
+            reconcileTopology: reconcileCodeTopology,
             restartQueued: curSlot.restartQueued,
             done: curSlot.done,
           });
         }
 
         for (const entry of topology) {
-          spawnLane(entry.laneId, entry.preferredMachineId);
+          spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId);
+        }
+        if (pendingCodeReconcile) {
+          reconcileCodeTopology(
+            rec.getState().runs[runId] ?? initialRun,
+            pendingCodeReconcile.applyMode,
+          );
         }
         while (lanes.size > 0) {
           await Promise.allSettled([...lanes.values()].map((h) => h.done));
@@ -5107,7 +5921,7 @@ export async function bootControlRuntime(
       if (existing.lanes.has(laneId)) return;
       const entry = existing.topology.find((t) => t.laneId === laneId);
       if (entry) {
-        existing.spawnLane(entry.laneId, entry.preferredMachineId);
+        existing.spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId);
       } else {
         existing.restartQueued = true;
       }
@@ -5126,10 +5940,151 @@ export async function bootControlRuntime(
       if (existing.state === "running") {
         for (const entry of existing.topology) {
           if (!existing.lanes.has(entry.laneId)) {
-            existing.spawnLane(entry.laneId, entry.preferredMachineId);
+            existing.spawnLane(entry.laneId, entry.preferredMachineId, entry.poolId);
           }
         }
       }
+    };
+    const reconcileRunTopology = (runId: string, applyMode: ModelApplyMode = "next_attempt") => {
+      if (closed) return;
+      const curRun = recordRef?.getState().runs[runId];
+      if (curRun?.status !== "running") return;
+      const existing = runSlots.get(runId);
+      if (!existing || existing.state === "idle") {
+        startRunLoop(runId);
+        return;
+      }
+      if (existing.state === "draining") {
+        existing.restartAfterDrain = true;
+        return;
+      }
+      if (existing.state === "preparing") {
+        existing.pendingReconcile = { applyMode };
+        return;
+      }
+      existing.reconcileTopology(curRun, applyMode);
+    };
+    const scheduleRunHandoff = (runId: string, reason: string | undefined) => {
+      if (closed || !recordRef) return;
+      const rec = recordRef;
+      const curState = rec.getState();
+      const completedRun = curState.runs[runId];
+      if (!completedRun || completedRun.handoffRef) return;
+      void rootScope.spawn(
+        `record-handoff:${runId}`,
+        async () => {
+          if (closed) return;
+          const liveState = rec.getState();
+          const liveRun = liveState.runs[runId];
+          if (!liveRun || liveRun.handoffRef) return;
+          const manifest = liveRun.campaignYaml
+            ? parseCampaignYaml(liveRun.campaignYaml).manifest
+            : undefined;
+          let repoId = resolveEffectiveRepoIdForRun(liveRun);
+          let bareRepoPath: string | null = null;
+          if (repoId) {
+            const perRunPath = worktrees.resolveRunBareRepoPath(runId);
+            if (existsSync(join(perRunPath, "HEAD"))) {
+              bareRepoPath = perRunPath;
+              repoId = runId;
+            } else {
+              const directPath = join(reposDir, `${sanitizeId(repoId, "repo")}.git`);
+              if (existsSync(join(directPath, "HEAD"))) bareRepoPath = directPath;
+            }
+          }
+          if (!bareRepoPath) {
+            const ensured = await worktrees
+              .ensureRunRepo({
+                mode: "internal_managed",
+                runId,
+                campaignId: liveRun.campaignId,
+                campaignYaml: liveRun.campaignYaml ?? "",
+              })
+              .catch(() => null);
+            if (ensured) {
+              repoId = ensured.repoId;
+              bareRepoPath = ensured.bareRepoPath;
+              runRepoIds.set(runId, ensured.repoId);
+            }
+          }
+          let gitCommitRef: string | undefined =
+            (liveRun.championAttemptId
+              ? liveState.attempts[liveRun.championAttemptId]?.commitRef
+              : undefined) ?? undefined;
+          if (!gitCommitRef && repoId) {
+            gitCommitRef =
+              (await worktrees.resolveCommitSha(repoId, "HEAD").catch(() => null)) ?? undefined;
+          }
+          let handoff = buildRunHandoffV1({
+            run: liveRun,
+            state: liveState,
+            manifest,
+            completedAt: clock.now(),
+            completionReason: reason,
+            gitCommitRef,
+          });
+          const handoffJson = `${JSON.stringify(handoff, null, 2)}\n`;
+          if (repoId && bareRepoPath && !handoffWrittenRuns.has(runId)) {
+            const committedSha = await commitFilesToRunRepo(
+              runId,
+              repoId,
+              bareRepoPath,
+              { [CAMPAIGN_HANDOFF_V1_PATH]: handoffJson },
+              `Record campaign handoff (${runId})`,
+            ).catch(() => undefined);
+            if (committedSha) {
+              handoffWrittenRuns.add(runId);
+              handoff = buildRunHandoffV1({
+                run: liveRun,
+                state: liveState,
+                manifest,
+                completedAt: handoff.completedAt ?? clock.now(),
+                completionReason: reason,
+                gitCommitRef: committedSha,
+              });
+            }
+          }
+          const finalJson = `${JSON.stringify(handoff, null, 2)}\n`;
+          const collectionId = liveRun.config.kb?.collectionId;
+          if (collectionId) {
+            await kb
+              .writeItem({
+                collectionId,
+                runId,
+                slot: "records",
+                kind: "doc",
+                path: CAMPAIGN_HANDOFF_V1_PATH,
+                ref: `handoff:${runId}`,
+                title: `Campaign handoff (${liveRun.mode})`,
+                content: finalJson,
+                by: "control",
+                meta: {
+                  schemaVersion: handoff.schemaVersion,
+                  sourceRunId: handoff.sourceRunId,
+                  mode: handoff.mode,
+                  ...(handoff.gitCommitRef ? { gitCommitRef: handoff.gitCommitRef } : {}),
+                },
+              })
+              .catch(() => undefined);
+          }
+          await rec
+            .dispatch({
+              type: "run.handoff_recorded",
+              runId,
+              handoffRef: CAMPAIGN_HANDOFF_V1_PATH,
+              ...(handoff.summary ? { handoffSummary: handoff.summary } : {}),
+              handoff,
+            })
+            .catch((err) => {
+              if (!closed) log(`run.handoff_recorded dispatch failed (${runId}): ${errMsg(err)}`);
+            });
+        },
+        {
+          onError: (err) => {
+            if (!closed) log(`record-handoff error (${runId}): ${errMsg(err)}`);
+          },
+        },
+      );
     };
 
     const pendingResumes = new Set<Promise<unknown>>();
@@ -5213,6 +6168,7 @@ export async function bootControlRuntime(
               clearResearchEpochCache(ev.runId);
               steeringRegistry.clearRun(ev.runId);
               scheduleRunBuildCachePrune(ev.runId);
+              scheduleRunHandoff(ev.runId, ev.reason);
             } else if (ev.status === "closed") {
               clearResearchEpochCache(ev.runId);
               clearRunSessionGens(ev.runId);
@@ -5221,9 +6177,9 @@ export async function bootControlRuntime(
               runLiveBuffer.clear(ev.runId);
               steeringRegistry.clearRun(ev.runId);
               const closedRun = postState.runs[ev.runId];
-              const closedRepoId =
-                closedRun?.repoId ??
-                (closedRun ? campaignRepos.get(closedRun.campaignId)?.repoId : undefined);
+              const closedRepoId = resolveEffectiveRepoIdForRun(closedRun);
+              runRepoIds.delete(ev.runId);
+              handoffWrittenRuns.delete(ev.runId);
               if (!closed) {
                 const preserveAttemptIds = Object.values(postState.attempts)
                   .filter((a) => a.runId === ev.runId && a.status === "promoted")
@@ -5238,10 +6194,13 @@ export async function bootControlRuntime(
                   `cleanup-run-close:${ev.runId}`,
                   async () => {
                     if (closedRepoId) {
-                      await worktrees.cleanupRunRefs(closedRepoId, ev.runId, {
-                        preserveAttemptIds,
-                      });
+                      await worktrees
+                        .cleanupRunRefs(closedRepoId, ev.runId, {
+                          preserveAttemptIds,
+                        })
+                        .catch(() => undefined);
                     }
+                    await worktrees.cleanupRunAlternates(ev.runId).catch(() => undefined);
                     await worktrees
                       .removeBareMirror(hiddenMirrorRepoId(ev.runId))
                       .catch(() => undefined);
@@ -5270,7 +6229,7 @@ export async function bootControlRuntime(
           const judgedAtt = postState.attempts[ev.attemptId];
           if (judgedRun?.mode === "goal" && judgedAtt?.commitRef && !closed) {
             const lane = judgedRun.lanes[judgedAtt.laneId];
-            const repoId = judgedRun.repoId ?? campaignRepos.get(judgedRun.campaignId)?.repoId;
+            const repoId = resolveEffectiveRepoIdForRun(judgedRun);
             if (repoId && lane?.frontierAttemptId === judgedAtt.attemptId) {
               const commitRef = judgedAtt.commitRef;
               const laneId = judgedAtt.laneId;
@@ -5289,29 +6248,88 @@ export async function bootControlRuntime(
               );
             }
           }
-        } else if (ev.type === "run.config_updated" && ev.applyMode === "apply_now") {
-          const modelsPatch = ev.patch.models;
-          const laneOnlyIds =
-            modelsPatch?.lanes &&
-            Object.keys(modelsPatch.lanes).length > 0 &&
-            modelsPatch.default === undefined &&
-            modelsPatch.roles === undefined &&
-            modelsPatch.fallback === undefined &&
-            ev.patch.resources === undefined &&
-            ev.patch.caps === undefined
-              ? Object.keys(modelsPatch.lanes)
-              : undefined;
-          abortActiveWorkerTurn(ev.runId, laneOnlyIds);
+        } else if (ev.type === "run.config_updated") {
+          const applyMode = ev.applyMode ?? "next_attempt";
+          const patchKeys = Object.keys(ev.patch);
+          const hasNonTopologyChange = patchKeys.some(
+            (k) => k !== "resources" && k !== "parallelism",
+          );
+          if (applyMode === "apply_now" && hasNonTopologyChange) {
+            const modelsPatch = ev.patch.models;
+            const laneOnlyIds =
+              modelsPatch?.lanes &&
+              Object.keys(modelsPatch.lanes).length > 0 &&
+              modelsPatch.default === undefined &&
+              modelsPatch.roles === undefined &&
+              modelsPatch.fallback === undefined &&
+              ev.patch.resources === undefined &&
+              ev.patch.parallelism === undefined &&
+              ev.patch.caps === undefined
+                ? Object.keys(modelsPatch.lanes)
+                : undefined;
+            abortActiveWorkerTurn(ev.runId, laneOnlyIds);
+          }
+          if (!closed && postState.runs[ev.runId]?.status === "running") {
+            const targetRunId = ev.runId;
+            void rootScope.spawn(
+              `reconcile-topology:${targetRunId}`,
+              async () => {
+                reconcileRunTopology(targetRunId, applyMode);
+              },
+              {
+                onError: (err) => {
+                  if (!closed) log(`reconcileTopology error (${targetRunId}): ${errMsg(err)}`);
+                },
+              },
+            );
+          }
         } else if (ev.type === "run.campaign_updated") {
           if (ev.yaml) {
             const p = parseCampaignYaml(ev.yaml);
             if (p.manifest?.score?.metric) runScoreMetric.set(ev.runId, p.manifest.score.metric);
           }
-          if (ev.applyMode === "apply_now") {
+          const hasNonTopologyField = ev.changedFields.some(
+            (f) => f !== "resources" && f !== "parallelism",
+          );
+          if (ev.applyMode === "apply_now" && hasNonTopologyField) {
             abortActiveWorkerTurn(ev.runId);
           }
-          if (postState.runs[ev.runId]?.status === "running") {
-            ensureAllLanesSpawned(ev.runId);
+          if (!closed && postState.runs[ev.runId]?.status === "running") {
+            const targetRunId = ev.runId;
+            const applyMode = ev.applyMode ?? "next_attempt";
+            if (
+              ev.changedFields.includes("resources") ||
+              ev.changedFields.includes("parallelism")
+            ) {
+              void rootScope.spawn(
+                `reconcile-topology:${targetRunId}`,
+                async () => {
+                  reconcileRunTopology(targetRunId, applyMode);
+                },
+                {
+                  onError: (err) => {
+                    if (!closed) log(`reconcileTopology error (${targetRunId}): ${errMsg(err)}`);
+                  },
+                },
+              );
+            } else {
+              ensureAllLanesSpawned(targetRunId);
+            }
+          }
+        } else if (ev.type === "research.wrap_up_requested") {
+          if (!closed && postState.runs[ev.runId]?.status === "running") {
+            const targetRunId = ev.runId;
+            void rootScope.spawn(
+              `reconcile-research-wrapup:${targetRunId}`,
+              async () => {
+                reconcileRunTopology(targetRunId, "next_attempt");
+              },
+              {
+                onError: (err) => {
+                  if (!closed) log(`research wrap-up wake error (${targetRunId}): ${errMsg(err)}`);
+                },
+              },
+            );
           }
         } else if (ev.type === "attempt.promoted") {
           const rec = recordRef;
@@ -5407,7 +6425,22 @@ export async function bootControlRuntime(
               }
             }
             const laneId = resolvedNeed?.scope?.laneId;
-            if (resolvedNeed?.kind === "infra_paused" && isResumeResolution) {
+            if (
+              resolvedNeed?.kind === "research_question_proposal" &&
+              ev.resolution === "approve"
+            ) {
+              void rootScope.spawn(
+                `reconcile-topology:${runId}`,
+                async () => {
+                  reconcileRunTopology(runId, "next_attempt");
+                },
+                {
+                  onError: (err) => {
+                    if (!closed) log(`reconcileTopology error (${runId}): ${errMsg(err)}`);
+                  },
+                },
+              );
+            } else if (resolvedNeed?.kind === "infra_paused" && isResumeResolution) {
               ensureAllLanesSpawned(runId);
             } else if (laneId && run.lanes[laneId]?.status !== "paused") {
               ensureLaneSpawned(runId, laneId);
@@ -5542,7 +6575,22 @@ export async function bootControlRuntime(
           failReason = `run status is ${run.status}`;
           return;
         }
-        if (!(await providerStore.listProviders()).some((p) => p.enabled)) {
+        const runSystem1Cfg = (() => {
+          if (!run.campaignYaml) return undefined;
+          try {
+            return parseCampaignYaml(run.campaignYaml).manifest?.judge?.system1;
+          } catch {
+            return undefined;
+          }
+        })();
+        const handledBySystem1Replace =
+          runSystem1Cfg?.mode === "replace" &&
+          (ef.role === "reviewer" || ef.role === "auditor") &&
+          (runSystem1Cfg.target === "both" || runSystem1Cfg.target === ef.role);
+        if (
+          !handledBySystem1Replace &&
+          !(await providerStore.listProviders()).some((p) => p.enabled)
+        ) {
           failReason = "no enabled model provider configured";
           shouldFailClosedAudit = true;
           return;
@@ -5592,6 +6640,15 @@ export async function bootControlRuntime(
           kbBriefForRole,
           onRecordAdvisor,
           steering: steeringRegistry,
+          pluginHost: realPluginHost ?? pluginHostProxy,
+          getSystem1Config: (r) => {
+            if (!r.campaignYaml) return undefined;
+            try {
+              return parseCampaignYaml(r.campaignYaml).manifest?.judge?.system1;
+            } catch {
+              return undefined;
+            }
+          },
           ...makeAdvisorExtras(rec),
         });
         const out = await runner.onAdvisor(ef, rec.getState(), signal);
@@ -5607,6 +6664,64 @@ export async function bootControlRuntime(
           targetId: ef.targetId,
           ...out,
         });
+        if (ef.role === "reviewer" && run.mode === "research" && out.answerGrade && ef.targetId) {
+          const latestRun = rec.getState().runs[ef.runId];
+          const targetIds = new Set<string>([ef.targetId]);
+          const hypMatch = /^hyp-(\d+)$/.exec(ef.targetId);
+          if (hypMatch) {
+            const idx = Number.parseInt(hypMatch[1] ?? "0", 10);
+            const qId = `q${hypMatch[1]}`;
+            if (latestRun?.researchQuestions?.some((q) => q.id === qId)) targetIds.add(qId);
+            const byIndex = idx >= 1 ? latestRun?.researchQuestions?.[idx - 1]?.id : undefined;
+            if (byIndex) targetIds.add(byIndex);
+          }
+          for (const qid of targetIds) {
+            await rec
+              .dispatch({
+                type: "research.grade_updated",
+                runId: ef.runId,
+                questionId: qid,
+                grade: out.answerGrade,
+                ...(out.finding?.summary ? { rationale: out.finding.summary } : {}),
+              })
+              .catch(() => undefined);
+          }
+          const postGradeState = rec.getState();
+          const postGradeRun = postGradeState.runs[ef.runId];
+          const gradeRank: Record<string, number> = {
+            unanswered: 0,
+            minimal: 1,
+            solid: 2,
+            thorough: 3,
+            verified: 4,
+          };
+          const defTarget = postGradeRun?.researchTargetGrade ?? "solid";
+          for (const idea of Object.values(postGradeState.ideas)) {
+            if (
+              idea.runId !== ef.runId ||
+              (idea.status !== "queued" && idea.status !== "claimed") ||
+              idea.payload?.mode !== "research" ||
+              !idea.payload.questionId ||
+              !targetIds.has(idea.payload.questionId)
+            ) {
+              continue;
+            }
+            const ideaQid = idea.payload.questionId;
+            const qSpec = postGradeRun?.researchQuestions?.find((q) => q.id === ideaQid);
+            const target = qSpec?.targetGrade ?? defTarget;
+            if ((gradeRank[out.answerGrade] ?? 0) >= (gradeRank[target] ?? 2)) {
+              await rec
+                .dispatch({
+                  type: "idea.completed",
+                  runId: ef.runId,
+                  ideaId: idea.ideaId,
+                  ...(idea.claimToken !== undefined ? { claimToken: idea.claimToken } : {}),
+                  outcome: `graded:${out.answerGrade}`,
+                })
+                .catch(() => undefined);
+            }
+          }
+        }
         completed = true;
       } catch (err) {
         failReason = errMsg(err);
@@ -5691,7 +6806,7 @@ export async function bootControlRuntime(
         }
         const manifest = parsed.manifest;
         if (manifest.score?.metric) runScoreMetric.set(runId, manifest.score.metric);
-        const repo = await resolveRepo(campaign, manifest, run.repoId);
+        const repo = await resolveRepo(campaign, manifest, run.repoId, run);
         if (!repo) {
           await finishParent("crash_infra", `No bare repository for run "${runId}".`);
           return;
@@ -5803,10 +6918,33 @@ export async function bootControlRuntime(
                 if (tok) jobRuntime = { ...dispatchRuntime, artifactPrepToken: tok };
               }
             }
+            const rejudgeLease: ResourceLease =
+              innerJob.resourceLease ??
+              buildJobResourceLease({
+                run: stNow.runs[runId],
+                manifest,
+                machine: targetMachine,
+                deviceIds: innerJob.deviceIds,
+                executionRole: innerJob.cleanRoom ? "clean_room" : "judge",
+                laneId: innerJob.laneId,
+              });
+            const admitCheck = canAdmitExcludingJob(stNow, targetMachine, rejudgeLease, innerJobId);
+            if (!admitCheck.ok) {
+              return {
+                outcome: "crash_infra",
+                passed: false,
+                error: `Admission denied for machine "${targetMid}": ${admitCheck.reason ?? "capacity_exceeded"}`,
+              };
+            }
+            const finalLease: ResourceLease =
+              rejudgeLease.isolationMode === undefined && admitCheck.effectiveIsolationMode
+                ? { ...rejudgeLease, isolationMode: admitCheck.effectiveIsolationMode }
+                : rejudgeLease;
             const payload: JobDispatchPayload = {
               ...innerJob,
               jobId: innerJobId,
               deadlineAt: clock.now() + timeoutMs,
+              resourceLease: finalLease,
               ...(commitRef ? { commitRef } : {}),
               repoUrl,
               jobToken,
@@ -5829,7 +6967,9 @@ export async function bootControlRuntime(
               throw dispatchErr;
             }
             const r = await waiter;
-            await waitForDevicesDrained(targetMid, innerJob.deviceIds, signal);
+            if (!isNonExclusiveFractionalLease(finalLease)) {
+              await waitForDevicesDrained(targetMid, innerJob.deviceIds, signal);
+            }
             const metrics = normalizeMetrics(r.metrics, manifest.score?.metric ?? "time_s");
             const error = sanitizeJobError(r.error);
             const stepResults = sanitizeJobStepResults(r.stepResults);
@@ -5877,6 +7017,15 @@ export async function bootControlRuntime(
           kbToolsForRole,
           kbBriefForRole,
           steering: steeringRegistry,
+          pluginHost: realPluginHost ?? pluginHostProxy,
+          getSystem1Config: (r) => {
+            if (!r.campaignYaml) return undefined;
+            try {
+              return parseCampaignYaml(r.campaignYaml).manifest?.judge?.system1;
+            } catch {
+              return undefined;
+            }
+          },
           ...makeAdvisorExtras(rec),
         });
         const rejudgeEngine = createCampaignEngine({
@@ -5914,7 +7063,7 @@ export async function bootControlRuntime(
           heldOutCases: Object.keys(snapshot.hiddenCases),
           guards: manifest.guards,
           secondaryMetrics: manifest.secondaryMetrics,
-          tertiaryMetrics: manifest.tertiaryMetrics,
+          informationalMetrics: manifest.informationalMetrics ?? manifest.tertiaryMetrics,
           runtime: manifest.runtime,
           ...(rejudgeTimeoutMs !== undefined ? { timeoutMs: rejudgeTimeoutMs } : {}),
           build: manifest.build,
@@ -5941,6 +7090,22 @@ export async function bootControlRuntime(
       rootScope,
       isCoordinatorOwnedJob: (jobId) => coordinatorOwnedJobs.has(jobId),
       dispatchJobEnriched: async (machineId, job) => {
+        const stNow = recordRef?.getState();
+        const targetMachine = stNow?.machines[machineId];
+        if (stNow && targetMachine) {
+          const lease: ResourceLease = job.resourceLease ?? {
+            gpuMilliShare: job.deviceIds.length > 0 ? WHOLE_GPU_MILLI_SHARE : 0,
+            ...(job.deviceIds.length > 0 ? { deviceIds: [...job.deviceIds] } : {}),
+            ...(job.deviceIds.length > 0 ? { exclusive: true } : {}),
+          };
+          const admit = canAdmitExcludingJob(stNow, targetMachine, lease, job.jobId);
+          if (!admit.ok) {
+            log(
+              `admission denied for enriched job ${job.jobId} on ${machineId}: ${admit.reason ?? "capacity_exceeded"}`,
+            );
+            return;
+          }
+        }
         await rawBus.dispatchJob(machineId, job);
       },
       enqueueRejudge,
@@ -6032,6 +7197,7 @@ export async function bootControlRuntime(
           ? await createPluginSql(sql, def.manifest.name)
           : sql
         : undefined;
+      const prevJudgeIds = new Set(realPluginHost.judges.keys());
       await realPluginHost.load({
         manifest: def.manifest,
         setup: def.setup,
@@ -6041,6 +7207,9 @@ export async function bootControlRuntime(
         log: (...parts: unknown[]) =>
           log(`[plugin:${def.manifest.name}] ${parts.map(String).join(" ")}`),
       });
+      await verifyRegisteredJudges(realPluginHost, prevJudgeIds, (...parts) =>
+        log(parts.map(String).join(" ")),
+      );
       return {
         name: def.manifest.name,
         version: def.manifest.version,
@@ -6130,6 +7299,7 @@ export async function bootControlRuntime(
       providerStore,
       providerModelCache,
       gitCredentialStore,
+      gitPreflightCache: opts.gitPreflightCache,
       allowLoopbackGit: opts.allowLoopbackGit,
       resolveGitHost: opts.resolveHost,
       logIngestWriter,
@@ -6163,8 +7333,7 @@ export async function bootControlRuntime(
       now: () => clock.now(),
       executeEffect: (ef, st) => effectRouter.execute(ef, st),
       normalizeJobResult,
-      onRunConfigUpdated: (rid: string, mode?: ModelApplyMode) =>
-        mode === "apply_now" ? abortActiveWorkerTurn(rid) : undefined,
+      onRunConfigUpdated: () => undefined,
       onPluginInstall,
       onPluginUninstall,
       onPluginSetEnabled,
@@ -6346,6 +7515,12 @@ export async function bootControlRuntime(
 
     // 12. Load bundled git-sync plugin & warm campaign repo cache (including remote repos, #12)
     const resolveBareRepoPath = (run: RunState): string | null => {
+      try {
+        const perRun = worktrees.resolveRunBareRepoPath(run.runId);
+        if (existsSync(join(perRun, "HEAD"))) return perRun;
+      } catch {
+        // Ignore invalid runId segment
+      }
       if (run.repoId) {
         const pinned = join(reposDir, `${sanitizeId(run.repoId, "repo")}.git`);
         return existsSync(join(pinned, "HEAD")) ? pinned : null;

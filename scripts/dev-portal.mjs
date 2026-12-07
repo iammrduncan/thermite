@@ -5,7 +5,7 @@
 // demo data so every endpoint in GET /docs works immediately.
 import { lookup } from "node:dns/promises";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -717,6 +717,109 @@ await ctl.record.dispatch({
 await sql`UPDATE thermite_machines SET wall_passed=TRUE WHERE machine_id=${enrolled.machineId}`;
 const cpuTelemetry = await cpuPlugin.telemetry();
 
+// 3a. Enroll P2 fractional GPU node (MIG 3g.40gb + MPS soft-isolated A100)
+const gpuJt = await ctl.door.execute(
+  "machines.token_create",
+  { label: "gpu-node-a100", ttlSeconds: 3600 },
+  authAt(ownerBase),
+);
+const gpuRunnerPubKey = createUser().getPublicKey();
+const gpuDevices = [
+  {
+    id: "cpu-0",
+    kind: "cpu",
+    name: "Host CPU (32 cores)",
+    cpuCores: 32,
+    memoryBytes: 128 * 1024 * 1024 * 1024,
+    capabilities: ["cpu"],
+  },
+  {
+    id: "cuda-0:mig-0",
+    kind: "cuda",
+    name: "NVIDIA A100 80GB MIG 3g.40gb",
+    memoryBytes: 40 * 1024 * 1024 * 1024,
+    parentDeviceId: "cuda-0",
+    capabilities: ["cuda", "gpu", "mig"],
+    fractionalCapabilities: {
+      supported: true,
+      modes: /** @type {("mig" | "exclusive")[]} */ (["mig", "exclusive"]),
+      minMilliShare: 500,
+      migInstance: true,
+      parentDeviceId: "cuda-0",
+      notice: "Hardware MIG 3g.40gb partition (isolated SM/L2/VRAM)",
+    },
+  },
+  {
+    id: "cuda-1",
+    kind: "cuda",
+    name: "NVIDIA A100 80GB (MPS)",
+    memoryBytes: 80 * 1024 * 1024 * 1024,
+    capabilities: ["cuda", "gpu", "mps"],
+    fractionalCapabilities: {
+      supported: true,
+      modes: /** @type {("mps_soft" | "unisolated_time_slice" | "exclusive")[]} */ ([
+        "mps_soft",
+        "unisolated_time_slice",
+        "exclusive",
+      ]),
+      minMilliShare: 250,
+      mpsPipeDir: "/tmp/nvidia-mps",
+      notice: "SM % and VRAM capped via NVIDIA MPS; shared GPU fault domain and L2/PCIe bandwidth",
+    },
+  },
+];
+const enrolledGpu = await ctl.door.execute(
+  "machines.enroll",
+  {
+    token: gpuJt.token,
+    publicKey: gpuRunnerPubKey,
+    name: "gpu-node-a100",
+    wallPlugin: "wall-container",
+    wallVersion: "1.0.0",
+    devices: gpuDevices,
+  },
+  authAt(ownerBase),
+);
+await ctl.record.dispatch({
+  type: "machine.wall_checked",
+  machineId: enrolledGpu.machineId,
+  passed: true,
+  proofDigest: "sha256:dev-gpu-wall-container-verified",
+  devices: gpuDevices,
+});
+await sql`UPDATE thermite_machines SET wall_passed=TRUE WHERE machine_id=${enrolledGpu.machineId}`;
+const gpuTelemetry = [
+  {
+    id: "cuda-0:mig-0",
+    utilizationPct: 48,
+    memoryUsedBytes: 18 * 1024 * 1024 * 1024,
+    memoryFreeBytes: 22 * 1024 * 1024 * 1024,
+    temperatureC: 52,
+    allocatedMilliShare: 1000,
+    activeSlots: 1,
+    isolationMode: /** @type {const} */ ("mig"),
+    drained: false,
+  },
+  {
+    id: "cuda-1",
+    utilizationPct: 62,
+    memoryUsedBytes: 38 * 1024 * 1024 * 1024,
+    memoryFreeBytes: 42 * 1024 * 1024 * 1024,
+    temperatureC: 58,
+    allocatedMilliShare: 500,
+    activeSlots: 2,
+    isolationMode: /** @type {const} */ ("mps_soft"),
+    drained: false,
+  },
+];
+await ctl.record.dispatch({
+  type: "machine.heartbeat",
+  machineId: enrolledGpu.machineId,
+  bootId: "boot_dev_gpu_01",
+  devices: gpuTelemetry,
+  activeJobs: [],
+});
+
 // 3b. Seed P1 multi-scope KB before campaign creation so autoGrantNewCampaigns wires automatically
 const ownerSessionAuth = authAt(bootstrapBase);
 const generalAutoCol = await ctl.door.execute(
@@ -780,7 +883,7 @@ const campaign = await ctl.door.execute(
   {
     name: "matmul-cpu-demo",
     yaml: MATMUL_CPU_SAMPLE_YAML,
-    repoUrl: `${ctl.url}/git/matmul-cpu-demo.git`,
+    repoUrl: sampleRepo.bareRepoPath,
   },
   authAt(delBase),
 );
@@ -1298,7 +1401,15 @@ seeding = false;
 await ctl.record.dispatch({
   type: "machine.heartbeat",
   machineId: enrolled.machineId,
+  bootId: "boot_dev_cpu_01",
   devices: cpuTelemetry,
+  activeJobs: [],
+});
+await ctl.record.dispatch({
+  type: "machine.heartbeat",
+  machineId: enrolledGpu.machineId,
+  bootId: "boot_dev_gpu_01",
+  devices: gpuTelemetry,
   activeJobs: [],
 });
 
@@ -1597,12 +1708,15 @@ const goalYaml = [
   "    run: node check.mjs --suite hidden-stress",
   "    hidden: true",
 ].join("\n");
+// Temporarily mark remoteRepo read-only so P2 preflight genuinely resolves gitMode: "internal_mirror"
+await chmod(remoteRepo.bareRepoPath, 0o555);
+await chmod(join(remoteRepo.bareRepoPath, "objects"), 0o555);
 const goalCampaign = await ctl.door.execute(
   "campaigns.create",
   {
     name: "kernel-goal-demo",
     yaml: goalYaml,
-    repoUrl: `${ctl.url}/git/matmul-cpu-demo.git`,
+    repoUrl: remoteRepo.bareRepoPath,
   },
   delAuth,
 );
@@ -1617,6 +1731,8 @@ const goalRun = await ctl.door.execute(
   },
   delAuth,
 );
+await chmod(join(remoteRepo.bareRepoPath, "objects"), 0o755);
+await chmod(remoteRepo.bareRepoPath, 0o755);
 await ctl.record.dispatch({
   type: "attempt.submitted",
   runId: goalRun.runId,
@@ -1698,6 +1814,94 @@ await ctl.door.execute(
   },
   delAuth,
 );
+
+// Seed a P2 Research campaign with graded questions, pause-safe researchProgressClock & research_question_proposal Need
+const researchYaml = [
+  "name: kv-cache-research-demo",
+  "mode: research",
+  "objective: Evaluate sub-8-bit KV-cache quantization accuracy vs HBM bandwidth trade-offs for long-context decoding",
+  "thesis: Asymmetric per-channel INT4 KV-cache quantization retains >=99% recall up to 64k tokens with >2.8x decode speedup",
+  "research:",
+  "  min_duration_ms: 1800000",
+  "  no_progress_cooldown_ms: 900000",
+  "  target_grade: thorough",
+  "  allow_agent_proposed_questions: true",
+  "  output_kind: paper",
+  "  questions:",
+  "    - id: q1",
+  '      text: "How does per-channel INT4 key quantization affect needle-in-a-haystack recall at 64k context?"',
+  "      kind: question",
+  "      target_grade: thorough",
+  "    - id: q2",
+  '      text: "What HBM bandwidth reduction does fused INT4 dequantization achieve on A100/H100?"',
+  "      kind: hypothesis",
+  "      target_grade: solid",
+  "    - id: q3",
+  '      text: "Does hybrid FP16 sink-token retention eliminate attention outlier degradation?"',
+  "      kind: claim",
+  "      target_grade: solid",
+].join("\n");
+const researchCampaign = await ctl.door.execute(
+  "campaigns.create",
+  { name: "kv-cache-research-demo", yaml: researchYaml },
+  delAuth,
+);
+const researchRun = await ctl.door.execute(
+  "runs.start",
+  {
+    campaignId: researchCampaign.campaignId,
+    live: true,
+    models: {
+      default: { providerKind: "anthropic", modelId: "claude-sonnet-4-5", effort: "high" },
+    },
+  },
+  delAuth,
+);
+await ctl.record.dispatch({
+  type: "research.round_recorded",
+  runId: researchRun.runId,
+  hypothesisId: "q1",
+  decision: "support",
+  certainty: "high",
+  summary:
+    "Per-channel INT4 keys retain 99.3% recall across 64k context when preserving 4 sink tokens.",
+});
+await ctl.record.dispatch({
+  type: "research.grade_updated",
+  runId: researchRun.runId,
+  questionId: "q1",
+  grade: "thorough",
+  rationale: "Reviewer verified recall numbers and ablation table against archived benchmark logs.",
+});
+await ctl.record.dispatch({
+  type: "research.round_recorded",
+  runId: researchRun.runId,
+  hypothesisId: "q2",
+  decision: "continue",
+  certainty: "medium",
+  summary:
+    "Initial fused dequantization kernel shows 2.6x bandwidth reduction; testing warp-tiled variant next.",
+});
+await ctl.record.dispatch({
+  type: "research.grade_updated",
+  runId: researchRun.runId,
+  questionId: "q2",
+  grade: "minimal",
+  rationale: "Reviewer: preliminary numbers collected; needs H100 comparison to reach solid.",
+});
+await ctl.record.dispatch({
+  type: "research.question_proposed",
+  runId: researchRun.runId,
+  question: {
+    id: "q4",
+    text: "Does FP8 E4M3 KV-cache quantization outperform INT4 in tail latency at 128k context?",
+    kind: "hypothesis",
+    targetGrade: "solid",
+    proposedBy: "worker:q1",
+  },
+  summary:
+    "Propose research hypothesis q4: Does FP8 E4M3 KV-cache quantization outperform INT4 at 128k context?",
+});
 
 const col = await ctl.door.execute(
   "kb.collection_create",
@@ -1830,9 +2034,12 @@ demoPayload.seedIds = {
   runId: run.runId,
   goalCampaignId: goalCampaign.campaignId,
   goalRunId: goalRun.runId,
+  researchCampaignId: researchCampaign.campaignId,
+  researchRunId: researchRun.runId,
   attemptId,
   needId,
   machineId: enrolled.machineId,
+  gpuMachineId: enrolledGpu.machineId,
   collectionId: col.collectionId,
   generalCollectionId: generalAutoCol.collectionId,
   privateCollectionId: thermyCol.collectionId,

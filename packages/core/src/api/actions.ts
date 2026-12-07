@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  toGpuMilliShare,
+  validateGpuMilliShare,
+  WHOLE_GPU_MILLI_SHARE,
+} from "../machine/resources.ts";
 import { CAMPAIGN_MODE_RE, type ThemeMeta, ThemeMetaSchema } from "../plugin/manifest.ts";
 import type { CoreCapability } from "../policy/index.ts";
 import {
@@ -150,10 +155,32 @@ export const ProviderModelOptionSchema = o({ ...pm1, ...pm2 });
 const mc1 = { ok: b, source: e(["yaml", "workspace_default", "none"]), ...pvMeta };
 const ModelCheck = o({ ...mc1, modelId: opt, effort: efO, summary: s });
 export const GitCredentialKindSchema = e(["https_pat", "ssh_key"]);
+export const RunGitModeSchema = e(["remote_push", "internal_mirror", "internal_managed"]);
+export const GitPushCheckMethodSchema = e([
+  "https_receive_pack",
+  "ssh_receive_pack",
+  "local_fs",
+  "none",
+]);
+export const GitPreflightResultSchema = o({
+  readable: b,
+  pushable: b,
+  resolvedGitMode: RunGitModeSchema,
+  pushCheckMethod: GitPushCheckMethodSchema.optional(),
+  clonePath: opt,
+  warnings: oss,
+  detail: opt,
+  checkedAt: uInt,
+});
 export const GitCheckSchema = o({
   ok: b,
   repoUrl: opt,
   scheme: e(["https", "ssh", "local"]).optional(),
+  readable: ob,
+  pushable: ob,
+  resolvedGitMode: RunGitModeSchema.optional(),
+  pushCheckMethod: GitPushCheckMethodSchema.optional(),
+  clonePath: opt,
   matchedCredential: o({
     id: s,
     name: s,
@@ -163,6 +190,182 @@ export const GitCheckSchema = o({
   }).optional(),
   summary: s,
   warnings: oss,
+});
+export const GpuIsolationModeSchema = e(["exclusive", "mig", "mps_soft", "unisolated_time_slice"]);
+export const FractionalCapabilitiesSchema = o({
+  supported: b,
+  modes: arr(GpuIsolationModeSchema).max(8).readonly(),
+  minMilliShare: z.number().int().min(100).max(WHOLE_GPU_MILLI_SHARE).optional(),
+  migInstance: ob,
+  parentDeviceId: opt,
+  mpsPipeDir: opt,
+  notice: opt,
+});
+export const PoolIsolationPreferenceSchema = e(["auto", "exclusive", "mig", "mps", "time_slice"]);
+export const ResourcePoolRoleSchema = z.union([
+  e(["judge", "worker", "shared"]),
+  o({ laneId: id }).strict(),
+]);
+export const DeviceFractionSpecSchema = o({
+  deviceId: id,
+  gpuShare: z.number().positive().max(1).optional(),
+  gpuMilliShare: z.number().int().min(100).max(WHOLE_GPU_MILLI_SHARE).optional(),
+  gpuMemoryMb: pInt,
+  isolationPreference: PoolIsolationPreferenceSchema.optional(),
+}).superRefine((v, ctx) => {
+  if (v.gpuShare !== undefined) {
+    const check = validateGpuMilliShare(toGpuMilliShare(v.gpuShare));
+    if (!check.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["gpuShare"],
+        message: check.error ?? "Invalid gpuShare",
+      });
+    }
+  }
+  if (v.gpuMilliShare !== undefined) {
+    const check = validateGpuMilliShare(v.gpuMilliShare);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["gpuMilliShare"],
+        message: check.error ?? "Invalid gpuMilliShare",
+      });
+    }
+  }
+});
+export const ResourcePoolEntrySchema = o({
+  poolId: id,
+  role: ResourcePoolRoleSchema,
+  machineId: opt,
+  cpuCores: z.number().positive().max(1024).optional(),
+  memoryMb: pInt,
+  diskMb: pInt,
+  gpuShare: z.number().nonnegative().max(64).optional(),
+  gpuMemoryMb: pInt,
+  deviceIds: arr(id).max(64).readonly().optional(),
+  devices: arr(DeviceFractionSpecSchema).max(64).readonly().optional(),
+  attachedDevices: arr(id).max(64).readonly().optional(),
+  isolationPreference: PoolIsolationPreferenceSchema.optional(),
+}).superRefine((v, ctx) => {
+  if (v.gpuShare !== undefined && v.gpuShare > 0) {
+    const milli = toGpuMilliShare(v.gpuShare);
+    if (!Number.isInteger(milli) || milli < 100) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["gpuShare"],
+        message: "Pool gpuShare must be 0 or >= 0.1 (100 milli-share).",
+      });
+    }
+  }
+});
+export const ExperimentDemandSchema = o({
+  cpuCores: z.number().positive().max(1024).optional(),
+  memoryMb: pInt,
+  diskMb: pInt,
+  gpuShare: z.number().nonnegative().max(64).optional(),
+  gpuMemoryMb: pInt,
+  attachedDevices: arr(id).max(64).readonly().optional(),
+  exclusiveDevice: ob,
+}).superRefine((v, ctx) => {
+  if (v.gpuShare !== undefined) {
+    const check = validateGpuMilliShare(toGpuMilliShare(v.gpuShare), { allowZero: true });
+    if (!check.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["gpuShare"],
+        message: check.error ?? "Invalid experimentDemand.gpuShare",
+      });
+    }
+  }
+});
+export const LaneSubmitPolicySchema = e(["await_verdict", "async_continue"]);
+export const RunParallelismConfigSchema = o({
+  workerLanes: z.number().int().min(1).max(64).optional(),
+  judgeConcurrency: z.number().int().min(1).max(32).optional(),
+  experimentDemand: ExperimentDemandSchema.optional(),
+  workerDemand: ExperimentDemandSchema.optional(),
+  judgeDemand: ExperimentDemandSchema.optional(),
+  laneSubmitPolicy: LaneSubmitPolicySchema.optional(),
+  allowSharedJudgeTiming: ob,
+});
+export const ResourceLeaseSchema = o({
+  gpuMilliShare: nnInt,
+  cpuCores: z.number().positive().max(1024).optional(),
+  memoryMb: pInt,
+  diskMb: pInt,
+  poolId: opt,
+  deviceIds: arr(id).max(64).readonly().optional(),
+  isolationMode: GpuIsolationModeSchema.optional(),
+  exclusive: ob,
+});
+export const AnswerGradeSchema = e(["unanswered", "minimal", "solid", "thorough", "verified"]);
+export const ResearchQuestionKindSchema = e(["question", "hypothesis", "claim"]);
+export const ResearchQuestionSpecSchema = o({
+  id,
+  text: id,
+  kind: ResearchQuestionKindSchema.optional(),
+  targetGrade: AnswerGradeSchema.optional(),
+  grade: AnswerGradeSchema.optional(),
+  proposedBy: opt,
+});
+export const ResearchProgressClockSchema = o({
+  activeElapsedMs: nnInt,
+  lastResumedAt: uInt,
+  lastProgressAt: nnInt,
+  minDurationMs: uInt,
+  noProgressCooldownMs: uInt,
+  wrapUpRequestedAt: uInt,
+});
+export const ResearchOutputKindSchema = e(["paper", "report", "brief", "notes"]);
+export const ResearchConfigSchema = o({
+  minDurationMs: uInt,
+  noProgressCooldownMs: uInt,
+  targetGrade: AnswerGradeSchema.optional(),
+  allowAgentProposedQuestions: ob,
+  outputKind: ResearchOutputKindSchema.optional(),
+  questions: arr(z.union([id, ResearchQuestionSpecSchema]))
+    .max(64)
+    .optional(),
+}).strict();
+export const PoolCheckEntrySchema = o({
+  poolId: s,
+  role: s,
+  machineId: opt,
+  effectiveSlots: nnInt,
+  uncappedSlots: nnInt,
+  cappedByRunnerLimit: ob,
+  bottleneck: opt,
+  errors: oss,
+  warnings: oss,
+});
+export const PoolCheckSchema = o({
+  ok: b,
+  totalWorkerSlots: uInt,
+  totalJudgeSlots: uInt,
+  pools: arr(PoolCheckEntrySchema).optional(),
+  timingGuardOk: ob,
+  errors: oss,
+  warnings: oss,
+});
+export const PoolUtilizationEntrySchema = o({
+  poolId: s,
+  role: s,
+  machineId: opt,
+  effectiveSlots: nnInt,
+  activeJobs: nnInt,
+  allocatedMilliShare: uInt,
+  isolationMode: GpuIsolationModeSchema.optional(),
+});
+export const PoolUtilizationSchema = o({
+  workerLanes: uInt,
+  activeWorkerLanes: uInt,
+  judgeConcurrency: uInt,
+  workerSlotsTotal: uInt,
+  workerSlotsUsed: uInt,
+  judgeSlotsTotal: uInt,
+  judgeSlotsUsed: uInt,
+  pools: arr(PoolUtilizationEntrySchema).optional(),
 });
 const MachineResAlloc = o({
   machineId: id,
@@ -187,7 +390,17 @@ const ResAlloc = o({
     )
     .readonly()
     .optional(),
+  pools: arr(ResourcePoolEntrySchema)
+    .min(1)
+    .max(64)
+    .refine(
+      (ps) => new Set(ps.map((p) => p.poolId)).size === ps.length,
+      "Duplicate poolId in resources.pools",
+    )
+    .readonly()
+    .optional(),
 });
+export const ResourceAllocationSchema = ResAlloc;
 const MetricDir = e(["min", "max"]);
 const GuardOpS = e(["<", "<=", ">", ">=", "=="]);
 const MetricSpecS = o({
@@ -541,8 +754,31 @@ export const JudgeHiddenSchema = o({
   hiddenFeedback: e(["binary", "category"]).optional(),
 }).strict();
 
+export const JudgeSystem1Schema = o({
+  mode: e(["prejudge", "replace"]),
+  target: e(["reviewer", "auditor", "both"]),
+  judgeId: opt,
+  passThreshold: z.number().min(0).max(1).optional(),
+  failThreshold: z.number().min(0).max(1).optional(),
+})
+  .strict()
+  .superRefine((v, ctx) => {
+    if (
+      v.passThreshold !== undefined &&
+      v.failThreshold !== undefined &&
+      v.failThreshold > v.passThreshold
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["failThreshold"],
+        message: "judge.system1.failThreshold cannot exceed passThreshold.",
+      });
+    }
+  });
+
 export const JudgeConfigSchema = o({
   hidden: JudgeHiddenSchema.optional(),
+  system1: JudgeSystem1Schema.optional(),
 }).strict();
 
 type RuntimeLike = Readonly<{
@@ -827,7 +1063,43 @@ const BootstrapGoalSpecS = o({
   rubric: s.max(8_000).optional(),
   judgeId: opt,
   hidden: ob,
+  timeoutMs: pInt,
+  continueOnFail: ob,
+}).superRefine((g, ctx) => {
+  const count = [g.metric !== undefined, g.op !== undefined, g.value !== undefined].filter(
+    Boolean,
+  ).length;
+  if (count !== 0 && count !== 3) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["metric"],
+      message: 'Goal threshold requires all three of "metric", "op", and "value", or none.',
+    });
+  }
 });
+export const CAMPAIGN_HANDOFF_V1_PATH = "handoff/campaign-output.v1.json" as const;
+export const CampaignHandoffV1Schema = o({
+  schemaVersion: lit("thermite.handoff.v1"),
+  sourceRunId: id,
+  campaignId: opt,
+  mode: Mode,
+  completedAt: uInt,
+  completionReason: opt,
+  gitRepoUrl: opt,
+  gitCommitRef: opt,
+  kbCollectionId: opt,
+  summary: opt,
+  proposedGoals: arr(BootstrapGoalSpecS).max(64).readonly().optional(),
+  verifiedRuntime: CampaignRuntimeSchema.optional(),
+  proposedOptimizations: arr(id).max(64).readonly().optional(),
+  championAttemptId: opt,
+  championMetric: z.number().finite().optional(),
+  pctDelta: z.number().finite().optional(),
+  informationalMetrics: z.record(s, z.number().finite()).optional(),
+}).strict();
+export function parseCampaignHandoffV1(raw: unknown) {
+  return CampaignHandoffV1Schema.parse(raw);
+}
 const BootstrapStatusS = e(["running", "proposed", "confirmed", "failed"]);
 const BootstrapProposalS = o({
   yaml: s,
@@ -1083,7 +1355,14 @@ const Att = o({
   isFrontier: ob,
   frontierStage: GoalFrontierStageSchema.optional(),
 });
-const Need = o({ needId: s, runId: s, kind: s, summary: s, status: NeedSt });
+const Need = o({
+  needId: s,
+  runId: s,
+  kind: s,
+  summary: s,
+  status: NeedSt,
+  questionProposal: ResearchQuestionSpecSchema.optional(),
+});
 const Dev = o({
   id,
   kind: id,
@@ -1091,14 +1370,22 @@ const Dev = o({
   cpuCores: pNum,
   memoryBytes: uInt,
   capabilities: oss,
+  fractionalCapabilities: FractionalCapabilitiesSchema.optional(),
+  parentDeviceId: opt,
 });
+export const DeviceInfoSchema = Dev;
 const DevTelemetry = o({
   id: s,
   utilizationPct: z.number().optional(),
   memoryUsedBytes: uInt,
+  memoryFreeBytes: uInt,
   temperatureC: z.number().optional(),
+  allocatedMilliShare: uInt,
+  activeSlots: uInt,
+  isolationMode: GpuIsolationModeSchema.optional(),
   drained: ob,
 });
+export const DevTelemetrySchema = DevTelemetry;
 const devs = arr(Dev);
 const mBase = { machineId: s, name: s, status: MachSt, ...wall, wallPassed: b, devices: devs };
 const Mach = o({
@@ -1228,6 +1515,7 @@ const dO = o({
   errors: oss,
   modelCheck: ModelCheck.optional(),
   gitCheck: GitCheckSchema.optional(),
+  poolCheck: PoolCheckSchema.optional(),
   modeRequirements: ModeRuntimeRequirementsSchema.optional(),
   runtimeWarnings: oss,
   readiness: RuntimeReadinessSummarySchema.optional(),
@@ -1275,17 +1563,31 @@ const rO = Run.extend({
     reason: s,
   }).optional(),
   queuedIdeasCount: uInt,
+  gitMode: RunGitModeSchema.optional(),
+  gitPreflight: GitPreflightResultSchema.optional(),
+  poolUtilization: PoolUtilizationSchema.optional(),
+  researchProgressClock: ResearchProgressClockSchema.optional(),
+  handoffRef: opt,
+  parentRunId: opt,
+  workflowGroupId: opt,
+  researchQuestions: arr(ResearchQuestionSpecSchema).max(64).optional(),
+  consecutiveFailedAttempts: uInt,
 });
 const stI = o({
   campaignId: id,
   live: ob,
   resources: ResAlloc.optional(),
+  parallelism: RunParallelismConfigSchema.optional(),
   models: RunModelConfigSchema.optional(),
   configOverrides: rec.optional(),
   readableCollectionIds: arr(id).optional(),
   briefingItemIds: arr(z.number().int().positive()).max(50).optional(),
   briefingText: s.max(16_000).optional(),
   ownRunOnly: ob,
+  parentRunId: opt,
+  parentHandoffRef: opt,
+  workflowGroupId: opt,
+  requireRemotePush: ob,
 });
 const stO = o({ runId: s, campaignId: s, status: RunSt });
 const cbI = o({
@@ -1326,7 +1628,12 @@ const rSt = o({ runId: s, status: RunSt });
 const rCl = o({ runId: s, status: lit("closed") });
 const cfI = o({
   runId: id,
-  patch: z.looseObject({ models: RunModelConfigPatchSchema.nullable().optional() }),
+  patch: z.looseObject({
+    models: RunModelConfigPatchSchema.nullable().optional(),
+    resources: ResAlloc.nullable().optional(),
+    pools: arr(ResourcePoolEntrySchema).min(1).max(64).readonly().nullable().optional(),
+    parallelism: RunParallelismConfigSchema.nullable().optional(),
+  }),
   applyMode: ModelApplyModeSchema.optional(),
 });
 const cfO = o({ runId: s, config: rec });
@@ -1386,6 +1693,8 @@ export const CampaignManifestPatchSchema = o({
       .union([z.literal(4), z.literal(6), z.literal(8)])
       .nullable()
       .optional(),
+    target: z.number().finite().nullable().optional(),
+    targetOp: GuardOpS.nullable().optional(),
   })
     .strict()
     .optional(),
@@ -1404,12 +1713,18 @@ export const CampaignManifestPatchSchema = o({
   guards: arr(GuardMetricS).max(64).nullable().optional(),
   secondaryMetrics: arr(MetricSpecS).max(64).nullable().optional(),
   tertiaryMetrics: arr(MetricSpecS).max(64).nullable().optional(),
+  informationalMetrics: arr(MetricSpecS).max(64).nullable().optional(),
   cases: z
     .record(id, z.looseObject({ hidden: ob }))
     .nullable()
     .optional(),
   topic: s.max(2_000).nullable().optional(),
-  questions: arr(id).max(64).nullable().optional(),
+  thesis: s.max(4_000).nullable().optional(),
+  questions: arr(z.union([id, ResearchQuestionSpecSchema]))
+    .max(64)
+    .nullable()
+    .optional(),
+  research: ResearchConfigSchema.nullable().optional(),
   seeds: arr(id).max(64).nullable().optional(),
   maxRounds: z.number().int().positive().nullable().optional(),
   limits: o({
@@ -1419,6 +1734,7 @@ export const CampaignManifestPatchSchema = o({
     maxAttempts: z.number().int().positive().nullable().optional(),
     maxDurationMs: z.number().positive().nullable().optional(),
     maxSpendUsd: z.number().positive().nullable().optional(),
+    maxFailedAttempts: z.number().int().positive().nullable().optional(),
   })
     .strict()
     .nullable()
@@ -1430,8 +1746,10 @@ export const CampaignManifestPatchSchema = o({
   })
     .strict()
     .optional(),
+  requireRemotePush: b.nullable().optional(),
   live: ob,
   resources: ResAlloc.nullable().optional(),
+  parallelism: RunParallelismConfigSchema.nullable().optional(),
   models: RunModelConfigPatchSchema.nullable().optional(),
   knowledge: o({
     readableCollections: arr(id).max(64).nullable().optional(),

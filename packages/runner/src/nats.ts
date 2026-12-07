@@ -90,6 +90,7 @@ type R3 = {
   runtimeCacheHit?: boolean;
   stepResults?: readonly M.JobStepResult[];
   cacheReclaimedBytes?: number;
+  devices?: readonly M.DeviceInfo[];
   deviceProbes?: readonly M.MachineDeviceProbe[];
   runtimeCapabilities?: M.MachineRuntimeCapabilities;
   artifacts?: readonly M.MachineArtifactInfo[];
@@ -104,6 +105,7 @@ export type RunnerLiveChunk = R<
 type H1 = { machineId: string; devices: readonly M.DeviceTelemetry[]; at: number };
 type H2 = {
   activeJobs: readonly string[];
+  bootId?: string;
   transport?: string;
   deviceProbes?: readonly M.MachineDeviceProbe[];
   runtimeCapabilities?: M.MachineRuntimeCapabilities;

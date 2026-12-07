@@ -542,8 +542,12 @@ export const DOMAIN_EVENT_LABELS: Readonly<Record<string, string>> = {
   "idea.dismissed": "Idea dismissed",
   "run.frontier_updated": "Frontier updated",
   "run.directive_added": "Directive added",
+  "run.handoff_recorded": "Handoff recorded",
   "teacher.triggered": "Teacher triggered",
   "teacher.timed_out": "Teacher timed out",
+  "research.question_proposed": "Research question proposed",
+  "research.grade_updated": "Research grade updated",
+  "research.wrap_up_requested": "Research wrap-up requested",
 };
 
 function entryDomainEventType(entry: Api.LogEntry): string {
@@ -592,7 +596,9 @@ export function formatSourceStream(entry: Api.LogEntry): string {
     if (evType.startsWith("idea.")) return "event·idea";
     if (evType === "run.frontier_updated") return "event·frontier";
     if (evType === "run.directive_added") return "event·steer";
+    if (evType === "run.handoff_recorded") return "event·handoff";
     if (evType.startsWith("teacher.")) return "event·teacher";
+    if (evType.startsWith("research.")) return "event·research";
   }
   const base = SOURCE_SHORT_LABEL[entry.source] ?? entry.source;
   if (entry.source === "attempt_log" || entry.source === "prepare_log") {
@@ -617,17 +623,27 @@ export function entryTone(entry: Api.LogEntry): M.Tone {
     return "needs";
   }
   const evType = entryDomainEventType(entry);
-  if (evType === "teacher.timed_out" || evType === "idea.released") {
+  if (
+    evType === "teacher.timed_out" ||
+    evType === "idea.released" ||
+    evType === "research.question_proposed"
+  ) {
     return "needs";
   }
-  if (evType === "run.frontier_updated" || evType === "idea.completed") {
+  if (
+    evType === "run.frontier_updated" ||
+    evType === "run.handoff_recorded" ||
+    evType === "idea.completed" ||
+    evType === "research.grade_updated"
+  ) {
     return "good";
   }
   if (
     evType === "idea.enqueued" ||
     evType === "idea.claimed" ||
     evType === "run.directive_added" ||
-    evType === "teacher.triggered"
+    evType === "teacher.triggered" ||
+    evType === "research.wrap_up_requested"
   ) {
     return "working";
   }

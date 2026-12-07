@@ -34,6 +34,7 @@ import {
   registerDefaultJudge,
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const DEFAULT_AA_BLOCKS = [
@@ -338,6 +339,7 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
     port: 0,
     noAuthLoopback: false,
     now: () => fakeNow,
+    gitPreflightCache: createMockGitPreflightCache(),
   });
 
   try {

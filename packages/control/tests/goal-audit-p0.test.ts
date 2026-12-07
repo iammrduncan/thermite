@@ -23,6 +23,7 @@ import {
   createWallToolsPlugin,
   createWorktreeManager,
   registerDefaultJudge,
+  resolveRunBareRepoPath,
   runAttemptRefName,
   runFrontierRefName,
   summarizeRunForList,
@@ -700,10 +701,8 @@ describe("goal-audit-20261206 P0 (packages/control)", () => {
         `Prompt 2 missing multi-line error block: ${p2}`,
       );
 
-      // Verify pinned frontier & attempt refs exist in bare mirror (dataDir/repos)
-      const repoId = runDone.repoId;
-      assert.ok(repoId);
-      const rtMirror = path.join(dataDir, "repos", `${repoId}.git`);
+      // Verify pinned frontier & attempt refs exist in per-run bare repo (dataDir/repos/runs/<runId>.git)
+      const rtMirror = resolveRunBareRepoPath(path.join(dataDir, "repos"), runId);
       assert.equal(
         await refExists(rtMirror, runFrontierRefName(runId, att1.laneId)),
         true,

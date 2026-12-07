@@ -16,6 +16,7 @@ import {
   REST_NON_ACTION_ALLOWLIST,
 } from "../src/index.ts";
 import { createTestBus } from "./helpers/bus-test.ts";
+import { createMockGitPreflightCache } from "./helpers/git-preflight-test.ts";
 import { createTestPgSql } from "./helpers/pg-test.ts";
 
 const SAMPLE_YAML = [
@@ -98,6 +99,7 @@ test("promoted CORE_ACTIONS parity: REST + ThermiteClient + MCP + 202/cache-cont
   const ctl = await createControlServer({
     sql,
     port: 0,
+    gitPreflightCache: createMockGitPreflightCache(),
     noAuthLoopback: false,
     busCaPem,
     dataDir,
@@ -337,6 +339,7 @@ test("secret-handling provider routes enforce isOwnerSessionAuth + thermite_audi
   const ctl = await createControlServer({
     sql,
     port: 0,
+    gitPreflightCache: createMockGitPreflightCache(),
     noAuthLoopback: false,
     secretKeyPath: join(dir, "secret.key"),
     testProvider: async () => ({ ok: true, latencyMs: 5, models: [] }),

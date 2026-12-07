@@ -519,6 +519,12 @@ const SPECIAL: readonly SpecialEndpointEntry[] = [
     { tryable: false },
   ),
   sp(
+    "runs.git|GET/POST|/git/runs/:runId.git/*|runs|runs:read",
+    "Read-only PolicyGrant-authenticated Git Smart HTTP fetch for a run repository.",
+    "Binary Git Smart HTTP wire transport gated by PolicyGrant runs:read Bearer/Basic tokens (cookies, runner job tokens, internal principals, and git-receive-pack return 403).",
+    { tryable: false },
+  ),
+  sp(
     "system.nats|WS|/nats|system|nats_nkey",
     "WebSocket fallback tunnel proxying runner NATS/JetStream frames.",
     "Full-duplex binary WebSocket framing for runner bus connectivity, not a Control RPC action.",

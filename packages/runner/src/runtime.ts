@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -55,6 +55,7 @@ export type RunnerArtifactProviderFactory = (
 
 export type RunnerDaemonOptions = Readonly<{
   configDir: string;
+  bootId?: string;
   workRoot?: string;
   wallMode?: "container" | "host";
   allowedDevices?: readonly string[];
@@ -62,8 +63,14 @@ export type RunnerDaemonOptions = Readonly<{
   runtimeProvisioner?: RuntimeProvisioner;
   heartbeatIntervalMs?: number;
   pollTimeoutMs?: number;
+  maxConcurrency?: number;
   signal?: AbortSignal;
-  onReady?: (info: { machineId: string; wallProofDigest: string; devicesCount: number }) => void;
+  onReady?: (info: {
+    machineId: string;
+    bootId: string;
+    wallProofDigest: string;
+    devicesCount: number;
+  }) => void;
   onError?: (err: unknown, ctx: string) => void;
   transportFactory?: RunnerTransportFactory;
   // optional test injection hooks:
@@ -76,6 +83,7 @@ export type RunnerDaemonOptions = Readonly<{
 
 export type RunnerDaemonHandle = Readonly<{
   machineId: string;
+  bootId: string;
   wallProofDigest: string;
   stop(): Promise<void>;
 }>;
@@ -630,8 +638,10 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     await rename(tmpPath, configPath);
   };
 
+  const bootId = opts.bootId?.trim() || randomUUID();
   const worker = createRunnerWorker({
     machineId: cfg.machineId,
+    bootId,
     controlUrl,
     ...(active?.forceControlGitProxy ? { forceControlGitProxy: true } : {}),
     bus: workerBus,
@@ -645,6 +655,7 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     dedupStatePath: join(configDir, "dedup.json"),
     heartbeatIntervalMs: opts.heartbeatIntervalMs ?? 5_000,
     pollTimeoutMs: opts.pollTimeoutMs ?? 5_000,
+    ...(opts.maxConcurrency !== undefined ? { maxConcurrency: opts.maxConcurrency } : {}),
     ...(opts.gitProbe ? { gitProbe: opts.gitProbe } : {}),
     onError,
   });
@@ -694,6 +705,6 @@ export async function bootRunnerDaemon(opts: RunnerDaemonOptions): Promise<Runne
     opts.signal.addEventListener("abort", onAbort, { once: true });
   }
 
-  opts.onReady?.({ machineId: cfg.machineId, wallProofDigest: proofDigest, devicesCount });
-  return { machineId: cfg.machineId, wallProofDigest: proofDigest, stop };
+  opts.onReady?.({ machineId: cfg.machineId, bootId, wallProofDigest: proofDigest, devicesCount });
+  return { machineId: cfg.machineId, bootId, wallProofDigest: proofDigest, stop };
 }

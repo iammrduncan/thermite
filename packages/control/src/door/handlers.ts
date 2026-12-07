@@ -10,7 +10,9 @@ import {
   type DoorAuth,
   type DoorExecutor,
   type JobStepResultOut,
+  ResourcePoolEntrySchema,
   type RunArtifactSyncPreview,
+  RunParallelismConfigSchema,
   resolveInstallUrls,
 } from "@thermite/core/api";
 import { runLiveSubject } from "@thermite/core/bus";
@@ -25,13 +27,14 @@ import {
   isUnpinnedRuntimeImage,
   manifestToRunConfig,
   needsTeacherBootstrap,
+  normalizeManifestResearchQuestions,
   parseSimpleYaml,
   patchCampaignYamlTopLevel,
   stableJson,
   validateEditablePaths,
   validateManifestRuntimeWarnings,
 } from "@thermite/core/campaign";
-import { ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
+import { isThermiteError, ThermiteError, type ThermiteErrorCode } from "@thermite/core/errors";
 import { validateSafeRepoUrl } from "@thermite/core/git";
 import * as M from "@thermite/core/machine";
 import type { PluginHost, PluginManifest, PluginSql, ThemeMeta } from "@thermite/core/plugin";
@@ -57,7 +60,11 @@ import {
   parseCampaignYaml,
 } from "../campaigns/index.ts";
 import * as Prog from "../campaigns/progress.ts";
-import type { GitCredentialStore } from "../git/index.ts";
+import {
+  createGitPreflightCache,
+  type GitCredentialStore,
+  type GitPreflightCache,
+} from "../git/index.ts";
 import {
   createKnowledgeStore,
   getVirtualAttemptLogItem,
@@ -169,6 +176,9 @@ type D3 = {
   providerStore?: ProviderStore;
   providerModelCache?: ProviderModelCache;
   gitCredentialStore?: GitCredentialStore;
+  gitPreflightCache?: GitPreflightCache;
+  allowLoopbackGit?: boolean;
+  resolveGitHost?: ResolveProviderHost;
   telemetryStore?: TelemetryQueryStore;
   getObservabilitySettings?: () => ObservabilitySettings;
   onObservabilitySettingsUpdated?: (settings: ObservabilitySettings) => void;
@@ -763,6 +773,7 @@ function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
     gpuMemoryMb?: number;
     machineId?: S;
     machines?: M.MachineResourceAllocation[];
+    pools?: M.ResourcePoolEntry[];
   } = { ...flat };
   if (src.machines !== undefined) {
     if (!Array.isArray(src.machines) || src.machines.length === 0 || src.machines.length > 64) {
@@ -794,7 +805,43 @@ function sanitizeResources(raw: unknown): M.ResourceAllocation | undefined {
     }
     out.machines = machines;
   }
+  if (src.pools !== undefined) {
+    if (!Array.isArray(src.pools) || src.pools.length === 0 || src.pools.length > 64) {
+      throw new ThermiteError(
+        "VALIDATION_ERROR",
+        "resources.pools must be a non-empty array (<= 64 pools).",
+      );
+    }
+    const seenPools = new Set<S>();
+    const pools: M.ResourcePoolEntry[] = [];
+    for (let idx = 0; idx < src.pools.length; idx += 1) {
+      const parsedPool = ResourcePoolEntrySchema.safeParse(src.pools[idx]);
+      if (!parsedPool.success) {
+        const msg = parsedPool.error.issues[0]?.message ?? "invalid pool entry";
+        throw new ThermiteError("VALIDATION_ERROR", `resources.pools[${idx}]: ${msg}`);
+      }
+      const entry = parsedPool.data;
+      if (seenPools.has(entry.poolId)) {
+        throw new ThermiteError(
+          "VALIDATION_ERROR",
+          `Duplicate poolId "${entry.poolId}" in resources.pools.`,
+        );
+      }
+      seenPools.add(entry.poolId);
+      pools.push(entry);
+    }
+    out.pools = pools;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+function sanitizeParallelism(raw: unknown): M.RunParallelismConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const parsed = RunParallelismConfigSchema.safeParse(raw);
+  if (!parsed.success) {
+    const msg = parsed.error.issues[0]?.message ?? "invalid parallelism config";
+    throw new ThermiteError("VALIDATION_ERROR", `parallelism: ${msg}`);
+  }
+  return Object.keys(parsed.data).length > 0 ? parsed.data : undefined;
 }
 export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
   const { record, sql: q, bus, pluginHost, natsUrl } = deps;
@@ -825,6 +872,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     createProviderModelCache(
       deps.resolveProviderHost ? { resolveHost: deps.resolveProviderHost } : undefined,
     );
+  const gitPreflightCache = deps.gitPreflightCache ?? createGitPreflightCache({ now: deps.now });
   const loadProviders = async () => {
     if (!deps.providerStore) return null;
     const [list, explicit] = await Promise.all([
@@ -976,7 +1024,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     const [machineId, name] = [str(r.machine_id), str(r.name)];
     const l = st().machines[machineId];
     const rawDevs = l?.devices ?? jp<M.DeviceInfo[]>(r.devices);
-    const devices = rawDevs.map((d) => ({ ...d, capabilities: cp(d.capabilities) }));
+    const devices = rawDevs.map((d) => ({
+      ...d,
+      capabilities: cp(d.capabilities),
+      ...(d.fractionalCapabilities
+        ? {
+            fractionalCapabilities: {
+              ...d.fractionalCapabilities,
+              modes: [...d.fractionalCapabilities.modes],
+            },
+          }
+        : {}),
+    }));
     const wallPlugin = l?.wallPlugin ?? str(r.wall_plugin);
     const wallVersion = l?.wallVersion ?? str(r.wall_version);
     const status = l?.status ?? (r.status as M.MachineStatus);
@@ -997,15 +1056,30 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         : {}),
       ...(l
         ? {
-            telemetry: l.telemetry.map((t) => ({
-              id: t.id,
-              ...(t.utilizationPct !== undefined ? { utilizationPct: t.utilizationPct } : {}),
-              ...(t.memoryUsedBytes !== undefined
-                ? { memoryUsedBytes: Math.max(0, Math.trunc(t.memoryUsedBytes)) }
-                : {}),
-              ...(t.temperatureC !== undefined ? { temperatureC: t.temperatureC } : {}),
-              drained: t.drained,
-            })),
+            telemetry: l.telemetry.map((t) => {
+              const leaseSum = M.deriveDeviceLeaseSummary(st(), machineId, t.id);
+              const allocatedMilliShare = t.allocatedMilliShare ?? leaseSum.allocatedMilli;
+              const activeSlots = t.activeSlots ?? leaseSum.activeJobIds.length;
+              return {
+                id: t.id,
+                ...(t.utilizationPct !== undefined ? { utilizationPct: t.utilizationPct } : {}),
+                ...(t.memoryUsedBytes !== undefined
+                  ? { memoryUsedBytes: Math.max(0, Math.trunc(t.memoryUsedBytes)) }
+                  : {}),
+                ...(t.memoryFreeBytes !== undefined
+                  ? { memoryFreeBytes: Math.max(0, Math.trunc(t.memoryFreeBytes)) }
+                  : {}),
+                ...(t.temperatureC !== undefined ? { temperatureC: t.temperatureC } : {}),
+                ...(allocatedMilliShare > 0 || t.allocatedMilliShare !== undefined
+                  ? { allocatedMilliShare: Math.max(0, Math.trunc(allocatedMilliShare)) }
+                  : {}),
+                ...(activeSlots > 0 || t.activeSlots !== undefined
+                  ? { activeSlots: Math.max(0, Math.trunc(activeSlots)) }
+                  : {}),
+                ...(t.isolationMode !== undefined ? { isolationMode: t.isolationMode } : {}),
+                drained: t.drained,
+              };
+            }),
           }
         : {}),
       ...(l?.deviceProbes
@@ -1912,6 +1986,289 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     );
     if (!dec.ok) fail(dec.code, dec.reason);
   };
+  const poolRoleLabel = (role: M.ResourcePoolRole): S =>
+    M.isLanePoolRole(role) ? `lane:${role.laneId}` : role;
+  const buildDryRunPoolCheck = (
+    manifest: CampaignManifest | undefined,
+    curState: M.ControlState,
+    matched: readonly M.MachineState[],
+    modeRequirements: M.ModeRuntimeRequirements,
+    warnings: S[],
+    errors: S[],
+  ) => {
+    if (!manifest) return undefined;
+    const pools = manifest.resources?.pools ?? [];
+    const parallelism = manifest.parallelism;
+    if (modeRequirements.devicePolicy === "none" && pools.length === 0 && !parallelism) {
+      return undefined;
+    }
+    const allMachines = Object.values(curState.machines);
+    const timingGuard = M.checkHillClimbJudgeTimingGuard({
+      mode: manifest.mode,
+      pools: pools.length ? pools : undefined,
+      parallelism,
+      machines: allMachines,
+    });
+    const poolErrors: S[] = [...timingGuard.errors];
+    const poolWarnings: S[] = [...timingGuard.warnings];
+    for (const w of timingGuard.warnings) if (!warnings.includes(w)) warnings.push(w);
+    for (const e of timingGuard.errors) if (!errors.includes(e)) errors.push(e);
+
+    const poolEntries: Array<{
+      poolId: S;
+      role: S;
+      machineId?: S;
+      effectiveSlots: number;
+      uncappedSlots: number;
+      cappedByRunnerLimit?: boolean;
+      bottleneck?: S;
+      errors?: S[];
+      warnings?: S[];
+    }> = [];
+    let totalWorkerSlots = 0;
+    let totalJudgeSlots = 0;
+
+    if (pools.length > 0) {
+      for (const pool of pools) {
+        const machine = pool.machineId ? curState.machines[pool.machineId] : matched[0];
+        const demand =
+          pool.role === "judge"
+            ? (parallelism?.judgeDemand ?? parallelism?.experimentDemand)
+            : (parallelism?.workerDemand ?? parallelism?.experimentDemand);
+        const slotRes = M.computePoolSlots({
+          pool,
+          machine,
+          demand,
+          devicePool: manifest.device,
+        });
+        for (const e of slotRes.errors) {
+          if (!poolErrors.includes(e)) poolErrors.push(e);
+          if (!errors.includes(e)) errors.push(e);
+        }
+        for (const w of slotRes.warnings) {
+          if (!poolWarnings.includes(w)) poolWarnings.push(w);
+          if (!warnings.includes(w)) warnings.push(w);
+        }
+        if (pool.role === "judge") {
+          totalJudgeSlots += slotRes.effectiveSlots;
+        } else if (pool.role === "shared") {
+          totalWorkerSlots += slotRes.effectiveSlots;
+          totalJudgeSlots += slotRes.effectiveSlots;
+        } else {
+          totalWorkerSlots += slotRes.effectiveSlots;
+        }
+        poolEntries.push({
+          poolId: pool.poolId,
+          role: poolRoleLabel(pool.role),
+          ...(slotRes.machineId ? { machineId: slotRes.machineId } : {}),
+          effectiveSlots: slotRes.effectiveSlots,
+          uncappedSlots: slotRes.uncappedSlots,
+          ...(slotRes.cappedByRunnerLimit ? { cappedByRunnerLimit: true } : {}),
+          ...(slotRes.bottleneck ? { bottleneck: slotRes.bottleneck } : {}),
+          ...(slotRes.errors.length ? { errors: [...slotRes.errors] } : {}),
+          ...(slotRes.warnings.length ? { warnings: [...slotRes.warnings] } : {}),
+        });
+      }
+    } else if (matched.length > 0) {
+      const workerDemand = parallelism?.workerDemand ?? parallelism?.experimentDemand;
+      const judgeDemand = parallelism?.judgeDemand ?? parallelism?.experimentDemand;
+      for (const m of matched) {
+        const synthPool: M.ResourcePoolEntry = {
+          poolId: `shared:${m.machineId}`,
+          role: "shared",
+          machineId: m.machineId,
+          ...(manifest.resources?.cpuCores !== undefined
+            ? { cpuCores: manifest.resources.cpuCores }
+            : {}),
+          ...(manifest.resources?.memoryMb !== undefined
+            ? { memoryMb: manifest.resources.memoryMb }
+            : {}),
+          ...(manifest.resources?.gpuCount !== undefined
+            ? { gpuShare: manifest.resources.gpuCount }
+            : {}),
+          ...(manifest.resources?.gpuMemoryMb !== undefined
+            ? { gpuMemoryMb: manifest.resources.gpuMemoryMb }
+            : {}),
+        };
+        const wRes = M.computePoolSlots({
+          pool: synthPool,
+          machine: m,
+          demand: workerDemand,
+          devicePool: manifest.device,
+        });
+        const jRes = M.computePoolSlots({
+          pool: synthPool,
+          machine: m,
+          demand: judgeDemand,
+          devicePool: manifest.device,
+        });
+        totalWorkerSlots += wRes.effectiveSlots;
+        totalJudgeSlots += jRes.effectiveSlots;
+        for (const w of wRes.warnings) {
+          if (!poolWarnings.includes(w)) poolWarnings.push(w);
+          if (!warnings.includes(w)) warnings.push(w);
+        }
+        for (const e of wRes.errors) {
+          if (!poolErrors.includes(e)) poolErrors.push(e);
+        }
+        poolEntries.push({
+          poolId: synthPool.poolId,
+          role: "shared",
+          machineId: m.machineId,
+          effectiveSlots: wRes.effectiveSlots,
+          uncappedSlots: wRes.uncappedSlots,
+          ...(wRes.cappedByRunnerLimit ? { cappedByRunnerLimit: true } : {}),
+          ...(wRes.bottleneck ? { bottleneck: wRes.bottleneck } : {}),
+          ...(wRes.warnings.length ? { warnings: [...wRes.warnings] } : {}),
+        });
+      }
+    }
+
+    return {
+      ok: poolErrors.length === 0 && timingGuard.ok,
+      totalWorkerSlots,
+      totalJudgeSlots,
+      ...(poolEntries.length ? { pools: poolEntries } : {}),
+      timingGuardOk: timingGuard.ok,
+      ...(poolErrors.length ? { errors: poolErrors } : {}),
+      ...(poolWarnings.length ? { warnings: poolWarnings } : {}),
+    };
+  };
+  const buildRunPoolUtilization = (
+    run: M.RunState,
+    curState: M.ControlState,
+    manifest: CampaignManifest | undefined,
+  ) => {
+    const parallelism = run.config.parallelism ?? manifest?.parallelism;
+    const pools = run.config.resources?.pools ?? manifest?.resources?.pools ?? [];
+    const devicePool = run.devicePool ?? manifest?.device ?? "cpu";
+    const runJobs = Object.values(curState.jobs).filter(
+      (j) => j.runId === run.runId && j.status !== "finished",
+    );
+    const workerJobs = runJobs.filter(
+      (j) => j.kind === "worker_preview" || j.executionRole === "worker_preview",
+    );
+    const judgeJobs = runJobs.filter(
+      (j) => j.kind !== "worker_preview" && j.executionRole !== "worker_preview",
+    );
+    const allOnline = Object.values(curState.machines).filter((m) => m.status === "online");
+    const targetMachines = (() => {
+      const pinned = M.getMachineAllocations(run.config.resources)
+        .map((a) => curState.machines[a.machineId])
+        .filter((m): m is M.MachineState => Boolean(m));
+      if (pinned.length > 0) return pinned;
+      return allOnline.filter((m) => devMatches(m, devicePool));
+    })();
+
+    const laneList = Object.values(run.lanes);
+    const workerLanes = Math.max(1, parallelism?.workerLanes ?? (laneList.length || 1));
+    const activeWorkerLanes =
+      run.status === "running" ? laneList.filter((l) => l.status === "active").length : 0;
+    const judgeConcurrency = Math.max(1, parallelism?.judgeConcurrency ?? 1);
+
+    let workerSlotsTotal = 0;
+    let judgeSlotsTotal = 0;
+    const poolEntries: Array<{
+      poolId: S;
+      role: S;
+      machineId?: S;
+      effectiveSlots: number;
+      activeJobs: number;
+      allocatedMilliShare?: number;
+      isolationMode?: M.GpuIsolationMode;
+    }> = [];
+
+    if (pools.length > 0) {
+      for (const pool of pools) {
+        const machine = pool.machineId ? curState.machines[pool.machineId] : targetMachines[0];
+        const demand =
+          pool.role === "judge"
+            ? (parallelism?.judgeDemand ?? parallelism?.experimentDemand)
+            : (parallelism?.workerDemand ?? parallelism?.experimentDemand);
+        const slotRes = M.computePoolSlots({ pool, machine, demand, devicePool });
+        if (pool.role === "judge") {
+          judgeSlotsTotal += slotRes.effectiveSlots;
+        } else if (pool.role === "shared") {
+          workerSlotsTotal += slotRes.effectiveSlots;
+          judgeSlotsTotal += slotRes.effectiveSlots;
+        } else {
+          workerSlotsTotal += slotRes.effectiveSlots;
+        }
+        const matchingJobs = runJobs.filter((j) => {
+          if (j.resourceLease?.poolId) return j.resourceLease.poolId === pool.poolId;
+          return pool.machineId ? j.machineId === pool.machineId : false;
+        });
+        const allocatedMilliShare = matchingJobs.reduce(
+          (sum, j) => sum + (j.resourceLease?.gpuMilliShare ?? 0),
+          0,
+        );
+        const isolationMode =
+          matchingJobs.find((j) => j.resourceLease?.isolationMode)?.resourceLease?.isolationMode ??
+          slotRes.devices[0]?.isolationMode;
+        poolEntries.push({
+          poolId: pool.poolId,
+          role: poolRoleLabel(pool.role),
+          ...(slotRes.machineId ? { machineId: slotRes.machineId } : {}),
+          effectiveSlots: slotRes.effectiveSlots,
+          activeJobs: matchingJobs.length,
+          ...(allocatedMilliShare > 0 ? { allocatedMilliShare } : {}),
+          ...(isolationMode ? { isolationMode } : {}),
+        });
+      }
+    } else {
+      const workerDemand = parallelism?.workerDemand ?? parallelism?.experimentDemand;
+      const judgeDemand = parallelism?.judgeDemand ?? parallelism?.experimentDemand;
+      for (const m of targetMachines) {
+        const synthPool: M.ResourcePoolEntry = {
+          poolId: `shared:${m.machineId}`,
+          role: "shared",
+          machineId: m.machineId,
+        };
+        const wRes = M.computePoolSlots({
+          pool: synthPool,
+          machine: m,
+          demand: workerDemand,
+          devicePool,
+        });
+        const jRes = M.computePoolSlots({
+          pool: synthPool,
+          machine: m,
+          demand: judgeDemand,
+          devicePool,
+        });
+        workerSlotsTotal += wRes.effectiveSlots;
+        judgeSlotsTotal += jRes.effectiveSlots;
+        const mJobs = runJobs.filter((j) => j.machineId === m.machineId);
+        const allocatedMilliShare = mJobs.reduce(
+          (sum, j) => sum + (j.resourceLease?.gpuMilliShare ?? 0),
+          0,
+        );
+        const isolationMode =
+          mJobs.find((j) => j.resourceLease?.isolationMode)?.resourceLease?.isolationMode ??
+          wRes.devices[0]?.isolationMode;
+        poolEntries.push({
+          poolId: synthPool.poolId,
+          role: "shared",
+          machineId: m.machineId,
+          effectiveSlots: wRes.effectiveSlots,
+          activeJobs: mJobs.length,
+          ...(allocatedMilliShare > 0 ? { allocatedMilliShare } : {}),
+          ...(isolationMode ? { isolationMode } : {}),
+        });
+      }
+    }
+
+    return {
+      workerLanes,
+      activeWorkerLanes,
+      judgeConcurrency,
+      workerSlotsTotal,
+      workerSlotsUsed: workerJobs.length,
+      judgeSlotsTotal,
+      judgeSlotsUsed: judgeJobs.length,
+      ...(poolEntries.length ? { pools: poolEntries } : {}),
+    };
+  };
   const buildDryRunGitCheck = async (
     effectiveRepoUrl: S | undefined,
     gitCredentialId: S | undefined,
@@ -1919,13 +2276,35 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     warnings: S[],
     errors: S[],
   ) => {
-    if (!effectiveRepoUrl) return undefined;
+    const requireRemotePush = manifest?.requireRemotePush === true;
+    if (!effectiveRepoUrl) {
+      const probe = await gitPreflightCache.probe(undefined, null, { requireRemotePush });
+      const gitWarnings = [...(probe.warnings ?? [])];
+      if (probe.blockedByRequireRemotePush && probe.error && !errors.includes(probe.error)) {
+        errors.push(probe.error);
+      }
+      for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
+      return {
+        ok: !probe.blockedByRequireRemotePush,
+        readable: probe.readable,
+        pushable: probe.pushable,
+        resolvedGitMode: probe.resolvedGitMode,
+        ...(probe.pushCheckMethod ? { pushCheckMethod: probe.pushCheckMethod } : {}),
+        clonePath: "/git/runs/<runId>.git",
+        summary:
+          probe.detail ??
+          "No repository URL configured; Thermite will initialize an internal managed repository.",
+        ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
+      };
+    }
     const validated = validateSafeRepoUrl(effectiveRepoUrl);
     if (!validated.ok) {
       if (!errors.includes(validated.error)) errors.push(validated.error);
       if (!warnings.includes(validated.error)) warnings.push(validated.error);
       return {
         ok: false,
+        readable: false,
+        pushable: false,
         summary: validated.error,
       };
     }
@@ -1933,13 +2312,35 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     if (parsed.transport === "local") {
       if (gitCredentialId) {
         const msg = "Git credentials cannot be used with a local repository.";
-        return { ok: false, repoUrl: effectiveRepoUrl, scheme: "local" as const, summary: msg };
+        return {
+          ok: false,
+          repoUrl: effectiveRepoUrl,
+          scheme: "local" as const,
+          readable: false,
+          pushable: false,
+          summary: msg,
+        };
       }
+      const probe = await gitPreflightCache.probe(effectiveRepoUrl, null, {
+        requireRemotePush,
+        allowLoopback: deps.allowLoopbackGit,
+        resolveHost: deps.resolveGitHost,
+      });
+      const gitWarnings = [...(probe.warnings ?? [])];
+      const ok = probe.readable && !probe.blockedByRequireRemotePush;
+      if (!ok && probe.error && !errors.includes(probe.error)) errors.push(probe.error);
+      for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
       return {
-        ok: true,
+        ok,
         repoUrl: effectiveRepoUrl,
         scheme: "local" as const,
-        summary: "Local repository path (no credentials required).",
+        readable: probe.readable,
+        pushable: probe.pushable,
+        resolvedGitMode: probe.resolvedGitMode,
+        ...(probe.pushCheckMethod ? { pushCheckMethod: probe.pushCheckMethod } : {}),
+        clonePath: "/git/runs/<runId>.git",
+        summary: probe.detail ?? "Local repository path (no credentials required).",
+        ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
       };
     }
     const match = deps.gitCredentialStore
@@ -1952,6 +2353,8 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ok: false,
         repoUrl: effectiveRepoUrl,
         scheme: parsed.transport,
+        readable: false,
+        pushable: false,
         summary: match.error,
       };
     }
@@ -1977,49 +2380,104 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           );
         }
       }
-      for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
-      const kindLabel = match.matched.kind === "https_pat" ? "HTTPS PAT" : "SSH key";
-      const scope = match.matched.pathPrefix
-        ? `${match.matched.host}/${match.matched.pathPrefix}`
-        : match.matched.host;
+    } else {
+      if (parsed.transport === "ssh") {
+        gitWarnings.push(
+          `No SSH key credential matches host "${parsed.host}". Add or generate an SSH deploy key in Setup › Git & Sync.`,
+        );
+      }
+      if (
+        effectiveOnChampion === "push" ||
+        effectiveOnChampion === "pr" ||
+        effectiveOnChampion === "tag"
+      ) {
+        gitWarnings.push(
+          `Champion sync mode "${effectiveOnChampion}" has no matching Git credential for "${parsed.host}". Configure one in Setup › Git & Sync.`,
+        );
+      }
+    }
+    let authCtx = null;
+    if (deps.gitCredentialStore) {
+      try {
+        authCtx = await deps.gitCredentialStore.resolveAuth(
+          effectiveRepoUrl,
+          gitCredentialId ?? null,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!errors.includes(msg)) errors.push(msg);
+        return {
+          ok: false,
+          repoUrl: effectiveRepoUrl,
+          scheme: parsed.transport,
+          readable: false,
+          pushable: false,
+          summary: msg,
+          ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
+        };
+      }
+    }
+    let probe: Awaited<ReturnType<GitPreflightCache["probe"]>>;
+    try {
+      probe = await gitPreflightCache.probe(effectiveRepoUrl, authCtx, {
+        credentialId: match.matched?.id ?? gitCredentialId ?? null,
+        requireRemotePush,
+        allowLoopback: deps.allowLoopbackGit,
+        resolveHost: deps.resolveGitHost,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!errors.includes(msg)) errors.push(msg);
+      if (!warnings.includes(msg)) warnings.push(msg);
       return {
-        ok: true,
+        ok: false,
         repoUrl: effectiveRepoUrl,
         scheme: parsed.transport,
-        matchedCredential: {
+        readable: false,
+        pushable: false,
+        summary: msg,
+        ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
+      };
+    }
+    for (const w of probe.warnings ?? []) {
+      if (!gitWarnings.includes(w)) gitWarnings.push(w);
+    }
+    const ok = probe.readable && !probe.blockedByRequireRemotePush;
+    if (!ok && probe.error && !errors.includes(probe.error)) {
+      errors.push(probe.error);
+    }
+    for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
+    const matchedCredential = match.matched
+      ? {
           id: match.matched.id,
           name: match.matched.name,
           kind: match.matched.kind,
           host: match.matched.host,
           pathPrefix: match.matched.pathPrefix,
-        },
-        summary: `Matched ${kindLabel} "${match.matched.name}" (${scope}).`,
-        ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
-      };
-    }
-    if (parsed.transport === "ssh") {
-      gitWarnings.push(
-        `No SSH key credential matches host "${parsed.host}". Add or generate an SSH deploy key in Setup › Git & Sync.`,
-      );
-    }
-    if (
-      effectiveOnChampion === "push" ||
-      effectiveOnChampion === "pr" ||
-      effectiveOnChampion === "tag"
-    ) {
-      gitWarnings.push(
-        `Champion sync mode "${effectiveOnChampion}" has no matching Git credential for "${parsed.host}". Configure one in Setup › Git & Sync.`,
-      );
-    }
-    for (const w of gitWarnings) if (!warnings.includes(w)) warnings.push(w);
+        }
+      : undefined;
+    const baseSummary = match.matched
+      ? (() => {
+          const kindLabel = match.matched.kind === "https_pat" ? "HTTPS PAT" : "SSH key";
+          const scope = match.matched.pathPrefix
+            ? `${match.matched.host}/${match.matched.pathPrefix}`
+            : match.matched.host;
+          return `Matched ${kindLabel} "${match.matched.name}" (${scope}).`;
+        })()
+      : parsed.transport === "ssh"
+        ? `No SSH credential matched for ${parsed.host}.`
+        : `No Git credential matched for ${parsed.host} (public access only).`;
     return {
-      ok: true,
+      ok,
       repoUrl: effectiveRepoUrl,
       scheme: parsed.transport,
-      summary:
-        parsed.transport === "ssh"
-          ? `No SSH credential matched for ${parsed.host}.`
-          : `No Git credential matched for ${parsed.host} (public access only).`,
+      readable: probe.readable,
+      pushable: probe.pushable,
+      resolvedGitMode: probe.resolvedGitMode,
+      ...(probe.pushCheckMethod ? { pushCheckMethod: probe.pushCheckMethod } : {}),
+      clonePath: "/git/runs/<runId>.git",
+      ...(matchedCredential ? { matchedCredential } : {}),
+      summary: ok ? baseSummary : (probe.error ?? probe.detail ?? baseSummary),
       ...(gitWarnings.length ? { warnings: gitWarnings } : {}),
     };
   };
@@ -2218,6 +2676,9 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         if (!warnings.includes(issue)) warnings.push(issue);
       }
       const modelCheck = p.valid ? await buildDryRunModelCheck(p.manifest, warnings) : undefined;
+      const poolCheck = p.valid
+        ? buildDryRunPoolCheck(p.manifest, curState, matched, modeRequirements, warnings, errors)
+        : undefined;
       const effectiveRepoUrl = trimOpt(repoUrl) ?? trimOpt(p.manifest?.repo);
       const gitCheck = await buildDryRunGitCheck(
         effectiveRepoUrl,
@@ -2242,6 +2703,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         ...(errors.length > 0 ? { errors } : {}),
         ...(modelCheck ? { modelCheck } : {}),
         ...(gitCheck ? { gitCheck } : {}),
+        ...(poolCheck ? { poolCheck } : {}),
         modeRequirements,
         ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
         ...(readiness ? { readiness } : {}),
@@ -2457,6 +2919,16 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const queuedIdeasCount = Object.values(curState.ideas).filter(
         (idea) => idea.runId === runId && idea.status === "queued",
       ).length;
+      const poolUtilization = buildRunPoolUtilization(r, curState, effMf);
+      const gitPreflight = r.gitPreflight
+        ? (() => {
+            const { warnings: pfWarnings, ...pfRest } = r.gitPreflight;
+            return {
+              ...pfRest,
+              ...(pfWarnings ? { warnings: [...pfWarnings] } : {}),
+            };
+          })()
+        : undefined;
       return {
         ...toRun(r, {
           curState,
@@ -2482,6 +2954,21 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           : {}),
         ...(r.teacherRun ? { teacherRun: { ...r.teacherRun } } : {}),
         queuedIdeasCount,
+        ...(r.gitMode !== undefined ? { gitMode: r.gitMode } : {}),
+        ...(gitPreflight ? { gitPreflight } : {}),
+        poolUtilization,
+        ...(r.researchProgressClock
+          ? { researchProgressClock: { ...r.researchProgressClock } }
+          : {}),
+        ...(r.handoffRef !== undefined ? { handoffRef: r.handoffRef } : {}),
+        ...(r.parentRunId !== undefined ? { parentRunId: r.parentRunId } : {}),
+        ...(r.workflowGroupId !== undefined ? { workflowGroupId: r.workflowGroupId } : {}),
+        ...(r.researchQuestions?.length
+          ? { researchQuestions: r.researchQuestions.map((qItem) => ({ ...qItem })) }
+          : {}),
+        ...(r.consecutiveFailedAttempts !== undefined
+          ? { consecutiveFailedAttempts: Math.max(0, Math.trunc(r.consecutiveFailedAttempts)) }
+          : {}),
       };
     },
     "runs.start": async (
@@ -2489,17 +2976,22 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         campaignId,
         live,
         resources,
+        parallelism,
         models,
         configOverrides,
         readableCollectionIds,
         briefingItemIds,
         briefingText,
         ownRunOnly,
+        parentRunId,
+        parentHandoffRef,
+        workflowGroupId,
+        requireRemotePush,
       },
       { nowMs, grant, actor, auth },
     ) => {
       const [cmp] =
-        await q`SELECT name,mode,yaml,repo_url FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
+        await q`SELECT name,mode,yaml,repo_url,git_credential_id FROM thermite_campaigns WHERE campaign_id=${campaignId}`;
       const row = must(cmp, `Campaign "${campaignId}" not found.`);
       const mode = row.mode as M.RunMode;
       const cmpName = str(row.name ?? "");
@@ -2516,8 +3008,18 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const topRes = sanitizeResources(resources);
       const mergedRes =
         ovRes || topRes ? ({ ...ovRes, ...topRes } as M.ResourceAllocation) : undefined;
-      const { resources: _dropRes, models: ovModels, ...ovRest } = ov ?? {};
+      const ovPar = sanitizeParallelism(ov?.parallelism);
+      const topPar = sanitizeParallelism(parallelism);
+      const { resources: _dropRes, parallelism: _dropPar, models: ovModels, ...ovRest } = ov ?? {};
       const mf = parsed.manifest;
+      const mergedPar =
+        mf?.parallelism || ovPar || topPar
+          ? ({
+              ...(mf?.parallelism ?? {}),
+              ...(ovPar ?? {}),
+              ...(topPar ?? {}),
+            } as M.RunParallelismConfig)
+          : undefined;
       let mergedModels: M.RunModelConfig | undefined =
         mf?.model || mf?.models
           ? M.patchRunModelConfig(mf.model ? { default: mf.model } : undefined, mf.models ?? {})
@@ -2550,13 +3052,17 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         live !== undefined ||
         Object.keys(ovRest).length > 0 ||
         mergedRes !== undefined ||
-        mergedModels !== undefined;
+        mergedPar !== undefined ||
+        mergedModels !== undefined ||
+        requireRemotePush !== undefined;
       const patch: Partial<M.RunConfig> | undefined = hasPatch
         ? {
             ...(live !== undefined ? { live } : {}),
             ...ovRest,
             ...(mergedRes ? { resources: mergedRes } : {}),
+            ...(mergedPar ? { parallelism: mergedPar } : {}),
             ...(mergedModels ? { models: mergedModels } : {}),
+            ...(requireRemotePush !== undefined ? { requireRemotePush } : {}),
           }
         : undefined;
       const baseCfg = parsed.manifest
@@ -2567,11 +3073,68 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             gitPolicy: { onChampion: "none" as const },
             ...ovRest,
             ...(mergedRes ? { resources: mergedRes } : {}),
+            ...(mergedPar ? { parallelism: mergedPar } : {}),
+            ...(requireRemotePush !== undefined ? { requireRemotePush } : {}),
           };
       const dev = mf?.device ?? "cpu";
-      assertComputePool(st(), baseCfg.mode, dev, baseCfg.resources, {
+      const curState = st();
+      assertComputePool(curState, baseCfg.mode, dev, baseCfg.resources, {
         checkHeadroomOnAttached: true,
       });
+      const timingGuard = M.checkHillClimbJudgeTimingGuard({
+        mode: baseCfg.mode,
+        pools: baseCfg.resources?.pools,
+        parallelism: baseCfg.parallelism,
+        machines: Object.values(curState.machines),
+      });
+      check(timingGuard.ok, "VALIDATION_ERROR", timingGuard.errors.join(" "));
+
+      const repoUrl =
+        (row.repo_url == null ? "" : str(row.repo_url)).trim() || mf?.repo?.trim() || undefined;
+      const gitCredId =
+        row.git_credential_id == null ? null : (trimOpt(str(row.git_credential_id)) ?? null);
+      const effectiveRequireRemotePush =
+        requireRemotePush ?? baseCfg.requireRemotePush ?? mf?.requireRemotePush ?? false;
+      let gitAuthCtx = null;
+      if (repoUrl) {
+        const safeUrl = validateSafeRepoUrl(repoUrl);
+        check(safeUrl.ok, "VALIDATION_ERROR", safeUrl.ok ? "" : safeUrl.error);
+        if (safeUrl.ok && safeUrl.parsed.transport !== "local" && deps.gitCredentialStore) {
+          gitAuthCtx = await deps.gitCredentialStore.resolveAuth(repoUrl, gitCredId);
+        }
+      }
+      const gitProbe = await (async () => {
+        try {
+          return await gitPreflightCache.probe(repoUrl ?? null, gitAuthCtx, {
+            credentialId: gitCredId,
+            requireRemotePush: effectiveRequireRemotePush,
+            allowLoopback: deps.allowLoopbackGit,
+            resolveHost: deps.resolveGitHost,
+          });
+        } catch (err) {
+          if (isThermiteError(err)) throw err;
+          return fail("VALIDATION_ERROR", err instanceof Error ? err.message : String(err));
+        }
+      })();
+      if (repoUrl && !gitProbe.readable) {
+        fail(
+          "VALIDATION_ERROR",
+          gitProbe.error ??
+            gitProbe.detail ??
+            `Repository "${repoUrl}" is not readable during preflight.`,
+        );
+      }
+      if (
+        effectiveRequireRemotePush &&
+        (!gitProbe.pushable || gitProbe.blockedByRequireRemotePush)
+      ) {
+        fail(
+          "VALIDATION_ERROR",
+          gitProbe.error ??
+            gitProbe.detail ??
+            "Remote push is required, but upstream repository rejected push access.",
+        );
+      }
 
       const campCol = await ensureCampaignCollection(campaignId, cmpName);
       const mfKb = mf?.knowledge;
@@ -2663,8 +3226,6 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const initialStatus: "running" | "bootstrapping" = needsBootstrap
         ? "bootstrapping"
         : "running";
-      const repoUrl =
-        (row.repo_url == null ? "" : str(row.repo_url)).trim() || mf?.repo?.trim() || undefined;
       const bootstrap: M.RunBootstrapState | undefined = needsBootstrap
         ? {
             status: "running",
@@ -2687,6 +3248,22 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const initialJudgeDigest = mf
         ? computeJudgeDigest(mf, initialRaw)
         : `sha256:${initialYamlSha256}`;
+      const gitMode: M.RunGitMode = gitProbe.resolvedGitMode;
+      const gitPreflight: M.GitPreflightResult = {
+        readable: gitProbe.readable,
+        pushable: gitProbe.pushable,
+        resolvedGitMode: gitMode,
+        ...(gitProbe.pushCheckMethod ? { pushCheckMethod: gitProbe.pushCheckMethod } : {}),
+        clonePath: `/git/runs/${runId}.git`,
+        ...(gitProbe.warnings?.length ? { warnings: [...gitProbe.warnings] } : {}),
+        ...(gitProbe.detail ? { detail: gitProbe.detail } : {}),
+        ...(gitProbe.checkedAt !== undefined ? { checkedAt: gitProbe.checkedAt } : {}),
+      };
+      const researchQuestions =
+        cfg.mode === "research" && mf ? normalizeManifestResearchQuestions(mf) : undefined;
+      const cleanParentRunId = trimOpt(parentRunId);
+      const cleanParentHandoffRef = trimOpt(parentHandoffRef);
+      const cleanWorkflowGroupId = trimOpt(workflowGroupId);
 
       runAt.set(runId, iso(nowMs));
       await disp({
@@ -2701,6 +3278,21 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
         repoId: pinnedRepoId,
         ...(repoUrl ? { remoteUrl: repoUrl } : {}),
         ...(mf?.device ? { devicePool: mf.device } : {}),
+        gitMode,
+        gitPreflight,
+        ...(cleanParentRunId ? { parentRunId: cleanParentRunId } : {}),
+        ...(cleanParentHandoffRef ? { parentHandoffRef: cleanParentHandoffRef } : {}),
+        ...(cleanWorkflowGroupId ? { workflowGroupId: cleanWorkflowGroupId } : {}),
+        ...(researchQuestions?.length ? { researchQuestions } : {}),
+        ...(cfg.mode === "research" && mf?.research?.targetGrade
+          ? { researchTargetGrade: mf.research.targetGrade }
+          : {}),
+        ...(cfg.mode === "research" && mf?.research?.minDurationMs !== undefined
+          ? { researchMinDurationMs: mf.research.minDurationMs }
+          : {}),
+        ...(cfg.mode === "research" && mf?.research?.noProgressCooldownMs !== undefined
+          ? { researchNoProgressCooldownMs: mf.research.noProgressCooldownMs }
+          : {}),
         actor,
         ...(needsBootstrap ? { initialStatus, bootstrap } : {}),
       });
@@ -2718,15 +3310,54 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           fail("VALIDATION_ERROR", `Field "${k}" is not allowed in run config patch.`);
       }
       const nextPatch = { ...patch } as Record<S, unknown>;
-      if (Object.hasOwn(patch, "resources") && patch.resources !== undefined) {
-        const sanitizedRes = sanitizeResources(patch.resources);
+      const rawPools = Object.hasOwn(patch, "pools") ? patch.pools : undefined;
+      if (Object.hasOwn(nextPatch, "pools")) delete nextPatch.pools;
+      let effectiveNextResources: M.ResourceAllocation | undefined = run.config.resources;
+      if (
+        (Object.hasOwn(patch, "resources") && patch.resources !== undefined) ||
+        rawPools !== undefined
+      ) {
+        const baseResRaw =
+          Object.hasOwn(patch, "resources") && patch.resources !== undefined
+            ? patch.resources === null
+              ? {}
+              : (patch.resources as Record<S, unknown>)
+            : { ...(run.config.resources ?? {}) };
+        const mergedResInput =
+          rawPools === undefined
+            ? patch.resources === null
+              ? null
+              : baseResRaw
+            : rawPools === null
+              ? (() => {
+                  const { pools: _drop, ...rest } = baseResRaw;
+                  return Object.keys(rest).length > 0 ? rest : null;
+                })()
+              : { ...baseResRaw, pools: rawPools };
+        const sanitizedRes = sanitizeResources(mergedResInput);
         const curCamp = await resolveRunCampaign(run).catch(() => null);
         const dev = curCamp?.parsed.manifest?.device ?? "cpu";
         assertComputePool(st(), run.mode, dev, sanitizedRes, {
           excludeRunId: runId,
           checkHeadroomOnAttached: true,
         });
-        nextPatch.resources = sanitizedRes;
+        nextPatch.resources = sanitizedRes ?? null;
+        effectiveNextResources = sanitizedRes;
+      }
+      let effectiveNextParallelism: M.RunParallelismConfig | undefined = run.config.parallelism;
+      if (Object.hasOwn(patch, "parallelism") && patch.parallelism !== undefined) {
+        const sanitizedPar = sanitizeParallelism(patch.parallelism);
+        nextPatch.parallelism = sanitizedPar ?? null;
+        effectiveNextParallelism = sanitizedPar;
+      }
+      if (Object.hasOwn(nextPatch, "resources") || Object.hasOwn(nextPatch, "parallelism")) {
+        const timingGuard = M.checkHillClimbJudgeTimingGuard({
+          mode: run.mode,
+          pools: effectiveNextResources?.pools,
+          parallelism: effectiveNextParallelism,
+          machines: Object.values(st().machines),
+        });
+        check(timingGuard.ok, "VALIDATION_ERROR", timingGuard.errors.join(" "));
       }
       let typedPatch = nextPatch as M.RunConfigPatch;
       if (patch.models && deps.providerStore) {
@@ -3096,6 +3727,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
 
         let sanitizedResources: M.ResourceAllocation | undefined;
         const resourcesChanged = changedSet.has("resources");
+        const parallelismChanged = changedSet.has("parallelism");
         const deviceChanged = changedSet.has("device");
         if (resourcesChanged || deviceChanged) {
           sanitizedResources = resourcesChanged
@@ -3105,6 +3737,23 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             excludeRunId: runId,
             checkHeadroomOnAttached: true,
           });
+        }
+        if (resourcesChanged || parallelismChanged) {
+          const effRes = resourcesChanged ? sanitizedResources : run.config.resources;
+          const effPar = parallelismChanged ? nextManifest.parallelism : run.config.parallelism;
+          const timingGuard = M.checkHillClimbJudgeTimingGuard({
+            mode: run.mode,
+            pools: effRes?.pools,
+            parallelism: effPar,
+            machines: Object.values(curState.machines),
+          });
+          if (!timingGuard.ok) {
+            if (isDryRun) {
+              for (const w of timingGuard.errors) if (!warnings.includes(w)) warnings.push(w);
+            } else {
+              fail("VALIDATION_ERROR", timingGuard.errors.join(" "));
+            }
+          }
         }
 
         if (changedSet.has("git.branch") && nextManifest.git.branch) {
@@ -3273,6 +3922,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                   gpuMemoryMb: sanitizedResources.gpuMemoryMb,
                   machineId: sanitizedResources.machineId,
                   machines: sanitizedResources.machines,
+                  pools: sanitizedResources.pools,
                 }
               : {
                   cpuCores: undefined,
@@ -3281,19 +3931,25 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
                   gpuMemoryMb: undefined,
                   machineId: undefined,
                   machines: undefined,
+                  pools: undefined,
                 };
+          }
+          if (parallelismChanged) {
+            configPatch.parallelism = nextManifest.parallelism ?? null;
           }
           if (
             changedSet.has("limits.maxTurns") ||
             changedSet.has("limits.maxAttempts") ||
             changedSet.has("limits.maxDurationMs") ||
-            changedSet.has("limits.maxSpendUsd")
+            changedSet.has("limits.maxSpendUsd") ||
+            changedSet.has("limits.maxFailedAttempts")
           ) {
             configPatch.caps = {
               maxTurns: nextManifest.limits?.maxTurns,
               maxAttempts: nextManifest.limits?.maxAttempts,
               maxDurationMs: nextManifest.limits?.maxDurationMs,
               maxSpendUsd: nextManifest.limits?.maxSpendUsd,
+              maxFailedAttempts: nextManifest.limits?.maxFailedAttempts,
             };
           }
           if (changedSet.has("limits.timeoutMs")) {

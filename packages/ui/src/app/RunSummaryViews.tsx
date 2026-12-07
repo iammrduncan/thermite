@@ -8,7 +8,7 @@ import type {
   ResearchProgress,
 } from "@thermite/core/api";
 import type { ThermiteClient } from "@thermite/core/client";
-import { FileTextIcon, XIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, FileTextIcon, XIcon } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type * as Api from "./api.ts";
 import { type PluginRunSlotContext, registerSlot } from "./plugin-bridge.ts";
@@ -738,7 +738,74 @@ export function describeResearchHypothesis(
   return h.roundsCount > 0 ? ["working", "Investigating"] : ["none", "Open"];
 }
 
-function ResearchSummaryMain({
+export const ANSWER_GRADE_META: Record<Api.AnswerGrade, readonly [M.Tone, string, number]> = {
+  unanswered: ["none", "Unanswered", 0],
+  minimal: ["needs", "Minimal", 1],
+  solid: ["working", "Solid", 2],
+  thorough: ["good", "Thorough", 3],
+  verified: ["good", "Verified", 4],
+};
+
+export function formatResearchDuration(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms <= 0) return "0m";
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) return `${totalMin}m`;
+  const totalHours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHours < 24) return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`;
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+export function AnswerGradeBadge({
+  grade,
+  targetGrade,
+}: {
+  grade: Api.AnswerGrade;
+  targetGrade?: Api.AnswerGrade;
+}) {
+  const [tone, label, rank] = ANSWER_GRADE_META[grade] ?? ANSWER_GRADE_META.unanswered;
+  const targetLabel = targetGrade ? ANSWER_GRADE_META[targetGrade]?.[1] : undefined;
+  const bar = M.toneBar[tone === "none" ? "working" : tone];
+  const badgeCls =
+    tone === "good"
+      ? "border-good-edge bg-good-tint text-good"
+      : tone === "working"
+        ? "border-working-edge bg-working-tint text-working"
+        : tone === "needs"
+          ? "border-needs-edge bg-needs-tint text-needs"
+          : "border-border bg-sidebar text-quiet";
+  return (
+    <span className="inline-flex flex-col items-start gap-0.5">
+      <span
+        role="img"
+        data-testid={`answer-grade-${grade}`}
+        className="inline-flex items-center gap-1.5"
+        aria-label={`Answer grade ${label} (${rank} of 4)`}
+      >
+        <span className="inline-flex gap-0.5" aria-hidden="true">
+          {[1, 2, 3, 4].map((i) => (
+            <span
+              key={i}
+              className={`size-[6px] rounded-[1.5px] ${i <= rank ? bar : "bg-muted"}`}
+            />
+          ))}
+        </span>
+        <P.Badge variant="outline" className={`h-5 px-1.5 font-mono text-[10.5px] ${badgeCls}`}>
+          {label}
+        </P.Badge>
+      </span>
+      {targetLabel && (
+        <span className="font-mono text-[10px] text-quiet">target {targetLabel}</span>
+      )}
+    </span>
+  );
+}
+
+export function ResearchSummaryMain({
   ctx,
   client,
 }: {
@@ -747,8 +814,12 @@ function ResearchSummaryMain({
 }) {
   const { run } = ctx;
   const res = run.research;
+  const structuredQuestions = run.researchQuestions ?? [];
+  const clock = run.researchProgressClock;
+  const handoffRef = run.handoffRef?.trim() || undefined;
   const reportId = res?.evidence.reportItemId;
   const [open, setOpen] = useState(false);
+  const [copiedHandoff, setCopiedHandoff] = useState(false);
   const [rep, setRep] = useState<{
     loading: boolean;
     title?: string;
@@ -760,9 +831,12 @@ function ResearchSummaryMain({
   useEffect(() => {
     void [run.runId, reportId];
     setOpen(false);
+    setCopiedHandoff(false);
     setRep({ loading: false });
   }, [run.runId, reportId]);
-  if (!res) return <GenericRunSummaryFallback ctx={ctx} />;
+  if (!res && structuredQuestions.length === 0 && !clock && !handoffRef) {
+    return <GenericRunSummaryFallback ctx={ctx} />;
+  }
   const toggleReport = () => {
     if (open) return setOpen(false);
     if (!reportId) return;
@@ -774,36 +848,111 @@ function ResearchSummaryMain({
       (e) => setRep({ loading: false, err: e instanceof Error ? e.message : String(e) }),
     );
   };
-  const ev = res.evidence;
-  const supported = res.hypotheses.filter(
+  const copyHandoffRef = () => {
+    if (!handoffRef) return;
+    void M.copyText(handoffRef).then((ok) => {
+      if (ok) setCopiedHandoff(true);
+    });
+  };
+  const ev = res?.evidence ?? {
+    verifiedQuotes: 0,
+    rejectedQuotes: 0,
+    sourcesArchived: 0,
+    seedsBlocked: 0,
+  };
+  const hypotheses = res?.hypotheses ?? [];
+  const hypById = new Map(hypotheses.map((h) => [h.hypothesisId, h]));
+  const hasStructuredGrades = structuredQuestions.length > 0;
+  const gradedMetCount = structuredQuestions.filter((q) => {
+    const curRank = ANSWER_GRADE_META[q.grade ?? "unanswered"][2];
+    const tgtRank = ANSWER_GRADE_META[q.targetGrade ?? "solid"][2];
+    return curRank >= tgtRank && curRank > 0;
+  }).length;
+  const supported = hypotheses.filter(
     (h) => h.latestDecision === "support" && !h.oscillating && h.status !== "stalled",
   ).length;
-  const settledCount = res.hypotheses.filter((h) => h.status === "settled").length;
-  const totalQ = Math.max(res.questions.length, res.hypotheses.length);
-  const hypRows: LRow[] = Array.from({ length: totalQ }, (_, i) => {
-    const h = res.hypotheses[i];
-    const [tone, label] = describeResearchHypothesis(h);
-    const id = h?.hypothesisId ?? `q-${i + 1}`;
-    const qLabel =
-      res.questions[i] || (res.questions.length === 1 ? res.questions[0] : undefined) || id;
-    const sub = h
-      ? h.latestSummary || "No synthesis recorded yet."
-      : "Queued — awaiting seed fetch and evidence synthesis.";
-    return {
-      key: id,
-      cells: (
-        <>
-          <M.Status tone={tone}>{label}</M.Status>
-          <Cell lead={id} t={qLabel} sub={sub} />
-          <CertaintyBars c={h?.latestCertainty} tone={tone} />
-          <span className={`text-right ${MONO} text-quiet`}>
-            {h && h.roundsCount > 0 ? `${h.roundsCount}r` : "—"}
-          </span>
-        </>
-      ),
-    };
-  });
-  const srcRows: LRow[] = (res.sources ?? []).map((src) => {
+  const settledCount = hypotheses.filter((h) => h.status === "settled").length;
+  const totalQ = hasStructuredGrades
+    ? structuredQuestions.length
+    : Math.max(res?.questions.length ?? 0, hypotheses.length);
+
+  const hypRows: LRow[] = hasStructuredGrades
+    ? structuredQuestions.map((q, i) => {
+        const h = hypById.get(q.id) ?? hypotheses[i];
+        const grade: Api.AnswerGrade = q.grade ?? "unanswered";
+        const [gradeTone, gradeLabel] = ANSWER_GRADE_META[grade];
+        const [tone, label] = h ? describeResearchHypothesis(h) : [gradeTone, gradeLabel];
+        const sub = h
+          ? h.latestSummary || "No synthesis recorded yet."
+          : "Queued — awaiting seed fetch and Reviewer grading.";
+        const kindTag =
+          q.kind && q.kind !== "question"
+            ? q.kind === "hypothesis"
+              ? "Hypothesis"
+              : "Claim"
+            : undefined;
+        return {
+          key: q.id,
+          cells: (
+            <>
+              <M.Status tone={tone}>{label}</M.Status>
+              <span data-testid={`research-question-row-${q.id}`} className={MAIN}>
+                <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="truncate font-semibold text-foreground" title={q.text}>
+                    <span className="font-mono font-normal text-quiet">{q.id} · </span>
+                    {q.text}
+                  </span>
+                  {kindTag && (
+                    <P.Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px]">
+                      {kindTag}
+                    </P.Badge>
+                  )}
+                  {q.proposedBy && (
+                    <P.Badge
+                      variant="outline"
+                      className="h-4.5 px-1.5 font-mono text-[10px] text-quiet"
+                    >
+                      proposed: {q.proposedBy}
+                    </P.Badge>
+                  )}
+                </span>
+                <span className="truncate text-[11.5px] text-quiet" title={sub}>
+                  {sub}
+                </span>
+              </span>
+              <AnswerGradeBadge grade={grade} targetGrade={q.targetGrade} />
+              <span className={`text-right ${MONO} text-quiet`}>
+                {h && h.roundsCount > 0 ? `${h.roundsCount}r` : "—"}
+              </span>
+            </>
+          ),
+        };
+      })
+    : Array.from({ length: totalQ }, (_, i) => {
+        const h = hypotheses[i];
+        const [tone, label] = describeResearchHypothesis(h);
+        const id = h?.hypothesisId ?? `q-${i + 1}`;
+        const qLabel =
+          res?.questions[i] || (res?.questions.length === 1 ? res.questions[0] : undefined) || id;
+        const sub = h
+          ? h.latestSummary || "No synthesis recorded yet."
+          : "Queued — awaiting seed fetch and evidence synthesis.";
+        return {
+          key: id,
+          cells: (
+            <>
+              <M.Status tone={tone}>{label}</M.Status>
+              <Cell lead={id} t={qLabel} sub={sub} />
+              <CertaintyBars c={h?.latestCertainty} tone={tone} />
+              <span className={`text-right ${MONO} text-quiet`}>
+                {h && h.roundsCount > 0 ? `${h.roundsCount}r` : "—"}
+              </span>
+            </>
+          ),
+        };
+      });
+
+  const srcRows: LRow[] = (res?.sources ?? []).map((src) => {
     const [tone, label] = SRC_ST[src.status];
     const q =
       src.status === "queued"
@@ -829,13 +978,21 @@ function ResearchSummaryMain({
       ),
     };
   });
+
+  const minDurationMet = Boolean(
+    clock?.minDurationMs && clock.activeElapsedMs >= clock.minDurationMs,
+  );
+  const heroHeadline = hasStructuredGrades
+    ? `${gradedMetCount} / ${totalQ} questions at target grade`
+    : `${supported} / ${totalQ} questions supported`;
+
   return (
     <div className="flex flex-col gap-4" data-testid="summary-research">
       <section aria-label="Research synthesis" className={PANEL}>
         <Hero
-          k="Research topic"
-          h={`${supported} / ${totalQ} questions supported`}
-          s={res.topic || run.objective}
+          k="Research objective"
+          h={heroHeadline}
+          s={res?.topic || run.objective}
           m={
             <>
               <span className="text-[13px] font-semibold text-soft tabular-nums">
@@ -865,6 +1022,63 @@ function ResearchSummaryMain({
             </M.Act>
           }
         />
+        {clock && (
+          <div
+            data-testid="research-clock-bar"
+            className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2 text-xs"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11.5px] tabular-nums">
+              <span className="font-semibold text-foreground">
+                Active {formatResearchDuration(clock.activeElapsedMs)}
+              </span>
+              {clock.minDurationMs !== undefined && clock.minDurationMs > 0 && (
+                <span className={minDurationMet ? "text-good" : "text-soft"}>
+                  Min runtime {formatResearchDuration(clock.minDurationMs)}
+                  {minDurationMet ? " (met)" : ""}
+                </span>
+              )}
+              {clock.noProgressCooldownMs !== undefined && clock.noProgressCooldownMs > 0 && (
+                <span className="text-quiet">
+                  Cooldown {formatResearchDuration(clock.noProgressCooldownMs)}
+                </span>
+              )}
+            </div>
+            {clock.wrapUpRequestedAt !== undefined && (
+              <M.Status tone="working">Wrap-up requested</M.Status>
+            )}
+          </div>
+        )}
+        {handoffRef && (
+          <div
+            data-testid="research-handoff-bar"
+            className="flex flex-wrap items-center justify-between gap-2 border-b bg-sidebar px-4 py-2 text-xs"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <M.Status tone="good">Handoff recorded</M.Status>
+              <code className="truncate rounded-sm border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                {handoffRef}
+              </code>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <M.Act
+                type="button"
+                icon={copiedHandoff ? CheckIcon : CopyIcon}
+                data-testid="btn-copy-handoff"
+                onClick={copyHandoffRef}
+                className="h-6 px-2 text-[11.5px]"
+              >
+                {copiedHandoff ? "Copied ref" : "Copy ref"}
+              </M.Act>
+              <M.TextLink
+                href={`#/explorer?run=${encodeURIComponent(run.runId)}`}
+                data-testid="link-handoff-explorer"
+                className="text-xs font-medium"
+              >
+                Open in Explorer
+              </M.TextLink>
+            </div>
+          </div>
+        )}
         {open && (
           <div
             data-testid="research-report-panel"
@@ -898,7 +1112,12 @@ function ResearchSummaryMain({
         )}
         <Ledger
           g={G_HYP}
-          heads={["Decision", "Question & finding", "Certainty", ">Rounds"]}
+          heads={[
+            "Status",
+            "Question & finding",
+            hasStructuredGrades ? "AnswerGrade" : "Certainty",
+            ">Rounds",
+          ]}
           empty="No research questions or hypotheses recorded yet."
           rows={hypRows}
         />

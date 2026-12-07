@@ -215,7 +215,6 @@ describe("4-tier classifyCampaignDiff & canonicalizeJudgeContract", () => {
       editable_paths: ["src/**", "build.zig"],
       objective: "Optimize inner kernel",
       limits: { timeoutMs: 120_000, memoryMb: 4096 },
-      secondaryMetrics: [{ metric: "allocs", direction: "min" }],
       tertiaryMetrics: [{ metric: "binary_kb", direction: "min" }],
       score: { minEffect: 0.05, equivalenceBand: 0.01 },
       knowledge: { ownRunOnly: true, readableCollections: ["col-1"], briefingItemIds: [7] },
@@ -229,6 +228,15 @@ describe("4-tier classifyCampaignDiff & canonicalizeJudgeContract", () => {
     assert.ok(d2.scopeFields.includes("score.equivalenceBand"));
     assert.ok(d2.scopeFields.includes("editable_paths"));
     assert.equal(canonicalizeJudgeContract(base), canonicalizeJudgeContract(t2));
+
+    // P2 REQ-099: secondaryMetrics in hill_climb tiebreak neutral primary verdicts -> Tier 3 judge
+    const t3Sec = applyCampaignManifestPatch(base, {
+      secondaryMetrics: [{ metric: "allocs", direction: "min" }],
+    });
+    const d3Sec = classifyCampaignDiff(base, t3Sec, { attemptsCount: 5 });
+    assert.equal(d3Sec.tier, "judge");
+    assert.ok(d3Sec.judgeFields.includes("secondaryMetrics"));
+    assert.notEqual(canonicalizeJudgeContract(base), canonicalizeJudgeContract(t3Sec));
 
     // Tier 3: judge contract (with 0 attempts -> zero ghost epoch; with attempts -> epochBumped)
     const t3 = applyCampaignManifestPatch(base, {
@@ -279,7 +287,7 @@ describe("4-tier classifyCampaignDiff & canonicalizeJudgeContract", () => {
     assert.deepEqual(dReserved.judgeFields, ["judge_files", "env"]);
 
     // Tier 4: immutable identity (mode, repo, kit, knowledge.collectionId, base_ref after attempts)
-    const modeChanged = mustParse(BASE_YAML.replace("mode: hill_climb", "mode: goal"));
+    const modeChanged = { ...base, mode: "goal" as const };
     const d4 = classifyCampaignDiff(base, modeChanged, { attemptsCount: 1 });
     assert.equal(d4.tier, "immutable");
     assert.deepEqual(d4.immutableFields, ["mode"]);

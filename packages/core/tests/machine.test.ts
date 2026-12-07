@@ -163,8 +163,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 44 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 44);
+test("all 48 DomainEvents and all 7 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 48);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 7);
 
@@ -594,6 +594,52 @@ test("all 44 DomainEvents and all 7 Effects: persisted vs ephemeral separation a
         ideaId: "idea-priv-1",
         laneId: "lane-1",
         leaseMs: 600_000,
+      },
+    },
+    {
+      now: 1986,
+      event: {
+        type: "run.handoff_recorded",
+        runId: "r-priv",
+        handoffRef: "handoff/campaign-output.v1.json",
+        handoffSummary: "Hill-climb handoff",
+      },
+    },
+    {
+      now: 1988,
+      event: {
+        type: "run.created",
+        runId: "r-res-priv",
+        campaignId: "c-res",
+        mode: "research",
+        config: baseConfig({ mode: "research", live: false }),
+        researchQuestions: [{ id: "q1", text: "Does INT4 hold?", targetGrade: "solid" }],
+      },
+    },
+    {
+      now: 1990,
+      event: {
+        type: "research.question_proposed",
+        runId: "r-res-priv",
+        question: { id: "q2", text: "What about INT2?", kind: "question", targetGrade: "solid" },
+      },
+    },
+    {
+      now: 1992,
+      event: {
+        type: "research.grade_updated",
+        runId: "r-res-priv",
+        questionId: "q1",
+        grade: "solid",
+      },
+    },
+    {
+      now: 1994,
+      event: {
+        type: "research.wrap_up_requested",
+        runId: "r-res-priv",
+        reason: "target_grades_met",
+        activeElapsedMs: 60_000,
       },
     },
     {
@@ -4103,7 +4149,8 @@ test("MED-06: Breaker 5 detects flat stagnation per-hypothesis and wires Hypothe
   );
   assert.ok(stagNeed, "flat stagnation must open research_oscillation Need scoped to hyp-flat");
 
-  // Settled transition via explicit settled: true
+  // REQ-099: worker `settled: true` can NEVER self-settle a research hypothesis;
+  // only Judge `research.grade_updated` (grade >= targetGrade) or owner dismiss settles it.
   s = step(
     s,
     {
@@ -4111,11 +4158,23 @@ test("MED-06: Breaker 5 detects flat stagnation per-hypothesis and wires Hypothe
       runId: "run-1",
       hypothesisId: "hyp-gain",
       decision: "support",
-      certainty: "high",
+      certainty: "verified",
       summary: "Confirmed with citations",
       settled: true,
     },
     4_000,
+  ).state;
+  assert.equal(s.runs["run-1"]?.hypotheses["hyp-gain"]?.status, "active");
+
+  s = step(
+    s,
+    {
+      type: "research.grade_updated",
+      runId: "run-1",
+      questionId: "hyp-gain",
+      grade: "solid",
+    },
+    4_100,
   ).state;
   assert.equal(s.runs["run-1"]?.hypotheses["hyp-gain"]?.status, "settled");
 });

@@ -1,17 +1,24 @@
+import type { ModelApplyMode, RunState } from "@thermite/core/machine";
 import type { TaskScope } from "./task-scope.ts";
 
 export interface LaneTopologyEntry {
   readonly laneId: string;
   readonly preferredMachineId?: string;
+  readonly poolId?: string;
 }
 
 export interface LaneHandle {
   readonly laneId: string;
-  readonly preferredMachineId?: string;
+  preferredMachineId?: string;
+  poolId?: string;
   readonly laneScope: TaskScope;
+  /** Mutable draining flag toggled on live scale-down (`next_attempt`) and cleared on scale-back-up (`4 -> 3 -> 4`). */
+  draining: boolean;
   activeTurn?: AbortController;
   done: Promise<void>;
 }
+
+export type ReconcileTopologyFn = (nextRun: RunState, applyMode?: ModelApplyMode) => void;
 
 export type RunCoordinatorSlot =
   | { readonly state: "idle" }
@@ -19,18 +26,19 @@ export type RunCoordinatorSlot =
       readonly state: "preparing";
       readonly runScope: TaskScope;
       readonly fallbackTurns: Map<string, AbortController>;
+      pendingReconcile?: { readonly applyMode?: ModelApplyMode };
       restartQueued: boolean;
       done: Promise<void>;
     }
   | {
       readonly state: "running";
       readonly epoch: number;
-      readonly topologyKey: string;
       readonly runScope: TaskScope;
       readonly lanes: Map<string, LaneHandle>;
       readonly fallbackTurns: Map<string, AbortController>;
-      readonly topology: readonly LaneTopologyEntry[];
-      readonly spawnLane: (laneId: string, preferredMachineId?: string) => boolean;
+      topology: LaneTopologyEntry[];
+      readonly spawnLane: (laneId: string, preferredMachineId?: string, poolId?: string) => boolean;
+      readonly reconcileTopology: ReconcileTopologyFn;
       restartQueued: boolean;
       done: Promise<void>;
     }

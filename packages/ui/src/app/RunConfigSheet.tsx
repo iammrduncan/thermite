@@ -20,6 +20,7 @@ import {
   ChevronRightIcon,
   CopyIcon,
   GitForkIcon,
+  PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   XIcon,
@@ -41,6 +42,7 @@ import {
   createRuntimeDraft,
   filterCampaignReadableCollections,
   type GitSyncMode,
+  GUARD_OPS,
   type GuardDraft,
   goalRowDraftToSpec,
   isAllEditablePaths,
@@ -56,7 +58,7 @@ import {
 } from "./campaign-draft.ts";
 import * as MP from "./ModelPicker.tsx";
 import { PluginErrorBoundary, usePluginSlots } from "./plugin-bridge.ts";
-import { ResourceAllocationPicker } from "./ResourceAllocationPicker.tsx";
+import { FractionalPoolAllocator } from "./ResourceAllocationPicker.tsx";
 import {
   buildCloneCampaignPayload,
   buildPathChipSuggestions,
@@ -73,9 +75,459 @@ type EditTab = "structured" | "yaml" | "history";
 type ReadOnlyTab = "overview" | "yaml" | "history";
 
 const APPLY_OPTS: readonly { value: Api.ModelApplyMode; label: string }[] = [
-  { value: "next_attempt", label: "Next attempt (default)" },
+  { value: "next_attempt", label: "Graceful drain (next attempt)" },
   { value: "apply_now", label: "Cancel turn & apply now" },
 ];
+
+const SCALE_DOWN_OPTS: readonly { value: Api.ModelApplyMode; label: string }[] = [
+  { value: "next_attempt", label: "Graceful drain (next attempt)" },
+  { value: "apply_now", label: "Abort removed & apply now" },
+];
+
+const SYSTEM1_MODE_OPTS: readonly { value: "off" | "prejudge" | "replace"; label: string }[] = [
+  { value: "off", label: "Off" },
+  { value: "prejudge", label: "Pre-judge" },
+  { value: "replace", label: "Replace" },
+];
+
+const ANSWER_GRADE_OPTS: readonly { value: "" | Api.AnswerGrade; label: string }[] = [
+  { value: "", label: "Default" },
+  { value: "minimal", label: "Minimal" },
+  { value: "solid", label: "Solid" },
+  { value: "thorough", label: "Thorough" },
+  { value: "verified", label: "Verified" },
+];
+
+const QUESTION_KIND_OPTS: readonly { value: Api.ResearchQuestionKind; label: string }[] = [
+  { value: "question", label: "Question" },
+  { value: "hypothesis", label: "Hypothesis" },
+  { value: "claim", label: "Claim" },
+];
+
+const RESEARCH_OUTPUT_OPTS: readonly {
+  value: "" | "paper" | "report" | "brief" | "notes";
+  label: string;
+}[] = [
+  { value: "", label: "Default (paper)" },
+  { value: "paper", label: "Paper" },
+  { value: "report", label: "Report" },
+  { value: "brief", label: "Brief" },
+  { value: "notes", label: "Notes" },
+];
+
+export type RunConfigFocusSection = ConfigFocusSection | "compute";
+
+export interface ResearchQuestionRowDraft {
+  readonly key: string;
+  readonly id: string;
+  readonly text: string;
+  readonly kind: Api.ResearchQuestionKind;
+  readonly targetGrade: "" | Api.AnswerGrade;
+}
+
+export type System1ConfigDraft = Readonly<{
+  mode: "off" | "prejudge" | "replace";
+  target: "reviewer" | "auditor" | "both";
+  judgeId: string;
+  passThreshold: string;
+  failThreshold: string;
+}>;
+
+export function manifestToResearchQuestionDrafts(
+  m: Pick<CampaignManifest, "questions" | "research">,
+): ResearchQuestionRowDraft[] {
+  const normalized = Api.normalizeManifestResearchQuestions(m);
+  return normalized.map((q) => ({
+    key: nextRowKey("rq"),
+    id: q.id,
+    text: q.text,
+    kind: q.kind ?? "question",
+    targetGrade: q.targetGrade ?? "",
+  }));
+}
+
+export function researchQuestionDraftsToSpecs(
+  rows: readonly ResearchQuestionRowDraft[],
+): Api.ResearchQuestionSpec[] {
+  const out: Api.ResearchQuestionSpec[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i];
+    if (!r) continue;
+    const text = r.text.trim();
+    if (!text) continue;
+    let qid = r.id.trim() || `q${i + 1}`;
+    let suffix = 1;
+    while (seen.has(qid)) {
+      suffix += 1;
+      qid = `${r.id.trim() || `q${i + 1}`}_${suffix}`;
+    }
+    seen.add(qid);
+    out.push({
+      id: qid,
+      text,
+      kind: r.kind,
+      ...(r.targetGrade ? { targetGrade: r.targetGrade } : {}),
+    });
+  }
+  return out;
+}
+
+export function manifestToSystem1Draft(judge: CampaignManifest["judge"]): System1ConfigDraft {
+  const s1 = judge?.system1;
+  if (!s1) {
+    return {
+      mode: "off",
+      target: "reviewer",
+      judgeId: "",
+      passThreshold: "",
+      failThreshold: "",
+    };
+  }
+  return {
+    mode: s1.mode,
+    target: s1.target,
+    judgeId: s1.judgeId ?? "",
+    passThreshold: s1.passThreshold !== undefined ? String(s1.passThreshold) : "",
+    failThreshold: s1.failThreshold !== undefined ? String(s1.failThreshold) : "",
+  };
+}
+
+export function buildSystem1JudgePatch(
+  currentJudge: CampaignManifest["judge"],
+  draft: System1ConfigDraft,
+): { ok: true; judge: CampaignManifestPatch["judge"] } | { ok: false; error: string } {
+  if (draft.mode === "off") {
+    if (currentJudge?.hidden) {
+      return { ok: true, judge: { hidden: currentJudge.hidden } };
+    }
+    return { ok: true, judge: null };
+  }
+  const passRaw = draft.passThreshold.trim();
+  const failRaw = draft.failThreshold.trim();
+  const passThreshold = passRaw ? Number(passRaw) : undefined;
+  const failThreshold = failRaw ? Number(failRaw) : undefined;
+  if (
+    passThreshold !== undefined &&
+    (!Number.isFinite(passThreshold) || passThreshold < 0 || passThreshold > 1)
+  ) {
+    return { ok: false, error: "System-1 passThreshold must be a number between 0 and 1." };
+  }
+  if (
+    failThreshold !== undefined &&
+    (!Number.isFinite(failThreshold) || failThreshold < 0 || failThreshold > 1)
+  ) {
+    return { ok: false, error: "System-1 failThreshold must be a number between 0 and 1." };
+  }
+  if (passThreshold !== undefined && failThreshold !== undefined && failThreshold > passThreshold) {
+    return { ok: false, error: "System-1 failThreshold cannot exceed passThreshold." };
+  }
+  const system1 = {
+    mode: draft.mode,
+    target: draft.target,
+    ...(draft.judgeId.trim() ? { judgeId: draft.judgeId.trim() } : {}),
+    ...(passThreshold !== undefined ? { passThreshold } : {}),
+    ...(failThreshold !== undefined ? { failThreshold } : {}),
+  };
+  return {
+    ok: true,
+    judge: {
+      ...(currentJudge?.hidden ? { hidden: currentJudge.hidden } : {}),
+      system1,
+    },
+  };
+}
+
+export function LaneScaleDownSelector({
+  fromLanes,
+  toLanes,
+  applyMode,
+  disabled = false,
+  onChange,
+}: {
+  fromLanes: number;
+  toLanes: number;
+  applyMode: Api.ModelApplyMode;
+  disabled?: boolean;
+  onChange: (next: Api.ModelApplyMode) => void;
+}) {
+  return (
+    <div
+      data-testid="config-lane-scaledown-selector"
+      className="flex flex-col gap-2 rounded-md border border-border bg-sidebar/50 p-3"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-xs font-semibold text-foreground">
+          Scale-down transition ({fromLanes} → {toLanes} lanes)
+        </span>
+        <span className="font-mono text-[11px] text-quiet">Tier 1 · live topology reconcile</span>
+      </div>
+      <M.Segmented
+        small
+        label="Lane scale-down mode"
+        options={SCALE_DOWN_OPTS}
+        chosen={applyMode}
+        onChoose={(next) => {
+          if (!disabled) onChange(next);
+        }}
+      />
+      <p className="text-[11px] text-quiet">
+        {applyMode === "next_attempt"
+          ? "Removed lanes finish their current attempt cleanly and stop without restarting active lanes."
+          : "Removed lanes abort immediately while remaining lanes keep running undisturbed."}
+      </p>
+    </div>
+  );
+}
+
+export function System1JudgeFields({
+  idPrefix,
+  draft,
+  disabled = false,
+  validationError,
+  onChange,
+}: {
+  idPrefix: string;
+  draft: System1ConfigDraft;
+  disabled?: boolean;
+  validationError?: string;
+  onChange: (next: System1ConfigDraft) => void;
+}) {
+  return (
+    <div data-testid="config-system1-section" className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="text-xs font-semibold text-foreground">System-1 Decision Judge</span>
+            <p className="text-[11px] text-quiet">
+              Optional fast decision judge plugin (<span className="font-mono">prejudge</span>{" "}
+              cascade or fail-closed <span className="font-mono">replace</span>).
+            </p>
+          </div>
+          <M.Segmented
+            small
+            label="System-1 Decision Judge mode"
+            options={SYSTEM1_MODE_OPTS}
+            chosen={draft.mode}
+            onChoose={(mode) => {
+              if (!disabled) onChange({ ...draft, mode });
+            }}
+          />
+        </div>
+      </div>
+
+      {draft.mode !== "off" && (
+        <div className="flex flex-col gap-3 rounded-md border border-border bg-background p-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor={`${idPrefix}-s1-target`}
+                className="text-xs font-semibold text-foreground"
+              >
+                Target role
+              </label>
+              <M.Select
+                id={`${idPrefix}-s1-target`}
+                data-testid="config-system1-target"
+                value={draft.target}
+                disabled={disabled}
+                onChange={(e) =>
+                  onChange({
+                    ...draft,
+                    target: e.target.value as "reviewer" | "auditor" | "both",
+                  })
+                }
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+              >
+                <P.NativeSelectOption value="reviewer">Reviewer</P.NativeSelectOption>
+                <P.NativeSelectOption value="auditor">Auditor</P.NativeSelectOption>
+                <P.NativeSelectOption value="both">
+                  Both (Reviewer &amp; Auditor)
+                </P.NativeSelectOption>
+              </M.Select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor={`${idPrefix}-s1-judge-id`}
+                className="text-xs font-semibold text-foreground"
+              >
+                Judge plugin ID (optional)
+              </label>
+              <M.TextInput
+                id={`${idPrefix}-s1-judge-id`}
+                data-testid="config-system1-judge-id"
+                placeholder="e.g. decision-s1"
+                value={draft.judgeId}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...draft, judgeId: e.target.value })}
+                className="h-8 max-w-none font-mono text-base sm:h-7 sm:text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor={`${idPrefix}-s1-pass`}
+                className="text-xs font-semibold text-foreground"
+              >
+                Pass threshold (0..1)
+              </label>
+              <M.TextInput
+                id={`${idPrefix}-s1-pass`}
+                data-testid="config-system1-pass-threshold"
+                inputMode="decimal"
+                placeholder="0.85"
+                value={draft.passThreshold}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...draft, passThreshold: e.target.value })}
+                className="h-8 max-w-none font-mono text-base sm:h-7 sm:text-xs"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor={`${idPrefix}-s1-fail`}
+                className="text-xs font-semibold text-foreground"
+              >
+                Fail threshold (0..1)
+              </label>
+              <M.TextInput
+                id={`${idPrefix}-s1-fail`}
+                data-testid="config-system1-fail-threshold"
+                inputMode="decimal"
+                placeholder="0.15"
+                value={draft.failThreshold}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...draft, failThreshold: e.target.value })}
+                className="h-8 max-w-none font-mono text-base sm:h-7 sm:text-xs"
+              />
+            </div>
+          </div>
+
+          {validationError && <p className="text-xs font-medium text-wrong">{validationError}</p>}
+
+          {draft.mode === "replace" && (
+            <M.Callout tone="neutral" className="px-2.5 py-2">
+              <span className="text-[11px] leading-relaxed text-soft">
+                Fail-closed replace mode: deterministic hidden checks always run first, uncertain
+                scores or plugin errors fail closed (<span className="font-mono">audit_hold</span> /{" "}
+                <span className="font-mono">fail</span>), and{" "}
+                <span className="font-mono">calibrateAA()</span> verification is required.
+              </span>
+            </M.Callout>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ResearchQuestionListEditor({
+  items,
+  disabled = false,
+  onChange,
+}: {
+  items: readonly ResearchQuestionRowDraft[];
+  disabled?: boolean;
+  onChange: (next: ResearchQuestionRowDraft[]) => void;
+}) {
+  const update = (idx: number, patch: Partial<ResearchQuestionRowDraft>) =>
+    onChange(items.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+  const remove = (idx: number) => onChange(items.filter((_, i) => i !== idx));
+  const add = () =>
+    onChange([
+      ...items,
+      {
+        key: nextRowKey("rq"),
+        id: `q${items.length + 1}`,
+        text: "",
+        kind: "question",
+        targetGrade: "",
+      },
+    ]);
+
+  return (
+    <div data-testid="config-research-questions-editor" className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <span className="text-xs font-semibold text-foreground">
+            Research questions ({items.length})
+          </span>
+          <span className="ml-2 text-[11px] text-quiet">
+            Graded independently by Reviewer (Unanswered → Verified)
+          </span>
+        </div>
+        <P.Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          disabled={disabled}
+          onClick={add}
+          className="h-6 gap-1 px-2 text-xs text-brand-accent"
+        >
+          <PlusIcon className="size-3" aria-hidden="true" />
+          Add question
+        </P.Button>
+      </div>
+      {items.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {items.map((item, idx) => (
+            <div
+              key={item.key}
+              className="grid grid-cols-1 items-center gap-2 rounded-md border border-border bg-background p-2 sm:grid-cols-[minmax(0,1.6fr)_110px_112px_28px]"
+            >
+              <M.TextInput
+                aria-label={`Research question ${idx + 1}`}
+                placeholder="Question, hypothesis, or claim to investigate..."
+                value={item.text}
+                disabled={disabled}
+                onChange={(e) => update(idx, { text: e.target.value })}
+                className="h-8 max-w-none text-base sm:h-7 sm:text-xs"
+              />
+              <M.Select
+                aria-label={`Question kind ${idx + 1}`}
+                value={item.kind}
+                disabled={disabled}
+                onChange={(e) => update(idx, { kind: e.target.value as Api.ResearchQuestionKind })}
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+              >
+                {QUESTION_KIND_OPTS.map((opt) => (
+                  <P.NativeSelectOption key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </P.NativeSelectOption>
+                ))}
+              </M.Select>
+              <M.Select
+                aria-label={`Target grade ${idx + 1}`}
+                value={item.targetGrade}
+                disabled={disabled}
+                onChange={(e) =>
+                  update(idx, { targetGrade: e.target.value as "" | Api.AnswerGrade })
+                }
+                className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+              >
+                {ANSWER_GRADE_OPTS.map((opt) => (
+                  <P.NativeSelectOption key={opt.value || "default"} value={opt.value}>
+                    {opt.label}
+                  </P.NativeSelectOption>
+                ))}
+              </M.Select>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => remove(idx)}
+                aria-label={`Remove question ${idx + 1}`}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-sm text-quiet hover:bg-muted hover:text-wrong disabled:opacity-50"
+              >
+                <XIcon className="size-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function safeParseRawObject(yaml: string): Record<string, unknown> | undefined {
   try {
@@ -261,7 +713,7 @@ export function RunConfigSheet({
   catalog?: readonly Api.ProviderCatalogItem[];
   configError?: DetectedConfigError | null;
   pendingConfigRev?: PendingCampaignRevisionInfo | null;
-  initialFocusSection?: ConfigFocusSection | null;
+  initialFocusSection?: RunConfigFocusSection | null;
   onSaved: (result: Api.UpdateRunCampaignResult, applyMode: Api.ModelApplyMode) => void;
   onNavigate?: (hash: string) => void;
 }) {
@@ -286,11 +738,21 @@ export function RunConfigSheet({
   const [runtimeDraft, setRuntimeDraft] = useState<RuntimeDraft>(() =>
     createRuntimeDraft({ bootstrap: false }),
   );
-  const [questionsText, setQuestionsText] = useState("");
+  const [questionDrafts, setQuestionDrafts] = useState<ResearchQuestionRowDraft[]>([]);
+  const [researchPacingText, setResearchPacingText] = useState({
+    minDurationMs: "",
+    noProgressCooldownMs: "",
+  });
   const [seedsText, setSeedsText] = useState("");
   const [minEffectText, setMinEffectText] = useState("");
   const [eqBandText, setEqBandText] = useState("");
+  const [scoreTargetText, setScoreTargetText] = useState("");
+  const [scoreTargetOp, setScoreTargetOp] = useState<Api.GuardOp>("<=");
   const [maxBlocksVal, setMaxBlocksVal] = useState<"4" | "6" | "8">("4");
+  const [system1Draft, setSystem1Draft] = useState<System1ConfigDraft>(() =>
+    manifestToSystem1Draft(undefined),
+  );
+  const [system1Err, setSystem1Err] = useState("");
   const [briefingText, setBriefingText] = useState("");
   const [limitsText, setLimitsText] = useState({
     timeoutMs: "",
@@ -299,6 +761,7 @@ export function RunConfigSheet({
     maxAttempts: "",
     maxDurationMs: "",
     maxSpendUsd: "",
+    maxFailedAttempts: "",
   });
 
   const [applyMode, setApplyMode] = useState<Api.ModelApplyMode>("next_attempt");
@@ -320,23 +783,36 @@ export function RunConfigSheet({
   const commandsSectionRef = useRef<HTMLElement>(null);
   const runtimeSectionRef = useRef<HTMLDivElement>(null);
   const limitsSectionRef = useRef<HTMLDivElement>(null);
+  const computeSectionRef = useRef<HTMLDivElement>(null);
 
   const hydrateFromManifest = useCallback((yaml: string, m: CampaignManifest) => {
     setWorkingYaml(yaml);
     setWorkingManifest(m);
     setEditablePathsText(isAllEditablePaths(m.editable_paths) ? "" : m.editable_paths.join(", "));
     setSecDrafts(manifestToMetricDrafts(m.secondaryMetrics, "sec"));
-    setTerDrafts(manifestToMetricDrafts(m.tertiaryMetrics, "ter"));
+    setTerDrafts(manifestToMetricDrafts(m.informationalMetrics ?? m.tertiaryMetrics, "inf"));
     setGuardDrafts(manifestToGuardDrafts(m.guards));
     setGoalDrafts(manifestToGoalDrafts(m.goals));
     const rtDraft = runtimeSpecToDraft(m.runtime ?? null, { defaultBootstrap: false });
     rtDraft.bootstrap = false;
     setRuntimeDraft(rtDraft);
-    setQuestionsText((m.questions ?? []).join("\n"));
+    setQuestionDrafts(manifestToResearchQuestionDrafts(m));
+    setResearchPacingText({
+      minDurationMs:
+        m.research?.minDurationMs !== undefined ? String(m.research.minDurationMs) : "",
+      noProgressCooldownMs:
+        m.research?.noProgressCooldownMs !== undefined
+          ? String(m.research.noProgressCooldownMs)
+          : "",
+    });
     setSeedsText((m.seeds ?? []).join("\n"));
     setMinEffectText(m.score.minEffect !== undefined ? String(m.score.minEffect) : "");
     setEqBandText(m.score.equivalenceBand !== undefined ? String(m.score.equivalenceBand) : "");
+    setScoreTargetText(m.score.target !== undefined ? String(m.score.target) : "");
+    setScoreTargetOp(m.score.targetOp ?? (m.score.direction === "max" ? ">=" : "<="));
     setMaxBlocksVal(m.score.maxBlocks === 6 ? "6" : m.score.maxBlocks === 8 ? "8" : "4");
+    setSystem1Draft(manifestToSystem1Draft(m.judge));
+    setSystem1Err("");
     setBriefingText(m.knowledge?.briefing?.map((b) => b.content).join("\n\n") ?? "");
     setLimitsText({
       timeoutMs: m.limits?.timeoutMs !== undefined ? String(m.limits.timeoutMs) : "",
@@ -345,6 +821,8 @@ export function RunConfigSheet({
       maxAttempts: m.limits?.maxAttempts !== undefined ? String(m.limits.maxAttempts) : "",
       maxDurationMs: m.limits?.maxDurationMs !== undefined ? String(m.limits.maxDurationMs) : "",
       maxSpendUsd: m.limits?.maxSpendUsd !== undefined ? String(m.limits.maxSpendUsd) : "",
+      maxFailedAttempts:
+        m.limits?.maxFailedAttempts !== undefined ? String(m.limits.maxFailedAttempts) : "",
     });
   }, []);
 
@@ -422,6 +900,10 @@ export function RunConfigSheet({
     } else if (focus === "limits") {
       window.requestAnimationFrame(() =>
         limitsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+      );
+    } else if (focus === "compute") {
+      window.requestAnimationFrame(() =>
+        computeSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
       );
     }
   }, [open, loading, campaign, initialFocusSection, configError?.focusSection]);
@@ -535,7 +1017,7 @@ export function RunConfigSheet({
   );
 
   const handleMetricsChange = useCallback(
-    (key: "secondaryMetrics" | "tertiaryMetrics", next: MetricDraft[]) => {
+    (key: "secondaryMetrics" | "informationalMetrics", next: MetricDraft[]) => {
       if (key === "secondaryMetrics") setSecDrafts(next);
       else setTerDrafts(next);
       const valid = next
@@ -549,6 +1031,50 @@ export function RunConfigSheet({
       applyStructuredPatch({ [key]: valid.length ? valid : null }, [key]);
     },
     [applyStructuredPatch],
+  );
+
+  const handleResearchQuestionsChange = useCallback(
+    (next: ResearchQuestionRowDraft[]) => {
+      setQuestionDrafts(next);
+      const specs = researchQuestionDraftsToSpecs(next);
+      applyStructuredPatch({ questions: specs.length ? specs : null }, ["questions"]);
+    },
+    [applyStructuredPatch],
+  );
+
+  const handleResearchConfigPatch = useCallback(
+    (patch: Partial<NonNullable<CampaignManifest["research"]>>) => {
+      const current = liveParsed?.manifest?.research ?? workingManifest?.research ?? {};
+      const merged: Record<string, unknown> = { ...current, ...patch };
+      for (const [k, v] of Object.entries(merged)) {
+        if (v === undefined) delete merged[k];
+      }
+      applyStructuredPatch(
+        {
+          research:
+            Object.keys(merged).length > 0
+              ? (merged as NonNullable<CampaignManifestPatch["research"]>)
+              : null,
+        },
+        ["research"],
+      );
+    },
+    [applyStructuredPatch, liveParsed?.manifest?.research, workingManifest?.research],
+  );
+
+  const handleSystem1Change = useCallback(
+    (nextDraft: System1ConfigDraft) => {
+      setSystem1Draft(nextDraft);
+      const currentJudge = liveParsed?.manifest?.judge ?? workingManifest?.judge;
+      const res = buildSystem1JudgePatch(currentJudge, nextDraft);
+      if (!res.ok) {
+        setSystem1Err(res.error);
+        return;
+      }
+      setSystem1Err("");
+      applyStructuredPatch({ judge: res.judge }, ["judge"]);
+    },
+    [applyStructuredPatch, liveParsed?.manifest?.judge, workingManifest?.judge],
   );
 
   const handleGuardsChange = useCallback(
@@ -768,8 +1294,13 @@ export function RunConfigSheet({
       limitsText.maxTurns ||
       limitsText.maxAttempts ||
       limitsText.maxDurationMs ||
-      limitsText.maxSpendUsd,
+      limitsText.maxSpendUsd ||
+      limitsText.maxFailedAttempts,
   );
+  const baseWorkerLanes =
+    baseManifest?.parallelism?.workerLanes ?? run.poolUtilization?.workerLanes ?? 1;
+  const nextWorkerLanes = activeManifest?.parallelism?.workerLanes ?? 1;
+  const isLaneScaleDown = nextWorkerLanes < baseWorkerLanes;
   const casesCount = activeManifest?.cases ? Object.keys(activeManifest.cases).length : 0;
   const campaignReadableKbCollections = useMemo(
     () => filterCampaignReadableCollections(kbCollections),
@@ -1127,6 +1658,38 @@ export function RunConfigSheet({
                                     </M.Mono>
                                   ),
                                 },
+                                ...(activeManifest.parallelism?.workerLanes !== undefined
+                                  ? [
+                                      {
+                                        label: "Parallelism",
+                                        value: (
+                                          <M.Mono>
+                                            {activeManifest.parallelism.workerLanes} worker{" "}
+                                            {activeManifest.parallelism.workerLanes === 1
+                                              ? "lane"
+                                              : "lanes"}
+                                            {activeManifest.parallelism.judgeConcurrency !==
+                                            undefined
+                                              ? ` · ${activeManifest.parallelism.judgeConcurrency} judge`
+                                              : ""}
+                                          </M.Mono>
+                                        ),
+                                      },
+                                    ]
+                                  : []),
+                                ...(activeManifest.judge?.system1
+                                  ? [
+                                      {
+                                        label: "System-1 judge",
+                                        value: (
+                                          <M.Mono>
+                                            {activeManifest.judge.system1.mode} ·{" "}
+                                            {activeManifest.judge.system1.target}
+                                          </M.Mono>
+                                        ),
+                                      },
+                                    ]
+                                  : []),
                                 ...(activeManifest.teacherIntervalMs !== undefined
                                   ? [
                                       {
@@ -1586,35 +2149,8 @@ export function RunConfigSheet({
                         </div>
                       )}
 
-                      <M.Fold
-                        title={
-                          activeMode === "hill_climb"
-                            ? "Observational metrics & knowledge scope"
-                            : "Knowledge scope"
-                        }
-                      >
+                      <M.Fold title="Knowledge scope">
                         <div className="flex flex-col gap-4">
-                          {activeMode === "hill_climb" && (
-                            <>
-                              <MetricSpecListEditor
-                                title="Secondary metrics"
-                                hint="Tiebreakers tracked alongside primary metric"
-                                items={secDrafts}
-                                disabled={saving}
-                                addLabel="Add secondary"
-                                onChange={(next) => handleMetricsChange("secondaryMetrics", next)}
-                              />
-                              <MetricSpecListEditor
-                                title="Informational metrics"
-                                hint="Additional diagnostic metrics"
-                                items={terDrafts}
-                                disabled={saving}
-                                addLabel="Add informational"
-                                onChange={(next) => handleMetricsChange("tertiaryMetrics", next)}
-                              />
-                              <P.Separator />
-                            </>
-                          )}
                           {campaignReadableKbCollections.length > 0 && (
                             <div className="flex flex-col gap-2">
                               <span className="text-xs font-semibold text-foreground">
@@ -1724,108 +2260,296 @@ export function RunConfigSheet({
                       )}
 
                       {modeReqs.wallPolicy === "none" ? (
-                        <div className="flex flex-col gap-3">
+                        <div className="flex flex-col gap-3.5">
                           <div className="flex flex-col gap-1.5">
                             <label
-                              htmlFor={`${id}-topic`}
+                              htmlFor={`${id}-research-objective`}
                               className="text-xs font-semibold text-foreground"
                             >
-                              Research topic
+                              Research objective
                             </label>
                             <M.TextArea
-                              id={`${id}-topic`}
+                              id={`${id}-research-objective`}
+                              data-testid="config-research-objective"
+                              rows={3}
+                              placeholder="Primary research objective or question to investigate..."
+                              value={activeManifest.objective ?? activeManifest.topic ?? ""}
+                              disabled={saving || !canEditJudge}
+                              onChange={(e) =>
+                                applyStructuredPatch(
+                                  {
+                                    objective: e.target.value.trim() ? e.target.value : null,
+                                  },
+                                  ["objective"],
+                                )
+                              }
+                              className="max-w-none text-base sm:text-xs"
+                            />
+                          </div>
+
+                          <div className="flex flex-col gap-1.5">
+                            <label
+                              htmlFor={`${id}-research-thesis`}
+                              className="text-xs font-semibold text-foreground"
+                            >
+                              Working thesis (optional)
+                            </label>
+                            <M.TextArea
+                              id={`${id}-research-thesis`}
+                              data-testid="config-research-thesis"
                               rows={2}
-                              value={activeManifest.topic ?? ""}
+                              placeholder="Optional initial hypothesis or thesis to test and refine..."
+                              value={activeManifest.thesis ?? ""}
                               disabled={saving || !canEditJudge}
                               onChange={(e) =>
                                 applyStructuredPatch(
-                                  { topic: e.target.value.trim() ? e.target.value : null },
-                                  ["topic"],
+                                  { thesis: e.target.value.trim() ? e.target.value : null },
+                                  ["thesis"],
                                 )
                               }
                               className="max-w-none text-base sm:text-xs"
                             />
                           </div>
-                          <div className="flex flex-col gap-1.5">
-                            <label
-                              htmlFor={`${id}-questions`}
-                              className="text-xs font-semibold text-foreground"
-                            >
-                              Questions (one per line)
-                            </label>
-                            <M.TextArea
-                              id={`${id}-questions`}
-                              rows={3}
-                              value={questionsText}
+
+                          <ResearchQuestionListEditor
+                            items={questionDrafts}
+                            disabled={saving || !canEditJudge}
+                            onChange={handleResearchQuestionsChange}
+                          />
+
+                          <M.Fold title="Advanced evaluation & pacing">
+                            <div className="flex flex-col gap-3.5 text-foreground">
+                              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <div className="flex flex-col gap-1.5">
+                                  <label
+                                    htmlFor={`${id}-res-mindur`}
+                                    className="text-xs font-semibold text-foreground"
+                                  >
+                                    Min active duration (ms)
+                                  </label>
+                                  <M.TextInput
+                                    id={`${id}-res-mindur`}
+                                    data-testid="config-research-min-duration"
+                                    inputMode="numeric"
+                                    placeholder="Off (no minimum)"
+                                    value={researchPacingText.minDurationMs}
+                                    disabled={saving || !canEditJudge}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      setResearchPacingText((prev) => ({
+                                        ...prev,
+                                        minDurationMs: raw,
+                                      }));
+                                      const parsed = parseOptionalPosInt(raw);
+                                      handleResearchConfigPatch({
+                                        minDurationMs: parsed ?? undefined,
+                                      });
+                                    }}
+                                    className="max-w-none font-mono text-base sm:text-xs"
+                                  />
+                                </div>
+                                <div className="flex flex-col gap-1.5">
+                                  <label
+                                    htmlFor={`${id}-res-cooldown`}
+                                    className="text-xs font-semibold text-foreground"
+                                  >
+                                    No-progress cooldown (ms)
+                                  </label>
+                                  <M.TextInput
+                                    id={`${id}-res-cooldown`}
+                                    data-testid="config-research-cooldown"
+                                    inputMode="numeric"
+                                    placeholder="Off (no cooldown)"
+                                    value={researchPacingText.noProgressCooldownMs}
+                                    disabled={saving || !canEditJudge}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      setResearchPacingText((prev) => ({
+                                        ...prev,
+                                        noProgressCooldownMs: raw,
+                                      }));
+                                      const parsed = parseOptionalPosInt(raw);
+                                      handleResearchConfigPatch({
+                                        noProgressCooldownMs: parsed ?? undefined,
+                                      });
+                                    }}
+                                    className="max-w-none font-mono text-base sm:text-xs"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <div className="flex flex-col gap-1.5">
+                                  <label
+                                    htmlFor={`${id}-res-target-grade`}
+                                    className="text-xs font-semibold text-foreground"
+                                  >
+                                    Default target grade
+                                  </label>
+                                  <M.Select
+                                    id={`${id}-res-target-grade`}
+                                    data-testid="config-research-target-grade"
+                                    value={activeManifest.research?.targetGrade ?? ""}
+                                    disabled={saving || !canEditJudge}
+                                    onChange={(e) =>
+                                      handleResearchConfigPatch({
+                                        targetGrade: e.target.value
+                                          ? (e.target.value as Api.AnswerGrade)
+                                          : undefined,
+                                      })
+                                    }
+                                    className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+                                  >
+                                    {ANSWER_GRADE_OPTS.map((opt) => (
+                                      <P.NativeSelectOption
+                                        key={opt.value || "default"}
+                                        value={opt.value}
+                                      >
+                                        {opt.label}
+                                      </P.NativeSelectOption>
+                                    ))}
+                                  </M.Select>
+                                </div>
+
+                                <div className="flex flex-col gap-1.5">
+                                  <label
+                                    htmlFor={`${id}-res-output`}
+                                    className="text-xs font-semibold text-foreground"
+                                  >
+                                    Output format
+                                  </label>
+                                  <M.Select
+                                    id={`${id}-res-output`}
+                                    value={activeManifest.research?.outputKind ?? ""}
+                                    disabled={saving || !canEditJudge}
+                                    onChange={(e) =>
+                                      handleResearchConfigPatch({
+                                        outputKind: e.target.value
+                                          ? (e.target.value as
+                                              | "paper"
+                                              | "report"
+                                              | "brief"
+                                              | "notes")
+                                          : undefined,
+                                      })
+                                    }
+                                    className="max-w-none [&_select]:h-8 [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+                                  >
+                                    {RESEARCH_OUTPUT_OPTS.map((opt) => (
+                                      <P.NativeSelectOption
+                                        key={opt.value || "default"}
+                                        value={opt.value}
+                                      >
+                                        {opt.label}
+                                      </P.NativeSelectOption>
+                                    ))}
+                                  </M.Select>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-background px-3 py-2.5">
+                                <div className="min-w-0">
+                                  <label
+                                    htmlFor={`${id}-res-allow-prop`}
+                                    className="cursor-pointer text-xs font-semibold text-foreground"
+                                  >
+                                    Allow agent-proposed questions
+                                  </label>
+                                  <p className="text-[11px] text-quiet">
+                                    Agents may propose follow-up questions as owner-approved Needs.
+                                  </p>
+                                </div>
+                                <P.Switch
+                                  id={`${id}-res-allow-prop`}
+                                  data-testid="config-research-allow-proposed"
+                                  checked={Boolean(
+                                    activeManifest.research?.allowAgentProposedQuestions,
+                                  )}
+                                  disabled={saving || !canEditJudge}
+                                  onCheckedChange={(checked) =>
+                                    handleResearchConfigPatch({
+                                      allowAgentProposedQuestions: checked ? true : undefined,
+                                    })
+                                  }
+                                />
+                              </div>
+
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-seeds`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Seed URLs (one per line)
+                                </label>
+                                <M.TextArea
+                                  id={`${id}-seeds`}
+                                  rows={3}
+                                  value={seedsText}
+                                  disabled={saving || !canEditJudge}
+                                  onChange={(e) => {
+                                    setSeedsText(e.target.value);
+                                    const ss = e.target.value
+                                      .split(/\r?\n/)
+                                      .map((s) => s.trim())
+                                      .filter(Boolean);
+                                    applyStructuredPatch({ seeds: ss.length ? ss : null }, [
+                                      "seeds",
+                                    ]);
+                                  }}
+                                  className="max-w-none font-mono text-base sm:text-xs"
+                                />
+                              </div>
+
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-rounds`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Max research rounds (optional)
+                                </label>
+                                <M.TextInput
+                                  id={`${id}-rounds`}
+                                  inputMode="numeric"
+                                  placeholder="No cap (unlimited)"
+                                  value={
+                                    activeManifest.maxRounds !== undefined
+                                      ? String(activeManifest.maxRounds)
+                                      : ""
+                                  }
+                                  disabled={saving}
+                                  onChange={(e) =>
+                                    applyStructuredPatch(
+                                      { maxRounds: parseOptionalPosInt(e.target.value) },
+                                      ["maxRounds"],
+                                    )
+                                  }
+                                  className="max-w-[220px] font-mono text-base sm:text-xs"
+                                />
+                              </div>
+                            </div>
+                          </M.Fold>
+
+                          <M.Fold title="Advanced">
+                            <System1JudgeFields
+                              idPrefix={`${id}-res-s1`}
+                              draft={system1Draft}
                               disabled={saving || !canEditJudge}
-                              onChange={(e) => {
-                                setQuestionsText(e.target.value);
-                                const qs = e.target.value
-                                  .split(/\r?\n/)
-                                  .map((s) => s.trim())
-                                  .filter(Boolean);
-                                applyStructuredPatch({ questions: qs.length ? qs : null }, [
-                                  "questions",
-                                ]);
-                              }}
-                              className="max-w-none text-base sm:text-xs"
+                              validationError={system1Err}
+                              onChange={handleSystem1Change}
                             />
-                          </div>
-                          <div className="flex flex-col gap-1.5">
-                            <label
-                              htmlFor={`${id}-seeds`}
-                              className="text-xs font-semibold text-foreground"
-                            >
-                              Seed URLs (one per line)
-                            </label>
-                            <M.TextArea
-                              id={`${id}-seeds`}
-                              rows={3}
-                              value={seedsText}
-                              disabled={saving || !canEditJudge}
-                              onChange={(e) => {
-                                setSeedsText(e.target.value);
-                                const ss = e.target.value
-                                  .split(/\r?\n/)
-                                  .map((s) => s.trim())
-                                  .filter(Boolean);
-                                applyStructuredPatch({ seeds: ss.length ? ss : null }, ["seeds"]);
-                              }}
-                              className="max-w-none font-mono text-base sm:text-xs"
-                            />
-                          </div>
-                          <div className="flex flex-col gap-1.5">
-                            <label
-                              htmlFor={`${id}-rounds`}
-                              className="text-xs font-semibold text-foreground"
-                            >
-                              Max research rounds (optional)
-                            </label>
-                            <M.TextInput
-                              id={`${id}-rounds`}
-                              inputMode="numeric"
-                              placeholder="No cap (unlimited)"
-                              value={
-                                activeManifest.maxRounds !== undefined
-                                  ? String(activeManifest.maxRounds)
-                                  : ""
-                              }
-                              disabled={saving}
-                              onChange={(e) =>
-                                applyStructuredPatch(
-                                  { maxRounds: parseOptionalPosInt(e.target.value) },
-                                  ["maxRounds"],
-                                )
-                              }
-                              className="max-w-[220px] font-mono text-base sm:text-xs"
-                            />
-                          </div>
+                          </M.Fold>
                         </div>
                       ) : (
                         <>
                           <CommandsAndScoreFields
                             idPrefix={`${id}-cmd`}
-                            mode={activeMode}
+                            mode={
+                              activeMode === "hill_climb" ||
+                              activeMode === "goal" ||
+                              activeMode === "research"
+                                ? activeMode
+                                : undefined
+                            }
                             build={activeManifest.build ?? ""}
                             run={activeManifest.run ?? ""}
                             check={activeManifest.check ?? ""}
@@ -1862,20 +2586,162 @@ export function RunConfigSheet({
                             }}
                           />
 
-                          {activeMode === "goal" && (
-                            <GoalListEditor
-                              idPrefix={`${id}-g`}
-                              items={goalDrafts}
-                              disabled={saving || !canEditJudge}
-                              onChange={handleGoalsChange}
-                            />
+                          {activeMode === "hill_climb" && (
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[120px_minmax(0,1fr)]">
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-score-target-op`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Target op
+                                </label>
+                                <M.Select
+                                  id={`${id}-score-target-op`}
+                                  data-testid="config-score-target-op"
+                                  value={scoreTargetOp}
+                                  disabled={saving || !canEditJudge}
+                                  onChange={(e) => {
+                                    const nextOp = e.target.value as Api.GuardOp;
+                                    setScoreTargetOp(nextOp);
+                                    const trimmed = scoreTargetText.trim();
+                                    const num = trimmed ? Number(trimmed) : Number.NaN;
+                                    if (Number.isFinite(num)) {
+                                      applyStructuredPatch(
+                                        { score: { target: num, targetOp: nextOp } },
+                                        ["score"],
+                                      );
+                                    }
+                                  }}
+                                  className="max-w-none [&_select]:h-8 [&_select]:font-mono [&_select]:text-base sm:[&_select]:h-7 sm:[&_select]:text-xs"
+                                >
+                                  {GUARD_OPS.map((op) => (
+                                    <P.NativeSelectOption key={op} value={op}>
+                                      {op}
+                                    </P.NativeSelectOption>
+                                  ))}
+                                </M.Select>
+                              </div>
+                              <div className="flex flex-col gap-1.5">
+                                <label
+                                  htmlFor={`${id}-score-target`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Optional completion target (score.target)
+                                </label>
+                                <M.TextInput
+                                  id={`${id}-score-target`}
+                                  data-testid="config-score-target"
+                                  inputMode="decimal"
+                                  placeholder="No target (optimize continuously)"
+                                  value={scoreTargetText}
+                                  disabled={saving || !canEditJudge}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    setScoreTargetText(raw);
+                                    const trimmed = raw.trim();
+                                    if (!trimmed) {
+                                      applyStructuredPatch(
+                                        { score: { target: null, targetOp: null } },
+                                        ["score"],
+                                      );
+                                      return;
+                                    }
+                                    const num = Number(trimmed);
+                                    if (Number.isFinite(num)) {
+                                      applyStructuredPatch(
+                                        { score: { target: num, targetOp: scoreTargetOp } },
+                                        ["score"],
+                                      );
+                                    }
+                                  }}
+                                  className="max-w-none font-mono text-base sm:text-xs"
+                                />
+                              </div>
+                            </div>
                           )}
 
-                          <GuardMetricListEditor
-                            items={guardDrafts}
-                            disabled={saving || !canEditJudge}
-                            onChange={handleGuardsChange}
-                          />
+                          {activeMode === "goal" && (
+                            <>
+                              <GoalListEditor
+                                idPrefix={`${id}-g`}
+                                items={goalDrafts}
+                                disabled={saving || !canEditJudge}
+                                onChange={handleGoalsChange}
+                              />
+                              <GuardMetricListEditor
+                                items={guardDrafts}
+                                disabled={saving || !canEditJudge}
+                                onChange={handleGuardsChange}
+                              />
+                            </>
+                          )}
+
+                          {activeMode === "hill_climb" && (
+                            <M.Fold title="Advanced evaluation & pacing">
+                              <div className="flex flex-col gap-4 text-foreground">
+                                <MetricSpecListEditor
+                                  title="Secondary metrics (tiebreakers)"
+                                  hint="Ordered tiebreakers evaluated strictly on neutral primary"
+                                  items={secDrafts}
+                                  disabled={saving || !canEditJudge}
+                                  addLabel="Add secondary"
+                                  onChange={(next) => handleMetricsChange("secondaryMetrics", next)}
+                                />
+                                <GuardMetricListEditor
+                                  items={guardDrafts}
+                                  disabled={saving || !canEditJudge}
+                                  onChange={handleGuardsChange}
+                                />
+                                <MetricSpecListEditor
+                                  title="Informational metrics"
+                                  hint="Diagnostic metrics recorded with zero verdict impact"
+                                  items={terDrafts}
+                                  disabled={saving}
+                                  addLabel="Add informational"
+                                  onChange={(next) =>
+                                    handleMetricsChange("informationalMetrics", next)
+                                  }
+                                />
+                                <div className="flex flex-col gap-1.5 border-t border-border pt-3">
+                                  <label
+                                    htmlFor={`${id}-hc-max-failed`}
+                                    className="text-xs font-semibold text-foreground"
+                                  >
+                                    Max consecutive failed attempts (optional, off by default)
+                                  </label>
+                                  <M.TextInput
+                                    id={`${id}-hc-max-failed`}
+                                    data-testid="config-max-failed-attempts"
+                                    inputMode="numeric"
+                                    placeholder="Off (unlimited)"
+                                    value={limitsText.maxFailedAttempts}
+                                    disabled={saving}
+                                    onChange={(e) =>
+                                      handleLimitChange(
+                                        "maxFailedAttempts",
+                                        e.target.value,
+                                        parseOptionalPosInt,
+                                      )
+                                    }
+                                    className="max-w-[220px] font-mono text-base sm:text-xs"
+                                  />
+                                  <span className="text-[11px] text-quiet">
+                                    Leave blank to run without a consecutive-failure stop cap.
+                                  </span>
+                                </div>
+                              </div>
+                            </M.Fold>
+                          )}
+
+                          <M.Fold title="Advanced">
+                            <System1JudgeFields
+                              idPrefix={`${id}-code-s1`}
+                              draft={system1Draft}
+                              disabled={saving || !canEditJudge}
+                              validationError={system1Err}
+                              onChange={handleSystem1Change}
+                            />
+                          </M.Fold>
 
                           <div className="flex flex-col gap-1.5">
                             <label
@@ -2164,59 +3030,30 @@ export function RunConfigSheet({
                       </details>
                     </div>
 
-                    {/* 4. Models & Compute */}
-                    <M.Fold title="4. Models & Compute">
-                      <div className="flex flex-col gap-4">
-                        <MP.ModelPicker
-                          compact
-                          providers={providers.filter((p) => p.enabled)}
-                          catalog={catalog}
-                          value={
-                            activeManifest.models ??
-                            (activeManifest.model ? { default: activeManifest.model } : {})
-                          }
-                          teacherIntervalMs={activeManifest.teacherIntervalMs}
-                          onTeacherIntervalMsChange={(nextMs) =>
-                            applyStructuredPatch(
-                              {
-                                teacherIntervalMs:
-                                  nextMs === Api.DEFAULT_TEACHER_INTERVAL_MS ? null : nextMs,
-                              },
-                              ["teacherIntervalMs"],
-                            )
-                          }
-                          disabled={saving}
-                          onChange={(nextModels) =>
-                            applyStructuredPatch(
-                              {
-                                models: Object.keys(nextModels).length > 0 ? nextModels : null,
-                              },
-                              ["models", "model"],
-                            )
-                          }
-                        />
-                        <div className="flex flex-col gap-1.5 rounded-md border border-border bg-sidebar/40 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
-                          <div className="min-w-0">
-                            <label
-                              htmlFor={`${id}-cfg-teacher-interval`}
-                              className="block text-xs font-semibold text-foreground"
-                            >
-                              Periodic Teacher cadence{" "}
-                              <span className="font-mono text-[11px] font-normal text-quiet">
-                                (teacherIntervalMs)
-                              </span>
-                            </label>
-                            <p className="text-[11px] text-quiet">
-                              Tier 1 runtime setting — updates cadence without resetting Epoch{" "}
-                              {activeEpoch}.
-                            </p>
-                          </div>
-                          <MP.TeacherCadenceSelect
-                            id={`${id}-cfg-teacher-interval`}
-                            testId="config-teacher-interval"
-                            value={activeManifest.teacherIntervalMs}
-                            disabled={saving}
-                            onChange={(nextMs) =>
+                    {/* 4. Models & Compute (Tier 1 live-editable) */}
+                    <div ref={computeSectionRef} data-testid="config-models-compute-section">
+                      <details
+                        open={initialFocusSection === "compute" || isLaneScaleDown || undefined}
+                        className="group rounded-md border bg-card"
+                      >
+                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-xs font-semibold text-foreground select-none hover:bg-muted/40">
+                          <span>4. Models &amp; Compute</span>
+                          <ChevronDownIcon
+                            className="size-3.5 text-quiet transition-transform group-open:rotate-180"
+                            aria-hidden="true"
+                          />
+                        </summary>
+                        <div className="flex flex-col gap-4 border-t p-4">
+                          <MP.ModelPicker
+                            compact
+                            providers={providers.filter((p) => p.enabled)}
+                            catalog={catalog}
+                            value={
+                              activeManifest.models ??
+                              (activeManifest.model ? { default: activeManifest.model } : {})
+                            }
+                            teacherIntervalMs={activeManifest.teacherIntervalMs}
+                            onTeacherIntervalMsChange={(nextMs) =>
                               applyStructuredPatch(
                                 {
                                   teacherIntervalMs:
@@ -2225,18 +3062,68 @@ export function RunConfigSheet({
                                 ["teacherIntervalMs"],
                               )
                             }
-                            className="w-full shrink-0 sm:w-[200px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+                            disabled={saving}
+                            onChange={(nextModels) =>
+                              applyStructuredPatch(
+                                {
+                                  models: Object.keys(nextModels).length > 0 ? nextModels : null,
+                                },
+                                ["models", "model"],
+                              )
+                            }
                           />
-                        </div>
-                        {modeReqs.devicePolicy !== "none" && (
-                          <ResourceAllocationPicker
+                          <div className="flex flex-col gap-1.5 rounded-md border border-border bg-sidebar/40 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                            <div className="min-w-0">
+                              <label
+                                htmlFor={`${id}-cfg-teacher-interval`}
+                                className="block text-xs font-semibold text-foreground"
+                              >
+                                Periodic Teacher cadence{" "}
+                                <span className="font-mono text-[11px] font-normal text-quiet">
+                                  (teacherIntervalMs)
+                                </span>
+                              </label>
+                              <p className="text-[11px] text-quiet">
+                                Tier 1 runtime setting — updates cadence without resetting Epoch{" "}
+                                {activeEpoch}.
+                              </p>
+                            </div>
+                            <MP.TeacherCadenceSelect
+                              id={`${id}-cfg-teacher-interval`}
+                              testId="config-teacher-interval"
+                              value={activeManifest.teacherIntervalMs}
+                              disabled={saving}
+                              onChange={(nextMs) =>
+                                applyStructuredPatch(
+                                  {
+                                    teacherIntervalMs:
+                                      nextMs === Api.DEFAULT_TEACHER_INTERVAL_MS ? null : nextMs,
+                                  },
+                                  ["teacherIntervalMs"],
+                                )
+                              }
+                              className="w-full shrink-0 sm:w-[200px] [&_select]:h-8 [&_select]:text-base sm:[&_select]:text-xs"
+                            />
+                          </div>
+
+                          <FractionalPoolAllocator
                             multiMachine
                             compact
                             autoAttachDefault={false}
+                            mode={
+                              activeMode === "hill_climb" ||
+                              activeMode === "goal" ||
+                              activeMode === "research"
+                                ? activeMode
+                                : undefined
+                            }
                             targetDevice={activeManifest.device}
                             machines={machines}
                             runs={runsList}
                             value={activeManifest.resources ?? {}}
+                            pools={activeManifest.resources?.pools}
+                            parallelism={activeManifest.parallelism}
+                            liveUtilization={run.poolUtilization ?? null}
                             disabled={saving}
                             onChange={(nextRes) =>
                               applyStructuredPatch(
@@ -2246,10 +3133,41 @@ export function RunConfigSheet({
                                 ["resources"],
                               )
                             }
+                            onPoolsChange={(nextPools) => {
+                              const { pools: _old, ...restRes } = activeManifest.resources ?? {};
+                              const nextRes = nextPools?.length
+                                ? { ...restRes, pools: nextPools }
+                                : restRes;
+                              applyStructuredPatch(
+                                {
+                                  resources: Object.keys(nextRes).length > 0 ? nextRes : null,
+                                },
+                                ["resources"],
+                              );
+                            }}
+                            onParallelismChange={(nextPar) =>
+                              applyStructuredPatch(
+                                {
+                                  parallelism:
+                                    nextPar && Object.keys(nextPar).length > 0 ? nextPar : null,
+                                },
+                                ["parallelism"],
+                              )
+                            }
                           />
-                        )}
-                      </div>
-                    </M.Fold>
+
+                          {isLaneScaleDown && (
+                            <LaneScaleDownSelector
+                              fromLanes={baseWorkerLanes}
+                              toLanes={nextWorkerLanes}
+                              applyMode={applyMode}
+                              disabled={saving}
+                              onChange={setApplyMode}
+                            />
+                          )}
+                        </div>
+                      </details>
+                    </div>
 
                     {/* 5. Immutable Identity */}
                     <section className="flex flex-col gap-3 rounded-md border bg-sidebar/50 p-4">

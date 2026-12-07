@@ -9,6 +9,7 @@ import type { PluginSql } from "@thermite/core/plugin";
 import { z } from "zod";
 import { parseCampaignYaml } from "../campaigns/index.ts";
 import type { ControlRecord } from "../record/index.ts";
+import { resolveRunBareRepoPath } from "../walls/worktree.ts";
 
 type S = string;
 type Obj = Record<S, unknown>;
@@ -354,19 +355,30 @@ async function locateMirrorForCommit(
   campaignId: S | undefined,
   commitRef: S,
   pinnedRepoId?: S,
+  runId?: S,
 ): Promise<S | null> {
   const root = resolve(reposDir);
   const candidates: S[] = [];
   const seen = new Set<S>();
+  const addPath = (full: S) => {
+    const resolved = resolve(full);
+    if (!resolved.startsWith(`${root}${sep}`) || seen.has(resolved)) return;
+    seen.add(resolved);
+    candidates.push(resolved);
+  };
   const addName = (dirName: S) => {
     if (!dirName || dirName.includes("/") || dirName.includes("\\") || dirName.includes(".."))
       return;
-    const full = resolve(root, dirName);
-    if (!full.startsWith(`${root}${sep}`) || seen.has(full)) return;
-    seen.add(full);
-    candidates.push(full);
+    addPath(resolve(root, dirName));
   };
 
+  if (runId) {
+    try {
+      addPath(resolveRunBareRepoPath(root, runId));
+    } catch {
+      // Ignore invalid runId segment
+    }
+  }
   if (pinnedRepoId) {
     const pinnedSlug = sanitizeRepoSlug(pinnedRepoId);
     if (pinnedSlug) addName(`${pinnedSlug}.git`);
@@ -439,6 +451,7 @@ export async function getAttemptDiff(opts: {
     run?.campaignId,
     att.commitRef,
     run?.repoId,
+    opts.runId,
   );
   if (!mirror) return empty;
 

@@ -25,6 +25,7 @@ import * as B from "@thermite/core/bus";
 import { ThermiteError } from "@thermite/core/errors";
 import type {
   CampaignRuntimeMount,
+  DeviceInfo,
   DeviceTelemetry,
   JobOutcome,
   JobSpec,
@@ -103,6 +104,7 @@ export type JobResultMessage = R<{
   runtimeCacheHit?: boolean;
   stepResults?: readonly JobStepResult[];
   cacheReclaimedBytes?: number;
+  devices?: readonly DeviceInfo[];
   deviceProbes?: readonly MachineDeviceProbe[];
   runtimeCapabilities?: MachineRuntimeCapabilities;
   artifacts?: readonly MachineArtifactInfo[];
@@ -114,6 +116,7 @@ export type MachineHeartbeatMessage = R<{
   devices: readonly DeviceTelemetry[];
   activeJobs: readonly string[];
   at: number;
+  bootId?: string;
   transport?: string;
   runtimeCapabilities?: MachineRuntimeCapabilities;
   artifacts?: readonly MachineArtifactInfo[];
@@ -287,9 +290,14 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const toSeed = (s: string | Uint8Array) => (typeof s === "string" ? enc.encode(s.trim()) : s);
 export const parseHeartbeatMessage = (raw: unknown): MachineHeartbeatMessage => {
-  const { transport: tr, ...r } = (raw ?? {}) as Record<string, unknown>;
+  const { transport: tr, bootId: rawBootId, ...r } = (raw ?? {}) as Record<string, unknown>;
   const t = typeof tr === "string" ? tr.trim() : "";
-  return (t && t.length <= 64 ? { ...r, transport: t } : r) as MachineHeartbeatMessage;
+  const bootId = typeof rawBootId === "string" ? rawBootId.trim().slice(0, 128) : "";
+  return {
+    ...r,
+    ...(t && t.length <= 64 ? { transport: t } : {}),
+    ...(bootId ? { bootId } : {}),
+  } as MachineHeartbeatMessage;
 };
 
 export function encodeJobPayload(job: JobDispatchPayload): Uint8Array {

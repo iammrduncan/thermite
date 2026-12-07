@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
@@ -21,6 +22,36 @@ type Obj = Record<string, unknown>;
 const FINDING_KINDS = new Set<M.AuditFindingKind>(["clean", "note", "defect", "gaming"]);
 const DIRECTIVE_KINDS = new Set<M.DirectiveKind>(["avoid", "focus", "constraint"]);
 const SEVERITIES = new Set<"low" | "medium" | "high">(["low", "medium", "high"]);
+const ANSWER_GRADES = new Set<M.AnswerGrade>([
+  "unanswered",
+  "minimal",
+  "solid",
+  "thorough",
+  "verified",
+]);
+export const DEFAULT_SYSTEM1_TIMEOUT_MS = 500;
+export const DEFAULT_SYSTEM1_PASS_THRESHOLD = 0.8;
+export const DEFAULT_SYSTEM1_FAIL_THRESHOLD = 0.2;
+
+export type System1JudgeConfig = R<{
+  mode: "prejudge" | "replace";
+  target: "reviewer" | "auditor" | "both";
+  judgeId?: string;
+  passThreshold?: number;
+  failThreshold?: number;
+}>;
+
+export type System1EvalOutcome = R<{
+  handled: boolean;
+  escalated?: boolean;
+  finding?: M.AuditFinding;
+  answerGrade?: M.AnswerGrade;
+  summary?: string;
+  judgePlugin?: string;
+  judgeVersion?: string;
+  confidence?: number;
+  decisionMeta?: R<Record<string, unknown>>;
+}>;
 const STOP_WORDS = new Set([
   "the",
   "a",
@@ -59,12 +90,16 @@ export type AdvisorRunResult = R<{
   finding?: M.AuditFinding;
   directives?: readonly M.ScopedDirective[];
   summary?: string;
+  answerGrade?: M.AnswerGrade;
   model?: M.AttemptModelProvenance;
   teachers?: readonly TeacherMemberResult[];
   combinerUsed?: boolean;
   combinerModel?: M.AttemptModelProvenance;
   combinerError?: string;
   preservedDirectives?: readonly M.ScopedDirective[];
+  system1Used?: boolean;
+  system1Mode?: "prejudge" | "replace";
+  system1JudgeId?: string;
 }>;
 
 export type AdvisorWorkspaceToolsHandle = R<{
@@ -96,6 +131,9 @@ export type AdvisorRunnerDeps = R<{
   getCumulativeDiff?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
   getAttemptStepDiagnostics?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
   getHiddenEvidence?: (run: M.RunState, attempt: M.AttemptState) => Promise<string | null>;
+  pluginHost?: P.PluginHost;
+  getSystem1Config?: (run: M.RunState) => System1JudgeConfig | undefined;
+  system1TimeoutMs?: number;
 }>;
 
 export type AdvisorRunner = R<{
@@ -261,22 +299,307 @@ const DIRECTIVE_ITEM_SCHEMA: Obj = {
   required: ["kind", "instruction"],
 };
 
+function parseAnswerGrade(raw: unknown): M.AnswerGrade | undefined {
+  const g = str(raw).toLowerCase() as M.AnswerGrade;
+  return ANSWER_GRADES.has(g) ? g : undefined;
+}
+
+function resolveSystem1FromRun(run: M.RunState): System1JudgeConfig | undefined {
+  if (!run.campaignYaml) return undefined;
+  const parsed = parseCampaignYaml(run.campaignYaml);
+  return parsed.manifest?.judge?.system1;
+}
+
+function hasDeterministicHiddenFailure(attempt: M.AttemptState | undefined): boolean {
+  if (!attempt?.verdict) return false;
+  const details = isObj(attempt.verdict.details) ? attempt.verdict.details : undefined;
+  if (details?.hiddenPassed === false) return true;
+  const extra = attempt.verdict.metrics?.extra;
+  if (extra?.heldOutOk === 0 || extra?.hiddenPassed === 0) return true;
+  return false;
+}
+
+function resolveVerifiedSystem1Judge(
+  pluginHost: P.PluginHost | undefined,
+  judgeId?: string,
+): P.JudgePlugin | null {
+  if (!pluginHost) return null;
+  if (judgeId) {
+    return pluginHost.getVerifiedJudge(judgeId);
+  }
+  for (const [id, rec] of pluginHost.judges.entries()) {
+    if (rec.verified && rec.value.kind === "decision_s1") {
+      return pluginHost.getVerifiedJudge(id);
+    }
+  }
+  return null;
+}
+
+/**
+ * Evaluates a 2-mode System-1 Decision Judge (`prejudge` or `replace`) for `reviewer` / `auditor`,
+ * enforcing all 4 fail-closed invariants (REQ-099):
+ * (a) Structural zero-text strip when `capabilities.canWriteText === false`, and NEVER passing
+ *     `evidence.hiddenResults` when `role === "reviewer"`.
+ * (b) Deterministic hidden-check precedence: any deterministic hidden failure stays unconditionally
+ *     failed (System-1 can never override it to pass).
+ * (c) Fail-closed on uncertainty `(failThreshold, passThreshold)`, `NaN`, throw, timeout (`AbortSignal`),
+ *     or unverified judge (`audit_hold` when replacing Auditor on promotion-eligible candidate;
+ *     `fail` / `"unanswered"` otherwise; `prejudge` escalates uncertain/timeout/unverified to System-2).
+ * (d) Mandatory `calibrateAA()` verified judge gate via `pluginHost.getVerifiedJudge()`.
+ */
+export async function evaluateSystem1Advisor(params: {
+  ef: AdvisorEffect;
+  run: M.RunState;
+  state: M.ControlState;
+  system1: System1JudgeConfig;
+  pluginHost?: P.PluginHost;
+  targetAttempt?: M.AttemptState;
+  cumulativeDiff?: string | null;
+  stepDiagnostics?: string | null;
+  hiddenEvidence?: string | null;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<System1EvalOutcome> {
+  const { ef, run, system1, pluginHost, targetAttempt } = params;
+  if (ef.role !== "reviewer" && ef.role !== "auditor") {
+    return { handled: false };
+  }
+  const role: "reviewer" | "auditor" = ef.role;
+  const targeted = system1.target === "both" || system1.target === role;
+  if (!targeted) {
+    return { handled: false };
+  }
+
+  // Invariant (b): Deterministic hidden-check precedence — never let System-1 override hidden failures.
+  if (hasDeterministicHiddenFailure(targetAttempt)) {
+    const summary = "Deterministic hidden verification failed (precedence enforced over System-1).";
+    return {
+      handled: true,
+      finding: { kind: "defect", severity: "high", summary },
+      ...(run.mode === "research" ? { answerGrade: "unanswered" as const } : {}),
+      summary,
+    };
+  }
+
+  const failClosed = (reason: string): System1EvalOutcome => {
+    const summary = `System-1 ${role} failed closed: ${reason}`;
+    return {
+      handled: true,
+      finding: { kind: "defect", severity: "high", summary },
+      ...(run.mode === "research" ? { answerGrade: "unanswered" as const } : {}),
+      summary,
+    };
+  };
+
+  // Invariant (d): Mandatory calibrateAA() verified judge gate.
+  const judge = resolveVerifiedSystem1Judge(pluginHost, system1.judgeId);
+  if (!judge) {
+    if (system1.mode === "replace") {
+      return failClosed(
+        `verified judge "${system1.judgeId ?? "decision_s1"}" unavailable (calibrateAA required)`,
+      );
+    }
+    return { handled: false, escalated: true };
+  }
+
+  const passThreshold = system1.passThreshold ?? DEFAULT_SYSTEM1_PASS_THRESHOLD;
+  const failThreshold = system1.failThreshold ?? DEFAULT_SYSTEM1_FAIL_THRESHOLD;
+  const timeoutMs = Math.max(10, Math.trunc(params.timeoutMs ?? DEFAULT_SYSTEM1_TIMEOUT_MS));
+
+  // Invariant (a): NEVER pass `evidence.hiddenResults` (or hidden goalChecks) when role === "reviewer".
+  const rawDetails = isObj(targetAttempt?.verdict?.details)
+    ? targetAttempt.verdict.details
+    : undefined;
+  const rawGoalChecks = Array.isArray(rawDetails?.goalChecks) ? rawDetails.goalChecks : [];
+  const visibleGoalChecks = rawGoalChecks
+    .filter((c): c is Obj => isObj(c) && (role === "auditor" || c.hidden !== true))
+    .map((c) => ({ ...c }));
+  const hiddenResults =
+    role === "auditor"
+      ? [
+          ...rawGoalChecks.filter((c): c is Obj => isObj(c) && c.hidden === true),
+          ...(params.hiddenEvidence?.trim()
+            ? [{ hiddenEvidence: params.hiddenEvidence.trim() }]
+            : []),
+        ]
+      : undefined;
+
+  const researchHyp =
+    run.mode === "research" && ef.targetId ? run.hypotheses[ef.targetId] : undefined;
+  const researchSummary = researchHyp?.history.length
+    ? researchHyp.history
+        .slice(-5)
+        .map((h, i) => `Round ${i + 1}: ${h.decision} (${h.certainty}) — ${h.summary}`)
+        .join("\n")
+    : undefined;
+
+  const evidence: P.JudgeEvalEvidence = {
+    ...(params.cumulativeDiff ? { cumulativeDiff: params.cumulativeDiff } : {}),
+    ...(targetAttempt?.changedFiles?.length
+      ? { changedFiles: [...targetAttempt.changedFiles] }
+      : {}),
+    ...(params.stepDiagnostics ? { stepDiagnostics: [{ text: params.stepDiagnostics }] } : {}),
+    ...(visibleGoalChecks.length ? { goalChecks: visibleGoalChecks } : {}),
+    ...(role === "auditor" && hiddenResults && hiddenResults.length > 0 ? { hiddenResults } : {}),
+    ...(researchSummary ? { researchSummary } : {}),
+  };
+
+  const timeoutAc = new AbortController();
+  const timer = setTimeout(
+    () => timeoutAc.abort(new Error(`System-1 judge timed out after ${timeoutMs}ms`)),
+    timeoutMs,
+  );
+  timer.unref();
+  const evalSignal = params.signal
+    ? AbortSignal.any([params.signal, timeoutAc.signal])
+    : timeoutAc.signal;
+
+  let evalOut: Awaited<ReturnType<P.JudgePlugin["evaluate"]>>;
+  try {
+    const evalPromise = Promise.resolve().then(() =>
+      judge.evaluate({
+        runId: run.runId,
+        attemptId: targetAttempt?.attemptId ?? ef.targetId ?? `${run.runId}:${role}`,
+        mode: run.mode,
+        role,
+        signal: evalSignal,
+        evidence,
+      }),
+    );
+    const abortPromise = new Promise<never>((_, rej) => {
+      if (evalSignal.aborted) {
+        rej(evalSignal.reason ?? new Error("System-1 judge aborted"));
+        return;
+      }
+      evalSignal.addEventListener(
+        "abort",
+        () => rej(evalSignal.reason ?? new Error("System-1 judge aborted")),
+        { once: true },
+      );
+    });
+    evalOut = await Promise.race([evalPromise, abortPromise]);
+  } catch (err) {
+    if (system1.mode === "replace") {
+      return failClosed(errMsg(err));
+    }
+    return { handled: false, escalated: true };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const verdict = evalOut?.verdict;
+  if (!verdict || typeof verdict !== "object") {
+    return system1.mode === "replace"
+      ? failClosed("empty verdict from System-1 judge")
+      : { handled: false, escalated: true };
+  }
+
+  // Invariant (a): Structural zero-text stripping when capabilities.canWriteText === false.
+  const canWriteText = judge.capabilities?.canWriteText !== false;
+  const rawConf = verdict.confidence;
+  const validConf = typeof rawConf === "number" && Number.isFinite(rawConf);
+
+  if (verdict.auditHold === true) {
+    const summary = canWriteText
+      ? str(verdict.rationale) || str(verdict.summary) || `System-1 ${role} requested audit hold`
+      : `system1:${role}:audit_hold`;
+    return {
+      handled: true,
+      finding: { kind: "defect", severity: "high", summary },
+      ...(run.mode === "research" ? { answerGrade: "unanswered" as const } : {}),
+      summary,
+      judgePlugin: evalOut.judgePlugin || judge.id,
+      judgeVersion: evalOut.judgeVersion || judge.version,
+      ...(validConf ? { confidence: rawConf } : {}),
+      ...(verdict.decisionMeta ? { decisionMeta: verdict.decisionMeta } : {}),
+    };
+  }
+
+  if (verdict.escalate === true || !validConf) {
+    if (system1.mode === "replace") {
+      return failClosed(
+        verdict.escalate === true
+          ? "judge requested escalation in replace mode"
+          : "missing or non-finite confidence",
+      );
+    }
+    return { handled: false, escalated: true };
+  }
+
+  const conf = rawConf;
+  const isPassOutcome = verdict.outcome === "pass" || verdict.outcome === "improve";
+  const isFailOutcome = verdict.outcome === "fail" || verdict.outcome === "regress";
+
+  if (conf >= passThreshold && isPassOutcome) {
+    const summary = canWriteText
+      ? str(verdict.rationale) ||
+        str(verdict.summary) ||
+        `System-1 ${role} passed (confidence=${conf.toFixed(3)})`
+      : `system1:${role}:pass:${conf.toFixed(3)}`;
+    const grade: M.AnswerGrade | undefined =
+      run.mode === "research" ? (parseAnswerGrade(verdict.answerGrade) ?? "solid") : undefined;
+    return {
+      handled: true,
+      finding: { kind: "clean", summary },
+      ...(grade !== undefined ? { answerGrade: grade } : {}),
+      summary,
+      judgePlugin: evalOut.judgePlugin || judge.id,
+      judgeVersion: evalOut.judgeVersion || judge.version,
+      confidence: conf,
+      ...(verdict.decisionMeta ? { decisionMeta: verdict.decisionMeta } : {}),
+    };
+  }
+
+  if (conf <= failThreshold && isFailOutcome) {
+    const summary = canWriteText
+      ? str(verdict.rationale) ||
+        str(verdict.summary) ||
+        `System-1 ${role} failed (confidence=${conf.toFixed(3)})`
+      : `system1:${role}:fail:${conf.toFixed(3)}`;
+    const grade: M.AnswerGrade | undefined =
+      run.mode === "research" ? (parseAnswerGrade(verdict.answerGrade) ?? "unanswered") : undefined;
+    return {
+      handled: true,
+      finding: { kind: "defect", severity: "high", summary },
+      ...(grade !== undefined ? { answerGrade: grade } : {}),
+      summary,
+      judgePlugin: evalOut.judgePlugin || judge.id,
+      judgeVersion: evalOut.judgeVersion || judge.version,
+      confidence: conf,
+      ...(verdict.decisionMeta ? { decisionMeta: verdict.decisionMeta } : {}),
+    };
+  }
+
+  // Uncertain middle band `(failThreshold, passThreshold)` or ambiguous outcome.
+  if (system1.mode === "replace") {
+    return failClosed(
+      `uncertain confidence ${conf.toFixed(3)} (band [${failThreshold}, ${passThreshold}], outcome=${verdict.outcome})`,
+    );
+  }
+  return { handled: false, escalated: true };
+}
+
 function buildAdvisorSubmitTool(
   role: M.AdvisorRole,
+  mode: M.RunMode,
   nowMs: number,
   idPrefix: string,
   onCapture: (out: {
     finding?: M.AuditFinding;
     directives: M.ScopedDirective[];
     summary?: string;
+    answerGrade?: M.AnswerGrade;
   }) => void,
 ): P.HarnessTool {
   const needsFinding = role === "auditor" || role === "reviewer";
+  const isResearchReviewer = role === "reviewer" && mode === "research";
   return {
     name: "submit_advisor_output",
-    description: needsFinding
-      ? `Submit structured ${role} audit finding and optional directives.`
-      : `Submit structured ${role} summary and scoped directives.`,
+    description: isResearchReviewer
+      ? "Submit structured research review finding, independent AnswerGrade (unanswered | minimal | solid | thorough | verified), and optional directives."
+      : needsFinding
+        ? `Submit structured ${role} audit finding and optional directives.`
+        : `Submit structured ${role} summary and scoped directives.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -295,6 +618,16 @@ function buildAdvisorSubmitTool(
               },
             }
           : {}),
+        ...(isResearchReviewer
+          ? {
+              answerGrade: {
+                type: "string",
+                enum: ["unanswered", "minimal", "solid", "thorough", "verified"],
+                description:
+                  "Independent Judge grade for the target research question/hypothesis based on verbatim primary-source evidence.",
+              },
+            }
+          : {}),
         directives: { type: "array", items: DIRECTIVE_ITEM_SCHEMA },
       },
       required: needsFinding ? ["finding"] : ["directives"],
@@ -309,8 +642,16 @@ function buildAdvisorSubmitTool(
       }
       const directives = parseDirectives(input.directives, role, nowMs, idPrefix);
       const summary = str(input.summary) || finding?.summary || undefined;
-      onCapture({ finding, directives, summary });
-      return { ok: true, directiveCount: directives.length, ...(finding ? { finding } : {}) };
+      const answerGrade = isResearchReviewer
+        ? parseAnswerGrade(input.answerGrade ?? input.answer_grade)
+        : undefined;
+      onCapture({ finding, directives, summary, ...(answerGrade ? { answerGrade } : {}) });
+      return {
+        ok: true,
+        directiveCount: directives.length,
+        ...(finding ? { finding } : {}),
+        ...(answerGrade ? { answerGrade } : {}),
+      };
     },
   };
 }
@@ -409,6 +750,26 @@ function buildRunSummaryContext(
       }
     }
   }
+  if (run.mode === "research") {
+    const targetHyp = ef.targetId ? run.hypotheses[ef.targetId] : undefined;
+    const targetQuestion = ef.targetId
+      ? run.researchQuestions?.find((q) => q.id === ef.targetId)
+      : undefined;
+    if (targetQuestion) {
+      lines.push(
+        `Target research question (${targetQuestion.id}): ${targetQuestion.text}`,
+        `Current grade: ${targetQuestion.grade ?? "unanswered"} (target=${targetQuestion.targetGrade ?? run.researchTargetGrade ?? "solid"})`,
+      );
+    }
+    if (targetHyp?.history.length) {
+      lines.push(
+        `Target hypothesis (${targetHyp.hypothesisId}, status=${targetHyp.status}) history:`,
+      );
+      for (const [idx, h] of targetHyp.history.slice(-6).entries()) {
+        lines.push(`- Round ${idx + 1}: ${h.decision} (${h.certainty}) — ${h.summary}`);
+      }
+    }
+  }
   if (extra?.stepDiagnostics?.trim()) {
     lines.push("", "Target step diagnostics:", extra.stepDiagnostics.trim().slice(0, 8_000));
   }
@@ -469,7 +830,7 @@ function buildRunSummaryContext(
   return lines.join("\n");
 }
 
-function roleInstructions(role: EngineKbRole): string {
+function roleInstructions(role: EngineKbRole, mode?: M.RunMode): string {
   if (role === "auditor") {
     return [
       "You are the Thermite Auditor.",
@@ -481,6 +842,14 @@ function roleInstructions(role: EngineKbRole): string {
     ].join(" ");
   }
   if (role === "reviewer") {
+    if (mode === "research") {
+      return [
+        "You are the Thermite Research Reviewer (independent Judge).",
+        "Evaluate the target research question/hypothesis strictly on verbatim primary-source evidence, completeness, and counter-evidence.",
+        "Assign an independent answerGrade (unanswered | minimal | solid | thorough | verified) — never accept worker self-certifications without verified quotes.",
+        "Call submit_advisor_output with your structured finding (kind: clean | note | defect | gaming) and answerGrade.",
+      ].join(" ");
+    }
     return [
       "You are the Thermite Reviewer.",
       "Review the cumulative diff from epoch base, goal checks, step diagnostics, and workspace files (via read_file/list_files/search_files) to verify whether the goal attempt genuinely satisfies all acceptance criteria without stubbing, hardcoded shortcuts, or regressions.",
@@ -566,7 +935,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     // Defense-in-depth: Auditor MUST NEVER receive kb_write (prevents leaking hidden evidence to worker-readable KB).
     const kbTools =
       kbRole === "auditor" ? rawKbTools.filter((t) => t.name !== "kb_write") : rawKbTools;
-    const baseInstr = roleInstructions(kbRole);
+    const baseInstr = roleInstructions(kbRole, run.mode);
     const instructions = kbBrief ? `${baseInstr}\n\n${kbBrief}` : baseInstr;
     const events: P.HarnessEvent[] = [];
     let text = "";
@@ -665,17 +1034,70 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     signal?: AbortSignal,
   ): Promise<AdvisorRunResult> {
     const nowMs = now();
+    const ctxExtras = await resolveContextExtras(ef, run, state);
+
+    // 2-Mode System-1 Decision Judge seam (REQ-099): evaluate `prejudge` or `replace` before System-2.
+    const system1Cfg = deps.getSystem1Config?.(run) ?? resolveSystem1FromRun(run);
+    if (system1Cfg && (ef.role === "reviewer" || ef.role === "auditor")) {
+      const s1 = await evaluateSystem1Advisor({
+        ef,
+        run,
+        state,
+        system1: system1Cfg,
+        pluginHost: deps.pluginHost,
+        targetAttempt: ctxExtras.target,
+        cumulativeDiff: ctxExtras.cumulativeDiff,
+        stepDiagnostics: ctxExtras.stepDiagnostics,
+        hiddenEvidence: ef.role === "auditor" ? ctxExtras.hiddenEvidence : null,
+        timeoutMs: deps.system1TimeoutMs,
+        signal,
+      });
+      if (s1.handled) {
+        deps.publishLive?.(ef.runId, {
+          type: "advisor.completed",
+          role: ef.role,
+          targetId: ef.targetId,
+          directiveCount: 0,
+          system1Used: true,
+          system1Mode: system1Cfg.mode,
+          ...(s1.judgePlugin ? { system1JudgeId: s1.judgePlugin } : {}),
+          ...(s1.finding ? { findingKind: s1.finding.kind } : {}),
+          ...(s1.answerGrade ? { answerGrade: s1.answerGrade } : {}),
+        });
+        if (deps.onRecordAdvisor && ef.role !== "auditor") {
+          await Promise.resolve(
+            deps.onRecordAdvisor({
+              runId: ef.runId,
+              role: ef.role,
+              targetId: ef.targetId,
+              reason: ef.reason,
+              finding: s1.finding,
+              directives: [],
+            }),
+          ).catch(() => undefined);
+        }
+        return {
+          ...(s1.finding ? { finding: s1.finding } : {}),
+          ...(s1.summary ? { summary: s1.summary } : {}),
+          ...(s1.answerGrade ? { answerGrade: s1.answerGrade } : {}),
+          system1Used: true,
+          system1Mode: system1Cfg.mode,
+          ...(s1.judgePlugin ? { system1JudgeId: s1.judgePlugin } : {}),
+        };
+      }
+    }
+
     const spec = M.resolveAdvisorModelSpec(run.config, ef.role);
     let captured: {
       finding?: M.AuditFinding;
       directives: M.ScopedDirective[];
       summary?: string;
+      answerGrade?: M.AnswerGrade;
     } | null = null;
     const idPrefix = `${ef.role.slice(0, 3)}_${nowMs}`;
-    const submitTool = buildAdvisorSubmitTool(ef.role, nowMs, idPrefix, (out) => {
+    const submitTool = buildAdvisorSubmitTool(ef.role, run.mode, nowMs, idPrefix, (out) => {
       captured = out;
     });
-    const ctxExtras = await resolveContextExtras(ef, run, state);
     const prompt = buildRunSummaryContext(ef, run, state, nowMs, ctxExtras);
     const ideaTools = deps.buildIdeaTools?.(run, ef.role, ef.targetId) ?? [];
     const wsHandle = deps.buildWorkspaceTools
@@ -705,21 +1127,41 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
           finding?: M.AuditFinding;
           directives: M.ScopedDirective[];
           summary?: string;
+          answerGrade?: M.AnswerGrade;
         } | null,
         rawText: string,
       ) => {
         if (cap) {
-          return { finding: cap.finding, directives: cap.directives, summary: cap.summary };
+          return {
+            finding: cap.finding,
+            directives: cap.directives,
+            summary: cap.summary,
+            answerGrade: cap.answerGrade,
+          };
         }
         const fallback = tryParseJsonObject(rawText);
         if (fallback) {
           const f = parseFinding(fallback.finding);
           const dirs = parseDirectives(fallback.directives, ef.role, nowMs, idPrefix);
-          return { finding: f, directives: dirs, summary: str(fallback.summary) || f?.summary };
+          const ag =
+            ef.role === "reviewer" && run.mode === "research"
+              ? parseAnswerGrade(fallback.answerGrade ?? fallback.answer_grade)
+              : undefined;
+          return {
+            finding: f,
+            directives: dirs,
+            summary: str(fallback.summary) || f?.summary,
+            answerGrade: ag,
+          };
         }
-        return { finding: undefined, directives: [] as M.ScopedDirective[], summary: undefined };
+        return {
+          finding: undefined,
+          directives: [] as M.ScopedDirective[],
+          summary: undefined,
+          answerGrade: undefined as M.AnswerGrade | undefined,
+        };
       };
-      let { finding, directives, summary } = extractFromResult(captured, turn.text);
+      let { finding, directives, summary, answerGrade } = extractFromResult(captured, turn.text);
       const needsStructuredFinding = ef.role === "auditor" || ef.role === "reviewer";
       let lastText = turn.text;
       if (needsStructuredFinding && !finding) {
@@ -744,6 +1186,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             finding = repaired.finding;
             if (repaired.directives.length) directives = repaired.directives;
             if (repaired.summary) summary = repaired.summary;
+            if (repaired.answerGrade) answerGrade = repaired.answerGrade;
           } catch {
             // Fall through to fail-closed defect below if repair attempt fails or times out.
           }
@@ -757,6 +1200,9 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             summary: `Advisor output was unparseable (fail-closed): ${excerpt}`,
           };
           summary = finding.summary;
+          if (ef.role === "reviewer" && run.mode === "research" && !answerGrade) {
+            answerGrade = "unanswered";
+          }
         }
       }
       const deduped = dedupeDirectives(directives);
@@ -767,6 +1213,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         model: turn.provenance,
         directiveCount: deduped.length,
         ...(finding ? { findingKind: finding.kind } : {}),
+        ...(answerGrade ? { answerGrade } : {}),
       });
       if (deps.onRecordAdvisor) {
         await Promise.resolve(
@@ -784,6 +1231,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
         ...(finding ? { finding } : {}),
         ...(deduped.length ? { directives: deduped } : {}),
         ...(summary ? { summary } : {}),
+        ...(answerGrade ? { answerGrade } : {}),
         model: turn.provenance,
       };
     } finally {
@@ -826,7 +1274,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
             directives: M.ScopedDirective[];
             summary?: string;
           } | null = null;
-          const tool = buildAdvisorSubmitTool("teacher", nowMs, idPrefix, (out) => {
+          const tool = buildAdvisorSubmitTool("teacher", run.mode, nowMs, idPrefix, (out) => {
             captured = out;
           });
           const prompt = `${contextPrompt}\n\nYou are Teacher #${index + 1} of ${teacherSpecs.length}. Provide an independent review, curate the Priority Idea Queue, update KB lessons/plans if warranted, and enqueue at least 1 novel idea via propose_idea.`;
@@ -1021,6 +1469,7 @@ export function createAdvisorRunner(deps: AdvisorRunnerDeps): AdvisorRunner {
     return {
       ...(res.finding ? { finding: res.finding } : {}),
       ...(res.directives ? { directives: res.directives } : {}),
+      ...(res.answerGrade ? { answerGrade: res.answerGrade } : {}),
     };
   };
 

@@ -74,7 +74,7 @@ export function eventHeaders(event: DomainEvent): Record<string, string> {
   const headers: Record<string, string> = {};
   if ("jobId" in event && event.jobId) headers[THERMITE_HEADERS.job] = event.jobId;
   if ("attemptId" in event && event.attemptId) headers[THERMITE_HEADERS.attempt] = event.attemptId;
-  if ("needId" in event) headers[THERMITE_HEADERS.need] = event.needId;
+  if ("needId" in event && event.needId) headers[THERMITE_HEADERS.need] = event.needId;
   if ("ideaId" in event && event.ideaId) headers[THERMITE_HEADERS.idea] = event.ideaId;
   if (event.type === "need.opened" && event.scope.attemptId) {
     headers[THERMITE_HEADERS.attempt] = event.scope.attemptId;

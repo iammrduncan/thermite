@@ -1,13 +1,13 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isPathBlockedByRuntime } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
-import { validateSafeRepoUrl } from "@thermite/core/git";
-import type { CampaignRuntimeSpec } from "@thermite/core/machine";
+import { parseGitRemoteUrl, validateSafeRepoUrl } from "@thermite/core/git";
+import type { CampaignRuntimeSpec, RunGitMode } from "@thermite/core/machine";
 import { type GitAuthProvider, runGitWithAuth, scrubGitOutput } from "../git/exec.ts";
 import { isInsideRoot } from "./jail.ts";
 
@@ -24,6 +24,46 @@ export type WorktreeManagerOptions = R<{
 export type EnsureBareMirrorOptions = R<{
   gitCredentialId?: string | null;
   allowLoopback?: boolean;
+}>;
+export type InitManagedRunRepoOptions = R<{
+  campaignYaml: string;
+  readme?: string;
+  branch?: string;
+  author?: R<{ name: string; email: string }>;
+}>;
+export type EnsureRunMirrorOptions = R<
+  EnsureBareMirrorOptions & {
+    branch?: string;
+    campaignId?: string;
+  }
+>;
+export type EnsureRunRepoOptions = R<{
+  mode: RunGitMode;
+  runId: string;
+  remoteUrl?: string | null;
+  campaignYaml?: string;
+  readme?: string;
+  branch?: string;
+  campaignId?: string;
+  gitCredentialId?: string | null;
+  allowLoopback?: boolean;
+  author?: R<{ name: string; email: string }>;
+}>;
+export type CleanupRunAlternatesOptions = R<{
+  mirrorKey?: string;
+  removeRunRepo?: boolean;
+}>;
+export type RunBareRepoResult = R<{
+  runId: string;
+  repoId: string;
+  bareRepoPath: string;
+  mirrorDir: string;
+  gitMode: RunGitMode;
+  baseCommit: string;
+  branch: string;
+  cacheDir?: string;
+  mirrorKey?: string;
+  keepRef?: string;
 }>;
 export type TrialWorktreeRequest = R<{ repoId: string; trialId: string; ref?: string }>;
 export type WorktreeDiffResult = R<{ changedFiles: string[]; patch: string; commitRef?: string }>;
@@ -72,6 +112,57 @@ export function runWipPreviewRefName(runId: string, laneId: string, seq: number 
 }
 export function runRefsPrefix(runId: string): string {
   return `refs/thermite/runs/${refSegment(runId, "runId")}/`;
+}
+export function runAlternatesKeepRefName(runId: string): string {
+  return `refs/thermite/alternates/${refSegment(runId, "runId")}`;
+}
+export function canonicalizeRemoteUrl(remoteUrl: string): string {
+  const trimmed = remoteUrl.trim();
+  const parsed = parseGitRemoteUrl(trimmed);
+  if (!parsed) return trimmed;
+  if (parsed.transport === "local") {
+    return path.resolve(parsed.repoPath);
+  }
+  const cleanRepoPath = parsed.repoPath.replace(/^\/+|\/+$/g, "");
+  if (parsed.transport === "https") {
+    const origin = (parsed.origin ?? `https://${parsed.host}`).toLowerCase();
+    return cleanRepoPath ? `${origin}/${cleanRepoPath}` : origin;
+  }
+  const portPart = parsed.port !== undefined ? `:${parsed.port}` : "";
+  return `ssh://${parsed.host.toLowerCase()}${portPart}/${cleanRepoPath}`;
+}
+export function computeMirrorCacheKey(remoteUrl: string, gitCredentialId?: string | null): string {
+  const canonical = canonicalizeRemoteUrl(remoteUrl);
+  const credPart = gitCredentialId?.trim() || "public";
+  return createHash("sha256").update(`${canonical}\0${credPart}`).digest("hex");
+}
+export function resolveRunBareRepoPath(mirrorsDir: string, runId: string): string {
+  const seg = refSegment(runId, "runId");
+  checkId(seg, "runId");
+  const base = path.resolve(mirrorsDir);
+  const runsDir = path.resolve(base, "runs");
+  const repoDir = path.resolve(runsDir, `${seg}.git`);
+  if (!isInsideRoot(runsDir, repoDir)) throw valE("Run bare repo escapes mirrorsDir");
+  return repoDir;
+}
+function checkBranchName(raw: string): string {
+  const clean = raw.trim().replace(/^refs\/heads\//, "");
+  if (
+    !clean ||
+    clean === "@" ||
+    clean.startsWith("-") ||
+    clean.startsWith("/") ||
+    clean.endsWith("/") ||
+    clean.includes("..") ||
+    clean.includes("//") ||
+    clean.includes("\\") ||
+    clean.includes("\0") ||
+    /\s/.test(clean) ||
+    clean.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.endsWith(".lock"))
+  ) {
+    throw valE(`Invalid git branch name: ${raw}`);
+  }
+  return clean;
 }
 const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand=false"];
 const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
@@ -269,11 +360,380 @@ export async function commitTrialChanges(wtDir: string, opts: CommitTrialOptions
   await git(["commit", "-m", opts.message], root, { ...a, ...c });
   return { commitRef: (await git(["rev-parse", "HEAD"], root)).trim(), ...diff };
 }
+export async function cleanupRunAlternates(
+  mirrorsDir: string,
+  runId: string,
+  cleanOpts?: CleanupRunAlternatesOptions,
+): Promise<number> {
+  const base = path.resolve(mirrorsDir);
+  const keepRef = runAlternatesKeepRefName(runId);
+  const keepPrefix = `${keepRef}/`;
+  const cacheRoot = path.resolve(base, "cache");
+  const runRepoDir = resolveRunBareRepoPath(base, runId);
+  const candidateCaches = new Set<string>();
+
+  if (cleanOpts?.mirrorKey) {
+    checkId(cleanOpts.mirrorKey, "mirrorKey");
+    const explicitCache = path.resolve(cacheRoot, `${cleanOpts.mirrorKey}.git`);
+    if (isInsideRoot(cacheRoot, explicitCache)) candidateCaches.add(explicitCache);
+  }
+
+  const alternatesFile = path.join(runRepoDir, "objects", "info", "alternates");
+  const rawAlternates = await fs.readFile(alternatesFile, "utf8").catch(() => "");
+  for (const line of rawAlternates.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const objectsPath = path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(path.join(runRepoDir, "objects"), trimmed);
+    const cacheRepo = path.dirname(objectsPath);
+    if (isInsideRoot(cacheRoot, cacheRepo)) candidateCaches.add(cacheRepo);
+  }
+
+  const entries = await fs.readdir(cacheRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.endsWith(".git")) continue;
+    const cacheRepo = path.resolve(cacheRoot, entry.name);
+    if (isInsideRoot(cacheRoot, cacheRepo)) candidateCaches.add(cacheRepo);
+  }
+
+  let deleted = 0;
+  for (const cacheRepo of candidateCaches) {
+    if (!(await fs.stat(path.join(cacheRepo, "HEAD")).catch(() => null))?.isFile()) continue;
+    const exact = await git(["--git-dir", cacheRepo, "rev-parse", "--verify", keepRef]).catch(
+      () => "",
+    );
+    if (exact.trim()) {
+      await git(["--git-dir", cacheRepo, "update-ref", "-d", keepRef]).catch(() => undefined);
+      deleted += 1;
+    }
+    const nestedRaw = await git([
+      "--git-dir",
+      cacheRepo,
+      "for-each-ref",
+      "--format=%(refname)",
+      keepPrefix,
+    ]).catch(() => "");
+    for (const line of nestedRaw.split(/\r?\n/)) {
+      const refName = line.trim();
+      if (!refName) continue;
+      await git(["--git-dir", cacheRepo, "update-ref", "-d", refName]).catch(() => undefined);
+      deleted += 1;
+    }
+  }
+
+  if (cleanOpts?.removeRunRepo) {
+    await fs.rm(runRepoDir, { recursive: true, force: true });
+  }
+  return deleted;
+}
+
 export function createWorktreeManager(opts: WorktreeManagerOptions) {
   const [mDir, wDir] = [path.resolve(opts.mirrorsDir), path.resolve(opts.worktreesDir)];
+  const cacheRoot = path.resolve(mDir, "cache");
+  const runsRoot = path.resolve(mDir, "runs");
   const gDir = (m: string, ...a: string[]) => git(["--git-dir", m, ...a]);
-  const refs = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
+  const nonPruningRefs = [
+    "+refs/heads/*:refs/remotes/origin/*",
+    "+refs/heads/*:refs/heads/*",
+    "+refs/tags/*:refs/tags/*",
+  ];
+
+  const resolveExistingMirrorDir = async (repoId: string): Promise<string> => {
+    if (repoId.startsWith("runs/")) {
+      const subId = repoId.slice("runs/".length);
+      return resolveRunBareRepoPath(mDir, subId);
+    }
+    checkId(repoId, "repoId");
+    const direct = path.resolve(mDir, `${repoId}.git`);
+    if (!isInsideRoot(mDir, direct)) throw valE("Mirror escapes mirrorsDir");
+    if ((await fs.stat(path.join(direct, "HEAD")).catch(() => null))?.isFile()) {
+      return direct;
+    }
+    const perRun = path.resolve(runsRoot, `${repoId}.git`);
+    if (
+      isInsideRoot(runsRoot, perRun) &&
+      (await fs.stat(path.join(perRun, "HEAD")).catch(() => null))?.isFile()
+    ) {
+      return perRun;
+    }
+    return direct;
+  };
+
+  const resolveCacheHead = async (
+    cacheDir: string,
+    preferredBranch?: string,
+  ): Promise<{ branch: string; sha: string }> => {
+    if (preferredBranch?.trim()) {
+      const branch = checkBranchName(preferredBranch);
+      const sha = (
+        await gDir(cacheDir, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`).catch(
+          () => "",
+        )
+      ).trim();
+      if (sha) return { branch, sha };
+    }
+    const sym = (await gDir(cacheDir, "symbolic-ref", "HEAD").catch(() => "")).trim();
+    if (sym.startsWith("refs/heads/")) {
+      const branch = sym.slice("refs/heads/".length);
+      const sha = (
+        await gDir(cacheDir, "rev-parse", "--verify", `${sym}^{commit}`).catch(() => "")
+      ).trim();
+      if (sha) return { branch, sha };
+    }
+    for (const candidate of ["main", "master"]) {
+      const sha = (
+        await gDir(cacheDir, "rev-parse", "--verify", `refs/heads/${candidate}^{commit}`).catch(
+          () => "",
+        )
+      ).trim();
+      if (sha) return { branch: candidate, sha };
+    }
+    const first = (
+      await gDir(
+        cacheDir,
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname) %(objectname)",
+        "refs/heads/",
+      ).catch(() => "")
+    ).trim();
+    if (first) {
+      const sp = first.indexOf(" ");
+      if (sp > 0) {
+        const refName = first.slice(0, sp);
+        const sha = first.slice(sp + 1).trim();
+        if (refName.startsWith("refs/heads/") && sha) {
+          return { branch: refName.slice("refs/heads/".length), sha };
+        }
+      }
+    }
+    throw valE("Upstream repository has no commit refs to mirror.");
+  };
+
+  const syncUpstreamCache = async (
+    src: string,
+    mirrorOpts?: EnsureBareMirrorOptions,
+  ): Promise<{ cacheDir: string; mirrorKey: string }> => {
+    const validated = validateSafeRepoUrl(src);
+    if (!validated.ok) throw valE(validated.error);
+    const mirrorKey = computeMirrorCacheKey(src, mirrorOpts?.gitCredentialId);
+    await fs.mkdir(cacheRoot, { recursive: true });
+    const cacheDir = path.resolve(cacheRoot, `${mirrorKey}.git`);
+    if (!isInsideRoot(cacheRoot, cacheDir)) throw valE("Cache mirror escapes mirrorsDir");
+    const auth = opts.resolveAuth ? await opts.resolveAuth(src, mirrorOpts?.gitCredentialId) : null;
+    const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
+
+    if ((await fs.stat(path.join(cacheDir, "HEAD")).catch(() => null))?.isFile()) {
+      await gDir(cacheDir, "remote", "set-url", "origin", "--", src);
+      await runGitWithAuth(["--git-dir", cacheDir, "fetch", "origin", ...nonPruningRefs], {
+        remoteUrl: src,
+        auth,
+        allowLoopback,
+      });
+    } else {
+      await runGitWithAuth(["clone", "--bare", "--", src, cacheDir], {
+        remoteUrl: src,
+        auth,
+        allowLoopback,
+      });
+      await runGitWithAuth(
+        ["--git-dir", cacheDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        {
+          remoteUrl: src,
+          auth,
+          allowLoopback,
+        },
+      ).catch(() => undefined);
+    }
+
+    // Protect shared object cache against background GC and pruning while alternates depend on it.
+    await gDir(cacheDir, "config", "gc.auto", "0");
+    await gDir(cacheDir, "config", "gc.pruneExpire", "never");
+    return { cacheDir, mirrorKey };
+  };
+
+  const ensureAlternatesRunRepo = async (
+    mode: "internal_mirror" | "remote_push",
+    runId: string,
+    src: string,
+    mirrorOpts?: EnsureRunMirrorOptions,
+  ): Promise<RunBareRepoResult> => {
+    const runRepoDir = resolveRunBareRepoPath(mDir, runId);
+    const { cacheDir, mirrorKey } = await syncUpstreamCache(src, mirrorOpts);
+    const { branch, sha } = await resolveCacheHead(cacheDir, mirrorOpts?.branch);
+
+    // Pin keep-ref in the cache BEFORE wiring alternates so git gc --prune=now cannot collect objects.
+    const keepRef = runAlternatesKeepRefName(runId);
+    await gDir(cacheDir, "update-ref", keepRef, sha);
+
+    await fs.mkdir(runsRoot, { recursive: true });
+    const alreadyExists = Boolean(
+      (await fs.stat(path.join(runRepoDir, "HEAD")).catch(() => null))?.isFile(),
+    );
+    if (!alreadyExists) {
+      await git(["init", "--bare", "--quiet", "--", runRepoDir]);
+    }
+
+    const alternatesDir = path.join(runRepoDir, "objects", "info");
+    await fs.mkdir(alternatesDir, { recursive: true });
+    await fs.writeFile(
+      path.join(alternatesDir, "alternates"),
+      `${path.join(cacheDir, "objects")}\n`,
+      "utf8",
+    );
+
+    if (!alreadyExists) {
+      await gDir(runRepoDir, "update-ref", `refs/heads/${branch}`, sha);
+      await gDir(runRepoDir, "symbolic-ref", "HEAD", `refs/heads/${branch}`);
+    }
+
+    if (mode === "remote_push") {
+      await gDir(runRepoDir, "update-ref", `refs/remotes/origin/${branch}`, sha);
+      const hasOrigin = await gDir(runRepoDir, "remote", "get-url", "origin").then(
+        () => true,
+        () => false,
+      );
+      if (hasOrigin) {
+        await gDir(runRepoDir, "remote", "set-url", "origin", "--", src);
+      } else {
+        await gDir(runRepoDir, "remote", "add", "origin", "--", src);
+      }
+    }
+
+    const baseCommit =
+      (await gDir(runRepoDir, "rev-parse", "--verify", "HEAD^{commit}").catch(() => "")).trim() ||
+      sha;
+
+    return {
+      runId,
+      repoId: runId,
+      bareRepoPath: runRepoDir,
+      mirrorDir: runRepoDir,
+      gitMode: mode,
+      baseCommit,
+      branch,
+      cacheDir,
+      mirrorKey,
+      keepRef,
+    };
+  };
+
+  const initManagedRunRepo = async (
+    runId: string,
+    initOpts: InitManagedRunRepoOptions,
+  ): Promise<RunBareRepoResult> => {
+    const runRepoDir = resolveRunBareRepoPath(mDir, runId);
+    const branch = checkBranchName(initOpts.branch ?? "main");
+    await fs.mkdir(runsRoot, { recursive: true });
+
+    if ((await fs.stat(path.join(runRepoDir, "HEAD")).catch(() => null))?.isFile()) {
+      const sym = (await gDir(runRepoDir, "symbolic-ref", "HEAD").catch(() => "")).trim();
+      const existingBranch = sym.startsWith("refs/heads/")
+        ? sym.slice("refs/heads/".length)
+        : branch;
+      const baseCommit = (
+        await gDir(runRepoDir, "rev-parse", "--verify", "HEAD^{commit}").catch(() => "")
+      ).trim();
+      if (baseCommit) {
+        return {
+          runId,
+          repoId: runId,
+          bareRepoPath: runRepoDir,
+          mirrorDir: runRepoDir,
+          gitMode: "internal_managed",
+          baseCommit,
+          branch: existingBranch,
+        };
+      }
+    }
+
+    await git(["init", "--bare", "--quiet", `--initial-branch=${branch}`, "--", runRepoDir]);
+    const seedTmp = await fs.mkdtemp(path.join(os.tmpdir(), "thermite-managed-repo-"));
+    try {
+      const [authorName, authorEmail] = [
+        initOpts.author?.name ?? "Thermite",
+        initOpts.author?.email ?? "thermite@local",
+      ];
+      const commitEnv = {
+        GIT_AUTHOR_NAME: authorName,
+        GIT_AUTHOR_EMAIL: authorEmail,
+        GIT_COMMITTER_NAME: authorName,
+        GIT_COMMITTER_EMAIL: authorEmail,
+      };
+      await git(["init", "--quiet", `--initial-branch=${branch}`, "--", seedTmp]);
+      const scrubbedYaml = scrubGitOutput(initOpts.campaignYaml);
+      const readme =
+        initOpts.readme ??
+        `# Thermite Managed Run Repository\n\nAuto-initialized for run \`${runId}\`.\n`;
+      await fs.writeFile(path.join(seedTmp, "thermite.yaml"), scrubbedYaml, "utf8");
+      await fs.writeFile(path.join(seedTmp, "README.md"), readme, "utf8");
+      await git(["add", "thermite.yaml", "README.md"], seedTmp);
+      await git(
+        ["commit", "-m", `Initialize managed run repository (${runId})`],
+        seedTmp,
+        commitEnv,
+      );
+      await git(["push", "--", runRepoDir, `HEAD:refs/heads/${branch}`], seedTmp);
+      await gDir(runRepoDir, "symbolic-ref", "HEAD", `refs/heads/${branch}`);
+      const baseCommit = (await gDir(runRepoDir, "rev-parse", "--verify", "HEAD^{commit}")).trim();
+      return {
+        runId,
+        repoId: runId,
+        bareRepoPath: runRepoDir,
+        mirrorDir: runRepoDir,
+        gitMode: "internal_managed",
+        baseCommit,
+        branch,
+      };
+    } finally {
+      await fs.rm(seedTmp, { recursive: true, force: true });
+    }
+  };
+
   return {
+    resolveRunBareRepoPath(runId: string) {
+      return resolveRunBareRepoPath(mDir, runId);
+    },
+    resolveCacheMirrorPath(mirrorKey: string) {
+      checkId(mirrorKey, "mirrorKey");
+      const cacheDir = path.resolve(cacheRoot, `${mirrorKey}.git`);
+      if (!isInsideRoot(cacheRoot, cacheDir)) throw valE("Cache mirror escapes mirrorsDir");
+      return cacheDir;
+    },
+    initManagedRunRepo,
+    ensureInternalMirrorRunRepo(runId: string, src: string, mirrorOpts?: EnsureRunMirrorOptions) {
+      return ensureAlternatesRunRepo("internal_mirror", runId, src, mirrorOpts);
+    },
+    ensureRemotePushRunRepo(runId: string, src: string, mirrorOpts?: EnsureRunMirrorOptions) {
+      return ensureAlternatesRunRepo("remote_push", runId, src, mirrorOpts);
+    },
+    ensureRunRepo(req: EnsureRunRepoOptions) {
+      if (req.mode === "internal_managed") {
+        return initManagedRunRepo(req.runId, {
+          campaignYaml: req.campaignYaml ?? "",
+          readme: req.readme,
+          branch: req.branch,
+          author: req.author,
+        });
+      }
+      const remoteUrl = req.remoteUrl?.trim();
+      if (!remoteUrl) {
+        throw valE(`remoteUrl is required for gitMode "${req.mode}".`);
+      }
+      return ensureAlternatesRunRepo(req.mode, req.runId, remoteUrl, {
+        branch: req.branch,
+        campaignId: req.campaignId,
+        gitCredentialId: req.gitCredentialId,
+        allowLoopback: req.allowLoopback,
+      });
+    },
+    releaseAlternatesKeepRef(runId: string, mirrorKey?: string) {
+      return cleanupRunAlternates(mDir, runId, mirrorKey ? { mirrorKey } : undefined);
+    },
+    cleanupRunAlternates(runId: string, cleanOpts?: CleanupRunAlternatesOptions) {
+      return cleanupRunAlternates(mDir, runId, cleanOpts);
+    },
     async ensureBareMirror(repoId: string, src: string, mirrorOpts?: EnsureBareMirrorOptions) {
       checkId(repoId, "repoId");
       const validated = validateSafeRepoUrl(src);
@@ -287,7 +747,7 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       const allowLoopback = mirrorOpts?.allowLoopback ?? opts.allowLoopback;
       if ((await fs.stat(path.join(mirrorDir, "HEAD")).catch(() => null))?.isFile()) {
         await gDir(mirrorDir, "remote", "set-url", "origin", "--", src);
-        await runGitWithAuth(["--git-dir", mirrorDir, "fetch", "--prune", "origin", ...refs], {
+        await runGitWithAuth(["--git-dir", mirrorDir, "fetch", "origin", ...nonPruningRefs], {
           remoteUrl: src,
           auth,
           allowLoopback,
@@ -298,16 +758,23 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
           auth,
           allowLoopback,
         });
+        await runGitWithAuth(
+          ["--git-dir", mirrorDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+          {
+            remoteUrl: src,
+            auth,
+            allowLoopback,
+          },
+        ).catch(() => undefined);
       }
       return { repoId, mirrorDir };
     },
     async createTrialWorktree(req: TrialWorktreeRequest) {
-      checkId(req.repoId, "repoId");
       checkId(req.trialId, "trialId");
       const ref = req.ref ?? "HEAD";
       if (!ref || ref.startsWith("-") || ref.includes("\0")) throw valE(`Invalid git ref: ${ref}`);
       await fs.mkdir(wDir, { recursive: true });
-      const [m, wt] = [path.resolve(mDir, `${req.repoId}.git`), path.resolve(wDir, req.trialId)];
+      const [m, wt] = [await resolveExistingMirrorDir(req.repoId), path.resolve(wDir, req.trialId)];
       if (!isInsideRoot(wDir, wt)) throw valE("Worktree escapes worktreesDir");
       await gDir(m, "worktree", "add", "--detach", wt, ref);
       const baseCommit = (await git(["rev-parse", "HEAD"], wt)).trim();
@@ -319,23 +786,19 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       return { worktreeDir: wt, baseCommit, destroy };
     },
     async pinAttemptRef(repoId: string, runId: string, attemptId: string, commitRef: string) {
-      checkId(repoId, "repoId");
       if (!commitRef || commitRef.startsWith("-") || commitRef.includes("\0")) {
         throw valE(`Invalid commit ref: ${commitRef}`);
       }
-      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
-      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      const mirrorDir = await resolveExistingMirrorDir(repoId);
       const refName = runAttemptRefName(runId, attemptId);
       await gDir(mirrorDir, "update-ref", refName, commitRef);
       return refName;
     },
     async pinFrontierRef(repoId: string, runId: string, laneId: string, commitRef: string) {
-      checkId(repoId, "repoId");
       if (!commitRef || commitRef.startsWith("-") || commitRef.includes("\0")) {
         throw valE(`Invalid commit ref: ${commitRef}`);
       }
-      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
-      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      const mirrorDir = await resolveExistingMirrorDir(repoId);
       const refName = runFrontierRefName(runId, laneId);
       await gDir(mirrorDir, "update-ref", refName, commitRef);
       return refName;
@@ -348,9 +811,7 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
         preserveCommitRefs?: readonly string[];
       }>,
     ) {
-      checkId(repoId, "repoId");
-      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
-      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      const mirrorDir = await resolveExistingMirrorDir(repoId);
       if (!(await fs.stat(path.join(mirrorDir, "HEAD")).catch(() => null))?.isFile()) return 0;
       const prefix = runRefsPrefix(runId);
       const keepRefs = new Set<string>(
@@ -381,21 +842,21 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       return deleted;
     },
     async resolveCommitSha(repoId: string, ref = "HEAD") {
-      checkId(repoId, "repoId");
       if (!ref || ref.startsWith("-") || ref.includes("\0")) return null;
-      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
-      if (!isInsideRoot(mDir, mirrorDir)) return null;
+      let mirrorDir: string;
+      try {
+        mirrorDir = await resolveExistingMirrorDir(repoId);
+      } catch {
+        return null;
+      }
       const out = await gDir(mirrorDir, "rev-parse", "--verify", `${ref}^{commit}`).catch(() => "");
       return out.trim() || null;
     },
     async removeBareMirror(repoId: string) {
-      checkId(repoId, "repoId");
-      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
-      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      const mirrorDir = await resolveExistingMirrorDir(repoId);
       await fs.rm(mirrorDir, { recursive: true, force: true });
     },
     async readUnifiedDiff(repoId: string, baseRef: string, headRef: string, maxBytes = 65_536) {
-      checkId(repoId, "repoId");
       if (
         !baseRef ||
         !headRef ||
@@ -406,8 +867,12 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       ) {
         return null;
       }
-      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
-      if (!isInsideRoot(mDir, mirrorDir)) return null;
+      let mirrorDir: string;
+      try {
+        mirrorDir = await resolveExistingMirrorDir(repoId);
+      } catch {
+        return null;
+      }
       const out = await gDir(
         mirrorDir,
         "diff",
@@ -422,7 +887,6 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       return `${out.slice(0, Math.max(256, maxBytes - 64))}\n... [diff truncated at ${maxBytes} bytes]`;
     },
     async diffStat(repoId: string, baseRef: string, headRef: string) {
-      checkId(repoId, "repoId");
       if (
         !baseRef ||
         !headRef ||
@@ -433,8 +897,12 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
       ) {
         return null;
       }
-      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
-      if (!isInsideRoot(mDir, mirrorDir)) return null;
+      let mirrorDir: string;
+      try {
+        mirrorDir = await resolveExistingMirrorDir(repoId);
+      } catch {
+        return null;
+      }
       const out = await gDir(
         mirrorDir,
         "diff",
