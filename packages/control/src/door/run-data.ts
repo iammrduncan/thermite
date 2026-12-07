@@ -72,6 +72,7 @@ export type AttemptDiffResult = Readonly<{
   runId: S;
   commitRef: S;
   parentRef: S | null;
+  parentCommitRef: S | null;
   files: readonly S[];
   diffText: S;
 }>;
@@ -408,17 +409,23 @@ export async function getAttemptDiff(opts: {
   reposDir?: S;
   runId: S;
   attemptId: S;
+  compareTo?: "parent" | "epoch_base";
 }): Promise<AttemptDiffResult> {
   const state = opts.record?.getState();
   const att = state?.attempts[opts.attemptId];
   if (!att || att.runId !== opts.runId) {
     throw new ThermiteError("NOT_FOUND", `Attempt "${opts.attemptId}" not found.`);
   }
+  const fallbackParentCommit =
+    att.baseCommitRef ??
+    (att.parentId ? state.attempts[att.parentId]?.commitRef : undefined) ??
+    null;
   const empty: AttemptDiffResult = {
     attemptId: att.attemptId,
     runId: att.runId,
     commitRef: att.commitRef,
     parentRef: att.parentId ?? null,
+    parentCommitRef: fallbackParentCommit,
     files: [],
     diffText: "",
   };
@@ -435,27 +442,108 @@ export async function getAttemptDiff(opts: {
   );
   if (!mirror) return empty;
 
-  const [filesRes, diffRes] = await Promise.all([
-    runGitCapped(
-      mirror,
-      ["show", "--name-only", "--no-color", "--format=", att.commitRef],
-      MAX_FILES_BYTES,
-    ),
-    runGitCapped(
-      mirror,
-      [
-        "show",
-        "--unified=3",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--format=",
-        att.commitRef,
-      ],
-      MAX_DIFF_BYTES,
-    ),
-  ]);
-  if (!diffRes.ok) return empty;
+  const parentShaRes = await runGitCapped(
+    mirror,
+    ["rev-parse", "--verify", `${att.commitRef}^`],
+    256,
+    5_000,
+  );
+  const resolvedParentCommit =
+    parentShaRes.ok && parentShaRes.stdout.trim()
+      ? parentShaRes.stdout.trim()
+      : fallbackParentCommit;
+
+  let compareBaseRef: S | null = null;
+  if (opts.compareTo === "epoch_base") {
+    let candidateBase = run?.epochBaseCommitRef ?? run?.epochBaseline?.baseCommitRef ?? null;
+    if (!candidateBase) {
+      // Walk parentId lineage to find the root ancestor's base commit.
+      const seen = new Set<S>([att.attemptId]);
+      let root = att;
+      while (root.parentId && !seen.has(root.parentId)) {
+        const next = state.attempts[root.parentId];
+        if (!next || next.runId !== opts.runId) break;
+        seen.add(next.attemptId);
+        root = next;
+      }
+      if (root.baseCommitRef && isSafeGitRef(root.baseCommitRef)) {
+        candidateBase = root.baseCommitRef;
+      } else if (root.commitRef && isSafeGitRef(root.commitRef)) {
+        const rootPar = await runGitCapped(
+          mirror,
+          ["rev-parse", "--verify", `${root.commitRef}^`],
+          256,
+          5_000,
+        );
+        candidateBase = rootPar.ok && rootPar.stdout.trim() ? rootPar.stdout.trim() : null;
+      }
+    }
+    if (candidateBase && isSafeGitRef(candidateBase)) {
+      const baseRes = await runGitCapped(
+        mirror,
+        ["rev-parse", "--verify", `${candidateBase}^{commit}`],
+        256,
+        5_000,
+      );
+      if (baseRes.ok && baseRes.stdout.trim()) {
+        compareBaseRef = baseRes.stdout.trim();
+      }
+    }
+  }
+
+  const diffBase = compareBaseRef !== null && isSafeGitRef(compareBaseRef) ? compareBaseRef : null;
+  const [filesRes, diffRes] = diffBase
+    ? await Promise.all([
+        runGitCapped(
+          mirror,
+          [
+            "diff",
+            "--name-only",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            diffBase,
+            att.commitRef,
+          ],
+          MAX_FILES_BYTES,
+        ),
+        runGitCapped(
+          mirror,
+          [
+            "diff",
+            "--unified=3",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            diffBase,
+            att.commitRef,
+          ],
+          MAX_DIFF_BYTES,
+        ),
+      ])
+    : await Promise.all([
+        runGitCapped(
+          mirror,
+          ["show", "--name-only", "--no-color", "--format=", att.commitRef],
+          MAX_FILES_BYTES,
+        ),
+        runGitCapped(
+          mirror,
+          [
+            "show",
+            "--unified=3",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=",
+            att.commitRef,
+          ],
+          MAX_DIFF_BYTES,
+        ),
+      ]);
+  if (!diffRes.ok) {
+    return { ...empty, parentCommitRef: resolvedParentCommit };
+  }
   const files = filesRes.ok
     ? filesRes.stdout
         .split(/\r?\n/)
@@ -467,6 +555,7 @@ export async function getAttemptDiff(opts: {
     runId: att.runId,
     commitRef: att.commitRef,
     parentRef: att.parentId ?? null,
+    parentCommitRef: resolvedParentCommit,
     files,
     diffText: diffRes.stdout,
   };

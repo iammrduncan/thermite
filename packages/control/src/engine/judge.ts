@@ -1,4 +1,11 @@
-import type { GuardMetric, GuardOp, JobOutcome, MetricSpec, Verdict } from "@thermite/core/machine";
+import type {
+  GoalFrontierStage,
+  GuardMetric,
+  GuardOp,
+  JobOutcome,
+  MetricSpec,
+  Verdict,
+} from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import {
   type AABlock,
@@ -53,7 +60,14 @@ export type ResearchVerdictDetails = R<{
 type O5 = {
   goalChecks?: readonly GoalCheckOutcome[];
   reviewRequired?: boolean;
-  reviewStatus?: "passed" | "failed" | "pending";
+  reviewStatus?: "passed" | "failed" | "pending" | "skipped";
+  reviewGoalIds?: readonly string[];
+  buildPassed?: boolean;
+  checkPassed?: boolean;
+  blockedByBuild?: boolean;
+  goalStage?: GoalFrontierStage;
+  passedGoalIds?: readonly string[];
+  thresholdProximity?: number;
   researchDetails?: ResearchVerdictDetails;
 };
 export type JudgeEvalExtras = R<O4 & O5>;
@@ -300,6 +314,15 @@ function evalGoal(ctx: P.JudgeEvalContext & JudgeEvalExtras): Verdict {
         reviewRequired: revReq,
         reviewPassed: rOk,
         ...(ctx.reviewStatus ? { reviewStatus: ctx.reviewStatus } : {}),
+        ...(ctx.reviewGoalIds ? { reviewGoalIds: [...ctx.reviewGoalIds] } : {}),
+        ...(ctx.buildPassed !== undefined ? { buildPassed: ctx.buildPassed } : {}),
+        ...(ctx.checkPassed !== undefined ? { checkPassed: ctx.checkPassed } : {}),
+        ...(ctx.blockedByBuild !== undefined ? { blockedByBuild: ctx.blockedByBuild } : {}),
+        ...(ctx.goalStage !== undefined ? { goalStage: ctx.goalStage } : {}),
+        ...(ctx.passedGoalIds !== undefined ? { passedGoalIds: [...ctx.passedGoalIds] } : {}),
+        ...(ctx.thresholdProximity !== undefined
+          ? { thresholdProximity: ctx.thresholdProximity }
+          : {}),
       }
     : undefined;
   return {

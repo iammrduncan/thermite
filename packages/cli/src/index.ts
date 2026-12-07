@@ -187,7 +187,13 @@ export async function runCli(argv: readonly string[], ioArg?: F.CliIo): Promise<
     const gen = findGenerated(commands, g.rest);
     if (gen) {
       if (g.help) return ok(G.renderGeneratedHelp(gen.cmd));
-      return ok(F.formatOutput(await G.runGeneratedCommand(gen.cmd, gen.rest, ctx), ctx.json));
+      return ok(
+        G.formatGeneratedOutput(
+          gen.cmd,
+          await G.runGeneratedCommand(gen.cmd, gen.rest, ctx),
+          ctx.json,
+        ),
+      );
     }
     const grp = g.rest.length === 1 ? g.rest[0] : undefined;
     const gCmds = grp ? groups.get(grp) : undefined;

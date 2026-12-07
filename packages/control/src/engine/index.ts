@@ -1,5 +1,6 @@
 export * from "./advisors.ts";
 export * from "./bootstrap.ts";
+export * from "./diagnostics.ts";
 export * from "./judge.ts";
 export * from "./kb-bridge.ts";
 export * from "./live-buffer.ts";

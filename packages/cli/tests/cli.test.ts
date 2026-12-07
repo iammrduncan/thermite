@@ -2257,3 +2257,124 @@ test("CLI runtime parity: machines prune-cache, campaigns dry-run, runs confirm-
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("CLI attempts list defaults to order=desc, supports --order asc, and formats aborted/frontier/jobError cleanly (GOAL-14 / Gate 5 Q9)", async () => {
+  const seenUrls: string[] = [];
+  const sampleAttempts = [
+    {
+      attemptId: "att_3",
+      runId: "run_1",
+      laneId: "lane-1",
+      commitRef: "abcdef1234567890",
+      parentId: "att_2",
+      baseCommitRef: "2222222233333333",
+      summary: "infra interrupted",
+      status: "aborted",
+      promoted: false,
+      jobOutcome: "crash_infra",
+      abortedReason: "crash_infra: wall self-test failed",
+    },
+    {
+      attemptId: "att_2",
+      runId: "run_1",
+      laneId: "lane-1",
+      commitRef: "2222222233333333",
+      parentId: "att_1",
+      baseCommitRef: "1111111100000000",
+      summary: "build failed on sm70",
+      status: "judged",
+      promoted: false,
+      verdictOutcome: "invalid",
+      jobError: "nvcc error: undefined __hmma",
+      stepResults: [
+        {
+          id: "build",
+          kind: "build",
+          outcome: "invalid",
+          exitCode: 2,
+          durationMs: 4200,
+          error: "nvcc error: undefined __hmma",
+        },
+      ],
+    },
+    {
+      attemptId: "att_1",
+      runId: "run_1",
+      laneId: "lane-1",
+      commitRef: "1111111100000000",
+      baseCommitRef: "00000000aaaaaaaa",
+      summary: "partial goal pass",
+      status: "judged",
+      promoted: false,
+      verdictOutcome: "fail",
+      isFrontier: true,
+      frontierStage: "check_ok_partial_goals",
+    },
+  ];
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url.includes("/attempts/att_2/diff")) {
+      return new Response(
+        JSON.stringify({
+          attemptId: "att_2",
+          runId: "run_1",
+          commitRef: "2222222233333333",
+          parentRef: "att_1",
+          parentCommitRef: "00000000aaaaaaaa",
+          files: ["src/kernel.cu"],
+          diffText: "+// fix\n",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ attempts: sampleAttempts }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  // 1. Default `thermite attempts list run_1` passes order=desc and formats table cleanly
+  const textRes = await invokeCli(["attempts", "list", "run_1"], {
+    env: { THERMITE_URL: "http://127.0.0.1:8800" },
+    fetch: mockFetch,
+  });
+  assert.equal(textRes.code, 0, textRes.stderr);
+  assert.equal(ANSI_RE.test(textRes.stdout), false);
+  assert.ok(seenUrls[0]?.includes("order=desc"), `expected order=desc, got ${seenUrls[0]}`);
+  assert.match(textRes.stdout, /FRONTIER/);
+  assert.match(textRes.stdout, /frontier \(check_ok_partial_goals\)/);
+  assert.match(textRes.stdout, /aborted/);
+  assert.match(textRes.stdout, /crash_infra: wall self-test failed/);
+  assert.match(textRes.stdout, /nvcc error: undefined __hmma/);
+  assert.match(textRes.stdout, /att_2/);
+
+  // 2. Explicit `--order asc --json` overrides default and preserves full raw JSON
+  const ascJsonRes = await invokeCli(["attempts", "list", "run_1", "--order", "asc", "--json"], {
+    env: { THERMITE_URL: "http://127.0.0.1:8800" },
+    fetch: mockFetch,
+  });
+  assert.equal(ascJsonRes.code, 0, ascJsonRes.stderr);
+  assert.ok(seenUrls[1]?.includes("order=asc"), `expected order=asc, got ${seenUrls[1]}`);
+  const parsed = ascJsonRes.json as {
+    attempts: Array<{ attemptId: string; isFrontier?: boolean }>;
+  };
+  assert.equal(parsed.attempts.length, 3);
+  assert.equal(parsed.attempts[2]?.isFrontier, true);
+
+  // 3. `thermite attempts diff run_1 att_2 --compare-to epoch_base --json`
+  const diffRes = await invokeCli(
+    ["attempts", "diff", "run_1", "att_2", "--compare-to", "epoch_base", "--json"],
+    {
+      env: { THERMITE_URL: "http://127.0.0.1:8800" },
+      fetch: mockFetch,
+    },
+  );
+  assert.equal(diffRes.code, 0, diffRes.stderr);
+  assert.ok(
+    seenUrls[2]?.includes("compareTo=epoch_base"),
+    `expected compareTo=epoch_base, got ${seenUrls[2]}`,
+  );
+  assert.equal((diffRes.json as { parentCommitRef?: string }).parentCommitRef, "00000000aaaaaaaa");
+});

@@ -330,14 +330,8 @@ export type EventListItem = Readonly<{
   machineId: S | null;
   payload: Record<S, unknown>;
 }>;
-export type AttemptDiffResult = Readonly<{
-  attemptId: S;
-  runId: S;
-  commitRef: S;
-  parentRef: S | null;
-  files: readonly S[];
-  diffText: S;
-}>;
+export type AttemptDiffCompareTo = NonNullable<InputOf<"attempts.diff">["compareTo"]>;
+export type AttemptDiffResult = OutputOf<"attempts.diff">;
 export type RunDirectiveItem = NonNullable<RunDetail["directives"]>[number];
 export type AddDirectiveInput = Readonly<{
   kind: "avoid" | "focus" | "constraint";
@@ -518,8 +512,16 @@ export const listEvents = (params?: {
     ...(params?.sinceSeq !== undefined ? { sinceSeq: params.sinceSeq } : {}),
     ...(params?.limit !== undefined ? { limit: params.limit } : {}),
   });
-export const getAttemptDiff = (runId: S, attemptId: S): Promise<AttemptDiffResult> =>
-  createAppClient().call("attempts.diff", { runId, attemptId });
+export const getAttemptDiff = (
+  runId: S,
+  attemptId: S,
+  compareTo?: AttemptDiffCompareTo,
+): Promise<AttemptDiffResult> =>
+  createAppClient().call("attempts.diff", {
+    runId,
+    attemptId,
+    ...(compareTo ? { compareTo } : {}),
+  });
 export const getRunCampaign = (runId: S, includeHistory?: B): Promise<RunCampaignInfo> =>
   createAppClient().call("runs.get_campaign", {
     runId,

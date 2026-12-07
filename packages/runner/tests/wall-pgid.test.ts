@@ -46,7 +46,8 @@ test("spawnInProcessGroup streams LIVE chunks, bounds maxOutputBytes, and kills 
   assert.equal(bounded.timedOut, false);
   assert.equal(bounded.cancelled, false);
   assert.equal(bounded.killedFor, undefined);
-  assert.equal(bounded.stdout.length, 64);
+  assert.ok(Buffer.byteLength(bounded.stdout, "utf8") <= 64);
+  assert.match(bounded.stdout, /^A+\n… \d+ bytes omitted …\nA+$/);
   assert.equal(bounded.stderr, "err!");
   assert.ok(chunks.some((c) => c.stream === "stdout" && c.data.includes("A")));
   assert.ok(chunks.some((c) => c.stream === "stderr" && c.data.includes("err!")));

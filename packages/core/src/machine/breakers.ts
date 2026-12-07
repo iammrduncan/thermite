@@ -100,7 +100,7 @@ export function evaluateJobOutcomeBreakers(ctx: BreakerCtx, i: JobIn) {
     if (S.isTerminalRun(run)) return { run, machine: m, syntheticNeeds: needs, effects };
     if (run.infraCrashStreak) run = { ...run, infraCrashStreak: 0 };
   }
-  if (lid && (ev.outcome === "invalid" || ev.outcome === "ok")) {
+  if (lid && job.kind !== "worker_preview" && (ev.outcome === "invalid" || ev.outcome === "ok")) {
     const existed = run.lanes[lid] !== undefined;
     const lane = S.ensureLane(run, lid);
     if (ev.outcome === "ok") {
@@ -307,18 +307,36 @@ export function evaluateAuditFinding(ctx: BreakerCtx, r0: S.RunState, ev: AdvEv)
   if (!tid || !f || (f.kind !== "defect" && f.kind !== "gaming")) return { run };
   const a = ctx.state.attempts[tid];
   if (!a || a.runId !== run.runId || S.isTerminalAttemptStatus(a.status)) return { run };
-  if (
-    a.pendingNeedId !== undefined ||
-    S.hasOpenNeed(ctx.state, run.runId, "audit_hold", { attemptId: tid })
-  ) {
+  // Strict 3-state separation (GOAL-12 / REQ-092): audit_hold fires ONLY on promotion-eligible verdicts.
+  const outcome = a.verdict?.outcome;
+  if (outcome !== "pass" && outcome !== "improve") return { run };
+  const scope: T.NeedScope = a.laneId ? { attemptId: tid, laneId: a.laneId } : { attemptId: tid };
+  const hasExistingHold = Object.values(ctx.state.needs).some(
+    (n) =>
+      n.status === "open" &&
+      n.runId === run.runId &&
+      n.kind === "audit_hold" &&
+      n.scope.attemptId === tid,
+  );
+  if (a.pendingNeedId !== undefined || hasExistingHold) {
     return { run };
   }
   const summary = `Auditor flagged ${f.kind} on attempt ${tid}: ${f.summary}`;
   const { runId } = run;
-  const meta = { runId, kind: "audit_hold" as const, scope: { attemptId: tid }, summary };
+  const meta = { runId, kind: "audit_hold" as const, scope, summary };
   const syn = createSyntheticNeed(meta, ctx.nextSeq(), ctx.now);
   const attempt: S.AttemptState = { ...a, status: "held", pendingNeedId: syn.need.needId };
-  return { run, attempt, syntheticNeed: syn };
+  const pausedRun: S.RunState = a.laneId
+    ? {
+        ...run,
+        lanes: S.put(run.lanes, a.laneId, {
+          ...S.ensureLane(run, a.laneId),
+          status: "paused",
+          pauseReason: "audit_hold",
+        }),
+      }
+    : run;
+  return { run: pausedRun, replayRun: run, attempt, syntheticNeed: syn };
 }
 
 export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
@@ -335,6 +353,7 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
     const { runId } = run;
     const action = S.resolveBreakerConfig(run.config).onAuditTimeout;
     const rem = { ...run.pendingAudits };
+    let nextLanes = run.lanes;
     for (const audit of expired) {
       const attemptId = audit.targetId;
       delete rem[attemptId];
@@ -355,26 +374,41 @@ export function evaluateAuditTimeouts(state: S.ControlState, now: number) {
       }
       const a = attempts[attemptId];
       if (a && a.runId === runId && S.isTerminalAttemptStatus(a.status)) continue;
-      if (
-        (a && a.runId === runId && a.pendingNeedId !== undefined) ||
-        S.hasOpenNeed(state, runId, "audit_timeout", { attemptId })
-      ) {
+      const hasExistingTimeout = Object.values(needs).some(
+        (n) =>
+          n.status === "open" &&
+          n.runId === runId &&
+          n.kind === "audit_timeout" &&
+          n.scope.attemptId === attemptId,
+      );
+      if ((a && a.runId === runId && a.pendingNeedId !== undefined) || hasExistingTimeout) {
         continue;
       }
       seq += 1;
       const summary = `Audit timed out for attempt ${attemptId}; owner decision required`;
-      const meta = { runId, kind: "audit_timeout" as const, scope: { attemptId }, summary };
+      const laneId = a && a.runId === runId ? a.laneId : undefined;
+      const scope: T.NeedScope = laneId ? { attemptId, laneId } : { attemptId };
+      const meta = { runId, kind: "audit_timeout" as const, scope, summary };
       const syn = createSyntheticNeed(meta, seq, now);
       const { needId } = syn.need;
       needs = S.put(needs, needId, syn.need);
       const st: StoredEvent = { seq: syn.seq, at: now, event: syn.event };
       stored.push(st);
       pubs.push(buildEventPublishEffect(st, runId));
-      if (a && a.runId === runId)
+      if (a && a.runId === runId) {
         attempts = S.put(attempts, attemptId, { ...a, status: "held", pendingNeedId: needId });
+        if (laneId) {
+          const curLane = nextLanes[laneId] ?? S.ensureLane(run, laneId);
+          nextLanes = S.put(nextLanes, laneId, {
+            ...curLane,
+            status: "paused",
+            pauseReason: "audit_timeout",
+          });
+        }
+      }
       live.push(runLive(run, "need", { type: "audit.timeout", attemptId, action, needId }));
     }
-    runs = S.put(runs, runId, { ...run, pendingAudits: rem });
+    runs = S.put(runs, runId, { ...run, pendingAudits: rem, lanes: nextLanes });
   }
   if (!changed) return { state, effects: [] as readonly Effect[] };
   const next: S.ControlState = { ...state, seq, runs, attempts, needs };

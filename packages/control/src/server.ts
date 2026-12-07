@@ -39,6 +39,7 @@ import {
   type TestProviderInput,
   type TestProviderResult,
 } from "./door/index.ts";
+import { sanitizeJobStepResults } from "./engine/diagnostics.ts";
 import { RunLiveBuffer } from "./engine/live-buffer.ts";
 import { createGitHttpHandler, createJobTokenStore, type JobTokenStore } from "./git-http.ts";
 import { createKnowledgeStore, type KnowledgeStore } from "./kb/index.ts";
@@ -460,6 +461,7 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
   };
   const MAX_PREPARE_PARTIAL_BYTES = 16_384;
   const prepareThrottle = new Map<S, PrepareThrottleEntry>();
+  const seenControlLaneJobs = new Set<S>();
   if (bus) {
     const onJob = async (rawMsg: B.JobResultMessage) => {
       const normalized = opts.normalizeJobResult
@@ -486,14 +488,30 @@ export async function createControlServer(opts: ControlServerOptions): Promise<C
         }
       }
       const error = sanitizeJobError(rawError);
+      const stepResults = sanitizeJobStepResults(m.stepResults);
+      const { stepResults: _dropStepResults, ...mRest } = m;
       const ev = {
         type: "job.finished" as const,
-        ...m,
+        ...mRest,
         ...(error !== undefined ? { error } : {}),
+        ...(stepResults !== undefined ? { stepResults } : {}),
       };
       const res = await record.dispatch(ev);
       const persisted = res.effects.some((ef) => ef.kind === "persist_pg");
-      if (pluginHost && (!opts.executeEffect || !persisted)) {
+      const isUntrackedControlJob =
+        finishedJob === undefined &&
+        (m.jobId.startsWith("self_test:") ||
+          m.jobId.startsWith("prune_cache:") ||
+          m.jobId.startsWith("artifact_op:"));
+      const shouldEmitUntracked = isUntrackedControlJob && !seenControlLaneJobs.has(m.jobId);
+      if (shouldEmitUntracked) {
+        seenControlLaneJobs.add(m.jobId);
+        if (seenControlLaneJobs.size > 512) {
+          const oldest = seenControlLaneJobs.values().next().value;
+          if (oldest !== undefined) seenControlLaneJobs.delete(oldest);
+        }
+      }
+      if (pluginHost && ((persisted && !opts.executeEffect) || shouldEmitUntracked)) {
         await Promise.resolve()
           .then(() => pluginHost.emitEvent(ev))
           .catch(() => {});

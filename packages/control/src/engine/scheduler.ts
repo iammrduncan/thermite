@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { isPathBlockedByRuntime } from "@thermite/core/campaign";
+import { isPathBlockedByRuntime, parseCampaignYaml } from "@thermite/core/campaign";
 import { ThermiteError } from "@thermite/core/errors";
 import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
@@ -12,6 +12,7 @@ import {
   matchesEditablePaths,
   type WorktreeManager,
 } from "../walls/index.ts";
+import { sanitizeJobStepResults } from "./diagnostics.ts";
 import {
   type GoalCheckOutcome,
   type JudgeEvalExtras,
@@ -39,6 +40,7 @@ type JC3 = {
   rejudgeOf?: string;
   steps?: readonly M.JobStepSpec[];
   runtime?: M.CampaignRuntimeSpec;
+  timeoutMs?: number;
 };
 export type JobRunContext = R<JC1 & JC2 & JC3>;
 type JR1 = { outcome: M.JobOutcome; errorHash?: string; error?: string; metrics?: M.MetricSamples };
@@ -429,6 +431,7 @@ type TrialBase = TB1 &
     runSignal?: AbortSignal;
     specOverride?: M.ModelSpec;
     runtime?: M.CampaignRuntimeSpec;
+    timeoutMs?: number;
   };
 type MS1 = {
   snapshotDir: string;
@@ -444,6 +447,7 @@ type MSpec = MS1 & {
   secondaryMetrics?: readonly M.MetricSpec[];
   tertiaryMetrics?: readonly M.MetricSpec[];
   runtime?: M.CampaignRuntimeSpec;
+  timeoutMs?: number;
 };
 export type HillClimbAttemptRequest = R<TrialBase & MSpec>;
 type RJ1 = { runId: string; attemptId: string; reason: string; baselineCommitRef?: string };
@@ -585,6 +589,233 @@ export function evaluateThreshold(actual: number, op: ThresholdOp, expected: num
   if (op === "<=") return actual <= expected;
   if (op === ">") return actual > expected;
   return op === ">=" ? actual >= expected : actual === expected;
+}
+export type EvaluateGoalStepsInput = R<{
+  goals: readonly GoalCheckSpec[];
+  build?: string;
+  check?: string;
+  reviewPanel?: boolean;
+}>;
+export type EvaluatedGoalSteps = R<{
+  vOk: 0 | 1;
+  tOk: 0 | 1;
+  primary?: number;
+  goalChecks: GoalCheckOutcome[];
+  passedGoalIds: readonly string[];
+  buildPassed?: boolean;
+  checkPassed?: boolean;
+  blockedByBuild: boolean;
+  stage: M.GoalFrontierStage;
+  thresholdProximity: number;
+  stepAbortedOutcome?: Exclude<M.JobOutcome, "ok" | "invalid">;
+  reviewRequired: boolean;
+  reviewGoalIds: readonly string[];
+}>;
+export function buildGoalStepSpecs(
+  req: R<{ build?: string; check?: string; goals: readonly GoalCheckSpec[] }>,
+): M.JobStepSpec[] {
+  const buildCmd = req.build?.trim() || "";
+  const checkCmd = req.check?.trim() || "";
+  return [
+    ...(buildCmd ? [{ id: "build", kind: "build" as const, command: ["sh", "-c", buildCmd] }] : []),
+    ...(checkCmd ? [{ id: "check", kind: "check" as const, command: ["sh", "-c", checkCmd] }] : []),
+    ...req.goals.map((g) => ({
+      id: g.id,
+      kind: "goal" as const,
+      command: ["sh", "-c", g.run],
+      ...(g.metric ? { metric: g.metric } : {}),
+    })),
+  ];
+}
+export function evaluateGoalSteps(
+  req: EvaluateGoalStepsInput,
+  res: JobRunResult,
+): EvaluatedGoalSteps {
+  let vOk: 0 | 1 = 1;
+  let tOk: 0 | 1 = 1;
+  let primary: number | undefined;
+  const goalChecks: GoalCheckOutcome[] = [];
+  const passedGoalIds: string[] = [];
+  const stepResults = res.stepResults;
+  const buildStep = stepResults?.find((sr) => sr.kind === "build");
+  const checkStep = stepResults?.find((sr) => sr.kind === "check");
+  const buildPassed = buildStep !== undefined ? buildStep.outcome === "ok" : undefined;
+  const checkPassed = checkStep !== undefined ? checkStep.outcome === "ok" : undefined;
+  const blockedByBuild = buildPassed === false;
+  const abortedStep = stepResults?.find(
+    (sr) => sr.outcome === "crash_infra" || sr.outcome === "cancelled" || sr.outcome === "timeout",
+  );
+  const stepAbortedOutcome = abortedStep
+    ? (abortedStep.outcome as Exclude<M.JobOutcome, "ok" | "invalid">)
+    : undefined;
+
+  if (stepResults?.length) {
+    const failedPre =
+      buildStep && buildStep.outcome !== "ok"
+        ? buildStep
+        : checkStep && checkStep.outcome !== "ok"
+          ? checkStep
+          : undefined;
+    if (failedPre) vOk = 0;
+    const byGoalId = new Map<string, M.JobStepResult>();
+    for (const sr of stepResults) {
+      if (sr.kind === "goal") byGoalId.set(sr.id, sr);
+    }
+    for (const g of req.goals) {
+      const sr = byGoalId.get(g.id);
+      let passed = false;
+      let actual: number | undefined;
+      let detail: string | undefined;
+      let jobOutcome: M.JobOutcome = res.outcome;
+      if (!sr) {
+        vOk = 0;
+        jobOutcome = failedPre ? "invalid" : res.outcome;
+        const preErr = failedPre ? M.sanitizeJobError(failedPre.error, 120) : undefined;
+        detail = failedPre
+          ? `Skipped: ${failedPre.kind} failed${preErr ? ` (${preErr})` : ""}`.slice(0, 200)
+          : `Job ${res.outcome}`.slice(0, 200);
+      } else if (sr.outcome === "skipped") {
+        vOk = 0;
+        jobOutcome = "invalid";
+        const preErr = failedPre
+          ? M.sanitizeJobError(failedPre.error, 140)
+          : M.sanitizeJobError(res.error, 140);
+        detail = failedPre
+          ? `Skipped: ${failedPre.kind} failed${preErr ? ` (${preErr})` : ""}`.slice(0, 220)
+          : (sr.detail ?? `Skipped: build/check failed${preErr ? ` (${preErr})` : ""}`).slice(
+              0,
+              220,
+            );
+      } else {
+        jobOutcome = sr.outcome;
+        const vPass = sr.outcome === "ok";
+        if (!vPass) vOk = 0;
+        let tPass = true;
+        if (g.metric && g.op && g.value !== undefined) {
+          const val = sr.metrics?.extra?.[g.metric] ?? sr.metrics?.primary ?? Number.NaN;
+          if (Number.isFinite(val)) {
+            actual = val;
+            if (primary === undefined) primary = val;
+          }
+          tPass = evaluateThreshold(val, g.op, g.value);
+          if (!tPass) tOk = 0;
+        }
+        passed = vPass && tPass;
+        const errText = M.sanitizeJobError(sr.error, 140);
+        const hashTag = sr.errorHash
+          ? ` (${errText && sr.errorHash.length > 16 ? sr.errorHash.slice(0, 12) : sr.errorHash})`
+          : "";
+        detail = !vPass
+          ? (sr.detail ?? `Step ${sr.outcome}${errText ? `: ${errText}` : ""}${hashTag}`).slice(
+              0,
+              200,
+            )
+          : !tPass
+            ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
+            : undefined;
+      }
+      if (passed) passedGoalIds.push(g.id);
+      if (goalChecks.length < 50) {
+        goalChecks.push({
+          goalId: g.id,
+          command: g.run.slice(0, 200),
+          jobOutcome,
+          passed,
+          ...(g.metric ? { metric: g.metric } : {}),
+          ...(g.op ? { op: g.op } : {}),
+          ...(g.value !== undefined ? { target: g.value } : {}),
+          ...(actual !== undefined ? { actual } : {}),
+          ...(detail ? { detail } : {}),
+        });
+      }
+    }
+  } else {
+    // Backwards-compatible mapping when a test mock runJob returns flat JobRunResult without stepResults.
+    const vPass = res.outcome === "ok" && res.passed !== false;
+    if (!vPass) vOk = 0;
+    const errText = M.sanitizeJobError(res.error, 140);
+    const hashTag = res.errorHash
+      ? ` (${errText && res.errorHash.length > 16 ? res.errorHash.slice(0, 12) : res.errorHash})`
+      : "";
+    for (const g of req.goals) {
+      let [actual, tPass] = [undefined as number | undefined, true];
+      if (g.metric && g.op && g.value !== undefined) {
+        const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
+        if (Number.isFinite(val)) {
+          actual = val;
+          if (primary === undefined) primary = val;
+        }
+        tPass = evaluateThreshold(val, g.op, g.value);
+        if (!tPass) tOk = 0;
+      }
+      const passed = vPass && tPass;
+      if (passed) passedGoalIds.push(g.id);
+      const detail = !vPass
+        ? `Job ${res.outcome}${errText ? `: ${errText}` : ""}${hashTag}`.slice(0, 200)
+        : !tPass
+          ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
+          : undefined;
+      if (goalChecks.length < 50) {
+        goalChecks.push({
+          goalId: g.id,
+          command: g.run.slice(0, 200),
+          jobOutcome: res.outcome,
+          passed,
+          ...(g.metric ? { metric: g.metric } : {}),
+          ...(g.op ? { op: g.op } : {}),
+          ...(g.value !== undefined ? { target: g.value } : {}),
+          ...(actual !== undefined ? { actual } : {}),
+          ...(detail ? { detail } : {}),
+        });
+      }
+      if (
+        res.outcome === "crash_infra" ||
+        res.outcome === "cancelled" ||
+        res.outcome === "timeout"
+      ) {
+        break;
+      }
+    }
+  }
+
+  const canonicalPassed = M.canonicalizeGoalMask(passedGoalIds);
+  const thresholdProximity = M.computeGoalThresholdProximity(goalChecks);
+  const stage: M.GoalFrontierStage = blockedByBuild
+    ? "build_fail"
+    : checkPassed === false
+      ? "build_ok_check_fail"
+      : vOk === 1 && tOk === 1 && req.goals.length > 0
+        ? "all_det_pass"
+        : "check_ok_partial_goals";
+  const reviewGoalIds = req.reviewPanel
+    ? req.goals.map((g) => g.id)
+    : req.goals.filter((g) => g.review).map((g) => g.id);
+  const reviewRequired = reviewGoalIds.length > 0;
+
+  return {
+    vOk,
+    tOk,
+    ...(primary !== undefined ? { primary } : {}),
+    goalChecks,
+    passedGoalIds: canonicalPassed,
+    ...(buildPassed !== undefined ? { buildPassed } : {}),
+    ...(checkPassed !== undefined ? { checkPassed } : {}),
+    blockedByBuild,
+    stage,
+    thresholdProximity,
+    ...(stepAbortedOutcome !== undefined ? { stepAbortedOutcome } : {}),
+    reviewRequired,
+    reviewGoalIds,
+  };
+}
+function extractManifestTimeoutMs(campaignYaml: string | undefined): number | undefined {
+  if (!campaignYaml) return undefined;
+  try {
+    const t = parseCampaignYaml(campaignYaml).manifest?.limits?.timeoutMs;
+    return typeof t === "number" && Number.isFinite(t) && t > 0 ? Math.round(t) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 export function aggregateModelUsage(events: readonly P.HarnessEvent[]): M.UsageTotals | undefined {
   let total: M.UsageTotals | undefined;
@@ -1079,14 +1310,43 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     }
     return { events, text, turnEnd, provenance, usage, abortedBySwitch: sw(turnEnd) };
   }
+  async function abortIfSubmitted(
+    runId: string,
+    attemptId: string | undefined,
+    laneId: string | undefined,
+    outcome: Exclude<M.JobOutcome, "ok" | "invalid">,
+    reason: string,
+    jobId?: string,
+  ) {
+    if (!attemptId) return;
+    const att = st().attempts[attemptId];
+    if (!att || att.runId !== runId || att.status !== "submitted") return;
+    await dispatch({
+      type: "attempt.aborted",
+      runId,
+      attemptId,
+      laneId: laneId ?? att.laneId,
+      ...(jobId !== undefined ? { jobId } : {}),
+      outcome,
+      reason,
+    });
+  }
   async function execJob(spec: JobIn, machineId: string, ctx: JobRunContext) {
     let jobId = `job:${spec.runId}:${++jobSeq}`;
     while (st().jobs[jobId]) {
       jobId = `job:${spec.runId}:${++jobSeq}`;
     }
-    const timeoutMs =
-      st().runs[spec.runId]?.config.defaultJobTimeoutMs ??
+    const run = st().runs[spec.runId];
+    const manifestTimeoutMs = extractManifestTimeoutMs(run?.campaignYaml);
+    const rawTimeoutMs =
+      ctx.timeoutMs ??
+      manifestTimeoutMs ??
+      run?.config.defaultJobTimeoutMs ??
       M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
+    const timeoutMs =
+      typeof rawTimeoutMs === "number" && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+        ? Math.round(rawTimeoutMs)
+        : M.DEFAULT_BREAKER_CONFIG.defaultJobTimeoutMs;
     const deadlineAt = now() + timeoutMs;
     const dispRes = await dispatch({
       type: "job.dispatched",
@@ -1110,6 +1370,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
               : m.status !== "online"
                 ? `Machine "${machineId}" is ${m.status}`
                 : `Job "${jobId}" dispatch rejected`;
+      if (!spec.rejudgeOf && spec.kind !== "worker_preview") {
+        await abortIfSubmitted(spec.runId, spec.attemptId, spec.laneId, "crash_infra", reason);
+      }
       return { outcome: "crash_infra" as const, passed: false, error: reason };
     }
     const base = { type: "job.finished" as const, jobId, machineId, runId: spec.runId };
@@ -1118,7 +1381,12 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       res = await deps.runJob({ ...spec, jobId, deadlineAt }, ctx);
     } catch (err) {
       if (st().jobs[jobId]?.status !== "finished") {
-        await dispatch({ ...base, outcome: "cancelled" });
+        const errText = M.sanitizeJobError(err instanceof Error ? err.message : String(err));
+        await dispatch({
+          ...base,
+          outcome: "cancelled",
+          ...(errText !== undefined ? { error: errText } : {}),
+        });
       }
       throw err;
     }
@@ -1129,9 +1397,10 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       artifactsDigest,
       runtimeImageDigest,
       runtimeCacheHit,
-      stepResults,
+      stepResults: rawStepResults,
     } = res;
     const error = M.sanitizeJobError(res.error);
+    const stepResults = sanitizeJobStepResults(rawStepResults);
     if (st().jobs[jobId]?.status !== "finished") {
       await dispatch({
         ...base,
@@ -1145,7 +1414,11 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...(stepResults !== undefined ? { stepResults } : {}),
       });
     }
-    return error !== undefined ? { ...res, error } : res;
+    return {
+      ...res,
+      ...(error !== undefined ? { error } : {}),
+      ...(stepResults !== undefined ? { stepResults } : {}),
+    };
   }
   async function runWorkerTrial(req: TrialBase & { snapshotDir?: string }) {
     const { runId, laneId, attemptId, repoId, baseRef, parentId, editablePaths } = req;
@@ -1227,6 +1500,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...(runtimeManifest ? { manifest: runtimeManifest } : {}),
       };
       const commit = await commitTrialChanges(wt.worktreeDir, cOpts);
+      await deps.worktrees.pinAttemptRef?.(repoId, runId, attemptId, commit.commitRef);
       const summary = turn.text.trim() || `Submitted ${attemptId}`;
       const sub = { type: "attempt.submitted" as const, runId, laneId, attemptId, parentId };
       const uOpt = turn.usage && turn.usage.calls > 0 ? { usage: turn.usage } : {};
@@ -1234,6 +1508,8 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       await dispatch({
         ...sub,
         commitRef: commit.commitRef,
+        baseCommitRef: wt.baseCommit,
+        changedFiles: commit.changedFiles,
         summary,
         model: turn.provenance,
         ...uOpt,
@@ -1285,9 +1561,20 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     if (deps.awaitPendingAudit) {
       await deps.awaitPendingAudit(runId, attemptId);
     }
-    const att = st().attempts[attemptId];
-    const held = att?.status === "held" || att?.pendingNeedId !== undefined;
-    const wantPromote = !rejudgeOf && Boolean(on && verdict.outcome === on && !held);
+    const curState = st();
+    const curRun = curState.runs[runId];
+    const att = curState.attempts[attemptId];
+    const held =
+      att?.status === "held" ||
+      att?.pendingNeedId !== undefined ||
+      curRun?.pendingAudits[attemptId] !== undefined;
+    const blockedByGoalPromotion =
+      curRun?.mode === "goal" &&
+      (curRun.championAttemptId !== undefined ||
+        (curRun.promotionSweepInFlightAttemptId !== undefined &&
+          curRun.promotionSweepInFlightAttemptId !== attemptId));
+    const wantPromote =
+      !rejudgeOf && Boolean(on && verdict.outcome === on && !held && !blockedByGoalPromotion);
     if (wantPromote) {
       const pEv = { type: "attempt.promoted" as const, runId, attemptId, commitRef: ref };
       await dispatch({ ...pEv, metricDelta: verdict.metricDelta ?? 0, actor });
@@ -1344,6 +1631,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           role,
           rejudgeOf,
           ...(opts.runtime ? { runtime: opts.runtime } : {}),
+          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         };
         const res = await execJob({ ...jBase, commitRef }, machineId, c);
         if (res.runtimeImageDigest !== undefined) {
@@ -1444,6 +1732,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         caseName,
         rejudgeOf,
         ...(opts.runtime ? { runtime: opts.runtime } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       };
       const h = await execJob({ ...jBase, commitRef }, machineId, c);
       if (h.runtimeImageDigest !== undefined) {
@@ -1505,6 +1794,19 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       const b1 = { attemptId, commitRef: commit.commitRef, blockSchedule: meas.schedule };
       const tail = doneTail(turn.events, commit.changedFiles);
       if (!meas.ok) {
+        if (
+          meas.outcome === "crash_infra" ||
+          meas.outcome === "timeout" ||
+          meas.outcome === "cancelled"
+        ) {
+          await abortIfSubmitted(
+            runId,
+            attemptId,
+            req.laneId,
+            meas.outcome,
+            `Hill-climb measurement aborted (${meas.outcome})`,
+          );
+        }
         const f = { verdict: undefined as M.Verdict | undefined, promoted: false, held: false };
         return { ...b1, ...f, jobOutcome: meas.outcome, ...tail };
       }
@@ -1531,6 +1833,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         },
       );
       return { ...b1, ...res, ...tail };
+    } catch (err) {
+      await abortIfSubmitted(
+        req.runId,
+        req.attemptId,
+        req.laneId,
+        "crash_infra",
+        err instanceof Error ? err.message : String(err),
+      ).catch(() => undefined);
+      throw err;
     } finally {
       await wt.destroy();
     }
@@ -1613,22 +1924,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
     const fin = { type: "job.finished" as const, jobId: job.jobId, machineId, runId };
     if (mode === "goal") {
       const goals = req.goals ?? [];
-      const buildCmd = req.build?.trim() || "";
-      const checkCmd = req.check?.trim() || "";
-      const steps: M.JobStepSpec[] = [
-        ...(buildCmd
-          ? [{ id: "build", kind: "build" as const, command: ["sh", "-c", buildCmd] }]
-          : []),
-        ...(checkCmd
-          ? [{ id: "check", kind: "check" as const, command: ["sh", "-c", checkCmd] }]
-          : []),
-        ...goals.map((g) => ({
-          id: g.id,
-          kind: "goal" as const,
-          command: ["sh", "-c", g.run],
-          ...(g.metric ? { metric: g.metric } : {}),
-        })),
-      ];
+      const steps = buildGoalStepSpecs({ build: req.build, check: req.check, goals });
       let res: JobRunResult;
       try {
         assertDevicesDrained(st(), machineId, job.deviceIds);
@@ -1650,6 +1946,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             rejudgeOf: attemptId,
             ...(steps.length ? { steps } : {}),
             ...(req.runtime ? { runtime: req.runtime } : {}),
+            ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
           },
         );
       } catch (err) {
@@ -1658,31 +1955,83 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         }
         throw err;
       }
+      const sanitizedSteps = sanitizeJobStepResults(res.stepResults);
       if (st().jobs[job.jobId]?.status !== "finished") {
-        await dispatch({ ...fin, outcome: res.outcome === "ok" ? "ok" : res.outcome });
+        await dispatch({
+          ...fin,
+          outcome: res.outcome === "ok" ? "ok" : res.outcome,
+          ...(res.error !== undefined ? { error: M.sanitizeJobError(res.error) } : {}),
+          ...(sanitizedSteps !== undefined ? { stepResults: sanitizedSteps } : {}),
+        });
       }
+      const evalRes = evaluateGoalSteps(
+        { goals, build: req.build, check: req.check, reviewPanel: req.reviewPanel },
+        sanitizedSteps !== undefined ? { ...res, stepResults: sanitizedSteps } : res,
+      );
       if (
         res.outcome === "crash_infra" ||
         res.outcome === "cancelled" ||
-        res.outcome === "timeout"
+        res.outcome === "timeout" ||
+        evalRes.stepAbortedOutcome !== undefined
       ) {
-        throw new ThermiteError("INTERNAL", `Goal rejudge failed: ${res.outcome}`);
+        const failOutcome = evalRes.stepAbortedOutcome ?? res.outcome;
+        throw new ThermiteError("INTERNAL", `Goal rejudge failed: ${failOutcome}`);
       }
-      const vOk = res.outcome === "ok" && res.passed !== false ? 1 : 0;
-      let tOk = 1;
-      let primary: number | undefined;
-      for (const g of goals) {
-        if (g.metric && g.op && g.value !== undefined) {
-          const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
-          if (Number.isFinite(val)) primary = val;
-          if (!evaluateThreshold(val, g.op, g.value)) tOk = 0;
+      const cm: Record<string, number> = {
+        verifiersPassed: evalRes.vOk,
+        thresholdsPassed: evalRes.tOk,
+      };
+      let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
+      if (evalRes.reviewRequired && evalRes.vOk === 1 && evalRes.tOk === 1) {
+        const revRun = st().runs[runId];
+        const dl =
+          now() + (revRun ? M.resolveBreakerConfig(revRun.config).auditTimeoutMs : 300_000);
+        const ef = { kind: "trigger_advisor" as const, runId, role: "reviewer" as const };
+        const e2 = { targetId: attemptId, reason: "goal_review_panel", deadlineAt: dl };
+        const out = deps.onAdvisor ? await deps.onAdvisor({ ...ef, ...e2 }, st()) : null;
+        if (out) {
+          const a = { type: "advisor.completed" as const, runId, role: "reviewer" as const };
+          await dispatch({ ...a, targetId: attemptId, ...out });
+          if (deps.onRecordAdvisor) {
+            await Promise.resolve(
+              deps.onRecordAdvisor({
+                runId,
+                role: "reviewer",
+                targetId: attemptId,
+                reason: "goal_review_panel",
+                finding: out.finding,
+                directives: out.directives,
+              }),
+            ).catch(() => undefined);
+          }
         }
+        const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
+        reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
+        Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
+      } else if (evalRes.reviewRequired) {
+        reviewStatus = "skipped";
+        Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
       }
-      const cm: Record<string, number> = { verifiersPassed: vOk, thresholdsPassed: tOk };
-      if (primary !== undefined) cm.primary = primary;
+      if (evalRes.primary !== undefined) cm.primary = evalRes.primary;
       const { verdict } = await judgeAndPromote(
         judge,
-        { runId, attemptId, mode: "goal", rejudgeOf: attemptId, candidateMetrics: cm },
+        {
+          runId,
+          attemptId,
+          mode: "goal",
+          rejudgeOf: attemptId,
+          candidateMetrics: cm,
+          goalChecks: evalRes.goalChecks,
+          reviewRequired: evalRes.reviewRequired,
+          ...(reviewStatus ? { reviewStatus } : {}),
+          reviewGoalIds: evalRes.reviewGoalIds,
+          ...(evalRes.buildPassed !== undefined ? { buildPassed: evalRes.buildPassed } : {}),
+          ...(evalRes.checkPassed !== undefined ? { checkPassed: evalRes.checkPassed } : {}),
+          blockedByBuild: evalRes.blockedByBuild,
+          goalStage: evalRes.stage,
+          passedGoalIds: evalRes.passedGoalIds,
+          thresholdProximity: evalRes.thresholdProximity,
+        },
         prev.commitRef,
         undefined,
         {
@@ -1752,9 +2101,9 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
       };
     const { wt, turn, commit } = trial;
     try {
-      let [vOk, tOk, primary] = [1, 1, undefined as number | undefined];
-      const goalChecks: GoalCheckOutcome[] = [];
+      let evalRes: EvaluatedGoalSteps | undefined;
       let abortedOutcome: M.JobOutcome | null = null;
+      let abortReason = "Goal execution aborted";
       let runtimeImageDigest: string | undefined;
       let runtimeCacheHit: boolean | undefined;
 
@@ -1764,24 +2113,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         preRun.advisorsPaused ||
         !M.isMachineEligible(st().machines[machineId])
       ) {
-        abortedOutcome = "crash_infra";
+        abortedOutcome = preRun?.status !== "running" ? "cancelled" : "crash_infra";
+        abortReason =
+          preRun?.status !== "running"
+            ? `Run status is ${preRun?.status ?? "missing"} before dispatch`
+            : preRun.advisorsPaused
+              ? "Run advisors paused before dispatch"
+              : `Machine "${machineId}" is ineligible before dispatch`;
       } else {
         const buildCmd = req.build?.trim() || "";
         const checkCmd = req.check?.trim() || "";
-        const steps: M.JobStepSpec[] = [
-          ...(buildCmd
-            ? [{ id: "build", kind: "build" as const, command: ["sh", "-c", buildCmd] }]
-            : []),
-          ...(checkCmd
-            ? [{ id: "check", kind: "check" as const, command: ["sh", "-c", checkCmd] }]
-            : []),
-          ...req.goals.map((g) => ({
-            id: g.id,
-            kind: "goal" as const,
-            command: ["sh", "-c", g.run],
-            ...(g.metric ? { metric: g.metric } : {}),
-          })),
-        ];
+        const steps = buildGoalStepSpecs({ build: buildCmd, check: checkCmd, goals: req.goals });
         const singleGoalCompat =
           req.goals.length === 1 && !buildCmd && !checkCmd ? req.goals[0] : undefined;
         const j1 = {
@@ -1797,6 +2139,7 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           role: "goal_check" as const,
           steps,
           ...(req.runtime ? { runtime: req.runtime } : {}),
+          ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
           ...(singleGoalCompat
             ? { goalId: singleGoalCompat.id, command: singleGoalCompat.run }
             : {}),
@@ -1805,139 +2148,17 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         runtimeImageDigest = res.runtimeImageDigest;
         runtimeCacheHit = res.runtimeCacheHit;
 
-        const stepResults = res.stepResults;
-        if (stepResults?.length) {
-          const buildStep = stepResults.find((sr) => sr.kind === "build");
-          const checkStep = stepResults.find((sr) => sr.kind === "check");
-          const failedPre =
-            buildStep && buildStep.outcome !== "ok"
-              ? buildStep
-              : checkStep && checkStep.outcome !== "ok"
-                ? checkStep
-                : undefined;
-          if (failedPre) vOk = 0;
-          const byGoalId = new Map<string, M.JobStepResult>();
-          for (const sr of stepResults) {
-            if (sr.kind === "goal") byGoalId.set(sr.id, sr);
-          }
-          for (const g of req.goals) {
-            const sr = byGoalId.get(g.id);
-            let passed = false;
-            let actual: number | undefined;
-            let detail: string | undefined;
-            let jobOutcome: M.JobOutcome = res.outcome;
-            if (!sr) {
-              vOk = 0;
-              jobOutcome = failedPre ? "invalid" : res.outcome;
-              const preErr = failedPre ? M.sanitizeJobError(failedPre.error, 120) : undefined;
-              detail = failedPre
-                ? `Skipped: ${failedPre.kind} failed${preErr ? ` (${preErr})` : ""}`.slice(0, 200)
-                : `Job ${res.outcome}`.slice(0, 200);
-            } else if (sr.outcome === "skipped") {
-              vOk = 0;
-              jobOutcome = "invalid";
-              const preErr = failedPre
-                ? M.sanitizeJobError(failedPre.error, 140)
-                : M.sanitizeJobError(res.error, 140);
-              detail = failedPre
-                ? `Skipped: ${failedPre.kind} failed${preErr ? ` (${preErr})` : ""}`.slice(0, 220)
-                : (sr.detail ?? `Skipped: build/check failed${preErr ? ` (${preErr})` : ""}`).slice(
-                    0,
-                    220,
-                  );
-            } else {
-              jobOutcome = sr.outcome;
-              const vPass = sr.outcome === "ok";
-              if (!vPass) vOk = 0;
-              let tPass = true;
-              if (g.metric && g.op && g.value !== undefined) {
-                const val = sr.metrics?.extra?.[g.metric] ?? sr.metrics?.primary ?? Number.NaN;
-                if (Number.isFinite(val)) [primary, actual] = [val, val];
-                tPass = evaluateThreshold(val, g.op, g.value);
-                if (!tPass) tOk = 0;
-              }
-              passed = vPass && tPass;
-              const errText = M.sanitizeJobError(sr.error, 140);
-              const hashTag = sr.errorHash
-                ? ` (${errText && sr.errorHash.length > 16 ? sr.errorHash.slice(0, 12) : sr.errorHash})`
-                : "";
-              detail = !vPass
-                ? (
-                    sr.detail ?? `Step ${sr.outcome}${errText ? `: ${errText}` : ""}${hashTag}`
-                  ).slice(0, 200)
-                : !tPass
-                  ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
-                  : undefined;
-            }
-            if (goalChecks.length < 50) {
-              goalChecks.push({
-                goalId: g.id,
-                command: g.run.slice(0, 200),
-                jobOutcome,
-                passed,
-                ...(g.metric ? { metric: g.metric } : {}),
-                ...(g.op ? { op: g.op } : {}),
-                ...(g.value !== undefined ? { target: g.value } : {}),
-                ...(actual !== undefined ? { actual } : {}),
-                ...(detail ? { detail } : {}),
-              });
-            }
-          }
-        } else {
-          // Backwards-compatible mapping when a test mock runJob returns flat JobRunResult without stepResults.
-          const vPass = res.outcome === "ok" && res.passed !== false;
-          if (!vPass) vOk = 0;
-          const errText = M.sanitizeJobError(res.error, 140);
-          const hashTag = res.errorHash
-            ? ` (${errText && res.errorHash.length > 16 ? res.errorHash.slice(0, 12) : res.errorHash})`
-            : "";
-          for (const g of req.goals) {
-            let [actual, tPass] = [undefined as number | undefined, true];
-            if (g.metric && g.op && g.value !== undefined) {
-              const val = res.metrics?.extra?.[g.metric] ?? res.metrics?.primary ?? Number.NaN;
-              if (Number.isFinite(val)) [primary, actual] = [val, val];
-              tPass = evaluateThreshold(val, g.op, g.value);
-              if (!tPass) tOk = 0;
-            }
-            const passed = vPass && tPass;
-            const detail = !vPass
-              ? `Job ${res.outcome}${errText ? `: ${errText}` : ""}${hashTag}`.slice(0, 200)
-              : !tPass
-                ? `${g.metric}=${actual ?? "missing"} failed ${g.op} ${g.value}`.slice(0, 200)
-                : undefined;
-            if (goalChecks.length < 50) {
-              goalChecks.push({
-                goalId: g.id,
-                command: g.run.slice(0, 200),
-                jobOutcome: res.outcome,
-                passed,
-                ...(g.metric ? { metric: g.metric } : {}),
-                ...(g.op ? { op: g.op } : {}),
-                ...(g.value !== undefined ? { target: g.value } : {}),
-                ...(actual !== undefined ? { actual } : {}),
-                ...(detail ? { detail } : {}),
-              });
-            }
-            if (
-              res.outcome === "crash_infra" ||
-              res.outcome === "cancelled" ||
-              res.outcome === "timeout"
-            ) {
-              break;
-            }
-          }
-        }
+        evalRes = evaluateGoalSteps(
+          { goals: req.goals, build: buildCmd, check: checkCmd, reviewPanel: req.reviewPanel },
+          res,
+        );
 
         const postRun = st().runs[runId];
-        const stepAborted = stepResults?.some(
-          (sr) =>
-            sr.outcome === "crash_infra" || sr.outcome === "cancelled" || sr.outcome === "timeout",
-        );
         if (
           res.outcome === "crash_infra" ||
           res.outcome === "cancelled" ||
           res.outcome === "timeout" ||
-          stepAborted ||
+          evalRes.stepAbortedOutcome !== undefined ||
           !postRun ||
           postRun.status !== "running" ||
           postRun.advisorsPaused
@@ -1947,18 +2168,28 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
             res.outcome === "cancelled" ||
             res.outcome === "timeout"
               ? res.outcome
-              : stepAborted
-                ? (stepResults?.find(
-                    (sr) =>
-                      sr.outcome === "crash_infra" ||
-                      sr.outcome === "cancelled" ||
-                      sr.outcome === "timeout",
-                  )?.outcome as M.JobOutcome)
+              : evalRes.stepAbortedOutcome !== undefined
+                ? evalRes.stepAbortedOutcome
                 : res.outcome;
+          abortReason =
+            res.error ??
+            (postRun?.status !== "running"
+              ? `Run status changed to ${postRun?.status ?? "missing"}`
+              : postRun.advisorsPaused
+                ? "Run paused by infrastructure or advisor breaker"
+                : `Goal job ended with ${abortedOutcome}`);
         }
       }
       const tail = doneTail(turn.events, commit.changedFiles);
+      const goalChecks = evalRes?.goalChecks ?? [];
       if (abortedOutcome !== null) {
+        const abortEvOutcome: Exclude<M.JobOutcome, "ok" | "invalid"> =
+          abortedOutcome === "crash_infra" ||
+          abortedOutcome === "timeout" ||
+          abortedOutcome === "cancelled"
+            ? abortedOutcome
+            : "cancelled";
+        await abortIfSubmitted(runId, attemptId, laneId, abortEvOutcome, abortReason);
         return {
           attemptId,
           commitRef: commit.commitRef,
@@ -1970,12 +2201,38 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
           ...tail,
         };
       }
-      const reviewReq = Boolean(req.reviewPanel || req.goals.some((g) => g.review));
-      const cm: Record<string, number> = { verifiersPassed: vOk, thresholdsPassed: tOk };
-      let reviewStatus: "passed" | "failed" | "pending" | undefined;
-      if (reviewReq && vOk === 1 && tOk === 1) {
+      if (!evalRes) {
+        await abortIfSubmitted(runId, attemptId, laneId, "crash_infra", "Goal evaluation missing");
+        return {
+          attemptId,
+          commitRef: commit.commitRef,
+          verdict: undefined as M.Verdict | undefined,
+          promoted: false,
+          held: false,
+          jobOutcome: "crash_infra" as const,
+          goalChecks,
+          ...tail,
+        };
+      }
+      const checked = evalRes;
+      const cm: Record<string, number> = {
+        verifiersPassed: checked.vOk,
+        thresholdsPassed: checked.tOk,
+      };
+      let reviewStatus: "passed" | "failed" | "pending" | "skipped" | undefined;
+      if (checked.reviewRequired && checked.vOk === 1 && checked.tOk === 1) {
         const revRun = st().runs[runId];
         if (revRun?.status !== "running" || revRun.advisorsPaused) {
+          const revAbortOutcome = revRun?.status !== "running" ? "cancelled" : "crash_infra";
+          await abortIfSubmitted(
+            runId,
+            attemptId,
+            laneId,
+            revAbortOutcome,
+            revRun?.status !== "running"
+              ? `Run status is ${revRun?.status ?? "missing"} before reviewer`
+              : "Run advisors paused before reviewer",
+          );
           return {
             attemptId,
             commitRef: commit.commitRef,
@@ -2010,20 +2267,27 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         const ok = out?.finding?.kind === "clean" || out?.finding?.kind === "note";
         reviewStatus = out ? (ok ? "passed" : "failed") : "pending";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: +ok });
-      } else if (reviewReq) {
+      } else if (checked.reviewRequired) {
         // Deterministic verifiers or thresholds already failed; skip the LLM review panel.
-        reviewStatus = "pending";
+        reviewStatus = "skipped";
         Object.assign(cm, { reviewRequired: 1, reviewPassed: 0 });
       }
-      if (primary !== undefined) cm.primary = primary;
+      if (checked.primary !== undefined) cm.primary = checked.primary;
       const jCtx: JCtx & JudgeEvalExtras = {
         runId,
         attemptId,
         mode: "goal",
         candidateMetrics: cm,
         goalChecks,
-        reviewRequired: reviewReq,
+        reviewRequired: checked.reviewRequired,
         ...(reviewStatus ? { reviewStatus } : {}),
+        reviewGoalIds: checked.reviewGoalIds,
+        ...(checked.buildPassed !== undefined ? { buildPassed: checked.buildPassed } : {}),
+        ...(checked.checkPassed !== undefined ? { checkPassed: checked.checkPassed } : {}),
+        blockedByBuild: checked.blockedByBuild,
+        goalStage: checked.stage,
+        passedGoalIds: checked.passedGoalIds,
+        thresholdProximity: checked.thresholdProximity,
       };
       const res = await judgeAndPromote(judge, jCtx, commit.commitRef, "pass", {
         campaignRevision: req.campaignRevision,
@@ -2033,6 +2297,15 @@ export function createCampaignEngine(deps: CampaignEngineDeps) {
         ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
       });
       return { attemptId, commitRef: commit.commitRef, ...res, goalChecks, ...tail };
+    } catch (err) {
+      await abortIfSubmitted(
+        runId,
+        attemptId,
+        laneId,
+        "crash_infra",
+        err instanceof Error ? err.message : String(err),
+      ).catch(() => undefined);
+      throw err;
     } finally {
       await wt.destroy();
     }

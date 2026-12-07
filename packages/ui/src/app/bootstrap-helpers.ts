@@ -326,56 +326,6 @@ export function shouldShowRuntimePrepareScreen(
   return opts?.latestAttemptEpoch !== undefined && opts.latestAttemptEpoch < curEpoch;
 }
 
-export function extractAttemptStepResults(
-  events: readonly Api.EventListItem[],
-  attemptId: string,
-): readonly Api.JobStepResult[] {
-  const jobAttempt = new Map<string, string>();
-  for (const ev of events) {
-    if (ev?.type !== "job.dispatched") continue;
-    const jid = ev.payload.jobId;
-    const aid = ev.payload.attemptId;
-    if (typeof jid === "string" && jid && typeof aid === "string" && aid) {
-      jobAttempt.set(jid, aid);
-    }
-  }
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i];
-    if (ev?.type !== "job.finished") continue;
-    const matched =
-      ev.payload.attemptId === attemptId ||
-      (typeof ev.payload.jobId === "string" && jobAttempt.get(ev.payload.jobId) === attemptId);
-    if (!matched) continue;
-    const rawSteps = ev.payload.stepResults;
-    if (!Array.isArray(rawSteps) || rawSteps.length === 0) continue;
-    const out: Api.JobStepResult[] = [];
-    for (const item of rawSteps) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      if (
-        typeof rec.id !== "string" ||
-        typeof rec.kind !== "string" ||
-        typeof rec.outcome !== "string"
-      ) {
-        continue;
-      }
-      out.push({
-        id: rec.id,
-        kind: rec.kind as Api.JobStepKind,
-        outcome: rec.outcome as Api.JobStepOutcome,
-        ...(typeof rec.exitCode === "number" || rec.exitCode === null
-          ? { exitCode: rec.exitCode }
-          : {}),
-        ...(typeof rec.durationMs === "number" ? { durationMs: rec.durationMs } : {}),
-        ...(typeof rec.error === "string" ? { error: rec.error } : {}),
-        ...(typeof rec.errorHash === "string" ? { errorHash: rec.errorHash } : {}),
-      });
-    }
-    if (out.length > 0) return out;
-  }
-  return [];
-}
-
 /**
  * Computes a namespaced dedup key for a bootstrap log entry so server-buffered IDs
  * (`srv:<id>` or `boot:<runId>:<seq>`) never collide with client `liveSeq` (`live:<id>`).

@@ -1,0 +1,796 @@
+import type * as S from "./state.ts";
+import { ensureLane, put, resolveBreakerConfig } from "./state.ts";
+import type * as T from "./types.ts";
+import { DEFAULT_GOAL_WIP_REPAIR_LIMIT, GOAL_STAGE_RANK } from "./types.ts";
+
+const PROXIMITY_EPS = 1e-6;
+
+export type GoalProgressVector = Readonly<{
+  stage: T.GoalFrontierStage;
+  metGoalIds: readonly string[];
+  thresholdProximity: number;
+}>;
+
+export type GoalProgressCompareReason =
+  | "stage_advanced"
+  | "goals_advanced"
+  | "proximity_advanced"
+  | "stage_regressed"
+  | "goal_regressed"
+  | "unchanged";
+
+export type GoalProgressCompareResult = Readonly<{
+  decision: "improved" | "unchanged" | "regressed";
+  improved: boolean;
+  reason: GoalProgressCompareReason;
+  regressedGoals: readonly string[];
+}>;
+
+export type GoalFrontierTrackState = Readonly<{
+  frontierAttemptId?: string;
+  frontierStage?: T.GoalFrontierStage;
+  frontierMetMask?: readonly string[];
+  frontierProximity?: number;
+  wipHeadAttemptId?: string;
+  wipStreak?: number;
+  noProgressStreak?: number;
+}>;
+
+export type GoalFrontierStepResult = Readonly<{
+  action: "advance" | "wip_repair" | "rollback";
+  comparison: GoalProgressCompareResult;
+  rolledBack: boolean;
+  next: GoalFrontierTrackState;
+}>;
+
+export type GoalCheckVectorInput = Readonly<{
+  goalId?: string;
+  passed?: boolean;
+  metric?: string;
+  op?: T.GuardOp;
+  target?: number;
+  value?: number;
+  actual?: number;
+}>;
+
+export function isGoalFrontierStage(value: unknown): value is T.GoalFrontierStage {
+  return (
+    value === "build_fail" ||
+    value === "build_ok_check_fail" ||
+    value === "check_ok_partial_goals" ||
+    value === "all_det_pass" ||
+    value === "pass"
+  );
+}
+
+export function goalStageRank(stage: T.GoalFrontierStage | undefined): number {
+  return stage === undefined ? -1 : GOAL_STAGE_RANK[stage];
+}
+
+export function canonicalizeGoalMask(goalIds?: readonly string[]): readonly string[] {
+  if (!goalIds?.length) return [];
+  const unique = new Set<string>();
+  for (const raw of goalIds) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed) unique.add(trimmed);
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function isGoalSuperset(candidate: readonly string[], baseline: readonly string[]): boolean {
+  if (baseline.length === 0) return true;
+  if (candidate.length < baseline.length) return false;
+  const set = new Set(candidate);
+  for (const id of baseline) {
+    if (!set.has(id)) return false;
+  }
+  return true;
+}
+
+function singleThresholdProximity(check: GoalCheckVectorInput): number | null {
+  const target = check.target ?? check.value;
+  if (check.op === undefined || typeof target !== "number" || !Number.isFinite(target)) {
+    return null;
+  }
+  if (check.passed === true) return 1;
+  if (typeof check.actual !== "number" || !Number.isFinite(check.actual)) return 0;
+  let gap = 0;
+  switch (check.op) {
+    case ">":
+    case ">=":
+      gap = Math.max(0, target - check.actual);
+      break;
+    case "<":
+    case "<=":
+      gap = Math.max(0, check.actual - target);
+      break;
+    case "==":
+      gap = Math.abs(check.actual - target);
+      break;
+  }
+  const scale = Math.max(Math.abs(target), 1);
+  // Strictly monotonic in (0, 1) as actual approaches target; never reaches 1 when unmet.
+  const raw = 1 / (1 + gap / scale);
+  return Math.min(0.999999, Math.max(0, raw));
+}
+
+export function computeGoalThresholdProximity(
+  goalChecks: readonly GoalCheckVectorInput[] | undefined,
+): number {
+  if (!goalChecks?.length) return 0;
+  let sum = 0;
+  for (const check of goalChecks) {
+    const p = singleThresholdProximity(check);
+    if (p !== null) sum += p;
+  }
+  return Math.round(sum * 1e6) / 1e6;
+}
+
+function asGoalChecks(raw: unknown): readonly GoalCheckVectorInput[] {
+  if (!Array.isArray(raw)) return [];
+  const out: GoalCheckVectorInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const goalId = typeof obj.goalId === "string" ? obj.goalId : undefined;
+    const passed = typeof obj.passed === "boolean" ? obj.passed : undefined;
+    const metric = typeof obj.metric === "string" ? obj.metric : undefined;
+    const op =
+      obj.op === "<" || obj.op === "<=" || obj.op === ">" || obj.op === ">=" || obj.op === "=="
+        ? obj.op
+        : undefined;
+    const target = typeof obj.target === "number" ? obj.target : undefined;
+    const value = typeof obj.value === "number" ? obj.value : undefined;
+    const actual = typeof obj.actual === "number" ? obj.actual : undefined;
+    out.push({
+      ...(goalId !== undefined ? { goalId } : {}),
+      ...(passed !== undefined ? { passed } : {}),
+      ...(metric !== undefined ? { metric } : {}),
+      ...(op !== undefined ? { op } : {}),
+      ...(target !== undefined ? { target } : {}),
+      ...(value !== undefined ? { value } : {}),
+      ...(actual !== undefined ? { actual } : {}),
+    });
+  }
+  return out;
+}
+
+export function extractGoalProgressVector(
+  verdict: T.Verdict,
+  stepResults?: readonly T.JobStepResult[],
+): GoalProgressVector {
+  const details = verdict.details ?? {};
+  const checks = asGoalChecks(details.goalChecks);
+  const rawPassedIds = Array.isArray(details.passedGoalIds)
+    ? details.passedGoalIds.filter((x): x is string => typeof x === "string")
+    : checks
+        .filter((c) => c.passed === true && typeof c.goalId === "string")
+        .map((c) => c.goalId as string);
+  const metGoalIds = canonicalizeGoalMask(rawPassedIds);
+
+  const thresholdProximity =
+    typeof details.thresholdProximity === "number" && Number.isFinite(details.thresholdProximity)
+      ? Math.round(details.thresholdProximity * 1e6) / 1e6
+      : computeGoalThresholdProximity(checks);
+
+  if (verdict.outcome === "pass") {
+    return { stage: "pass", metGoalIds, thresholdProximity };
+  }
+
+  const explicitStage = details.goalStage ?? details.frontierStage ?? details.stage;
+  if (isGoalFrontierStage(explicitStage)) {
+    const clamped: T.GoalFrontierStage = explicitStage === "pass" ? "all_det_pass" : explicitStage;
+    return { stage: clamped, metGoalIds, thresholdProximity };
+  }
+
+  const buildStep = stepResults?.find((sr) => sr.kind === "build");
+  const checkStep = stepResults?.find((sr) => sr.kind === "check");
+  const buildFailed =
+    details.buildPassed === false ||
+    details.blockedByBuild === true ||
+    (buildStep !== undefined && buildStep.outcome !== "ok");
+  if (buildFailed) {
+    return { stage: "build_fail", metGoalIds: [], thresholdProximity: 0 };
+  }
+
+  const checkFailed =
+    details.checkPassed === false || (checkStep !== undefined && checkStep.outcome !== "ok");
+  if (checkFailed) {
+    return { stage: "build_ok_check_fail", metGoalIds: [], thresholdProximity: 0 };
+  }
+
+  const extra = verdict.metrics?.extra;
+  const allDetByExtra = extra?.verifiersPassed === 1 && extra?.thresholdsPassed === 1;
+  const allDetByChecks = checks.length > 0 && checks.every((c) => c.passed === true);
+  if (allDetByExtra || allDetByChecks) {
+    return { stage: "all_det_pass", metGoalIds, thresholdProximity };
+  }
+
+  const checkOrBuildPassed =
+    details.checkPassed === true ||
+    details.buildPassed === true ||
+    buildStep?.outcome === "ok" ||
+    checkStep?.outcome === "ok" ||
+    metGoalIds.length > 0 ||
+    checks.length > 0;
+  if (checkOrBuildPassed) {
+    return { stage: "check_ok_partial_goals", metGoalIds, thresholdProximity };
+  }
+
+  return { stage: "build_fail", metGoalIds, thresholdProximity };
+}
+
+const UNSEEDED_BASELINE_VECTOR: GoalProgressVector = {
+  stage: "build_fail",
+  metGoalIds: [],
+  thresholdProximity: 0,
+};
+
+/**
+ * Pure lexicographic Judge progress comparator for Goal mode:
+ * 1. Strict monotonic non-regression on met goals (`candidate.metGoalIds ⊇ current.metGoalIds`).
+ * 2. Strict stage progression (`build_fail < build_ok_check_fail < check_ok_partial_goals < all_det_pass < pass`).
+ * 3. Strictly more met goals at equal stage (already guaranteed superset).
+ * 4. Strictly higher threshold proximity at equal stage & identical met goals.
+ */
+export function compareGoalProgress(
+  candidate: GoalProgressVector,
+  current?: GoalProgressVector,
+): GoalProgressCompareResult {
+  const base = current ?? UNSEEDED_BASELINE_VECTOR;
+  const candMask = canonicalizeGoalMask(candidate.metGoalIds);
+  const baseMask = canonicalizeGoalMask(base.metGoalIds);
+
+  if (!isGoalSuperset(candMask, baseMask)) {
+    const candSet = new Set(candMask);
+    const regressedGoals = baseMask.filter((id) => !candSet.has(id));
+    return {
+      decision: "regressed",
+      improved: false,
+      reason: "goal_regressed",
+      regressedGoals,
+    };
+  }
+
+  const candRank = goalStageRank(candidate.stage);
+  const baseRank = goalStageRank(base.stage);
+  if (candRank < baseRank) {
+    return {
+      decision: "regressed",
+      improved: false,
+      reason: "stage_regressed",
+      regressedGoals: [],
+    };
+  }
+  if (candRank > baseRank) {
+    return {
+      decision: "improved",
+      improved: true,
+      reason: "stage_advanced",
+      regressedGoals: [],
+    };
+  }
+
+  if (candMask.length > baseMask.length) {
+    return {
+      decision: "improved",
+      improved: true,
+      reason: "goals_advanced",
+      regressedGoals: [],
+    };
+  }
+
+  const candProx = Number.isFinite(candidate.thresholdProximity) ? candidate.thresholdProximity : 0;
+  const baseProx = Number.isFinite(base.thresholdProximity) ? base.thresholdProximity : 0;
+  if (candProx > baseProx + PROXIMITY_EPS) {
+    return {
+      decision: "improved",
+      improved: true,
+      reason: "proximity_advanced",
+      regressedGoals: [],
+    };
+  }
+
+  return {
+    decision: "unchanged",
+    improved: false,
+    reason: "unchanged",
+    regressedGoals: [],
+  };
+}
+
+/**
+ * Evaluates a single Goal attempt against a frontier/WIP track with bounded K-step WIP repair
+ * and automatic rollback to the frontier (or epoch base) when `wipStreak >= K`.
+ */
+export function evaluateGoalFrontierStep(
+  current: GoalFrontierTrackState,
+  candidate: Readonly<{ attemptId: string; progress: GoalProgressVector }>,
+  opts?: Readonly<{ maxWipStreak?: number }>,
+): GoalFrontierStepResult {
+  const maxWipRaw = opts?.maxWipStreak ?? DEFAULT_GOAL_WIP_REPAIR_LIMIT;
+  const maxWip = Number.isFinite(maxWipRaw) ? Math.max(0, Math.trunc(maxWipRaw)) : 0;
+
+  const baseVec: GoalProgressVector = {
+    stage: current.frontierStage ?? "build_fail",
+    metGoalIds: current.frontierMetMask ?? [],
+    thresholdProximity: current.frontierProximity ?? 0,
+  };
+  const comparison = compareGoalProgress(candidate.progress, baseVec);
+  if (comparison.improved) {
+    const metMask = canonicalizeGoalMask(candidate.progress.metGoalIds);
+    return {
+      action: "advance",
+      comparison,
+      rolledBack: false,
+      next: {
+        frontierAttemptId: candidate.attemptId,
+        frontierStage: candidate.progress.stage,
+        frontierMetMask: metMask,
+        frontierProximity: candidate.progress.thresholdProximity,
+        wipHeadAttemptId: undefined,
+        wipStreak: 0,
+        noProgressStreak: 0,
+      },
+    };
+  }
+
+  const nextNoProgress = (current.noProgressStreak ?? 0) + 1;
+  const nextWipStreak = (current.wipStreak ?? 0) + 1;
+  const keepFrontier: GoalFrontierTrackState = {
+    ...(current.frontierAttemptId !== undefined
+      ? { frontierAttemptId: current.frontierAttemptId }
+      : {}),
+    ...(current.frontierStage !== undefined ? { frontierStage: current.frontierStage } : {}),
+    ...(current.frontierMetMask !== undefined ? { frontierMetMask: current.frontierMetMask } : {}),
+    ...(current.frontierProximity !== undefined
+      ? { frontierProximity: current.frontierProximity }
+      : {}),
+  };
+
+  if (maxWip <= 0 || nextWipStreak >= maxWip) {
+    return {
+      action: "rollback",
+      comparison,
+      rolledBack: true,
+      next: {
+        ...keepFrontier,
+        wipHeadAttemptId: undefined,
+        wipStreak: 0,
+        noProgressStreak: nextNoProgress,
+      },
+    };
+  }
+
+  return {
+    action: "wip_repair",
+    comparison,
+    rolledBack: false,
+    next: {
+      ...keepFrontier,
+      wipHeadAttemptId: candidate.attemptId,
+      wipStreak: nextWipStreak,
+      noProgressStreak: nextNoProgress,
+    },
+  };
+}
+
+function trackFromRun(run: S.RunState): GoalFrontierTrackState {
+  return {
+    ...(run.frontierAttemptId !== undefined ? { frontierAttemptId: run.frontierAttemptId } : {}),
+    ...(run.frontierStage !== undefined ? { frontierStage: run.frontierStage } : {}),
+    ...(run.frontierMetMask !== undefined ? { frontierMetMask: run.frontierMetMask } : {}),
+    ...(run.frontierProximity !== undefined ? { frontierProximity: run.frontierProximity } : {}),
+    ...(run.wipHeadAttemptId !== undefined ? { wipHeadAttemptId: run.wipHeadAttemptId } : {}),
+    ...(run.wipStreak !== undefined ? { wipStreak: run.wipStreak } : {}),
+    ...(run.noProgressStreak !== undefined ? { noProgressStreak: run.noProgressStreak } : {}),
+  };
+}
+
+function trackFromLane(lane: S.LaneState, run: S.RunState): GoalFrontierTrackState {
+  const hasLaneFrontier =
+    lane.frontierAttemptId !== undefined ||
+    lane.frontierStage !== undefined ||
+    lane.frontierMetMask !== undefined;
+  return {
+    ...(hasLaneFrontier
+      ? {
+          ...(lane.frontierAttemptId !== undefined
+            ? { frontierAttemptId: lane.frontierAttemptId }
+            : {}),
+          ...(lane.frontierStage !== undefined ? { frontierStage: lane.frontierStage } : {}),
+          ...(lane.frontierMetMask !== undefined ? { frontierMetMask: lane.frontierMetMask } : {}),
+          ...(lane.frontierProximity !== undefined
+            ? { frontierProximity: lane.frontierProximity }
+            : {}),
+        }
+      : {
+          ...(run.frontierAttemptId !== undefined
+            ? { frontierAttemptId: run.frontierAttemptId }
+            : {}),
+          ...(run.frontierStage !== undefined ? { frontierStage: run.frontierStage } : {}),
+          ...(run.frontierMetMask !== undefined ? { frontierMetMask: run.frontierMetMask } : {}),
+          ...(run.frontierProximity !== undefined
+            ? { frontierProximity: run.frontierProximity }
+            : {}),
+        }),
+    ...(lane.wipHeadAttemptId !== undefined ? { wipHeadAttemptId: lane.wipHeadAttemptId } : {}),
+    ...(lane.wipStreak !== undefined ? { wipStreak: lane.wipStreak } : {}),
+    ...(lane.noProgressStreak !== undefined ? { noProgressStreak: lane.noProgressStreak } : {}),
+  };
+}
+
+function withLaneGoalTrack(lane: S.LaneState, next: GoalFrontierTrackState): S.LaneState {
+  const {
+    frontierAttemptId: _fa,
+    frontierStage: _fs,
+    frontierMetMask: _fm,
+    frontierProximity: _fp,
+    wipHeadAttemptId: _wh,
+    wipStreak: _ws,
+    noProgressStreak: _np,
+    ...rest
+  } = lane;
+  return {
+    ...rest,
+    ...(next.frontierAttemptId !== undefined ? { frontierAttemptId: next.frontierAttemptId } : {}),
+    ...(next.frontierStage !== undefined ? { frontierStage: next.frontierStage } : {}),
+    ...(next.frontierMetMask !== undefined ? { frontierMetMask: next.frontierMetMask } : {}),
+    ...(next.frontierProximity !== undefined ? { frontierProximity: next.frontierProximity } : {}),
+    ...(next.wipHeadAttemptId !== undefined ? { wipHeadAttemptId: next.wipHeadAttemptId } : {}),
+    wipStreak: next.wipStreak ?? 0,
+    noProgressStreak: next.noProgressStreak ?? 0,
+  };
+}
+
+function withRunGoalTrack(
+  run: S.RunState,
+  next: GoalFrontierTrackState,
+  extra?: Readonly<{
+    frontierGeneration?: number;
+    bestFrontierAttemptId?: string;
+    lanes?: S.RunState["lanes"];
+  }>,
+): S.RunState {
+  const {
+    frontierAttemptId: _fa,
+    frontierStage: _fs,
+    frontierMetMask: _fm,
+    frontierProximity: _fp,
+    wipHeadAttemptId: _wh,
+    wipStreak: _ws,
+    noProgressStreak: _np,
+    bestFrontierAttemptId: _bf,
+    ...rest
+  } = run;
+  const bestId =
+    extra && "bestFrontierAttemptId" in extra
+      ? extra.bestFrontierAttemptId
+      : (next.frontierAttemptId ?? run.bestFrontierAttemptId);
+  return {
+    ...rest,
+    ...(extra?.lanes ? { lanes: extra.lanes } : {}),
+    ...(next.frontierAttemptId !== undefined ? { frontierAttemptId: next.frontierAttemptId } : {}),
+    ...(next.frontierStage !== undefined ? { frontierStage: next.frontierStage } : {}),
+    ...(next.frontierMetMask !== undefined ? { frontierMetMask: next.frontierMetMask } : {}),
+    ...(next.frontierProximity !== undefined ? { frontierProximity: next.frontierProximity } : {}),
+    ...(extra?.frontierGeneration !== undefined
+      ? { frontierGeneration: extra.frontierGeneration }
+      : {}),
+    ...(next.wipHeadAttemptId !== undefined ? { wipHeadAttemptId: next.wipHeadAttemptId } : {}),
+    wipStreak: next.wipStreak ?? 0,
+    noProgressStreak: next.noProgressStreak ?? 0,
+    ...(bestId !== undefined ? { bestFrontierAttemptId: bestId } : {}),
+  };
+}
+
+/**
+ * Applies a judged Goal attempt verdict to both per-lane and run-wide Goal frontier / WIP state.
+ */
+export function applyGoalJudgedToRun(
+  run: S.RunState,
+  attempt: S.AttemptState,
+  verdict: T.Verdict,
+  stepResults?: readonly T.JobStepResult[],
+): S.RunState {
+  if (run.mode !== "goal") return run;
+  const maxWipStreak = resolveBreakerConfig(run.config).goalWipRepairLimit;
+  const progress = extractGoalProgressVector(verdict, stepResults);
+
+  const runStep = evaluateGoalFrontierStep(
+    trackFromRun(run),
+    { attemptId: attempt.attemptId, progress },
+    { maxWipStreak },
+  );
+
+  const curLane = ensureLane(run, attempt.laneId);
+  const laneStep = evaluateGoalFrontierStep(
+    trackFromLane(curLane, run),
+    { attemptId: attempt.attemptId, progress },
+    { maxWipStreak },
+  );
+
+  let nextLaneTrack = laneStep.next;
+  // On rollback, adopt the run-wide best frontier if it strictly dominates this lane's frontier.
+  if (laneStep.rolledBack && runStep.next.frontierAttemptId !== undefined) {
+    const runBestVec: GoalProgressVector = {
+      stage: runStep.next.frontierStage ?? "build_fail",
+      metGoalIds: runStep.next.frontierMetMask ?? [],
+      thresholdProximity: runStep.next.frontierProximity ?? 0,
+    };
+    const laneVec: GoalProgressVector = {
+      stage: nextLaneTrack.frontierStage ?? "build_fail",
+      metGoalIds: nextLaneTrack.frontierMetMask ?? [],
+      thresholdProximity: nextLaneTrack.frontierProximity ?? 0,
+    };
+    if (
+      nextLaneTrack.frontierAttemptId !== runStep.next.frontierAttemptId &&
+      compareGoalProgress(runBestVec, laneVec).improved
+    ) {
+      nextLaneTrack = {
+        ...nextLaneTrack,
+        frontierAttemptId: runStep.next.frontierAttemptId,
+        frontierStage: runStep.next.frontierStage,
+        frontierMetMask: runStep.next.frontierMetMask,
+        frontierProximity: runStep.next.frontierProximity,
+      };
+    }
+  }
+
+  const lanes = put(run.lanes, attempt.laneId, withLaneGoalTrack(curLane, nextLaneTrack));
+  const nextGeneration =
+    runStep.action === "advance" ? (run.frontierGeneration ?? 0) + 1 : run.frontierGeneration;
+  const bestFrontierAttemptId =
+    runStep.action === "advance"
+      ? attempt.attemptId
+      : (run.bestFrontierAttemptId ?? runStep.next.frontierAttemptId);
+
+  return withRunGoalTrack(run, runStep.next, {
+    ...(nextGeneration !== undefined ? { frontierGeneration: nextGeneration } : {}),
+    bestFrontierAttemptId,
+    lanes,
+  });
+}
+
+/**
+ * Seeds `frontierStage` and `frontierMetMask` on `RunState` from a measured epoch baseline
+ * when no candidate attempt has yet advanced the frontier in the current epoch.
+ */
+export function seedGoalFrontierFromBaseline(
+  run: S.RunState,
+  baseline: Readonly<{ stage?: T.GoalFrontierStage; passedGoalIds?: readonly string[] }>,
+): S.RunState {
+  if (baseline.stage === undefined && baseline.passedGoalIds === undefined) return run;
+  if (run.frontierAttemptId !== undefined) return run;
+  const nextMask =
+    baseline.passedGoalIds !== undefined
+      ? canonicalizeGoalMask(baseline.passedGoalIds)
+      : run.frontierMetMask;
+  const nextStage =
+    baseline.stage ??
+    run.frontierStage ??
+    (nextMask && nextMask.length > 0 ? "check_ok_partial_goals" : undefined);
+  return {
+    ...run,
+    ...(nextStage !== undefined ? { frontierStage: nextStage } : {}),
+    ...(nextMask !== undefined ? { frontierMetMask: nextMask } : {}),
+    frontierGeneration: (run.frontierGeneration ?? 0) + 1,
+  };
+}
+
+/**
+ * Clears all run-wide and per-lane Goal frontier / WIP / pinned refs on `epochBumped`
+ * and increments `frontierGeneration`.
+ */
+export function clearGoalFrontierForEpochBump(run: S.RunState): S.RunState {
+  const {
+    frontierAttemptId: _fa,
+    frontierStage: _fs,
+    frontierMetMask: _fm,
+    frontierProximity: _fp,
+    wipHeadAttemptId: _wh,
+    wipStreak: _ws,
+    noProgressStreak: _np,
+    bestFrontierAttemptId: _bf,
+    pinnedBaseAttemptId: _pb,
+    promotionSweepInFlightAttemptId: _ps,
+    goalFootprints: _gf,
+    ...rest
+  } = run;
+  let lanes = run.lanes;
+  for (const [lid, lane] of Object.entries(run.lanes)) {
+    const {
+      frontierAttemptId: _lfa,
+      frontierStage: _lfs,
+      frontierMetMask: _lfm,
+      frontierProximity: _lfp,
+      wipHeadAttemptId: _lwh,
+      wipStreak: _lws,
+      noProgressStreak: _lnp,
+      ...lRest
+    } = lane;
+    lanes = put(lanes, lid, lRest);
+  }
+  return {
+    ...rest,
+    lanes,
+    frontierGeneration: (run.frontierGeneration ?? 0) + 1,
+  };
+}
+
+/**
+ * Clears/recomputes Goal frontier, WIP, pinned base, and promotion sweep refs after an attempt
+ * is invalidated and increments `frontierGeneration`.
+ */
+export function recomputeGoalFrontierAfterInvalidation(
+  state: S.ControlState,
+  run: S.RunState,
+  invalidatedAttemptId: string,
+): S.RunState {
+  const affectedRunRef =
+    run.frontierAttemptId === invalidatedAttemptId ||
+    run.bestFrontierAttemptId === invalidatedAttemptId ||
+    run.wipHeadAttemptId === invalidatedAttemptId ||
+    run.pinnedBaseAttemptId === invalidatedAttemptId ||
+    run.promotionSweepInFlightAttemptId === invalidatedAttemptId;
+  const affectedLaneRef = Object.values(run.lanes).some(
+    (l) =>
+      l.frontierAttemptId === invalidatedAttemptId || l.wipHeadAttemptId === invalidatedAttemptId,
+  );
+  if (run.mode !== "goal" && !affectedRunRef && !affectedLaneRef) return run;
+
+  const curEpoch = run.judgeEpoch ?? 1;
+  const baseline =
+    run.epochBaseline &&
+    run.epochBaseline.judgeEpoch === curEpoch &&
+    run.epochBaseline.status === "measured"
+      ? run.epochBaseline
+      : undefined;
+  const baseStage = baseline?.stage;
+  const baseMask =
+    baseline?.passedGoalIds !== undefined
+      ? canonicalizeGoalMask(baseline.passedGoalIds)
+      : undefined;
+
+  const surviving = Object.values(state.attempts).filter((a) => {
+    if (a.runId !== run.runId || a.attemptId === invalidatedAttemptId) return false;
+    if (a.status === "invalidated" || a.status === "aborted" || a.status === "declined") {
+      return false;
+    }
+    if (!a.verdict) return false;
+    const effEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+    return effEpoch === curEpoch;
+  });
+
+  const bestFor = (pool: readonly S.AttemptState[]): GoalFrontierTrackState => {
+    let best: GoalFrontierTrackState = {
+      ...(baseStage !== undefined ? { frontierStage: baseStage } : {}),
+      ...(baseMask !== undefined ? { frontierMetMask: baseMask } : {}),
+    };
+    for (const att of pool) {
+      if (!att.verdict) continue;
+      const vec = extractGoalProgressVector(att.verdict);
+      const curVec: GoalProgressVector = {
+        stage: best.frontierStage ?? "build_fail",
+        metGoalIds: best.frontierMetMask ?? [],
+        thresholdProximity: best.frontierProximity ?? 0,
+      };
+      if (compareGoalProgress(vec, curVec).improved) {
+        best = {
+          frontierAttemptId: att.attemptId,
+          frontierStage: vec.stage,
+          frontierMetMask: canonicalizeGoalMask(vec.metGoalIds),
+          frontierProximity: vec.thresholdProximity,
+        };
+      }
+    }
+    return best;
+  };
+
+  const recomputedRun = bestFor(surviving);
+  const keepWip =
+    !affectedRunRef &&
+    run.wipHeadAttemptId !== undefined &&
+    run.wipHeadAttemptId !== invalidatedAttemptId;
+  const nextRunTrack: GoalFrontierTrackState = {
+    ...recomputedRun,
+    ...(keepWip
+      ? {
+          wipHeadAttemptId: run.wipHeadAttemptId,
+          wipStreak: run.wipStreak ?? 0,
+          noProgressStreak: run.noProgressStreak ?? 0,
+        }
+      : { wipHeadAttemptId: undefined, wipStreak: 0, noProgressStreak: 0 }),
+  };
+
+  let lanes = run.lanes;
+  for (const [lid, lane] of Object.entries(run.lanes)) {
+    const laneAffected =
+      lane.frontierAttemptId === invalidatedAttemptId ||
+      lane.wipHeadAttemptId === invalidatedAttemptId;
+    if (!laneAffected && !affectedRunRef) continue;
+    const laneSurviving = surviving.filter((a) => a.laneId === lid);
+    const laneBest = bestFor(laneSurviving);
+    const keepLaneWip =
+      !laneAffected &&
+      lane.wipHeadAttemptId !== undefined &&
+      lane.wipHeadAttemptId !== invalidatedAttemptId;
+    lanes = put(
+      lanes,
+      lid,
+      withLaneGoalTrack(lane, {
+        ...laneBest,
+        ...(keepLaneWip
+          ? {
+              wipHeadAttemptId: lane.wipHeadAttemptId,
+              wipStreak: lane.wipStreak ?? 0,
+              noProgressStreak: lane.noProgressStreak ?? 0,
+            }
+          : { wipHeadAttemptId: undefined, wipStreak: 0, noProgressStreak: 0 }),
+      }),
+    );
+  }
+
+  const {
+    pinnedBaseAttemptId: prevPin,
+    promotionSweepInFlightAttemptId: prevSweep,
+    ...runBase
+  } = run;
+  const cleanedRun: S.RunState = {
+    ...runBase,
+    ...(prevPin !== undefined && prevPin !== invalidatedAttemptId
+      ? { pinnedBaseAttemptId: prevPin }
+      : {}),
+    ...(prevSweep !== undefined && prevSweep !== invalidatedAttemptId
+      ? { promotionSweepInFlightAttemptId: prevSweep }
+      : {}),
+  };
+
+  return withRunGoalTrack(cleanedRun, nextRunTrack, {
+    frontierGeneration: (run.frontierGeneration ?? 0) + 1,
+    bestFrontierAttemptId: recomputedRun.frontierAttemptId,
+    lanes,
+  });
+}
+
+/**
+ * Resolves the working base attempt ID for the next Goal attempt on an optional lane:
+ * - explicit operator pin (`pinnedBaseAttemptId`)
+ * - when `laneId` is specified: lane WIP head -> lane frontier -> run best/frontier -> epoch base
+ *   (never falls through to another lane's `run.wipHeadAttemptId`)
+ * - when `laneId` is omitted: run WIP head -> run best/frontier -> epoch base
+ */
+export function resolveGoalBaseAttemptId(run: S.RunState, laneId?: string): string | undefined {
+  if (run.pinnedBaseAttemptId !== undefined) return run.pinnedBaseAttemptId;
+  if (laneId !== undefined) {
+    const lane = run.lanes[laneId];
+    if (lane?.wipHeadAttemptId !== undefined) return lane.wipHeadAttemptId;
+    if (lane?.frontierAttemptId !== undefined) return lane.frontierAttemptId;
+    return run.bestFrontierAttemptId ?? run.frontierAttemptId ?? run.epochBaseAttemptId;
+  }
+  return (
+    run.wipHeadAttemptId ??
+    run.bestFrontierAttemptId ??
+    run.frontierAttemptId ??
+    run.epochBaseAttemptId
+  );
+}
+
+/**
+ * Resolves the concrete git commit ref to branch from for the next Goal attempt.
+ */
+export function resolveGoalBaseCommitRef(
+  state: S.ControlState,
+  run: S.RunState,
+  laneId?: string,
+): string {
+  const aid = resolveGoalBaseAttemptId(run, laneId);
+  if (aid) {
+    const att = state.attempts[aid];
+    if (att && att.runId === run.runId && att.status !== "invalidated" && att.commitRef) {
+      return att.commitRef;
+    }
+  }
+  return run.epochBaseCommitRef ?? "HEAD";
+}

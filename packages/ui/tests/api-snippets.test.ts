@@ -201,15 +201,21 @@ describe("UI app api.ts CORE_ACTIONS routing through ThermiteClient", () => {
             },
           };
         }
-        if (method === "GET" && url === "/v1/runs/run_1/attempts/att_1/diff") {
+        if (
+          method === "GET" &&
+          (url === "/v1/runs/run_1/attempts/att_1/diff" ||
+            url === "/v1/runs/run_1/attempts/att_1/diff?compareTo=epoch_base")
+        ) {
+          const isEpochBase = url.includes("compareTo=epoch_base");
           return {
             body: {
               attemptId: "att_1",
               runId: "run_1",
               commitRef: "abc123",
-              parentRef: "def456",
+              parentRef: isEpochBase ? null : "def456",
+              parentCommitRef: isEpochBase ? "0000epochbase" : "def456parent",
               files: ["kernel.c"],
-              diffText: "+int x = 1;",
+              diffText: isEpochBase ? "+int epoch_cumulative = 1;" : "+int x = 1;",
             },
           };
         }
@@ -290,6 +296,12 @@ describe("UI app api.ts CORE_ACTIONS routing through ThermiteClient", () => {
 
         const diff = await Api.getAttemptDiff("run_1", "att_1");
         assert.deepEqual(diff.files, ["kernel.c"]);
+        assert.equal(diff.parentCommitRef, "def456parent");
+
+        const cumDiff = await Api.getAttemptDiff("run_1", "att_1", "epoch_base");
+        assert.equal(calls.at(-1)?.url, "/v1/runs/run_1/attempts/att_1/diff?compareTo=epoch_base");
+        assert.equal(cumDiff.parentCommitRef, "0000epochbase");
+        assert.equal(cumDiff.diffText, "+int epoch_cumulative = 1;");
 
         const added = await Api.addRunDirective("run_1", {
           kind: "focus",

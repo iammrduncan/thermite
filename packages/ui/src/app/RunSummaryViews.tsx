@@ -1,6 +1,11 @@
 import { Markdown } from "@iammrduncan/magnesium/chat";
 import * as M from "@iammrduncan/magnesium/parts";
-import type { GoalProgress, GoalProgressStatus, ResearchProgress } from "@thermite/core/api";
+import type {
+  GoalFrontierStageOut,
+  GoalProgress,
+  GoalProgressStatus,
+  ResearchProgress,
+} from "@thermite/core/api";
 import type { ThermiteClient } from "@thermite/core/client";
 import { FileTextIcon, XIcon } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
@@ -15,13 +20,40 @@ import {
 } from "./ui.tsx";
 
 const CERT: Record<string, number> = { low: 1, medium: 2, high: 3, verified: 4 };
-const GOAL_ST: Record<GoalProgressStatus, readonly [M.Tone, string, string, string, string]> = {
-  met: ["good", "Met", "exit 0", "Passed", "text-good"],
-  failing: ["wrong", "Failing", "exit 1", "Failing", "text-wrong"],
+export const GOAL_ST: Record<
+  GoalProgressStatus,
+  readonly [M.Tone, string, string, string, string]
+> = {
+  met: ["good", "Met", "Passed", "Passed", "text-good"],
+  carried_forward: ["good", "Carried forward", "Frontier", "Carried forward", "text-good"],
+  failing: ["wrong", "Failing", "Failed", "Failing", "text-wrong"],
+  blocked_by_build: ["wrong", "Blocked by build", "—", "Blocked by build", "text-wrong"],
+  building: ["working", "Building", "Building…", "Building", "text-working"],
+  checking: ["working", "Checking", "Checking…", "Checking", "text-working"],
   measuring: ["working", "Measuring", "Running…", "Running", "text-foreground"],
+  skipped: ["none", "Skipped", "—", "Skipped", "text-quiet"],
   pending_validation: ["needs", "Review", "Passed", "Review", "text-foreground"],
   unmeasured: ["none", "Pending", "Not run", "—", "text-quiet"],
 };
+const FRONTIER_STAGE_LABEL: Record<GoalFrontierStageOut, string> = {
+  build_fail: "Build failed",
+  build_ok_check_fail: "Build passed",
+  check_ok_partial_goals: "Partial goals",
+  all_det_pass: "All checks passed",
+  pass: "Passed",
+};
+export function formatGoalFrontierStage(stage?: GoalFrontierStageOut): string | undefined {
+  return stage ? FRONTIER_STAGE_LABEL[stage] : undefined;
+}
+const NON_NUMERIC_GOAL_STATUS = new Set<GoalProgressStatus>([
+  "unmeasured",
+  "blocked_by_build",
+  "skipped",
+  "building",
+  "checking",
+]);
+const isGoalMetStatus = (status: GoalProgressStatus) =>
+  status === "met" || status === "carried_forward";
 const SRC_ST = {
   archived: ["good", "Archived"],
   blocked: ["wrong", "Blocked"],
@@ -36,7 +68,7 @@ const ITEM_TONE = {
 } as const;
 const ACTIVE_ST = new Set(["submitted", "running", "measuring", "judging"]);
 const PANEL = "overflow-hidden rounded-md border bg-card";
-const G_GOAL = "sm:grid sm:grid-cols-[92px_minmax(0,1.3fr)_152px_144px_40px] sm:gap-2.5";
+const G_GOAL = "sm:grid sm:grid-cols-[136px_minmax(0,1.25fr)_136px_132px_44px] sm:gap-2.5";
 const G_HYP = "sm:grid sm:grid-cols-[100px_minmax(0,1fr)_120px_68px] sm:gap-2.5";
 const G_SRC = "sm:grid sm:grid-cols-[minmax(0,1.5fr)_92px_84px_104px] sm:gap-2.5";
 const ROW = "flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3.5 py-2.5 text-xs";
@@ -68,11 +100,16 @@ function buildPoints(atts: readonly (Api.AttemptSummary & { seq: number })[], ch
   return out;
 }
 
-function goalDist(g: GoalProgress): { pct?: number; text: string } {
-  if (g.actual === undefined || g.target === undefined || !g.op || g.status === "unmeasured")
-    return {
-      text: g.status === "failing" && g.detail ? g.detail.slice(0, 24) : GOAL_ST[g.status][3],
-    };
+export function goalDist(g: GoalProgress): { pct?: number; text: string } {
+  if (
+    g.actual === undefined ||
+    g.target === undefined ||
+    !g.op ||
+    NON_NUMERIC_GOAL_STATUS.has(g.status)
+  ) {
+    const detail = g.detail?.trim();
+    return { text: detail || GOAL_ST[g.status][3] };
+  }
   const [diff, met, max] = [
     g.actual - g.target,
     passGuard(g.actual, g.op, g.target),
@@ -120,8 +157,15 @@ const Hero = ({ k, h, m, s, a }: HeroProps) => (
   </div>
 );
 
-type CellProps = { lead?: string; t: string; sub?: string; err?: string; mono?: boolean };
-const Cell = ({ lead, t, sub, err, mono }: CellProps) => (
+type CellProps = {
+  lead?: string;
+  t: string;
+  sub?: string;
+  detail?: string;
+  err?: string;
+  mono?: boolean;
+};
+const Cell = ({ lead, t, sub, detail, err, mono }: CellProps) => (
   <span className={MAIN}>
     <span
       className={`truncate font-semibold text-foreground ${mono ? "font-mono text-[13px]" : ""}`}
@@ -135,8 +179,17 @@ const Cell = ({ lead, t, sub, err, mono }: CellProps) => (
         {sub}
       </span>
     )}
+    {detail && (
+      <span
+        className={`whitespace-pre-wrap break-words text-[11px] leading-snug text-soft ${mono ? "font-mono" : ""}`}
+      >
+        {detail}
+      </span>
+    )}
     {err && (
-      <span className="truncate text-[11px] text-wrong" title={err}>
+      <span
+        className={`whitespace-pre-wrap break-words text-[11px] leading-snug text-wrong ${mono ? "font-mono" : ""}`}
+      >
         {err}
       </span>
     )}
@@ -307,20 +360,28 @@ export function HillClimbSummaryMain({
   );
 }
 
-function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
-  const { run, attempts, selectedAttemptId, onSelectAttempt } = ctx;
+export function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
+  const { run, attempts, onSelectAttempt } = ctx;
   const [filter, setFilter] = useState<"all" | "remaining" | "met">("all");
   const goals = run.goals ?? [];
   const seqById = useMemo(() => new Map(attempts.map((a, i) => [a.attemptId, i + 1])), [attempts]);
+  const attemptById = useMemo(() => new Map(attempts.map((a) => [a.attemptId, a])), [attempts]);
   const met = goals.length
-    ? goals.filter((g) => g.status === "met").length
+    ? goals.filter((g) => isGoalMetStatus(g.status)).length
     : (run.goalSummary?.met ?? 0);
   const total = goals.length || (run.goalSummary?.total ?? 0);
+  const blockedCount = goals.filter((g) => g.status === "blocked_by_build").length;
+  const buildingCount = goals.filter((g) => g.status === "building").length;
+  const checkingCount = goals.filter((g) => g.status === "checking").length;
+  const measuringCount = goals.filter((g) => g.status === "measuring").length;
+  const hasActiveStage = buildingCount > 0 || checkingCount > 0 || measuringCount > 0;
   const isDense = goals.length > 6;
   const shown =
     !isDense || filter === "all"
       ? goals
-      : goals.filter((g) => (filter === "met" ? g.status === "met" : g.status !== "met"));
+      : goals.filter((g) =>
+          filter === "met" ? isGoalMetStatus(g.status) : !isGoalMetStatus(g.status),
+        );
   const revGoals = goals.filter((g) => g.reviewRequired);
   const hasRev = revGoals.length > 0 || Boolean(run.goalSummary?.reviewPending);
   const revPass =
@@ -328,6 +389,12 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
     ((revGoals.length > 0 && revGoals.every((g) => g.reviewStatus === "passed")) ||
       (run.status === "completed" && !run.goalSummary?.reviewPending));
   const revFail = revGoals.some((g) => g.reviewStatus === "failed");
+  const revSkipped =
+    revGoals.length > 0 &&
+    !revPass &&
+    !revFail &&
+    !run.goalSummary?.reviewPending &&
+    revGoals.every((g) => g.reviewStatus === "skipped");
   const pct = total > 0 ? Math.round((met / total) * 100) : 0;
   let st: readonly [string, string] = ["text-working", `${total - met} remaining`];
   if (run.status === "completed")
@@ -335,12 +402,53 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
   else if (!total) st = ["text-quiet", "No goals configured"];
   else if (run.status === "paused" && !attempts.length)
     st = ["text-wrong", "Paused before evaluation"];
-  else if (!attempts.length && !goals.some((g) => g.status === "measuring"))
-    st = ["text-quiet", "Waiting for first attempt"];
+  else if (blockedCount > 0)
+    st = [
+      "text-wrong",
+      blockedCount === total ? "Blocked by build" : `${blockedCount} blocked by build`,
+    ];
+  else if (buildingCount > 0) st = ["text-working", `${total - met} remaining · Building`];
+  else if (checkingCount > 0) st = ["text-working", `${total - met} remaining · Checking`];
+  else if (measuringCount > 0) st = ["text-working", `${total - met} remaining · Measuring`];
+  else if (!attempts.length && !hasActiveStage) st = ["text-quiet", "Waiting for first attempt"];
   else if (met === total && hasRev && !revPass) st = ["text-needs", "Awaiting review"];
+
+  const frontier = run.goalFrontier;
+  const frontierAttemptId = frontier?.frontierAttemptId;
+  const frontierSeq = frontierAttemptId ? seqById.get(frontierAttemptId) : undefined;
+  const frontierAttempt = frontierAttemptId ? attemptById.get(frontierAttemptId) : undefined;
+  const frontierBaseCommit = frontierAttempt?.commitRef ?? frontier?.epochBaseCommitRef;
+  const wipHeadSeq = frontier?.wipHeadAttemptId
+    ? seqById.get(frontier.wipHeadAttemptId)
+    : undefined;
+  const frontierMetaParts: string[] = [];
+  if (frontier) {
+    const maskMet = frontier.frontierMetMask?.length;
+    if (maskMet !== undefined && total > 0) {
+      frontierMetaParts.push(`${maskMet}/${total} goals met`);
+    } else if (frontier.frontierStage) {
+      const stageLbl = formatGoalFrontierStage(frontier.frontierStage);
+      if (stageLbl) frontierMetaParts.push(stageLbl);
+    }
+    if (frontierBaseCommit) {
+      frontierMetaParts.push(`base ${frontierBaseCommit.slice(0, 8)}`);
+    }
+    if (typeof frontier.wipStreak === "number" && frontier.wipStreak > 0) {
+      const lim = frontier.wipLimit ?? 3;
+      frontierMetaParts.push(
+        `WIP ${frontier.wipStreak}/${lim}${wipHeadSeq !== undefined ? ` (#${wipHeadSeq})` : ""}`,
+      );
+    }
+    if (blockedCount > 0 && frontierAttemptId) {
+      frontierMetaParts.push("preserved across build failure");
+    }
+  }
+
   const rows: LRow[] = shown.map((g) => {
-    const [tone, label, fbActual, , ink] = GOAL_ST[g.status];
+    const [tone, label, fbActual, shortState, ink] = GOAL_ST[g.status];
     const [dist, seq] = [goalDist(g), g.lastAttemptId ? seqById.get(g.lastAttemptId) : undefined];
+    const cleanDetail = g.detail?.trim() || undefined;
+    const isErrDetail = g.status === "failing" || g.status === "blocked_by_build";
     const tgt =
       g.target !== undefined && g.op
         ? `${g.op} ${formatNumber(g.target)}${g.metric ? ` ${g.metric}` : ""}`
@@ -351,14 +459,19 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
             : "exit 0";
     return {
       key: g.id,
-      selected: Boolean(g.lastAttemptId && g.lastAttemptId === selectedAttemptId),
       onClick: g.lastAttemptId
         ? () => g.lastAttemptId && onSelectAttempt(g.lastAttemptId)
         : undefined,
       cells: (
         <>
           <M.Status tone={tone}>{label}</M.Status>
-          <Cell t={g.id} sub={g.command} mono />
+          <Cell
+            t={g.id}
+            sub={g.command}
+            detail={!isErrDetail ? cleanDetail : undefined}
+            err={isErrDetail ? cleanDetail : undefined}
+            mono
+          />
           <span className="flex flex-wrap items-baseline gap-x-1.5 font-mono tabular-nums sm:flex-col sm:items-end sm:gap-0">
             <span className={`font-semibold ${ink}`}>
               {g.actual !== undefined ? formatNumber(g.actual) : fbActual}
@@ -369,7 +482,7 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
             {dist.pct !== undefined ? (
               <M.UtilBar pct={dist.pct} tone={tone} label={dist.text} widthClass="w-[52px]" />
             ) : (
-              <span className={`${MONO} ${ink}`}>{dist.text}</span>
+              <span className={`${MONO} ${ink}`}>{shortState}</span>
             )}
           </span>
           <span className={`hidden text-right ${MONO} font-semibold sm:block`}>
@@ -402,7 +515,11 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
         </div>
       ) : (
         <div data-testid="goal-util-bar">
-          <M.UtilBar pct={pct} tone={met === total ? "good" : "working"} label={`${pct}%`} />
+          <M.UtilBar
+            pct={pct}
+            tone={met === total ? "good" : blockedCount > 0 ? "wrong" : "working"}
+            label={`${pct}%`}
+          />
         </div>
       )}
     </div>
@@ -425,6 +542,45 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
         s={run.objective}
         a={aside}
       />
+      {frontier && (
+        <div
+          data-testid="goal-frontier-bar"
+          className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface-header px-4 py-2 text-xs"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            {frontierAttemptId ? (
+              <span
+                aria-hidden="true"
+                className="inline-block size-1.5 flex-none rounded-full bg-brand-accent"
+              />
+            ) : (
+              <M.Dot tone="none" className="size-1.5" />
+            )}
+            <strong className="font-mono font-semibold text-foreground tabular-nums">
+              {frontierAttemptId
+                ? frontierSeq !== undefined
+                  ? `Frontier #${frontierSeq}`
+                  : `Frontier ${frontierAttemptId.slice(0, 8)}`
+                : "Frontier HEAD (Baseline)"}
+            </strong>
+            {frontierMetaParts.length > 0 && (
+              <span className="min-w-0 break-words font-mono text-[11.5px] text-quiet tabular-nums">
+                {frontierMetaParts.join(" · ")}
+              </span>
+            )}
+          </div>
+          {frontierAttemptId && (
+            <M.Act
+              type="button"
+              data-testid="btn-inspect-frontier"
+              onClick={() => onSelectAttempt(frontierAttemptId)}
+              className="h-6 px-2 text-[11.5px]"
+            >
+              Inspect
+            </M.Act>
+          )}
+        </div>
+      )}
       {isDense && (
         <div
           data-testid="goal-filter-bar"
@@ -461,12 +617,14 @@ function GoalSummaryMain({ ctx }: { ctx: PluginRunSlotContext }) {
           className="border-t bg-sidebar px-4 py-2 text-xs text-soft"
         >
           {hasRev ? (
-            <M.Status tone={revPass ? "good" : revFail ? "wrong" : "needs"}>
+            <M.Status tone={revPass ? "good" : revFail ? "wrong" : revSkipped ? "none" : "needs"}>
               {revPass
                 ? "Review panel: Met"
                 : revFail
                   ? "Review panel: Failed"
-                  : "Review panel: Pending — runs after automated goals pass"}
+                  : revSkipped
+                    ? "Review panel: Skipped — waiting for automated checks to pass"
+                    : "Review panel: Pending — runs after automated goals pass"}
             </M.Status>
           ) : run.status === "paused" ? (
             "Run paused before first evaluation — resolve the alert above to resume."

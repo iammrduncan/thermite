@@ -827,6 +827,7 @@ test("enriched runs.list/runs.get/attempts.list/machines.list + 4 new REST endpo
       runId: run1.runId,
       commitRef: "deadbeef0000",
       parentRef: "att-1",
+      parentCommitRef: realCommitRef,
       files: [],
       diffText: "",
     });

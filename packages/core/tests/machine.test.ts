@@ -155,8 +155,8 @@ test("static Sans-I/O purity: zero I/O imports, clocks, randomness, classes, or 
   }
 });
 
-test("all 31 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
-  assert.equal(DOMAIN_EVENT_TYPES.length, 31);
+test("all 33 DomainEvents and all 8 Effects: persisted vs ephemeral separation and live privacy guard", () => {
+  assert.equal(DOMAIN_EVENT_TYPES.length, 33);
   assert.deepEqual(EPHEMERAL_EVENT_TYPES, ["machine.heartbeat", "clock.tick"]);
   assert.equal(EFFECT_KINDS.length, 8);
 
@@ -364,6 +364,38 @@ test("all 31 DomainEvents and all 8 Effects: persisted vs ephemeral separation a
         role: "auditor",
         targetId: "a1",
         finding: { kind: "clean", summary: "verified diff" },
+      },
+    },
+    {
+      now: 1112,
+      event: {
+        type: "advisor.failed",
+        runId: "r-priv",
+        role: "teacher",
+        targetId: "lane-1",
+        reason: "provider_timeout",
+        laneId: "lane-1",
+      },
+    },
+    {
+      now: 1113,
+      event: {
+        type: "attempt.submitted",
+        runId: "r-priv",
+        laneId: "lane-1",
+        attemptId: "a-aborted",
+        commitRef: "def456",
+        summary: "pre-dispatch abort",
+      },
+    },
+    {
+      now: 1114,
+      event: {
+        type: "attempt.aborted",
+        runId: "r-priv",
+        attemptId: "a-aborted",
+        laneId: "lane-1",
+        reason: "no_eligible_machine",
       },
     },
     {
@@ -1373,6 +1405,20 @@ test("Breaker 6: narrowed non-blocking audit holds + auditor timeout (proceed an
     "reviewer defect finding must not open an audit_hold need",
   );
 
+  // Judge a-suspect as promotion-eligible ("improve") before Auditor flags gaming.
+  s = step(
+    s,
+    {
+      type: "attempt.judged",
+      runId: "run-1",
+      attemptId: "a-suspect",
+      verdict: { outcome: "improve", metricDelta: 0.5 },
+      judgePlugin: "judge-stat",
+      judgeVersion: "1.0.0",
+    },
+    2018,
+  ).state;
+
   s = step(
     s,
     {
@@ -1389,6 +1435,9 @@ test("Breaker 6: narrowed non-blocking audit holds + auditor timeout (proceed an
   const holdNeedId = s.attempts["a-suspect"]?.pendingNeedId;
   assert.ok(holdNeedId);
   assert.equal(s.runs["run-1"]?.status, "running");
+  assert.equal(s.runs["run-1"]?.lanes["lane-a"]?.status, "paused");
+  assert.equal(s.runs["run-1"]?.lanes["lane-a"]?.pauseReason, "audit_hold");
+  assert.equal(s.runs["run-1"]?.lanes["lane-b"]?.status, "active");
 
   // Promotion of held attempt is blocked while need is open.
   const blockedPromote = step(
@@ -3651,6 +3700,18 @@ test("HIGH-14: auto-resolve superseded breaker Needs on resume/build-edit (never
       summary: "cand",
     },
     2_000,
+  ).state;
+  s = step(
+    s,
+    {
+      type: "attempt.judged",
+      runId: "run-1",
+      attemptId: "att-hold",
+      verdict: { outcome: "improve", metricDelta: 0.2 },
+      judgePlugin: "judge-stat",
+      judgeVersion: "1.0.0",
+    },
+    2_005,
   ).state;
   // Open audit_hold + planner_failed + build_loop + infra_paused.
   s = step(

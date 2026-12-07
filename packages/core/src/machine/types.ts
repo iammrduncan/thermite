@@ -16,6 +16,7 @@ export type JobKind =
   | "build"
   | "measure"
   | "experiment"
+  | "worker_preview"
   | "self_test"
   | "prune_cache"
   | "artifact_op";
@@ -62,6 +63,20 @@ export type ModelApplyMode = "next_attempt" | "apply_now";
 export type CampaignEditTier = "none" | "runtime" | "scope" | "judge" | "immutable";
 export type CampaignRevisionTier = "initial" | "bootstrap" | "runtime" | "scope" | "judge";
 export type EpochBaselineStatus = "pending" | "measured" | "failed";
+export type GoalFrontierStage =
+  | "build_fail"
+  | "build_ok_check_fail"
+  | "check_ok_partial_goals"
+  | "all_det_pass"
+  | "pass";
+export const GOAL_STAGE_RANK: Readonly<Record<GoalFrontierStage, number>> = {
+  build_fail: 0,
+  build_ok_check_fail: 1,
+  check_ok_partial_goals: 2,
+  all_det_pass: 3,
+  pass: 4,
+};
+export const DEFAULT_GOAL_WIP_REPAIR_LIMIT = 3;
 export const MAX_CAMPAIGN_REVISIONS = 50;
 
 type PT = "runs" | "lanes" | "machines" | "jobs" | "attempts" | "hypotheses" | "needs";
@@ -86,6 +101,7 @@ export const DEFAULT_BREAKER_CONFIG = {
   onAuditTimeout: "need_owner" as AuditTimeoutAction,
   advisorCooldownMs: 60_000,
   defaultJobTimeoutMs: 600_000,
+  goalWipRepairLimit: DEFAULT_GOAL_WIP_REPAIR_LIMIT,
   harness: "libfx",
 } as const;
 
@@ -299,6 +315,8 @@ export type EpochBaselineState = R<{
   falsePositiveRate?: number;
   judgeDigest?: string;
   metrics?: Meta;
+  stage?: GoalFrontierStage;
+  passedGoalIds?: Strs;
   detail?: string;
   measuredAt?: number;
 }>;
@@ -432,6 +450,7 @@ type Cfg4 = { oscillationRounds?: number; auditTimeoutMs?: number; advisorCooldo
 type Cfg5 = {
   onAuditTimeout?: AuditTimeoutAction;
   defaultJobTimeoutMs?: number;
+  goalWipRepairLimit?: number;
   caps?: RunCaps;
   resources?: ResourceAllocation;
   models?: RunModelConfig;

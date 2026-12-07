@@ -4,7 +4,7 @@ import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { jobMsgId } from "@thermite/core/bus";
-import type * as M from "@thermite/core/machine";
+import * as M from "@thermite/core/machine";
 import type * as P from "@thermite/core/plugin";
 import { createBuiltinDevicePlugins, parseLastLineMetrics } from "./devices/index.ts";
 import { fetchCommitFromControl } from "./git-fetch.ts";
@@ -73,6 +73,9 @@ export type RunnerWorker = {
 
 type StreamExec = (argv: string[], opts?: ContainerExecOptions) => Promise<P.ZoneExecResult>;
 export const DEFAULT_WORKING_LEASE_MS = 10_000;
+export const MAX_STEP_ERROR_BYTES = 4 * 1024;
+export const MAX_JOB_STEP_ERRORS_BYTES = 16 * 1024;
+const MAX_JOB_ERROR_LINE_LEN = 240;
 const DEFAULT_CTRL_CONCURRENCY = 2;
 
 export async function withWorkingLease<T>(
@@ -241,10 +244,12 @@ export async function runActiveWallSelfTest(
   };
 }
 
-const toMetrics = (stdout: string): M.MetricSamples | undefined => {
+const toMetrics = (stdout: string, preferredMetric?: string): M.MetricSamples | undefined => {
   const extra = parseLastLineMetrics(stdout);
-  const primary = extra ? (extra.primary ?? Object.values(extra)[0]) : undefined;
-  return extra && primary !== undefined ? { primary, extra } : undefined;
+  if (!extra) return undefined;
+  const preferred = preferredMetric ? extra[preferredMetric] : undefined;
+  const primary = preferred ?? extra.primary ?? Object.values(extra)[0];
+  return primary !== undefined ? { primary, extra } : undefined;
 };
 function positiveFinite(v: number | undefined): number | undefined {
   return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
@@ -275,13 +280,314 @@ function buildResourceEnv(
   }
   return env;
 }
-const tailLine = (text: string): string => {
-  const lines = text
-    .split(/\r?\n/)
+type JobPathScrub = R<{ workspaceDir: string; scratchDir: string; jobDir: string }>;
+type RawStepDiag = R<{ stdout: string; stderr: string; fallback: string }>;
+
+const GENERIC_SUMMARY_LINE_RE =
+  /^(?:ninja:\s*build\s+stopped:|make(?:\[\d+\])?:\s*\*\*\*|scons:\s*building\s+terminated|error:\s*could\s+not\s+compile|command\s+failed\s+with\s+exit\s+code|exit\s+status\s+\d+|…\s*\d+\s+bytes?\s+omitted\s*…|\[(?:stderr|stdout)\])$/i;
+const SPECIFIC_ERROR_LINE_RE =
+  /(?:\b(?:fatal\s+error|error|ptxas\s+(?:fatal|error)|nvcc\s+fatal|cmake\s+error|undefined\s+reference|unresolved\s+(?:extern(?:al)?|symbol)|multiple\s+definition|assertion(?:error)?|exception|traceback|panic|segmentation\s+fault|sigsegv|sigabrt|syntaxerror|typeerror|referenceerror|importerror|modulenotfounderror|cannot\s+find|no\s+such\s+file|permission\s+denied|out\s+of\s+memory|failed|fail)\b(?:\s*[:([\]]|\s+)|error\[[A-Za-z0-9]+\]:|\bTS\d{4,5}:|\bld:\s|\bcollect2:\s|^not\s+ok\s+\d+)/i;
+
+function trimBlankEdges(text: string): string {
+  return text.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "");
+}
+
+function combineRawDiagnostic(stdout: string, stderr: string, fallback: string): string {
+  const err = trimBlankEdges(stderr);
+  const out = trimBlankEdges(stdout);
+  const hasErr = err.trim().length > 0;
+  const hasOut = out.trim().length > 0;
+  if (hasErr && hasOut) return `[stderr]\n${err}\n[stdout]\n${out}`;
+  if (hasErr) return err;
+  if (hasOut) return out;
+  return fallback;
+}
+
+function sliceUtf8Head(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = maxBytes;
+  const minIdx = Math.max(0, end - 4);
+  let i = end - 1;
+  while (i > minIdx && ((buf[i] ?? 0) & 0xc0) === 0x80) i -= 1;
+  const lead = buf[i] ?? 0;
+  const seqLen =
+    lead < 0x80
+      ? 1
+      : (lead & 0xe0) === 0xc0
+        ? 2
+        : (lead & 0xf0) === 0xe0
+          ? 3
+          : (lead & 0xf8) === 0xf0
+            ? 4
+            : 1;
+  if (end - i < seqLen) end = i;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function sliceUtf8Tail(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let start = buf.byteLength - maxBytes;
+  const lim = Math.min(buf.byteLength, start + 3);
+  while (start < lim && ((buf[start] ?? 0) & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString("utf8");
+}
+
+function fitSanitizedExcerptToBytes(raw: string, maxBytes: number): string {
+  const cap = Math.max(0, Math.floor(maxBytes));
+  if (cap === 0) return "";
+  if (cap < 16) return sliceUtf8Head(M.sanitizeJobExcerpt(raw, 64), cap);
+  let res = M.sanitizeJobExcerpt(raw, cap);
+  while (Buffer.byteLength(res, "utf8") > cap && res.length > 16) {
+    const excess = Buffer.byteLength(res, "utf8") - cap;
+    const nextLen = Math.max(16, res.length - Math.max(1, Math.ceil(excess / 2)));
+    res = M.sanitizeJobExcerpt(raw, nextLen);
+  }
+  return Buffer.byteLength(res, "utf8") <= cap ? res : sliceUtf8Head(res, cap);
+}
+
+function takeTailLines(
+  lines: readonly string[],
+  budget: number,
+  reservePrefix: boolean,
+): { lines: string[]; dropped: number } {
+  const selected: string[] = [];
+  let used = 0;
+  const prefixBytes = reservePrefix ? Buffer.byteLength("…\n", "utf8") : 0;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i] ?? "";
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    const sepBytes = selected.length > 0 ? 1 : 0;
+    const leadCost = i > 0 ? prefixBytes : 0;
+    if (used + sepBytes + lineBytes + leadCost <= budget) {
+      selected.push(line);
+      used += sepBytes + lineBytes;
+      continue;
+    }
+    if (selected.length === 0) {
+      const ellBytes = Buffer.byteLength("…", "utf8");
+      const clipped =
+        budget > ellBytes
+          ? `…${sliceUtf8Tail(line, budget - ellBytes)}`
+          : sliceUtf8Tail(line, budget);
+      return { lines: [clipped], dropped: i };
+    }
+    break;
+  }
+  selected.reverse();
+  return { lines: selected, dropped: lines.length - selected.length };
+}
+
+function isSpecificErrorLine(line: string): boolean {
+  const trimmed = line.trim();
+  return (
+    trimmed.length > 0 &&
+    !GENERIC_SUMMARY_LINE_RE.test(trimmed) &&
+    SPECIFIC_ERROR_LINE_RE.test(trimmed)
+  );
+}
+
+function extractStreamExcerptFromClean(clean: string, maxBytes: number): string {
+  const cap = Math.max(0, Math.floor(maxBytes));
+  if (!clean || cap === 0) return "";
+  if (Buffer.byteLength(clean, "utf8") <= cap) return clean;
+
+  const lines = clean.split("\n");
+  const tail = takeTailLines(lines, cap, true);
+  if (tail.dropped === 0 || cap < 128 || tail.lines.some((l) => isSpecificErrorLine(l))) {
+    const body = tail.lines.join("\n");
+    const out = tail.dropped > 0 && !body.startsWith("…") ? `…\n${body}` : body;
+    return Buffer.byteLength(out, "utf8") <= cap ? out : fitSanitizedExcerptToBytes(out, cap);
+  }
+
+  // Tail contained only teardown/wrapper noise; surface the last specific error cluster alongside the tail.
+  let errIdx = -1;
+  for (let i = tail.dropped - 1; i >= 0; i -= 1) {
+    if (isSpecificErrorLine(lines[i] ?? "")) {
+      errIdx = i;
+      break;
+    }
+  }
+  if (errIdx < 0) {
+    const body = tail.lines.join("\n");
+    const out = !body.startsWith("…") ? `…\n${body}` : body;
+    return Buffer.byteLength(out, "utf8") <= cap ? out : fitSanitizedExcerptToBytes(out, cap);
+  }
+
+  const start = Math.max(0, errIdx - 2);
+  const sepBytes = Buffer.byteLength("\n…\n", "utf8");
+  const leadBytes = start > 0 ? Buffer.byteLength("…\n", "utf8") : 0;
+  const usable = Math.max(32, cap - sepBytes - leadBytes);
+  const errBudget = Math.floor(usable * 0.6);
+  const tailBudget = Math.max(16, usable - errBudget);
+  const errLines: string[] = [];
+  let errUsed = 0;
+  for (let i = start; i < tail.dropped; i += 1) {
+    const line = lines[i] ?? "";
+    const lb = Buffer.byteLength(line, "utf8");
+    const sb = errLines.length > 0 ? 1 : 0;
+    if (errUsed + sb + lb <= errBudget) {
+      errLines.push(line);
+      errUsed += sb + lb;
+    } else if (errLines.length === 0) {
+      errLines.push(sliceUtf8Head(line, errBudget));
+      break;
+    } else {
+      break;
+    }
+  }
+  const shortTail = takeTailLines(lines, tailBudget, false);
+  const assembled = `${start > 0 ? "…\n" : ""}${errLines.join("\n")}\n…\n${shortTail.lines.join("\n")}`;
+  return Buffer.byteLength(assembled, "utf8") <= cap
+    ? assembled
+    : fitSanitizedExcerptToBytes(assembled, cap);
+}
+
+function extractBoundedDiagnosticExcerpt(
+  stdout: string,
+  stderr: string,
+  fallback: string,
+  maxBytes: number,
+): string {
+  const cap = Math.max(0, Math.floor(maxBytes));
+  if (cap === 0) return "";
+  const errClean = stderr ? M.sanitizeJobExcerpt(stderr, Math.max(stderr.length * 2, 4096)) : "";
+  const outClean = stdout ? M.sanitizeJobExcerpt(stdout, Math.max(stdout.length * 2, 4096)) : "";
+  if (errClean && outClean) {
+    const headerBytes = Buffer.byteLength("[stderr]\n\n[stdout]\n", "utf8");
+    const avail = cap - headerBytes;
+    if (avail < 32) {
+      return extractStreamExcerptFromClean(`[stderr]\n${errClean}\n[stdout]\n${outClean}`, cap);
+    }
+    const errBytes = Buffer.byteLength(errClean, "utf8");
+    const outBytes = Buffer.byteLength(outClean, "utf8");
+    let errBudget: number;
+    let outBudget: number;
+    if (errBytes + outBytes <= avail) {
+      errBudget = errBytes;
+      outBudget = outBytes;
+    } else {
+      const halfErr = Math.floor(avail / 2);
+      const halfOut = avail - halfErr;
+      if (errBytes <= halfErr) {
+        errBudget = errBytes;
+        outBudget = avail - errBytes;
+      } else if (outBytes <= halfOut) {
+        outBudget = outBytes;
+        errBudget = avail - outBytes;
+      } else {
+        errBudget = halfErr;
+        outBudget = halfOut;
+      }
+    }
+    const errPart = extractStreamExcerptFromClean(errClean, errBudget);
+    const outPart = extractStreamExcerptFromClean(outClean, outBudget);
+    return fitSanitizedExcerptToBytes(`[stderr]\n${errPart}\n[stdout]\n${outPart}`, cap);
+  }
+  if (errClean) return extractStreamExcerptFromClean(errClean, cap);
+  if (outClean) return extractStreamExcerptFromClean(outClean, cap);
+  return fitSanitizedExcerptToBytes(fallback, cap);
+}
+
+function summarizeErrorLine(combinedDiag: string, maxLen = MAX_JOB_ERROR_LINE_LEN): string {
+  const scrubbed = M.sanitizeJobExcerpt(combinedDiag, Math.max(combinedDiag.length * 2, 4096));
+  const lines = scrubbed
+    .split("\n")
     .map((l) => l.trim())
-    .filter(Boolean);
-  return (lines[lines.length - 1] ?? text.trim()).slice(0, 240);
-};
+    .filter(
+      (l) =>
+        l.length > 0 &&
+        !/^\[(?:stderr|stdout)\]$/i.test(l) &&
+        !/^…\s*\d+\s+bytes?\s+omitted\s*…$/i.test(l),
+    );
+  let chosen: string | undefined;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i] ?? "";
+    if (isSpecificErrorLine(line)) {
+      chosen = line;
+      break;
+    }
+  }
+  if (!chosen) {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i] ?? "";
+      if (!GENERIC_SUMMARY_LINE_RE.test(line)) {
+        chosen = line;
+        break;
+      }
+    }
+  }
+  const rawSummary = chosen ?? lines[lines.length - 1] ?? combinedDiag;
+  return (
+    M.sanitizeJobError(rawSummary, maxLen) ??
+    rawSummary.replace(/\s+/g, " ").trim().slice(0, maxLen)
+  );
+}
+
+function scrubJobPathsForHash(text: string, paths: JobPathScrub): string {
+  return text
+    .replaceAll(paths.workspaceDir, "/workspace")
+    .replaceAll(paths.scratchDir, "/scratch")
+    .replaceAll(paths.jobDir, "/job");
+}
+
+function normalizeForErrorHash(text: string, paths: JobPathScrub): string {
+  return M.normalizeDiagnosticForHash(scrubJobPathsForHash(text, paths));
+}
+
+function capStepResultsDiagnostics(
+  stepResults: M.JobStepResult[],
+  rawByIndex: ReadonlyMap<number, RawStepDiag>,
+  maxTotalBytes = MAX_JOB_STEP_ERRORS_BYTES,
+): M.JobStepResult[] {
+  let detailBytes = 0;
+  let errorBytes = 0;
+  const failed: Array<{ idx: number; bytes: number }> = [];
+  for (let i = 0; i < stepResults.length; i += 1) {
+    const sr = stepResults[i];
+    if (!sr) continue;
+    if (sr.detail) detailBytes += Buffer.byteLength(sr.detail, "utf8");
+    if (sr.error) {
+      const b = Buffer.byteLength(sr.error, "utf8");
+      errorBytes += b;
+      failed.push({ idx: i, bytes: b });
+    }
+  }
+  if (errorBytes + detailBytes <= maxTotalBytes || failed.length === 0) return stepResults;
+
+  const next = [...stepResults];
+  let remBudget = Math.max(0, maxTotalBytes - detailBytes);
+  let remCount = failed.length;
+  failed.sort((a, b) => a.bytes - b.bytes);
+
+  for (const item of failed) {
+    const share = Math.floor(remBudget / remCount);
+    const cur = next[item.idx];
+    if (!cur?.error) {
+      remCount -= 1;
+      continue;
+    }
+    if (item.bytes <= share) {
+      remBudget -= item.bytes;
+      remCount -= 1;
+      continue;
+    }
+    const raw = rawByIndex.get(item.idx);
+    const budget = Math.min(MAX_STEP_ERROR_BYTES, share);
+    const trimmed = raw
+      ? extractBoundedDiagnosticExcerpt(raw.stdout, raw.stderr, raw.fallback, budget)
+      : fitSanitizedExcerptToBytes(cur.error, budget);
+    next[item.idx] = trimmed
+      ? { ...cur, error: trimmed }
+      : { ...cur, error: sliceUtf8Head(cur.error, budget) };
+    remBudget -= Buffer.byteLength(next[item.idx]?.error ?? "", "utf8");
+    remCount -= 1;
+  }
+  return next;
+}
 function outcomeOf(ex: P.ZoneExecResult, aborted: boolean): M.JobOutcome {
   if (ex.killedFor === "timeout") return "timeout";
   if (ex.killedFor === "cancelled" || aborted) return "cancelled";
@@ -646,12 +952,17 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         ...(prepared ? { runtimeCacheHit: prepared.cacheHit } : {}),
       };
 
+      const jobPaths: JobPathScrub = { workspaceDir, scratchDir, jobDir };
+
       if (job.steps && job.steps.length > 0) {
         const stepResults: M.JobStepResult[] = [];
+        const rawDiagByStepIndex = new Map<number, RawStepDiag>();
+        const failedNormalized: string[] = [];
         let abortedOutcome: M.JobOutcome | null = null;
         let lastMetrics: M.MetricSamples | undefined;
+        let mergedExtra: Record<string, number> = {};
         let lastExitCode: number | null = 0;
-        let firstErrTxt: string | undefined;
+        let firstErrDiag: string | undefined;
         let combinedStdout = "";
 
         for (let i = 0; i < job.steps.length; i += 1) {
@@ -681,10 +992,35 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           }
           const stepEnd = now();
           const stepOutcome = outcomeOf(ex, ac.signal.aborted);
-          const stepMetrics = stepOutcome === "ok" ? toMetrics(ex.stdout) : undefined;
-          const errTxt = ex.stderr || ex.stdout || `exit:${ex.exitCode ?? ex.signal}`;
+          const stepMetrics = stepOutcome === "ok" ? toMetrics(ex.stdout, step.metric) : undefined;
+          const fallback = `exit:${ex.exitCode ?? ex.signal ?? "unknown"}`;
+          const rawDiag = combineRawDiagnostic(ex.stdout, ex.stderr, fallback);
           combinedStdout += ex.stdout;
-          if (stepMetrics) lastMetrics = stepMetrics;
+          if (stepMetrics) {
+            mergedExtra = { ...mergedExtra, ...(stepMetrics.extra ?? {}) };
+            lastMetrics = {
+              ...stepMetrics,
+              ...(Object.keys(mergedExtra).length > 0 ? { extra: mergedExtra } : {}),
+            };
+          }
+          let stepErrorHash: string | undefined;
+          let stepErrorExcerpt: string | undefined;
+          if (stepOutcome !== "ok") {
+            const norm = normalizeForErrorHash(rawDiag, jobPaths) || fallback;
+            stepErrorHash = sha256(norm);
+            stepErrorExcerpt = extractBoundedDiagnosticExcerpt(
+              ex.stdout,
+              ex.stderr,
+              fallback,
+              MAX_STEP_ERROR_BYTES,
+            );
+            failedNormalized.push(norm);
+            rawDiagByStepIndex.set(stepResults.length, {
+              stdout: ex.stdout,
+              stderr: ex.stderr,
+              fallback,
+            });
+          }
           stepResults.push({
             id: step.id,
             kind: step.kind,
@@ -692,7 +1028,7 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
             exitCode: ex.exitCode,
             durationMs: Math.max(0, stepEnd - stepStart),
             ...(stepMetrics ? { metrics: stepMetrics } : {}),
-            ...(stepOutcome !== "ok" ? { errorHash: sha256(errTxt), error: tailLine(errTxt) } : {}),
+            ...(stepOutcome !== "ok" ? { errorHash: stepErrorHash, error: stepErrorExcerpt } : {}),
           });
           if (
             stepOutcome === "timeout" ||
@@ -701,12 +1037,12 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
           ) {
             abortedOutcome = stepOutcome;
             lastExitCode = ex.exitCode;
-            firstErrTxt ??= errTxt;
+            firstErrDiag ??= rawDiag;
             break;
           }
           if (stepOutcome === "invalid") {
             lastExitCode = ex.exitCode;
-            firstErrTxt ??= errTxt;
+            firstErrDiag ??= rawDiag;
             if (step.kind === "build" || step.kind === "check") {
               for (let j = i + 1; j < job.steps.length; j += 1) {
                 const rem = job.steps[j];
@@ -724,21 +1060,31 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
         }
 
         await live;
+        const boundedStepResults = capStepResultsDiagnostics(stepResults, rawDiagByStepIndex);
         const outcome: M.JobOutcome =
-          abortedOutcome ?? (stepResults.some((s) => s.outcome === "invalid") ? "invalid" : "ok");
+          abortedOutcome ??
+          (boundedStepResults.some((s) => s.outcome === "invalid") ? "invalid" : "ok");
         const artifactsDigest = sha256(`${sha ?? ""}:${combinedStdout}`);
+        const jobErrorHash =
+          outcome !== "ok" && failedNormalized.length > 0
+            ? sha256(
+                failedNormalized.length === 1
+                  ? (failedNormalized[0] ?? "")
+                  : failedNormalized.join("\n"),
+              )
+            : undefined;
         return {
           jobId,
           runId,
           machineId,
           outcome,
           exitCode: lastExitCode,
-          ...(outcome !== "ok" && firstErrTxt
-            ? { errorHash: sha256(firstErrTxt), error: tailLine(firstErrTxt) }
+          ...(outcome !== "ok" && firstErrDiag
+            ? { errorHash: jobErrorHash, error: summarizeErrorLine(firstErrDiag) }
             : {}),
           ...(lastMetrics ? { metrics: lastMetrics } : {}),
           ...runtimeMeta,
-          stepResults,
+          stepResults: boundedStepResults,
           artifactsDigest,
           finishedAt: now(),
         };
@@ -755,11 +1101,17 @@ export function createRunnerWorker(opts: RunnerWorkerOptions): RunnerWorker {
       await live;
       const outcome = outcomeOf(ex, ac.signal.aborted);
       const metrics = outcome === "ok" ? toMetrics(ex.stdout) : undefined;
-      const errTxt = ex.stderr || ex.stdout || `exit:${ex.exitCode ?? ex.signal}`;
+      const fallback = `exit:${ex.exitCode ?? ex.signal ?? "unknown"}`;
+      const rawDiag = combineRawDiagnostic(ex.stdout, ex.stderr, fallback);
       const base = { jobId, runId, machineId, outcome, exitCode: ex.exitCode, signal: ex.signal };
       const artifactsDigest = sha256(`${sha ?? ""}:${ex.stdout}`);
       const err =
-        outcome === "invalid" ? { errorHash: sha256(errTxt), error: tailLine(errTxt) } : {};
+        outcome === "invalid"
+          ? {
+              errorHash: sha256(normalizeForErrorHash(rawDiag, jobPaths) || fallback),
+              error: summarizeErrorLine(rawDiag),
+            }
+          : {};
       const m = metrics ? { metrics } : {};
       return { ...base, ...err, ...m, ...runtimeMeta, artifactsDigest, finishedAt: now() };
     } catch (err) {

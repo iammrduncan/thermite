@@ -1,6 +1,7 @@
 import * as B from "./breakers.ts";
 import { buildEventPublishEffect, type Effect, liveEffect, type ReduceResult } from "./effects.ts";
 import type { DomainEvent, PersistedDomainEvent, StoredEvent } from "./events.ts";
+import * as GF from "./goal-frontier.ts";
 import * as S from "./state.ts";
 import type * as T from "./types.ts";
 import {
@@ -11,6 +12,34 @@ import {
 
 const BUILD_EVAL_FIELDS = new Set(["build", "run", "check", "goals"]);
 const SYSTEM_ACTOR = { principalId: "system", principalKind: "system" as const };
+
+export function isAbortingJobOutcome(
+  outcome: T.JobOutcome | undefined,
+): outcome is "cancelled" | "timeout" | "crash_infra" {
+  return outcome === "cancelled" || outcome === "timeout" || outcome === "crash_infra";
+}
+
+/**
+ * Shared terminalization helper invoked identically in BOTH `reducePersisted("job.finished")`
+ * (for `cancelled | timeout | crash_infra`) AND `reduceClockTick` (`cancel_grace_expired`)
+ * so live state and persisted event replay never diverge (REQ-092 / GOAL-08).
+ */
+export function abortSubmittedAttempt(
+  attempts: Readonly<Record<string, S.AttemptState>>,
+  job: S.JobState,
+  outcome: T.JobOutcome,
+  error?: string,
+): S.AttemptState | undefined {
+  if (!isAbortingJobOutcome(outcome)) return undefined;
+  if (!job.attemptId || job.rejudgeOf !== undefined || job.kind === "worker_preview") {
+    return undefined;
+  }
+  const att = attempts[job.attemptId];
+  if (!att || att.runId !== job.runId || att.status !== "submitted") return undefined;
+  const detail = S.sanitizeJobError(error, 160);
+  const abortedReason = detail ? `${outcome}: ${detail}` : outcome;
+  return { ...att, status: "aborted", abortedReason, pendingNeedId: undefined };
+}
 
 export type ReplayEntry = Readonly<{ seq?: number; event: DomainEvent; now: number }>;
 const noop = (state: S.ControlState): ReduceResult => ({ state, effects: [] });
@@ -90,7 +119,7 @@ function reduceHeartbeat(s: S.ControlState, ev: HbEv, now: number): ReduceResult
 type TickEv = Extract<DomainEvent, { readonly type: "clock.tick" }>;
 function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
   const t = ev.now;
-  let { seq, jobs, machines, runs } = s;
+  let { seq, jobs, machines, runs, attempts } = s;
   const effects: Effect[] = [];
   const tickStored: StoredEvent[] = [];
   const tickPubs: Effect[] = [];
@@ -118,6 +147,15 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
         outcome: "cancelled",
         error: "cancel_grace_expired",
       });
+      const abortedAtt = abortSubmittedAttempt(attempts, j, "cancelled", "cancel_grace_expired");
+      if (abortedAtt) {
+        attempts = S.put(attempts, abortedAtt.attemptId, abortedAtt);
+        const rCur = runs[j.runId];
+        if (rCur?.pendingAudits[abortedAtt.attemptId] !== undefined) {
+          const { [abortedAtt.attemptId]: _dropA, ...pendingAudits } = rCur.pendingAudits;
+          runs = S.put(runs, j.runId, { ...rCur, pendingAudits });
+        }
+      }
       const mCur = machines[j.machineId];
       if (mCur?.activeJobs.includes(j.jobId)) {
         machines = S.put(machines, j.machineId, {
@@ -151,12 +189,12 @@ function reduceClockTick(s: S.ControlState, ev: TickEv): ReduceResult {
       effects.push(liveEffect(`machine.${m.machineId}`, d));
     }
   }
-  for (const r of Object.values(s.runs)) {
+  for (const r of Object.values(runs)) {
     const active = r.activeDirectives.filter((d) => !d.expiresAt || d.expiresAt > t);
     if (active.length !== r.activeDirectives.length)
       runs = S.put(runs, r.runId, { ...r, activeDirectives: active });
   }
-  const base = { ...s, seq, lastNow: Math.max(s.lastNow, t), jobs, machines, runs };
+  const base = { ...s, seq, lastNow: Math.max(s.lastNow, t), jobs, machines, runs, attempts };
   const aud = B.evaluateAuditTimeouts(base, t);
   if (!tickStored.length) {
     return { state: aud.state, effects: [...effects, ...aud.effects] };
@@ -204,6 +242,7 @@ function autoResolveNeeds(
   pred: (n: S.NeedState) => boolean,
   actor: S.NeedState["resolvedBy"],
   now: number,
+  resolution: T.NeedResolution = "resume",
 ): S.ControlState {
   let next = s;
   for (const n of Object.values(s.needs)) {
@@ -212,13 +251,33 @@ function autoResolveNeeds(
       n: {
         ...n,
         status: "resolved",
-        resolution: "resume",
+        resolution,
         resolvedBy: actor,
         resolvedAt: now,
       },
     });
   }
   return next;
+}
+
+function needLaneId(s: S.ControlState, n: S.NeedState): string | undefined {
+  return n.scope.laneId ?? (n.scope.attemptId ? s.attempts[n.scope.attemptId]?.laneId : undefined);
+}
+
+function hasOpenAuditHoldOnLane(
+  s: S.ControlState,
+  runId: string,
+  laneId: string,
+  excludeNeedId?: string,
+): boolean {
+  return Object.values(s.needs).some(
+    (n) =>
+      n.needId !== excludeNeedId &&
+      n.runId === runId &&
+      n.status === "open" &&
+      (n.kind === "audit_hold" || n.kind === "audit_timeout") &&
+      needLaneId(s, n) === laneId,
+  );
 }
 
 function resolveNeedRun(
@@ -231,9 +290,16 @@ function resolveNeedRun(
   if (S.isTerminalRun(run)) return undefined;
   const { kind, scope } = prev;
   if (kind === "infra_paused") {
-    const l = scope.laneId ? run.lanes[scope.laneId] : undefined;
-    const upd: S.LaneState | undefined = l && { ...l, pauseReason: undefined, status: "active" };
-    const lanes = upd ? S.put(run.lanes, upd.laneId, upd) : run.lanes;
+    let lanes = run.lanes;
+    for (const l of Object.values(run.lanes)) {
+      if (
+        l.status === "paused" &&
+        (l.pauseReason === "infra_crash_loop" ||
+          (scope.laneId !== undefined && l.laneId === scope.laneId))
+      ) {
+        lanes = S.put(lanes, l.laneId, { ...l, pauseReason: undefined, status: "active" });
+      }
+    }
     const hasOtherBlockingNeed = Object.values(s.needs).some(
       (n) => n.needId !== prev.needId && n.runId === run.runId && isBlockingRunNeed(n),
     );
@@ -245,6 +311,18 @@ function resolveNeedRun(
       advisorsPaused: false,
       infraCrashStreak: 0,
       lanes,
+    };
+  }
+  if (kind === "audit_hold" || kind === "audit_timeout") {
+    const lid = needLaneId(s, prev);
+    if (!lid) return undefined;
+    const l = run.lanes[lid];
+    if (l?.status !== "paused") return undefined;
+    if (l.pauseReason !== "audit_hold" && l.pauseReason !== "audit_timeout") return undefined;
+    if (hasOpenAuditHoldOnLane(s, run.runId, lid, prev.needId)) return undefined;
+    return {
+      ...run,
+      lanes: S.put(run.lanes, lid, { ...l, status: "active", pauseReason: undefined }),
     };
   }
   if (kind === "build_loop" && scope.laneId) {
@@ -415,6 +493,12 @@ function reducePersisted(
         let lanes = run.lanes;
         for (const l of Object.values(run.lanes)) {
           if (l.status !== "paused") continue;
+          if (
+            (l.pauseReason === "audit_hold" || l.pauseReason === "audit_timeout") &&
+            hasOpenAuditHoldOnLane(s, e.runId, l.laneId)
+          ) {
+            continue;
+          }
           lanes = S.put(lanes, l.laneId, {
             ...l,
             status: "active",
@@ -435,7 +519,8 @@ function reducePersisted(
           planner,
         };
       } else if (S.isTerminalRunStatus(e.status)) {
-        nextRun = { ...nextRun, pendingAudits: {} };
+        const { promotionSweepInFlightAttemptId: _dropSweep, ...termRest } = nextRun;
+        nextRun = { ...termRest, pendingAudits: {} };
       }
       let draft = S.mergeState(s, { r: nextRun });
       if (e.status === "running") {
@@ -446,6 +531,8 @@ function reducePersisted(
           e.actor,
           now,
         );
+      } else if (S.isTerminalRunStatus(e.status)) {
+        draft = autoResolveNeeds(draft, e.runId, () => true, e.actor, now, "dismiss");
       }
       const extra: Effect[] = [];
       const synJobs: B.SyntheticJob[] = [];
@@ -591,7 +678,7 @@ function reducePersisted(
           : e.calibrateAA === false || epochBumped
             ? undefined
             : patched.pendingAACalibrationEpoch;
-      const nextRun: S.RunState = {
+      const builtNextRun: S.RunState = {
         ...withoutCarry,
         ...(epochBumped
           ? { pendingAudits: {} }
@@ -612,6 +699,7 @@ function reducePersisted(
         ...(nextPendingSync !== undefined ? { pendingArtifactSync: nextPendingSync } : {}),
         ...(nextPendingAA !== undefined ? { pendingAACalibrationEpoch: nextPendingAA } : {}),
       };
+      const nextRun = epochBumped ? GF.clearGoalFrontierForEpochBump(builtNextRun) : builtNextRun;
       let draft = S.mergeState(s, { r: nextRun });
       if (resetBuildStreaks) {
         draft = autoResolveNeeds(draft, e.runId, (n) => n.kind === "build_loop", e.actor, now);
@@ -620,6 +708,8 @@ function reducePersisted(
     }
     case "run.epoch_baseline_recorded": {
       if (!run || S.isTerminalRun(run) || e.judgeEpoch < (run.judgeEpoch ?? 1)) return noop(s);
+      const passedGoalIds =
+        e.passedGoalIds !== undefined ? GF.canonicalizeGoalMask(e.passedGoalIds) : undefined;
       const epochBaseline: T.EpochBaselineState = {
         judgeEpoch: e.judgeEpoch,
         campaignRevision: e.campaignRevision,
@@ -630,6 +720,8 @@ function reducePersisted(
         ...(e.falsePositiveRate !== undefined ? { falsePositiveRate: e.falsePositiveRate } : {}),
         ...(e.judgeDigest !== undefined ? { judgeDigest: e.judgeDigest } : {}),
         ...(e.metrics !== undefined ? { metrics: e.metrics } : {}),
+        ...(e.stage !== undefined ? { stage: e.stage } : {}),
+        ...(passedGoalIds !== undefined ? { passedGoalIds } : {}),
         ...(e.detail !== undefined ? { detail: e.detail } : {}),
         ...(e.status !== "pending" ? { measuredAt: now } : {}),
       };
@@ -638,9 +730,15 @@ function reducePersisted(
         run.pendingAACalibrationEpoch !== undefined &&
         e.judgeEpoch >= run.pendingAACalibrationEpoch;
       const { pendingAACalibrationEpoch: _dropPendingAA, ...runRest } = run;
-      const nextRun: S.RunState = clearPendingAA
+      let nextRun: S.RunState = clearPendingAA
         ? { ...runRest, epochBaseline }
         : { ...run, epochBaseline };
+      if (e.status === "measured" && (e.stage !== undefined || passedGoalIds !== undefined)) {
+        nextRun = GF.seedGoalFrontierFromBaseline(nextRun, {
+          ...(e.stage !== undefined ? { stage: e.stage } : {}),
+          ...(passedGoalIds !== undefined ? { passedGoalIds } : {}),
+        });
+      }
       return fin("campaign", { p: { r: nextRun } });
     }
     case "run.aa_calibrated": {
@@ -944,19 +1042,25 @@ function reducePersisted(
       const done: S.JobState = { ...f1, metrics, artifactsDigest };
       const cleaned = { ...m, activeJobs: m.activeJobs.filter((id) => id !== e.jobId) };
       const b = B.evaluateJobOutcomeBreakers(ctx, { run: jr, m: cleaned, job: done, ev: e });
-      const nextRun =
+      let nextRun =
         !S.isTerminalRun(jr) && e.runtimeImageDigest !== undefined
           ? { ...b.run, latestRuntimeImageDigest: e.runtimeImageDigest }
           : b.run;
       const att = j.attemptId ? s.attempts[j.attemptId] : undefined;
+      const abortedAtt = abortSubmittedAttempt(s.attempts, done, outcome, error);
+      if (abortedAtt && nextRun.pendingAudits[abortedAtt.attemptId] !== undefined) {
+        const { [abortedAtt.attemptId]: _dropAudit, ...pendingAudits } = nextRun.pendingAudits;
+        nextRun = { ...nextRun, pendingAudits };
+      }
+      const baseAtt = abortedAtt ?? (att && att.runId === jr.runId ? att : undefined);
       const nextAtt =
-        att && att.runId === jr.runId && e.runtimeImageDigest !== undefined
+        baseAtt && e.runtimeImageDigest !== undefined
           ? {
-              ...att,
+              ...baseAtt,
               runtimeImageDigest: e.runtimeImageDigest,
               ...(e.runtimeCacheHit !== undefined ? { runtimeCacheHit: e.runtimeCacheHit } : {}),
             }
-          : undefined;
+          : abortedAtt;
       const p = { r: nextRun, m: b.machine, j: done, ...(nextAtt ? { a: nextAtt } : {}) };
       return fin("job", { p, rid: jr.runId, extra: b.effects, syn: b.syntheticNeeds });
     }
@@ -973,6 +1077,8 @@ function reducePersisted(
         ...base,
         ...mOpt,
         ...uOpt,
+        ...(e.baseCommitRef !== undefined ? { baseCommitRef: e.baseCommitRef } : {}),
+        ...(e.changedFiles !== undefined ? { changedFiles: [...e.changedFiles] } : {}),
         ...(campaignRevision !== undefined ? { campaignRevision } : {}),
         ...(judgeEpoch !== undefined ? { judgeEpoch } : {}),
         status: "submitted",
@@ -988,11 +1094,32 @@ function reducePersisted(
       };
       return fin("attempt", { p: { r, a } });
     }
+    case "attempt.aborted": {
+      if (!run) return noop(s);
+      const a = s.attempts[e.attemptId];
+      if (!a || a.runId !== e.runId || a.status !== "submitted") return noop(s);
+      const detail = S.sanitizeJobError(e.reason, 160) ?? "aborted";
+      const abortedReason = e.outcome ? `${e.outcome}: ${detail}` : detail;
+      const nextAtt: S.AttemptState = {
+        ...a,
+        status: "aborted",
+        abortedReason,
+        pendingNeedId: undefined,
+      };
+      let r: S.RunState | undefined;
+      if (run.pendingAudits[e.attemptId] !== undefined) {
+        const { [e.attemptId]: _dropAudit, ...pendingAudits } = run.pendingAudits;
+        r = { ...run, pendingAudits };
+      }
+      return fin("attempt", { p: { a: nextAtt, r } });
+    }
     case "attempt.judged": {
       if (!run) return noop(s);
       const tid = e.rejudgeOf && s.attempts[e.rejudgeOf] ? e.rejudgeOf : e.attemptId;
       const target = s.attempts[tid];
       if (!target || target.runId !== e.runId) return noop(s);
+      // Late attempt.judged MUST no-op on terminal attempts (including "aborted") unless rejudging.
+      if (S.isTerminalAttemptStatus(target.status) && !e.rejudgeOf) return noop(s);
       const {
         verdict,
         judgePlugin,
@@ -1020,14 +1147,14 @@ function reducePersisted(
         ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
       };
       const judgedAtt = B.applyJudgedVerdict(target, rec, rejudgeOf !== undefined);
-      const a: S.AttemptState =
-        runtimeImageDigest !== undefined
-          ? {
-              ...judgedAtt,
-              runtimeImageDigest,
-              ...(runtimeCacheHit !== undefined ? { runtimeCacheHit } : {}),
-            }
-          : judgedAtt;
+      const a: S.AttemptState = {
+        ...judgedAtt,
+        ...(runtimeImageDigest !== undefined ? { runtimeImageDigest } : {}),
+        ...(runtimeImageDigest !== undefined && runtimeCacheHit !== undefined
+          ? { runtimeCacheHit }
+          : {}),
+        ...(e.changedFiles !== undefined ? { changedFiles: [...e.changedFiles] } : {}),
+      };
       let r: S.RunState = {
         ...run,
         pendingRejudges: run.pendingRejudges.filter((x) => x !== tid),
@@ -1035,6 +1162,22 @@ function reducePersisted(
           ? { latestRuntimeImageDigest: runtimeImageDigest }
           : {}),
       };
+      if (
+        r.mode === "goal" &&
+        !S.isTerminalRun(r) &&
+        rejudgeOf === undefined &&
+        (judgeEpoch ?? 1) === (r.judgeEpoch ?? 1)
+      ) {
+        const jobStepResults = Object.values(s.jobs).find(
+          (j) =>
+            j.runId === r.runId &&
+            j.attemptId === tid &&
+            j.rejudgeOf === undefined &&
+            j.kind !== "worker_preview" &&
+            j.stepResults !== undefined,
+        )?.stepResults;
+        r = GF.applyGoalJudgedToRun(r, a, verdict, jobStepResults);
+      }
       const o = verdict.outcome;
       const cand = o === "improve" || (run.mode === "goal" && o === "pass");
       const role = cand ? "auditor" : o === "regress" ? "strategist" : null;
@@ -1062,22 +1205,34 @@ function reducePersisted(
     case "attempt.promoted": {
       const a = s.attempts[e.attemptId];
       if (!run || !a || a.runId !== e.runId) return noop(s);
+      const curEpoch = run.judgeEpoch ?? 1;
+      const canPromoteStatus =
+        a.status === "judged" ||
+        (a.status === "promoted" &&
+          run.championAttemptId !== e.attemptId &&
+          a.rejudges.some((rj) => rj.judgeEpoch === curEpoch));
       const bad =
         !replayingPersisted &&
         (S.isTerminalRun(run) ||
-          a.status === "submitted" ||
-          a.status === "held" ||
-          a.status === "invalidated" ||
-          a.status === "declined" ||
+          !canPromoteStatus ||
+          (run.mode === "goal" && run.championAttemptId !== undefined) ||
           a.verdicts.length === 0 ||
           a.pendingNeedId !== undefined ||
           run.pendingAudits[e.attemptId] !== undefined);
       if (bad) return noop(s);
       const effectiveEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
-      if (!replayingPersisted && effectiveEpoch !== (run.judgeEpoch ?? 1)) return noop(s);
+      if (!replayingPersisted && effectiveEpoch !== curEpoch) return noop(s);
       const { [e.attemptId]: _drop, ...pendingAudits } = run.pendingAudits;
+      const { promotionSweepInFlightAttemptId: prevSweep, ...runRest } = run;
       const { runId, attemptId, commitRef, metricDelta } = e;
-      let r: S.RunState = { ...run, championAttemptId: attemptId, pendingAudits };
+      let r: S.RunState = {
+        ...runRest,
+        ...(prevSweep !== undefined && prevSweep !== attemptId && run.mode !== "goal"
+          ? { promotionSweepInFlightAttemptId: prevSweep }
+          : {}),
+        championAttemptId: attemptId,
+        pendingAudits,
+      };
       const policy = r.config.gitPolicy;
       const extra: Effect[] = [];
       if (policy.onChampion !== "none")
@@ -1092,9 +1247,16 @@ function reducePersisted(
       const champ = run.championAttemptId === e.attemptId ? undefined : run.championAttemptId;
       const { [e.attemptId]: _dropAudit, ...pendingAudits } = run.pendingAudits;
       const inv: S.AttemptState = { ...a, pendingNeedId: undefined, status: "invalidated" };
+      const baseRun: S.RunState = {
+        ...run,
+        championAttemptId: champ,
+        pendingAudits,
+        hasInvalidatedAttempt: true,
+      };
+      const nextRun = GF.recomputeGoalFrontierAfterInvalidation(s, baseRun, e.attemptId);
       return fin("attempt", {
         p: {
-          r: { ...run, championAttemptId: champ, pendingAudits, hasInvalidatedAttempt: true },
+          r: nextRun,
           a: inv,
         },
       });
@@ -1110,10 +1272,15 @@ function reducePersisted(
       const withDir = dirs !== cur ? { ...run, activeDirectives: dirs } : run;
       const aud = B.evaluateAuditFinding(ctx, withDir, e);
       const syn = replayingPersisted ? [] : aud.syntheticNeed ? [aud.syntheticNeed] : [];
+      const nextRun = replayingPersisted ? (aud.replayRun ?? aud.run) : aud.run;
       return fin("advisor", {
-        p: { r: aud.run, a: replayingPersisted ? undefined : aud.attempt },
+        p: { r: nextRun, a: replayingPersisted ? undefined : aud.attempt },
         syn,
       });
+    }
+    case "advisor.failed": {
+      if (!run) return noop(s);
+      return fin("advisor");
     }
     case "audit.timed_out": {
       if (!run) return noop(s);
@@ -1153,6 +1320,20 @@ function reducePersisted(
         const { [aid]: _drop, ...pendingAudits } = run.pendingAudits;
         r = { ...run, pendingAudits };
       }
+      if (kind === "audit_hold" || kind === "audit_timeout") {
+        const lid = scope.laneId ?? (t && t.runId === runId ? t.laneId : undefined);
+        if (lid) {
+          const curR = r ?? run;
+          r = {
+            ...curR,
+            lanes: S.put(curR.lanes, lid, {
+              ...S.ensureLane(curR, lid),
+              status: "paused",
+              pauseReason: kind,
+            }),
+          };
+        }
+      }
       return fin("need", { p: { n: { ...base, status: "open", openedAt: now }, a, r } });
     }
     case "need.resolved": {
@@ -1161,7 +1342,11 @@ function reducePersisted(
       if (e.runId !== undefined && e.runId !== prev.runId) return noop(s);
       const { resolution, actor } = e;
       const rel = resolution === "approve" || resolution === "override" || resolution === "resume";
-      const unstall = rel || (prev.kind === "research_oscillation" && resolution === "dismiss");
+      const unstall =
+        rel ||
+        (prev.kind === "research_oscillation" && resolution === "dismiss") ||
+        prev.kind === "audit_hold" ||
+        prev.kind === "audit_timeout";
       const att = prev.scope.attemptId ? s.attempts[prev.scope.attemptId] : undefined;
       const nr = s.runs[prev.runId];
       const n1 = { ...prev, status: "resolved" as const, resolution };

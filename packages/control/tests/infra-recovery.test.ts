@@ -255,11 +255,12 @@ describe("Control P0/P2 infra crash recovery & goal-loop short-circuit", () => {
       assert.equal(st.runs["run-goal-infra"]?.advisorsPaused, true);
       assert.equal(st.machines["m-v100"]?.degraded, true);
 
-      // No spurious audit_hold need, and attempt stays unjudged ("submitted").
+      // No spurious audit_hold need, and attempt terminalizes cleanly to "aborted" (GOAL-08).
       const auditNeeds = Object.values(st.needs).filter((n) => n.kind === "audit_hold");
       assert.equal(auditNeeds.length, 0, "must not open spurious audit_hold need");
       const att = st.attempts["att-goal-infra-1"];
-      assert.equal(att?.status, "submitted");
+      assert.equal(att?.status, "aborted");
+      assert.ok(att?.abortedReason, "aborted attempt must record abortedReason");
       assert.equal(att?.verdicts.length, 0);
 
       // infra_paused need summary surfaces human-readable error and redacts credentials.

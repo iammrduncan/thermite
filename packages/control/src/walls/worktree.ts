@@ -40,6 +40,25 @@ const valE = (m: string, d?: unknown) => new ThermiteError("VALIDATION_ERROR", m
 const checkId = (v: string, l: string) => {
   if (!ID_RE.test(v) || v.includes("..") || v === ".") throw valE(`Invalid ${l}: ${v}`);
 };
+const refSegment = (v: string, label: string): string => {
+  if (!v || v.includes("..") || v.includes("/") || v.includes("\\") || v.includes("\0")) {
+    throw valE(`Invalid ${label} for git ref: ${v}`);
+  }
+  const clean = v.replace(/[^a-zA-Z0-9._-]+/g, "_");
+  if (!clean || clean === "." || clean.startsWith("-") || clean.endsWith(".lock")) {
+    throw valE(`Invalid ${label} for git ref: ${v}`);
+  }
+  return clean;
+};
+export function runAttemptRefName(runId: string, attemptId: string): string {
+  return `refs/thermite/runs/${refSegment(runId, "runId")}/attempts/${refSegment(attemptId, "attemptId")}`;
+}
+export function runFrontierRefName(runId: string, laneId: string): string {
+  return `refs/thermite/runs/${refSegment(runId, "runId")}/frontier/${refSegment(laneId, "laneId")}`;
+}
+export function runRefsPrefix(runId: string): string {
+  return `refs/thermite/runs/${refSegment(runId, "runId")}/`;
+}
 const GC = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.sshCommand=false"];
 const GSAFE = [...GC, "protocol.ext.allow=never"].flatMap((c) => ["-c", c]);
 const git = async (args: readonly string[], cwd?: string, env?: R<Record<string, string>>) => {
@@ -192,6 +211,102 @@ export function createWorktreeManager(opts: WorktreeManagerOptions) {
         await fs.rm(wt, { recursive: true, force: true });
       };
       return { worktreeDir: wt, baseCommit, destroy };
+    },
+    async pinAttemptRef(repoId: string, runId: string, attemptId: string, commitRef: string) {
+      checkId(repoId, "repoId");
+      if (!commitRef || commitRef.startsWith("-") || commitRef.includes("\0")) {
+        throw valE(`Invalid commit ref: ${commitRef}`);
+      }
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      const refName = runAttemptRefName(runId, attemptId);
+      await gDir(mirrorDir, "update-ref", refName, commitRef);
+      return refName;
+    },
+    async pinFrontierRef(repoId: string, runId: string, laneId: string, commitRef: string) {
+      checkId(repoId, "repoId");
+      if (!commitRef || commitRef.startsWith("-") || commitRef.includes("\0")) {
+        throw valE(`Invalid commit ref: ${commitRef}`);
+      }
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      const refName = runFrontierRefName(runId, laneId);
+      await gDir(mirrorDir, "update-ref", refName, commitRef);
+      return refName;
+    },
+    async cleanupRunRefs(
+      repoId: string,
+      runId: string,
+      cleanOpts?: R<{
+        preserveAttemptIds?: readonly string[];
+        preserveCommitRefs?: readonly string[];
+      }>,
+    ) {
+      checkId(repoId, "repoId");
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) throw valE("Mirror escapes mirrorsDir");
+      if (!(await fs.stat(path.join(mirrorDir, "HEAD")).catch(() => null))?.isFile()) return 0;
+      const prefix = runRefsPrefix(runId);
+      const keepRefs = new Set<string>(
+        (cleanOpts?.preserveAttemptIds ?? []).map((aid) => runAttemptRefName(runId, aid)),
+      );
+      const keepCommits = new Set<string>(
+        (cleanOpts?.preserveCommitRefs ?? []).map((c) => c.trim()).filter(Boolean),
+      );
+      const raw = await gDir(
+        mirrorDir,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        prefix,
+      ).catch(() => "");
+      let deleted = 0;
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const spaceIdx = trimmed.indexOf(" ");
+        if (spaceIdx <= 0) continue;
+        const refName = trimmed.slice(0, spaceIdx);
+        const obj = trimmed.slice(spaceIdx + 1).trim();
+        if (keepRefs.has(refName)) continue;
+        if (refName.includes("/attempts/") && keepCommits.has(obj)) continue;
+        await gDir(mirrorDir, "update-ref", "-d", refName).catch(() => undefined);
+        deleted += 1;
+      }
+      return deleted;
+    },
+    async resolveCommitSha(repoId: string, ref = "HEAD") {
+      checkId(repoId, "repoId");
+      if (!ref || ref.startsWith("-") || ref.includes("\0")) return null;
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) return null;
+      const out = await gDir(mirrorDir, "rev-parse", "--verify", `${ref}^{commit}`).catch(() => "");
+      return out.trim() || null;
+    },
+    async diffStat(repoId: string, baseRef: string, headRef: string) {
+      checkId(repoId, "repoId");
+      if (
+        !baseRef ||
+        !headRef ||
+        baseRef.startsWith("-") ||
+        headRef.startsWith("-") ||
+        baseRef.includes("\0") ||
+        headRef.includes("\0")
+      ) {
+        return null;
+      }
+      const mirrorDir = path.resolve(mDir, `${repoId}.git`);
+      if (!isInsideRoot(mDir, mirrorDir)) return null;
+      const out = await gDir(
+        mirrorDir,
+        "diff",
+        "--stat",
+        "--no-color",
+        "--no-ext-diff",
+        baseRef,
+        headRef,
+      ).catch(() => "");
+      const trimmed = out.trim();
+      return trimmed ? trimmed.slice(0, 2048) : null;
     },
   };
 }

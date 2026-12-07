@@ -1,4 +1,5 @@
 import type { ActorRef } from "../policy/index.ts";
+import { scrubDiagnosticSecrets } from "./diagnostics.ts";
 import type * as T from "./types.ts";
 import { DEFAULT_BREAKER_CONFIG } from "./types.ts";
 
@@ -7,7 +8,7 @@ export type HypothesisStatus = "active" | "stalled" | "settled";
 export type JobStatus = "running" | "cancelling" | "finished";
 export type NeedStatus = "open" | "resolved";
 type ASt = "submitted" | "judged" | "held";
-export type AttemptStatus = ASt | "promoted" | "declined" | "invalidated";
+export type AttemptStatus = ASt | "promoted" | "declined" | "invalidated" | "aborted";
 
 type R<X> = Readonly<X>;
 type MapOf<V> = Readonly<Record<string, V>>;
@@ -20,7 +21,18 @@ type Tels = readonly T.DeviceTelemetry[];
 
 export type PendingAuditState = R<{ targetId: string; role: T.AdvisorRole; deadlineAt: number }>;
 type Lane1 = { laneId: string; status: LaneStatus; pauseReason?: string; lastInvalidHash?: string };
-export type LaneState = R<Lane1 & { identicalInvalidStreak: number; lastAttemptId?: string }>;
+type LaneGoal = {
+  frontierAttemptId?: string;
+  frontierStage?: T.GoalFrontierStage;
+  frontierMetMask?: Strs;
+  frontierProximity?: number;
+  wipHeadAttemptId?: string;
+  wipStreak?: number;
+  noProgressStreak?: number;
+};
+export type LaneState = R<
+  Lane1 & { identicalInvalidStreak: number; lastAttemptId?: string } & LaneGoal
+>;
 type Plan1 = { lastEpoch: number; invalidEpochStreak: number; paused: boolean };
 type Plan2 = { activeModel?: string; usedFallback: boolean; lastError?: string };
 export type PlannerState = R<Plan1 & Plan2>;
@@ -59,6 +71,18 @@ export type RunState = R<
       startedAt?: number;
       pendingAACalibrationEpoch?: number;
       aaCalibratedEpoch?: number;
+      frontierAttemptId?: string;
+      frontierStage?: T.GoalFrontierStage;
+      frontierMetMask?: Strs;
+      frontierProximity?: number;
+      frontierGeneration?: number;
+      wipHeadAttemptId?: string;
+      wipStreak?: number;
+      noProgressStreak?: number;
+      bestFrontierAttemptId?: string;
+      pinnedBaseAttemptId?: string;
+      promotionSweepInFlightAttemptId?: string;
+      goalFootprints?: Readonly<Record<string, Strs>>;
     }
 >;
 type M1 = {
@@ -118,6 +142,9 @@ export type AttemptState = R<
       judgeEpoch?: number;
       runtimeImageDigest?: string;
       runtimeCacheHit?: boolean;
+      baseCommitRef?: string;
+      changedFiles?: Strs;
+      abortedReason?: string;
     }
 >;
 type N1 = { needId: string; runId: string; kind: T.NeedKind; scope: T.NeedScope; summary: string };
@@ -173,26 +200,16 @@ export const isTerminalRunStatus = (status: T.RunStatus): boolean =>
 export const isTerminalRun = (run: RunState | undefined): boolean =>
   run !== undefined && isTerminalRunStatus(run.status);
 export const isTerminalAttemptStatus = (status: AttemptStatus): boolean =>
-  status === "promoted" || status === "invalidated" || status === "declined";
+  status === "promoted" ||
+  status === "invalidated" ||
+  status === "declined" ||
+  status === "aborted";
 export const isMachineEligible = (m: MachineState | undefined): m is MachineState =>
   m !== undefined && m.status === "online" && m.wallPassed && !m.degraded;
 
 export function sanitizeJobError(raw: string | undefined, maxLen = 160): string | undefined {
   if (typeof raw !== "string") return undefined;
-  const cleaned = raw
-    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|x-api-key|token|secret|password)\s*[:=]\s*["']?[^\s"',;]+/gi,
-      "$1=[redacted]",
-    )
-    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?/g, "[redacted]")
-    .replace(
-      /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[bp]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16})\b/g,
-      "[redacted]",
-    )
-    .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1[redacted]@")
-    .replace(/\s+/g, " ")
-    .trim();
+  const cleaned = scrubDiagnosticSecrets(raw).replace(/\s+/g, " ").trim();
   if (!cleaned) return undefined;
   const lim = Math.max(16, Math.trunc(maxLen));
   return cleaned.length > lim ? `${cleaned.slice(0, lim - 1)}…` : cleaned;

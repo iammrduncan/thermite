@@ -6,7 +6,6 @@ import type * as Api from "../src/app/api.ts";
 import {
   applyProposalEditsToYaml,
   buildConfirmBootstrapPayload,
-  extractAttemptStepResults,
   extractProposalRuntime,
   proposalToDraft,
   shouldShowRuntimePrepareScreen,
@@ -431,47 +430,5 @@ describe("RunView Preparing runtime predicate & shared-workspace step extraction
       ),
       false,
     );
-  });
-
-  it("extracts ordered shared-workspace stepResults by correlating job.dispatched and job.finished events", () => {
-    const events: Api.EventListItem[] = [
-      {
-        seq: 9,
-        at: 1_700_000_005_000,
-        type: "job.dispatched",
-        runId: "run_1",
-        machineId: "gpu-node-01",
-        payload: {
-          jobId: "job_42",
-          attemptId: "att_42",
-          kind: "experiment",
-        },
-      },
-      {
-        seq: 10,
-        at: 1_700_000_010_000,
-        type: "job.finished",
-        runId: "run_1",
-        machineId: "gpu-node-01",
-        payload: {
-          jobId: "job_42",
-          outcome: "ok",
-          stepResults: [
-            { id: "build", kind: "build", outcome: "ok", exitCode: 0, durationMs: 6900 },
-            { id: "check", kind: "check", outcome: "ok", exitCode: 0, durationMs: 1300 },
-            { id: "fp16-gemm-4096", kind: "goal", outcome: "ok", exitCode: 0, durationMs: 3200 },
-            { id: "verify-receipts", kind: "goal", outcome: "ok", exitCode: 0, durationMs: 800 },
-          ],
-        },
-      },
-    ];
-
-    const steps = extractAttemptStepResults(events, "att_42");
-    assert.equal(steps.length, 4);
-    assert.deepEqual(
-      steps.map((s) => `${s.kind}:${s.id}:${s.outcome}`),
-      ["build:build:ok", "check:check:ok", "goal:fp16-gemm-4096:ok", "goal:verify-receipts:ok"],
-    );
-    assert.deepEqual(extractAttemptStepResults(events, "att_missing"), []);
   });
 });

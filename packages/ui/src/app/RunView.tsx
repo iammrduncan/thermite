@@ -38,11 +38,7 @@ import {
 import { shouldTriggerRunRefresh } from "./agentThreadReducer.ts";
 import * as Api from "./api.ts";
 import { BootstrapView } from "./BootstrapView.tsx";
-import {
-  extractAttemptStepResults,
-  runtimePrepareFailureKey,
-  shouldShowRuntimePrepareScreen,
-} from "./bootstrap-helpers.ts";
+import { runtimePrepareFailureKey, shouldShowRuntimePrepareScreen } from "./bootstrap-helpers.ts";
 import { LiveTracePanel, type SteeringDraftProps } from "./LiveTracePanel.tsx";
 import * as MP from "./ModelPicker.tsx";
 import {
@@ -53,6 +49,7 @@ import {
 } from "./plugin-bridge.ts";
 import { RunConfigSheet } from "./RunConfigSheet.tsx";
 import {
+  formatGoalFrontierStage,
   GenericRunSummaryFallback,
   HillClimbSummaryMain,
   registerBuiltInRunSummaryViews,
@@ -342,6 +339,27 @@ export function attemptVisual(
   if (a.status === "declined") {
     return { tone: "none", label: "Declined", chartStatus: "neutral" };
   }
+  if (a.status === "aborted") {
+    const reason = (a.abortedReason ?? "").toLowerCase();
+    if (
+      a.jobOutcome === "timeout" ||
+      reason.startsWith("timeout") ||
+      reason.includes("timed out")
+    ) {
+      return { tone: "needs", label: "Aborted (Timeout)", chartStatus: "neutral" };
+    }
+    if (
+      a.jobOutcome === "crash_infra" ||
+      reason.startsWith("crash_infra") ||
+      reason.includes("infra")
+    ) {
+      return { tone: "wrong", label: "Aborted (Infra error)", chartStatus: "invalid" };
+    }
+    if (a.jobOutcome === "cancelled" || reason.startsWith("cancel")) {
+      return { tone: "none", label: "Aborted (Cancelled)", chartStatus: "neutral" };
+    }
+    return { tone: "none", label: "Aborted", chartStatus: "neutral" };
+  }
   if (mode === "goal") {
     if (a.promoted || a.status === "promoted" || a.verdictOutcome === "pass") {
       return { tone: "good", label: "Passed", chartStatus: "promoted" };
@@ -376,6 +394,29 @@ export function attemptVisual(
   };
 }
 
+function formatDurationShort(ms?: number): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.round(totalSec % 60);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function formatAttemptBaseLabel(
+  a: Pick<Api.AttemptSummary, "parentId" | "baseCommitRef">,
+  seqById: ReadonlyMap<string, number>,
+  includeHeadFallback: boolean,
+): string | null {
+  if (a.parentId) {
+    const parentSeq = seqById.get(a.parentId);
+    return parentSeq !== undefined ? `base #${parentSeq}` : `base ${a.parentId.slice(0, 8)}`;
+  }
+  if (a.baseCommitRef) return `HEAD (${a.baseCommitRef.slice(0, 7)})`;
+  return includeHeadFallback ? "HEAD" : null;
+}
+
 function deltaColorClass(delta: number | undefined): string {
   const t = deltaTone(delta);
   if (t === "good") return "text-good";
@@ -383,10 +424,12 @@ function deltaColorClass(delta: number | undefined): string {
   return "text-quiet";
 }
 
-function AttemptsGridCard({
+export function AttemptsGridCard({
   attempts,
   selectedAttemptId,
   championAttemptId,
+  frontierAttemptId,
+  seqById,
   mode,
   totalGoals,
   maxEpoch = 1,
@@ -398,6 +441,8 @@ function AttemptsGridCard({
   attempts: readonly IndexedAttempt[];
   selectedAttemptId?: string;
   championAttemptId?: string;
+  frontierAttemptId?: string;
+  seqById?: ReadonlyMap<string, number>;
   mode?: string;
   totalGoals?: number;
   maxEpoch?: number;
@@ -407,6 +452,10 @@ function AttemptsGridCard({
   scrollable?: boolean;
 }) {
   const distinctModels = new Set(attempts.map((a) => a.model?.modelId).filter(Boolean));
+  const resolvedSeqById = useMemo(
+    () => seqById ?? new Map(attempts.map((a) => [a.attemptId, a.seq])),
+    [attempts, seqById],
+  );
   const isGoal = mode === "goal";
   const isHill = !mode || mode === "hill_climb";
   return (
@@ -432,14 +481,16 @@ function AttemptsGridCard({
           }
         >
           <div
-            className={`grid grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 border-b bg-surface-header px-3 py-2 text-[11.5px] font-semibold text-quiet sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
+            className={`grid grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2 border-b bg-surface-header px-3 py-2 text-[11.5px] font-semibold text-quiet sm:grid-cols-[48px_minmax(0,1fr)_160px_76px_72px] ${
               scrollable ? "sticky top-0 z-10" : ""
             }`}
           >
             <span>#</span>
             <span>Change summary</span>
-            <span>Status</span>
-            <span className="text-right">{isGoal ? "Goals met" : isHill ? "Delta" : "Result"}</span>
+            <span className="text-right sm:text-left">Status</span>
+            <span className="hidden text-right sm:block">
+              {isGoal ? "Goals met" : isHill ? "Delta" : "Result"}
+            </span>
             <span className="hidden text-right sm:block">Lane</span>
           </div>
 
@@ -447,6 +498,9 @@ function AttemptsGridCard({
             {attempts.map((a, idx) => {
               const vis = attemptVisual(a, championAttemptId, mode);
               const selected = a.attemptId === selectedAttemptId;
+              const isFrontier = Boolean(
+                a.isFrontier || (frontierAttemptId && a.attemptId === frontierAttemptId),
+              );
               const goalPassed = a.goalChecks?.filter((c) => c.passed).length;
               const goalTot = a.goalChecks?.length;
               const older = attempts[idx + 1];
@@ -461,18 +515,51 @@ function AttemptsGridCard({
                     older?.model?.modelId &&
                     a.model.modelId !== older.model.modelId,
                 );
+              const baseLabel = formatAttemptBaseLabel(a, resolvedSeqById, isGoal);
               const modelShort = a.model?.modelId
                 ? MP.formatModelShort(a.model.modelId, a.model.effort)
                 : null;
               const usageCompact = formatUsageCompact(a.usage);
-              const subMeta = [modelShort, usageCompact].filter(Boolean).join(" · ");
+              const durationShort = formatDurationShort(a.durationMs);
+              const subMeta = [baseLabel, modelShort, usageCompact, durationShort]
+                .filter(Boolean)
+                .join(" · ");
+              const resultNode = isGoal ? (
+                <span
+                  className={`font-mono text-xs font-semibold whitespace-nowrap tabular-nums ${
+                    goalTot && goalPassed === goalTot
+                      ? "text-good"
+                      : goalTot
+                        ? "text-soft"
+                        : a.verdictOutcome === "pass"
+                          ? "text-good"
+                          : "text-quiet"
+                  }`}
+                >
+                  {goalTot
+                    ? `${goalPassed}/${goalTot}`
+                    : a.verdictOutcome === "pass" && totalGoals
+                      ? `${totalGoals}/${totalGoals}`
+                      : "—"}
+                </span>
+              ) : isHill || a.metricDelta !== undefined ? (
+                <span
+                  className={`font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
+                >
+                  {formatDeltaPct(a.metricDelta)}
+                </span>
+              ) : (
+                <span className="font-mono text-xs text-quiet whitespace-nowrap">
+                  {a.verdictOutcome ? capitalizeStatus(a.verdictOutcome) : "—"}
+                </span>
+              );
               return (
                 <Fragment key={a.attemptId}>
                   <button
                     type="button"
                     aria-pressed={selected}
                     onClick={() => onSelect(a.attemptId)}
-                    className={`grid w-full cursor-pointer grid-cols-[44px_minmax(0,1fr)_96px_76px] items-center gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[48px_minmax(0,1fr)_104px_84px_76px] ${
+                    className={`grid w-full cursor-pointer grid-cols-[40px_minmax(0,1fr)_auto] items-start gap-2 px-3 py-2 text-left text-[13px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[48px_minmax(0,1fr)_160px_76px_72px] sm:items-center ${
                       selected
                         ? "bg-muted/60 shadow-[inset_2px_0_0_var(--brand-accent)]"
                         : "bg-background"
@@ -480,11 +567,21 @@ function AttemptsGridCard({
                   >
                     <span className="font-mono text-xs text-quiet tabular-nums">#{a.seq}</span>
                     <span className="min-w-0">
-                      <span
-                        className="block truncate font-medium text-foreground"
-                        title={a.summary || a.attemptId}
-                      >
-                        {a.summary || a.attemptId}
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="min-w-0 truncate font-medium text-foreground"
+                          title={a.summary || a.attemptId}
+                        >
+                          {a.summary || a.attemptId}
+                        </span>
+                        {isFrontier && (
+                          <span
+                            data-testid={`attempt-frontier-${a.attemptId}`}
+                            className="inline-flex h-4.5 flex-none items-center rounded-sm border border-border bg-brand-accent-tint px-1.5 font-mono text-[10px] font-semibold text-brand-accent"
+                          >
+                            Frontier
+                          </span>
+                        )}
                       </span>
                       {subMeta && (
                         <span
@@ -495,38 +592,11 @@ function AttemptsGridCard({
                         </span>
                       )}
                     </span>
-                    <span className="min-w-0">
+                    <span className="flex min-w-0 flex-col items-end gap-0.5 sm:items-start">
                       <M.Status tone={vis.tone}>{vis.label}</M.Status>
+                      <span className="sm:hidden">{resultNode}</span>
                     </span>
-                    {isGoal ? (
-                      <span
-                        className={`text-right font-mono text-xs font-semibold whitespace-nowrap tabular-nums ${
-                          goalTot && goalPassed === goalTot
-                            ? "text-good"
-                            : goalTot
-                              ? "text-soft"
-                              : a.verdictOutcome === "pass"
-                                ? "text-good"
-                                : "text-quiet"
-                        }`}
-                      >
-                        {goalTot
-                          ? `${goalPassed}/${goalTot}`
-                          : a.verdictOutcome === "pass" && totalGoals
-                            ? `${totalGoals}/${totalGoals}`
-                            : "—"}
-                      </span>
-                    ) : isHill || a.metricDelta !== undefined ? (
-                      <span
-                        className={`text-right font-semibold whitespace-nowrap tabular-nums ${deltaColorClass(a.metricDelta)}`}
-                      >
-                        {formatDeltaPct(a.metricDelta)}
-                      </span>
-                    ) : (
-                      <span className="text-right font-mono text-xs text-quiet whitespace-nowrap">
-                        {a.verdictOutcome ? capitalizeStatus(a.verdictOutcome) : "—"}
-                      </span>
-                    )}
+                    <span className="hidden text-right sm:block">{resultNode}</span>
                     <span className="hidden truncate text-right font-mono text-xs text-quiet sm:block">
                       {a.laneId}
                     </span>
@@ -1380,11 +1450,13 @@ function RuntimePreparingView({
   );
 }
 
-function AttemptDiffPanel({
+export function AttemptDiffPanel({
   attempt,
   run,
-  events,
+  seqById,
   diffEntry,
+  compareTo,
+  onChangeCompareTo,
   busy,
   onRejudge,
   onInvalidate,
@@ -1393,8 +1465,10 @@ function AttemptDiffPanel({
 }: {
   attempt: IndexedAttempt | undefined;
   run: Api.RunDetail;
-  events?: readonly Api.EventListItem[];
+  seqById?: ReadonlyMap<string, number>;
   diffEntry: DiffCacheEntry | undefined;
+  compareTo: Api.AttemptDiffCompareTo;
+  onChangeCompareTo: (next: Api.AttemptDiffCompareTo) => void;
   busy: boolean;
   onRejudge: (a: IndexedAttempt) => void;
   onInvalidate: (a: IndexedAttempt) => void;
@@ -1412,7 +1486,28 @@ function AttemptDiffPanel({
   const canPromote = canManuallyPromoteAttempt(run, attempt, busy);
   const diff = diffEntry?.data;
   const usageCompact = formatUsageCompact(attempt.usage);
-  const stepResults = events ? extractAttemptStepResults(events, attempt.attemptId) : [];
+  const stepResults = attempt.stepResults ?? [];
+  const isFrontier = Boolean(
+    attempt.isFrontier ||
+      (run.goalFrontier?.frontierAttemptId &&
+        run.goalFrontier.frontierAttemptId === attempt.attemptId),
+  );
+  const parentSeq = attempt.parentId ? seqById?.get(attempt.parentId) : undefined;
+  const baseLabel = formatAttemptBaseLabel(
+    attempt,
+    seqById ?? new Map(),
+    run.mode === "goal" || run.mode === "hill_climb",
+  );
+  const durationShort = formatDurationShort(attempt.durationMs);
+  const frontierStageLabel = formatGoalFrontierStage(attempt.frontierStage);
+  const showJobError = Boolean(
+    attempt.jobError &&
+      !stepResults.some((step) => step.error?.trim() === attempt.jobError?.trim()),
+  );
+  const resolvedBaseSha =
+    compareTo === "epoch_base"
+      ? (run.goalFrontier?.epochBaseCommitRef ?? null)
+      : (diff?.parentCommitRef ?? attempt.baseCommitRef ?? diff?.parentRef ?? null);
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -1420,6 +1515,14 @@ function AttemptDiffPanel({
         <div className="flex flex-wrap items-center gap-2">
           <strong className="font-mono text-sm text-foreground tabular-nums">#{attempt.seq}</strong>
           <M.Status tone={vis.tone}>{vis.label}</M.Status>
+          {isFrontier && (
+            <span
+              data-testid="attempt-detail-frontier"
+              className="inline-flex h-5 flex-none items-center rounded-sm border border-border bg-brand-accent-tint px-1.5 font-mono text-[10.5px] font-semibold text-brand-accent"
+            >
+              Frontier
+            </span>
+          )}
           {attempt.metricDelta !== undefined && (
             <span
               className={`text-xs font-semibold tabular-nums ${deltaColorClass(attempt.metricDelta)}`}
@@ -1436,6 +1539,24 @@ function AttemptDiffPanel({
         </div>
         <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-quiet">
           <span>{attempt.laneId}</span>
+          {baseLabel && (
+            <>
+              <span>·</span>
+              <span data-testid="attempt-detail-base">{baseLabel}</span>
+            </>
+          )}
+          {frontierStageLabel && (
+            <>
+              <span>·</span>
+              <span>{frontierStageLabel}</span>
+            </>
+          )}
+          {durationShort && (
+            <>
+              <span>·</span>
+              <span className="tabular-nums">{durationShort}</span>
+            </>
+          )}
           {attempt.createdAt && (
             <>
               <span>·</span>
@@ -1478,6 +1599,21 @@ function AttemptDiffPanel({
         </div>
       </div>
 
+      {attempt.status === "aborted" && attempt.abortedReason && (
+        <M.Callout
+          tone={vis.tone === "wrong" ? "wrong" : vis.tone === "needs" ? "needs" : "neutral"}
+          data-testid="attempt-aborted-reason"
+          className="px-3 py-2"
+        >
+          <div className="flex flex-col gap-1 text-xs">
+            <strong className="text-foreground">Aborted reason</strong>
+            <pre className="m-0 max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground">
+              {attempt.abortedReason}
+            </pre>
+          </div>
+        </M.Callout>
+      )}
+
       {(attempt.verdictSummary || attempt.verdictOutcome || attempt.judgePlugin) && (
         <M.Callout tone="neutral" className="px-3 py-2">
           <span className="text-xs">
@@ -1488,6 +1624,20 @@ function AttemptDiffPanel({
             ) : null}
           </span>
         </M.Callout>
+      )}
+
+      {showJobError && attempt.jobError && (
+        <div
+          data-testid="attempt-job-error"
+          className="overflow-hidden rounded-md border border-wrong-edge bg-card"
+        >
+          <div className="border-b bg-surface-header px-3 py-1.5 text-[11.5px] font-semibold text-wrong">
+            Job error
+          </div>
+          <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-words bg-sidebar px-3 py-2 font-mono text-[11px] leading-relaxed text-wrong">
+            {attempt.jobError}
+          </pre>
+        </div>
       )}
 
       {stepResults.length > 0 && (
@@ -1519,25 +1669,38 @@ function AttemptDiffPanel({
             return (
               <div
                 key={`${step.kind}:${step.id}`}
-                className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
+                className="flex flex-col gap-1.5 px-3 py-2 text-xs"
               >
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="inline-flex h-4.5 flex-none items-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10px] font-semibold text-soft">
-                    {step.kind}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span className="inline-flex h-4.5 flex-none items-center rounded-sm border border-border bg-sidebar px-1.5 font-mono text-[10px] font-semibold text-soft">
+                      {step.kind}
+                    </span>
+                    <span className="truncate font-mono text-foreground">{step.id}</span>
                   </span>
-                  <span
-                    className="truncate font-mono text-foreground"
-                    title={step.error || step.id}
+                  <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+                    {typeof step.exitCode === "number" && step.exitCode !== 0 && (
+                      <span className="text-wrong">exit {step.exitCode}</span>
+                    )}
+                    {typeof step.durationMs === "number" && (
+                      <span className="text-quiet">{(step.durationMs / 1000).toFixed(1)}s</span>
+                    )}
+                    <M.Status tone={stepTone}>{stepLabel}</M.Status>
+                  </span>
+                </div>
+                {step.detail && (
+                  <div className="whitespace-pre-wrap break-words font-mono text-[11px] text-quiet">
+                    {step.detail}
+                  </div>
+                )}
+                {step.error && (
+                  <pre
+                    data-testid={`step-error-${step.id}`}
+                    className="m-0 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-sm border border-wrong-edge bg-sidebar px-2.5 py-2 font-mono text-[11px] leading-relaxed text-wrong"
                   >
-                    {step.id}
-                  </span>
-                </span>
-                <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
-                  {typeof step.durationMs === "number" && (
-                    <span className="text-quiet">{(step.durationMs / 1000).toFixed(1)}s</span>
-                  )}
-                  <M.Status tone={stepTone}>{stepLabel}</M.Status>
-                </span>
+                    {step.error}
+                  </pre>
+                )}
               </div>
             );
           })}
@@ -1554,44 +1717,81 @@ function AttemptDiffPanel({
             {attempt.goalChecks.length} passed)
           </div>
           {attempt.goalChecks.map((gc) => (
-            <div
-              key={gc.goalId}
-              className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
-            >
-              <span className="min-w-0 truncate font-mono text-foreground" title={gc.command}>
-                {gc.goalId}
-              </span>
-              <span className="flex shrink-0 items-center gap-2 font-mono text-[11.5px] tabular-nums">
-                {gc.actual !== undefined && gc.target !== undefined && gc.op ? (
-                  <span className="text-quiet">
-                    {formatNumber(gc.actual)} {gc.op} {formatNumber(gc.target)}
-                  </span>
-                ) : null}
-                <M.Status tone={gc.passed ? "good" : "wrong"}>
-                  {gc.passed ? "Pass" : "Fail"}
-                </M.Status>
-              </span>
+            <div key={gc.goalId} className="flex flex-col gap-1.5 px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate font-mono text-foreground" title={gc.command}>
+                  {gc.goalId}
+                </span>
+                <span className="flex shrink-0 items-center gap-2 font-mono text-[11.5px] tabular-nums">
+                  {gc.actual !== undefined && gc.target !== undefined && gc.op ? (
+                    <span className="text-quiet">
+                      {formatNumber(gc.actual)} {gc.op} {formatNumber(gc.target)}
+                    </span>
+                  ) : null}
+                  <M.Status tone={gc.passed ? "good" : "wrong"}>
+                    {gc.passed ? "Pass" : "Fail"}
+                  </M.Status>
+                </span>
+              </div>
+              {gc.detail && (
+                <pre
+                  data-testid={`goal-check-detail-${gc.goalId}`}
+                  className={`m-0 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-sm border bg-sidebar px-2.5 py-1.5 font-mono text-[11px] leading-relaxed ${
+                    gc.passed ? "border-border text-soft" : "border-wrong-edge text-wrong"
+                  }`}
+                >
+                  {gc.detail}
+                </pre>
+              )}
             </div>
           ))}
         </div>
       )}
 
-      {diffEntry?.loading ? (
-        <M.Loading what="Loading commit diff" />
-      ) : diffEntry?.error ? (
-        <M.Wrong said={diffEntry.error} />
-      ) : (
-        <M.DiffView
-          title={diff?.files[0] ?? attempt.commitRef}
-          stats={
-            diff && diff.files.length > 1
-              ? `${attempt.laneId} · ${diff.files.length} files`
-              : attempt.laneId
-          }
-          diff={diff?.diffText ?? ""}
-          maxHeight={maxHeight}
-          emptyText="No unified diff available for this attempt yet."
-        />
+      {run.hasRepository !== false && (
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <M.Segmented
+              small
+              label="Diff comparison base"
+              chosen={compareTo}
+              onChoose={(v) => onChangeCompareTo(v as Api.AttemptDiffCompareTo)}
+              options={[
+                { value: "parent", label: "Incremental vs Parent" },
+                { value: "epoch_base", label: "Cumulative vs Epoch Base" },
+              ]}
+            />
+            <span
+              data-testid="attempt-diff-lineage"
+              className="font-mono text-[11px] text-quiet tabular-nums"
+            >
+              {compareTo === "epoch_base"
+                ? "Epoch base"
+                : parentSeq !== undefined
+                  ? `Parent #${parentSeq}`
+                  : "Parent"}
+              : {resolvedBaseSha ? resolvedBaseSha.slice(0, 10) : "HEAD"}..
+              {attempt.commitRef.slice(0, 10)}
+            </span>
+          </div>
+          {diffEntry?.loading ? (
+            <M.Loading what="Loading commit diff" />
+          ) : diffEntry?.error ? (
+            <M.Wrong said={diffEntry.error} />
+          ) : (
+            <M.DiffView
+              title={diff?.files[0] ?? attempt.commitRef}
+              stats={
+                diff && diff.files.length > 1
+                  ? `${attempt.laneId} · ${diff.files.length} files`
+                  : attempt.laneId
+              }
+              diff={diff?.diffText ?? ""}
+              maxHeight={maxHeight}
+              emptyText="No unified diff available for this attempt yet."
+            />
+          )}
+        </div>
       )}
 
       <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -2082,6 +2282,7 @@ export function RunView({
   }, [isMobile, runId]);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("trace");
   const [selectedAttemptId, setSelectedAttemptId] = useState("");
+  const [diffCompareTo, setDiffCompareTo] = useState<Api.AttemptDiffCompareTo>("parent");
   const [diffs, setDiffs] = useState<Record<string, DiffCacheEntry>>({});
   const [actErr, setActErr] = useState("");
   const [busy, setBusy] = useState("");
@@ -2110,7 +2311,7 @@ export function RunView({
   const view = useAsync(async () => {
     const [run, a, n, ev, pv, cat] = await Promise.all([
       client.call("runs.get", { runId }),
-      client.call("attempts.list", { runId }),
+      client.call("attempts.list", { runId, order: "desc" }),
       client.call("needs.list", { status: "open" }).catch(() => ({ needs: [] })),
       Api.listEvents({ runId, limit: 80 }).catch(() => ({ events: [] })),
       Api.listProviders().catch(() => ({ providers: [] as Api.ProviderRecord[] })),
@@ -2224,6 +2425,7 @@ export function RunView({
     setBlockedLiveMsgs([]);
     setNeedNotes({});
     setSelectedAttemptId("");
+    setDiffCompareTo("parent");
     setDiffs({});
     setSessionSteers([]);
     setSteerLane("");
@@ -2276,7 +2478,9 @@ export function RunView({
 
   const chronologicalAttempts = useMemo<IndexedAttempt[]>(() => {
     const raw = view.data?.attempts ?? [];
-    const sorted = [...raw].sort((a, b) => {
+    // `attempts.list` is fetched newest-first (`order: "desc"`), so reverse first to preserve
+    // oldest-first creation order on identical/missing timestamps.
+    const sorted = [...raw].reverse().sort((a, b) => {
       const ta = a.createdAt ? Date.parse(a.createdAt) : Number.NaN;
       const tb = b.createdAt ? Date.parse(b.createdAt) : Number.NaN;
       if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
@@ -2284,6 +2488,11 @@ export function RunView({
     });
     return sorted.map((item, idx) => ({ ...item, seq: idx + 1 }));
   }, [view.data?.attempts]);
+
+  const attemptSeqById = useMemo(
+    () => new Map(chronologicalAttempts.map((a) => [a.attemptId, a.seq])),
+    [chronologicalAttempts],
+  );
 
   const attemptsNewestFirst = useMemo(
     () => [...chronologicalAttempts].reverse(),
@@ -2315,12 +2524,12 @@ export function RunView({
   );
 
   const loadDiff = useCallback(
-    (attemptId: string) => {
-      const cacheKey = `${runId}:${attemptId}`;
+    (attemptId: string, compareTo: Api.AttemptDiffCompareTo = "parent") => {
+      const cacheKey = `${runId}:${attemptId}:${compareTo}`;
       if (diffRequestedRef.current.has(cacheKey)) return;
       diffRequestedRef.current.add(cacheKey);
       setDiffs((prev) => ({ ...prev, [cacheKey]: { loading: true } }));
-      void Api.getAttemptDiff(runId, attemptId).then(
+      void Api.getAttemptDiff(runId, attemptId, compareTo).then(
         (data) => setDiffs((prev) => ({ ...prev, [cacheKey]: { loading: false, data } })),
         (err) =>
           setDiffs((prev) => ({ ...prev, [cacheKey]: { loading: false, error: Api.errMsg(err) } })),
@@ -2332,7 +2541,7 @@ export function RunView({
   useEffect(() => {
     if (!selectedAttempt || run?.runId !== runId || run?.hasRepository === false) return;
     if (inspectorOpen && (tab === "live" || inspectorTab === "diff")) {
-      loadDiff(selectedAttempt.attemptId);
+      loadDiff(selectedAttempt.attemptId, diffCompareTo);
     }
   }, [
     selectedAttempt,
@@ -2342,6 +2551,7 @@ export function RunView({
     tab,
     inspectorOpen,
     inspectorTab,
+    diffCompareTo,
     loadDiff,
   ]);
 
@@ -2433,9 +2643,9 @@ export function RunView({
       setSelectedAttemptId(attemptId);
       setInspectorTab("diff");
       setInspectorOpen(true);
-      loadDiff(attemptId);
+      loadDiff(attemptId, diffCompareTo);
     },
-    [loadDiff],
+    [diffCompareTo, loadDiff],
   );
 
   const openSteerInspector = useCallback(() => {
@@ -2679,7 +2889,7 @@ export function RunView({
     : allocated || "Auto host limits";
 
   const selectedDiffEntry = selectedAttempt
-    ? diffs[`${runId}:${selectedAttempt.attemptId}`]
+    ? diffs[`${runId}:${selectedAttempt.attemptId}:${diffCompareTo}`]
     : undefined;
 
   const activeInspectorTab: InspectorTab = tab === "live" ? "diff" : inspectorTab;
@@ -2746,7 +2956,8 @@ export function RunView({
             onChoose={(id) => {
               const next = id as InspectorTab;
               setInspectorTab(next);
-              if (next === "diff" && selectedAttempt) loadDiff(selectedAttempt.attemptId);
+              if (next === "diff" && selectedAttempt)
+                loadDiff(selectedAttempt.attemptId, diffCompareTo);
             }}
           />
         </div>
@@ -2791,8 +3002,13 @@ export function RunView({
                 <AttemptDiffPanel
                   attempt={selectedAttempt}
                   run={run}
-                  events={persistedEvents}
+                  seqById={attemptSeqById}
                   diffEntry={selectedDiffEntry}
+                  compareTo={diffCompareTo}
+                  onChangeCompareTo={(next) => {
+                    setDiffCompareTo(next);
+                    if (selectedAttempt) loadDiff(selectedAttempt.attemptId, next);
+                  }}
                   busy={Boolean(busy)}
                   onRejudge={(a) =>
                     handleRejudge(a, tab === "attempts" ? attemptReason : undefined)
@@ -3365,7 +3581,7 @@ export function RunView({
           onSelect={() => {
             setInspectorTab("diff");
             setInspectorOpen(true);
-            if (selectedAttempt) loadDiff(selectedAttempt.attemptId);
+            if (selectedAttempt) loadDiff(selectedAttempt.attemptId, diffCompareTo);
           }}
         >
           Inspect diff
@@ -4155,6 +4371,8 @@ export function RunView({
                     attempts={attemptsNewestFirst}
                     selectedAttemptId={selectedAttempt?.attemptId}
                     championAttemptId={run.championAttemptId}
+                    frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                    seqById={attemptSeqById}
                     mode={run.mode}
                     totalGoals={run.goals?.length ?? run.goalSummary?.total}
                     maxEpoch={maxEpoch}
@@ -4215,6 +4433,8 @@ export function RunView({
                 attempts={attemptsNewestFirst}
                 selectedAttemptId={selectedAttempt?.attemptId}
                 championAttemptId={run.championAttemptId}
+                frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                seqById={attemptSeqById}
                 mode={run.mode}
                 totalGoals={run.goals?.length ?? run.goalSummary?.total}
                 maxEpoch={maxEpoch}
@@ -4393,6 +4613,23 @@ export function RunView({
                                   },
                                 ]
                               : []),
+                            ...(run.mode === "goal" && run.goalFrontier?.frontierAttemptId
+                              ? [
+                                  {
+                                    label: "Frontier commit",
+                                    value: (() => {
+                                      const fAtt = chronologicalAttempts.find(
+                                        (a) => a.attemptId === run.goalFrontier?.frontierAttemptId,
+                                      );
+                                      return fAtt ? (
+                                        <M.CopyId id={fAtt.commitRef} label="frontier commit ref" />
+                                      ) : (
+                                        run.goalFrontier.frontierAttemptId
+                                      );
+                                    })(),
+                                  },
+                                ]
+                              : []),
                             {
                               label: "Pull locally",
                               value: (
@@ -4412,6 +4649,8 @@ export function RunView({
                     attempts={[...promoted].reverse()}
                     selectedAttemptId={selectedAttempt?.attemptId}
                     championAttemptId={run.championAttemptId}
+                    frontierAttemptId={run.goalFrontier?.frontierAttemptId}
+                    seqById={attemptSeqById}
                     mode={run.mode}
                     onSelect={(id) => {
                       selectAttemptForDiff(id);

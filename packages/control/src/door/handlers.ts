@@ -8,6 +8,7 @@ import {
   type CoreActionHandlers,
   createDoorExecutor,
   type DoorExecutor,
+  type JobStepResultOut,
   type RunArtifactSyncPreview,
   resolveInstallUrls,
 } from "@thermite/core/api";
@@ -2215,6 +2216,10 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               : {}),
             ...(eb.judgeDigest !== undefined ? { judgeDigest: eb.judgeDigest } : {}),
             ...(eb.metrics !== undefined ? { metrics: { ...eb.metrics } } : {}),
+            ...(eb.stage !== undefined ? { stage: eb.stage } : {}),
+            ...(eb.passedGoalIds !== undefined
+              ? { passedGoalIds: [...eb.passedGoalIds.slice(0, 64)] }
+              : {}),
             ...(eb.detail !== undefined ? { detail: eb.detail } : {}),
             ...(eb.measuredAt !== undefined ? { measuredAt: iso(eb.measuredAt) } : {}),
           }
@@ -3021,19 +3026,100 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
       const logRes = (await deps.getBootstrapLog?.(runId)) ?? { entries: [] };
       return { runId, entries: [...logRes.entries] };
     },
-    "attempts.list": async ({ runId, limit }) => {
+    "attempts.list": async ({ runId, limit, offset, order, status, epoch }) => {
       const curState = st();
       const run = must(curState.runs[runId], `Run "${runId}" not found.`);
-      const arr = filt(curState.attempts, (a) => a.runId === runId).slice(0, limit ?? 1e9);
+      let list = filt(curState.attempts, (a) => a.runId === runId);
+      if (status !== undefined) {
+        list = list.filter((a) => a.status === status);
+      }
+      if (epoch !== undefined) {
+        list = list.filter((a) => (a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1) === epoch);
+      }
+      if (order === "desc") {
+        list = [...list].reverse();
+      }
+      const start = offset ?? 0;
+      const arr = limit !== undefined ? list.slice(start, start + limit) : list.slice(start);
       const [campaigns, evRows] = await Promise.all([
         loadCampaignMeta(run.campaignId),
-        q`SELECT payload->>'attemptId' AS attempt_id, at FROM thermite_events WHERE run_id=${runId} AND type='attempt.submitted'`,
+        q`SELECT type, payload->>'attemptId' AS attempt_id, payload->>'jobId' AS job_id, at FROM thermite_events WHERE run_id=${runId} AND type IN ('attempt.submitted','job.dispatched','job.finished')`,
       ]);
-      const createdByAtt = new Map<S, S>();
+      const createdAtMsByAtt = new Map<S, number>();
+      const jobDispatchedAt = new Map<S, number>();
+      const jobFinishedAt = new Map<S, number>();
       for (const row of evRows) {
-        const aid = row.attempt_id == null ? "" : str(row.attempt_id);
+        const typ = str(row.type);
         const at = Number(row.at);
-        if (aid && Number.isFinite(at) && !createdByAtt.has(aid)) createdByAtt.set(aid, iso(at));
+        if (!Number.isFinite(at)) continue;
+        if (typ === "attempt.submitted") {
+          const aid = row.attempt_id == null ? "" : str(row.attempt_id);
+          if (aid && !createdAtMsByAtt.has(aid)) createdAtMsByAtt.set(aid, at);
+        } else if (typ === "job.dispatched") {
+          const jid = row.job_id == null ? "" : str(row.job_id);
+          if (jid && !jobDispatchedAt.has(jid)) jobDispatchedAt.set(jid, at);
+        } else if (typ === "job.finished") {
+          const jid = row.job_id == null ? "" : str(row.job_id);
+          if (jid) jobFinishedAt.set(jid, at);
+        }
+      }
+      const jobsByAtt = new Map<S, M.JobState[]>();
+      for (const j of Object.values(curState.jobs)) {
+        if (j.runId !== runId || !j.attemptId || j.kind === "worker_preview") continue;
+        const bucket = jobsByAtt.get(j.attemptId);
+        if (bucket) bucket.push(j);
+        else jobsByAtt.set(j.attemptId, [j]);
+      }
+      const pickStepMetrics = (
+        raw: M.MetricSamples | undefined,
+      ): JobStepResultOut["metrics"] | undefined => {
+        if (!raw) return undefined;
+        const extraEntries = Object.entries(raw.extra ?? {})
+          .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+          .slice(0, 32);
+        const values = raw.values
+          ?.filter((v) => typeof v === "number" && Number.isFinite(v))
+          .slice(0, 64);
+        const primary =
+          typeof raw.primary === "number" && Number.isFinite(raw.primary) ? raw.primary : undefined;
+        const out = {
+          ...(primary !== undefined ? { primary } : {}),
+          ...(raw.unit !== undefined ? { unit: raw.unit } : {}),
+          ...(values?.length ? { values } : {}),
+          ...(extraEntries.length ? { extra: Object.fromEntries(extraEntries) } : {}),
+        };
+        return Object.keys(out).length ? out : undefined;
+      };
+      const mapStepResults = (
+        raw: readonly M.JobStepResult[] | undefined,
+      ): JobStepResultOut[] | undefined => {
+        if (!raw?.length) return undefined;
+        return raw.slice(0, 64).map((sr) => {
+          const metrics = pickStepMetrics(sr.metrics);
+          return {
+            id: sr.id,
+            kind: sr.kind,
+            outcome: sr.outcome,
+            ...(sr.exitCode !== undefined ? { exitCode: sr.exitCode } : {}),
+            ...(typeof sr.durationMs === "number" &&
+            Number.isFinite(sr.durationMs) &&
+            sr.durationMs >= 0
+              ? { durationMs: Math.trunc(sr.durationMs) }
+              : {}),
+            ...(metrics !== undefined ? { metrics } : {}),
+            ...(sr.errorHash !== undefined ? { errorHash: sr.errorHash } : {}),
+            ...(sr.error !== undefined ? { error: sr.error } : {}),
+            ...(sr.detail !== undefined ? { detail: sr.detail } : {}),
+          };
+        });
+      };
+      const frontierIds = new Set<S>();
+      if (run.mode === "goal") {
+        if (run.frontierAttemptId) frontierIds.add(run.frontierAttemptId);
+        if (run.bestFrontierAttemptId) frontierIds.add(run.bestFrontierAttemptId);
+        for (const lane of Object.values(run.lanes)) {
+          if (lane.frontierAttemptId) frontierIds.add(lane.frontierAttemptId);
+        }
       }
       const manifest = effManifest(run, campaigns);
       const primaryEnabled = Prog.hasPrimaryMetric(run.mode, manifest);
@@ -3043,10 +3129,47 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
           const m = extractAttemptMetrics(a, direction, run.mode);
           const extraMetrics = Prog.extractAttemptExtraMetrics(a);
           const goalChecks = Prog.extractAttemptGoalChecks(a);
+          const submittedMs = createdAtMsByAtt.get(a.attemptId);
           const createdAt =
-            createdByAtt.get(a.attemptId) ??
-            (a.verdicts[0]?.judgedAt !== undefined ? iso(a.verdicts[0].judgedAt) : undefined);
+            submittedMs !== undefined
+              ? iso(submittedMs)
+              : a.verdicts[0]?.judgedAt !== undefined
+                ? iso(a.verdicts[0].judgedAt)
+                : undefined;
           const lastVerdict = a.verdicts.at(-1);
+          const attJobs = jobsByAtt.get(a.attemptId) ?? [];
+          const stepJob = [...attJobs].reverse().find((j) => j.stepResults?.length);
+          const latestJob = stepJob ?? attJobs.at(-1);
+          const stepResults = mapStepResults(latestJob?.stepResults);
+          let durationMs: number | undefined;
+          const stepDurs = (latestJob?.stepResults ?? [])
+            .map((sr) => sr.durationMs)
+            .filter((d): d is number => typeof d === "number" && Number.isFinite(d) && d >= 0);
+          if (stepDurs.length > 0) {
+            durationMs = Math.trunc(stepDurs.reduce((sum, d) => sum + d, 0));
+          } else if (latestJob) {
+            const jStart = jobDispatchedAt.get(latestJob.jobId);
+            const jEnd = jobFinishedAt.get(latestJob.jobId);
+            if (jStart !== undefined && jEnd !== undefined && jEnd >= jStart) {
+              durationMs = Math.trunc(jEnd - jStart);
+            }
+          }
+          if (
+            durationMs === undefined &&
+            submittedMs !== undefined &&
+            lastVerdict?.judgedAt !== undefined &&
+            lastVerdict.judgedAt >= submittedMs
+          ) {
+            durationMs = Math.trunc(lastVerdict.judgedAt - submittedMs);
+          }
+          const frontierStage =
+            run.mode === "goal" && a.verdict
+              ? M.extractGoalProgressVector(a.verdict, latestJob?.stepResults).stage
+              : undefined;
+          const attExt = a as M.AttemptState & {
+            ideaId?: S;
+            targetGoalIds?: readonly S[];
+          };
           return {
             attemptId: a.attemptId,
             runId: a.runId,
@@ -3056,6 +3179,7 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
             status: a.status,
             promoted: a.status === "promoted",
             ...(a.parentId !== undefined ? { parentId: a.parentId } : {}),
+            ...(a.baseCommitRef !== undefined ? { baseCommitRef: a.baseCommitRef } : {}),
             ...(a.judgePlugin !== undefined ? { judgePlugin: a.judgePlugin } : {}),
             ...(a.verdict?.outcome !== undefined ? { verdictOutcome: a.verdict.outcome } : {}),
             ...(primaryEnabled && m.metricDelta !== undefined
@@ -3077,17 +3201,29 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
               : {}),
             ...(extraMetrics ? { extraMetrics } : {}),
             ...(goalChecks ? { goalChecks } : {}),
+            ...(latestJob?.outcome !== undefined ? { jobOutcome: latestJob.outcome } : {}),
+            ...(a.abortedReason !== undefined ? { abortedReason: a.abortedReason } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(stepResults ? { stepResults } : {}),
+            ...(latestJob?.error !== undefined ? { jobError: latestJob.error } : {}),
+            ...(attExt.ideaId !== undefined ? { ideaId: attExt.ideaId } : {}),
+            ...(attExt.targetGoalIds?.length
+              ? { targetGoalIds: [...attExt.targetGoalIds.slice(0, 64)] }
+              : {}),
+            ...(run.mode === "goal" ? { isFrontier: frontierIds.has(a.attemptId) } : {}),
+            ...(frontierStage !== undefined ? { frontierStage } : {}),
           };
         }),
       };
     },
-    "attempts.diff": async ({ runId, attemptId }) => {
+    "attempts.diff": async ({ runId, attemptId, compareTo }) => {
       const res = await RD.getAttemptDiff({
         sql: q,
         record,
         reposDir: deps.reposDir,
         runId,
         attemptId,
+        ...(compareTo !== undefined ? { compareTo } : {}),
       });
       return { ...res, files: [...res.files] };
     },
@@ -3105,19 +3241,29 @@ export function createControlDoor(deps: DoorHandlerDeps): DoorExecutor {
     "promotions.approve": async ({ runId, attemptId }, { actor }) => {
       const run = reqRun(runId);
       const a = reqAtt(runId, attemptId);
+      const runEpoch = run.judgeEpoch ?? 1;
+      const attEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
+      if (
+        (a.status === "judged" || a.status === "promoted") &&
+        a.verdicts.length > 0 &&
+        attEpoch !== runEpoch
+      ) {
+        fail(
+          "CONFLICT",
+          `Attempt "${attemptId}" was judged under Epoch ${attEpoch}; rejudge under current Epoch ${runEpoch} (attempts.rejudge) before promoting.`,
+        );
+      }
+      const canPromoteStatus =
+        a.status === "judged" ||
+        (a.status === "promoted" &&
+          run.championAttemptId !== attemptId &&
+          a.rejudges.some((rj) => rj.judgeEpoch === runEpoch));
       const ok =
-        !["submitted", "held", "invalidated", "declined"].includes(a.status) &&
+        canPromoteStatus &&
         a.verdicts.length > 0 &&
         !a.pendingNeedId &&
         !run.pendingAudits[attemptId];
       check(ok, "CONFLICT", `Attempt "${attemptId}" cannot be promoted.`);
-      const attEpoch = a.verdicts.at(-1)?.judgeEpoch ?? a.judgeEpoch ?? 1;
-      const runEpoch = run.judgeEpoch ?? 1;
-      check(
-        attEpoch === runEpoch,
-        "CONFLICT",
-        `Attempt "${attemptId}" was judged under Epoch ${attEpoch}; rejudge under current Epoch ${runEpoch} (attempts.rejudge) before promoting.`,
-      );
       const ev1 = { type: "attempt.promoted" as const, runId, attemptId, commitRef: a.commitRef };
       await disp({ ...ev1, metricDelta: a.metricDelta ?? a.verdict?.metricDelta ?? 0, actor });
       const postState = st();

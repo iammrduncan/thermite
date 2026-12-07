@@ -706,6 +706,52 @@ const gShared = {
   actual: fin,
   detail: opt,
 };
+export const GoalFrontierStageSchema = e([
+  "build_fail",
+  "build_ok_check_fail",
+  "check_ok_partial_goals",
+  "all_det_pass",
+  "pass",
+]);
+export const GoalFrontierSummarySchema = o({
+  frontierAttemptId: opt,
+  frontierStage: GoalFrontierStageSchema.optional(),
+  frontierMetMask: arr(s).max(64).optional(),
+  frontierGeneration: uInt,
+  wipHeadAttemptId: opt,
+  wipStreak: uInt,
+  wipLimit: pInt,
+  noProgressStreak: uInt,
+  bestFrontierAttemptId: opt,
+  pinnedBaseAttemptId: opt,
+  epochBaseCommitRef: opt,
+});
+export const JobOutcomeSchema = e(["ok", "invalid", "crash_infra", "timeout", "cancelled"]);
+export const JobStepKindSchema = e(["build", "check", "goal"]);
+export const JobStepOutcomeSchema = e([
+  "ok",
+  "invalid",
+  "crash_infra",
+  "timeout",
+  "cancelled",
+  "skipped",
+]);
+export const JobStepResultSchema = o({
+  id: s,
+  kind: JobStepKindSchema,
+  outcome: JobStepOutcomeSchema,
+  exitCode: z.number().int().nullable().optional(),
+  durationMs: uInt,
+  metrics: o({
+    primary: fin,
+    unit: opt,
+    values: arr(z.number().finite()).max(64).optional(),
+    extra: capRec(z.number().finite(), 32, "step extra metrics").optional(),
+  }).optional(),
+  errorHash: opt,
+  error: opt,
+  detail: opt,
+});
 export const GoalSummarySchema = o({
   met: nnInt,
   total: nnInt,
@@ -717,12 +763,17 @@ export const GoalProgressStatusSchema = e([
   "met",
   "failing",
   "measuring",
+  "building",
+  "checking",
+  "blocked_by_build",
+  "skipped",
+  "carried_forward",
   "pending_validation",
   "unmeasured",
 ]);
 const gRev = {
   reviewRequired: ob,
-  reviewStatus: e(["passed", "failed", "pending"]).optional(),
+  reviewStatus: e(["passed", "failed", "pending", "skipped"]).optional(),
   lastAttemptId: opt,
 };
 export const GoalProgressSchema = o({
@@ -769,6 +820,9 @@ export const CampaignProgressOutSchema = o({
   metrics: capRec(z.union([z.number().finite(), s, b]), 24, "campaign progress metrics").optional(),
   items: arr(CampProgItemS).max(50).optional(),
 });
+export type GoalFrontierStageOut = z.output<typeof GoalFrontierStageSchema>;
+export type GoalFrontierSummary = z.output<typeof GoalFrontierSummarySchema>;
+export type JobStepResultOut = z.output<typeof JobStepResultSchema>;
 export type GoalSummary = z.output<typeof GoalSummarySchema>;
 export type GoalProgressStatus = z.output<typeof GoalProgressStatusSchema>;
 export type GoalProgress = z.output<typeof GoalProgressSchema>;
@@ -835,6 +889,7 @@ const Att = o({
   status: s,
   promoted: b,
   parentId: opt,
+  baseCommitRef: opt,
   judgePlugin: opt,
   verdictOutcome: opt,
   metricDelta: z.number().optional(),
@@ -850,6 +905,15 @@ const Att = o({
   runtimeImageDigest: opt,
   extraMetrics: capRec(z.number().finite(), 32, "extra metrics").optional(),
   goalChecks: arr(GoalCheckSummarySchema).max(50).optional(),
+  jobOutcome: JobOutcomeSchema.optional(),
+  abortedReason: opt,
+  durationMs: uInt,
+  stepResults: arr(JobStepResultSchema).max(64).optional(),
+  jobError: opt,
+  ideaId: opt,
+  targetGoalIds: arr(s).max(64).optional(),
+  isFrontier: ob,
+  frontierStage: GoalFrontierStageSchema.optional(),
 });
 const Need = o({ needId: s, runId: s, kind: s, summary: s, status: NeedSt });
 const Dev = o({
@@ -1006,6 +1070,7 @@ const rO = Run.extend({
   guards: arr(GuardMetricS).max(20).optional(),
   secondaryMetrics: arr(MetricSpecS).max(20).optional(),
   goals: arr(GoalProgressSchema).max(50).optional(),
+  goalFrontier: GoalFrontierSummarySchema.optional(),
   research: ResearchProgressSchema.optional(),
   campaignProgress: CampaignProgressOutSchema.optional(),
   runtime: CampaignRuntimeSchema.optional(),
@@ -1087,6 +1152,8 @@ export const EpochBaselineSummarySchema = o({
   falsePositiveRate: z.number().optional(),
   judgeDigest: opt,
   metrics: rec.optional(),
+  stage: GoalFrontierStageSchema.optional(),
+  passedGoalIds: arr(s).max(64).optional(),
   detail: opt,
   measuredAt: opt,
 });
@@ -1239,7 +1306,23 @@ const rucO = o({
   warnings: ss,
   artifactSyncPreview: arr(RunArtifactSyncPreviewSchema).optional(),
 });
-const alI = o({ runId: id, limit: lim });
+const AttemptStatusFilterSchema = e([
+  "submitted",
+  "judged",
+  "held",
+  "promoted",
+  "declined",
+  "invalidated",
+  "aborted",
+]);
+const alI = o({
+  runId: id,
+  limit: lim,
+  offset: uInt,
+  order: e(["asc", "desc"]).optional(),
+  status: AttemptStatusFilterSchema.optional(),
+  epoch: pInt,
+});
 const alO = o({ attempts: arr(Att) });
 const aW = o({ runId: id, attemptId: id, reason: id });
 const rjO = o({ ...aBase, jobId: s });
@@ -1395,12 +1478,17 @@ const EvItem = o({
   payload: rec,
 });
 const evO = o({ events: arr(EvItem) });
-const adI = o({ runId: id, attemptId: id });
+const adI = o({
+  runId: id,
+  attemptId: id,
+  compareTo: e(["parent", "epoch_base"]).optional(),
+});
 const adO = o({
   attemptId: s,
   runId: s,
   commitRef: s,
   parentRef: s.nullable(),
+  parentCommitRef: s.nullable().optional(),
   files: ss,
   diffText: s,
 });

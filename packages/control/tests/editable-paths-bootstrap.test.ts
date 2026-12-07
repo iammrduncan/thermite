@@ -805,8 +805,16 @@ editable_paths: ["zig/src/families/qwen4/**"]
         runJob: async () => ({ outcome: "ok", passed: true }),
       });
 
+      await record.dispatch({
+        type: "run.created",
+        runId: "run-edit-guard-libfx",
+        campaignId: "cmp-edit-guard",
+        mode: "goal",
+        config: { mode: "goal", live: false, gitPolicy: { onChampion: "none" } },
+      });
+
       const libfxRes = await libfxEngine.runGoalAttempt({
-        runId: "run-edit-guard",
+        runId: "run-edit-guard-libfx",
         laneId: "lane-1",
         attemptId: "att-self-correct-1",
         repoId: origin.repoId,

@@ -4,7 +4,15 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import * as Api from "@thermite/core/api";
 import { createThermiteClient } from "@thermite/core/client";
-import { type CliContext, isObj, toKebab, toSnake, usageErr } from "./format.ts";
+import {
+  type CliContext,
+  formatOutput,
+  formatTable,
+  isObj,
+  toKebab,
+  toSnake,
+  usageErr,
+} from "./format.ts";
 
 type S = string;
 type R<T> = Readonly<T>;
@@ -223,8 +231,70 @@ export function renderGeneratedHelp(cmd: GeneratedCommand): S {
   const tip = "Tips: --camelCase/--kebab-case/--snake_case; strings/json accept @<file>.";
   return `${[u, "", `  ${cmd.def.summary}`, r, ...(fl.length ? ["", "Flags:", ...fl] : []), "", tip].join("\n")}\n`;
 }
+export function formatGeneratedOutput(cmd: GeneratedCommand, data: unknown, asJson: boolean): S {
+  if (asJson) return formatOutput(data, true);
+  if (cmd.def.name === "attempts.list" && isObj(data) && Array.isArray(data.attempts)) {
+    const items = data.attempts.filter(isObj);
+    if (!items.length) return "attempts: (none)\n";
+    const hasFrontier = items.some(
+      (a) => a.isFrontier === true || typeof a.frontierStage === "string",
+    );
+    const hasBase = items.some(
+      (a) => typeof a.parentId === "string" || typeof a.baseCommitRef === "string",
+    );
+    const hasError = items.some(
+      (a) =>
+        (typeof a.abortedReason === "string" && a.abortedReason.trim().length > 0) ||
+        (typeof a.jobError === "string" && a.jobError.trim().length > 0),
+    );
+    const cols = [
+      "attemptId",
+      "status",
+      "outcome",
+      ...(hasFrontier ? ["frontier"] : []),
+      ...(hasBase ? ["base"] : []),
+      "lane",
+      "commit",
+      ...(hasError ? ["error"] : []),
+      "summary",
+    ];
+    const rows = items.map((a) => {
+      const stage = typeof a.frontierStage === "string" ? a.frontierStage : undefined;
+      const frontier =
+        a.isFrontier === true ? (stage ? `frontier (${stage})` : "frontier") : (stage ?? "-");
+      const base =
+        typeof a.parentId === "string"
+          ? a.parentId
+          : typeof a.baseCommitRef === "string"
+            ? a.baseCommitRef.slice(0, 8)
+            : "-";
+      const err =
+        typeof a.abortedReason === "string" && a.abortedReason.trim()
+          ? a.abortedReason
+          : typeof a.jobError === "string" && a.jobError.trim()
+            ? a.jobError
+            : "-";
+      return {
+        attemptId: a.attemptId,
+        status: a.status,
+        outcome: a.verdictOutcome ?? a.jobOutcome ?? "-",
+        frontier,
+        base,
+        lane: a.laneId,
+        commit: typeof a.commitRef === "string" ? a.commitRef.slice(0, 8) : "-",
+        error: err,
+        summary: a.summary,
+      };
+    });
+    return `${formatTable(rows, cols)}\n`;
+  }
+  return formatOutput(data, false);
+}
 export async function runGeneratedCommand(cmd: GeneratedCommand, a: readonly S[], ctx: CliContext) {
   const input = await parseSchemaArgs(cmd, a, ctx);
+  if (cmd.def.name === "attempts.list" && input.order === undefined) {
+    input.order = "desc";
+  }
   const enroll = cmd.def.name === "machines.enroll";
   const token = enroll ? (ctx.cliTokens.length >= 2 ? ctx.cliTokens[0] : ctx.envToken) : ctx.token;
   const client = createThermiteClient({ baseUrl: ctx.baseUrl, token, fetch: ctx.io.fetch });

@@ -257,13 +257,13 @@ const GENERIC_CHANS = new Set([
   "delta",
 ]);
 const PERSISTED_DOMAIN_TYPES = new Set(
-  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated planner.epoch_completed research.round_recorded advisor.completed need.opened need.resolved git.sync_finished usage.recorded".split(
+  "run.created run.status_changed run.config_updated run.campaign_updated run.epoch_baseline_recorded run.runtime_prepare_updated run.bootstrap_proposed run.bootstrap_failed run.bootstrap_confirmed run.bootstrap_retry machine.enrolled machine.wall_checked machine.status_changed job.dispatched job.finished attempt.submitted attempt.aborted attempt.judged attempt.rejudge_requested attempt.promoted attempt.invalidated planner.epoch_completed research.round_recorded advisor.completed advisor.failed need.opened need.resolved git.sync_finished usage.recorded".split(
     " ",
   ),
 );
 const AGENT_EVENT_KINDS = new Set([
   ...HARNESS_TYPES,
-  ..."terminal.input attempt.submitted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested advisor.started advisor.completed planner.epoch_completed research.round_recorded usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
+  ..."terminal.input attempt.submitted attempt.aborted attempt.judged attempt.promoted attempt.invalidated attempt.rejudge_requested advisor.started advisor.completed advisor.failed planner.epoch_completed research.round_recorded usage.recorded control.attempt_done control.attempt_switched control.trial_error control.model_fallback".split(
     " ",
   ),
 ]);
@@ -278,11 +278,13 @@ export const RUN_REFRESH_EVENT_KINDS: ReadonlySet<string> = new Set([
   "run.directive_removed",
   "run.directives_updated",
   "attempt.submitted",
+  "attempt.aborted",
   "attempt.judged",
   "attempt.promoted",
   "attempt.invalidated",
   "attempt.rejudge_requested",
   "advisor.completed",
+  "advisor.failed",
   "research.round_recorded",
   "git.sync_finished",
   "control.blocked",

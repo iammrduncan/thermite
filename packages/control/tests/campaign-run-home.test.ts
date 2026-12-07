@@ -296,10 +296,12 @@ describe("Campaign Run Home (Control + CLI)", () => {
       assert.equal("metricDelta" in a1.verdict ? a1.verdict.metricDelta : undefined, undefined);
       const after1 = await env.client.call("runs.get", { runId });
       assertNoScalars(after1, "goal-after1");
-      assert.equal(after1.goals?.find((g) => g.id === "tests")?.status, "pending_validation");
+      assert.equal(after1.goals?.find((g) => g.id === "tests")?.status, "met");
       assert.equal(after1.goals?.find((g) => g.id === "speed")?.status, "failing");
       assert.equal(after1.goals?.find((g) => g.id === "speed")?.actual, 95);
-      assert.equal(after1.goalSummary?.reviewPending, true);
+      assert.equal(after1.goals?.find((g) => g.id === "review_doc")?.status, "skipped");
+      assert.equal(after1.goals?.find((g) => g.id === "review_doc")?.reviewStatus, "skipped");
+      assert.equal(after1.goalSummary?.reviewPending, false);
       const att1 = (await env.client.call("attempts.list", { runId })).attempts[0];
       assert.equal(att1?.metricDelta, undefined);
       assert.equal(att1?.extraMetrics?.thresholdsPassed, 0);
@@ -325,10 +327,44 @@ describe("Campaign Run Home (Control + CLI)", () => {
       });
 
       // REQ-013: newly promoted champion missing goalCheck for "speed" must NOT reuse old check
+      const r4 = (await env.client.call("runs.start", { campaignId })).runId;
       const jMeta = { judgePlugin: "thermite-stat-judge", judgeVersion: "1.0.0" };
+      await env.disp({
+        type: "attempt.submitted",
+        runId: r4,
+        laneId: "lane-1",
+        attemptId: "g-att-4-prev",
+        commitRef: "abc000",
+        summary: "prior speed reading",
+      });
+      await env.disp({
+        type: "attempt.judged",
+        runId: r4,
+        attemptId: "g-att-4-prev",
+        ...jMeta,
+        verdict: {
+          outcome: "fail",
+          details: {
+            goalChecks: [
+              { goalId: "tests", command: "ctest", passed: false },
+              {
+                goalId: "speed",
+                command: "./bench --fp16",
+                passed: true,
+                metric: "tok_s",
+                op: ">=",
+                target: 120,
+                actual: 135,
+              },
+            ],
+            reviewRequired: false,
+            reviewPassed: true,
+          },
+        },
+      });
       const s4 = {
         type: "attempt.submitted" as const,
-        runId,
+        runId: r4,
         laneId: "lane-2",
         attemptId: "g-att-4",
       };
@@ -340,27 +376,27 @@ describe("Campaign Run Home (Control + CLI)", () => {
       };
       await env.disp({
         type: "attempt.judged",
-        runId,
+        runId: r4,
         attemptId: "g-att-4",
         ...jMeta,
         verdict: { outcome: "pass", details: d4 },
       });
       await env.disp({
         type: "advisor.completed",
-        runId,
+        runId: r4,
         role: "auditor",
         targetId: "g-att-4",
         finding: { kind: "clean", summary: "clean" },
       });
       await env.disp({
         type: "attempt.promoted",
-        runId,
+        runId: r4,
         attemptId: "g-att-4",
         commitRef: "abc123",
         metricDelta: 0,
         actor: OWNER,
       });
-      const after4 = await env.client.call("runs.get", { runId });
+      const after4 = await env.client.call("runs.get", { runId: r4 });
       assert.equal(after4.goals?.find((g) => g.id === "tests")?.status, "met");
       assert.equal(after4.goals?.find((g) => g.id === "speed")?.status, "pending_validation");
       assert.equal(after4.goals?.find((g) => g.id === "speed")?.actual, undefined);
