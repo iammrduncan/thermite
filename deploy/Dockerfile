@@ -17,6 +17,7 @@ RUN npm ci
 
 COPY packages ./packages
 COPY plugins ./plugins
+COPY examples ./examples
 COPY README.md agent-setup.txt SECURITY.md ./
 COPY docs/v1-quickstart.md ./docs/
 COPY docs/reference ./docs/reference
@@ -48,6 +49,7 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/packages ./packages
 COPY --from=builder /app/plugins ./plugins
+COPY --from=builder /app/examples ./examples
 
 USER thermite
 

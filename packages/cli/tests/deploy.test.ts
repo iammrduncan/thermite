@@ -238,8 +238,13 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   assert.ok(dockerfile.includes("npm run build:ui"));
   assert.match(dockerfile, /^COPY\s+plugins\s+\.\/plugins$/m);
   assert.match(dockerfile, /^COPY\s+--from=builder\s+\/app\/plugins\s+\.\/plugins$/m);
+  assert.match(dockerfile, /^COPY\s+examples\s+\.\/examples$/m);
+  assert.match(dockerfile, /^COPY\s+--from=builder\s+\/app\/examples\s+\.\/examples$/m);
   assert.ok(dockerfile.includes("THERMITE_PLUGINS_DIR=/app/plugins"));
-  assert.match(dockerfile, /\bgit\b[\s\S]*\bca-certificates\b[\s\S]*\bcurl\b/);
+  assert.match(
+    dockerfile,
+    /\bgit\b[\s\S]*\bca-certificates\b[\s\S]*\bcurl\b[\s\S]*\bopenssh-client\b/,
+  );
   assert.match(dockerfile, /^USER\s+thermite$/m);
   assert.match(dockerfile, /^EXPOSE\s+8800$/m);
   assert.ok(dockerfile.includes("http://127.0.0.1:8800/v1/health"));
@@ -302,6 +307,11 @@ test("Dockerfile, nats.conf, systemd units, launchd plist, setup.sh layout, and 
   const deployThermite = await readFile(repoFile("deploy/thermite"), "utf8");
   assert.match(deployThermite, /if \[\[ -x "\$\{THERMITE_HOME\}\/node\/bin\/node" \]\]; then/);
   assert.match(deployThermite, /PATH="\$\{THERMITE_HOME\}\/node\/bin:\$\{PATH\}"/);
+  assert.match(
+    deployThermite,
+    /cmd_logs\(\)\s*\{[\s\S]*query\|facets\|context\|tail[\s\S]*cmd_passthrough logs "\$@"/,
+    "deploy/thermite must forward CLI logs subcommands (query/facets/context/tail) to Node CLI",
+  );
 
   const plist = await readFile(repoFile("deploy/launchd/com.usethermite.runner.plist"), "utf8");
   assertValidPlistXml(plist);
